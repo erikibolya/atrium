@@ -1,4 +1,36 @@
-//! Atrium control-plane server entry point (P0 stub).
-fn main() {
-    println!("atrium-server {}", env!("CARGO_PKG_VERSION"));
+//! Atrium control-plane server binary entry point.
+
+use atrium_server::{AppState, ServerConfig, build_router, db, init_tracing};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::from_env()?;
+    init_tracing(config.log_filter());
+    tracing::info!(
+        bind = %config.bind_addr(),
+        database = %config.redacted_database_url(),
+        "starting atrium-server"
+    );
+
+    let pool = db::pool::connect(config.database_url()).await?;
+    db::migrations::run(&pool).await?;
+    tracing::info!("database migrations are current");
+
+    let listener = tokio::net::TcpListener::bind(config.bind_addr()).await?;
+    let address = listener.local_addr()?;
+    tracing::info!(%address, "atrium-server listening");
+
+    let state = AppState::new(pool, config);
+    axum::serve(listener, build_router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => tracing::info!("shutdown signal received"),
+        Err(error) => tracing::warn!(%error, "failed to listen for shutdown signal"),
+    }
 }
