@@ -16,6 +16,7 @@
 //! - [`ReviewFeedbackSignature`], [`ReviewFeedbackHistory`] and [`ReviewFeedbackPolicy`].
 //! - Deterministic fair-share scheduling in [`allocate`], [`choose_next`] and [`next_rotation`].
 //! - Simple spend-limit evaluation in [`evaluate_budget`].
+//! - Deterministic secret redaction in [`redaction`].
 
 #![forbid(unsafe_code)]
 
@@ -26,6 +27,7 @@ mod fair_share;
 mod goal;
 mod ids;
 mod model;
+pub mod redaction;
 mod review;
 mod state;
 

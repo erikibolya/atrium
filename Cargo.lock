@@ -66,6 +66,7 @@ version = "0.1.0"
 name = "atrium-server"
 version = "0.1.0"
 dependencies = [
+ "atrium-core",
  "axum",
  "serde",
  "serde_json",
