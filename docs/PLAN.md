@@ -60,7 +60,7 @@ Tasks:
   (hashed tokens, TTL/revocation), statuses.
 - [x] **P1-04 Project roles/memberships**: owner/admin/manager/member/viewer/tester model,
   project CRUD/settings, membership enforcement matrices, 404/403 policy.
-- [ ] **P1-05 PAT + agent tokens**: hashed storage, scopes/project allowlists, read-only, expiry,
+- [x] **P1-05 PAT + agent tokens**: hashed storage, scopes/project allowlists, read-only, expiry,
   rotation/revoke, auth extractor middleware, agent-token route restriction.
 - [x] **P1-06 Core domain crate**: task/run state machines, goal parent/child derivation,
   retry/failure classifier, fair-share allocation, review signature rules; exhaustive unit tests.
@@ -74,13 +74,13 @@ OpenCode (or fake runtime for CI) runs in worktree, verify command executes, eve
 run evidence persisted, review decision applies policy; worker restart/recovery safe.
 
 Tasks:
-- [ ] **P2-01 Queue/leases**: transactional claim (SKIP LOCKED), lease heartbeat/expiry,
+- [x] **P2-01 Queue/leases**: transactional claim (SKIP LOCKED), lease heartbeat/expiry,
   recovery, stale-run reconciliation, idempotent commands; concurrency tests against Postgres.
 - [ ] **P2-02 Worker protocol**: registration, capabilities/toolchains/capacity, heartbeat,
   command envelope/result, streaming events, version mismatch/stale-build reporting.
 - [ ] **P2-03 Worktree service**: one worktree per task run, base branch resolution, reuse +
   clean sync with default branch, conflict abort, dirty tree rejection, cleanup; tests.
-- [ ] **P2-04 Command runner & process containment**: bounded output/timeouts/process groups,
+- [x] **P2-04 Command runner & process containment**: bounded output/timeouts/process groups,
   env allowlist, PATH/global-tool guards, shell/sandbox abstractions; tests.
 - [ ] **P2-05 OpenCode adapter**: session create/prompt/SSE/abort/stats through worker; fake
   server for CI; real WSL smoke; prompt rendering with byte caps and no secrets.

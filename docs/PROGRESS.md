@@ -3,6 +3,23 @@
 Rolling checkpoint for the autonomous build (updated by the orchestrator). Detailed task specs
 live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local/CI verification.
 
+## 2026-12-16 — P1 complete; P2 in progress
+
+- **P1 complete (auth/accounts/projects/tokens/audit/contracts/core):** P1-02 auth core,
+  P1-03 accounts/invites/resets/bootstrap, P1-04 projects/memberships/roles/agents + RBAC,
+  P1-05 PAT/agent tokens + bearer auth + token policy middleware; all server tests (P1 + P2-01)
+  verified locally against PostgreSQL 17 and in GitHub CI (`6482d97` green).
+- **P2-01 queue/leases/runtime:** migration 0002 runtime schema, transactional SKIP LOCKED queue,
+  leases/heartbeats/recovery, append-only events, command completion hooks; 20 tests local DB.
+- **P2-04 worker command runner:** bounded output, env allowlist/guards, path containment, Unix
+  process-group containment, sandbox abstraction; Windows + Linux tests (incl. WSL run).
+- **P2-08:** WSL systemd/compose templates, security/runbook and smoke tooling in `deploy/wsl/`;
+  live smoke intentionally marked blocked until runtime slice lands.
+- **In progress:** P2-03 git worktree service, P2-05 OpenCode adapter + prompt renderer,
+  P2-07 minimal API/SSE/artifacts/CLI.
+- **Next:** P2-02 worker protocol/runtime shell (after P2-03/P2-05/P2-07 interfaces settle),
+  P2-06 run executor/verify/review/merge, live smoke.
+
 ## 2026-12-15 — P0 foundation, P1 wave A, UI/Capture foundations
 
 ### Verified and committed
