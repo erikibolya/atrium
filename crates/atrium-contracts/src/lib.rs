@@ -1,7 +1,152 @@
-//! Atrium wire contracts: API DTOs, events, errors, worker/renderer protocols and capture schema.
+//! Atrium wire contracts: API DTOs, errors, realtime events, worker/renderer protocols and the
+//! visual capture/annotation schema.
 //!
-//! Contracts must stay serializable and versioned; generated OpenAPI/JSON Schema exports land in
-//! P1-07.
+//! `atrium-contracts` is the single source of truth for JSON wire shapes shared by the server,
+//! worker, renderer orchestrator, CLI and desktop client. Pure domain rules stay in `atrium-core`;
+//! this crate mirrors domain enums as wire enums with explicit conversions and re-uses serde
+//! conventions from `docs/CONTRACTS.md`.
+//!
+//! Versioning constants:
+//!
+//! - REST API base: [`API_BASE_PATH`] (`/api/v1`)
+//! - REST contract version: [`CONTRACT_VERSION`] (`"1"`)
+//! - Event envelope version: [`EVENT_SCHEMA_VERSION`] (1)
+//! - Worker protocol version: [`WORKER_PROTOCOL_VERSION`] (1)
+//! - Renderer protocol/manifest version: [`RENDERER_PROTOCOL_VERSION`] /
+//!   [`MANIFEST_VERSION`] (1)
+//! - Capture/annotation schema version: [`CAPTURE_SCHEMA_VERSION`] (1)
+//!
+//! Committed schema artifacts live under `docs/api/` and are produced deterministically by
+//! [`schema::export_all`]; tests assert the committed files are current.
 
-/// Crate marker used until contract modules land in P1.
-pub const CRATE_MARKER: &str = "atrium-contracts";
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod artifacts;
+pub mod auth;
+pub mod capture;
+pub mod common;
+pub mod design;
+pub mod domain;
+pub mod errors;
+pub mod events;
+pub mod ids;
+pub mod ops;
+pub mod projects;
+pub mod renderer;
+pub mod reviews;
+pub mod runs;
+pub mod schema;
+pub mod scopes;
+pub mod tasks;
+pub mod time;
+pub mod tokens;
+pub mod validation;
+pub mod worker;
+
+/// REST API base path for v1.
+pub const API_BASE_PATH: &str = "/api/v1";
+/// REST contract major version string.
+pub const CONTRACT_VERSION: &str = "1";
+
+pub use auth::{
+    AcceptedResponse, AccountPage, AccountStatus, AccountView, AuthSessionView,
+    ChangePasswordRequest, ChangePasswordResponse, CreateAccountRequest, ForgotPasswordRequest,
+    GlobalRole, InviteAcceptRequest, InviteAcceptResponse, InviteCreateRequest,
+    InviteCreatedResponse, InviteListQuery, InvitePage, InviteStatus, InviteView, LoginRequest,
+    LoginResponse, LogoutRequest, LogoutResponse, PasswordResetCompleteResponse,
+    PasswordResetCreateRequest, PasswordResetCreatedResponse, PasswordResetRequest,
+    PasswordResetStatus, PasswordResetView, PrincipalKind, PrincipalView, ProjectAccessView,
+    SessionResponse, UpdateAccountRequest,
+};
+pub use capture::{
+    Annotation, AnnotationShape, AnnotationStyle, AnnotationTime, AnnotationTimePoint,
+    AnnotationTimeRange, CaptureKind, CaptureMedia, CaptureSource, CaptureViewport, Point,
+    RoundArtifact, RoundArtifactKind, RoundKind, VisualCapture, VisualRound,
+};
+pub use common::{
+    ActorKind, ActorRef, COOKIE_CSRF, COOKIE_SESSION, CursorPage, DEFAULT_PAGE_LIMIT,
+    HEADER_ATRIUM_PROTOCOL, HEADER_CSRF_TOKEN, HEADER_IDEMPOTENCY_KEY, HEADER_IDEMPOTENT_REPLAY,
+    HEADER_IF_MATCH, HEADER_LAST_EVENT_ID, HEADER_REQUEST_ID, HEADER_RETRY_AFTER,
+    HEADER_STREAM_SEQ, HEADER_WWW_AUTHENTICATE, MAX_PAGE_LIMIT, Metadata, PageQuery,
+    SnapshotEnvelope, TokenUsage, weak_etag,
+};
+pub use domain::{
+    FailureClass, FailureReason, MergePolicy, ProtocolFailureClass, ReviewEvidence,
+    ReviewFeedbackAction, ReviewFeedbackReason, ReviewFinding, ReviewFindingSeverity,
+    ReviewVerdict, RunStatus, TaskKind, TaskStatus,
+};
+pub use errors::{ApiErrorBody, ApiErrorEnvelope, ErrorCode, ErrorDetails};
+pub use events::{
+    EVENT_CATALOG, EVENT_SCHEMA_VERSION, EventCatalogEntry, EventEnvelope, EventResource,
+    EventType, KnownEventType, RawEventEnvelope, SseFrame, StreamId, StreamResetPayload,
+    StreamResetReason, StreamType, WsClientFrame, WsServerFrame, format_sse_event,
+    format_sse_keepalive, format_sse_retry, parse_sse_frames,
+};
+pub use ids::{
+    AccountId, AgentInstanceId, AgentTokenId, AnnotationId, ArtifactId, AuditEventId, CaptureId,
+    CommandId, DesignDecisionId, DesignStudyId, DesignVariantId, EventId, InviteId,
+    KnowledgeDocumentId, LeaseId, PasswordResetId, PatId, ProjectId, RenderRequestId, RequestId,
+    ReviewDecisionId, RoleId, RoundId, RunId, SessionId, Sha256Hash, TaskId, WireIdError, WorkerId,
+};
+pub use ops::{
+    AuditEventPage, AuditEventView, AuditOutcome, AuditTarget, ComponentStatus, HealthChecks,
+    HealthLiveResponse, HealthReadyResponse, LivenessStatus, LoopActionRequest, LoopCounts,
+    ProjectLoopState, ProjectLoopView, ReadinessStatus,
+};
+pub use projects::{
+    AddMembershipRequest, AgentInstancePage, AgentInstanceView, AgentStatus, ArchiveProjectRequest,
+    CreateAgentRequest, CreateProjectRequest, CreateRoleRequest, MembershipPage, MembershipView,
+    ProjectPage, ProjectRole, ProjectStatus, ProjectView, RolePage, RoleView, UpdateAgentRequest,
+    UpdateMembershipRequest, UpdateProjectRequest, UpdateRoleRequest,
+};
+pub use renderer::{
+    AdapterDescriptor, AdapterLogMessage, AdapterMessage, AdapterProgressMessage, LogLevel,
+    MANIFEST_VERSION, MIN_VIEWPORT_DIMENSION, RenderAction, RenderArtifact, RenderArtifactKind,
+    RenderLimits, RenderManifest, RenderPhase, RenderProject, RenderRequest, RenderVariantManifest,
+    RenderVariantRequest, RendererAdapter, RendererError, RendererErrorCode, RendererRegistration,
+    Viewport, parse_ndjson_line, validate_renderer_error,
+};
+pub use reviews::{
+    ReviewDecisionSource, ReviewDecisionVerdict, ReviewDecisionView, ReviewSubmitRequest,
+    ReviewSubmitResponse, ReviewSummaryView,
+};
+pub use runs::{
+    FailureSummaryView, RunCancelRequest, RunCancelResponse, RunDetailView, RunEventListQuery,
+    RunEventPage, RunEventView, RunEvidenceView, RunListQuery, RunPage, RunUsageView, RunView,
+    VerifyResultView,
+};
+pub use schema::{
+    export_all, export_capture_schema, export_errors_schema, export_events_schema, export_openapi,
+    export_renderer_schema, export_worker_schema,
+};
+pub use scopes::{
+    SCOPE_CATALOG, Scope, ScopeError, WORKER_SCOPE_CATALOG, is_known_scope, is_known_scope_str,
+    is_worker_scope,
+};
+pub use tasks::{
+    CreateTaskRequest, GoalSummaryView, TaskCancelRequest, TaskCancelResponse, TaskListQuery,
+    TaskPage, TaskQueueRequest, TaskQueueResponse, TaskView, UpdateTaskRequest,
+};
+pub use time::{Timestamp, TimestampError};
+pub use tokens::{
+    AgentTokenCreateResponse, AgentTokenListQuery, AgentTokenPage, AgentTokenRevokeResponse,
+    AgentTokenRotateResponse, AgentTokenView, CreateAgentTokenRequest, CreateTokenRequest,
+    PatCreateResponse, PatListQuery, PatPage, PatRevokeResponse, PatRotateResponse,
+    PersonalAccessTokenView, RotateTokenRequest,
+};
+pub use validation::{Validate, ValidationIssue, ValidationLocation, sort_issues};
+pub use worker::{
+    ActiveLease, ClaimRequest, ClaimResponse, CommandBudget, CommandCommandPayload,
+    CommandEnvelope, CommandError, CommandKind, CommandPayload, CommandResult,
+    CommandResultPayload, CommandResultRequest, CommandResultResponse, CommandResultStatus,
+    DesignRenderCommandPayload, DesignRenderResult, EvidenceKind, EvidenceRef, GitAction,
+    GitCommandPayload, GitConflictInfo, GitResult, HeartbeatRequest, HeartbeatResponse,
+    LeaseExtendRequest, LeaseExtendResponse, OpencodeCapability, OpencodeCommandPayload,
+    OpencodeInvocation, OpencodeResult, PromptPayload, RegisterRequest, RegisterResponse,
+    SandboxMode, ToolchainInfo, ToolchainPathClass, WORKER_PROTOCOL_VERSION, WorkerArtifactRef,
+    WorkerCapabilities, WorkerCapacity, WorkerDesiredState, WorkerErrorEnvelope,
+    WorkerEventBatchRequest, WorkerEventBatchResponse, WorkerLoad, WorkerRestartPolicy,
+    WorkerRunEvent, WorkerRunEventType, WorkerRuntimeStatus, WorkerUpdateCommandPayload,
+    WorkerUpdateResult, WorkerView, WorkerViewStatus,
+};

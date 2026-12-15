@@ -1,0 +1,57 @@
+{
+  "manifest_version": 1,
+  "request_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+  "adapter": {
+    "name": "static-html",
+    "version": "0.1.0",
+    "protocol_version": 1
+  },
+  "source_commit": "9f2c1ab",
+  "generated_at": "2026-12-15T12:34:56.789Z",
+  "variants": [
+    {
+      "id": "desktop",
+      "name": "Desktop 1440",
+      "viewport": {
+        "width": 1440,
+        "height": 900,
+        "device_scale_factor": 1.0
+      },
+      "route": "/",
+      "preview_path": "variants/desktop/index.html",
+      "screenshot_path": "artifacts/desktop.png",
+      "artifact_paths": [
+        "variants/desktop/index.html",
+        "artifacts/desktop.png"
+      ],
+      "warnings": []
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "variants/desktop/index.html",
+      "kind": "preview_html",
+      "mime": "text/html",
+      "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "size_bytes": 2048,
+      "variant_id": "desktop"
+    },
+    {
+      "path": "artifacts/desktop.png",
+      "kind": "screenshot",
+      "mime": "image/png",
+      "sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "size_bytes": 48213,
+      "variant_id": "desktop"
+    }
+  ],
+  "warnings": [],
+  "metadata": {
+    "build": {
+      "tailwind_from_source": true
+    },
+    "toolchain": {
+      "node": "22.11.0"
+    }
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "protocol_version": 1,
+  "worker_id": null,
+  "name": "wsl-worker-1",
+  "version": "0.1.0",
+  "build_commit": "9f2c1ab",
+  "os": "linux",
+  "arch": "x86_64",
+  "capabilities": {
+    "command_kinds": [
+      "opencode",
+      "command",
+      "git",
+      "design.render",
+      "worker.update"
+    ],
+    "sandboxes": [
+      "bubblewrap",
+      "docker",
+      "process"
+    ],
+    "toolchains": [
+      {
+        "name": "node",
+        "version": "22.11.0",
+        "path_class": "project_local"
+      },
+      {
+        "name": "dotnet",
+        "version": "10.0.100",
+        "path_class": "project_local"
+      }
+    ],
+    "renderers": [
+      {
+        "name": "static-html",
+        "adapter_version": "0.1.0",
+        "protocol_versions": [
+          1
+        ]
+      },
+      {
+        "name": "playwright-web",
+        "adapter_version": "0.1.0",
+        "protocol_versions": [
+          1
+        ]
+      }
+    ],
+    "opencode": {
+      "version": "0.15.2"
+    }
+  },
+  "capacity": {
+    "slots": 2,
+    "labels": [
+      "wsl",
+      "gpu-none"
+    ]
+  }
+}

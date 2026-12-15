@@ -1,0 +1,1225 @@
+{
+  "$defs": {
+    "ActorKind": {
+      "description": "Kind of authenticated or system actor recorded on events and audit rows.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "Human user account (session or PAT).",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "Agent identity acting through an agent token or run.",
+          "type": "string"
+        },
+        {
+          "const": "worker",
+          "description": "Registered worker executing a command.",
+          "type": "string"
+        },
+        {
+          "const": "system",
+          "description": "Server/system automation.",
+          "type": "string"
+        }
+      ]
+    },
+    "ActorRef": {
+      "description": "Actor descriptor attached to event envelopes and audit read models.",
+      "properties": {
+        "id": {
+          "description": "Actor id (entity UUID string for user/agent/worker; a stable label such as `system`).",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ActorKind",
+          "description": "Actor kind."
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "Annotation": {
+      "description": "One annotation on a visual capture.",
+      "oneOf": [
+        {
+          "description": "Axis-aligned rectangle.",
+          "properties": {
+            "height": {
+              "description": "Height (> 0).",
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "rectangle",
+              "type": "string"
+            },
+            "width": {
+              "description": "Width (> 0).",
+              "format": "double",
+              "type": "number"
+            },
+            "x": {
+              "description": "Left coordinate.",
+              "format": "double",
+              "type": "number"
+            },
+            "y": {
+              "description": "Top coordinate.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "height",
+            "type",
+            "width",
+            "x",
+            "y"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Ellipse bounding box.",
+          "properties": {
+            "height": {
+              "description": "Bounding-box height (> 0).",
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "ellipse",
+              "type": "string"
+            },
+            "width": {
+              "description": "Bounding-box width (> 0).",
+              "format": "double",
+              "type": "number"
+            },
+            "x": {
+              "description": "Left coordinate.",
+              "format": "double",
+              "type": "number"
+            },
+            "y": {
+              "description": "Top coordinate.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "height",
+            "type",
+            "width",
+            "x",
+            "y"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Arrow between two normalized points.",
+          "properties": {
+            "from": {
+              "$ref": "#/$defs/Point",
+              "description": "Start point."
+            },
+            "to": {
+              "$ref": "#/$defs/Point",
+              "description": "End point."
+            },
+            "type": {
+              "const": "arrow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Freehand polyline.",
+          "properties": {
+            "closed": {
+              "default": false,
+              "description": "Whether the polyline closes back to the first point.",
+              "type": "boolean"
+            },
+            "points": {
+              "description": "At least two normalized points.",
+              "items": {
+                "$ref": "#/$defs/Point"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "freehand",
+              "type": "string"
+            }
+          },
+          "required": [
+            "points",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Numbered pin.",
+          "properties": {
+            "number": {
+              "description": "Stable 1-based pin number.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "pin",
+              "type": "string"
+            },
+            "x": {
+              "description": "Normalized x coordinate.",
+              "format": "double",
+              "type": "number"
+            },
+            "y": {
+              "description": "Normalized y coordinate.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "number",
+            "type",
+            "x",
+            "y"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActorRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Server-persisted author descriptor."
+        },
+        "created_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Server-persisted creation timestamp."
+        },
+        "id": {
+          "$ref": "#/$defs/AnnotationId",
+          "description": "Annotation `UUIDv7`."
+        },
+        "note": {
+          "description": "Optional plain-text panel note (max 4000 chars, never rendered as HTML).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "style": {
+          "$ref": "#/$defs/AnnotationStyle",
+          "description": "Visual style."
+        },
+        "time": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AnnotationTime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional video timecode; required for video captures."
+        }
+      },
+      "required": [
+        "id",
+        "style"
+      ],
+      "type": "object"
+    },
+    "AnnotationId": {
+      "description": "UUIDv7 string identifier (annotation id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "AnnotationShape": {
+      "description": "Annotation shape tagged by `type` with normalized `[0, 1]` geometry.",
+      "oneOf": [
+        {
+          "description": "Axis-aligned rectangle.",
+          "properties": {
+            "height": {
+              "description": "Height (> 0).",
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "rectangle",
+              "type": "string"
+            },
+            "width": {
+              "description": "Width (> 0).",
+              "format": "double",
+              "type": "number"
+            },
+            "x": {
+              "description": "Left coordinate.",
+              "format": "double",
+              "type": "number"
+            },
+            "y": {
+              "description": "Top coordinate.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "height",
+            "type",
+            "width",
+            "x",
+            "y"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Ellipse bounding box.",
+          "properties": {
+            "height": {
+              "description": "Bounding-box height (> 0).",
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "ellipse",
+              "type": "string"
+            },
+            "width": {
+              "description": "Bounding-box width (> 0).",
+              "format": "double",
+              "type": "number"
+            },
+            "x": {
+              "description": "Left coordinate.",
+              "format": "double",
+              "type": "number"
+            },
+            "y": {
+              "description": "Top coordinate.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "height",
+            "type",
+            "width",
+            "x",
+            "y"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Arrow between two normalized points.",
+          "properties": {
+            "from": {
+              "$ref": "#/$defs/Point",
+              "description": "Start point."
+            },
+            "to": {
+              "$ref": "#/$defs/Point",
+              "description": "End point."
+            },
+            "type": {
+              "const": "arrow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Freehand polyline.",
+          "properties": {
+            "closed": {
+              "default": false,
+              "description": "Whether the polyline closes back to the first point.",
+              "type": "boolean"
+            },
+            "points": {
+              "description": "At least two normalized points.",
+              "items": {
+                "$ref": "#/$defs/Point"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "freehand",
+              "type": "string"
+            }
+          },
+          "required": [
+            "points",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Numbered pin.",
+          "properties": {
+            "number": {
+              "description": "Stable 1-based pin number.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "pin",
+              "type": "string"
+            },
+            "x": {
+              "description": "Normalized x coordinate.",
+              "format": "double",
+              "type": "number"
+            },
+            "y": {
+              "description": "Normalized y coordinate.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "number",
+            "type",
+            "x",
+            "y"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AnnotationStyle": {
+      "additionalProperties": false,
+      "description": "Annotation style; `stroke_width` is a fraction of `min(media.width, media.height)`.",
+      "properties": {
+        "color": {
+          "description": "`#RRGGBB` hex color.",
+          "type": "string"
+        },
+        "opacity": {
+          "description": "Opacity in `[0, 1]`.",
+          "format": "double",
+          "type": "number"
+        },
+        "stroke_width": {
+          "description": "Normalized stroke width fraction.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "color",
+        "opacity",
+        "stroke_width"
+      ],
+      "type": "object"
+    },
+    "AnnotationTime": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AnnotationTimePoint",
+          "description": "Single marker timecode."
+        },
+        {
+          "$ref": "#/$defs/AnnotationTimeRange",
+          "description": "Time range."
+        }
+      ],
+      "description": "Optional annotation timecode (`at_ms` marker or `start_ms`/`end_ms` range)."
+    },
+    "AnnotationTimePoint": {
+      "additionalProperties": false,
+      "description": "Marker timecode for a video annotation.",
+      "properties": {
+        "at_ms": {
+          "description": "Milliseconds from media start.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "at_ms"
+      ],
+      "type": "object"
+    },
+    "AnnotationTimeRange": {
+      "additionalProperties": false,
+      "description": "Range timecode for a video annotation.",
+      "properties": {
+        "end_ms": {
+          "description": "Range end in milliseconds from media start (exclusive bound; `start_ms < end_ms`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start_ms": {
+          "description": "Range start in milliseconds from media start.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "end_ms",
+        "start_ms"
+      ],
+      "type": "object"
+    },
+    "ArtifactId": {
+      "description": "UUIDv7 string identifier (artifact id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "CaptureId": {
+      "description": "UUIDv7 string identifier (capture id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "CaptureKind": {
+      "description": "Capture media kind.",
+      "oneOf": [
+        {
+          "const": "screenshot",
+          "description": "Still screenshot image.",
+          "type": "string"
+        },
+        {
+          "const": "video",
+          "description": "Video recording.",
+          "type": "string"
+        },
+        {
+          "const": "trace",
+          "description": "Trace JSON artifact (with optional screenshot/video media).",
+          "type": "string"
+        }
+      ]
+    },
+    "CaptureMedia": {
+      "additionalProperties": false,
+      "description": "Media metadata attached to a capture.",
+      "properties": {
+        "artifact_id": {
+          "$ref": "#/$defs/ArtifactId",
+          "description": "Artifact metadata id."
+        },
+        "duration_ms": {
+          "description": "Video duration in milliseconds; required for video captures.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "fps": {
+          "description": "Video frames per second when known.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "frame_count": {
+          "description": "Video frame count when known.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "height": {
+          "description": "Natural media height in pixels after orientation/DPR handling.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mime": {
+          "description": "Lowercase IANA MIME type.",
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "Content hash."
+        },
+        "size_bytes": {
+          "description": "Artifact byte size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "description": "Natural media width in pixels after orientation/DPR handling.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "height",
+        "mime",
+        "sha256",
+        "size_bytes",
+        "width"
+      ],
+      "type": "object"
+    },
+    "CaptureSource": {
+      "description": "Capture source surface.",
+      "oneOf": [
+        {
+          "const": "extension",
+          "description": "Browser extension.",
+          "type": "string"
+        },
+        {
+          "const": "desktop",
+          "description": "Atrium Desktop capture window.",
+          "type": "string"
+        },
+        {
+          "const": "agent_proof",
+          "description": "Agent/worker proof capture.",
+          "type": "string"
+        }
+      ]
+    },
+    "CaptureViewport": {
+      "additionalProperties": false,
+      "description": "Viewport and scroll position of a capture.",
+      "properties": {
+        "device_scale_factor": {
+          "description": "Device pixel ratio.",
+          "format": "double",
+          "type": "number"
+        },
+        "height": {
+          "description": "Viewport height in CSS pixels.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scroll_x": {
+          "description": "Horizontal scroll offset.",
+          "format": "double",
+          "type": "number"
+        },
+        "scroll_y": {
+          "description": "Vertical scroll offset.",
+          "format": "double",
+          "type": "number"
+        },
+        "width": {
+          "description": "Viewport width in CSS pixels.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "device_scale_factor",
+        "height",
+        "scroll_x",
+        "scroll_y",
+        "width"
+      ],
+      "type": "object"
+    },
+    "LogLevel": {
+      "description": "Adapter log severity.",
+      "oneOf": [
+        {
+          "const": "info",
+          "description": "Informational message.",
+          "type": "string"
+        },
+        {
+          "const": "warn",
+          "description": "Warning message.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Error message.",
+          "type": "string"
+        }
+      ]
+    },
+    "Point": {
+      "additionalProperties": false,
+      "description": "Normalized 2D point with coordinates in `[0, 1]`.",
+      "properties": {
+        "x": {
+          "description": "Horizontal position normalized to natural media width.",
+          "format": "double",
+          "type": "number"
+        },
+        "y": {
+          "description": "Vertical position normalized to natural media height.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "UUIDv7 string identifier (project id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "RoundArtifact": {
+      "additionalProperties": false,
+      "description": "Reference to an artifact in a visual round.",
+      "properties": {
+        "artifact_id": {
+          "$ref": "#/$defs/ArtifactId",
+          "description": "Artifact metadata id."
+        },
+        "kind": {
+          "$ref": "#/$defs/RoundArtifactKind",
+          "description": "Artifact kind."
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "Content hash."
+        }
+      },
+      "required": [
+        "artifact_id",
+        "kind",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "RoundArtifactKind": {
+      "description": "Visual round artifact kind.",
+      "oneOf": [
+        {
+          "const": "annotated_png",
+          "description": "Rendered annotated image (derived evidence).",
+          "type": "string"
+        },
+        {
+          "const": "screenshot",
+          "description": "Screenshot artifact.",
+          "type": "string"
+        },
+        {
+          "const": "video",
+          "description": "Video artifact.",
+          "type": "string"
+        },
+        {
+          "const": "contact_sheet",
+          "description": "Derived contact sheet.",
+          "type": "string"
+        },
+        {
+          "const": "trace",
+          "description": "Trace JSON artifact.",
+          "type": "string"
+        },
+        {
+          "const": "manifest",
+          "description": "Render/bundle manifest.",
+          "type": "string"
+        }
+      ]
+    },
+    "RoundId": {
+      "description": "UUIDv7 string identifier (visual round id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "RoundKind": {
+      "description": "Visual round kind.",
+      "oneOf": [
+        {
+          "const": "intake",
+          "description": "Original human visual intake.",
+          "type": "string"
+        },
+        {
+          "const": "proof",
+          "description": "Agent/worker proof evidence attached to a run.",
+          "type": "string"
+        },
+        {
+          "const": "revision",
+          "description": "Follow-up human revision input.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunId": {
+      "description": "UUIDv7 string identifier (run id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "Sha256Hash": {
+      "description": "Content hash formatted as sha256:<64 lowercase hex>.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "TaskId": {
+      "description": "UUIDv7 string identifier (task id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
+      "examples": [
+        "2026-12-15T12:34:56.789Z"
+      ],
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+      "type": "string"
+    },
+    "TraceActionEntry": {
+      "additionalProperties": false,
+      "description": "Trace user-action entry (no keystroke text by default).",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/TraceActionKind",
+          "description": "Action kind."
+        },
+        "target": {
+          "description": "Optional selector/route target, never keystroke text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timestamp_ms": {
+          "description": "Milliseconds from capture start.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "timestamp_ms"
+      ],
+      "type": "object"
+    },
+    "TraceActionKind": {
+      "description": "Trace action kind (no keystroke text is recorded by default).",
+      "oneOf": [
+        {
+          "const": "click",
+          "description": "Pointer click.",
+          "type": "string"
+        },
+        {
+          "const": "key",
+          "description": "Key press without storing the key text by default.",
+          "type": "string"
+        },
+        {
+          "const": "navigation",
+          "description": "Navigation event.",
+          "type": "string"
+        }
+      ]
+    },
+    "TraceConsoleEntry": {
+      "additionalProperties": false,
+      "description": "Trace console entry.",
+      "properties": {
+        "level": {
+          "$ref": "#/$defs/LogLevel",
+          "description": "Severity."
+        },
+        "message": {
+          "description": "Bounded console message (redacted before upload).",
+          "type": "string"
+        },
+        "timestamp_ms": {
+          "description": "Milliseconds from capture start.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "level",
+        "message",
+        "timestamp_ms"
+      ],
+      "type": "object"
+    },
+    "TraceDocument": {
+      "additionalProperties": false,
+      "description": "Trace JSON document v1 (`version: 1`).",
+      "properties": {
+        "actions": {
+          "default": [],
+          "description": "Action entries.",
+          "items": {
+            "$ref": "#/$defs/TraceActionEntry"
+          },
+          "type": "array"
+        },
+        "console": {
+          "default": [],
+          "description": "Console entries.",
+          "items": {
+            "$ref": "#/$defs/TraceConsoleEntry"
+          },
+          "type": "array"
+        },
+        "network": {
+          "default": [],
+          "description": "Network entries.",
+          "items": {
+            "$ref": "#/$defs/TraceNetworkEntry"
+          },
+          "type": "array"
+        },
+        "version": {
+          "description": "Trace schema version (must be 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
+    "TraceNetworkEntry": {
+      "additionalProperties": false,
+      "description": "Trace network entry; headers, cookies and query tokens are scrubbed before storage.",
+      "properties": {
+        "duration_ms": {
+          "description": "Duration in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "method": {
+          "description": "HTTP method.",
+          "type": "string"
+        },
+        "status": {
+          "description": "Response status when available.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "Scrubbed URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "url"
+      ],
+      "type": "object"
+    },
+    "VisualRound": {
+      "additionalProperties": false,
+      "description": "Visual round submission/iteration schema v1.",
+      "properties": {
+        "artifacts": {
+          "default": [],
+          "description": "Submitted artifacts preserved alongside original annotations.",
+          "items": {
+            "$ref": "#/$defs/RoundArtifact"
+          },
+          "type": "array"
+        },
+        "capture_id": {
+          "$ref": "#/$defs/CaptureId",
+          "description": "Capture this round belongs to."
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Creation timestamp."
+        },
+        "created_by": {
+          "$ref": "#/$defs/ActorRef",
+          "description": "Creating actor."
+        },
+        "id": {
+          "$ref": "#/$defs/RoundId",
+          "description": "Round id."
+        },
+        "kind": {
+          "$ref": "#/$defs/RoundKind",
+          "description": "Round kind."
+        },
+        "previous_round_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoundId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Previous round in the chain."
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "round_number": {
+          "description": "Monotonic round number per task starting at 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Linked run; required for `proof` rounds."
+        },
+        "schema_version": {
+          "description": "Schema version (must be 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "summary": {
+          "default": null,
+          "description": "Optional plain-text summary (max 4000 chars).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Linked task or null."
+        }
+      },
+      "required": [
+        "capture_id",
+        "created_at",
+        "created_by",
+        "id",
+        "kind",
+        "project_id",
+        "round_number",
+        "schema_version"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://contracts.atrium.local/schemas/v1/capture.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Atrium visual capture, annotation, video timecode and visual round schema v1",
+  "properties": {
+    "annotations": {
+      "default": [],
+      "description": "Annotations in creation order.",
+      "items": {
+        "$ref": "#/$defs/Annotation"
+      },
+      "type": "array"
+    },
+    "created_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "Creation timestamp."
+    },
+    "created_by": {
+      "$ref": "#/$defs/ActorRef",
+      "description": "Creating actor."
+    },
+    "id": {
+      "$ref": "#/$defs/CaptureId",
+      "description": "Capture id."
+    },
+    "kind": {
+      "$ref": "#/$defs/CaptureKind",
+      "description": "Capture kind."
+    },
+    "media": {
+      "$ref": "#/$defs/CaptureMedia",
+      "description": "Media metadata using natural pixel dimensions."
+    },
+    "page_title": {
+      "default": null,
+      "description": "Page title when captured from a browser.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "project_id": {
+      "$ref": "#/$defs/ProjectId",
+      "description": "Owning project."
+    },
+    "round_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RoundId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Current round id or null."
+    },
+    "run_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Linked run or null."
+    },
+    "schema_version": {
+      "description": "Schema version (must be 1).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "source": {
+      "$ref": "#/$defs/CaptureSource",
+      "description": "Capture source."
+    },
+    "summary": {
+      "default": null,
+      "description": "Optional plain-text summary (max 4000 chars).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "task_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Linked task or null."
+    },
+    "trace_artifact_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ArtifactId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional trace artifact reference."
+    },
+    "url": {
+      "default": null,
+      "description": "Page URL when captured from a browser.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "viewport": {
+      "$ref": "#/$defs/CaptureViewport",
+      "description": "Viewport metadata."
+    }
+  },
+  "required": [
+    "created_at",
+    "created_by",
+    "id",
+    "kind",
+    "media",
+    "project_id",
+    "schema_version",
+    "source",
+    "viewport"
+  ],
+  "title": "VisualCapture",
+  "type": "object",
+  "x-atrium-schema-version": 1
+}

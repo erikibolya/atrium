@@ -1,0 +1,1341 @@
+//! Deterministic JSON Schema and `OpenAPI` 3.1 export.
+//!
+//! Single source of truth: Rust DTOs in this crate derive `schemars::JsonSchema` (with manual
+//! implementations for validated newtypes like [`crate::Timestamp`], [`crate::Sha256Hash`] and
+//! [`crate::EventType`]). Export is a pure function of the crate: no filesystem reads, timestamps,
+//! host paths or random state. `tests/schema.rs` asserts that the committed artifacts in
+//! `docs/api/` equal [`export_all`]; regenerate them with:
+//!
+//! ```text
+//! cargo run -p atrium-contracts --example export_contracts
+//! ```
+//!
+//! Artifacts:
+//!
+//! - `docs/api/openapi.json` — HTTP API paths, auth schemes, error envelope and component schemas
+//! - `docs/api/errors.schema.json` — error envelope, validation issue shape and error-code registry
+//! - `docs/api/events.schema.json` — event envelope, payloads and event catalog
+//! - `docs/api/worker-protocol.v1.schema.json` — worker protocol v1 DTOs
+//! - `docs/api/renderer-protocol.v1.schema.json` — renderer adapter protocol v1 DTOs
+//! - `docs/api/capture.v1.schema.json` — capture/annotation/round schema v1
+//!
+//! Versioning: additive changes within `/api/v1`, event `version = 1`, worker/renderer
+//! `protocol_version = 1` and capture `schema_version = 1` are allowed; removing/renaming/retyping
+//! fields or tightening requests requires a version bump or a new major path. Schema `$id` URLs
+//! are stable (`https://contracts.atrium.local/schemas/v1/<file>`), object properties and
+//! `required` arrays are sorted, and no host paths or timestamps appear.
+
+use std::path::Path;
+
+use schemars::JsonSchema;
+use schemars::generate::{SchemaGenerator, SchemaSettings};
+use serde_json::{Map, Value, json};
+
+use crate::artifacts::ArtifactView;
+use crate::auth::{
+    AcceptedResponse, AccountPage, AccountView, AuthSessionView, ChangePasswordRequest,
+    CreateAccountRequest, ForgotPasswordRequest, InviteAcceptRequest, InviteAcceptResponse,
+    InviteCreateRequest, InviteCreatedResponse, InvitePage, InviteView, LoginRequest,
+    LogoutRequest, LogoutResponse, PasswordResetCompleteResponse, PasswordResetCreateRequest,
+    PasswordResetCreatedResponse, PasswordResetRequest, UpdateAccountRequest,
+};
+use crate::capture::{
+    Annotation, AnnotationShape, AnnotationStyle, AnnotationTime, CaptureMedia, CaptureViewport,
+    Point, RoundArtifact, TraceActionEntry, TraceConsoleEntry, TraceDocument, TraceNetworkEntry,
+    VisualCapture, VisualRound,
+};
+use crate::common::{Metadata, TokenUsage};
+use crate::design::{CreateDesignStudyRequest, DesignStudyView};
+use crate::errors::{ApiErrorBody, ApiErrorEnvelope, ErrorCode, ErrorDetails};
+use crate::events::{
+    ArtifactCreatedPayload, AuditCreatedPayload, BudgetBoostExpiredPayload, BudgetExhaustedPayload,
+    BudgetUpdatedPayload, CaptureEventPayload, DesignDecisionEventPayload, DesignStudyEventPayload,
+    DesignVariantReadyPayload, EVENT_CATALOG, EventEnvelope, EventResource,
+    KnowledgeActivatedPayload, KnowledgeProposedPayload, KnowledgeSupersededPayload,
+    LoopUpdatedPayload, MembershipEventPayload, ProjectEventPayload, RawEventEnvelope,
+    ReviewDecisionPayload, RoundCreatedPayload, RunCreatedPayload, RunEventPayload,
+    RunStatusChangedPayload, StreamResetPayload, StreamResetReason, TaskCreatedPayload,
+    TaskStatusChangedPayload, TaskUpdatedPayload, TokenEventPayload, WorkerEventPayload,
+};
+use crate::ids::RequestId;
+use crate::ops::{
+    AuditEventPage, HealthLiveResponse, HealthReadyResponse, LoopActionRequest, ProjectLoopView,
+};
+use crate::projects::{
+    AddMembershipRequest, AgentInstancePage, AgentInstanceView, ArchiveProjectRequest,
+    CreateAgentRequest, CreateProjectRequest, CreateRoleRequest, MembershipPage, MembershipView,
+    ProjectPage, ProjectView, RolePage, RoleView, UpdateAgentRequest, UpdateMembershipRequest,
+    UpdateProjectRequest, UpdateRoleRequest,
+};
+use crate::renderer::{
+    AdapterDescriptor, AdapterLogMessage, AdapterMessage, AdapterProgressMessage, RenderArtifact,
+    RenderLimits, RenderManifest, RenderProject, RenderRequest, RenderVariantManifest,
+    RenderVariantRequest, RendererError, RendererErrorCode, RendererRegistration, Viewport,
+};
+use crate::reviews::{ReviewSubmitRequest, ReviewSubmitResponse};
+use crate::runs::{RunCancelRequest, RunCancelResponse, RunDetailView};
+use crate::tasks::{
+    CreateTaskRequest, TaskCancelRequest, TaskCancelResponse, TaskPage, TaskQueueRequest,
+    TaskQueueResponse, TaskView, UpdateTaskRequest,
+};
+use crate::tokens::{
+    AgentTokenCreateResponse, AgentTokenPage, AgentTokenRevokeResponse, CreateAgentTokenRequest,
+    CreateTokenRequest, PatCreateResponse, PatPage, PatRevokeResponse, RotateTokenRequest,
+};
+use crate::validation::{ValidationIssue, ValidationLocation};
+use crate::worker::{
+    ActiveLease, AdapterVersionInfo, ClaimRequest, ClaimResponse, CommandBudget,
+    CommandCommandPayload, CommandEnvelope, CommandError, CommandKind, CommandOutputRef,
+    CommandPayload, CommandResult, CommandResultPayload, CommandResultRequest,
+    CommandResultResponse, DesignRenderCommandPayload, DesignRenderResult, EvidenceRef,
+    GitCommandPayload, GitConflictInfo, GitResult, HeartbeatRequest, HeartbeatResponse,
+    LeaseExtendRequest, LeaseExtendResponse, OpencodeCapability, OpencodeCommandPayload,
+    OpencodeInvocation, OpencodeResult, PromptPayload, RegisterRequest, RegisterResponse,
+    ToolchainInfo, WORKER_PROTOCOL_VERSION, WorkerArtifactRef, WorkerCapabilities, WorkerCapacity,
+    WorkerEventBatchRequest, WorkerEventBatchResponse, WorkerLoad, WorkerPage, WorkerRunEvent,
+    WorkerRunEventType, WorkerUpdateCommandPayload, WorkerUpdateResult, WorkerView, WorktreeSpec,
+};
+
+/// Base URL for stable schema `$id` values.
+pub const SCHEMA_ID_BASE: &str = "https://contracts.atrium.local/schemas/v1/";
+/// JSON Schema meta-schema URI used by exported protocol schemas.
+pub const JSON_SCHEMA_DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
+
+const OPENAPI_VERSION: &str = "3.1.0";
+const CONTRACT_VERSION: &str = "1.0.0";
+
+/// Returns all exported schema artifacts `(file_name, deterministic_pretty_json)` sorted by file
+/// name, exactly matching the committed files in `docs/api/`.
+#[must_use]
+pub fn export_all() -> Vec<(&'static str, String)> {
+    let mut artifacts = vec![
+        ("capture.v1.schema.json", export_capture_schema()),
+        ("errors.schema.json", export_errors_schema()),
+        ("events.schema.json", export_events_schema()),
+        ("openapi.json", export_openapi()),
+        ("renderer-protocol.v1.schema.json", export_renderer_schema()),
+        ("worker-protocol.v1.schema.json", export_worker_schema()),
+    ];
+    artifacts.sort_by(|left, right| left.0.cmp(right.0));
+    artifacts
+}
+
+/// Exports `docs/api/errors.schema.json`.
+#[must_use]
+pub fn export_errors_schema() -> String {
+    let mut generator = draft_generator();
+    let mut root = root_schema::<ApiErrorEnvelope>(&mut generator);
+    insert_metadata(
+        &mut root,
+        "errors.schema.json",
+        "Atrium error envelope and validation issue schema",
+    );
+    let codes: Vec<Value> = ErrorCode::KNOWN
+        .iter()
+        .map(|code| {
+            json!({
+                "code": code.as_str(),
+                "http_status": code.known_http_status(),
+                "retryable": code.default_retryable(),
+            })
+        })
+        .collect();
+    if let Some(object) = root.as_object_mut() {
+        object.insert("x-atrium-error-codes".to_owned(), Value::Array(codes));
+        object.insert("x-atrium-open-enum".to_owned(), Value::Bool(true));
+    }
+    pretty(&root)
+}
+
+/// Exports `docs/api/events.schema.json`.
+#[must_use]
+pub fn export_events_schema() -> String {
+    let mut generator = draft_generator();
+    register_event_payload_types(&mut generator);
+    let mut root = root_schema::<RawEventEnvelope>(&mut generator);
+    insert_metadata(
+        &mut root,
+        "events.schema.json",
+        "Atrium realtime event envelope, payloads and event type catalog",
+    );
+    let catalog: Vec<Value> = EVENT_CATALOG
+        .iter()
+        .map(|entry| {
+            json!({
+                "type": entry.event_type.as_str(),
+                "version": entry.version,
+                "payload_schema": entry.payload_schema,
+                "payload_ref": format!("#/$defs/{}", entry.payload_schema),
+            })
+        })
+        .collect();
+    if let Some(object) = root.as_object_mut() {
+        object.insert(
+            "title".to_owned(),
+            Value::String("EventEnvelope".to_owned()),
+        );
+        object.insert("x-atrium-event-catalog".to_owned(), Value::Array(catalog));
+    }
+    pretty(&root)
+}
+
+/// Exports `docs/api/worker-protocol.v1.schema.json`.
+#[must_use]
+pub fn export_worker_schema() -> String {
+    let mut generator = draft_generator();
+    let roots = vec![
+        register_type::<RegisterRequest>(&mut generator),
+        register_type::<RegisterResponse>(&mut generator),
+        register_type::<HeartbeatRequest>(&mut generator),
+        register_type::<HeartbeatResponse>(&mut generator),
+        register_type::<ClaimRequest>(&mut generator),
+        register_type::<ClaimResponse>(&mut generator),
+        register_type::<CommandEnvelope>(&mut generator),
+        register_type::<LeaseExtendRequest>(&mut generator),
+        register_type::<LeaseExtendResponse>(&mut generator),
+        register_type::<CommandResultRequest>(&mut generator),
+        register_type::<CommandResultResponse>(&mut generator),
+        register_type::<WorkerEventBatchRequest>(&mut generator),
+        register_type::<WorkerEventBatchResponse>(&mut generator),
+        register_type::<WorkerView>(&mut generator),
+        register_type::<ApiErrorEnvelope>(&mut generator),
+        register_type::<RenderManifest>(&mut generator),
+        register_type::<RenderLimits>(&mut generator),
+        register_type::<RenderVariantRequest>(&mut generator),
+        register_type::<RendererRegistration>(&mut generator),
+    ];
+    // Register nested payload/result types explicitly so every one appears in `$defs`.
+    register_worker_nested(&mut generator);
+    let definitions = take_definitions(&mut generator);
+    let command_kinds: Vec<&str> = CommandKind::ALL.iter().map(|kind| kind.as_str()).collect();
+    let mut document = json!({
+        "$schema": JSON_SCHEMA_DIALECT,
+        "title": "WorkerProtocolV1",
+        "$id": format!("{SCHEMA_ID_BASE}worker-protocol.v1.schema.json"),
+        "description": "Atrium worker protocol v1 envelopes, commands, results and event batches.",
+        "oneOf": roots,
+        "$defs": definitions,
+        "x-atrium-protocol-version": WORKER_PROTOCOL_VERSION,
+        "x-atrium-command-kinds": command_kinds,
+    });
+    canonicalize(&mut document);
+    pretty(&document)
+}
+
+/// Exports `docs/api/renderer-protocol.v1.schema.json`.
+#[must_use]
+pub fn export_renderer_schema() -> String {
+    let mut generator = draft_generator();
+    let roots = vec![
+        register_type::<RenderRequest>(&mut generator),
+        register_type::<AdapterMessage>(&mut generator),
+        register_type::<RenderManifest>(&mut generator),
+        register_type::<RendererError>(&mut generator),
+        register_type::<RendererRegistration>(&mut generator),
+    ];
+    let _ = register_type::<AdapterLogMessage>(&mut generator);
+    let _ = register_type::<AdapterProgressMessage>(&mut generator);
+    let _ = register_type::<AdapterDescriptor>(&mut generator);
+    let _ = register_type::<RenderVariantManifest>(&mut generator);
+    let _ = register_type::<RenderArtifact>(&mut generator);
+    let _ = register_type::<RenderProject>(&mut generator);
+    let _ = register_type::<RenderLimits>(&mut generator);
+    let _ = register_type::<RenderVariantRequest>(&mut generator);
+    let _ = register_type::<Viewport>(&mut generator);
+    let _ = register_type::<RendererErrorCode>(&mut generator);
+    let definitions = take_definitions(&mut generator);
+    let mut document = json!({
+        "$schema": JSON_SCHEMA_DIALECT,
+        "title": "RendererProtocolV1",
+        "$id": format!("{SCHEMA_ID_BASE}renderer-protocol.v1.schema.json"),
+        "description": "Atrium renderer adapter protocol v1 NDJSON request/response/manifest DTOs.",
+        "oneOf": roots,
+        "$defs": definitions,
+        "x-atrium-protocol-version": crate::renderer::RENDERER_PROTOCOL_VERSION,
+        "x-atrium-manifest-version": crate::renderer::MANIFEST_VERSION,
+    });
+    canonicalize(&mut document);
+    pretty(&document)
+}
+
+/// Exports `docs/api/capture.v1.schema.json`.
+#[must_use]
+pub fn export_capture_schema() -> String {
+    let mut generator = draft_generator();
+    register_type::<Annotation>(&mut generator);
+    register_type::<AnnotationShape>(&mut generator);
+    register_type::<AnnotationStyle>(&mut generator);
+    register_type::<AnnotationTime>(&mut generator);
+    register_type::<Point>(&mut generator);
+    register_type::<CaptureViewport>(&mut generator);
+    register_type::<CaptureMedia>(&mut generator);
+    register_type::<RoundArtifact>(&mut generator);
+    register_type::<VisualRound>(&mut generator);
+    register_type::<TraceDocument>(&mut generator);
+    register_type::<TraceConsoleEntry>(&mut generator);
+    register_type::<TraceNetworkEntry>(&mut generator);
+    register_type::<TraceActionEntry>(&mut generator);
+    let mut root = root_schema::<VisualCapture>(&mut generator);
+    insert_metadata(
+        &mut root,
+        "capture.v1.schema.json",
+        "Atrium visual capture, annotation, video timecode and visual round schema v1",
+    );
+    if let Some(object) = root.as_object_mut() {
+        object.insert(
+            "x-atrium-schema-version".to_owned(),
+            Value::from(crate::capture::CAPTURE_SCHEMA_VERSION),
+        );
+    }
+    pretty(&root)
+}
+
+/// Exports `docs/api/openapi.json` (`OpenAPI` 3.1 document for the v1 HTTP API).
+#[must_use]
+pub fn export_openapi() -> String {
+    let mut doc = OpenApiDoc::new();
+    build_openapi_paths(&mut doc);
+    let api_error_ref = doc.schemas.reference::<ApiErrorEnvelope>();
+    let definitions = doc.schemas.definitions();
+    let mut document = json!({
+        "openapi": OPENAPI_VERSION,
+        "info": {
+            "title": "Atrium API",
+            "version": CONTRACT_VERSION,
+            "description": "Self-hosted Atrium v1 HTTP API. Error responses use the shared ApiErrorEnvelope; lists are cursor-paginated; mutations accept If-Match/expected_revision and Idempotency-Key.",
+        },
+        "jsonSchemaDialect": JSON_SCHEMA_DIALECT,
+        "paths": doc.paths,
+        "components": {
+            "schemas": definitions,
+            "responses": {
+                "ApiError": {
+                    "description": "Typed error envelope.",
+                    "content": {
+                        "application/json": {
+                            "schema": api_error_ref,
+                        }
+                    }
+                }
+            },
+            "securitySchemes": {
+                "sessionCookie": {
+                    "type": "apiKey",
+                    "in": "cookie",
+                    "name": crate::common::COOKIE_SESSION,
+                    "description": "Opaque session cookie; unsafe methods require X-CSRF-Token and the atrium_csrf cookie."
+                },
+                "bearerPat": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "bearerFormat": "atrium_pat",
+                    "description": "Personal access token scoped to projects and scopes."
+                },
+                "bearerAgentToken": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "bearerFormat": "atrium_agt",
+                    "description": "Agent token restricted to /api/v1/worker/* routes."
+                }
+            }
+        }
+    });
+    canonicalize(&mut document);
+    pretty(&document)
+}
+
+/// Writes all exported artifacts to `docs/api/` under the workspace root directory.
+///
+/// This helper is used by the `export_contracts` example; library consumers normally use
+/// [`export_all`].
+///
+/// # Errors
+///
+/// Returns an I/O error if a directory or file cannot be written.
+pub fn write_all_to(docs_api_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(docs_api_dir)?;
+    for (file_name, content) in export_all() {
+        std::fs::write(docs_api_dir.join(file_name), content)?;
+    }
+    Ok(())
+}
+
+fn draft_generator() -> SchemaGenerator {
+    SchemaSettings::draft2020_12().into_generator()
+}
+
+fn root_schema<T: ?Sized + JsonSchema>(generator: &mut SchemaGenerator) -> Value {
+    let mut value = generator.root_schema_for::<T>().to_value();
+    canonicalize(&mut value);
+    value
+}
+
+fn register_type<T: ?Sized + JsonSchema>(generator: &mut SchemaGenerator) -> Value {
+    let mut value = generator.subschema_for::<T>().to_value();
+    canonicalize(&mut value);
+    value
+}
+
+fn take_definitions(generator: &mut SchemaGenerator) -> Map<String, Value> {
+    let mut definitions = generator.take_definitions(true);
+    for schema in definitions.values_mut() {
+        canonicalize(schema);
+    }
+    definitions
+}
+
+fn insert_metadata(root: &mut Value, file_name: &str, description: &str) {
+    if let Some(object) = root.as_object_mut() {
+        object.insert(
+            "$schema".to_owned(),
+            Value::String(JSON_SCHEMA_DIALECT.to_owned()),
+        );
+        object.insert(
+            "$id".to_owned(),
+            Value::String(format!("{SCHEMA_ID_BASE}{file_name}")),
+        );
+        object.insert(
+            "description".to_owned(),
+            Value::String(description.to_owned()),
+        );
+    }
+}
+
+fn canonicalize(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            let mut sorted = Map::new();
+            for key in keys {
+                if let Some(mut child) = map.remove(&key) {
+                    canonicalize(&mut child);
+                    if key == "required" {
+                        sort_string_array(&mut child);
+                    }
+                    sorted.insert(key, child);
+                }
+            }
+            *map = sorted;
+        }
+        Value::Array(items) => {
+            for item in items {
+                canonicalize(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sort_string_array(value: &mut Value) {
+    if let Value::Array(items) = value
+        && items.iter().all(Value::is_string)
+    {
+        items.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+    }
+}
+
+fn pretty(value: &Value) -> String {
+    let mut output = serde_json::to_string_pretty(value).unwrap_or_default();
+    output.push('\n');
+    output
+}
+
+fn register_event_payload_types(generator: &mut SchemaGenerator) {
+    let _ = register_type::<StreamResetPayload>(generator);
+    let _ = register_type::<StreamResetReason>(generator);
+    let _ = register_type::<ProjectEventPayload>(generator);
+    let _ = register_type::<MembershipEventPayload>(generator);
+    let _ = register_type::<TokenEventPayload>(generator);
+    let _ = register_type::<TaskCreatedPayload>(generator);
+    let _ = register_type::<TaskUpdatedPayload>(generator);
+    let _ = register_type::<TaskStatusChangedPayload>(generator);
+    let _ = register_type::<RunCreatedPayload>(generator);
+    let _ = register_type::<RunStatusChangedPayload>(generator);
+    let _ = register_type::<RunEventPayload>(generator);
+    let _ = register_type::<ReviewDecisionPayload>(generator);
+    let _ = register_type::<WorkerEventPayload>(generator);
+    let _ = register_type::<ArtifactCreatedPayload>(generator);
+    let _ = register_type::<LoopUpdatedPayload>(generator);
+    let _ = register_type::<CaptureEventPayload>(generator);
+    let _ = register_type::<RoundCreatedPayload>(generator);
+    let _ = register_type::<DesignStudyEventPayload>(generator);
+    let _ = register_type::<DesignVariantReadyPayload>(generator);
+    let _ = register_type::<DesignDecisionEventPayload>(generator);
+    let _ = register_type::<KnowledgeProposedPayload>(generator);
+    let _ = register_type::<KnowledgeActivatedPayload>(generator);
+    let _ = register_type::<KnowledgeSupersededPayload>(generator);
+    let _ = register_type::<BudgetUpdatedPayload>(generator);
+    let _ = register_type::<BudgetExhaustedPayload>(generator);
+    let _ = register_type::<BudgetBoostExpiredPayload>(generator);
+    let _ = register_type::<AuditCreatedPayload>(generator);
+    let _ = register_type::<EventResource>(generator);
+    let _ = register_type::<EventEnvelope<serde_json::Value>>(generator);
+}
+
+fn register_worker_nested(generator: &mut SchemaGenerator) {
+    let _ = register_type::<CommandKind>(generator);
+    let _ = register_type::<CommandPayload>(generator);
+    let _ = register_type::<OpencodeCommandPayload>(generator);
+    let _ = register_type::<CommandCommandPayload>(generator);
+    let _ = register_type::<GitCommandPayload>(generator);
+    let _ = register_type::<DesignRenderCommandPayload>(generator);
+    let _ = register_type::<WorkerUpdateCommandPayload>(generator);
+    let _ = register_type::<PromptPayload>(generator);
+    let _ = register_type::<WorktreeSpec>(generator);
+    let _ = register_type::<OpencodeInvocation>(generator);
+    let _ = register_type::<CommandBudget>(generator);
+    let _ = register_type::<EvidenceRef>(generator);
+    let _ = register_type::<CommandResultPayload>(generator);
+    let _ = register_type::<OpencodeResult>(generator);
+    let _ = register_type::<CommandResult>(generator);
+    let _ = register_type::<GitResult>(generator);
+    let _ = register_type::<DesignRenderResult>(generator);
+    let _ = register_type::<WorkerUpdateResult>(generator);
+    let _ = register_type::<CommandError>(generator);
+    let _ = register_type::<WorkerArtifactRef>(generator);
+    let _ = register_type::<WorkerCapabilities>(generator);
+    let _ = register_type::<WorkerCapacity>(generator);
+    let _ = register_type::<ToolchainInfo>(generator);
+    let _ = register_type::<OpencodeCapability>(generator);
+    let _ = register_type::<WorkerRunEvent>(generator);
+    let _ = register_type::<WorkerRunEventType>(generator);
+    let _ = register_type::<ActiveLease>(generator);
+    let _ = register_type::<WorkerLoad>(generator);
+    let _ = register_type::<CommandOutputRef>(generator);
+    let _ = register_type::<GitConflictInfo>(generator);
+    let _ = register_type::<AdapterVersionInfo>(generator);
+    let _ = register_type::<TokenUsage>(generator);
+    let _ = register_type::<Metadata>(generator);
+    let _ = register_type::<RequestId>(generator);
+    let _ = register_type::<ApiErrorEnvelope>(generator);
+    let _ = register_type::<ApiErrorBody>(generator);
+    let _ = register_type::<ErrorDetails>(generator);
+    let _ = register_type::<ValidationIssue>(generator);
+    let _ = register_type::<ValidationLocation>(generator);
+}
+
+struct OpenApiSchemas {
+    generator: SchemaGenerator,
+}
+
+impl OpenApiSchemas {
+    fn new() -> Self {
+        let mut settings = SchemaSettings::draft2020_12();
+        settings.definitions_path = "/components/schemas".into();
+        settings.meta_schema = None;
+        Self {
+            generator: SchemaGenerator::new(settings),
+        }
+    }
+
+    fn reference<T: ?Sized + JsonSchema>(&mut self) -> Value {
+        register_type::<T>(&mut self.generator)
+    }
+
+    fn definitions(&mut self) -> Map<String, Value> {
+        take_definitions(&mut self.generator)
+    }
+}
+
+struct OpenApiDoc {
+    schemas: OpenApiSchemas,
+    paths: Map<String, Value>,
+}
+
+impl OpenApiDoc {
+    fn new() -> Self {
+        Self {
+            schemas: OpenApiSchemas::new(),
+            paths: Map::new(),
+        }
+    }
+
+    fn insert(&mut self, method: &str, path: &str, operation: Value) {
+        let entry = self
+            .paths
+            .entry(path.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(map) = entry.as_object_mut() {
+            map.insert(method.to_owned(), operation);
+        }
+    }
+
+    fn add_get<Resp: ?Sized + JsonSchema>(
+        &mut self,
+        path: &str,
+        operation_id: &str,
+        tag: &str,
+        summary: &str,
+        query_params: &[(&str, Value)],
+    ) {
+        let schema = self.schemas.reference::<Resp>();
+        let operation = build_operation(
+            path,
+            operation_id,
+            tag,
+            summary,
+            None,
+            None,
+            "200",
+            Some(("application/json", schema)),
+            query_params,
+        );
+        self.insert("get", path, operation);
+    }
+
+    fn add_delete<Resp: ?Sized + JsonSchema>(
+        &mut self,
+        path: &str,
+        operation_id: &str,
+        tag: &str,
+        summary: &str,
+    ) {
+        let schema = self.schemas.reference::<Resp>();
+        let operation = build_operation(
+            path,
+            operation_id,
+            tag,
+            summary,
+            None,
+            None,
+            "200",
+            Some(("application/json", schema)),
+            &[],
+        );
+        self.insert("delete", path, operation);
+    }
+
+    fn add_delete_no_content(&mut self, path: &str, operation_id: &str, tag: &str, summary: &str) {
+        let operation = build_operation(
+            path,
+            operation_id,
+            tag,
+            summary,
+            None,
+            None,
+            "204",
+            None,
+            &[],
+        );
+        self.insert("delete", path, operation);
+    }
+
+    fn add_post<Req: ?Sized + JsonSchema, Resp: ?Sized + JsonSchema>(
+        &mut self,
+        path: &str,
+        operation_id: &str,
+        tag: &str,
+        summary: &str,
+        success_status: &str,
+    ) {
+        let request = self.schemas.reference::<Req>();
+        let response = self.schemas.reference::<Resp>();
+        let operation = build_operation(
+            path,
+            operation_id,
+            tag,
+            summary,
+            Some(request),
+            None,
+            success_status,
+            Some(("application/json", response)),
+            &[],
+        );
+        self.insert("post", path, operation);
+    }
+
+    fn add_post_json_content<Req: ?Sized + JsonSchema, Resp: ?Sized + JsonSchema>(
+        &mut self,
+        path: &str,
+        operation_id: &str,
+        tag: &str,
+        summary: &str,
+        media_type: &str,
+        success_status: &str,
+    ) {
+        let request = self.schemas.reference::<Req>();
+        let response = self.schemas.reference::<Resp>();
+        let operation = build_operation(
+            path,
+            operation_id,
+            tag,
+            summary,
+            Some(request),
+            Some(media_type),
+            success_status,
+            Some(("application/json", response)),
+            &[],
+        );
+        self.insert("post", path, operation);
+    }
+
+    fn add_patch<Req: ?Sized + JsonSchema, Resp: ?Sized + JsonSchema>(
+        &mut self,
+        path: &str,
+        operation_id: &str,
+        tag: &str,
+        summary: &str,
+    ) {
+        let request = self.schemas.reference::<Req>();
+        let response = self.schemas.reference::<Resp>();
+        let operation = build_operation(
+            path,
+            operation_id,
+            tag,
+            summary,
+            Some(request),
+            None,
+            "200",
+            Some(("application/json", response)),
+            &[],
+        );
+        self.insert("patch", path, operation);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_operation(
+    path: &str,
+    operation_id: &str,
+    tag: &str,
+    summary: &str,
+    request: Option<Value>,
+    request_media_type: Option<&str>,
+    success_status: &str,
+    success_content: Option<(&str, Value)>,
+    query_params: &[(&str, Value)],
+) -> Value {
+    let mut parameters = Vec::new();
+    for segment in path.split('/') {
+        if let Some(name) = segment
+            .strip_prefix('{')
+            .and_then(|value| value.strip_suffix('}'))
+        {
+            parameters.push(json!({
+                "name": name,
+                "in": "path",
+                "required": true,
+                "schema": {"type": "string"}
+            }));
+        }
+    }
+    for (name, schema) in query_params {
+        parameters.push(json!({
+            "name": name,
+            "in": "query",
+            "required": false,
+            "schema": schema,
+        }));
+    }
+    let mut operation = json!({
+        "operationId": operation_id,
+        "tags": [tag],
+        "summary": summary,
+    });
+    if !parameters.is_empty()
+        && let Some(object) = operation.as_object_mut()
+    {
+        object.insert("parameters".to_owned(), Value::Array(parameters));
+    }
+    if let Some(request_schema) = request
+        && let Some(object) = operation.as_object_mut()
+    {
+        let media_type = request_media_type.unwrap_or("application/json");
+        object.insert(
+            "requestBody".to_owned(),
+            json!({
+                "required": true,
+                "content": {
+                    media_type: {
+                        "schema": request_schema,
+                    }
+                }
+            }),
+        );
+    }
+    let success_response = match success_content {
+        Some((media_type, schema)) => json!({
+            "description": "Success",
+            "content": {
+                media_type: {
+                    "schema": schema,
+                }
+            }
+        }),
+        None => json!({"description": "Success"}),
+    };
+    let mut responses = Map::new();
+    responses.insert(success_status.to_owned(), success_response);
+    responses.insert(
+        "default".to_owned(),
+        json!({"$ref": "#/components/responses/ApiError"}),
+    );
+    if let Some(object) = operation.as_object_mut() {
+        object.insert("responses".to_owned(), Value::Object(responses));
+    }
+    operation
+}
+
+fn pagination_params() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "limit",
+            json!({"type": "integer", "minimum": 1, "maximum": crate::common::MAX_PAGE_LIMIT, "default": crate::common::DEFAULT_PAGE_LIMIT}),
+        ),
+        ("cursor", json!({"type": "string"})),
+    ]
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_openapi_paths(doc: &mut OpenApiDoc) {
+    // Authentication.
+    doc.add_post::<LoginRequest, AuthSessionView>(
+        "/api/v1/auth/login",
+        "auth_login",
+        "auth",
+        "Log in with email and password",
+        "200",
+    );
+    doc.add_post::<LogoutRequest, LogoutResponse>(
+        "/api/v1/auth/logout",
+        "auth_logout",
+        "auth",
+        "Revoke the current session",
+        "200",
+    );
+    doc.add_get::<AuthSessionView>(
+        "/api/v1/auth/session",
+        "auth_session",
+        "auth",
+        "Current user, CSRF token and available projects",
+        &[],
+    );
+    doc.add_get::<AuthSessionView>(
+        "/api/v1/auth/me",
+        "auth_me",
+        "auth",
+        "Current principal and account",
+        &[],
+    );
+    doc.add_post::<ChangePasswordRequest, AuthSessionView>(
+        "/api/v1/auth/change-password",
+        "auth_change_password",
+        "auth",
+        "Change password and rotate the current session",
+        "200",
+    );
+    doc.add_post::<InviteAcceptRequest, InviteAcceptResponse>(
+        "/api/v1/auth/invite/accept",
+        "auth_invite_accept",
+        "auth",
+        "Accept a one-time invite and create an account",
+        "200",
+    );
+    doc.add_post::<ForgotPasswordRequest, AcceptedResponse>(
+        "/api/v1/auth/password/forgot",
+        "auth_password_forgot",
+        "auth",
+        "Request a password reset (enumeration-safe generic 202)",
+        "202",
+    );
+    doc.add_post::<PasswordResetRequest, PasswordResetCompleteResponse>(
+        "/api/v1/auth/password/reset",
+        "auth_password_reset",
+        "auth",
+        "Consume a one-time password reset token",
+        "200",
+    );
+
+    // Accounts.
+    doc.add_get::<AccountPage>(
+        "/api/v1/accounts",
+        "accounts_list",
+        "accounts",
+        "List accounts",
+        &pagination_params(),
+    );
+    doc.add_post::<CreateAccountRequest, AccountView>(
+        "/api/v1/accounts",
+        "accounts_create",
+        "accounts",
+        "Create an active account",
+        "200",
+    );
+    doc.add_get::<AccountView>(
+        "/api/v1/accounts/{account_id}",
+        "accounts_get",
+        "accounts",
+        "Get an account",
+        &[],
+    );
+    doc.add_patch::<UpdateAccountRequest, AccountView>(
+        "/api/v1/accounts/{account_id}",
+        "accounts_update",
+        "accounts",
+        "Update an account",
+    );
+    doc.add_post::<PasswordResetCreateRequest, PasswordResetCreatedResponse>(
+        "/api/v1/accounts/{account_id}/password-reset",
+        "accounts_create_password_reset",
+        "accounts",
+        "Issue a one-time password reset token",
+        "200",
+    );
+
+    // Invites.
+    doc.add_post::<InviteCreateRequest, InviteCreatedResponse>(
+        "/api/v1/invites",
+        "invites_create",
+        "invites",
+        "Create an invite and return its one-time token",
+        "200",
+    );
+    doc.add_get::<InvitePage>(
+        "/api/v1/invites",
+        "invites_list",
+        "invites",
+        "List invites",
+        &pagination_params(),
+    );
+    doc.add_delete::<InviteView>(
+        "/api/v1/invites/{invite_id}",
+        "invites_revoke",
+        "invites",
+        "Revoke a pending invite",
+    );
+
+    // Projects and memberships.
+    doc.add_get::<ProjectPage>(
+        "/api/v1/projects",
+        "projects_list",
+        "projects",
+        "List visible projects",
+        &pagination_params(),
+    );
+    doc.add_post::<CreateProjectRequest, ProjectView>(
+        "/api/v1/projects",
+        "projects_create",
+        "projects",
+        "Create a project",
+        "200",
+    );
+    doc.add_get::<ProjectView>(
+        "/api/v1/projects/{project_id}",
+        "projects_get",
+        "projects",
+        "Get a project",
+        &[],
+    );
+    doc.add_patch::<UpdateProjectRequest, ProjectView>(
+        "/api/v1/projects/{project_id}",
+        "projects_update",
+        "projects",
+        "Update project settings",
+    );
+    doc.add_post::<ArchiveProjectRequest, ProjectView>(
+        "/api/v1/projects/{project_id}/archive",
+        "projects_archive",
+        "projects",
+        "Archive a project (soft archive)",
+        "200",
+    );
+    doc.add_get::<MembershipPage>(
+        "/api/v1/projects/{project_id}/memberships",
+        "memberships_list",
+        "projects",
+        "List project memberships",
+        &pagination_params(),
+    );
+    doc.add_post::<AddMembershipRequest, MembershipView>(
+        "/api/v1/projects/{project_id}/memberships",
+        "memberships_add",
+        "projects",
+        "Add a project membership",
+        "200",
+    );
+    doc.add_patch::<UpdateMembershipRequest, MembershipView>(
+        "/api/v1/projects/{project_id}/memberships/{account_id}",
+        "memberships_update",
+        "projects",
+        "Change a project membership role",
+    );
+    doc.add_delete_no_content(
+        "/api/v1/projects/{project_id}/memberships/{account_id}",
+        "memberships_remove",
+        "projects",
+        "Remove a project membership",
+    );
+
+    // Roles and agents.
+    doc.add_get::<RolePage>(
+        "/api/v1/projects/{project_id}/roles",
+        "roles_list",
+        "projects",
+        "List project roles",
+        &pagination_params(),
+    );
+    doc.add_post::<CreateRoleRequest, RoleView>(
+        "/api/v1/projects/{project_id}/roles",
+        "roles_create",
+        "projects",
+        "Create a project role definition",
+        "200",
+    );
+    doc.add_patch::<UpdateRoleRequest, RoleView>(
+        "/api/v1/projects/{project_id}/roles/{role_id}",
+        "roles_update",
+        "projects",
+        "Update a project role definition",
+    );
+    doc.add_get::<AgentInstancePage>(
+        "/api/v1/projects/{project_id}/agents",
+        "agents_list",
+        "projects",
+        "List project agent instances",
+        &pagination_params(),
+    );
+    doc.add_post::<CreateAgentRequest, AgentInstanceView>(
+        "/api/v1/projects/{project_id}/agents",
+        "agents_create",
+        "projects",
+        "Create a project agent instance",
+        "200",
+    );
+    doc.add_patch::<UpdateAgentRequest, AgentInstanceView>(
+        "/api/v1/projects/{project_id}/agents/{agent_id}",
+        "agents_update",
+        "projects",
+        "Update/disable a project agent instance",
+    );
+
+    // Tokens.
+    doc.add_get::<PatPage>(
+        "/api/v1/tokens",
+        "tokens_list",
+        "tokens",
+        "List personal access tokens",
+        &pagination_params(),
+    );
+    doc.add_post::<CreateTokenRequest, PatCreateResponse>(
+        "/api/v1/tokens",
+        "tokens_create",
+        "tokens",
+        "Create a personal access token (plaintext shown once)",
+        "200",
+    );
+    doc.add_post::<RotateTokenRequest, PatCreateResponse>(
+        "/api/v1/tokens/{token_id}/rotate",
+        "tokens_rotate",
+        "tokens",
+        "Rotate a personal access token (plaintext shown once)",
+        "200",
+    );
+    doc.add_delete::<PatRevokeResponse>(
+        "/api/v1/tokens/{token_id}",
+        "tokens_revoke",
+        "tokens",
+        "Revoke a personal access token",
+    );
+    doc.add_get::<AgentTokenPage>(
+        "/api/v1/agent-tokens",
+        "agent_tokens_list",
+        "tokens",
+        "List agent tokens",
+        &pagination_params(),
+    );
+    doc.add_post::<CreateAgentTokenRequest, AgentTokenCreateResponse>(
+        "/api/v1/agent-tokens",
+        "agent_tokens_create",
+        "tokens",
+        "Create an agent token (plaintext shown once)",
+        "200",
+    );
+    doc.add_post::<RotateTokenRequest, AgentTokenCreateResponse>(
+        "/api/v1/agent-tokens/{token_id}/rotate",
+        "agent_tokens_rotate",
+        "tokens",
+        "Rotate an agent token (plaintext shown once)",
+        "200",
+    );
+    doc.add_delete::<AgentTokenRevokeResponse>(
+        "/api/v1/agent-tokens/{token_id}",
+        "agent_tokens_revoke",
+        "tokens",
+        "Revoke an agent token",
+    );
+
+    // Audit.
+    doc.add_get::<AuditEventPage>(
+        "/api/v1/audit-events",
+        "audit_events_list",
+        "audit",
+        "List redacted audit events (owner/admin)",
+        &pagination_params(),
+    );
+
+    // Tasks.
+    doc.add_get::<TaskPage>(
+        "/api/v1/projects/{project_id}/tasks",
+        "tasks_list",
+        "tasks",
+        "List project tasks",
+        &pagination_params(),
+    );
+    doc.add_post::<CreateTaskRequest, TaskView>(
+        "/api/v1/projects/{project_id}/tasks",
+        "tasks_create",
+        "tasks",
+        "Create a task",
+        "200",
+    );
+    doc.add_get::<TaskView>(
+        "/api/v1/tasks/{task_id}",
+        "tasks_get",
+        "tasks",
+        "Get a task",
+        &[],
+    );
+    doc.add_patch::<UpdateTaskRequest, TaskView>(
+        "/api/v1/tasks/{task_id}",
+        "tasks_update",
+        "tasks",
+        "Update a task",
+    );
+    doc.add_post::<TaskQueueRequest, TaskQueueResponse>(
+        "/api/v1/tasks/{task_id}/queue",
+        "tasks_queue",
+        "tasks",
+        "Queue a Backlog task for execution",
+        "200",
+    );
+    doc.add_post::<TaskCancelRequest, TaskCancelResponse>(
+        "/api/v1/tasks/{task_id}/cancel",
+        "tasks_cancel",
+        "tasks",
+        "Cancel a task and its active commands",
+        "200",
+    );
+    doc.add_get::<crate::runs::RunPage>(
+        "/api/v1/tasks/{task_id}/runs",
+        "tasks_runs_list",
+        "runs",
+        "List runs for a task",
+        &pagination_params(),
+    );
+
+    // Runs and review.
+    doc.add_get::<RunDetailView>(
+        "/api/v1/runs/{run_id}",
+        "runs_get",
+        "runs",
+        "Get run detail and evidence",
+        &[],
+    );
+    doc.add_get::<crate::runs::RunEventPage>(
+        "/api/v1/runs/{run_id}/events",
+        "runs_events_list",
+        "runs",
+        "List run evidence events",
+        &pagination_params(),
+    );
+    doc.add_post::<ReviewSubmitRequest, ReviewSubmitResponse>(
+        "/api/v1/runs/{run_id}/review",
+        "runs_review_submit",
+        "review",
+        "Submit a human review decision",
+        "200",
+    );
+    doc.add_post::<RunCancelRequest, RunCancelResponse>(
+        "/api/v1/runs/{run_id}/cancel",
+        "runs_cancel",
+        "runs",
+        "Cancel a run",
+        "200",
+    );
+    doc.add_post_json_content::<CreateDesignStudyRequest, DesignStudyView>(
+        "/api/v1/projects/{project_id}/design-studies",
+        "design_studies_create",
+        "design",
+        "Create a Design Studio study (human-only workflow)",
+        "application/json",
+        "200",
+    );
+
+    // Artifacts, loop, events, health.
+    let artifact_ref = doc.schemas.reference::<ArtifactView>();
+    let multipart_operation = build_operation(
+        "/api/v1/runs/{run_id}/artifacts",
+        "runs_artifacts_upload",
+        "artifacts",
+        "Upload a bounded artifact for a run",
+        None,
+        None,
+        "200",
+        Some(("application/json", artifact_ref)),
+        &[],
+    );
+    let mut multipart_operation = multipart_operation;
+    if let Some(object) = multipart_operation.as_object_mut() {
+        object.insert(
+            "requestBody".to_owned(),
+            json!({
+                "required": true,
+                "content": {
+                    "multipart/form-data": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["file"],
+                            "properties": {
+                                "file": {"type": "string", "format": "binary"},
+                                "kind": {"type": "string"}
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+    }
+    doc.insert(
+        "post",
+        "/api/v1/runs/{run_id}/artifacts",
+        multipart_operation,
+    );
+
+    let download_operation = build_operation(
+        "/api/v1/artifacts/{artifact_id}",
+        "artifacts_download",
+        "artifacts",
+        "Download artifact content with access checks",
+        None,
+        None,
+        "200",
+        Some((
+            "application/octet-stream",
+            json!({"type": "string", "format": "binary"}),
+        )),
+        &[],
+    );
+    doc.insert("get", "/api/v1/artifacts/{artifact_id}", download_operation);
+
+    doc.add_get::<ProjectLoopView>(
+        "/api/v1/projects/{project_id}/loop",
+        "loop_get",
+        "loop",
+        "Get project loop state and counts",
+        &[],
+    );
+    doc.add_post::<LoopActionRequest, ProjectLoopView>(
+        "/api/v1/projects/{project_id}/loop/pause",
+        "loop_pause",
+        "loop",
+        "Pause claim eligibility for a project loop",
+        "200",
+    );
+    doc.add_post::<LoopActionRequest, ProjectLoopView>(
+        "/api/v1/projects/{project_id}/loop/resume",
+        "loop_resume",
+        "loop",
+        "Resume claim eligibility for a project loop",
+        "200",
+    );
+    doc.add_post::<LoopActionRequest, ProjectLoopView>(
+        "/api/v1/projects/{project_id}/loop/drain",
+        "loop_drain",
+        "loop",
+        "Drain a project loop",
+        "200",
+    );
+
+    let sse_operation = build_operation(
+        "/api/v1/events",
+        "events_stream",
+        "events",
+        "Realtime SSE event stream (Last-Event-ID resume, stream.reset on gap)",
+        None,
+        None,
+        "200",
+        Some(("text/event-stream", json!({"type": "string"}))),
+        &[],
+    );
+    doc.insert("get", "/api/v1/events", sse_operation);
+
+    doc.add_get::<HealthLiveResponse>(
+        "/health/live",
+        "health_live",
+        "health",
+        "Liveness probe",
+        &[],
+    );
+    doc.add_get::<HealthReadyResponse>(
+        "/health/ready",
+        "health_ready",
+        "health",
+        "Readiness probe",
+        &[],
+    );
+
+    // Worker protocol routes.
+    doc.add_post::<RegisterRequest, RegisterResponse>(
+        "/api/v1/worker/register",
+        "worker_register",
+        "worker",
+        "Register or idempotently re-register a worker",
+        "200",
+    );
+    doc.add_post::<HeartbeatRequest, HeartbeatResponse>(
+        "/api/v1/worker/heartbeat",
+        "worker_heartbeat",
+        "worker",
+        "Report worker heartbeat and receive desired state/cancellations",
+        "200",
+    );
+    doc.add_post::<ClaimRequest, ClaimResponse>(
+        "/api/v1/worker/claim",
+        "worker_claim",
+        "worker",
+        "Claim one queued command (200) or none (204)",
+        "200",
+    );
+    doc.add_post::<LeaseExtendRequest, LeaseExtendResponse>(
+        "/api/v1/worker/leases/{lease_id}/extend",
+        "worker_lease_extend",
+        "worker",
+        "Extend a lease before half its TTL elapses",
+        "200",
+    );
+    doc.add_post::<LeaseExtendRequest, LeaseExtendResponse>(
+        "/api/v1/worker/leases/{lease_id}/heartbeat",
+        "worker_lease_heartbeat",
+        "worker",
+        "Lease heartbeat alias for the same extend request",
+        "200",
+    );
+    doc.add_post::<WorkerEventBatchRequest, WorkerEventBatchResponse>(
+        "/api/v1/worker/commands/{command_id}/events",
+        "worker_command_events",
+        "worker",
+        "Submit an idempotent ordered run-event batch",
+        "200",
+    );
+    doc.add_post::<CommandResultRequest, CommandResultResponse>(
+        "/api/v1/worker/commands/{command_id}/result",
+        "worker_command_result",
+        "worker",
+        "Submit an idempotent terminal command result",
+        "200",
+    );
+    doc.add_get::<WorkerPage>(
+        "/api/v1/workers",
+        "workers_list",
+        "worker",
+        "List registered workers",
+        &pagination_params(),
+    );
+    doc.add_get::<WorkerView>(
+        "/api/v1/workers/{worker_id}",
+        "workers_get",
+        "worker",
+        "Get a registered worker",
+        &[],
+    );
+}

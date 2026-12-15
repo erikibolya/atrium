@@ -1,0 +1,815 @@
+//! Worker protocol v1 registration, command, result, event-batch and lease-loss tests.
+
+#![allow(clippy::too_many_lines)]
+
+mod common;
+
+use atrium_contracts::Validate;
+use atrium_contracts::common::TokenUsage;
+use atrium_contracts::domain::ProtocolFailureClass;
+use atrium_contracts::errors::{ApiErrorEnvelope, ErrorCode};
+use atrium_contracts::renderer::{
+    RenderLimits, RenderVariantRequest, RendererRegistration, Viewport,
+};
+use atrium_contracts::worker::*;
+use common::*;
+use serde_json::{Value, json};
+
+fn roundtrip<T>(value: &T)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let json = serde_json::to_value(value).unwrap();
+    let parsed: T = serde_json::from_value(json).unwrap();
+    assert_eq!(&parsed, value);
+}
+
+fn sample_capabilities() -> WorkerCapabilities {
+    WorkerCapabilities {
+        command_kinds: CommandKind::ALL.to_vec(),
+        sandboxes: vec![
+            SandboxMode::Bubblewrap,
+            SandboxMode::Docker,
+            SandboxMode::Process,
+        ],
+        toolchains: vec![ToolchainInfo {
+            name: "node".to_owned(),
+            version: "22.11.0".to_owned(),
+            path_class: ToolchainPathClass::ProjectLocal,
+        }],
+        renderers: vec![RendererRegistration {
+            name: atrium_contracts::renderer::RendererAdapter::StaticHtml,
+            adapter_version: "0.1.0".to_owned(),
+            protocol_versions: vec![1],
+        }],
+        opencode: OpencodeCapability {
+            version: "0.15.2".to_owned(),
+        },
+        git: None,
+        shell: None,
+    }
+}
+
+fn sample_prompt() -> PromptPayload {
+    let text = "Fixture prompt.";
+    PromptPayload {
+        text: text.to_owned(),
+        sha256: hash(HASH),
+        bytes: 15,
+    }
+}
+
+fn sample_worktree() -> WorktreeSpec {
+    WorktreeSpec {
+        worktree_key: "project-1/task-1/run-1".to_owned(),
+        branch: format!("atrium/task-{TASK_ID}"),
+        base_ref: "dev".to_owned(),
+    }
+}
+
+fn sample_opencode_payload() -> OpencodeCommandPayload {
+    OpencodeCommandPayload {
+        role: "programmer".to_owned(),
+        prompt: sample_prompt(),
+        worktree: sample_worktree(),
+        opencode: OpencodeInvocation {
+            agent: "builder".to_owned(),
+            model: Some("fixture-model".to_owned()),
+            session_id: None,
+        },
+        evidence_refs: vec![EvidenceRef {
+            kind: EvidenceKind::Knowledge,
+            id: "project-guidelines".to_owned(),
+            artifact_id: None,
+            citation: Some("[K1]".to_owned()),
+            title: None,
+        }],
+        budget: CommandBudget {
+            timeout_ms: 600_000,
+            max_cost_micros: Some(1_000_000),
+            max_tokens: None,
+        },
+        allowed_tools: vec!["read".to_owned(), "edit".to_owned()],
+    }
+}
+
+fn sample_envelope(payload: CommandPayload, kind: CommandKind) -> CommandEnvelope {
+    CommandEnvelope {
+        protocol_version: WORKER_PROTOCOL_VERSION,
+        command_id: id(COMMAND_ID),
+        idempotency_key: format!("cmd:{COMMAND_ID}:attempt:1"),
+        attempt: 1,
+        kind,
+        lease_id: id(LEASE_ID),
+        lease_token: "TEST_lease_token_fixture".to_owned(),
+        project_id: id(PROJECT_ID),
+        task_id: Some(id(TASK_ID)),
+        run_id: Some(id(RUN_ID)),
+        issued_at: ts(ISSUED_AT),
+        expires_at: ts(EXPIRES_AT),
+        payload,
+    }
+}
+
+#[test]
+fn worker_registration_fixture_and_validation() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/worker_register_request.json")).unwrap();
+    let request: RegisterRequest = serde_json::from_value(fixture.clone()).unwrap();
+    assert_eq!(request.protocol_version, 1);
+    assert!(request.worker_id.is_none());
+    assert_eq!(request.name, "wsl-worker-1");
+    assert_eq!(request.capabilities.command_kinds, CommandKind::ALL);
+    assert_eq!(request.capacity.slots, 2);
+    assert!(request.validate().is_ok());
+    assert_eq!(serde_json::to_value(&request).unwrap(), fixture);
+    roundtrip(&request);
+
+    let mut wrong_protocol = request.clone();
+    wrong_protocol.protocol_version = 2;
+    let issues = wrong_protocol.validate().unwrap_err();
+    assert_eq!(issues[0].path, "/protocol_version");
+
+    let mut duplicate_kind = request.clone();
+    duplicate_kind
+        .capabilities
+        .command_kinds
+        .push(CommandKind::Opencode);
+    assert!(
+        duplicate_kind
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/capabilities/command_kinds/5")
+    );
+
+    let mut zero_slots = request.clone();
+    zero_slots.capacity.slots = 0;
+    assert!(
+        zero_slots
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/capacity/slots")
+    );
+
+    let mut extra = fixture.clone();
+    extra["unknown_field"] = json!(true);
+    assert!(serde_json::from_value::<RegisterRequest>(extra).is_err());
+
+    let response = RegisterResponse {
+        worker_id: id(WORKER_ID),
+        protocol_version: 1,
+        server_time: ts(CREATED_AT),
+        heartbeat_interval_ms: 15_000,
+        lease_ttl_ms: 120_000,
+        claim_wait_max_ms: 25_000,
+        desired_state: WorkerDesiredState::Run,
+        stale_build: false,
+    };
+    roundtrip(&response);
+    assert_eq!(
+        serde_json::to_value(WorkerDesiredState::Drain).unwrap(),
+        "drain"
+    );
+}
+
+#[test]
+fn heartbeat_claim_lease_and_worker_view_dtos() {
+    let heartbeat = HeartbeatRequest {
+        worker_id: id(WORKER_ID),
+        status: WorkerRuntimeStatus::Busy,
+        active_leases: vec![ActiveLease {
+            command_id: id(COMMAND_ID),
+            lease_id: id(LEASE_ID),
+            progress: 0.4,
+            started_at: ts(CREATED_AT),
+        }],
+        load: WorkerLoad {
+            used_slots: 1,
+            capacity_slots: 2,
+        },
+        version: "0.1.0".to_owned(),
+        build_commit: "9f2c1ab".to_owned(),
+        capabilities_digest: "sha256:fixture".to_owned(),
+        capabilities: None,
+    };
+    assert!(heartbeat.validate().is_ok());
+    roundtrip(&heartbeat);
+
+    let mut bad_heartbeat = heartbeat.clone();
+    bad_heartbeat.active_leases[0].progress = 1.5;
+    bad_heartbeat.load = WorkerLoad {
+        used_slots: 3,
+        capacity_slots: 2,
+    };
+    let issues = bad_heartbeat.validate().unwrap_err();
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.path == "/active_leases/0/progress")
+    );
+    assert!(issues.iter().any(|issue| issue.path == "/load/used_slots"));
+    let mut extra_heartbeat = serde_json::to_value(&heartbeat).unwrap();
+    extra_heartbeat["extra"] = json!(1);
+    assert!(serde_json::from_value::<HeartbeatRequest>(extra_heartbeat).is_err());
+
+    let response = HeartbeatResponse {
+        server_time: ts(CREATED_AT),
+        desired_state: WorkerDesiredState::Update,
+        lease_ttl_ms: 120_000,
+        cancel_requested: vec![id(COMMAND_ID)],
+        protocol_version: 1,
+        stale_build: true,
+    };
+    roundtrip(&response);
+
+    let claim = ClaimRequest {
+        worker_id: id(WORKER_ID),
+        available_slots: 1,
+        supported_kinds: vec![CommandKind::Opencode, CommandKind::Git],
+        wait_ms: 25_000,
+    };
+    assert!(claim.validate().is_ok());
+    roundtrip(&claim);
+    assert!(
+        ClaimRequest {
+            worker_id: id(WORKER_ID),
+            available_slots: 0,
+            supported_kinds: Vec::new(),
+            wait_ms: 600_001,
+        }
+        .validate()
+        .is_err()
+    );
+
+    let extend = LeaseExtendRequest {
+        worker_id: id(WORKER_ID),
+        lease_token: "TEST_lease_token_fixture".to_owned(),
+        extend_ms: 60_000,
+    };
+    assert!(extend.validate().is_ok());
+    roundtrip(&extend);
+    assert!(
+        LeaseExtendRequest {
+            worker_id: id(WORKER_ID),
+            lease_token: String::new(),
+            extend_ms: 0,
+        }
+        .validate()
+        .is_err()
+    );
+    roundtrip(&LeaseExtendResponse {
+        lease_id: id(LEASE_ID),
+        expires_at: ts(EXPIRES_AT),
+    });
+
+    let view = WorkerView {
+        id: id(WORKER_ID),
+        worker_key: Some("wsl-worker-1-fixture".to_owned()),
+        name: "wsl-worker-1".to_owned(),
+        version: "0.1.0".to_owned(),
+        build_commit: "9f2c1ab".to_owned(),
+        opencode_version: Some("0.15.2".to_owned()),
+        os: Some("linux".to_owned()),
+        arch: Some("x86_64".to_owned()),
+        protocol_version: 1,
+        capabilities: sample_capabilities(),
+        capacity_slots: 2,
+        status: WorkerViewStatus::Online,
+        stale_build: false,
+        last_heartbeat_at: Some(ts(UPDATED_AT)),
+        registered_at: ts(CREATED_AT),
+        updated_at: ts(UPDATED_AT),
+        revoked_at: None,
+    };
+    roundtrip(&view);
+}
+
+#[test]
+fn command_envelope_opencode_golden_fixture() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/worker_command_opencode.json")).unwrap();
+    let envelope: CommandEnvelope = serde_json::from_value(fixture.clone()).unwrap();
+    assert_eq!(envelope.kind, CommandKind::Opencode);
+    assert_eq!(envelope.kind.as_str(), "opencode");
+    assert_eq!(envelope.attempt, 1);
+    assert_eq!(envelope.lease_id.to_string(), LEASE_ID);
+    assert!(envelope.validate().is_ok());
+    assert_eq!(serde_json::to_value(&envelope).unwrap(), fixture);
+
+    let payload_json = &fixture["payload"];
+    assert!(
+        payload_json.get("run_id").is_none(),
+        "envelope fields are not duplicated"
+    );
+    assert_eq!(payload_json["prompt"]["bytes"], 15);
+
+    let mut extra = fixture.clone();
+    extra["payload"]["extra"] = json!(true);
+    assert!(serde_json::from_value::<CommandEnvelope>(extra).is_err());
+
+    let mut extra_envelope = fixture;
+    extra_envelope["unknown"] = json!(true);
+    assert!(serde_json::from_value::<CommandEnvelope>(extra_envelope).is_err());
+}
+
+#[test]
+fn command_envelope_all_kinds_roundtrip_and_strictness() {
+    let opencode = sample_envelope(
+        CommandPayload::Opencode(sample_opencode_payload()),
+        CommandKind::Opencode,
+    );
+    assert!(opencode.validate().is_ok());
+    roundtrip(&opencode);
+
+    let command = sample_envelope(
+        CommandPayload::Command(CommandCommandPayload {
+            argv: vec!["cargo".to_owned(), "test".to_owned()],
+            cwd: ".".to_owned(),
+            timeout_ms: 120_000,
+            max_output_bytes: 1_048_576,
+            env: [("RUST_LOG".to_owned(), "info".to_owned())]
+                .into_iter()
+                .collect(),
+            sandbox_profile: "bubblewrap".to_owned(),
+        }),
+        CommandKind::Command,
+    );
+    assert!(command.validate().is_ok());
+    roundtrip(&command);
+    assert_eq!(
+        serde_json::to_value(CommandKind::Command).unwrap(),
+        "command"
+    );
+
+    let git = sample_envelope(
+        CommandPayload::Git(GitCommandPayload {
+            action: GitAction::WorktreeEnsure,
+            repo_url: "https://example.test/repo.git".to_owned(),
+            worktree_key: "project-1/task-1/run-1".to_owned(),
+            branch: format!("atrium/task-{TASK_ID}"),
+            base_ref: "dev".to_owned(),
+            commit_message: None,
+            expected_head: Some("9f2c1ab".to_owned()),
+        }),
+        CommandKind::Git,
+    );
+    assert!(git.validate().is_ok());
+    roundtrip(&git);
+    assert_eq!(serde_json::to_value(CommandKind::Git).unwrap(), "git");
+
+    let design_render = sample_envelope(
+        CommandPayload::DesignRender(DesignRenderCommandPayload {
+            adapter: atrium_contracts::renderer::RendererAdapter::StaticHtml,
+            source_commit: Some("9f2c1ab".to_owned()),
+            source_ref: None,
+            adapter_config: serde_json::Map::new(),
+            variants: vec![RenderVariantRequest {
+                id: "desktop".to_owned(),
+                name: "Desktop".to_owned(),
+                viewport: Viewport {
+                    width: 1440,
+                    height: 900,
+                    device_scale_factor: 1.0,
+                },
+                route: Some("/".to_owned()),
+                theme: None,
+            }],
+            limits: RenderLimits::default(),
+            output_prefix: "out/design".to_owned(),
+        }),
+        CommandKind::DesignRender,
+    );
+    assert!(design_render.validate().is_ok());
+    roundtrip(&design_render);
+    assert_eq!(
+        serde_json::to_value(CommandKind::DesignRender).unwrap(),
+        "design.render"
+    );
+    assert_eq!(
+        serde_json::to_value(design_render.payload)
+            .unwrap()
+            .get("adapter"),
+        Some(&json!("static-html"))
+    );
+
+    let update = sample_envelope(
+        CommandPayload::WorkerUpdate(WorkerUpdateCommandPayload {
+            target_version: "0.2.0".to_owned(),
+            expected_commit: "abcdef1234567890".to_owned(),
+            artifact_url: "https://example.test/updates/0.2.0.tar.gz".to_owned(),
+            sha256: hash(HASH),
+            signature: "TEST_signature_fixture".to_owned(),
+            restart_policy: WorkerRestartPolicy::DrainThenRestart,
+            drain_timeout_ms: 60_000,
+        }),
+        CommandKind::WorkerUpdate,
+    );
+    assert!(update.validate().is_ok());
+    roundtrip(&update);
+    assert_eq!(
+        serde_json::to_value(CommandKind::WorkerUpdate).unwrap(),
+        "worker.update"
+    );
+
+    let mismatch = CommandEnvelope {
+        kind: CommandKind::Git,
+        ..opencode
+    };
+    let issues = mismatch.validate().unwrap_err();
+    assert!(issues.iter().any(|issue| issue.path == "/payload"));
+}
+
+#[test]
+fn command_payload_validation_blocks_secrets_and_traversal() {
+    let bad_command = CommandCommandPayload {
+        argv: vec!["sh".to_owned(), "-c".to_owned(), "echo".to_owned()],
+        cwd: "../outside".to_owned(),
+        timeout_ms: 0,
+        max_output_bytes: 0,
+        env: [
+            ("ATRIUM_TOKEN".to_owned(), "TEST_should_not_pass".to_owned()),
+            ("DATABASE_URL".to_owned(), "TEST_should_not_pass".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        sandbox_profile: String::new(),
+    };
+    let issues = bad_command.validate().unwrap_err();
+    let paths: Vec<&str> = issues.iter().map(|issue| issue.path.as_str()).collect();
+    assert!(paths.contains(&"/cwd"));
+    assert!(paths.contains(&"/timeout_ms"));
+    assert!(paths.contains(&"/max_output_bytes"));
+    assert!(paths.contains(&"/sandbox_profile"));
+    assert!(paths.iter().any(|path| path.ends_with("/ATRIUM_TOKEN")));
+    assert!(paths.iter().any(|path| path.ends_with("/DATABASE_URL")));
+
+    let bad_git = GitCommandPayload {
+        action: GitAction::Commit,
+        repo_url: String::new(),
+        worktree_key: String::new(),
+        branch: "main..bad".to_owned(),
+        base_ref: String::new(),
+        commit_message: None,
+        expected_head: None,
+    };
+    assert!(
+        bad_git
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/branch")
+    );
+
+    let bad_render = DesignRenderCommandPayload {
+        adapter: atrium_contracts::renderer::RendererAdapter::PlaywrightWeb,
+        source_commit: None,
+        source_ref: None,
+        adapter_config: serde_json::Map::new(),
+        variants: vec![RenderVariantRequest {
+            id: "bad id".to_owned(),
+            name: String::new(),
+            viewport: Viewport {
+                width: 100,
+                height: 900,
+                device_scale_factor: 9.0,
+            },
+            route: Some("no-slash".to_owned()),
+            theme: None,
+        }],
+        limits: RenderLimits {
+            max_artifacts: 0,
+            ..RenderLimits::default()
+        },
+        output_prefix: "../escape".to_owned(),
+    };
+    let issues = bad_render.validate().unwrap_err();
+    let paths: Vec<&str> = issues.iter().map(|issue| issue.path.as_str()).collect();
+    assert!(paths.contains(&"/source_commit"));
+    assert!(paths.contains(&"/variants/0/id"));
+    assert!(paths.contains(&"/variants/0/viewport/width"));
+    assert!(paths.contains(&"/variants/0/viewport/device_scale_factor"));
+    assert!(paths.contains(&"/limits/max_artifacts"));
+    assert!(paths.contains(&"/output_prefix"));
+
+    let bad_update = WorkerUpdateCommandPayload {
+        target_version: String::new(),
+        expected_commit: String::new(),
+        artifact_url: "http://insecure.example.test/update".to_owned(),
+        sha256: hash(HASH),
+        signature: String::new(),
+        restart_policy: WorkerRestartPolicy::DrainThenRestart,
+        drain_timeout_ms: 0,
+    };
+    let paths: Vec<String> = bad_update
+        .validate()
+        .unwrap_err()
+        .into_iter()
+        .map(|issue| issue.path)
+        .collect();
+    assert!(paths.contains(&"/target_version".to_owned()));
+    assert!(paths.contains(&"/artifact_url".to_owned()));
+    assert!(paths.contains(&"/signature".to_owned()));
+    assert!(paths.contains(&"/drain_timeout_ms".to_owned()));
+}
+
+fn sample_result_request(result: CommandResultPayload) -> CommandResultRequest {
+    CommandResultRequest {
+        worker_id: id(WORKER_ID),
+        lease_id: id(LEASE_ID),
+        lease_token: "TEST_lease_token_fixture".to_owned(),
+        idempotency_key: format!("cmd:{COMMAND_ID}:attempt:1"),
+        status: CommandResultStatus::Succeeded,
+        started_at: ts(ISSUED_AT),
+        finished_at: ts(EXPIRES_AT),
+        result: Some(result),
+        usage: Some(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cost_micros: 2500,
+        }),
+        artifacts: vec![WorkerArtifactRef {
+            kind: "screenshot".to_owned(),
+            path: "artifacts/proof.png".to_owned(),
+            sha256: hash(HASH),
+            size_bytes: 1234,
+            mime: "image/png".to_owned(),
+        }],
+        error: None,
+    }
+}
+
+#[test]
+fn command_result_protocol_roundtrip_and_validation() {
+    let opencode = sample_result_request(CommandResultPayload::Opencode(OpencodeResult {
+        session_id: Some("session-fixture".to_owned()),
+        summary: "Completed fixture task".to_owned(),
+        changed_files: vec!["src/lib.rs".to_owned()],
+        commit_sha: Some("abcdef1".to_owned()),
+        usage: TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cost_micros: 2500,
+        },
+        artifacts: Vec::new(),
+    }));
+    assert!(opencode.validate().is_ok());
+    roundtrip(&opencode);
+    assert!(
+        serde_json::to_value(&opencode).unwrap()["result"]
+            .get("exit_code")
+            .is_none()
+    );
+
+    let command = sample_result_request(CommandResultPayload::Command(CommandResult {
+        exit_code: 0,
+        stdout_ref: Some(CommandOutputRef {
+            artifact_id: None,
+            sha256: None,
+            inline: Some("ok".to_owned()),
+            bytes: 2,
+            truncated: false,
+        }),
+        stderr_ref: None,
+        duration_ms: 12,
+        timed_out: false,
+    }));
+    assert!(command.validate().is_ok());
+    roundtrip(&command);
+
+    let git = sample_result_request(CommandResultPayload::Git(GitResult {
+        branch: format!("atrium/task-{TASK_ID}"),
+        head_sha: "abcdef1".to_owned(),
+        commit_sha: Some("abcdef1".to_owned()),
+        changed_files: Some(vec!["src/lib.rs".to_owned()]),
+        diff_stat: Some("1 file changed".to_owned()),
+        conflict: None,
+    }));
+    assert!(git.validate().is_ok());
+    roundtrip(&git);
+
+    let manifest_fixture: Value =
+        serde_json::from_str(include_str!("fixtures/render_manifest.json")).unwrap();
+    let manifest: atrium_contracts::renderer::RenderManifest =
+        serde_json::from_value(manifest_fixture).unwrap();
+    let design_render =
+        sample_result_request(CommandResultPayload::DesignRender(DesignRenderResult {
+            manifest,
+            artifacts: vec![WorkerArtifactRef {
+                kind: "preview_html".to_owned(),
+                path: "variants/desktop/index.html".to_owned(),
+                sha256: hash(HASH2),
+                size_bytes: 2048,
+                mime: "text/html".to_owned(),
+            }],
+            adapter_versions: vec![AdapterVersionInfo {
+                name: atrium_contracts::renderer::RendererAdapter::StaticHtml,
+                adapter_version: "0.1.0".to_owned(),
+                protocol_version: 1,
+            }],
+            warnings: Vec::new(),
+        }));
+    assert!(design_render.validate().is_ok());
+    roundtrip(&design_render);
+
+    let update = sample_result_request(CommandResultPayload::WorkerUpdate(WorkerUpdateResult {
+        installed_version: "0.2.0".to_owned(),
+        restart_scheduled: true,
+        drained: true,
+    }));
+    assert!(update.validate().is_ok());
+    roundtrip(&update);
+
+    let failed = CommandResultRequest {
+        status: CommandResultStatus::Failed,
+        result: None,
+        error: Some(CommandError::new(
+            "sandbox_unavailable",
+            ProtocolFailureClass::Infrastructure,
+            true,
+            "Sandbox failed to start.",
+        )),
+        ..opencode.clone()
+    };
+    assert!(failed.validate().is_ok());
+    roundtrip(&failed);
+    assert_eq!(
+        serde_json::to_value(failed.error.as_ref().unwrap()).unwrap()["classification"],
+        "infrastructure"
+    );
+
+    let missing_result = CommandResultRequest {
+        result: None,
+        ..opencode.clone()
+    };
+    assert!(
+        missing_result
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/result" && issue.code == "required")
+    );
+    let missing_error = CommandResultRequest {
+        status: CommandResultStatus::Failed,
+        result: None,
+        error: None,
+        ..opencode.clone()
+    };
+    assert!(
+        missing_error
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/error")
+    );
+    let backwards = CommandResultRequest {
+        finished_at: ts(ISSUED_AT),
+        started_at: ts(EXPIRES_AT),
+        ..opencode.clone()
+    };
+    assert!(
+        backwards
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/finished_at")
+    );
+
+    let mut extra = serde_json::to_value(&opencode).unwrap();
+    extra["unknown"] = json!(true);
+    assert!(serde_json::from_value::<CommandResultRequest>(extra).is_err());
+
+    let mut extra_payload = serde_json::to_value(&opencode).unwrap();
+    extra_payload["result"]["nested"] = json!(true);
+    assert!(serde_json::from_value::<CommandResultRequest>(extra_payload).is_err());
+
+    let response = CommandResultResponse {
+        command_id: id(COMMAND_ID),
+        status: CommandResultStatus::Succeeded,
+        recorded_at: ts(CREATED_AT),
+    };
+    roundtrip(&response);
+}
+
+#[test]
+fn error_object_and_lease_lost_semantics() {
+    let error = CommandError::new(
+        "lease_lost",
+        ProtocolFailureClass::Task,
+        false,
+        "Lease no longer active.",
+    );
+    assert_eq!(
+        error.validation_issues(),
+        [] as [atrium_contracts::ValidationIssue; 0]
+    );
+    let value = serde_json::to_value(&error).unwrap();
+    assert_eq!(value["classification"], "task");
+    assert_eq!(value["code"], "lease_lost");
+    assert_eq!(
+        serde_json::from_value::<CommandError>(value).unwrap(),
+        error
+    );
+    assert!(
+        CommandError::new("", ProtocolFailureClass::Infrastructure, true, "")
+            .validation_issues()
+            .len()
+            >= 2
+    );
+
+    let envelope = lease_lost_envelope(id(REQUEST_ID), "Lease was lost.");
+    assert_eq!(lease_lost_status(), 409);
+    assert_eq!(envelope.http_status(), 409);
+    assert_eq!(envelope.error.code, ErrorCode::LeaseLost);
+    assert!(!envelope.error.retryable);
+    let roundtripped: ApiErrorEnvelope =
+        serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();
+    assert_eq!(roundtripped, envelope);
+}
+
+#[test]
+fn worker_event_batch_validation_and_roundtrip() {
+    let batch = WorkerEventBatchRequest {
+        worker_id: id(WORKER_ID),
+        lease_id: id(LEASE_ID),
+        lease_token: "TEST_lease_token_fixture".to_owned(),
+        events: vec![
+            WorkerRunEvent {
+                worker_seq: 1,
+                event_type: WorkerRunEventType::RunStarted,
+                occurred_at: ts(CREATED_AT),
+                payload: json!({}),
+            },
+            WorkerRunEvent {
+                worker_seq: 2,
+                event_type: WorkerRunEventType::RunLog,
+                occurred_at: ts(UPDATED_AT),
+                payload: json!({"level": "info", "message": "bounded log line"}),
+            },
+            WorkerRunEvent {
+                worker_seq: 4,
+                event_type: WorkerRunEventType::RunArtifactDeclared,
+                occurred_at: ts(UPDATED_AT),
+                payload: json!({"kind": "screenshot", "path": "artifacts/proof.png"}),
+            },
+        ],
+    };
+    assert!(batch.validate().is_ok());
+    roundtrip(&batch);
+    let value = serde_json::to_value(&batch).unwrap();
+    assert_eq!(value["events"][0]["type"], "run.started");
+    assert_eq!(value["events"][1]["type"], "run.log");
+    assert_eq!(value["events"][2]["type"], "run.artifact_declared");
+    for (wire, variant) in [
+        ("run.started", WorkerRunEventType::RunStarted),
+        ("run.progress", WorkerRunEventType::RunProgress),
+        ("run.log", WorkerRunEventType::RunLog),
+        (
+            "run.artifact_declared",
+            WorkerRunEventType::RunArtifactDeclared,
+        ),
+        ("run.phase_changed", WorkerRunEventType::RunPhaseChanged),
+        ("run.heartbeat", WorkerRunEventType::RunHeartbeat),
+    ] {
+        assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+    }
+
+    let mut non_monotonic = batch.clone();
+    non_monotonic.events[2].worker_seq = 2;
+    let issues = non_monotonic.validate().unwrap_err();
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.path == "/events/2/worker_seq")
+    );
+
+    let mut zero_seq = batch.clone();
+    zero_seq.events[0].worker_seq = 0;
+    zero_seq.events[1].worker_seq = 1;
+    zero_seq.events[2].worker_seq = 2;
+    assert!(
+        zero_seq
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/events/0/worker_seq")
+    );
+
+    let mut bad_payload = batch.clone();
+    bad_payload.events[0].payload = json!("not-an-object");
+    assert!(
+        bad_payload
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/events/0/payload")
+    );
+
+    let mut extra = serde_json::to_value(&batch).unwrap();
+    extra["events"][0]["extra"] = json!(true);
+    assert!(serde_json::from_value::<WorkerEventBatchRequest>(extra).is_err());
+
+    let response = WorkerEventBatchResponse { accepted_up_to: 12 };
+    roundtrip(&response);
+}

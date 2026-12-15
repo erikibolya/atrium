@@ -1,0 +1,2825 @@
+{
+  "$defs": {
+    "ActiveLease": {
+      "additionalProperties": false,
+      "description": "Active lease summary in a heartbeat.",
+      "properties": {
+        "command_id": {
+          "$ref": "#/$defs/CommandId",
+          "description": "Command id."
+        },
+        "lease_id": {
+          "$ref": "#/$defs/LeaseId",
+          "description": "Lease id."
+        },
+        "progress": {
+          "description": "Progress fraction in `[0, 1]`.",
+          "format": "double",
+          "type": "number"
+        },
+        "started_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the command started."
+        }
+      },
+      "required": [
+        "command_id",
+        "lease_id",
+        "progress",
+        "started_at"
+      ],
+      "type": "object"
+    },
+    "AdapterDescriptor": {
+      "description": "Adapter descriptor carried in manifests.",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/RendererAdapter",
+          "description": "Adapter name."
+        },
+        "protocol_version": {
+          "description": "Adapter protocol version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "description": "Adapter semver.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "protocol_version",
+        "version"
+      ],
+      "type": "object"
+    },
+    "AdapterVersionInfo": {
+      "additionalProperties": false,
+      "description": "Adapter version reported in render results.",
+      "properties": {
+        "adapter_version": {
+          "description": "Adapter semver.",
+          "type": "string"
+        },
+        "name": {
+          "$ref": "#/$defs/RendererAdapter",
+          "description": "Adapter name."
+        },
+        "protocol_version": {
+          "description": "Protocol version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "adapter_version",
+        "name",
+        "protocol_version"
+      ],
+      "type": "object"
+    },
+    "ApiErrorBody": {
+      "description": "Inner `error` object of the REST error envelope.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode",
+          "description": "Stable typed machine code."
+        },
+        "details": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ErrorDetails"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional code-specific details."
+        },
+        "message": {
+          "description": "Short human-readable English message (UI localizes by code).",
+          "type": "string"
+        },
+        "request_id": {
+          "$ref": "#/$defs/RequestId",
+          "description": "Request correlation id matching the `X-Request-Id` response header."
+        },
+        "retryable": {
+          "description": "Advisory retry flag; `429`/`503` also set `Retry-After`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "request_id",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ApiErrorEnvelope": {
+      "description": "REST error envelope returned by every non-2xx API response.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ApiErrorBody",
+          "description": "Error payload."
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "type": "object"
+    },
+    "ArtifactId": {
+      "description": "UUIDv7 string identifier (artifact id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "ClaimRequest": {
+      "additionalProperties": false,
+      "description": "`POST /api/v1/worker/claim` request body.",
+      "properties": {
+        "available_slots": {
+          "description": "Free slots the worker can use now.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "supported_kinds": {
+          "description": "Command kinds the worker supports for this claim.",
+          "items": {
+            "$ref": "#/$defs/CommandKind"
+          },
+          "type": "array"
+        },
+        "wait_ms": {
+          "description": "Long-poll wait budget in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Worker id."
+        }
+      },
+      "required": [
+        "available_slots",
+        "supported_kinds",
+        "wait_ms",
+        "worker_id"
+      ],
+      "type": "object"
+    },
+    "ClaimResponse": {
+      "description": "Claim response wrapper (`200 { \"command\": ... }`; 204 has no body).",
+      "properties": {
+        "command": {
+          "$ref": "#/$defs/CommandEnvelope",
+          "description": "Claimed command envelope."
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "CommandBudget": {
+      "additionalProperties": false,
+      "description": "Budget/timeout hints for one command.",
+      "properties": {
+        "max_cost_micros": {
+          "description": "Optional maximum cost in micro-units.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tokens": {
+          "description": "Optional maximum token count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "timeout_ms": {
+          "description": "Wall timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "timeout_ms"
+      ],
+      "type": "object"
+    },
+    "CommandCommandPayload": {
+      "additionalProperties": false,
+      "description": "Payload for `kind = command`.",
+      "properties": {
+        "argv": {
+          "description": "Explicit argv (no implicit shell).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cwd": {
+          "description": "Working directory relative to the worktree.",
+          "type": "string"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Allowlisted non-secret environment additions.",
+          "type": "object"
+        },
+        "max_output_bytes": {
+          "description": "Maximum captured output bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sandbox_profile": {
+          "description": "Sandbox profile name.",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "description": "Wall timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "argv",
+        "cwd",
+        "max_output_bytes",
+        "sandbox_profile",
+        "timeout_ms"
+      ],
+      "type": "object"
+    },
+    "CommandEnvelope": {
+      "additionalProperties": false,
+      "description": "Command envelope delivered to a worker.",
+      "properties": {
+        "attempt": {
+          "description": "Attempt number starting at 1 (increments on re-delivery).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "command_id": {
+          "$ref": "#/$defs/CommandId",
+          "description": "Stable command id (idempotency prefix)."
+        },
+        "expires_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Lease expiry timestamp."
+        },
+        "idempotency_key": {
+          "description": "Idempotency key for side effects.",
+          "type": "string"
+        },
+        "issued_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Issue timestamp."
+        },
+        "kind": {
+          "$ref": "#/$defs/CommandKind",
+          "description": "Command kind."
+        },
+        "lease_id": {
+          "$ref": "#/$defs/LeaseId",
+          "description": "Lease id."
+        },
+        "lease_token": {
+          "description": "Opaque single-use lease credential (never logged or persisted by workers).",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/CommandPayload",
+          "description": "Kind-specific payload."
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "protocol_version": {
+          "description": "Protocol major version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Run id when applicable."
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Task id when applicable."
+        }
+      },
+      "required": [
+        "attempt",
+        "command_id",
+        "expires_at",
+        "idempotency_key",
+        "issued_at",
+        "kind",
+        "lease_id",
+        "lease_token",
+        "payload",
+        "project_id",
+        "protocol_version"
+      ],
+      "type": "object"
+    },
+    "CommandError": {
+      "additionalProperties": false,
+      "description": "Error object in a command result or renderer error message.",
+      "properties": {
+        "classification": {
+          "$ref": "#/$defs/ProtocolFailureClass",
+          "description": "Proposed classification (`infrastructure` or `task`); validated by core classifier."
+        },
+        "code": {
+          "description": "Stable error code (e.g. `sandbox_unavailable`, `toolchain_missing`).",
+          "type": "string"
+        },
+        "details": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Optional structured details.",
+          "type": "object"
+        },
+        "message": {
+          "description": "Short message (redacted, never secrets).",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Advisory retryability.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "classification",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "CommandId": {
+      "description": "UUIDv7 string identifier (command id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "CommandKind": {
+      "description": "Command kind names registered by `docs/CONTRACTS.md` §6.2.",
+      "oneOf": [
+        {
+          "const": "opencode",
+          "description": "Run `OpenCode` in a prepared worktree.",
+          "type": "string"
+        },
+        {
+          "const": "command",
+          "description": "Run one bounded argv command.",
+          "type": "string"
+        },
+        {
+          "const": "git",
+          "description": "Run one git/worktree operation (facts only; merge decisions stay server-side).",
+          "type": "string"
+        },
+        {
+          "const": "design.render",
+          "description": "Render design/preview variants through an external adapter.",
+          "type": "string"
+        },
+        {
+          "const": "worker.update",
+          "description": "Install a signed worker/renderer update after draining.",
+          "type": "string"
+        }
+      ]
+    },
+    "CommandOutputRef": {
+      "additionalProperties": false,
+      "description": "Bounded inline or artifact-backed command output reference.",
+      "properties": {
+        "artifact_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Artifact id when persisted."
+        },
+        "bytes": {
+          "default": 0,
+          "description": "Total output bytes before truncation.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "inline": {
+          "description": "Bounded inline output text when not persisted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sha256Hash"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Artifact content hash when persisted."
+        },
+        "truncated": {
+          "default": false,
+          "description": "True when output was truncated to the cap.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "CommandPayload": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OpencodeCommandPayload",
+          "description": "`OpenCode` execution."
+        },
+        {
+          "$ref": "#/$defs/CommandCommandPayload",
+          "description": "Bounded argv command."
+        },
+        {
+          "$ref": "#/$defs/GitCommandPayload",
+          "description": "Git/worktree operation."
+        },
+        {
+          "$ref": "#/$defs/DesignRenderCommandPayload",
+          "description": "Design/preview render."
+        },
+        {
+          "$ref": "#/$defs/WorkerUpdateCommandPayload",
+          "description": "Worker self-update."
+        }
+      ],
+      "description": "Kind-specific command payload encoded flat in the command envelope."
+    },
+    "CommandResult": {
+      "additionalProperties": false,
+      "description": "Result payload for `kind = command`.",
+      "properties": {
+        "duration_ms": {
+          "description": "Duration in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exit_code": {
+          "description": "Process exit code.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "stderr_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandOutputRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Bounded stderr reference."
+        },
+        "stdout_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandOutputRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Bounded stdout reference."
+        },
+        "timed_out": {
+          "description": "True when the process was killed by timeout.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "duration_ms",
+        "exit_code",
+        "timed_out"
+      ],
+      "type": "object"
+    },
+    "CommandResultPayload": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OpencodeResult",
+          "description": "`OpenCode` result."
+        },
+        {
+          "$ref": "#/$defs/CommandResult",
+          "description": "Command result."
+        },
+        {
+          "$ref": "#/$defs/GitResult",
+          "description": "Git result."
+        },
+        {
+          "$ref": "#/$defs/DesignRenderResult",
+          "description": "Design render result."
+        },
+        {
+          "$ref": "#/$defs/WorkerUpdateResult",
+          "description": "Worker update result."
+        }
+      ],
+      "description": "Kind-specific result payload encoded flat in the result request."
+    },
+    "CommandResultRequest": {
+      "additionalProperties": false,
+      "description": "`POST /api/v1/worker/commands/{command_id}/result` request body.",
+      "properties": {
+        "artifacts": {
+          "default": [],
+          "description": "Artifact references.",
+          "items": {
+            "$ref": "#/$defs/WorkerArtifactRef"
+          },
+          "type": "array"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandError"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Error object for failed/cancelled commands."
+        },
+        "finished_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Finish timestamp."
+        },
+        "idempotency_key": {
+          "description": "Idempotency key.",
+          "type": "string"
+        },
+        "lease_id": {
+          "$ref": "#/$defs/LeaseId",
+          "description": "Lease id."
+        },
+        "lease_token": {
+          "description": "Lease credential.",
+          "type": "string"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandResultPayload"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Kind-specific result object."
+        },
+        "started_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Start timestamp."
+        },
+        "status": {
+          "$ref": "#/$defs/CommandResultStatus",
+          "description": "Terminal command status."
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Token/cost usage."
+        },
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Worker id."
+        }
+      },
+      "required": [
+        "finished_at",
+        "idempotency_key",
+        "lease_id",
+        "lease_token",
+        "started_at",
+        "status",
+        "worker_id"
+      ],
+      "type": "object"
+    },
+    "CommandResultResponse": {
+      "description": "Successful/idempotent result submission response.",
+      "properties": {
+        "command_id": {
+          "$ref": "#/$defs/CommandId",
+          "description": "Command id."
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Server time when recorded."
+        },
+        "status": {
+          "$ref": "#/$defs/CommandResultStatus",
+          "description": "Recorded terminal status."
+        }
+      },
+      "required": [
+        "command_id",
+        "recorded_at",
+        "status"
+      ],
+      "type": "object"
+    },
+    "CommandResultStatus": {
+      "description": "Result submission status.",
+      "oneOf": [
+        {
+          "const": "succeeded",
+          "description": "Command succeeded.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Command failed (task or infrastructure classification in `error`).",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Command was cancelled.",
+          "type": "string"
+        }
+      ]
+    },
+    "DesignRenderCommandPayload": {
+      "additionalProperties": false,
+      "description": "Payload for `kind = design.render`.",
+      "properties": {
+        "adapter": {
+          "$ref": "#/$defs/RendererAdapter",
+          "description": "Selected adapter."
+        },
+        "adapter_config": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Adapter configuration object.",
+          "type": "object"
+        },
+        "limits": {
+          "$ref": "#/$defs/RenderLimits",
+          "description": "Limits bounded by server caps."
+        },
+        "output_prefix": {
+          "description": "Relative output prefix under the worker output dir.",
+          "type": "string"
+        },
+        "source_commit": {
+          "description": "Source commit to render.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_ref": {
+          "description": "Source ref to render.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variants": {
+          "description": "Variants to render.",
+          "items": {
+            "$ref": "#/$defs/RenderVariantRequest"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "adapter",
+        "limits",
+        "output_prefix",
+        "variants"
+      ],
+      "type": "object"
+    },
+    "DesignRenderResult": {
+      "additionalProperties": false,
+      "description": "Result payload for `kind = design.render`.",
+      "properties": {
+        "adapter_versions": {
+          "default": [],
+          "description": "Adapter versions used.",
+          "items": {
+            "$ref": "#/$defs/AdapterVersionInfo"
+          },
+          "type": "array"
+        },
+        "artifacts": {
+          "default": [],
+          "description": "Artifact references.",
+          "items": {
+            "$ref": "#/$defs/WorkerArtifactRef"
+          },
+          "type": "array"
+        },
+        "manifest": {
+          "$ref": "#/$defs/RenderManifest",
+          "description": "Normalized manifest."
+        },
+        "warnings": {
+          "default": [],
+          "description": "Non-fatal warnings.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "manifest"
+      ],
+      "type": "object"
+    },
+    "ErrorCode": {
+      "description": "Stable machine error code. New codes may be added additively in v1; clients must fall back to the HTTP status for unknown codes.",
+      "examples": [
+        "malformed_request",
+        "validation_failed",
+        "invalid_cursor",
+        "not_found",
+        "auth_required",
+        "invalid_credentials",
+        "session_expired",
+        "invalid_token",
+        "csrf_failed",
+        "forbidden",
+        "insufficient_scope",
+        "revision_conflict",
+        "idempotency_conflict",
+        "lease_lost",
+        "conflict",
+        "payload_too_large",
+        "unsupported_media_type",
+        "rate_limited",
+        "protocol_unsupported",
+        "internal_error",
+        "dependency_unavailable"
+      ],
+      "type": "string",
+      "x-atrium-known-codes": [
+        "malformed_request",
+        "validation_failed",
+        "invalid_cursor",
+        "not_found",
+        "auth_required",
+        "invalid_credentials",
+        "session_expired",
+        "invalid_token",
+        "csrf_failed",
+        "forbidden",
+        "insufficient_scope",
+        "revision_conflict",
+        "idempotency_conflict",
+        "lease_lost",
+        "conflict",
+        "payload_too_large",
+        "unsupported_media_type",
+        "rate_limited",
+        "protocol_unsupported",
+        "internal_error",
+        "dependency_unavailable"
+      ]
+    },
+    "ErrorDetails": {
+      "description": "Typed `details` object on error envelopes. Known keys are typed; other keys are ignored by\nclients and tolerated on deserialization.",
+      "properties": {
+        "issues": {
+          "description": "Deterministic validation issues sorted by `(location, path, code)`.",
+          "items": {
+            "$ref": "#/$defs/ValidationIssue"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Maximum accepted body/upload size for `payload_too_large`, in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retry_after_ms": {
+          "description": "Suggested delay before retrying a `429`/`503`, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "Current resource revision for `revision_conflict`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "EvidenceKind": {
+      "description": "Kind of evidence attached to an agent prompt.",
+      "oneOf": [
+        {
+          "const": "capture",
+          "description": "Visual capture.",
+          "type": "string"
+        },
+        {
+          "const": "annotation",
+          "description": "Annotation shape/note reference.",
+          "type": "string"
+        },
+        {
+          "const": "knowledge",
+          "description": "Active knowledge document citation.",
+          "type": "string"
+        },
+        {
+          "const": "artifact",
+          "description": "Artifact reference.",
+          "type": "string"
+        },
+        {
+          "const": "review_feedback",
+          "description": "Previous review feedback.",
+          "type": "string"
+        }
+      ]
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "description": "Evidence reference carried into a task prompt.",
+      "properties": {
+        "artifact_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional artifact id."
+        },
+        "citation": {
+          "description": "Optional citation marker/label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Entity/document id or key.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/EvidenceKind",
+          "description": "Evidence kind."
+        },
+        "title": {
+          "description": "Optional bounded title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "GitAction": {
+      "description": "Git command action (facts only; server owns merge/review policy).",
+      "oneOf": [
+        {
+          "const": "worktree_ensure",
+          "description": "Ensure/create a worktree for the task branch.",
+          "type": "string"
+        },
+        {
+          "const": "worktree_sync",
+          "description": "Sync default branch into a clean task branch.",
+          "type": "string"
+        },
+        {
+          "const": "commit",
+          "description": "Commit builder changes with isolated identity.",
+          "type": "string"
+        },
+        {
+          "const": "diff",
+          "description": "Inspect branch/head/diff facts.",
+          "type": "string"
+        },
+        {
+          "const": "cleanup",
+          "description": "Clean up a clean run worktree.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitCapability": {
+      "additionalProperties": false,
+      "description": "Git capability advertised by a worker.",
+      "properties": {
+        "version": {
+          "description": "Detected git version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GitCommandPayload": {
+      "additionalProperties": false,
+      "description": "Payload for `kind = git`.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/GitAction",
+          "description": "Git action."
+        },
+        "base_ref": {
+          "description": "Base ref/commit.",
+          "type": "string"
+        },
+        "branch": {
+          "description": "Task branch.",
+          "type": "string"
+        },
+        "commit_message": {
+          "description": "Commit message for `commit`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_head": {
+          "description": "Expected head commit for conflict-safe operations.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo_url": {
+          "description": "Logical repository URL/identifier.",
+          "type": "string"
+        },
+        "worktree_key": {
+          "description": "Logical worktree key.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "base_ref",
+        "branch",
+        "repo_url",
+        "worktree_key"
+      ],
+      "type": "object"
+    },
+    "GitConflictInfo": {
+      "additionalProperties": false,
+      "description": "Conflict details reported by a git operation.",
+      "properties": {
+        "message": {
+          "description": "Bounded message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paths": {
+          "default": [],
+          "description": "Conflicting paths when known.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "GitResult": {
+      "additionalProperties": false,
+      "description": "Result payload for `kind = git`.",
+      "properties": {
+        "branch": {
+          "description": "Branch name.",
+          "type": "string"
+        },
+        "changed_files": {
+          "description": "Changed files when reported.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "commit_sha": {
+          "description": "Commit SHA when a commit was created.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "conflict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitConflictInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Conflict details when the action conflicted."
+        },
+        "diff_stat": {
+          "description": "Diff stat summary when reported.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "head_sha": {
+          "description": "Resulting head SHA.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "branch",
+        "head_sha"
+      ],
+      "type": "object"
+    },
+    "HeartbeatRequest": {
+      "additionalProperties": false,
+      "description": "`POST /api/v1/worker/heartbeat` request body.",
+      "properties": {
+        "active_leases": {
+          "default": [],
+          "description": "Active leases with progress.",
+          "items": {
+            "$ref": "#/$defs/ActiveLease"
+          },
+          "type": "array"
+        },
+        "build_commit": {
+          "description": "Worker build commit.",
+          "type": "string"
+        },
+        "capabilities": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional capability refresh."
+        },
+        "capabilities_digest": {
+          "description": "Digest of the advertised capabilities.",
+          "type": "string"
+        },
+        "load": {
+          "$ref": "#/$defs/WorkerLoad",
+          "description": "Slot usage."
+        },
+        "status": {
+          "$ref": "#/$defs/WorkerRuntimeStatus",
+          "description": "Runtime status."
+        },
+        "version": {
+          "description": "Worker version.",
+          "type": "string"
+        },
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Worker id."
+        }
+      },
+      "required": [
+        "build_commit",
+        "capabilities_digest",
+        "load",
+        "status",
+        "version",
+        "worker_id"
+      ],
+      "type": "object"
+    },
+    "HeartbeatResponse": {
+      "description": "Heartbeat response from the server.",
+      "properties": {
+        "cancel_requested": {
+          "default": [],
+          "description": "Commands the worker should cancel.",
+          "items": {
+            "$ref": "#/$defs/CommandId"
+          },
+          "type": "array"
+        },
+        "desired_state": {
+          "$ref": "#/$defs/WorkerDesiredState",
+          "description": "Desired worker state."
+        },
+        "lease_ttl_ms": {
+          "description": "Lease TTL.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "protocol_version": {
+          "description": "Accepted protocol version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "server_time": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Server clock."
+        },
+        "stale_build": {
+          "default": false,
+          "description": "True when the worker build/adapters are stale.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "desired_state",
+        "lease_ttl_ms",
+        "protocol_version",
+        "server_time"
+      ],
+      "type": "object"
+    },
+    "LeaseExtendRequest": {
+      "additionalProperties": false,
+      "description": "`POST /api/v1/worker/leases/{lease_id}/extend` request body.",
+      "properties": {
+        "extend_ms": {
+          "description": "Extension duration in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lease_token": {
+          "description": "Lease credential.",
+          "type": "string"
+        },
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Worker id."
+        }
+      },
+      "required": [
+        "extend_ms",
+        "lease_token",
+        "worker_id"
+      ],
+      "type": "object"
+    },
+    "LeaseExtendResponse": {
+      "description": "Lease extend response.",
+      "properties": {
+        "expires_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "New expiry timestamp."
+        },
+        "lease_id": {
+          "$ref": "#/$defs/LeaseId",
+          "description": "Lease id."
+        }
+      },
+      "required": [
+        "expires_at",
+        "lease_id"
+      ],
+      "type": "object"
+    },
+    "LeaseId": {
+      "description": "UUIDv7 string identifier (lease id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "OpencodeCapability": {
+      "additionalProperties": false,
+      "description": "`OpenCode` runtime capability.",
+      "properties": {
+        "version": {
+          "description": "Detected `OpenCode` version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
+    "OpencodeCommandPayload": {
+      "additionalProperties": false,
+      "description": "Payload for `kind = opencode`.",
+      "properties": {
+        "allowed_tools": {
+          "default": [],
+          "description": "Tool names the agent may use.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "budget": {
+          "$ref": "#/$defs/CommandBudget",
+          "description": "Command budget."
+        },
+        "evidence_refs": {
+          "default": [],
+          "description": "Evidence references.",
+          "items": {
+            "$ref": "#/$defs/EvidenceRef"
+          },
+          "type": "array"
+        },
+        "opencode": {
+          "$ref": "#/$defs/OpencodeInvocation",
+          "description": "`OpenCode` invocation settings."
+        },
+        "prompt": {
+          "$ref": "#/$defs/PromptPayload",
+          "description": "Rendered prompt."
+        },
+        "role": {
+          "description": "Role key for prompt/agent selection.",
+          "type": "string"
+        },
+        "worktree": {
+          "$ref": "#/$defs/WorktreeSpec",
+          "description": "Worktree/branch coordinates."
+        }
+      },
+      "required": [
+        "budget",
+        "opencode",
+        "prompt",
+        "role",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "OpencodeInvocation": {
+      "additionalProperties": false,
+      "description": "`OpenCode` invocation settings.",
+      "properties": {
+        "agent": {
+          "description": "`OpenCode` agent name.",
+          "type": "string"
+        },
+        "model": {
+          "description": "Optional model name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "Optional existing session id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "type": "object"
+    },
+    "OpencodeResult": {
+      "additionalProperties": false,
+      "description": "Result payload for `kind = opencode`.",
+      "properties": {
+        "artifacts": {
+          "default": [],
+          "description": "Artifact references.",
+          "items": {
+            "$ref": "#/$defs/WorkerArtifactRef"
+          },
+          "type": "array"
+        },
+        "changed_files": {
+          "default": [],
+          "description": "Files changed by the run.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "commit_sha": {
+          "description": "Commit SHA created by the worker.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "`OpenCode` session id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "default": "",
+          "description": "Bounded outcome summary.",
+          "type": "string"
+        },
+        "usage": {
+          "$ref": "#/$defs/TokenUsage",
+          "default": {
+            "cost_micros": 0,
+            "input_tokens": 0,
+            "output_tokens": 0
+          },
+          "description": "Token/cost usage."
+        }
+      },
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "UUIDv7 string identifier (project id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "PromptPayload": {
+      "additionalProperties": false,
+      "description": "Prompt payload for an `opencode` command.",
+      "properties": {
+        "bytes": {
+          "description": "Exact byte length of `text`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "SHA-256 content hash of the prompt bytes."
+        },
+        "text": {
+          "description": "Rendered prompt text (server-redacted and byte-capped).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes",
+        "sha256",
+        "text"
+      ],
+      "type": "object"
+    },
+    "ProtocolFailureClass": {
+      "description": "Classification carried by worker/renderer protocol errors (`infrastructure` or `task`).\n\nThe server validates this proposed classification against the shared `RunFailureClassifier`;\n`task` maps to [`FailureClass::TaskAttributable`] in core domain terms.",
+      "oneOf": [
+        {
+          "const": "infrastructure",
+          "description": "Infrastructure-shaped failure; never consumes a task attempt.",
+          "type": "string"
+        },
+        {
+          "const": "task",
+          "description": "Task-attributable failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "RegisterRequest": {
+      "additionalProperties": false,
+      "description": "`POST /api/v1/worker/register` request body.",
+      "properties": {
+        "arch": {
+          "description": "CPU architecture label.",
+          "type": "string"
+        },
+        "build_commit": {
+          "description": "Worker build commit.",
+          "type": "string"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/WorkerCapabilities",
+          "description": "Capabilities block."
+        },
+        "capacity": {
+          "$ref": "#/$defs/WorkerCapacity",
+          "description": "Capacity block."
+        },
+        "name": {
+          "description": "Worker display name.",
+          "type": "string"
+        },
+        "os": {
+          "description": "Operating system label.",
+          "type": "string"
+        },
+        "protocol_version": {
+          "description": "Protocol major version (must be 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "description": "Worker build version.",
+          "type": "string"
+        },
+        "worker_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Existing worker id for idempotent re-registration; null on first registration."
+        },
+        "worker_key": {
+          "description": "Optional stable local worker key for idempotent re-registration.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "arch",
+        "build_commit",
+        "capabilities",
+        "capacity",
+        "name",
+        "os",
+        "protocol_version",
+        "version"
+      ],
+      "type": "object"
+    },
+    "RegisterResponse": {
+      "description": "Registration response from the server.",
+      "properties": {
+        "claim_wait_max_ms": {
+          "description": "Maximum claim long-poll wait.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "desired_state": {
+          "$ref": "#/$defs/WorkerDesiredState",
+          "description": "Desired worker state."
+        },
+        "heartbeat_interval_ms": {
+          "description": "Heartbeat interval.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lease_ttl_ms": {
+          "description": "Lease TTL.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "protocol_version": {
+          "description": "Accepted protocol version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "server_time": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Server clock."
+        },
+        "stale_build": {
+          "default": false,
+          "description": "True when the worker build/adapters are stale.",
+          "type": "boolean"
+        },
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Assigned/confirmed worker id."
+        }
+      },
+      "required": [
+        "claim_wait_max_ms",
+        "desired_state",
+        "heartbeat_interval_ms",
+        "lease_ttl_ms",
+        "protocol_version",
+        "server_time",
+        "worker_id"
+      ],
+      "type": "object"
+    },
+    "RenderArtifact": {
+      "description": "Artifact entry in a render manifest.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RenderArtifactKind",
+          "description": "Artifact kind."
+        },
+        "mime": {
+          "description": "Lowercase IANA MIME type.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Relative POSIX path under the output directory.",
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "Content hash."
+        },
+        "size_bytes": {
+          "description": "Byte size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "variant_id": {
+          "description": "Variant id when the artifact belongs to one variant.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "mime",
+        "path",
+        "sha256",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "RenderArtifactKind": {
+      "description": "Artifact kind in a render manifest.",
+      "oneOf": [
+        {
+          "const": "screenshot",
+          "description": "Screenshot image.",
+          "type": "string"
+        },
+        {
+          "const": "preview_html",
+          "description": "Preview HTML document.",
+          "type": "string"
+        },
+        {
+          "const": "pdf",
+          "description": "PDF output.",
+          "type": "string"
+        },
+        {
+          "const": "css",
+          "description": "CSS asset.",
+          "type": "string"
+        },
+        {
+          "const": "asset",
+          "description": "Other static asset.",
+          "type": "string"
+        },
+        {
+          "const": "log",
+          "description": "Captured log.",
+          "type": "string"
+        },
+        {
+          "const": "metadata",
+          "description": "JSON metadata.",
+          "type": "string"
+        }
+      ]
+    },
+    "RenderLimits": {
+      "additionalProperties": false,
+      "description": "Resource limits for one render request.",
+      "properties": {
+        "address_space_bytes": {
+          "description": "Virtual address-space limit in bytes (must be generous for .NET GC).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cpu_seconds": {
+          "description": "CPU time limit in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_artifact_bytes": {
+          "description": "Maximum size of one artifact in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_artifacts": {
+          "description": "Maximum artifact count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_output_bytes": {
+          "description": "Maximum adapter stdout/stderr output in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_total_artifact_bytes": {
+          "description": "Maximum total artifact bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "memory_bytes": {
+          "description": "Memory limit in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wall_timeout_ms": {
+          "description": "Wall-clock timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "address_space_bytes",
+        "cpu_seconds",
+        "max_artifact_bytes",
+        "max_artifacts",
+        "max_output_bytes",
+        "max_total_artifact_bytes",
+        "memory_bytes",
+        "wall_timeout_ms"
+      ],
+      "type": "object"
+    },
+    "RenderManifest": {
+      "description": "Normalized render manifest (`manifest_version: 1`).",
+      "properties": {
+        "adapter": {
+          "$ref": "#/$defs/AdapterDescriptor",
+          "description": "Adapter descriptor."
+        },
+        "artifacts": {
+          "description": "Produced artifacts.",
+          "items": {
+            "$ref": "#/$defs/RenderArtifact"
+          },
+          "type": "array"
+        },
+        "generated_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Generation timestamp."
+        },
+        "manifest_version": {
+          "description": "Manifest schema version (must be 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Open metadata object (toolchain/build details).",
+          "type": "object"
+        },
+        "request_id": {
+          "$ref": "#/$defs/RenderRequestId",
+          "description": "Request correlation id."
+        },
+        "source_commit": {
+          "description": "Source commit rendered.",
+          "type": "string"
+        },
+        "variants": {
+          "description": "Rendered variants in request order.",
+          "items": {
+            "$ref": "#/$defs/RenderVariantManifest"
+          },
+          "type": "array"
+        },
+        "warnings": {
+          "default": [],
+          "description": "Top-level warnings.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "adapter",
+        "artifacts",
+        "generated_at",
+        "manifest_version",
+        "request_id",
+        "source_commit",
+        "variants"
+      ],
+      "type": "object"
+    },
+    "RenderRequestId": {
+      "description": "UUIDv7 string identifier (renderer request id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "RenderVariantManifest": {
+      "description": "Normalized manifest variant entry.",
+      "properties": {
+        "artifact_paths": {
+          "default": [],
+          "description": "All relative paths belonging to this variant.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Variant id matching the request.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Display name.",
+          "type": "string"
+        },
+        "preview_path": {
+          "description": "Relative POSIX path of the preview HTML.",
+          "type": "string"
+        },
+        "route": {
+          "description": "Route rendered.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "screenshot_path": {
+          "description": "Relative POSIX path of the representative screenshot.",
+          "type": "string"
+        },
+        "viewport": {
+          "$ref": "#/$defs/Viewport",
+          "description": "Viewport rendered."
+        },
+        "warnings": {
+          "default": [],
+          "description": "Non-fatal warnings for this variant.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "preview_path",
+        "screenshot_path",
+        "viewport"
+      ],
+      "type": "object"
+    },
+    "RenderVariantRequest": {
+      "additionalProperties": false,
+      "description": "Variant request inside a render request.",
+      "properties": {
+        "id": {
+          "description": "Variant id (unique within the request).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Display name.",
+          "type": "string"
+        },
+        "route": {
+          "description": "Route path to render (defaults to `/`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "theme": {
+          "description": "Theme name when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "viewport": {
+          "$ref": "#/$defs/Viewport",
+          "description": "Viewport to render."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "viewport"
+      ],
+      "type": "object"
+    },
+    "RendererAdapter": {
+      "description": "First-party renderer adapter name.",
+      "oneOf": [
+        {
+          "const": "static-html",
+          "description": "Static HTML/CSS/asset snapshot adapter.",
+          "type": "string"
+        },
+        {
+          "const": "playwright-web",
+          "description": "Headless Chromium/Playwright web adapter.",
+          "type": "string"
+        },
+        {
+          "const": "blazor-static",
+          "description": "Razor/Blazor static adapter using .NET toolchain.",
+          "type": "string"
+        }
+      ]
+    },
+    "RendererRegistration": {
+      "description": "Adapter registration/capability descriptor advertised by a worker.",
+      "properties": {
+        "adapter_version": {
+          "description": "Adapter semver.",
+          "type": "string"
+        },
+        "name": {
+          "$ref": "#/$defs/RendererAdapter",
+          "description": "Adapter name."
+        },
+        "protocol_versions": {
+          "description": "Supported protocol major versions.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "adapter_version",
+        "name",
+        "protocol_versions"
+      ],
+      "type": "object"
+    },
+    "RequestId": {
+      "description": "Request correlation id matching the X-Request-Id header.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+      "type": "string"
+    },
+    "RunId": {
+      "description": "UUIDv7 string identifier (run id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "SandboxMode": {
+      "description": "Sandbox mode advertised by a worker.",
+      "oneOf": [
+        {
+          "const": "bubblewrap",
+          "description": "Linux/WSL bubblewrap sandbox (default).",
+          "type": "string"
+        },
+        {
+          "const": "docker",
+          "description": "Docker container sandbox.",
+          "type": "string"
+        },
+        {
+          "const": "process",
+          "description": "Dev/Windows fallback process containment (not a security boundary).",
+          "type": "string"
+        }
+      ]
+    },
+    "Sha256Hash": {
+      "description": "Content hash formatted as sha256:<64 lowercase hex>.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "TaskId": {
+      "description": "UUIDv7 string identifier (task id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
+      "examples": [
+        "2026-12-15T12:34:56.789Z"
+      ],
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+      "type": "string"
+    },
+    "TokenUsage": {
+      "description": "Usage/cost accounting carried by run evidence and worker results.\n\nMonetary values use integer micro-units (`cost_micros`) rather than floating-point money.\nUnreported runtime values are represented as zero with server-side bounds/tests documenting\nthe limitation; no float money appears on the wire.",
+      "properties": {
+        "cost_micros": {
+          "description": "Monetary cost in integer micro-units.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_tokens": {
+          "description": "Input/prompt tokens reported by the runtime (0 when unavailable).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "description": "Output/completion tokens reported by the runtime (0 when unavailable).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cost_micros",
+        "input_tokens",
+        "output_tokens"
+      ],
+      "type": "object"
+    },
+    "ToolchainInfo": {
+      "additionalProperties": false,
+      "description": "One toolchain entry advertised in registration capabilities.",
+      "properties": {
+        "name": {
+          "description": "Toolchain name (`node`, `dotnet`, `python`, ...).",
+          "type": "string"
+        },
+        "path_class": {
+          "$ref": "#/$defs/ToolchainPathClass",
+          "description": "Where the toolchain resolves from."
+        },
+        "version": {
+          "description": "Detected version string.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "path_class",
+        "version"
+      ],
+      "type": "object"
+    },
+    "ToolchainPathClass": {
+      "description": "Toolchain location class in worker capabilities.",
+      "oneOf": [
+        {
+          "const": "project_local",
+          "description": "Project-local/workspace toolchain.",
+          "type": "string"
+        },
+        {
+          "const": "system",
+          "description": "System-installed toolchain.",
+          "type": "string"
+        },
+        {
+          "const": "bundled",
+          "description": "Bundled toolchain shipped with worker/adapter.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Unknown path class.",
+          "type": "string"
+        }
+      ]
+    },
+    "ValidationIssue": {
+      "description": "One deterministic validation issue placed in `details.issues`.",
+      "properties": {
+        "code": {
+          "description": "Short validator code such as `required`, `too_long`, `out_of_range`,\n`invalid_coordinate` or `unknown_field`.",
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/ValidationLocation",
+          "description": "Location of the invalid value (`body`, `query`, `path` or `header`)."
+        },
+        "message": {
+          "description": "Short English developer-facing message; never contains raw secret input or internals.",
+          "type": "string"
+        },
+        "path": {
+          "description": "RFC 6901 JSON Pointer relative to the location (`\"\"` for the root).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "location",
+        "message",
+        "path"
+      ],
+      "type": "object"
+    },
+    "ValidationLocation": {
+      "description": "Location a validation issue refers to.",
+      "oneOf": [
+        {
+          "const": "body",
+          "description": "JSON request body.",
+          "type": "string"
+        },
+        {
+          "const": "query",
+          "description": "Query string parameter.",
+          "type": "string"
+        },
+        {
+          "const": "path",
+          "description": "Path parameter.",
+          "type": "string"
+        },
+        {
+          "const": "header",
+          "description": "Request header.",
+          "type": "string"
+        }
+      ]
+    },
+    "Viewport": {
+      "additionalProperties": false,
+      "description": "Viewport definition shared by requests, manifests and captures.",
+      "properties": {
+        "device_scale_factor": {
+          "description": "Device scale factor (finite, 0.5..=8.0).",
+          "format": "double",
+          "type": "number"
+        },
+        "height": {
+          "description": "Viewport height in CSS pixels (240..=7680).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "description": "Viewport width in CSS pixels (240..=7680).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "device_scale_factor",
+        "height",
+        "width"
+      ],
+      "type": "object"
+    },
+    "WorkerArtifactRef": {
+      "additionalProperties": false,
+      "description": "Worker artifact declaration in results/events.",
+      "properties": {
+        "kind": {
+          "description": "Artifact kind (e.g. `screenshot`, `preview_html`, `video`, `trace`, `manifest`, `log`).",
+          "type": "string"
+        },
+        "mime": {
+          "description": "Lowercase IANA MIME type.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Relative POSIX path under the run/artifact output root.",
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "Content hash."
+        },
+        "size_bytes": {
+          "description": "Byte size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "mime",
+        "path",
+        "sha256",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "WorkerCapabilities": {
+      "additionalProperties": false,
+      "description": "Worker capabilities block.",
+      "properties": {
+        "command_kinds": {
+          "description": "Supported command kinds.",
+          "items": {
+            "$ref": "#/$defs/CommandKind"
+          },
+          "type": "array"
+        },
+        "git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional git capability."
+        },
+        "opencode": {
+          "$ref": "#/$defs/OpencodeCapability",
+          "description": "`OpenCode` capability."
+        },
+        "renderers": {
+          "default": [],
+          "description": "Installed renderer adapters.",
+          "items": {
+            "$ref": "#/$defs/RendererRegistration"
+          },
+          "type": "array"
+        },
+        "sandboxes": {
+          "default": [],
+          "description": "Available sandbox modes.",
+          "items": {
+            "$ref": "#/$defs/SandboxMode"
+          },
+          "type": "array"
+        },
+        "shell": {
+          "description": "Optional shell capability description.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "toolchains": {
+          "default": [],
+          "description": "Detected toolchains.",
+          "items": {
+            "$ref": "#/$defs/ToolchainInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "command_kinds",
+        "opencode"
+      ],
+      "type": "object"
+    },
+    "WorkerCapacity": {
+      "additionalProperties": false,
+      "description": "Worker capacity announcement.",
+      "properties": {
+        "labels": {
+          "default": [],
+          "description": "Free-form scheduling labels (`wsl`, `gpu-none`, ...).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "slots": {
+          "description": "Maximum concurrent command slots.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slots"
+      ],
+      "type": "object"
+    },
+    "WorkerDesiredState": {
+      "description": "Desired worker state sent by the server.",
+      "oneOf": [
+        {
+          "const": "run",
+          "description": "Keep claiming and executing commands.",
+          "type": "string"
+        },
+        {
+          "const": "pause",
+          "description": "Stop claiming; keep heartbeating.",
+          "type": "string"
+        },
+        {
+          "const": "drain",
+          "description": "Drain active commands then stop.",
+          "type": "string"
+        },
+        {
+          "const": "update",
+          "description": "Drain then install the pending update.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorkerEventBatchRequest": {
+      "additionalProperties": false,
+      "description": "`POST /api/v1/worker/commands/{command_id}/events` request body.",
+      "properties": {
+        "events": {
+          "description": "Events ordered by strictly increasing `worker_seq`.",
+          "items": {
+            "$ref": "#/$defs/WorkerRunEvent"
+          },
+          "type": "array"
+        },
+        "lease_id": {
+          "$ref": "#/$defs/LeaseId",
+          "description": "Lease id."
+        },
+        "lease_token": {
+          "description": "Lease credential.",
+          "type": "string"
+        },
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Worker id."
+        }
+      },
+      "required": [
+        "events",
+        "lease_id",
+        "lease_token",
+        "worker_id"
+      ],
+      "type": "object"
+    },
+    "WorkerEventBatchResponse": {
+      "description": "Event batch acknowledgement.",
+      "properties": {
+        "accepted_up_to": {
+          "description": "Highest `worker_seq` stored after this batch.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "accepted_up_to"
+      ],
+      "type": "object"
+    },
+    "WorkerId": {
+      "description": "UUIDv7 string identifier (worker id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "WorkerLoad": {
+      "additionalProperties": false,
+      "description": "Worker slot usage in a heartbeat.",
+      "properties": {
+        "capacity_slots": {
+          "description": "Total capacity slots.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used_slots": {
+          "description": "Used command slots.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "capacity_slots",
+        "used_slots"
+      ],
+      "type": "object"
+    },
+    "WorkerRestartPolicy": {
+      "description": "Restart policy for `worker.update`.",
+      "oneOf": [
+        {
+          "const": "drain_then_restart",
+          "description": "Drain active leases, then restart into the new version.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorkerRunEvent": {
+      "additionalProperties": false,
+      "description": "One streamed run event in a batch.",
+      "properties": {
+        "occurred_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Event timestamp."
+        },
+        "payload": {
+          "description": "Event-specific payload object (bounded/redacted by worker/server)."
+        },
+        "type": {
+          "$ref": "#/$defs/WorkerRunEventType",
+          "description": "Event type."
+        },
+        "worker_seq": {
+          "description": "Strictly increasing per-command sequence starting at 1.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "occurred_at",
+        "payload",
+        "type",
+        "worker_seq"
+      ],
+      "type": "object"
+    },
+    "WorkerRunEventType": {
+      "description": "Run event types streamed by a worker.",
+      "oneOf": [
+        {
+          "const": "run.started",
+          "description": "Run started.",
+          "type": "string"
+        },
+        {
+          "const": "run.progress",
+          "description": "Progress update.",
+          "type": "string"
+        },
+        {
+          "const": "run.log",
+          "description": "Bounded/redacted log line.",
+          "type": "string"
+        },
+        {
+          "const": "run.artifact_declared",
+          "description": "Artifact declared for upload.",
+          "type": "string"
+        },
+        {
+          "const": "run.phase_changed",
+          "description": "Execution phase changed.",
+          "type": "string"
+        },
+        {
+          "const": "run.heartbeat",
+          "description": "Worker/run heartbeat.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorkerRuntimeStatus": {
+      "description": "Worker heartbeat runtime status.",
+      "oneOf": [
+        {
+          "const": "idle",
+          "description": "No active command.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "Executing at least one command.",
+          "type": "string"
+        },
+        {
+          "const": "draining",
+          "description": "Draining active commands before shutdown/update.",
+          "type": "string"
+        },
+        {
+          "const": "updating",
+          "description": "Installing an update.",
+          "type": "string"
+        },
+        {
+          "const": "degraded",
+          "description": "Degraded but heartbeating.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorkerUpdateCommandPayload": {
+      "additionalProperties": false,
+      "description": "Payload for `kind = worker.update`.",
+      "properties": {
+        "artifact_url": {
+          "description": "Signed artifact URL.",
+          "type": "string"
+        },
+        "drain_timeout_ms": {
+          "description": "Drain timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expected_commit": {
+          "description": "Expected commit SHA.",
+          "type": "string"
+        },
+        "restart_policy": {
+          "$ref": "#/$defs/WorkerRestartPolicy",
+          "description": "Restart policy."
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hash",
+          "description": "Artifact SHA-256 hash."
+        },
+        "signature": {
+          "description": "Signature over the update manifest/artifact.",
+          "type": "string"
+        },
+        "target_version": {
+          "description": "Target semver.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_url",
+        "drain_timeout_ms",
+        "expected_commit",
+        "restart_policy",
+        "sha256",
+        "signature",
+        "target_version"
+      ],
+      "type": "object"
+    },
+    "WorkerUpdateResult": {
+      "additionalProperties": false,
+      "description": "Result payload for `kind = worker.update`.",
+      "properties": {
+        "drained": {
+          "description": "True when active leases were drained.",
+          "type": "boolean"
+        },
+        "installed_version": {
+          "description": "Version installed.",
+          "type": "string"
+        },
+        "restart_scheduled": {
+          "description": "True when a restart was scheduled.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "drained",
+        "installed_version",
+        "restart_scheduled"
+      ],
+      "type": "object"
+    },
+    "WorkerView": {
+      "description": "Registered worker read model.",
+      "properties": {
+        "arch": {
+          "description": "Architecture label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "build_commit": {
+          "description": "Worker build commit.",
+          "type": "string"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/WorkerCapabilities",
+          "description": "Advertised capabilities."
+        },
+        "capacity_slots": {
+          "description": "Capacity slots.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Worker id."
+        },
+        "last_heartbeat_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Last heartbeat time."
+        },
+        "name": {
+          "description": "Worker name.",
+          "type": "string"
+        },
+        "opencode_version": {
+          "description": "`OpenCode` version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "os": {
+          "description": "Operating system label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protocol_version": {
+          "description": "Advertised protocol version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "registered_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Registration time."
+        },
+        "revoked_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Revocation time."
+        },
+        "stale_build": {
+          "default": false,
+          "description": "True when build/adapters are stale.",
+          "type": "boolean"
+        },
+        "status": {
+          "$ref": "#/$defs/WorkerViewStatus",
+          "description": "Presence/registration status."
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Last update time."
+        },
+        "version": {
+          "description": "Worker version.",
+          "type": "string"
+        },
+        "worker_key": {
+          "description": "Stable local worker key when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "build_commit",
+        "capabilities",
+        "capacity_slots",
+        "id",
+        "name",
+        "protocol_version",
+        "registered_at",
+        "status",
+        "updated_at",
+        "version"
+      ],
+      "type": "object"
+    },
+    "WorkerViewStatus": {
+      "description": "Registered worker read model status.",
+      "oneOf": [
+        {
+          "const": "online",
+          "description": "Worker heartbeat is recent.",
+          "type": "string"
+        },
+        {
+          "const": "offline",
+          "description": "Worker missed heartbeats past lease TTL.",
+          "type": "string"
+        },
+        {
+          "const": "draining",
+          "description": "Worker is draining active leases.",
+          "type": "string"
+        },
+        {
+          "const": "updating",
+          "description": "Worker is installing an update.",
+          "type": "string"
+        },
+        {
+          "const": "degraded",
+          "description": "Worker reported degraded health.",
+          "type": "string"
+        },
+        {
+          "const": "revoked",
+          "description": "Worker registration/token was revoked.",
+          "type": "string"
+        }
+      ]
+    },
+    "WorktreeSpec": {
+      "additionalProperties": false,
+      "description": "Worktree coordinates sent to the worker (worker-local paths are never sent by the server).",
+      "properties": {
+        "base_ref": {
+          "description": "Base ref/commit.",
+          "type": "string"
+        },
+        "branch": {
+          "description": "Task branch name.",
+          "type": "string"
+        },
+        "worktree_key": {
+          "description": "Logical worktree key.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "base_ref",
+        "branch",
+        "worktree_key"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://contracts.atrium.local/schemas/v1/worker-protocol.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Atrium worker protocol v1 envelopes, commands, results and event batches.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/RegisterRequest"
+    },
+    {
+      "$ref": "#/$defs/RegisterResponse"
+    },
+    {
+      "$ref": "#/$defs/HeartbeatRequest"
+    },
+    {
+      "$ref": "#/$defs/HeartbeatResponse"
+    },
+    {
+      "$ref": "#/$defs/ClaimRequest"
+    },
+    {
+      "$ref": "#/$defs/ClaimResponse"
+    },
+    {
+      "$ref": "#/$defs/CommandEnvelope"
+    },
+    {
+      "$ref": "#/$defs/LeaseExtendRequest"
+    },
+    {
+      "$ref": "#/$defs/LeaseExtendResponse"
+    },
+    {
+      "$ref": "#/$defs/CommandResultRequest"
+    },
+    {
+      "$ref": "#/$defs/CommandResultResponse"
+    },
+    {
+      "$ref": "#/$defs/WorkerEventBatchRequest"
+    },
+    {
+      "$ref": "#/$defs/WorkerEventBatchResponse"
+    },
+    {
+      "$ref": "#/$defs/WorkerView"
+    },
+    {
+      "$ref": "#/$defs/ApiErrorEnvelope"
+    },
+    {
+      "$ref": "#/$defs/RenderManifest"
+    },
+    {
+      "$ref": "#/$defs/RenderLimits"
+    },
+    {
+      "$ref": "#/$defs/RenderVariantRequest"
+    },
+    {
+      "$ref": "#/$defs/RendererRegistration"
+    }
+  ],
+  "title": "WorkerProtocolV1",
+  "x-atrium-command-kinds": [
+    "opencode",
+    "command",
+    "git",
+    "design.render",
+    "worker.update"
+  ],
+  "x-atrium-protocol-version": 1
+}

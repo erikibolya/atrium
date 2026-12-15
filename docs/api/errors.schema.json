@@ -1,0 +1,318 @@
+{
+  "$defs": {
+    "ApiErrorBody": {
+      "description": "Inner `error` object of the REST error envelope.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode",
+          "description": "Stable typed machine code."
+        },
+        "details": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ErrorDetails"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional code-specific details."
+        },
+        "message": {
+          "description": "Short human-readable English message (UI localizes by code).",
+          "type": "string"
+        },
+        "request_id": {
+          "$ref": "#/$defs/RequestId",
+          "description": "Request correlation id matching the `X-Request-Id` response header."
+        },
+        "retryable": {
+          "description": "Advisory retry flag; `429`/`503` also set `Retry-After`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "request_id",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorCode": {
+      "description": "Stable machine error code. New codes may be added additively in v1; clients must fall back to the HTTP status for unknown codes.",
+      "examples": [
+        "malformed_request",
+        "validation_failed",
+        "invalid_cursor",
+        "not_found",
+        "auth_required",
+        "invalid_credentials",
+        "session_expired",
+        "invalid_token",
+        "csrf_failed",
+        "forbidden",
+        "insufficient_scope",
+        "revision_conflict",
+        "idempotency_conflict",
+        "lease_lost",
+        "conflict",
+        "payload_too_large",
+        "unsupported_media_type",
+        "rate_limited",
+        "protocol_unsupported",
+        "internal_error",
+        "dependency_unavailable"
+      ],
+      "type": "string",
+      "x-atrium-known-codes": [
+        "malformed_request",
+        "validation_failed",
+        "invalid_cursor",
+        "not_found",
+        "auth_required",
+        "invalid_credentials",
+        "session_expired",
+        "invalid_token",
+        "csrf_failed",
+        "forbidden",
+        "insufficient_scope",
+        "revision_conflict",
+        "idempotency_conflict",
+        "lease_lost",
+        "conflict",
+        "payload_too_large",
+        "unsupported_media_type",
+        "rate_limited",
+        "protocol_unsupported",
+        "internal_error",
+        "dependency_unavailable"
+      ]
+    },
+    "ErrorDetails": {
+      "description": "Typed `details` object on error envelopes. Known keys are typed; other keys are ignored by\nclients and tolerated on deserialization.",
+      "properties": {
+        "issues": {
+          "description": "Deterministic validation issues sorted by `(location, path, code)`.",
+          "items": {
+            "$ref": "#/$defs/ValidationIssue"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "Maximum accepted body/upload size for `payload_too_large`, in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retry_after_ms": {
+          "description": "Suggested delay before retrying a `429`/`503`, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "Current resource revision for `revision_conflict`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RequestId": {
+      "description": "Request correlation id matching the X-Request-Id header.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+      "type": "string"
+    },
+    "ValidationIssue": {
+      "description": "One deterministic validation issue placed in `details.issues`.",
+      "properties": {
+        "code": {
+          "description": "Short validator code such as `required`, `too_long`, `out_of_range`,\n`invalid_coordinate` or `unknown_field`.",
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/ValidationLocation",
+          "description": "Location of the invalid value (`body`, `query`, `path` or `header`)."
+        },
+        "message": {
+          "description": "Short English developer-facing message; never contains raw secret input or internals.",
+          "type": "string"
+        },
+        "path": {
+          "description": "RFC 6901 JSON Pointer relative to the location (`\"\"` for the root).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "location",
+        "message",
+        "path"
+      ],
+      "type": "object"
+    },
+    "ValidationLocation": {
+      "description": "Location a validation issue refers to.",
+      "oneOf": [
+        {
+          "const": "body",
+          "description": "JSON request body.",
+          "type": "string"
+        },
+        {
+          "const": "query",
+          "description": "Query string parameter.",
+          "type": "string"
+        },
+        {
+          "const": "path",
+          "description": "Path parameter.",
+          "type": "string"
+        },
+        {
+          "const": "header",
+          "description": "Request header.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://contracts.atrium.local/schemas/v1/errors.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Atrium error envelope and validation issue schema",
+  "properties": {
+    "error": {
+      "$ref": "#/$defs/ApiErrorBody",
+      "description": "Error payload."
+    }
+  },
+  "required": [
+    "error"
+  ],
+  "title": "ApiErrorEnvelope",
+  "type": "object",
+  "x-atrium-error-codes": [
+    {
+      "code": "malformed_request",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": "validation_failed",
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "code": "invalid_cursor",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": "not_found",
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "code": "auth_required",
+      "http_status": 401,
+      "retryable": false
+    },
+    {
+      "code": "invalid_credentials",
+      "http_status": 401,
+      "retryable": false
+    },
+    {
+      "code": "session_expired",
+      "http_status": 401,
+      "retryable": false
+    },
+    {
+      "code": "invalid_token",
+      "http_status": 401,
+      "retryable": false
+    },
+    {
+      "code": "csrf_failed",
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "code": "forbidden",
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "code": "insufficient_scope",
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "code": "revision_conflict",
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "code": "idempotency_conflict",
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "code": "lease_lost",
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "code": "conflict",
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "code": "payload_too_large",
+      "http_status": 413,
+      "retryable": false
+    },
+    {
+      "code": "unsupported_media_type",
+      "http_status": 415,
+      "retryable": false
+    },
+    {
+      "code": "rate_limited",
+      "http_status": 429,
+      "retryable": true
+    },
+    {
+      "code": "protocol_unsupported",
+      "http_status": 426,
+      "retryable": false
+    },
+    {
+      "code": "internal_error",
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "code": "dependency_unavailable",
+      "http_status": 503,
+      "retryable": true
+    }
+  ],
+  "x-atrium-open-enum": true
+}
