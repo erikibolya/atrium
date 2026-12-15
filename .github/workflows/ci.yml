@@ -84,6 +84,26 @@ jobs:
       - name: Test
         run: npm test --prefix apps/extension
 
+  desktop-ui:
+    name: Shared UI and desktop shell
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/tokens/package-lock.json
+            packages/ui/package-lock.json
+            apps/desktop/package-lock.json
+      - name: Build tokens
+        run: npm ci --prefix packages/tokens && npm run build --prefix packages/tokens
+      - name: Shared UI
+        run: npm ci --prefix packages/ui && npm run typecheck --prefix packages/ui && npm test --prefix packages/ui && npm run build --prefix packages/ui
+      - name: Desktop shell
+        run: npm ci --prefix apps/desktop && npm run typecheck --prefix apps/desktop && npm test --prefix apps/desktop && npm run build --prefix apps/desktop
+
   tokens:
     name: Design tokens package
     runs-on: ubuntu-latest
