@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+pub mod auth;
 pub mod config;
 pub mod db;
 pub mod error;
@@ -29,15 +30,33 @@ pub use error::{ApiError, ApiResult, ErrorCode};
 pub struct AppState {
     pool: PgPool,
     config: Arc<ServerConfig>,
+    auth: Arc<auth::AuthState>,
 }
 
 impl AppState {
     /// Creates application state from a database pool and validated configuration.
     #[must_use]
     pub fn new(pool: PgPool, config: ServerConfig) -> Self {
+        let auth_config = auth::AuthConfig::from_server_config(&config);
+        Self::with_auth(pool, config, auth_config, Arc::new(auth::SystemClock))
+    }
+
+    /// Creates application state with explicit auth configuration and injectable clock.
+    ///
+    /// Integration tests use this to inject fast test-only Argon2 parameters and a manual clock;
+    /// production uses [`AppState::new`] with production defaults and `ATRIUM_DEV_INSECURE_COOKIES`.
+    #[must_use]
+    pub fn with_auth(
+        pool: PgPool,
+        config: ServerConfig,
+        auth_config: auth::AuthConfig,
+        clock: Arc<dyn auth::Clock>,
+    ) -> Self {
+        let auth = Arc::new(auth::AuthState::new(pool.clone(), auth_config, clock));
         Self {
             pool,
             config: Arc::new(config),
+            auth,
         }
     }
 
@@ -51,6 +70,12 @@ impl AppState {
     #[must_use]
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    /// Returns the shared authentication state (password hashing, sessions, audit, rate limits).
+    #[must_use]
+    pub fn auth(&self) -> &auth::AuthState {
+        &self.auth
     }
 }
 
@@ -69,6 +94,7 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .merge(health::router())
+        .merge(auth::router())
         .fallback(fallback_not_found)
         .layer(trace_layer)
         .with_state(state)
