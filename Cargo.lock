@@ -103,6 +103,12 @@ dependencies = [
 [[package]]
 name = "atrium-worker"
 version = "0.1.0"
+dependencies = [
+ "atrium-core",
+ "serde",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "autocfg"
