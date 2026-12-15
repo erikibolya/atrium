@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en" data-atrium-theme="atrium-dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Atrium Capture</title>
+    <script src="theme-init.js"></script>
+    <link rel="stylesheet" href="tokens.css" />
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 19L12 5l7 14" />
+            <path d="M8.5 13h7" />
+          </svg>
+        </span>
+        <div>
+          <h1 class="app-title">Atrium Capture</h1>
+          <p class="app-subtitle">Visual intake &amp; proof</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="connection-pill" class="pill pill--neutral">Offline</span>
+        <button id="theme-toggle" class="icon-button" type="button" title="Switch theme" aria-label="Switch theme">Light</button>
+      </div>
+    </header>
+
+    <main class="panel-stack">
+      <section class="card" aria-labelledby="connection-heading">
+        <div class="card-head">
+          <h2 id="connection-heading" class="card-title">Connection</h2>
+          <span id="connection-summary" class="footnote">Not connected</span>
+        </div>
+        <form id="connection-form" class="form-stack" novalidate>
+          <label class="field">
+            <span class="field-label">Server URL</span>
+            <input id="server-url" class="input" type="url" inputmode="url" placeholder="http://127.0.0.1:8080" autocomplete="url" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span class="field-label">Scoped personal access token</span>
+            <input id="pat-token" class="input" type="password" placeholder="atr_pat_…" autocomplete="off" spellcheck="false" />
+          </label>
+          <p class="hint">Use a scoped <code>atr_pat_</code> token with capture access. It is stored only in this browser profile and sent only to the server URL above.</p>
+          <div class="button-row">
+            <button id="connect-button" class="button button--primary" type="submit">Connect</button>
+            <button id="disconnect-button" class="button" type="button" hidden>Disconnect</button>
+          </div>
+        </form>
+        <p id="connection-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section class="card" aria-labelledby="capture-heading">
+        <div class="card-head">
+          <h2 id="capture-heading" class="card-title">Capture</h2>
+        </div>
+        <p id="tab-context" class="context-line">Checking the current tab…</p>
+        <button id="capture-button" class="button button--primary button--wide" type="button">Screenshot current tab</button>
+        <p class="hint">Freezes the visible tab in an in-page overlay. Notes stay in this panel; shapes are stored as normalized coordinates.</p>
+        <p id="capture-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="draft-card" class="card" aria-labelledby="draft-heading" hidden>
+        <div class="card-head">
+          <h2 id="draft-heading" class="card-title">Draft</h2>
+          <span id="draft-meta" class="footnote"></span>
+        </div>
+        <p id="draft-context" class="context-line"></p>
+        <p id="draft-offline-note" class="offline-note">Saved locally in this browser profile. Connect to send it to Atrium.</p>
+        <div id="annotation-list" class="annotation-list"></div>
+        <p id="annotation-empty" class="empty-state">No annotations yet. Draw on the page overlay with the open tools.</p>
+        <label class="field">
+          <span class="field-label">Summary for Atrium</span>
+          <textarea id="draft-summary" class="input textarea" rows="3" maxlength="4000" placeholder="What should the agent look at?"></textarea>
+        </label>
+        <div class="button-row">
+          <button id="reopen-overlay" class="button" type="button">Edit on page</button>
+          <button id="submit-capture" class="button button--primary" type="button">Send to Atrium</button>
+          <button id="discard-draft" class="button button--danger" type="button">Discard</button>
+        </div>
+        <p id="draft-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+    </main>
+
+    <footer class="status-bar">
+      <span id="status-bar-text">No local drafts</span>
+      <span id="status-bar-version">Atrium Capture</span>
+    </footer>
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

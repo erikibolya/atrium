@@ -1,0 +1,238 @@
+/* Atrium Capture overlay — consumes only semantic --atrium-* tokens. */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--atrium-bg-canvas);
+  color: var(--atrium-text-primary);
+  font-family: var(--atrium-font-sans);
+  font-size: var(--atrium-text-sm);
+}
+
+.overlay-canvas {
+  display: block;
+  width: 100vw;
+  height: 100vh;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+
+.overlay-canvas.is-select {
+  cursor: default;
+}
+
+.overlay-canvas.is-draw {
+  cursor: crosshair;
+}
+
+.overlay-rail {
+  position: fixed;
+  left: var(--atrium-space-3);
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--atrium-space-1);
+  padding: var(--atrium-space-1);
+  background: var(--atrium-bg-toolbar);
+  border: 1px solid var(--atrium-border-default);
+  border-radius: var(--atrium-radius-md);
+  box-shadow: var(--atrium-shadow-panel);
+}
+
+.rail-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--atrium-space-1);
+}
+
+.rail-swatches {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: var(--atrium-space-1);
+}
+
+.rail-divider {
+  width: 100%;
+  height: 1px;
+  background: var(--atrium-border-subtle);
+  margin: var(--atrium-space-1) 0;
+}
+
+.tool-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  background: var(--atrium-bg-panel);
+  color: var(--atrium-text-secondary);
+  border: 1px solid var(--atrium-border-subtle);
+  border-radius: var(--atrium-radius-sm);
+  cursor: pointer;
+  transition:
+    background var(--atrium-motion-fast) var(--atrium-motion-ease),
+    border-color var(--atrium-motion-fast) var(--atrium-motion-ease),
+    color var(--atrium-motion-fast) var(--atrium-motion-ease);
+}
+
+.tool-button svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.tool-button:hover:not(:disabled) {
+  background: var(--atrium-bg-hover);
+  border-color: var(--atrium-border-strong);
+  color: var(--atrium-text-primary);
+}
+
+.tool-button.is-active {
+  background: var(--atrium-bg-selected);
+  border-color: var(--atrium-brand);
+  color: var(--atrium-text-primary);
+}
+
+.tool-button:focus-visible,
+.swatch:focus-visible {
+  outline: 2px solid var(--atrium-focus-ring);
+  outline-offset: 1px;
+}
+
+.tool-button:disabled {
+  color: var(--atrium-text-disabled);
+  background: var(--atrium-bg-panel);
+  border-color: var(--atrium-border-subtle);
+  cursor: not-allowed;
+}
+
+.tool-button--danger:hover:not(:disabled) {
+  color: var(--atrium-danger);
+  border-color: var(--atrium-danger-border);
+  background: var(--atrium-danger-bg);
+}
+
+.tool-button--close:hover {
+  color: var(--atrium-danger);
+  border-color: var(--atrium-danger-border);
+}
+
+.swatch {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border-radius: var(--atrium-radius-full);
+  border: 1px solid var(--atrium-border-strong);
+  background: var(--swatch-color);
+  cursor: pointer;
+}
+
+.swatch.is-active {
+  outline: 2px solid var(--atrium-focus-ring);
+  outline-offset: 1px;
+}
+
+.swatch--yellow {
+  --swatch-color: var(--atrium-annotation-yellow);
+}
+
+.swatch--orange {
+  --swatch-color: var(--atrium-annotation-orange);
+}
+
+.swatch--red {
+  --swatch-color: var(--atrium-annotation-red);
+}
+
+.swatch--pink {
+  --swatch-color: var(--atrium-annotation-pink);
+}
+
+.swatch--purple {
+  --swatch-color: var(--atrium-annotation-purple);
+}
+
+.swatch--blue {
+  --swatch-color: var(--atrium-annotation-blue);
+}
+
+.swatch--teal {
+  --swatch-color: var(--atrium-annotation-teal);
+}
+
+.swatch--green {
+  --swatch-color: var(--atrium-annotation-green);
+}
+
+.overlay-hint {
+  position: fixed;
+  top: var(--atrium-space-3);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1;
+  margin: 0;
+  max-width: min(620px, calc(100vw - 140px));
+  padding: var(--atrium-space-1) var(--atrium-space-3);
+  background: var(--atrium-bg-overlay);
+  color: var(--atrium-text-secondary);
+  border: 1px solid var(--atrium-border-subtle);
+  border-radius: var(--atrium-radius-full);
+  font-size: var(--atrium-text-xs);
+  text-align: center;
+  pointer-events: none;
+}
+
+.overlay-status {
+  position: fixed;
+  bottom: var(--atrium-space-3);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  margin: 0;
+  max-width: min(680px, calc(100vw - 140px));
+  padding: var(--atrium-space-1) var(--atrium-space-3);
+  background: var(--atrium-bg-overlay);
+  color: var(--atrium-text-primary);
+  border: 1px solid var(--atrium-border-default);
+  border-radius: var(--atrium-radius-full);
+  font-size: var(--atrium-text-xs);
+  text-align: center;
+  pointer-events: none;
+}
+
+.overlay-status:empty {
+  display: none;
+}
+
+.overlay-status[data-tone="error"] {
+  color: var(--atrium-danger);
+  border-color: var(--atrium-danger-border);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

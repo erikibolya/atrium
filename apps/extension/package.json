@@ -1,0 +1,27 @@
+{
+  "name": "@atrium/extension",
+  "version": "0.1.0",
+  "description": "Atrium Capture — MV3 screenshot/annotation extension skeleton (successor to Redline).",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.15.0 <25"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node scripts/build.mjs && node scripts/test.mjs",
+    "test:unit": "node scripts/test.mjs",
+    "icons": "node scripts/generate-icons.mjs"
+  },
+  "dependencies": {
+    "@atrium/annotations": "file:../../packages/annotations"
+  },
+  "devDependencies": {
+    "@types/chrome": "0.3.10",
+    "@types/node": "24.19.5",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}

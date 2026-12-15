@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en" data-atrium-theme="atrium-dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Atrium Capture — annotate</title>
+    <script src="theme-init.js"></script>
+    <link rel="stylesheet" href="tokens.css" />
+    <link rel="stylesheet" href="overlay.css" />
+  </head>
+  <body>
+    <canvas id="overlay-canvas" class="overlay-canvas is-draw" tabindex="0" aria-label="Frozen page annotation canvas"></canvas>
+
+    <div id="overlay-toolbar" class="overlay-rail" role="toolbar" aria-label="Annotation tools" aria-orientation="vertical">
+      <div class="rail-group" role="group" aria-label="Tools">
+        <button class="tool-button" type="button" data-tool="select" title="Select / move (V)" aria-label="Select or move" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l6 16 2.5-6 6-2.5z" /></svg>
+        </button>
+        <button class="tool-button is-active" type="button" data-tool="rectangle" title="Rectangle (R)" aria-label="Rectangle" aria-pressed="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="6" width="16" height="12" rx="1.5" /></svg>
+        </button>
+        <button class="tool-button" type="button" data-tool="ellipse" title="Ellipse (E)" aria-label="Ellipse" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="12" rx="8" ry="6" /></svg>
+        </button>
+        <button class="tool-button" type="button" data-tool="arrow" title="Arrow (A)" aria-label="Arrow" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19L19 5M13 5h6v6" /></svg>
+        </button>
+        <button class="tool-button" type="button" data-tool="freehand" title="Freehand (P)" aria-label="Freehand" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17c3-6 5 2 8-2s4-6 8-5" /></svg>
+        </button>
+        <button class="tool-button" type="button" data-tool="pin" title="Numbered pin (N)" aria-label="Numbered pin" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s6-5.2 6-10a6 6 0 10-12 0c0 4.8 6 10 6 10z" /><circle cx="12" cy="11" r="2" /></svg>
+        </button>
+      </div>
+
+      <div class="rail-divider" role="separator"></div>
+
+      <div class="rail-group rail-swatches" role="group" aria-label="Annotation color">
+        <button class="swatch swatch--yellow" type="button" data-color-token="yellow" title="Yellow" aria-label="Yellow" aria-pressed="false"></button>
+        <button class="swatch swatch--orange" type="button" data-color-token="orange" title="Orange" aria-label="Orange" aria-pressed="false"></button>
+        <button class="swatch swatch--red is-active" type="button" data-color-token="red" title="Red" aria-label="Red" aria-pressed="true"></button>
+        <button class="swatch swatch--pink" type="button" data-color-token="pink" title="Pink" aria-label="Pink" aria-pressed="false"></button>
+        <button class="swatch swatch--purple" type="button" data-color-token="purple" title="Purple" aria-label="Purple" aria-pressed="false"></button>
+        <button class="swatch swatch--blue" type="button" data-color-token="blue" title="Blue" aria-label="Blue" aria-pressed="false"></button>
+        <button class="swatch swatch--teal" type="button" data-color-token="teal" title="Teal" aria-label="Teal" aria-pressed="false"></button>
+        <button class="swatch swatch--green" type="button" data-color-token="green" title="Green" aria-label="Green" aria-pressed="false"></button>
+      </div>
+
+      <div class="rail-divider" role="separator"></div>
+
+      <div class="rail-group" role="group" aria-label="History">
+        <button id="overlay-undo" class="tool-button" type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14l-4-4 4-4" /><path d="M5 10h7a5 5 0 010 10h-1" /></svg>
+        </button>
+        <button id="overlay-redo" class="tool-button" type="button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14l4-4-4-4" /><path d="M19 10h-7a5 5 0 000 10h1" /></svg>
+        </button>
+        <button id="overlay-delete" class="tool-button tool-button--danger" type="button" title="Delete selected (Delete)" aria-label="Delete selected" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13M10 11v6M14 11v6" /></svg>
+        </button>
+      </div>
+
+      <div class="rail-divider" role="separator"></div>
+
+      <button id="overlay-close" class="tool-button tool-button--close" type="button" title="Close overlay" aria-label="Close overlay">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+      </button>
+    </div>
+
+    <p id="overlay-hint" class="overlay-hint">Draw on the frozen page. Notes live in the Atrium Capture side panel.</p>
+    <p id="overlay-status" class="overlay-status" role="status" aria-live="polite"></p>
+    <script type="module" src="overlay.js"></script>
+  </body>
+</html>
