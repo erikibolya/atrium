@@ -1,0 +1,479 @@
+//! Project CRUD, settings and archive handlers (`/api/v1/projects`).
+
+use atrium_contracts::ProjectStatus;
+use atrium_contracts::domain::MergePolicy;
+use atrium_contracts::projects::{
+    ArchiveProjectRequest, CreateProjectRequest, ProjectListQuery, ProjectPage,
+    UpdateProjectRequest,
+};
+use atrium_contracts::validation::{Validate, ValidationIssue};
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use axum::routing::{get, post};
+use serde_json::json;
+use sqlx::types::Json;
+use sqlx::{Postgres, QueryBuilder};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::audit::{AuditAction, AuditRecord};
+use crate::auth::Principal;
+use crate::auth::RequestContext;
+use crate::authz::{AccessPolicy, Capability, ProjectListScope};
+use crate::error::{ApiError, ApiResult, ErrorCode};
+use crate::projects::access::{
+    authorize_read, lock_and_authorize, record_audit_in_tx, require_actor,
+};
+use crate::projects::http::{
+    BASELINE_REVISION, body_validation_failed, check_expected_revision, database_error,
+    decode_cursor, effective_limit, encode_cursor, escape_like_pattern, json_ok, parse_if_match,
+    parse_path_uuid, parse_query, query_validation_failed, read_json_body,
+    read_json_body_or_default, validate_body, write_error,
+};
+use crate::projects::store;
+
+const DEFAULT_BRANCH: &str = "dev";
+
+const DEFAULT_PROJECT_ROLES: [(&str, &str, &str); 3] = [
+    (
+        "orchestrator",
+        "Orchestrator",
+        "Coordinates tasks and reviews.",
+    ),
+    (
+        "programmer",
+        "Programmer",
+        "Implements tasks in a task worktree.",
+    ),
+    (
+        "reviewer",
+        "Reviewer",
+        "Reviews verified changes before merge.",
+    ),
+];
+
+fn status_str(status: ProjectStatus) -> &'static str {
+    match status {
+        ProjectStatus::Active => "active",
+        ProjectStatus::Archived => "archived",
+    }
+}
+
+fn derive_slug(name: &str, id: Uuid) -> String {
+    let mut slug = String::new();
+    let mut previous_hyphen = false;
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+            previous_hyphen = false;
+        } else if !previous_hyphen && !slug.is_empty() {
+            slug.push('-');
+            previous_hyphen = true;
+        }
+    }
+    let mut slug = slug.trim_matches('-').to_owned();
+    if slug.len() > 80 {
+        slug.truncate(80);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() {
+        let short = id.simple().to_string();
+        let short = short.chars().take(8).collect::<String>();
+        slug = format!("project-{short}");
+    }
+    slug
+}
+
+fn ensure_non_blank(value: &str, path: &str) -> ApiResult<()> {
+    if value.trim().is_empty() {
+        return Err(body_validation_failed(vec![ValidationIssue::body(
+            path,
+            "required",
+            "Must not be blank.",
+        )]));
+    }
+    Ok(())
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    principal: Principal,
+    context: RequestContext,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    if !AccessPolicy::allows_global(
+        actor.global_role,
+        crate::authz::GlobalCapability::CreateProject,
+    ) {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "You do not have permission to create projects.",
+        ));
+    }
+    let body: CreateProjectRequest = read_json_body(request).await?;
+    validate_body(&body)?;
+    ensure_non_blank(&body.name, "/name")?;
+
+    let project_id = Uuid::now_v7();
+    let slug = body
+        .slug
+        .clone()
+        .unwrap_or_else(|| derive_slug(&body.name, project_id));
+    let description = body.description.clone().unwrap_or_default();
+    let default_branch = body
+        .default_branch
+        .clone()
+        .unwrap_or_else(|| DEFAULT_BRANCH.to_owned());
+    let repository_url = body.repository_url.clone();
+    let verify_command = body.verify_command.clone();
+    let review_policy = body.review_policy.unwrap_or(MergePolicy::HumanApproval);
+    let settings = body.settings.clone().unwrap_or_default();
+    let now = state.auth().now();
+
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+
+    let insert_project = concat!(
+        "INSERT INTO projects (id, name, slug, description, status, archived_at, ",
+        "default_branch, repository_url, verify_command, review_policy, settings, created_by, ",
+        "created_at, updated_at) VALUES ($1, $2, $3, $4, 'active', NULL, $5, $6, $7, $8, $9, ",
+        "$10, $11, $11) RETURNING ",
+        "id, name, slug, description, status, archived_at, default_branch, repository_url, ",
+        "verify_command, review_policy, settings, created_by, created_at, updated_at"
+    );
+    let project_row = sqlx::query(insert_project)
+        .bind(project_id)
+        .bind(&body.name)
+        .bind(&slug)
+        .bind(&description)
+        .bind(&default_branch)
+        .bind(&repository_url)
+        .bind(&verify_command)
+        .bind(review_policy.as_str())
+        .bind(Json(serde_json::Value::Object(settings)))
+        .bind(actor.account_id)
+        .bind(now)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|error| write_error(&error, "Project slug already exists."))?;
+    let project = store::project_from_row(&project_row)?;
+
+    sqlx::query(
+        "INSERT INTO project_memberships (project_id, account_id, role, created_by, created_at, updated_at) \
+         VALUES ($1, $2, 'manager', $2, $3, $3)",
+    )
+    .bind(project_id)
+    .bind(actor.account_id)
+    .bind(now)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+
+    for (key, name, description) in DEFAULT_PROJECT_ROLES {
+        sqlx::query(
+            "INSERT INTO roles (id, project_id, key, name, description, system, status, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, true, 'active', $6, $6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(project_id)
+        .bind(key)
+        .bind(name)
+        .bind(description)
+        .bind(now)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    }
+
+    let audit = AuditRecord::new(actor.audit_actor(), AuditAction::ProjectCreated)
+        .with_project_id(project_id)
+        .with_target_ref("project", project_id)
+        .with_metadata(json!({
+            "slug": project.slug,
+            "default_branch": project.default_branch,
+            "review_policy": project.review_policy.as_str(),
+            "seeded_roles": ["orchestrator", "programmer", "reviewer"],
+        }));
+    record_audit_in_tx(&mut tx, &context, audit).await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+
+    json_ok(&project.to_view()?, Some(BASELINE_REVISION))
+}
+
+async fn list_projects(
+    State(state): State<AppState>,
+    principal: Principal,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let query: ProjectListQuery = parse_query(&request)?;
+    query.validate().map_err(query_validation_failed)?;
+    let limit = effective_limit(query.limit)?;
+    let q = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let status = query.status.unwrap_or(ProjectStatus::Active);
+    let scope = format!(
+        "projects:v1:status={}:q={}",
+        status_str(status),
+        q.unwrap_or("")
+    );
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(|cursor| decode_cursor(cursor, &scope))
+        .transpose()?;
+
+    let mut connection = state
+        .pool()
+        .acquire()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let mut builder =
+        QueryBuilder::<Postgres>::new(format!("SELECT {} FROM projects p", store::PROJECT_COLUMNS));
+    if AccessPolicy::project_list_scope(actor.global_role) == ProjectListScope::MemberProjects {
+        builder
+            .push(" JOIN project_memberships m ON m.project_id = p.id AND m.account_id = ")
+            .push_bind(actor.account_id);
+    }
+    builder
+        .push(" WHERE p.status = ")
+        .push_bind(status_str(status));
+    if let Some(q) = q {
+        let pattern = format!("%{}%", escape_like_pattern(q));
+        builder
+            .push(" AND (p.name ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '\\' OR p.slug ILIKE ")
+            .push_bind(pattern)
+            .push(" ESCAPE '\\')");
+    }
+    if let Some(cursor) = cursor {
+        builder
+            .push(" AND (p.created_at, p.id) < (")
+            .push_bind(cursor.created_at)
+            .push(", ")
+            .push_bind(cursor.id)
+            .push(")");
+    }
+    let fetch_limit = i64::from(limit) + 1;
+    builder
+        .push(" ORDER BY p.created_at DESC, p.id DESC LIMIT ")
+        .push_bind(fetch_limit);
+
+    let rows = builder
+        .build()
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(|error| database_error(&error))?;
+    let page_size = usize::try_from(limit).map_err(|_| ApiError::internal_error())?;
+    let has_more = rows.len() > page_size;
+    let mut items = Vec::with_capacity(rows.len().min(page_size));
+    let mut last_position = None;
+    for row in rows.iter().take(page_size) {
+        let project = store::project_from_row(row)?;
+        last_position = Some(crate::projects::http::CursorPosition {
+            created_at: project.created_at,
+            id: project.id,
+        });
+        items.push(project.to_view()?);
+    }
+    let next_cursor = if has_more {
+        last_position
+            .map(|position| encode_cursor(&scope, position))
+            .transpose()?
+    } else {
+        None
+    };
+    let page = ProjectPage::new(items, next_cursor);
+    json_ok(&page, None)
+}
+
+async fn get_project(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project_id): Path<String>,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let mut connection = state
+        .pool()
+        .acquire()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let project =
+        authorize_read(&mut connection, project_id, &actor, Capability::ProjectRead).await?;
+    let view = project.to_view()?;
+    json_ok(&view, Some(BASELINE_REVISION))
+}
+
+async fn update_project(
+    State(state): State<AppState>,
+    principal: Principal,
+    context: RequestContext,
+    Path(project_id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let project =
+        lock_and_authorize(tx.as_mut(), project_id, &actor, Capability::ProjectUpdate).await?;
+
+    let if_match = parse_if_match(request.headers())?;
+    let body: UpdateProjectRequest = read_json_body(request).await?;
+    validate_body(&body)?;
+    check_expected_revision(body.expected_revision, if_match, BASELINE_REVISION)?;
+    if let Some(name) = body.name.as_deref() {
+        ensure_non_blank(name, "/name")?;
+    }
+
+    let mut changed_fields = Vec::new();
+    let UpdateProjectRequest {
+        name,
+        slug,
+        description,
+        default_branch,
+        repository_url,
+        verify_command,
+        review_policy,
+        settings,
+        expected_revision: _,
+    } = body;
+    let mut name_value = project.name.clone();
+    if let Some(value) = name {
+        name_value = value;
+        changed_fields.push("name");
+    }
+    let mut slug_value = project.slug.clone();
+    if let Some(value) = slug {
+        slug_value = value;
+        changed_fields.push("slug");
+    }
+    let mut description_value = project.description.clone();
+    if let Some(value) = description {
+        description_value = value.unwrap_or_default();
+        changed_fields.push("description");
+    }
+    let mut branch_value = project.default_branch.clone();
+    if let Some(value) = default_branch {
+        branch_value = value;
+        changed_fields.push("default_branch");
+    }
+    let mut repository_url_value = project.repository_url.clone();
+    if let Some(value) = repository_url {
+        repository_url_value = value;
+        changed_fields.push("repository_url");
+    }
+    let mut verify_command_value = project.verify_command.clone();
+    if let Some(value) = verify_command {
+        verify_command_value = value;
+        changed_fields.push("verify_command");
+    }
+    let mut review_policy_value = project.review_policy;
+    if let Some(value) = review_policy {
+        review_policy_value = value;
+        changed_fields.push("review_policy");
+    }
+    let mut settings_value = project.settings.clone();
+    if let Some(value) = settings {
+        settings_value = value;
+        changed_fields.push("settings");
+    }
+    let now = state.auth().now();
+    let update_sql = concat!(
+        "UPDATE projects SET name = $2, slug = $3, description = $4, default_branch = $5, ",
+        "repository_url = $6, verify_command = $7, review_policy = $8, settings = $9, ",
+        "updated_at = $10 WHERE id = $1 RETURNING ",
+        "id, name, slug, description, status, archived_at, default_branch, repository_url, ",
+        "verify_command, review_policy, settings, created_by, created_at, updated_at"
+    );
+    let row = sqlx::query(update_sql)
+        .bind(project_id)
+        .bind(&name_value)
+        .bind(&slug_value)
+        .bind(&description_value)
+        .bind(&branch_value)
+        .bind(&repository_url_value)
+        .bind(&verify_command_value)
+        .bind(review_policy_value.as_str())
+        .bind(Json(serde_json::Value::Object(settings_value)))
+        .bind(now)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|error| write_error(&error, "Project slug already exists."))?;
+    let updated = store::project_from_row(&row)?;
+    let audit = AuditRecord::new(actor.audit_actor(), AuditAction::ProjectUpdated)
+        .with_project_id(project_id)
+        .with_target_ref("project", project_id)
+        .with_metadata(json!({ "fields": changed_fields }));
+    record_audit_in_tx(&mut tx, &context, audit).await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    json_ok(&updated.to_view()?, Some(BASELINE_REVISION))
+}
+
+async fn archive_project(
+    State(state): State<AppState>,
+    principal: Principal,
+    context: RequestContext,
+    Path(project_id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    lock_and_authorize(tx.as_mut(), project_id, &actor, Capability::ProjectArchive).await?;
+    let if_match = parse_if_match(request.headers())?;
+    let body: ArchiveProjectRequest = read_json_body_or_default(request).await?;
+    check_expected_revision(body.expected_revision, if_match, BASELINE_REVISION)?;
+    let now = state.auth().now();
+    let row = sqlx::query(
+        "UPDATE projects SET status = 'archived', archived_at = $2, updated_at = $2 \
+         WHERE id = $1 RETURNING id, name, slug, description, status, archived_at, \
+         default_branch, repository_url, verify_command, review_policy, settings, created_by, \
+         created_at, updated_at",
+    )
+    .bind(project_id)
+    .bind(now)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let project = store::project_from_row(&row)?;
+    let audit = AuditRecord::new(actor.audit_actor(), AuditAction::ProjectArchived)
+        .with_project_id(project_id)
+        .with_target_ref("project", project_id)
+        .with_metadata(json!({ "status": "archived" }));
+    record_audit_in_tx(&mut tx, &context, audit).await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    json_ok(&project.to_view()?, Some(BASELINE_REVISION))
+}
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/projects", get(list_projects).post(create_project))
+        .route(
+            "/api/v1/projects/{project_id}",
+            get(get_project).patch(update_project),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/archive",
+            post(archive_project),
+        )
+}
