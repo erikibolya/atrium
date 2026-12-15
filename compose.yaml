@@ -1,0 +1,27 @@
+name: atrium
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: atrium-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-atrium}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-atrium}
+      POSTGRES_DB: ${POSTGRES_DB:-atrium_dev}
+    ports:
+      - "${ATRIUM_DB_PORT:-5432}:5432"
+    volumes:
+      - atrium-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    command:
+      - postgres
+      - -c
+      - timezone=UTC
+
+volumes:
+  atrium-postgres-data:

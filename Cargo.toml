@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/atrium-core",
+    "crates/atrium-contracts",
+    "crates/atrium-server",
+    "crates/atrium-worker",
+    "crates/atrium-renderer",
+    "crates/atrium-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = ""
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"
+
+[profile.dev]
+debug = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
