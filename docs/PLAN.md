@@ -54,7 +54,7 @@ roles/agents/worker registration records; core task/run/goal state rules tested.
 Tasks:
 - [x] **P1-01 Postgres baseline & migrations**: `_sqlx_migrations` baseline (squashed schema, no
    legacy migration baggage), naming/timestamps/IDs; migration tests.
-- [ ] **P1-02 Auth core**: Argon2id passwords, sessions, CSRF, cookie policy, login/logout/me,
+- [x] **P1-02 Auth core**: Argon2id passwords, sessions, CSRF, cookie policy, login/logout/me,
   password change, rate limiting, audit events.
 - [ ] **P1-03 Accounts & invites/reset**: owner bootstrap, user CRUD, invite/reset one-time links
   (hashed tokens, TTL/revocation), statuses.
