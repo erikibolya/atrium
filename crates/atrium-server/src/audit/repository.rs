@@ -35,21 +35,22 @@ pub const MAX_IP_ADDRESS_CHARS: usize = 128;
 /// Maximum stored user-agent field length after redaction.
 pub const MAX_USER_AGENT_CHARS: usize = 512;
 
-const INSERT_AUDIT_EVENT_SQL: &str = "\
-INSERT INTO audit_events (\
-    id, actor_type, actor_id, actor_account_id, actor_token_id, project_id,\
-    action, target_type, target_id, outcome, request_id, metadata,\
-    ip_address, user_agent\
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)\
-RETURNING id, seq, actor_type, actor_id, actor_account_id, actor_token_id, project_id,\
-    action, target_type, target_id, outcome, request_id, metadata, ip_address, user_agent,\
-    created_at";
+const INSERT_AUDIT_EVENT_SQL: &str = concat!(
+    "INSERT INTO audit_events (",
+    "id, actor_type, actor_id, actor_account_id, actor_token_id, project_id, ",
+    "action, target_type, target_id, outcome, request_id, metadata, ",
+    "ip_address, user_agent",
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ",
+    "RETURNING id, seq, actor_type, actor_id, actor_account_id, actor_token_id, project_id, ",
+    "action, target_type, target_id, outcome, request_id, metadata, ip_address, user_agent, ",
+    "created_at"
+);
 
-const SELECT_AUDIT_EVENTS_SQL: &str = "\
-SELECT id, seq, actor_type, actor_id, actor_account_id, actor_token_id, project_id,\
-    action, target_type, target_id, outcome, request_id, metadata, ip_address, user_agent,\
-    created_at\
-FROM audit_events WHERE TRUE";
+const SELECT_AUDIT_EVENTS_SQL: &str = concat!(
+    "SELECT id, seq, actor_type, actor_id, actor_account_id, actor_token_id, project_id, ",
+    "action, target_type, target_id, outcome, request_id, metadata, ip_address, user_agent, ",
+    "created_at FROM audit_events WHERE TRUE"
+);
 
 /// Errors returned by the audit repository.
 ///
