@@ -78,7 +78,7 @@ Tasks:
   recovery, stale-run reconciliation, idempotent commands; concurrency tests against Postgres.
 - [ ] **P2-02 Worker protocol**: registration, capabilities/toolchains/capacity, heartbeat,
   command envelope/result, streaming events, version mismatch/stale-build reporting.
-- [ ] **P2-03 Worktree service**: one worktree per task run, base branch resolution, reuse +
+- [x] **P2-03 Worktree service**: one worktree per task run, base branch resolution, reuse +
   clean sync with default branch, conflict abort, dirty tree rejection, cleanup; tests.
 - [x] **P2-04 Command runner & process containment**: bounded output/timeouts/process groups,
   env allowlist, PATH/global-tool guards, shell/sandbox abstractions; tests.
