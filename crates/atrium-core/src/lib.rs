@@ -1,7 +1,50 @@
 //! Atrium domain rules: pure task/run/loop state, validation and scheduling primitives.
 //!
-//! This crate must not depend on I/O, async runtimes, databases or web frameworks. Feature work
-//! starts in P1-06; P0 only establishes the workspace boundary.
+//! This crate is deliberately pure: it performs no I/O and depends on no database, async runtime,
+//! HTTP framework or environment. Every rule here is deterministic and unit-tested so the server,
+//! worker and clients can share one definition.
+//!
+//! The main areas are:
+//!
+//! - [`TaskStatus`], [`TaskKind`], [`RunStatus`] and typed ids ([`ProjectId`], [`TaskId`],
+//!   [`RunId`]).
+//! - [`TaskStateMachine`] and [`RunStateMachine`] transition validation.
+//! - [`ParentGoalStatusRule`] for deriving goal status from children.
+//! - [`FailureReason`], [`FailureClass`] and the shared [`classify_failure`] /
+//!   [`is_infrastructure`] predicates.
+//! - [`AttemptBudget`], [`RepeatedFailureGate`] and failure resolution.
+//! - [`ReviewFeedbackSignature`], [`ReviewFeedbackHistory`] and [`ReviewFeedbackPolicy`].
+//! - Deterministic fair-share scheduling in [`allocate`], [`choose_next`] and [`next_rotation`].
+//! - Simple spend-limit evaluation in [`evaluate_budget`].
 
-/// Crate marker used until domain modules land in P1.
-pub const CRATE_MARKER: &str = "atrium-core";
+#![forbid(unsafe_code)]
+
+mod attempts;
+mod budget;
+mod failure;
+mod fair_share;
+mod goal;
+mod ids;
+mod model;
+mod review;
+mod state;
+
+pub use attempts::{
+    AttemptBudget, AttemptError, BlockReason, DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_INFRASTRUCTURE_ATTEMPTS, FailureAction, FailureResolution, RepeatedFailureGate,
+};
+pub use budget::{BudgetEvaluation, evaluate_budget};
+pub use failure::{
+    FailureClass, FailureReason, MSB3026, MSB3027, RunFailureClassifier, classify_failure,
+    contains_msb_lock_marker, is_infrastructure, is_task_attributable_failure,
+};
+pub use fair_share::{ProjectShare, allocate, choose_next, next_rotation};
+pub use goal::ParentGoalStatusRule;
+pub use ids::{ProjectId, RunId, TaskId};
+pub use model::{MergePolicy, RunStatus, TaskKind, TaskStatus};
+pub use review::{
+    ReviewEvidence, ReviewFeedbackAction, ReviewFeedbackHistory, ReviewFeedbackInput,
+    ReviewFeedbackLimits, ReviewFeedbackPolicy, ReviewFeedbackReason, ReviewFeedbackSignature,
+    ReviewFinding, ReviewFindingSeverity, ReviewResolution, ReviewVerdict,
+};
+pub use state::{RunStateMachine, RunTransitionError, TaskStateMachine, TaskTransitionError};
