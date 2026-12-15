@@ -374,7 +374,14 @@ async fn assert_schema_columns(pool: &PgPool) {
         .chain(["_sqlx_migrations"])
         .collect();
     let actual_tables: BTreeSet<&str> = actual.keys().map(String::as_str).collect();
-    assert_eq!(actual_tables, expected_tables);
+    // Forward migrations add runtime tables; every baseline table must still exist with its exact
+    // baseline columns. Extra tables belong to later migrations and are covered by their own tests.
+    for table in &expected_tables {
+        assert!(
+            actual_tables.contains(table),
+            "baseline table {table} is missing from migrated schema"
+        );
+    }
 
     for (table, expected_columns) in &expected {
         let columns = actual.get(*table).expect("table exists");
@@ -565,15 +572,24 @@ async fn baseline_migration_applies_from_clean_database_and_is_idempotent() {
     .fetch_all(pool)
     .await
     .expect("read migration metadata");
-    assert_eq!(applied.len(), 1);
-    assert_eq!(applied[0].0, 1);
-    assert!(applied[0].1);
-    assert_eq!(applied[0].2, "baseline");
-    assert_eq!(
-        migrations::embedded_versions(),
-        vec![1],
-        "baseline must be the only embedded migration"
+    let embedded = migrations::embedded_versions();
+    assert!(
+        embedded.starts_with(&[1]),
+        "baseline migration 0001 must remain the first embedded migration"
     );
+    assert_eq!(
+        applied.len(),
+        embedded.len(),
+        "all embedded migrations must be applied on a clean database"
+    );
+    for (index, version) in embedded.iter().enumerate() {
+        assert_eq!(applied[index].0, *version);
+        assert!(
+            applied[index].1,
+            "embedded migration {version} must succeed"
+        );
+    }
+    assert_eq!(applied[0].2, "baseline");
 
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT table_name::text FROM information_schema.tables
@@ -589,7 +605,12 @@ async fn baseline_migration_applies_from_clean_database_and_is_idempotent() {
         .map(|table| (*table).to_owned())
         .chain(["_sqlx_migrations".to_owned()])
         .collect();
-    assert_eq!(actual_tables, expected_tables);
+    for table in &expected_tables {
+        assert!(
+            actual_tables.contains(table),
+            "baseline table {table} is missing after migrations"
+        );
+    }
 
     db.run_migrations()
         .await
