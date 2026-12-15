@@ -117,8 +117,8 @@ orchestrator auto-curator path.
 
 ## ADR-010 — Naming and repository policy
 
-**Decision.** Product/suite name: **Atrium**. Sub-brands: Atrium Studio, Atrium Capture, Atrium
-Brief, Atrium Ops. Repository is created locally at `D:\dev\Atrium` first; a remote is added
+**Decision.** Product/suite name: **Atrium**. Sub-brands: Atrium Design (formerly called Studio),
+Atrium Capture, Atrium Brief, Atrium Ops. Repository is created locally at `D:\dev\Atrium` first; a remote is added
 later by the owner. Old `AgentAtrium` and `redline` repos stay untouched/read-only until cutover;
 they are archived after parity. Domain/app-id verification and trademark check are follow-ups
 before public release.

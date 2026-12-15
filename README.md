@@ -8,7 +8,7 @@ browser capture extension.
 The name **Atrium** is the umbrella brand:
 
 - **Atrium** — control plane, API, server and workers (`atrium-server`, `atrium-worker`).
-- **Atrium Studio** — human-only visual design review: briefs, variants, previews and decisions.
+- **Atrium Design** — human-only visual design review: briefs, variants, previews and decisions.
 - **Atrium Capture** — browser extension and desktop screenshot/video annotation for visual tasks
   and visual proof (successor to Redline).
 - **Atrium Brief** — authoring workspace for briefs, flowcharts, machine/dependency graphs and
