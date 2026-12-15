@@ -113,14 +113,15 @@ async fn runtime_migration_applies_from_clean_database_and_is_idempotent() {
     .fetch_all(pool)
     .await
     .expect("read migrations");
-    assert_eq!(applied.len(), 2);
+    let embedded = migrations::embedded_versions();
+    assert_eq!(applied.len(), embedded.len());
     assert_eq!(applied[0].0, 1);
     assert!(applied[0].1);
     assert_eq!(applied[0].2, "baseline");
     assert_eq!(applied[1].0, 2);
     assert!(applied[1].1);
     assert_eq!(applied[1].2, "runtime");
-    assert_eq!(migrations::embedded_versions(), vec![1, 2]);
+    assert!(embedded.starts_with(&[1, 2]));
 
     db.run_migrations()
         .await

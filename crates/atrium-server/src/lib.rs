@@ -8,12 +8,15 @@
 #![forbid(unsafe_code)]
 
 pub mod accounts;
+pub mod api;
+pub mod artifacts;
 pub mod audit;
 pub mod auth;
 pub mod authz;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod events_api;
 pub mod health;
 pub mod projects;
 pub mod queue;
@@ -36,6 +39,8 @@ pub struct AppState {
     pool: PgPool,
     config: Arc<ServerConfig>,
     auth: Arc<auth::AuthState>,
+    artifacts: Arc<artifacts::ArtifactStore>,
+    sse_config: events_api::SseConfig,
 }
 
 impl AppState {
@@ -70,6 +75,8 @@ impl AppState {
             pool,
             config: Arc::new(config),
             auth,
+            artifacts: Arc::new(artifacts::ArtifactStore::from_env()),
+            sse_config: events_api::SseConfig::from_env(),
         }
     }
 
@@ -89,6 +96,32 @@ impl AppState {
     #[must_use]
     pub fn auth(&self) -> &auth::AuthState {
         &self.auth
+    }
+
+    /// Returns the minimal P2 artifact store (configuration + local content-addressed storage).
+    #[must_use]
+    pub fn artifact_store(&self) -> &artifacts::ArtifactStore {
+        &self.artifacts
+    }
+
+    /// Returns the SSE timing configuration used for new streams.
+    #[must_use]
+    pub fn sse_config(&self) -> &events_api::SseConfig {
+        &self.sse_config
+    }
+
+    /// Replaces the artifact store (tests use a temporary root and small size cap).
+    #[must_use]
+    pub fn with_artifact_store(mut self, store: artifacts::ArtifactStore) -> Self {
+        self.artifacts = Arc::new(store);
+        self
+    }
+
+    /// Replaces SSE timing configuration (tests use short keepalive/poll intervals).
+    #[must_use]
+    pub const fn with_sse_config(mut self, sse_config: events_api::SseConfig) -> Self {
+        self.sse_config = sse_config;
+        self
     }
 }
 
@@ -112,6 +145,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(accounts::router())
         .merge(projects::router())
         .merge(tokens::router())
+        .merge(api::router())
+        .merge(events_api::router())
         .fallback(fallback_not_found)
         // P1-05 token policy enforcement: bearer PAT/agent-token restrictions are applied ahead
         // of every module router; session-authenticated requests pass through untouched.

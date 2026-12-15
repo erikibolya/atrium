@@ -27,10 +27,18 @@ async fn live() -> Json<HealthBody> {
 
 async fn ready(State(state): State<AppState>) -> Result<Json<HealthBody>, ApiError> {
     match db::health::check(state.pool()).await {
-        Ok(()) => Ok(Json(HealthBody { status: "ready" })),
+        Ok(()) => {}
         Err(error) => {
             tracing::warn!(%error, "readiness check failed");
-            Err(ApiError::dependency_unavailable())
+            return Err(ApiError::dependency_unavailable());
         }
     }
+    if let Err(error) = state.artifact_store().check_writable() {
+        tracing::warn!(
+            error = %crate::audit::redact_log_message(&error.to_string()),
+            "artifact root readiness check failed"
+        );
+        return Err(ApiError::dependency_unavailable());
+    }
+    Ok(Json(HealthBody { status: "ready" }))
 }

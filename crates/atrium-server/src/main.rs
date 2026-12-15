@@ -21,9 +21,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(%address, "atrium-server listening");
 
     let state = AppState::new(pool, config);
-    axum::serve(listener, build_router(state))
+    let recovery_task = atrium_server::api::recovery::spawn_recovery_loop(state.clone());
+    let serve_result = axum::serve(listener, build_router(state))
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .await;
+    if let Some(handle) = recovery_task {
+        handle.abort();
+    }
+    serve_result?;
 
     Ok(())
 }
