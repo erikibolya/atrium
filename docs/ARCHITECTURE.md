@@ -34,6 +34,9 @@
 | `crates/atrium-cli` | Operator/seed/agent CLI (create project/task, token, export, diagnose). |
 | `apps/desktop` | Tauri v2 shell and windows (Hub, Studio, Capture, Brief, Ops), tray/updater/keyring, local capture/annotation. |
 | `apps/extension` | MV3 Chrome/Edge capture extension (successor to Redline extension). |
+| `packages/tokens` | Canonical theme schema, built-in themes, CSS-variable compiler, contrast validator. |
+| `packages/ui` | Shared React + Tailwind + shadcn/ui shell/panels/inspector/theme provider for desktop + Ops. |
+| `packages/annotations` | Framework-free TS annotation geometry/schema shared by extension and desktop capture. |
 
 ## 3. Data and domain
 

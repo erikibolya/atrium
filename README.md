@@ -27,6 +27,7 @@ v2 build. They are archived after parity and cutover.
   Redline mapped to Atrium v2 phases.
 - [docs/ADR.md](docs/ADR.md) — architecture decisions made before implementation.
 - [docs/TESTING.md](docs/TESTING.md) — testing rules and acceptance gates.
+- [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) — unified Atrium design language, tokens and user theming.
 
 ## Repository layout (target)
 
@@ -39,10 +40,14 @@ crates/
   atrium-renderer/    generic preview/render adapter runner
   atrium-cli/         operator and agent CLI
 apps/
-  desktop/            Tauri v2 shell and windows (Hub, Studio, Capture, Brief, Ops)
+  desktop/            Tauri v2 shell and windows (Hub, Design, Capture, Brief)
   extension/          MV3 browser extension (Atrium Capture)
+packages/
+  tokens/             theme schema, built-in themes, CSS variables, contrast tools
+  ui/                 shared React + Tailwind + shadcn/ui primitives and shell
+  annotations/        shared TS capture/annotation geometry + schema
 docs/
-  PLAN.md SPEC.md ARCHITECTURE.md FEATURE_INVENTORY.md ADR.md TESTING.md
+  PLAN.md SPEC.md ARCHITECTURE.md FEATURE_INVENTORY.md ADR.md TESTING.md DESIGN_SYSTEM.md
   tasks/              phase task specs and acceptance criteria
 ```
 

@@ -140,3 +140,21 @@ the small shadcn component source in-repo and apply Atrium design tokens.
 agent tooling, Radix provides accessible keyboard/dialog/menu primitives, and Tailwind keeps the
 existing Atrium design language while avoiding theme-override fights. Ops dashboard shares the
 same stack and build pipeline as the desktop clients.
+
+## ADR-012 — Unified token-based design system and user themes across all Atrium surfaces
+
+**Decision.** One shared Atrium design system (`docs/DESIGN_SYSTEM.md`) governs Atrium Hub,
+Atrium Design, Atrium Capture (desktop + extension UI), Atrium Brief and Atrium Ops. Visual
+character: compact, precise, panel-based productivity UI inspired by Adobe desktop apps. Theming
+is VS Code-like and token-driven: every component consumes semantic CSS variables (`--atrium-*`)
+from one validated theme schema in `packages/tokens`; shared React primitives live in
+`packages/ui` (Tailwind 4 + shadcn/ui/Radix); annotation geometry/theme CSS is shared with the
+vanilla-TS extension. Built-in themes: Atrium Dark (default), Atrium Light, Atrium Brand (corporate
+Atrium Teal accent seed) and High Contrast; users can select System-follow, override accent or
+create/import/export/save custom themes synced per account (cached locally for startup/offline).
+Theme changes update Tauri window chrome/background from the same tokens. Contrast validation,
+theme schema tests and a no-raw-color lint are required.
+
+**Why.** A single visual language makes separate apps feel like one suite, avoids duplicated
+styling across projects, and lets users work in dark/light/brand or personal color schemes
+consistently across every window and surface.

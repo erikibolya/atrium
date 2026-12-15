@@ -41,6 +41,10 @@ Tasks:
   MV3 extension skeleton in this workspace; record findings/risks.
 - [ ] **P0-08 Task backlog sync**: convert phase tasks into `docs/tasks/P*.md` specs with
   acceptance criteria and dependencies; keep this checklist updated.
+- [ ] **P0-09 Design tokens and theme architecture**: `packages/tokens` schema, built-in themes
+  (Atrium Dark/Light/Brand/High Contrast), semantic `--atrium-*` variables, contrast validation,
+  shared token output for desktop/Ops/extension; initial brand palette (Atrium Teal seed) and
+  no-raw-color lint rule. Unblocks all UI work in P5/P6/P7.
 
 ### P1 — Contracts, core domain, Postgres schema and complete auth
 Acceptance: clean DB migration; owner bootstrap/login/logout; invite/reset; roles/memberships;
