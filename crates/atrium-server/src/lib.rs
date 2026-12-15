@@ -16,6 +16,7 @@ pub mod db;
 pub mod error;
 pub mod health;
 pub mod projects;
+pub mod queue;
 pub mod tokens;
 
 use std::sync::Arc;
