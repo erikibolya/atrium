@@ -1,0 +1,826 @@
+# Atrium v2 — Wire Contracts & Protocol Conventions
+
+Status: P0-05 baseline. Normative for all server APIs, realtime streams, worker/agent tokens,
+renderer adapters, capture/annotation payloads and MCP tools unless superseded by a new ADR or a
+versioned protocol bump.
+
+Source of truth for types: `crates/atrium-contracts` (shared by `atrium-server`, `atrium-worker`,
+`atrium-renderer`, `atrium-cli`, and Tauri desktop). Pure domain rules stay in `crates/atrium-core`.
+Clients (React/Tauri, MV3 extension, CLI, MCP) consume exported OpenAPI/JSON Schema, not ad-hoc
+TypeScript types.
+
+## 1. Common conventions
+
+### 1.1 IDs
+
+- All durable entity IDs are **UUIDv7**, generated **server-side** (clients may generate temporary
+  local draft IDs in UUIDv7 format, which the server replaces on first upload).
+- Wire format: canonical lowercase hyphenated 36-character string, e.g.
+  `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01`. Never expose database integers or sequential IDs.
+- JSON field names end in `_id` (`task_id`, `project_id`, `run_id`, `artifact_id`, `worker_id`).
+  Absent/nullable `*_id` means "not linked yet"; nullable foreign keys are explicit in schema.
+- Content-addressed blobs use `sha256:<64 lowercase hex>` for their content hash and a UUIDv7
+  `artifact_id` for the metadata row. Hash alone is never an authorization token; access is always
+  checked against the owning project.
+- IDs are opaque strings to clients: never parse, sort by, or infer ordering/count from them.
+  Time-ordering guarantees come from timestamps and stream `seq`, not UUIDv7 byte layout.
+- Credentials (see §3.2) have their own display prefixes (`atr_pat_`, `atr_agt_`) and are never
+  entity IDs.
+
+### 1.2 Timestamps and durations
+
+- All timestamps are UTC **RFC 3339** with millisecond precision and a `Z` suffix:
+  `2026-12-15T12:34:56.789Z`. No local offsets, no unix seconds/floats on the wire.
+- Database columns are `timestamptz`; domain code uses UTC only. Calendar dates (e.g. daily budget
+  bucket, `YYYY-MM-DD`) are explicit `*_date` fields in UTC and are not timestamps.
+- Durations use integer milliseconds with `_ms` suffix (`timeout_ms`, `lease_ttl_ms`,
+  `retry_after_ms`); video annotation timecodes are integer milliseconds from media start.
+- Server responses that clients schedule against include `server_time` (RFC 3339) so clock skew
+  can be measured; lease/heartbeat decisions are always made by the server clock.
+- `created_at` and `updated_at` are present on mutable resources; append-only rows
+  (`RunEvent`, `AuditEvent`, submitted visual rounds) may have `created_at` only.
+
+### 1.3 Naming, casing and wire encoding
+
+- JSON is UTF-8. JSON keys, query parameters, enum values and typed error codes are
+  **`snake_case`** / lowercase (`validation_failed`, `design.render` command kind use the literal
+  registered names where explicitly stated). Rust fields are `snake_case`; TypeScript local code
+  is `camelCase` but generated/wire DTOs keep `snake_case` unchanged.
+- Rust enums serialize as lowercase `snake_case`; command kinds keep their registered dotted names
+  (`"opencode"`, `"command"`, `"git"`, `"design.render"`, `"worker.update"`).
+- Event `type` values are `<entity>.<past_tense_verb>` in lowercase (`task.updated`,
+  `run.finished`, `capture.created`). Media MIME types are lowercase IANA strings.
+- HTTP route paths are plural, kebab-case nouns under `/api/v1` (`/projects/{project_id}/tasks`,
+  `/workers/{worker_id}/leases`). Path parameters are `{snake_case}`. Headers follow HTTP
+  conventions (`Authorization`, `Idempotency-Key`, `X-Request-Id`, `Last-Event-ID`).
+- Environment variables are `SCREAMING_SNAKE_CASE` prefixed `ATRIUM_` (except established
+  `DATABASE_URL`, `RUST_LOG`); database tables/columns are `snake_case`; crates are `atrium-*`.
+- JSON numbers: entity revisions and byte counts are integers; normalized coordinates are finite
+  JSON numbers (no `NaN`/`Infinity`); monetary cost uses integer micro-units (e.g. `cost_micros`)
+  to avoid float money. Unknown request fields are rejected (`deny_unknown_fields`) on strict
+  command/config DTOs; clients must ignore unknown response/event fields.
+- Optional fields are omitted when absent in responses unless absence is meaningful and documented
+  (then `null` is explicit). PATCH requests change only present fields; nullable fields may be
+  cleared with explicit `null`.
+
+### 1.4 Pagination, filtering, sorting and concurrency
+
+- Collection endpoints are cursor-paginated: query `limit` (default 50, max 200) and opaque
+  `cursor`. Response envelope:
+
+```json
+{
+  "items": [],
+  "next_cursor": "eyJ2IjoxLCJjcmVhdGVkX2F0IjoiLi4uIiwiaWQiOiIuLi4ifQ",
+  "has_more": false
+}
+```
+
+- Cursors are base64url-encoded, versioned keyset positions (`(created_at, id)`) and opaque to
+  clients. A cursor is bound to the endpoint, filter and sort; reusing it with different filters
+  returns `400 invalid_cursor`. `next_cursor` is present iff `has_more` is true.
+- No offset pagination on mutable collections. Counts for boards/child goals are returned by
+  dedicated summary endpoints or `include_counts=true` where documented, never by scanning pages
+  client-side. Tab counts must match the same snapshot query that produces the cards.
+- Filters are explicit `snake_case` query parameters. Multi-value filters repeat the parameter
+  (`status=ready&status=running`); booleans are literal `true`/`false`; time ranges use
+  `<field>_after` / `<field>_before` (inclusive-exclusive: `>=` / `<`); text search uses `q`
+  (trimmed, max 200 chars, case-insensitive, no query syntax). Unknown query params return
+  `400 malformed_request` unless explicitly allowed.
+- Default sort is newest-first `created_at:desc`. Where sorting is configurable, `sort` accepts
+  an allowlisted `field:asc|desc` only; unknown fields return `400 malformed_request`.
+- Mutations that can race accept optimistic concurrency: the resource has an integer `revision`,
+  responses carry `ETag: W/"<revision>"`, and conditional mutations send `If-Match: W/"<revision>"`
+  (or `expected_revision` where documented). Stale revision returns `409 revision_conflict` with
+  current revision in `details.revision`.
+- Unsafe non-idempotent requests accept an `Idempotency-Key` header (UUIDv7 recommended); the
+  server caches the first response for 24 h per actor+route+key and returns it verbatim on replay
+  (with `X-Atrium-Idempotent-Replay: true`). Same key with a different request body returns
+  `409 idempotency_conflict`. Worker command results and uploads have their own idempotency rules
+  (§6.3, §7).
+
+## 2. REST error envelope and typed codes
+
+Every non-2xx API response has `Content-Type: application/json` and this envelope (no partial
+success mixed with errors; batch endpoints return per-item results inside a 2xx response):
+
+```json
+{
+  "error": {
+    "code": "validation_failed",
+    "message": "Request validation failed.",
+    "request_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01",
+    "retryable": false,
+    "details": {
+      "issues": [
+        {
+          "location": "body",
+          "path": "/title",
+          "code": "too_long",
+          "message": "Must be at most 200 characters."
+        }
+      ]
+    }
+  }
+}
+```
+
+- `code` is a stable, typed machine code from the registry in `atrium-contracts::errors`; clients
+  branch on `code`, never on `message`. New codes may be added additively in v1; clients must fall
+  back to the HTTP status for unknown codes. `message` is a short human-readable English string
+  (UI localizes by code), must not contain secrets, stack traces, SQL or filesystem paths.
+- `request_id` matches the `X-Request-Id` response header (generated UUIDv7 if the client did not
+  supply one). It is the correlation key for server logs and audit events.
+- `retryable` is advisory; `429` and `503` also set `Retry-After` and `details.retry_after_ms`.
+- `details` is optional; shape depends on `code`. Never leak whether a project/secret exists in a
+  message when the policy says `404`.
+
+| Code | HTTP | Meaning |
+|---|---|---|
+| `malformed_request` | 400 | Invalid JSON, unknown field/query param, bad header/body shape |
+| `validation_failed` | 422 | Well-formed request failed domain/field validation (`details.issues`) |
+| `invalid_cursor` | 400 | Cursor malformed or reused with different filters/sort |
+| `not_found` | 404 | Resource does not exist or actor has no access to its project |
+| `auth_required` | 401 | No credentials supplied for a protected route |
+| `invalid_credentials` | 401 | Wrong email/password on login |
+| `session_expired` | 401 | Session missing, expired, rotated or revoked |
+| `invalid_token` | 401 | PAT/agent token malformed, unknown, expired, revoked or wrong type |
+| `csrf_failed` | 403 | Missing/mismatched CSRF token or disallowed Origin on cookie mutation |
+| `forbidden` | 403 | Authenticated actor lacks role/action permission on an accessible project |
+| `insufficient_scope` | 403 | Token lacks required scope, is read-only, or token type is not allowed here |
+| `revision_conflict` | 409 | `If-Match`/`expected_revision` failed |
+| `idempotency_conflict` | 409 | Idempotency key reused with a different payload |
+| `lease_lost` | 409 | Worker lease expired, was revoked, or command was reassigned |
+| `conflict` | 409 | Domain state conflict (duplicate name, invalid transition race, etc.) |
+| `payload_too_large` | 413 | Body/upload exceeds cap (`details.max_bytes`) |
+| `unsupported_media_type` | 415 | MIME/type not accepted for this endpoint |
+| `rate_limited` | 429 | Per-actor/IP/route limit exceeded |
+| `protocol_unsupported` | 400 / 426 | Worker/renderer protocol version not supported |
+| `internal_error` | 500 | Unexpected server failure (no internal detail) |
+| `dependency_unavailable` | 503 | Postgres/artifact store degraded; safe to retry later |
+
+### 2.1 Validation error shape
+
+`validation_failed` (422) and `malformed_request` (400) put issues in `details.issues`, sorted
+deterministically by `(location, path, code)`:
+
+```json
+{
+  "issues": [
+    { "location": "body", "path": "/variants/0/viewport/width", "code": "out_of_range", "message": "Must be between 240 and 7680." },
+    { "location": "query", "path": "/limit", "code": "out_of_range", "message": "Must be between 1 and 200." }
+  ]
+}
+```
+
+- `location`: `body` | `query` | `path` | `header`.
+- `path`: RFC 6901 JSON Pointer relative to that location (`""` for the root). Array indices are
+  decimal. Issues point at the smallest useful field; unknown body fields report their path.
+- `code` is a short validator code (`required`, `invalid_format`, `too_long`, `out_of_range`,
+  `invalid_enum`, `invalid_coordinate`, `unknown_field`, ...). `message` may be shown in dev
+  tooling; product UI maps `(code, path)` to localized copy.
+
+## 3. Authentication & authorization conventions
+
+### 3.1 Browser and desktop webview sessions (cookie + CSRF)
+
+- Session cookie: `atrium_session=<opaque>`; attributes `HttpOnly; Secure; SameSite=Lax;
+  Path=/`; host-only for the API origin (no `Domain` wildcard). Dev on loopback may omit `Secure`
+  only when `ATRIUM_DEV_INSECURE_COOKIES=1` is explicit in local config.
+- Sessions are opaque 256-bit random values stored **hashed** (SHA-256) in Postgres with expiry,
+  idle timeout, `last_seen_at`, user agent/IP hash (for audit) and revocation flag. Session ID
+  rotates on login, privilege change and password change; logout deletes server-side.
+- CSRF: double-submit synchronizer. A non-`HttpOnly` `atrium_csrf` cookie (same `SameSite=Lax`,
+  `Secure`, random 256-bit) and the `X-CSRF-Token` request header must both match a value bound to
+  the session. Every unsafe method (`POST`, `PUT`, `PATCH`, `DELETE`) authenticated by cookie must
+  present it; `Origin`/`Sec-Fetch-Site` are validated against the configured app origins. CSRF is
+  required on login and logout too (unauthenticated login uses a pre-session CSRF cookie issued by
+  `GET /api/v1/auth/session`). Failure is `403 csrf_failed`.
+- Session endpoints: `GET /api/v1/auth/session` (current user, CSRF token, available projects),
+  `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `POST /api/v1/auth/password/change`,
+  invite/reset acceptance endpoints with one-time hashed tokens and TTL.
+- No token in URLs or query strings. Cookies are never accepted on `/api/v1/worker/*` or `/mcp`.
+
+### 3.2 Personal access tokens (PAT) and agent tokens (Bearer)
+
+- Header: `Authorization: Bearer <token>`. Never cookies, query params, URL fragments or logs.
+- Prefixes: PAT `atr_pat_<43 base62/url-safe chars>`; agent/worker token `atr_agt_<43 chars>`.
+  At least 256 bits of CSPRNG entropy. Tokens are shown **once** at creation/rotation; the server
+  stores only a SHA-256 hash plus a non-secret lookup prefix/fingerprint for display and revocation.
+- PAT attributes: owner account, name, `scopes`, `project_ids` allowlist (empty = no projects,
+  never implicit all-projects unless scope is explicitly global/admin), `read_only` flag,
+  `expires_at` (optional but required for invite/reset; recommended for PATs), `last_used_at`,
+  `revoked_at`. A read-only PAT is rejected for any mutating route even if write scopes are set.
+  Rotation issues a new token and revokes the old atomically (short overlap optional, audited).
+- Agent tokens are machine identities bound to a worker registration/agent instance, allowed only
+  on `/api/v1/worker/*` routes for their bound `worker_id` and project allowlist. They cannot call
+  user/product APIs, upload captures, manage tokens or read knowledge except via worker command
+  payloads. A valid agent token on a non-worker route returns `403 insufficient_scope`; worker
+  routes reject PAT/session credentials.
+- Scope grammar: `<resource>:<action>` (or `<resource>:*`), evaluated server-side per route and
+  resource. Baseline registry:
+
+| Domain | Scopes |
+|---|---|
+| Projects/tasks | `project:read`, `project:write`, `task:read`, `task:write`, `task:queue`, `task:review` |
+| Runs/evidence | `run:read`, `run:write`, `run:cancel`, `artifact:read`, `artifact:write` |
+| Knowledge | `knowledge:read`, `knowledge:propose` |
+| Design | `design:read`, `design:write`, `design:decide` |
+| Capture/visual | `capture:read`, `capture:write` |
+| Operations | `ops:read`, `ops:admin`, `token:manage`, `audit:read` |
+| Worker | `worker:register`, `worker:claim`, `worker:execute`, `worker:event`, `worker:update` |
+
+- Roles (owner/admin/manager/member/viewer/tester) and token scopes are both enforced: a request
+  must pass role permission **and** token scope/project allowlist **and** read-only check. Global
+  admin endpoints require a session or a PAT with explicit `ops:admin` (never agent token).
+- Extension stores only an origin-scoped PAT without owner/admin scopes and requests host
+  permission for the Atrium origin only. Desktop stores session/PAT in OS keyring/DPAPI, never
+  `localStorage`. See `docs/SECURITY.md`.
+
+### 3.3 401 / 403 / 404 policy
+
+Apply in order: authenticate -> authorize project membership -> authorize token scope ->
+authorize action/role.
+
+- **401** when credentials are missing, malformed, expired or revoked (`auth_required`,
+  `invalid_token`, `session_expired`). Bearer failures include
+  `WWW-Authenticate: Bearer realm="atrium", error="invalid_token"` (no detail on why).
+- **404 `not_found`** when the resource does not exist **or** the actor is not a member of the
+  owning project (including private project IDs, tasks, runs, artifacts, captures, design
+  studies, knowledge docs). This prevents cross-project existence enumeration. Query results
+  simply omit inaccessible rows.
+- **403 `forbidden`** when the actor is a member of the project (or a global admin acting on an
+  existing project) but lacks the role permission for the action.
+- **403 `insufficient_scope`** when the actor has project access but the PAT/agent token lacks the
+  scope, is read-only, or is a disallowed token type for the route. Do not reveal resource fields
+  in the error.
+- **403 `csrf_failed`** for cookie mutations after auth succeeds; missing auth still yields 401.
+- **429 `rate_limited`** with `Retry-After` on login, token use, uploads, MCP and other sensitive
+  endpoints; limits are keyed by account/token/IP and are audited on repeated trips.
+- Unknown routes under `/api` return the same error envelope (404), never HTML.
+
+## 4. Realtime event envelope (SSE / WebSocket)
+
+### 4.1 Envelope
+
+All realtime event types are versioned DTOs in `atrium-contracts::events`:
+
+```json
+{
+  "id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01",
+  "seq": 1042,
+  "stream_id": "project:0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+  "type": "task.updated",
+  "version": 1,
+  "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+  "occurred_at": "2026-12-15T12:34:56.789Z",
+  "actor": { "kind": "user", "id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02" },
+  "resource": { "kind": "task", "id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03", "revision": 7 },
+  "payload": { "status": "running", "priority": "high" }
+}
+```
+
+- Required: `id` (UUIDv7 event id), `seq` (unsigned integer, strictly increasing per stream),
+  `stream_id`, `type`, `version` (event type version, starts at 1), `project_id` (nullable only on
+  account/global streams), `occurred_at`, `actor` (`user`/`agent`/`worker`/`system` with id),
+  `payload`. `resource` is present when the event concerns one entity; `payload` carries the
+  event-specific fields (mutation events include the changed fields and resulting `revision`).
+- Event rows are written in the same Postgres transaction as the domain mutation (transactional
+  outbox/stream table) so persisted state and events cannot diverge. Delivery is at-least-once;
+  clients must apply events idempotently (keyed by `id`/`resource.revision`) and may refetch the
+  resource on gaps or conflicts.
+- Event types are additive within a `version`: new optional payload fields and new event types do
+  not bump existing versions. Removing/renaming/retyping a payload field requires a new `version`
+  (or new type). Consumers ignore unknown fields and unknown event types. Closed vs open enums:
+  events carry open enums so new states do not break old clients; unknown values are displayed
+  via a generic fallback.
+- Payloads never include secrets, auth headers, raw token values, full prompts containing
+  redacted data, or unbounded logs. Large outputs are artifacts/`RunEvent` refs; realtime events
+  carry bounded summaries and IDs.
+- Streams: project stream `GET /api/v1/projects/{project_id}/events` (requires project
+  membership; `project_id` always set), account stream `GET /api/v1/me/events` (notifications,
+  invites, loop alerts; `project_id` may be null), and optional run stream
+  `GET /api/v1/runs/{run_id}/events` for a single run. Access is re-checked on connect and when
+  a membership/token revocation closes the stream.
+
+### 4.2 SSE wire format and resume
+
+- SSE response: `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache`,
+  `X-Accel-Buffering: no`. Each event is `id: <seq>\nevent: <type>\ndata: <envelope JSON>\n\n`.
+  Comments (`: keepalive`) every 15 s; server sends `retry: 3000` on connect.
+- Client reconnect sends `Last-Event-ID: <last seq>` (or `?last_event_id=<seq>` only for
+  EventSource fallback; no credentials in query). Server replays events with `seq > last` from the
+  retained stream window (bounded ring/outbox; minimum 5 minutes / 1000 events per stream).
+- If the cursor is older than the retained window, or after server restart/data reset, the server
+  first emits a `stream.reset` event for that stream (`seq` = current head, payload
+  `{ "reason": "cursor_expired" | "stream_reset", "snapshot_required": true }`) and then continues
+  with live events. Clients must treat `stream.reset`, gaps in `seq`, or a 409/410 reconnect as
+  "refetch authoritative snapshots, then resume from the new `seq`".
+- Snapshot recovery: every resource/list is always fetchable via REST and includes `revision`
+  (and the stream head `seq` in response header `X-Atrium-Stream-Seq` where relevant). Standard
+  client algorithm: fetch snapshot (store `as_of_seq`), open SSE with `Last-Event-ID: as_of_seq`,
+  buffer live events until snapshot applies, drop events with `seq <= as_of_seq`, refetch on
+  reset/gap. TanStack Query caches are updated from events but REST remains authoritative.
+- Browser `EventSource` may use cookie auth on the same origin (GET is safe; no CSRF needed).
+  Desktop/extension/clients needing Bearer headers use streaming `fetch` or WebSocket; tokens
+  never go in SSE URLs.
+
+### 4.3 WebSocket option
+
+- `GET /api/v1/ws` (upgrade) is an optional transport carrying the identical JSON envelope. Auth
+  uses the same cookie+Origin check at upgrade or `Authorization: Bearer`; worker/agent tokens are
+  not accepted. Inbound frames are JSON `{ "type": "subscribe", "stream_id": "...",
+  "last_seq": 0 }`, `{ "type": "unsubscribe", ... }`, `{ "type": "ping" }`; server replies
+  `pong` and event frames. Missing/expired lease-like subscriptions close with a typed close
+  code; reconnect/replay semantics are identical to SSE (`last_seq` plays the role of
+  `Last-Event-ID`). SSE is the required v1 transport; WS must not invent different semantics.
+
+## 5. OpenAPI / JSON Schema export and compatibility
+
+### 5.1 Generation and artifacts
+
+- Single source of truth: Rust DTOs/enums in `crates/atrium-contracts`, annotated with `serde`,
+  `schemars::JsonSchema` and `utoipa::ToSchema`. `atrium-server` composes handlers into an
+  OpenAPI 3.1 document; `atrium-core` owns no wire DTOs.
+- `atrium-cli contracts export` deterministically writes committed artifacts:
+  - `schemas/openapi.json` — HTTP API, auth schemes, error envelope, all REST DTOs.
+  - `schemas/events.schema.json` — event envelope + event type payloads/versions.
+  - `schemas/worker-protocol.v1.schema.json` — worker envelopes, commands, results, events.
+  - `schemas/renderer-protocol.v1.schema.json` — request/response/manifest.
+  - `schemas/capture.v1.schema.json` — visual capture/annotation/round schema (mirrored by
+    `packages/annotations` TypeScript types and fixture tests).
+  - `schemas/mcp-tools.json` — MCP tool input/output schemas.
+- `atrium-cli contracts check` (run in CI) fails if committed artifacts differ from generated
+  output or if required fixtures/round-trip tests fail. Schemas have stable `$id` URLs, sorted
+  property/required lists, no host-specific paths or timestamps, and no secrets.
+- Contract tests in `atrium-contracts`: round-trip every DTO fixture, validate fixtures against
+  exported JSON Schema, reject unknown fields where strict, and pin error/event fixtures.
+
+### 5.2 Compatibility & versioning rules
+
+- REST major version is in the path: `/api/v1`. Within v1 only additive changes are allowed:
+  new endpoints, new optional fields, new response fields, new event types, new typed error codes
+  (clients fallback to status), new optional scopes. Never remove/rename a field, change its type,
+  make an optional request field required, tighten validation on previously valid requests, or
+  change status semantics without `/api/v2`.
+- Response/event enums are **open** for forward compatibility: clients must tolerate unknown enum
+  values; request validation rejects unknown enum values unless the field is explicitly marked
+  extensible. Request DTOs are strict (`deny_unknown_fields`) for command/config inputs.
+- Deprecation: mark in OpenAPI (`deprecated: true`), send `Deprecation` and `Sunset` headers,
+  and keep at least 2 minor releases or 90 days (whichever is longer) before removal in a new
+  major version. Maintain a changelog in `schemas/CHANGELOG.md`.
+- Events: versioned per `type` `version`; additive payload fields stay in the same version.
+  Version bump required for incompatible payload changes; producers may dual-publish old/new
+  versions during transition; consumers declare which versions they understand.
+- Worker, renderer and capture protocols carry their own integer `protocol_version` (§6–§8),
+  negotiated at registration/handshake and independent of the REST path version. Renderer
+  `manifest_version` and capture `schema_version` are separate from `protocol_version`.
+- Contracts are code-reviewed like APIs: breaking wire changes require an ADR update and a
+  migration note; generators must fail CI on drift.
+
+## 6. Worker protocol envelope v1
+
+Transport: HTTPS JSON under `/api/v1/worker/*` with `Authorization: Bearer atr_agt_...` and
+`X-Atrium-Protocol: 1`. No cookies, no query credentials. Every request/response is a versioned
+DTO in `atrium-contracts::worker`; all secrets are redacted before logging.
+
+### 6.1 Registration, capabilities and heartbeat
+
+`POST /api/v1/worker/register` (idempotent for an existing `worker_id` under the same token):
+
+```json
+{
+  "protocol_version": 1,
+  "worker_id": null,
+  "name": "wsl-worker-1",
+  "version": "0.1.0",
+  "build_commit": "9f2c1ab",
+  "os": "linux",
+  "arch": "x86_64",
+  "capabilities": {
+    "command_kinds": ["opencode", "command", "git", "design.render", "worker.update"],
+    "sandboxes": ["bubblewrap", "docker", "process"],
+    "toolchains": [
+      { "name": "node", "version": "22.11.0", "path_class": "project_local" },
+      { "name": "dotnet", "version": "10.0.100", "path_class": "project_local" }
+    ],
+    "renderers": [
+      { "name": "static-html", "adapter_version": "0.1.0", "protocol_versions": [1] },
+      { "name": "playwright-web", "adapter_version": "0.1.0", "protocol_versions": [1] }
+    ],
+    "opencode": { "version": "0.15.2" }
+  },
+  "capacity": { "slots": 2, "labels": ["wsl", "gpu-none"] }
+}
+```
+
+Response: `{ "worker_id", "protocol_version": 1, "server_time", "heartbeat_interval_ms",
+"lease_ttl_ms", "claim_wait_max_ms", "desired_state": "run" }`. `desired_state` is
+`run|pause|drain|update`. Protocol mismatch returns `400/426 protocol_unsupported`; stale builds
+are reported in heartbeat so Ops and the server can gate work (renderer/worker self-update keeps
+binaries and adapters in sync).
+
+`POST /api/v1/worker/heartbeat` body: `{ "worker_id", "status": "idle|busy|draining|updating|degraded",
+"active_leases": [{ "command_id", "lease_id", "progress": 0.4, "started_at" }],
+"load": { "used_slots": 1, "capacity_slots": 2 }, "build_commit", "version", "capabilities_digest" }`.
+Response: `{ "server_time", "desired_state", "lease_ttl_ms", "cancel_requested": ["<command_id>"],
+"protocol_version" }`. Missed heartbeats past `lease_ttl_ms` make the worker offline; leases expire
+server-side (infrastructure failure, not a task attempt). Revoked token/worker returns `401`.
+
+### 6.2 Claim, lease and command envelope
+
+`POST /api/v1/worker/claim` body: `{ "worker_id", "available_slots": 1,
+"supported_kinds": ["opencode", "command", "git", "design.render"] , "wait_ms": 25000 }`.
+Server long-polls up to `min(wait_ms, claim_wait_max_ms)`, returns `200 { "command": ... }` or
+`204` when none. Claim is transactional (`SKIP LOCKED` + lease) and scoped to the worker's
+allowed projects and advertised capabilities.
+
+Command envelope:
+
+```json
+{
+  "protocol_version": 1,
+  "command_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10",
+  "idempotency_key": "cmd:0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10:attempt:1",
+  "attempt": 1,
+  "kind": "opencode",
+  "lease_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e11",
+  "lease_token": "<opaque single-use lease credential>",
+  "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+  "task_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03",
+  "run_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e04",
+  "issued_at": "2026-12-15T12:34:56.789Z",
+  "expires_at": "2026-12-15T12:36:56.789Z",
+  "payload": {}
+}
+```
+
+Common envelope fields are never duplicated in payload. Lease credentials are high-entropy,
+scoped to one command/attempt, checked on every event/result/extend call, and never persisted in
+logs or artifacts. The worker renews leases with `POST /api/v1/worker/leases/{lease_id}/extend`
+(body `{worker_id, lease_token, extend_ms}`; response `{lease_id, expires_at}`) before half the
+TTL elapses; lease expiry/reassignment returns `409 lease_lost`.
+
+Command kinds and payload sketches (all worktree paths are worker-local; the server sends logical
+keys/branches, never host secrets):
+
+| `kind` | Payload | Result `result` |
+|---|---|---|
+| `opencode` | `run_id`, `role`, `prompt: {text, sha256, bytes}` (server-rendered, byte-capped, redacted), `worktree`: `{worktree_key, branch, base_ref}`, `opencode: {agent, model?, session_id?}`, `evidence_refs` (captures/annotations/knowledge with citations), `budget: {timeout_ms, max_cost_micros?, max_tokens?}`, `allowed_tools` | `session_id`, `summary`, `changed_files`, `commit_sha?`, `usage: {input_tokens, output_tokens, cost_micros}`, `artifacts` |
+| `command` | `argv: string[]` (no implicit shell; `["sh","-lc",...]` only if project profile explicitly declares it), `cwd` (relative to worktree), `timeout_ms`, `max_output_bytes`, `env` (allowlisted non-secret additions only), `sandbox_profile` | `exit_code`, `stdout_ref`/`stderr_ref` (artifact or bounded inline), `duration_ms`, `timed_out` |
+| `git` | `action`: `worktree_ensure` \| `worktree_sync` \| `commit` \| `diff` \| `cleanup`, `repo_url`, `worktree_key`, `task_id`, `run_id`, `branch`, `base_ref`, `commit_message?`, `expected_head?` | `branch`, `head_sha`, `commit_sha?`, `changed_files?`, `diff_stat?`, `conflict?` |
+| `design.render` | `adapter` (`static-html` \| `playwright-web` \| `blazor-static`), `source_commit`/`source_ref`, `adapter_config`, `variants: [{id, name, viewport, route?, theme?}]`, `limits` (bounded by server caps), `output_prefix` | `manifest` (normalized, §7), `artifacts` refs, `adapter_versions`, `warnings` |
+| `worker.update` | `target_version`, `expected_commit`, `artifact_url`, `sha256`, `signature`, `restart_policy` (`drain_then_restart`), `drain_timeout_ms` | `installed_version`, `restart_scheduled`, `drained` |
+
+A worker that cannot execute a kind it claimed returns a typed `failed` result with
+`classification: "infrastructure"` (e.g. `toolchain_missing`), not a hang. Merge/review/retry
+decisions remain server-side deterministic rules; `git` commands report facts only.
+
+### 6.3 Results, errors, streamed events and idempotency
+
+`POST /api/v1/worker/commands/{command_id}/result` (body includes `worker_id`, `lease_id`,
+`lease_token`, `idempotency_key`, `status: "succeeded" | "failed" | "cancelled"`, `started_at`,
+`finished_at`, kind-specific `result`, `usage`, `artifacts: [{kind, path, sha256, size_bytes,
+mime}]`, `error?`). Result submission is idempotent per `(command_id, attempt)`: repeating the
+same payload returns the stored response; a different payload for a finalised attempt returns
+`409 conflict`. Stale `lease_token`/expired lease returns `409 lease_lost` and is discarded.
+
+Error object: `{ "code": "sandbox_unavailable", "classification": "infrastructure" | "task",
+"retryable": true, "message": "...", "details": {} }`. `classification` is validated by the shared
+`RunFailureClassifier` in `atrium-core` (infrastructure: worker/OpenCode offline, worktree,
+timeout, lease loss, sandbox/render environment, artifact IO; task: verify/test failure, review
+rejection/task code errors). The worker reports facts; the server maps to retry/budget/block
+decisions, and never trusts a worker to turn a task exhaustion into infrastructure.
+
+Streamed run events: `POST /api/v1/worker/commands/{command_id}/events` body
+`{ "worker_id", "lease_id", "lease_token", "events": [{ "worker_seq": 1, "type": "run.log",
+"occurred_at": "...", "payload": {} }] }`. `worker_seq` is strictly increasing per command
+starting at 1; batches are idempotent (server ignores `worker_seq` already stored and returns
+`{ "accepted_up_to": 12 }`). Event types: `run.started`, `run.progress`, `run.log`
+(bounded/redacted; large logs become artifacts), `run.artifact_declared`, `run.phase_changed`,
+`run.heartbeat`. The server persists `RunEvent` rows and emits realtime envelope events (§4).
+Events for a lost lease are rejected with `409 lease_lost`.
+
+Idempotency and lease-loss rules:
+
+- Command delivery is at-least-once. Re-delivery after a crash/expiry uses a new `lease_id` and
+  incremented `attempt` but the same `command_id` and idempotency key prefix; workers must make
+  side effects idempotent (e.g. worktree commit checks expected base/head, artifact uploads are
+  content-addressed, event batches de-duplicated by `worker_seq`).
+- On `409 lease_lost`, cancellation request, or failed lease renewal, the worker must stop the
+  command: kill the process group/sandbox, abandon uncommitted work, and submit no result. It must
+  not merge, push, or publish artifacts under a lost lease. Server reconciliation records an
+  infrastructure failure and requeues on the infrastructure budget without consuming a task
+  attempt.
+- `worker.update` requires a signed manifest/hash verification; the worker drains active leases,
+  then restarts and re-registers with the new build commit. Mismatched binary/adapter versions are
+  reported as stale build in heartbeat and do not execute `design.render` until in sync.
+
+## 7. Renderer adapter protocol v1 (sketch)
+
+`atrium-renderer` launches external adapter processes inside the worker sandbox and speaks a
+newline-delimited JSON protocol over stdin/stdout. Adapters are stack-specific executables
+(first-party: `static-html`, `playwright-web`, `blazor-static`); server and Design Studio never
+know stack details.
+
+### 7.1 Request / response contract
+
+One JSON request on stdin (one line), then adapter stdout NDJSON messages; stderr is captured as
+bounded diagnostics (never returned raw to clients without redaction). Exit 0 only after a
+terminal `result` or `error` message.
+
+```json
+{
+  "protocol_version": 1,
+  "request_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+  "action": "validate | render",
+  "adapter": "static-html",
+  "adapter_config": { "entry": "index.html", "styles": "built" },
+  "project": { "project_id": "...", "source_dir": ".", "source_commit": "9f2c1ab" },
+  "output_dir": "out",
+  "variants": [
+    {
+      "id": "desktop",
+      "name": "Desktop 1440",
+      "viewport": { "width": 1440, "height": 900, "device_scale_factor": 1 },
+      "route": "/",
+      "theme": "light"
+    }
+  ],
+  "limits": {
+    "wall_timeout_ms": 180000,
+    "cpu_seconds": 120,
+    "memory_bytes": 2147483648,
+    "address_space_bytes": 6442450944,
+    "max_artifacts": 200,
+    "max_artifact_bytes": 26214400,
+    "max_total_artifact_bytes": 134217728,
+    "max_output_bytes": 1048576
+  }
+}
+```
+
+Stdout messages: `{ "type": "log", "level": "info|warn|error", "message": "..." }`,
+`{ "type": "progress", "phase": "validate|build|serve|render|capture|normalize", "percent": 40 }`,
+terminal `{ "type": "result", "manifest": { ... } }` or
+`{ "type": "error", "error": { "code": "...", "classification": "infrastructure" | "task",
+"retryable": false, "message": "...", "details": {} } }`. Unknown message types are ignored by
+the orchestrator within protocol 1; malformed lines fail with `protocol_error` (infrastructure).
+
+Normalized manifest (`manifest_version: 1`):
+
+```json
+{
+  "manifest_version": 1,
+  "request_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+  "adapter": { "name": "static-html", "version": "0.1.0", "protocol_version": 1 },
+  "source_commit": "9f2c1ab",
+  "generated_at": "2026-12-15T12:34:56.789Z",
+  "variants": [
+    {
+      "id": "desktop",
+      "name": "Desktop 1440",
+      "viewport": { "width": 1440, "height": 900, "device_scale_factor": 1 },
+      "route": "/",
+      "preview_path": "variants/desktop/index.html",
+      "screenshot_path": "artifacts/desktop.png",
+      "artifact_paths": ["variants/desktop/index.html", "artifacts/desktop.png"],
+      "warnings": []
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "artifacts/desktop.png",
+      "kind": "screenshot | preview_html | pdf | css | asset | log | metadata",
+      "mime": "image/png",
+      "sha256": "sha256:...",
+      "size_bytes": 48213,
+      "variant_id": "desktop"
+    }
+  ],
+  "warnings": [],
+  "metadata": { "toolchain": { "node": "22.11.0" }, "build": { "tailwind_from_source": true } }
+}
+```
+
+- All artifact paths are relative POSIX paths under `output_dir`; absolute paths, `..`, drive
+  prefixes, symlinks, hardlinks outside the output tree, undeclared files, oversized counts/sizes
+  and mismatched hashes are rejected (`manifest_invalid` / `artifact_io_failed`). Ordering is
+  deterministic. Adapters must rebuild Tailwind/CSS and assets from source for the requested
+  commit; copying stale committed build outputs is a protocol failure.
+- The orchestrator scans and sanitizes preview HTML/CSS/SVG before storage/preview serving
+  (`docs/SECURITY.md` §4.5): strip scripts/handlers/external URLs, enforce CSP and sandboxed iframe serving;
+  never execute variant scripts on the Atrium origin.
+
+### 7.2 Error classification
+
+| Error code | Classification | Notes |
+|---|---|---|
+| `toolchain_missing`, `toolchain_mismatch` | infrastructure | dotnet/node/etc. not resolved in sandbox |
+| `sandbox_unavailable`, `sandbox_start_failed` | infrastructure | bwrap/docker failure |
+| `sandbox_limit_exceeded`, `timeout`, `oom`, `output_limit` | infrastructure | process killed by limits |
+| `renderer_crash`, `protocol_error`, `manifest_invalid` | infrastructure | adapter defect/process failure; never consumes task attempt |
+| `artifact_io_failed`, `hash_mismatch` | infrastructure | storage/IO failure |
+| `build_failed` | task | project source/compile error attributable to the change |
+| `config_invalid` | task | missing/invalid project adapter profile config (blocks/splits for review per core rules) |
+| `validation_failed` (validate action) | task | declared source/config violates adapter requirements |
+
+The adapter emits `code` + proposed classification; the orchestrator validates it against the
+shared mapping in `atrium-core` (`RunFailureClassifier`) and rejects unknown/mismatched
+classifications as protocol errors. Infrastructure errors never consume task attempts or stop
+the repeated-failure gate; task errors flow through normal retry/review rules.
+
+### 7.3 Sandbox plan and limits
+
+Adapters run under worker-configured sandbox mode, with a source snapshot (git archive of the
+commit, no `.git`, no untracked/ignored files, no `.env`/keys/credentials) mounted read-only, a
+fresh writable output directory, a temporary HOME, and an allowlisted environment (`PATH` with
+project-local toolchains only, `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=false`, project-local caches
+read-only). No host HOME, SSH agent, Docker socket, database URL, API tokens or server secrets are
+mounted; network is disabled unless an adapter profile explicitly allows a restricted endpoint
+(never for first-party offline adapters).
+
+- **bubblewrap** (default Linux/WSL): unshare user/pid/net/mount/ipc/uts, `--die-with-parent`,
+  `--new-session`, `--clearenv` + minimal env, read-only source/toolchain binds, tmpfs work/tmp,
+  output-only writable bind. Enforce wall timeout, CPU, memory, file size, file descriptors and
+  process limits via cgroup v2/RLIMITs; **do not set a low per-UID `RLIMIT_NPROC`** (breaks
+  user namespaces/threads — AgentAtrium lesson). Provide adequate virtual address space for
+  .NET/GC (`address_space_bytes`, never too low — Redline lesson), and resolve `dotnet` to the
+  project-local toolchain mount. Kill the whole process group/session on timeout or lease loss.
+- **docker** (alternative): non-root user, `--network none`, `--read-only`, tmpfs `/tmp`,
+  `--cap-drop ALL`, `--security-opt no-new-privileges`, cgroup memory/CPU/pids limits, only snapshot
+  read-only and output writable mounts, no docker socket, wall timeout and process teardown.
+- **process** (dev/Windows fallback, explicitly not a security boundary): restricted temp working
+  directory, env allowlist, Job Object/process-tree kill, output/time/file caps, path containment
+  checks. Only used when configured for trusted local development; multi-tenant/untrusted projects
+  require bubblewrap or Docker.
+- All modes enforce: configured worktree/root containment (canonicalized paths, reject traversal
+  and symlink escape), bounded stdout/stderr and artifact sizes, no host registry/PATH/Event
+  Log/WSL config writes, and infrastructure classification for sandbox/limit/IO failures.
+
+### 7.4 Versioning
+
+- `protocol_version` is an integer major, currently `1`. Workers/adapters advertise supported
+  versions; orchestrator requires an exact match or documented compatible range. Within v1,
+  additive manifest fields and new optional request fields are allowed; consumers ignore unknown
+  fields. Removing/renaming fields, changing semantics, or new required fields bump the protocol
+  version and `manifest_version` as applicable.
+- `adapter.version` is semver reported in registration/heartbeat and manifests. A project profile
+  selects adapter by name and optional version constraint. Renderer/worker self-update must keep
+  binaries and adapter packages in sync; a stale renderer is an infrastructure failure
+  (`renderer_stale_build`) reported in heartbeat and Ops.
+
+## 8. Capture / annotation schema v1 (sketch)
+
+Shared canonical schema lives in `atrium-contracts` JSON Schema and `packages/annotations`
+(TypeScript geometry/validation used by both the MV3 extension overlay and the Tauri capture
+window). `schema_version` is an integer; v1 is described here. Submitted rounds are immutable;
+edits create new local drafts or a new round.
+
+### 8.1 Visual capture
+
+```json
+{
+  "schema_version": 1,
+  "id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e30",
+  "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+  "task_id": null,
+  "run_id": null,
+  "round_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e31",
+  "kind": "screenshot | video | trace",
+  "source": "extension | desktop | agent_proof",
+  "created_at": "2026-12-15T12:34:56.789Z",
+  "created_by": { "kind": "user", "id": "..." },
+  "url": "https://example.test/checkout",
+  "page_title": "Checkout",
+  "viewport": {
+    "width": 1440,
+    "height": 900,
+    "device_scale_factor": 1,
+    "scroll_x": 0,
+    "scroll_y": 0
+  },
+  "media": {
+    "artifact_id": "...",
+    "sha256": "sha256:...",
+    "mime": "image/png",
+    "size_bytes": 48213,
+    "width": 1440,
+    "height": 900,
+    "duration_ms": null,
+    "fps": null,
+    "frame_count": null
+  },
+  "annotations": [],
+  "trace_artifact_id": null,
+  "summary": "Optional plain-text summary (max 4000 chars)."
+}
+```
+
+- `width`/`height` in `media` are the **natural** pixel dimensions (after EXIF/orientation,
+  device-pixel-ratio accounted for). All annotation coordinates are normalized floats in `[0,1]`
+  relative to those natural dimensions, origin top-left, `x` right, `y` down — never CSS pixels
+  or viewport-relative coordinates. Out-of-range/non-finite coordinates fail validation
+  (`invalid_coordinate`); UI clamps pointer drag during interaction and validates before submit.
+- `kind = trace` carries a trace artifact reference (`trace_artifact_id` or `media` JSON artifact);
+  screenshot/video captures may attach an optional trace. Trace JSON v1 (`version: 1`) has
+  `console`, `network` (method/url/status/duration; headers/cookies/query tokens scrubbed),
+  `actions` (click/key/navigation timestamps, no keystroke text by default) with explicit size
+  caps; recording/debugger capture is behind an explicit user action.
+- Video: `duration_ms` required, integer `timecodes_ms` are from media start; viewport/media
+  dimensions are those of the recorded video frames. Contact sheets and annotated frames are
+  derived artifacts, never the source of truth.
+
+### 8.2 Annotations, shapes, panel notes and timecodes
+
+Common fields: `id` (UUIDv7), `type`, geometry fields, `style: { "color": "#RRGGBB",
+"stroke_width": 0.003, "opacity": 1.0 }` (`stroke_width` is a fraction of `min(media.width,
+media.height)` so rendering is resolution-independent; hex color validated), optional `time`
+(required for video annotations: `{ "at_ms": 12000 }` for a marker or
+`{ "start_ms": 12000, "end_ms": 15500 }` for a range, `0 <= start_ms < end_ms <= duration_ms`),
+optional `note` (plain text, max 4000 chars, lives in the side panel — never burned into the
+canvas and never rendered as HTML), optional `author`/`created_at` only on server-persisted rows.
+
+Shape types:
+
+| `type` | Geometry (all normalized `[0,1]`) | Rules |
+|---|---|---|
+| `rectangle` | `{ "x", "y", "width", "height" }` | `width > 0`, `height > 0`, bounds within `[0,1]` |
+| `ellipse` | `{ "x", "y", "width", "height" }` | bounding box, same rules |
+| `arrow` | `{ "from": {"x","y"}, "to": {"x","y"} }` | endpoints in `[0,1]`, arrowhead derived at render |
+| `freehand` | `{ "points": [{"x","y"}...], "closed": false }` | at least 2 points, capped point count; optional simplification |
+| `pin` | `{ "x", "y", "number": 3 }` | numbered pin; numbers assigned 1..n in creation order per capture, stable on reorder |
+
+- Notes are displayed in the side panel keyed by annotation id/number; the derived annotated
+  image/contact sheet is evidence only. Undo/redo and drafts are client-side; offline export
+  (folder/ZIP with `review.md`, `annotations.json`, `AI-PROMPT.md`) uses the same v1 schema as
+  fallback.
+- Multiple annotations per capture are allowed; order is creation order (`stitch_order` not
+  needed in v1). Shapes without notes are allowed (e.g. visual emphasis).
+
+### 8.3 Rounds and proof links
+
+`VisualRound` groups one submission/iteration:
+
+```json
+{
+  "schema_version": 1,
+  "id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e31",
+  "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+  "task_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03",
+  "run_id": null,
+  "capture_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e30",
+  "kind": "intake | proof | revision",
+  "round_number": 1,
+  "previous_round_id": null,
+  "created_at": "2026-12-15T12:34:56.789Z",
+  "created_by": { "kind": "user", "id": "..." },
+  "summary": "Checkout button overlaps footer at 1440px.",
+  "artifacts": [
+    { "kind": "annotated_png | screenshot | video | contact_sheet | trace | manifest", "artifact_id": "...", "sha256": "sha256:..." }
+  ]
+}
+```
+
+- A task or run can have many rounds. `round_number` starts at 1 and is monotonic per task
+  (`previous_round_id` links the chain). `intake` rounds carry original human annotations;
+  `proof` rounds are attached by agent runs/workers as new evidence (screenshots/video/design
+  variants) and link `run_id`; `revision` rounds record follow-up human input.
+- Original annotations and proof artifacts are preserved side-by-side for review; annotations are
+  included in the agent prompt as structured evidence. Visual proof **never bypasses verify/review
+  or automerges**; design variants use separate Design Studio domain models/gates (§ ADR-005/006).
+- Media/annotation mutations are ownership-checked against project/task/run; invalid round links
+  (e.g. run from another project) return 404/422 per §3.3. Upload caps/MIME/path rules are in
+  `docs/SECURITY.md`.
+
+## 9. MCP / tool surface conventions
+
+- Transport: server-hosted MCP endpoint (`/mcp`, Streamable HTTP) using the same auth extractor
+  as REST: owner/admin session or PAT for human/automation clients; agent tokens only for
+  worker-scoped tools where explicitly enabled. No cookies-only MCP; bearer required for remote
+  clients. Every tool call is authorized with token scopes/project allowlist; project context is
+  derived from the token/arguments and re-checked, never trusted from free-form text.
+- Tool names are `atrium_<domain>_<verb>` in `snake_case` (e.g. `atrium_project_list`,
+  `atrium_task_list`, `atrium_task_create`, `atrium_run_evidence_get`, `atrium_capture_propose`,
+  `atrium_knowledge_propose`). Read tools are the default; write tools are explicit, scoped, and
+  annotated in tool metadata (`readOnlyHint`, `destructiveHint`, `idempotentHint`).
+- Tool input/output JSON Schemas are generated from `atrium-contracts` (exported in
+  `schemas/mcp-tools.json`); inputs are strict (unknown fields rejected), outputs reuse REST DTOs
+  and the same error envelope inside MCP error content (`code`, `message`, `request_id`,
+  `details`). Pagination/filtering follows §1.4.
+- Knowledge and general proposals are propose-only: agents/MCP clients can create `Proposed`
+  documents or capture/task drafts, never activate knowledge, approve designs, merge, or manage
+  tokens. Trusted Orchestrator auto-curator is a dedicated internal path, not an MCP tool. Every
+  write carries an idempotency key where supported and produces an audit event + realtime event.
+- Tool descriptions and results redact secrets; untrusted content (issue text, uploaded logs,
+  web captures, tool outputs) is returned as data with clear boundaries and never interpreted as
+  instructions by server-side automation. Token/scope errors follow §3.3 (401/403/404); rate
+  limits and payload caps apply identically to REST.
+
+## 10. Change control
+
+- Any change to IDs, envelopes, error codes, event types or protocols updates the Rust
+  contracts, exported schemas, fixtures/tests, and this document in the same change.
+- Breaking wire changes require an ADR revision and a new major version (`/api/v2`,
+  `protocol_version` + 1, event `version` + 1). Additive changes within v1 are allowed and must
+  keep `atrium-cli contracts check` green.
