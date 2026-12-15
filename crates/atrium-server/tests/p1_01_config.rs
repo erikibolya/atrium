@@ -112,11 +112,15 @@ fn config_loads_from_process_environment_without_logging_password() {
     if let Ok(parsed) = url::Url::parse(database_url.trim())
         && let Some(password) = parsed.password()
     {
+        // Passwords such as "atrium" may legitimately appear inside the database name or
+        // username, so assert that the credential syntax itself is redacted rather than
+        // searching for the password as an arbitrary substring.
+        let credential_pair = format!(":{password}@");
         assert!(
-            !debug.contains(password),
-            "debug output leaked password: {debug}"
+            !debug.contains(&credential_pair),
+            "debug output leaked credentials: {debug}"
         );
-        assert!(!redacted.contains(password));
+        assert!(!redacted.contains(&credential_pair));
         assert!(redacted.contains("***"));
     }
 }
