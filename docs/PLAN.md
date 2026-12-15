@@ -24,24 +24,24 @@ Acceptance: `cargo fmt/clippy/test` runs on empty workspace crates in CI; extens
 runs; docs/ADR/feature inventory committed; Postgres dev container works.
 
 Tasks:
-- [ ] **P0-01 Repo bootstrap**: workspace `Cargo.toml`, `rust-toolchain.toml`, crate stubs
+- [x] **P0-01 Repo bootstrap**: workspace `Cargo.toml`, `rust-toolchain.toml`, crate stubs
   (`atrium-core`, `atrium-contracts`, `atrium-server`, `atrium-worker`, `atrium-renderer`,
   `atrium-cli`), `apps/desktop`, `apps/extension` placeholders, `.editorconfig`, license/readme.
-- [ ] **P0-02 Tooling policy**: project-local/shared Rust toolchain setup (do not write host
+- [x] **P0-02 Tooling policy**: project-local/shared Rust toolchain setup (do not write host
   registry/global config), cargo cache layout, dev scripts, WSL/Linux build notes.
 - [ ] **P0-03 Dev infrastructure**: `compose.yaml` with Postgres 17 + persistent test DB,
   healthchecks, `.env.example`, test fixture strategy for real Postgres.
 - [ ] **P0-04 CI**: lint/format/clippy/tests matrix (Rust, extension Node tests, desktop check),
   Postgres service, caching, required checks documented.
-- [ ] **P0-05 Contracts conventions**: OpenAPI/JSON Schema generation, versioning/compat rules,
+- [x] **P0-05 Contracts conventions**: OpenAPI/JSON Schema generation, versioning/compat rules,
   error envelope, event envelope, ID/timestamp conventions, adapter protocol v1 sketch.
-- [ ] **P0-06 ADR implementation guardrails**: split `docs/ADR.md` decisions into actionable
+- [x] **P0-06 ADR implementation guardrails**: split `docs/ADR.md` decisions into actionable
   checklists, define threat model v1 and secret-handling rules.
 - [ ] **P0-07 Extension/desktop feasibility spike**: verify Tauri v2 + WebView2/WebKit build and
   MV3 extension skeleton in this workspace; record findings/risks.
 - [ ] **P0-08 Task backlog sync**: convert phase tasks into `docs/tasks/P*.md` specs with
   acceptance criteria and dependencies; keep this checklist updated.
-- [ ] **P0-09 Design tokens and theme architecture**: `packages/tokens` schema, built-in themes
+- [x] **P0-09 Design tokens and theme architecture**: `packages/tokens` schema, built-in themes
   (Atrium Dark/Light/Brand/High Contrast), semantic `--atrium-*` variables, contrast validation,
   shared token output for desktop/Ops/extension; initial brand palette (Atrium Teal seed) and
   no-raw-color lint rule. Unblocks all UI work in P5/P6/P7.
@@ -62,7 +62,7 @@ Tasks:
   project CRUD/settings, membership enforcement matrices, 404/403 policy.
 - [ ] **P1-05 PAT + agent tokens**: hashed storage, scopes/project allowlists, read-only, expiry,
   rotation/revoke, auth extractor middleware, agent-token route restriction.
-- [ ] **P1-06 Core domain crate**: task/run state machines, goal parent/child derivation,
+- [x] **P1-06 Core domain crate**: task/run state machines, goal parent/child derivation,
   retry/failure classifier, fair-share allocation, review signature rules; exhaustive unit tests.
 - [ ] **P1-07 Contracts & realtime envelopes**: DTOs, errors, event types, SSE/WebSocket envelope,
   OpenAPI/schema export; auth middleware tests with fake server.
