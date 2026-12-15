@@ -1,0 +1,259 @@
+//! Typed `OpenCode` adapter errors classified with the shared `atrium-core` failure rules.
+//!
+//! Every message stored in an error is already redacted and bounded by the adapter; errors never
+//! carry auth headers, request bodies, prompts or raw response bodies.
+
+use atrium_core::{FailureClass, FailureReason, RunFailureClassifier};
+use thiserror::Error;
+
+/// Result alias for `OpenCode` adapter operations.
+pub type OpenCodeResult<T> = Result<T, OpenCodeError>;
+
+/// Typed `OpenCode` adapter error.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum OpenCodeError {
+    /// Invalid adapter configuration (bad URL, model reference, missing auth env, ...).
+    #[error("opencode configuration error: {message}")]
+    Config {
+        /// Redacted configuration diagnostic (never includes secrets).
+        message: String,
+    },
+    /// The `OpenCode` server could not be reached, returned a transport-level failure or a 5xx
+    /// response, or is otherwise offline.
+    #[error("opencode unavailable during {operation}: {message}")]
+    Offline {
+        /// Operation that failed.
+        operation: String,
+        /// Redacted, bounded diagnostic.
+        message: String,
+    },
+    /// The server answered with an unexpected HTTP status.
+    #[error("opencode {operation} returned HTTP {status}: {message}")]
+    HttpStatus {
+        /// Operation that failed.
+        operation: String,
+        /// HTTP status code.
+        status: u16,
+        /// Redacted, bounded diagnostic.
+        message: String,
+    },
+    /// The server response did not match the pinned `OpenCode` API contract.
+    #[error("opencode protocol error during {operation}: {message}")]
+    Protocol {
+        /// Operation that failed.
+        operation: String,
+        /// Redacted, bounded diagnostic.
+        message: String,
+    },
+    /// The server reported an `OpenCode` version outside the configured accepted versions.
+    #[error("opencode version {actual} is not supported (expected one of: {expected:?})")]
+    VersionMismatch {
+        /// Accepted version prefixes/exact versions.
+        expected: Vec<String>,
+        /// Redacted, bounded reported version.
+        actual: String,
+    },
+    /// The operation or wait deadline expired.
+    #[error("opencode {stage} timed out after {timeout_ms} ms")]
+    Timeout {
+        /// Stage that timed out (`connect`, `health`, `event stream`, `wait`, ...).
+        stage: String,
+        /// Configured timeout in milliseconds.
+        timeout_ms: u64,
+    },
+    /// The caller cancelled the operation.
+    #[error("opencode {stage} was cancelled")]
+    Cancelled {
+        /// Stage that was cancelled.
+        stage: String,
+    },
+    /// The `OpenCode` session was interrupted before producing a final verdict/outcome.
+    #[error("opencode session was interrupted: {message}")]
+    Interrupted {
+        /// Redacted, bounded diagnostic.
+        message: String,
+    },
+    /// `OpenCode` ran the prompt but reported an agent/task-level failure.
+    #[error("opencode agent failed: {message}")]
+    AgentFailed {
+        /// Optional redacted, bounded error code/type from `OpenCode`.
+        code: Option<String>,
+        /// Redacted, bounded diagnostic message.
+        message: String,
+    },
+}
+
+impl OpenCodeError {
+    /// Creates a redacted configuration error.
+    #[must_use]
+    pub fn config(message: impl Into<String>) -> Self {
+        Self::Config {
+            message: message.into(),
+        }
+    }
+
+    /// Creates an offline/transport error.
+    #[must_use]
+    pub fn offline(operation: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Offline {
+            operation: operation.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Creates an unexpected-HTTP-status error.
+    #[must_use]
+    pub fn http_status(
+        operation: impl Into<String>,
+        status: u16,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::HttpStatus {
+            operation: operation.into(),
+            status,
+            message: message.into(),
+        }
+    }
+
+    /// Creates a protocol error.
+    #[must_use]
+    pub fn protocol(operation: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Protocol {
+            operation: operation.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Creates a version mismatch error.
+    #[must_use]
+    pub fn version_mismatch(expected: Vec<String>, actual: impl Into<String>) -> Self {
+        Self::VersionMismatch {
+            expected,
+            actual: actual.into(),
+        }
+    }
+
+    /// Creates a timeout error.
+    #[must_use]
+    pub fn timeout(stage: impl Into<String>, timeout: std::time::Duration) -> Self {
+        Self::Timeout {
+            stage: stage.into(),
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// Creates a cancelled error.
+    #[must_use]
+    pub fn cancelled(stage: impl Into<String>) -> Self {
+        Self::Cancelled {
+            stage: stage.into(),
+        }
+    }
+
+    /// Creates an interrupted-session error.
+    #[must_use]
+    pub fn interrupted(message: impl Into<String>) -> Self {
+        Self::Interrupted {
+            message: message.into(),
+        }
+    }
+
+    /// Creates an agent-level failure error.
+    #[must_use]
+    pub fn agent_failed(code: Option<String>, message: impl Into<String>) -> Self {
+        Self::AgentFailed {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Stable machine-readable error code.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Config { .. } => "opencode_config_invalid",
+            Self::Offline { .. } => "opencode_offline",
+            Self::HttpStatus { .. } => "opencode_http_status",
+            Self::Protocol { .. } => "opencode_protocol_error",
+            Self::VersionMismatch { .. } => "opencode_version_mismatch",
+            Self::Timeout { .. } => "opencode_timeout",
+            Self::Cancelled { .. } => "opencode_cancelled",
+            Self::Interrupted { .. } => "opencode_interrupted",
+            Self::AgentFailed { .. } => "opencode_failed",
+        }
+    }
+
+    /// Maps this adapter error to the shared core failure reason.
+    ///
+    /// Transport, version, protocol, timeout and interruption failures are infrastructure-shaped
+    /// (`OpencodeOffline`, `Timeout`, `Infrastructure`); an in-session agent error maps to the
+    /// task-attributable `OpencodeFailed`; configuration errors map to `ConfigurationFailed`.
+    #[must_use]
+    pub fn failure_reason(&self) -> FailureReason {
+        match self {
+            Self::Config { .. } => FailureReason::ConfigurationFailed,
+            Self::Offline { .. }
+            | Self::HttpStatus { .. }
+            | Self::Protocol { .. }
+            | Self::VersionMismatch { .. } => FailureReason::OpencodeOffline,
+            Self::Timeout { .. } => FailureReason::Timeout,
+            Self::Cancelled { .. } | Self::Interrupted { .. } => FailureReason::Infrastructure,
+            Self::AgentFailed { .. } => FailureReason::OpencodeFailed,
+        }
+    }
+
+    /// Shared core failure class derived from [`Self::failure_reason`].
+    #[must_use]
+    pub fn failure_class(&self) -> FailureClass {
+        RunFailureClassifier::classify(self.failure_reason(), None)
+    }
+
+    /// True when the shared classifier treats this error as infrastructure-shaped (never consumes
+    /// a task attempt and never trips the repeated-failure gate).
+    #[must_use]
+    pub fn is_infrastructure(&self) -> bool {
+        RunFailureClassifier::is_infrastructure(self.failure_reason(), None)
+    }
+
+    /// True when the shared classifier treats this error as task-attributable.
+    #[must_use]
+    pub fn is_task_attributable(&self) -> bool {
+        RunFailureClassifier::is_task_attributable(self.failure_reason(), None)
+    }
+
+    /// True for caller cancellation or an externally interrupted session.
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled { .. } | Self::Interrupted { .. })
+    }
+
+    /// Advisory retryability for transient infrastructure failures.
+    #[must_use]
+    pub const fn retryable(&self) -> bool {
+        match self {
+            Self::Offline { .. } | Self::Timeout { .. } => true,
+            Self::HttpStatus { status, .. } => *status >= 500 || *status == 408 || *status == 429,
+            Self::Config { .. }
+            | Self::Protocol { .. }
+            | Self::VersionMismatch { .. }
+            | Self::Cancelled { .. }
+            | Self::Interrupted { .. }
+            | Self::AgentFailed { .. } => false,
+        }
+    }
+
+    /// Redacted, human-readable diagnostic message stored in this error.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Config { message }
+            | Self::Offline { message, .. }
+            | Self::HttpStatus { message, .. }
+            | Self::Protocol { message, .. }
+            | Self::Interrupted { message }
+            | Self::AgentFailed { message, .. } => message,
+            Self::VersionMismatch { actual, .. } => actual,
+            Self::Timeout { stage, .. } | Self::Cancelled { stage } => stage,
+        }
+    }
+}
