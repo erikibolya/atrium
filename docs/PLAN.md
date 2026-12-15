@@ -39,7 +39,7 @@ Tasks:
   checklists, define threat model v1 and secret-handling rules.
 - [ ] **P0-07 Extension/desktop feasibility spike**: verify Tauri v2 + WebView2/WebKit build and
   MV3 extension skeleton in this workspace; record findings/risks.
-- [ ] **P0-08 Task backlog sync**: convert phase tasks into `docs/tasks/P*.md` specs with
+- [x] **P0-08 Task backlog sync**: convert phase tasks into `docs/tasks/P*.md` specs with
   acceptance criteria and dependencies; keep this checklist updated.
 - [x] **P0-09 Design tokens and theme architecture**: `packages/tokens` schema, built-in themes
   (Atrium Dark/Light/Brand/High Contrast), semantic `--atrium-*` variables, contrast validation,
