@@ -122,3 +122,21 @@ Atrium Capture, Atrium Brief, Atrium Ops. Repository is created locally at `D:\d
 later by the owner. Old `AgentAtrium` and `redline` repos stay untouched/read-only until cutover;
 they are archived after parity. Domain/app-id verification and trademark check are follow-ups
 before public release.
+
+## ADR-011 — Frontend stack: React + TypeScript + Vite + Tailwind CSS 4 + shadcn/ui
+
+**Decision.** The Tauri v2 desktop apps (Hub, Atrium Design, Atrium Capture desktop window,
+Atrium Brief) and the Atrium Ops web dashboard use **React + TypeScript + Vite**, styled with
+**Tailwind CSS 4** and **shadcn/ui** components built on **Radix UI** primitives, with **Lucide**
+icons. Supporting libraries: TanStack Query (server state), Zustand (local UI state),
+react-hook-form + zod (forms), cmdk (command palette), Recharts (metrics/charts), CodeMirror 6
+(logs/JSON/diff editors), and @xyflow/react for Atrium Brief node graphs when that phase starts.
+The MV3 extension (`apps/extension`) stays **vanilla TypeScript/HTML/CSS** so the injected
+overlay has no framework runtime; annotation geometry/schema modules are shared TS packages with
+the desktop capture window. No heavy component framework (MUI/Mantine/Chakra/Bootstrap); we own
+the small shadcn component source in-repo and apply Atrium design tokens.
+
+**Why.** Tauri v2 works natively with any web frontend, React has the strongest ecosystem and
+agent tooling, Radix provides accessible keyboard/dialog/menu primitives, and Tailwind keeps the
+existing Atrium design language while avoiding theme-override fights. Ops dashboard shares the
+same stack and build pipeline as the desktop clients.

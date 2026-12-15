@@ -116,8 +116,11 @@ notifications (review ready, needs attention, agent finished, proof ready).
 
 - **Rust** stable toolchain pinned in repo; Tokio + Axum for server; SQLx + Postgres migrations;
   Serde; `utoipa`/OpenAPI or schemars JSON Schema for contracts; `tracing` for logs.
-- **Tauri v2** + TypeScript/HTML/CSS for desktop; Rust commands for OS capture/tray/keyring.
-- **TypeScript/JS** for MV3 extension; shared annotation/capture schema package.
+- **Tauri v2** + **React + TypeScript + Vite** desktop clients; **Tailwind CSS 4 + shadcn/ui
+  (Radix UI) + Lucide**; supporting TanStack Query, Zustand, react-hook-form/zod, cmdk, Recharts,
+  CodeMirror 6, and @xyflow/react for Brief graphs. Rust commands for OS capture/tray/keyring.
+- **Vanilla TypeScript/HTML/CSS** for the MV3 extension overlay; shared annotation/capture schema
+  package with the desktop capture window.
 - **Postgres 17** as the only durable database; no file-based session DB (Redline files become
   imported artifacts).
 - **Playwright/Chromium** (or worker-managed browser) as the generic web render/screenshot
