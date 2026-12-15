@@ -28,6 +28,7 @@ v2 build. They are archived after parity and cutover.
 - [docs/ADR.md](docs/ADR.md) — architecture decisions made before implementation.
 - [docs/TESTING.md](docs/TESTING.md) — testing rules and acceptance gates.
 - [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) — unified Atrium design language, tokens and user theming.
+- [docs/PROGRESS.md](docs/PROGRESS.md) — rolling autonomous build checkpoint.
 
 ## Repository layout (target)
 
