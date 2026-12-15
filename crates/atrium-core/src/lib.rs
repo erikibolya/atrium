@@ -27,6 +27,7 @@ mod fair_share;
 mod goal;
 mod ids;
 mod model;
+pub mod prompt;
 pub mod redaction;
 mod review;
 mod state;

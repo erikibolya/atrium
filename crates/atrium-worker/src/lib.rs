@@ -7,4 +7,5 @@
 #![forbid(unsafe_code)]
 
 pub mod exec;
+pub mod opencode;
 pub mod worktree;
