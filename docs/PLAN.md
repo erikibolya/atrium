@@ -37,7 +37,7 @@ Tasks:
   error envelope, event envelope, ID/timestamp conventions, adapter protocol v1 sketch.
 - [x] **P0-06 ADR implementation guardrails**: split `docs/ADR.md` decisions into actionable
   checklists, define threat model v1 and secret-handling rules.
-- [ ] **P0-07 Extension/desktop feasibility spike**: verify Tauri v2 + WebView2/WebKit build and
+- [x] **P0-07 Extension/desktop feasibility spike**: verify Tauri v2 + WebView2/WebKit build and
   MV3 extension skeleton in this workspace; record findings/risks.
 - [x] **P0-08 Task backlog sync**: convert phase tasks into `docs/tasks/P*.md` specs with
   acceptance criteria and dependencies; keep this checklist updated.
@@ -52,7 +52,7 @@ PAT/agent tokens with scopes; CSRF/rate-limit/audit tests; project list/create/a
 roles/agents/worker registration records; core task/run/goal state rules tested.
 
 Tasks:
-- [ ] **P1-01 Postgres baseline & migrations**: `_sqlx_migrations` baseline (squashed schema, no
+- [x] **P1-01 Postgres baseline & migrations**: `_sqlx_migrations` baseline (squashed schema, no
    legacy migration baggage), naming/timestamps/IDs; migration tests.
 - [ ] **P1-02 Auth core**: Argon2id passwords, sessions, CSRF, cookie policy, login/logout/me,
   password change, rate limiting, audit events.
@@ -64,9 +64,9 @@ Tasks:
   rotation/revoke, auth extractor middleware, agent-token route restriction.
 - [x] **P1-06 Core domain crate**: task/run state machines, goal parent/child derivation,
   retry/failure classifier, fair-share allocation, review signature rules; exhaustive unit tests.
-- [ ] **P1-07 Contracts & realtime envelopes**: DTOs, errors, event types, SSE/WebSocket envelope,
+- [x] **P1-07 Contracts & realtime envelopes**: DTOs, errors, event types, SSE/WebSocket envelope,
   OpenAPI/schema export; auth middleware tests with fake server.
-- [ ] **P1-08 Auditor/audit log + secret redaction** primitives with tests.
+- [x] **P1-08 Auditor/audit log + secret redaction** primitives with tests.
 
 ### P2 — Server control plane, worker protocol and vertical run slice
 Acceptance: end-to-end local demo — create project/task (auth PAT), worker registers/claims,
