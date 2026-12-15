@@ -7,12 +7,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod accounts;
 pub mod audit;
 pub mod auth;
+pub mod authz;
 pub mod config;
 pub mod db;
 pub mod error;
 pub mod health;
+pub mod projects;
+pub mod tokens;
 
 use std::sync::Arc;
 
@@ -95,6 +99,9 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(health::router())
         .merge(auth::router())
+        .merge(accounts::router())
+        .merge(projects::router())
+        .merge(tokens::router())
         .fallback(fallback_not_found)
         .layer(trace_layer)
         .with_state(state)
