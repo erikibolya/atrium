@@ -43,6 +43,47 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-targets
 
+  annotations:
+    name: Annotations package
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/annotations
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/annotations/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+
+  extension:
+    name: Atrium Capture extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/annotations/package-lock.json
+            apps/extension/package-lock.json
+      - name: Build shared annotations package
+        run: npm ci --prefix packages/annotations && npm run build --prefix packages/annotations
+      - name: Install extension
+        run: npm ci --prefix apps/extension
+      - name: Typecheck
+        run: npm run typecheck --prefix apps/extension
+      - name: Test
+        run: npm test --prefix apps/extension
+
   tokens:
     name: Design tokens package
     runs-on: ubuntu-latest
