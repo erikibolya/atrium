@@ -1,0 +1,77 @@
+# Atrium headless worker — Linux/WSL systemd unit TEMPLATE.
+# Not auto-installed. Read deploy/wsl/RUNBOOK.md before copying anything to /etc/systemd/system.
+#
+# Placeholders to review for your host before install:
+#   * User=/Group= : dedicated non-root service account (example: atrium-worker). Create it as
+#     the owner with a nologin shell and home /var/lib/atrium-worker.
+#   * WorkingDirectory=/var/lib/atrium-worker (owned by the service user, mode 0750).
+#   * EnvironmentFile=/etc/atrium-worker/worker.env : NON-SECRET config only, mode 0640
+#     root:atrium-worker. The scoped agent token lives in a separate file, mode 0600 owned by
+#     the service user, referenced by ATRIUM_WORKER_TOKEN_FILE inside worker.env.
+#   * ExecStart=/opt/atrium/bin/atrium-worker : install the release binary there (root:root
+#     0755). ProtectHome=yes below hides /home, so do not place binaries or configs in /home.
+#   * Limits (MemoryMax/CPUQuota/TasksMax) : tune to the WSL memory/CPU allocation.
+#   * Paths in worker.env, ReadWritePaths= and StateDirectory= must agree.
+#
+# Worker processes are disposable executors: scoped agent token only, no DATABASE_URL, no host
+# config writes, one worktree per task run under the configured worker roots.
+
+[Unit]
+Description=Atrium headless worker (Linux/WSL)
+Documentation=file:///opt/atrium/docs/deploy/wsl/RUNBOOK.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=atrium-worker
+Group=atrium-worker
+WorkingDirectory=/var/lib/atrium-worker
+EnvironmentFile=/etc/atrium-worker/worker.env
+ExecStart=/opt/atrium/bin/atrium-worker
+
+# Always restart; StartLimit* in [Unit] prevents a tight crash loop from spinning forever.
+Restart=always
+RestartSec=5
+TimeoutStartSec=30
+# SIGTERM starts graceful shutdown (stop claiming, cancel active leases/runtimes, exit).
+TimeoutStopSec=60
+KillSignal=SIGTERM
+KillMode=mixed
+SendSIGKILL=yes
+
+# Resource limits (adjust to .wslconfig memory= and processors=).
+MemoryMax=4G
+MemoryHigh=3G
+CPUQuota=200%
+TasksMax=512
+LimitNOFILE=65536
+
+# Process/service hardening. These protect the host from the worker service account; they are
+# not a substitute for the P4-02 bubblewrap/Docker toolchain sandbox (P2 direct-process mode is
+# explicitly not a filesystem/network security boundary).
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/atrium-worker
+StateDirectory=atrium-worker
+StateDirectoryMode=0750
+UMask=0077
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+# Tradeoffs documented in RUNBOOK.md:
+#  - MemoryDenyWriteExecute is intentionally NOT set: Node/OpenCode/.NET toolchains need JIT
+#    executable memory.
+#  - RestrictNamespaces is intentionally NOT set: future unprivileged bubblewrap (P4-02) needs
+#    user namespaces.
+#  - No Docker socket, no host HOME, no Windows interop/automount paths are exposed here.
+
+[Install]
+WantedBy=multi-user.target
