@@ -56,9 +56,9 @@ Tasks:
    legacy migration baggage), naming/timestamps/IDs; migration tests.
 - [x] **P1-02 Auth core**: Argon2id passwords, sessions, CSRF, cookie policy, login/logout/me,
   password change, rate limiting, audit events.
-- [ ] **P1-03 Accounts & invites/reset**: owner bootstrap, user CRUD, invite/reset one-time links
+- [x] **P1-03 Accounts & invites/reset**: owner bootstrap, user CRUD, invite/reset one-time links
   (hashed tokens, TTL/revocation), statuses.
-- [ ] **P1-04 Project roles/memberships**: owner/admin/manager/member/viewer/tester model,
+- [x] **P1-04 Project roles/memberships**: owner/admin/manager/member/viewer/tester model,
   project CRUD/settings, membership enforcement matrices, 404/403 policy.
 - [ ] **P1-05 PAT + agent tokens**: hashed storage, scopes/project allowlists, read-only, expiry,
   rotation/revoke, auth extractor middleware, agent-token route restriction.
