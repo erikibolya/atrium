@@ -118,10 +118,10 @@ orchestrator auto-curator path.
 ## ADR-010 — Naming and repository policy
 
 **Decision.** Product/suite name: **Atrium**. Sub-brands: Atrium Design (formerly called Studio),
-Atrium Capture, Atrium Brief, Atrium Ops. Repository is created locally at `D:\dev\Atrium` first; a remote is added
-later by the owner. Old `AgentAtrium` and `redline` repos stay untouched/read-only until cutover;
-they are archived after parity. Domain/app-id verification and trademark check are follow-ups
-before public release.
+Atrium Capture, Atrium Brief, Atrium Ops. Repository lives at `https://github.com/erikibolya/atrium`
+(public, MIT licensed). Old `AgentAtrium` and `redline` repos stay untouched/read-only until
+cutover; they are archived/deleted after parity as agreed by the owner. Domain/app-id verification
+and trademark check are follow-ups before public release.
 
 ## ADR-011 — Frontend stack: React + TypeScript + Vite + Tailwind CSS 4 + shadcn/ui
 
