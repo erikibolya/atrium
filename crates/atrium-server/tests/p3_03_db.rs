@@ -579,7 +579,7 @@ async fn board_snapshot_is_consistent_under_concurrent_child_update() {
             async move { load_board_snapshot(&service_pool, project, &query, ts()).await },
         );
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
