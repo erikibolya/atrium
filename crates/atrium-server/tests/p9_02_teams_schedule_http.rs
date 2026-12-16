@@ -385,7 +385,7 @@ async fn teams_roles_agents_and_boost_team_scope_persist_and_enforce_integrity()
     let agents_after = send(
         &app,
         Method::GET,
-        &format!("/api/v1/projects/{project}/agents"),
+        &format!("/api/v1/projects/{project}/agents?team_id={design_team}"),
         manager_session.read_headers(),
         None,
     )

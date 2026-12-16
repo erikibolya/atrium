@@ -33,7 +33,7 @@ pub const CURATOR_STABLE_KEYS: [&str; 4] = [
 ];
 
 /// Canonical role keys accepted for role-scoped knowledge.
-pub const CANONICAL_ROLE_KEYS: [&str; 3] = ["programmer", "reviewer", "orchestrator"];
+pub use crate::roles::{CANONICAL_ROLE_KEYS, is_canonical_role_key};
 
 /// Maximum UTF-8 byte length of a stable document key.
 pub const MAX_STABLE_KEY_BYTES: usize = 64;
@@ -281,12 +281,6 @@ pub fn curator_guideline(stable_key: &str) -> Option<&'static CuratorGuideline> 
 #[must_use]
 pub fn is_curator_stable_key(stable_key: &str) -> bool {
     curator_guideline(stable_key).is_some()
-}
-
-/// Returns true when `role_key` is one of the canonical role keys.
-#[must_use]
-pub fn is_canonical_role_key(role_key: &str) -> bool {
-    CANONICAL_ROLE_KEYS.contains(&role_key)
 }
 
 /// Validates a stable key: 1..=64 bytes of lowercase ASCII letters/digits/single hyphens,
@@ -746,7 +740,7 @@ impl KnowledgeError {
             }
             Self::MissingRoleKey => "Role-scoped knowledge requires a role key.".to_owned(),
             Self::UnknownRoleKey => {
-                "Role key must be programmer, reviewer or orchestrator.".to_owned()
+                "Role key must be programmer, reviewer, orchestrator or qa.".to_owned()
             }
             Self::InvalidStableKey => {
                 "Stable key must be 1-64 lowercase letters, digits and single hyphens.".to_owned()
