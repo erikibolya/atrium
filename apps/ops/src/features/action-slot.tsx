@@ -10,11 +10,29 @@ import * as React from "react";
  * controls.
  */
 export type OpsActionTarget =
-  | { kind: "worker"; id: string; name?: string }
-  | { kind: "run"; id: string; status?: string; stuck?: boolean; taskTitle?: string }
+  | { kind: "worker"; id: string; name?: string; status?: string }
+  | {
+      kind: "run";
+      id: string;
+      status?: string;
+      stuck?: boolean;
+      taskTitle?: string;
+      leaseId?: string;
+      leaseExpired?: boolean;
+    }
   | { kind: "pat"; id: string; name?: string; state?: string }
   | { kind: "agent_token"; id: string; name?: string; state?: string }
-  | { kind: "session"; id: string; accountEmail?: string; current?: boolean };
+  | { kind: "session"; id: string; accountEmail?: string; current?: boolean }
+  | {
+      kind: "loop";
+      id: string;
+      name?: string;
+      state?: string;
+      projectStatus?: string;
+      revision?: number;
+    }
+  | { kind: "account"; id: string; email?: string; current?: boolean }
+  | { kind: "backup"; id: string };
 
 export interface OpsActionContext {
   target: OpsActionTarget;

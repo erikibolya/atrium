@@ -739,6 +739,169 @@ export interface OpsAdminAuditEventListQuery {
 }
 
 // ---------------------------------------------------------------------------
+// P7-03 Ops actions DTOs (crates/atrium-contracts/src/ops_actions.rs)
+// ---------------------------------------------------------------------------
+
+export type OpsActionReasonCode =
+  | "incident"
+  | "maintenance"
+  | "deploy"
+  | "stuck_lease"
+  | "worker_compromised"
+  | "token_leak"
+  | "session_risk"
+  | "backup_restore"
+  | "other";
+
+export type OpsLoopActionKind = "pause" | "resume" | "drain";
+export type OpsRunActionKind = "recover" | "retry";
+export type OpsLoopState = "active" | "paused" | "draining";
+
+export interface OpsActionReasonedRequest {
+  reason_code: OpsActionReasonCode;
+  note?: string;
+}
+
+export interface OpsLoopActionRequest extends OpsActionReasonedRequest {
+  expected_revision?: number;
+}
+
+export interface OpsRunActionRequest extends OpsActionReasonedRequest {
+  expected_run_revision?: number;
+  expected_task_revision?: number;
+}
+
+export interface OpsLoopCountsView {
+  queued: number;
+  ready: number;
+  running: number;
+  blocked: number;
+}
+
+export interface OpsLoopItemView {
+  project_id: string;
+  project_name: string;
+  project_status: "active" | "archived";
+  state: OpsLoopState;
+  counts: OpsLoopCountsView;
+  revision: number;
+  updated_by?: string;
+  updated_at: string;
+}
+
+export interface OpsLoopListView {
+  server_time: string;
+  items: OpsLoopItemView[];
+  next_cursor?: string;
+  has_more: boolean;
+}
+
+export interface OpsLoopActionResponse {
+  project_id: string;
+  action: OpsLoopActionKind;
+  state: OpsLoopState;
+  counts: OpsLoopCountsView;
+  revision: number;
+  updated_at: string;
+  replayed: boolean;
+}
+
+export interface OpsRunActionResponse {
+  run_id: string;
+  task_id: string;
+  project_id: string;
+  action: OpsRunActionKind;
+  run_status: string;
+  failure_reason?: string;
+  task_status: string;
+  attempts_used: number;
+  infra_attempts: number;
+  new_command_id?: string;
+  replayed: boolean;
+}
+
+export interface OpsWorkerRevokeResponse {
+  worker_id: string;
+  revoked_at: string;
+  status: string;
+  revoked_agent_tokens: number;
+  active_leases: number;
+  replayed: boolean;
+}
+
+export interface OpsPatRevokeResponse {
+  token_id: string;
+  account_id: string;
+  revoked_at: string;
+  replayed: boolean;
+}
+
+export interface OpsAgentTokenRevokeResponse {
+  token_id: string;
+  worker_id?: string;
+  revoked_at: string;
+  replayed: boolean;
+}
+
+export interface OpsSessionRevokeResponse {
+  session_id: string;
+  account_id: string;
+  revoked_at: string;
+  revoked_current_session: boolean;
+  replayed: boolean;
+}
+
+export interface OpsAccountSessionsRevokeResponse {
+  account_id: string;
+  revoked_count: number;
+  includes_current_session: boolean;
+  replayed: boolean;
+}
+
+export interface OpsBackupVerifyResponse {
+  verified_at: string;
+  healthy: boolean;
+  metadata_digest: string;
+  report: OpsBackupVerificationView;
+  replayed: boolean;
+}
+
+export interface OpsRestoreDrillPlanView {
+  plan_version: number;
+  requires_owner_approval: boolean;
+  uses_disposable_database_and_artifact_root: boolean;
+  steps: string[];
+  cli_command_template: string;
+  verification_checks: string[];
+}
+
+export interface OpsRestoreDrillPlanResponse {
+  plan: OpsRestoreDrillPlanView;
+  replayed: boolean;
+}
+
+export interface OpsLoopListQuery {
+  limit?: number;
+  cursor?: string;
+}
+
+/** Wrapper returned by every mutating Ops action call (typed data + replay/request metadata). */
+export interface OpsActionCall<T> {
+  data: T;
+  /** True when the server returned `X-Atrium-Idempotent-Replay: true`. */
+  idempotentReplay: boolean;
+  requestId?: string;
+}
+
+export interface OpsActionOptions {
+  /** Optional caller-supplied Idempotency-Key; generated when omitted. */
+  idempotencyKey?: string;
+  /** Optional explicit CSRF token; the browser transport supplies the in-memory token otherwise. */
+  csrfToken?: string;
+  signal?: AbortSignal;
+}
+
+// ---------------------------------------------------------------------------
 // Preferences (P6-03) and API surface
 // ---------------------------------------------------------------------------
 
@@ -845,4 +1008,64 @@ export interface OpsApi {
   listAgentTokens(query: OpsAdminAgentTokenListQuery, signal?: AbortSignal): Promise<CursorPage<OpsAdminAgentTokenView>>;
   listSessions(query: OpsAdminSessionListQuery, signal?: AbortSignal): Promise<CursorPage<OpsAdminSessionView>>;
   listAuditEvents(query: OpsAdminAuditEventListQuery, signal?: AbortSignal): Promise<CursorPage<OpsAdminAuditEventView>>;
+  // P7-03 Ops actions (cookie+CSRF session or owner/admin PAT with ops:action/ops:admin)
+  getLoops(query?: OpsLoopListQuery, signal?: AbortSignal): Promise<OpsLoopListView>;
+  pauseLoop(
+    projectId: string,
+    body: OpsLoopActionRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsLoopActionResponse>>;
+  resumeLoop(
+    projectId: string,
+    body: OpsLoopActionRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsLoopActionResponse>>;
+  drainLoop(
+    projectId: string,
+    body: OpsLoopActionRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsLoopActionResponse>>;
+  recoverRun(
+    runId: string,
+    body: OpsRunActionRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsRunActionResponse>>;
+  retryRun(
+    runId: string,
+    body: OpsRunActionRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsRunActionResponse>>;
+  revokeWorker(
+    workerId: string,
+    body: OpsActionReasonedRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsWorkerRevokeResponse>>;
+  revokePat(
+    tokenId: string,
+    body: OpsActionReasonedRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsPatRevokeResponse>>;
+  revokeAgentToken(
+    tokenId: string,
+    body: OpsActionReasonedRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsAgentTokenRevokeResponse>>;
+  revokeSession(
+    sessionId: string,
+    body: OpsActionReasonedRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsSessionRevokeResponse>>;
+  revokeAccountSessions(
+    accountId: string,
+    body: OpsActionReasonedRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsAccountSessionsRevokeResponse>>;
+  verifyBackup(
+    body: OpsActionReasonedRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsBackupVerifyResponse>>;
+  restoreDrillPlan(
+    body: OpsActionReasonedRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsRestoreDrillPlanResponse>>;
 }

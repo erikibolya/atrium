@@ -1,6 +1,7 @@
 import { HardDrive, ShieldCheck } from "lucide-react";
 import { useOpsI18n } from "../../lib/i18n";
 import { useOpsQuery } from "../../lib/use-query";
+import { OpsActionSlot } from "../../features/action-slot";
 import type { OpsViewProps } from "../view-types";
 import {
   EmptyState,
@@ -11,7 +12,13 @@ import {
   StateBadge,
 } from "../components";
 
-export function StorageView({ api, refreshKey, onAuthError }: OpsViewProps) {
+export function StorageView({
+  api,
+  permissions,
+  refreshKey,
+  onAuthError,
+  renderAction,
+}: OpsViewProps) {
   const i18n = useOpsI18n();
   const { t, formatBytes, formatDateTime, formatDuration, formatNumber, formatPercentFromBps } =
     i18n;
@@ -121,6 +128,15 @@ export function StorageView({ api, refreshKey, onAuthError }: OpsViewProps) {
               data-testid="storage-backup"
               title={t("storage.backup")}
               icon={<ShieldCheck aria-hidden="true" />}
+              actions={
+                renderAction ? (
+                  <OpsActionSlot
+                    target={{ kind: "backup", id: "storage-backup" }}
+                    canMutate={permissions.canMutate}
+                    renderAction={renderAction}
+                  />
+                ) : undefined
+              }
             >
               <div className="mb-2 flex flex-wrap items-center gap-2">
                 <StateBadge

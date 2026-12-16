@@ -1,5 +1,9 @@
 import type {
   AccountPreferencesView,
+  OpsAccountSessionsRevokeResponse,
+  OpsActionCall,
+  OpsActionOptions,
+  OpsActionReasonedRequest,
   OpsAdminAccountListQuery,
   OpsAdminAccountView,
   OpsAdminAgentTokenListQuery,
@@ -10,18 +14,29 @@ import type {
   OpsAdminPatView,
   OpsAdminSessionListQuery,
   OpsAdminSessionView,
+  OpsAgentTokenRevokeResponse,
   OpsAlertsView,
   OpsApi,
   OpsApiErrorShape,
+  OpsBackupVerifyResponse,
   OpsLocale,
   OpsLogsQuery,
   OpsLogsView,
+  OpsLoopActionRequest,
+  OpsLoopActionResponse,
+  OpsLoopListQuery,
+  OpsLoopListView,
   OpsMetricsQuery,
   OpsMetricsView,
   OpsOverviewView,
+  OpsPatRevokeResponse,
   OpsQueueView,
+  OpsRestoreDrillPlanResponse,
+  OpsRunActionRequest,
+  OpsRunActionResponse,
   OpsRunsView,
   OpsRunCategory,
+  OpsSessionRevokeResponse,
   OpsStorageView,
   OpsTransport,
   OpsTransportRequest,
@@ -29,6 +44,7 @@ import type {
   OpsVersionView,
   OpsWorkersView,
   OpsWorkerDetailView,
+  OpsWorkerRevokeResponse,
   PreferencesCache,
   PreferencesSnapshot,
   SessionView,
@@ -74,6 +90,63 @@ function errorFromResponse(response: OpsTransportResponse): OpsApiError {
     return new OpsApiError(response.status, error);
   }
   return new OpsApiError(response.status, null);
+}
+
+function getHeader(
+  headers: Record<string, string> | undefined,
+  name: string,
+): string | undefined {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target) return value;
+  }
+  return undefined;
+}
+
+/**
+ * Generates an Idempotency-Key (UUIDv7/UUIDv4 when available, otherwise a printable random
+ * fallback) that satisfies the server's 1..=200 printable-character rule.
+ */
+export function generateIdempotencyKey(): string {
+  try {
+    if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
+      return globalThis.crypto.randomUUID();
+    }
+  } catch {
+    // Fall through to the printable fallback.
+  }
+  const randomPart = () => Math.random().toString(36).slice(2, 12);
+  return `ops-${Date.now().toString(36)}-${randomPart()}-${randomPart()}`.slice(0, 200);
+}
+
+async function postOpsAction<T>(
+  transport: OpsTransport,
+  path: string,
+  body: Record<string, unknown>,
+  options: OpsActionOptions = {},
+): Promise<OpsActionCall<T>> {
+  const idempotencyKey = options.idempotencyKey ?? generateIdempotencyKey();
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "Idempotency-Key": idempotencyKey,
+    ...(options.csrfToken ? { "X-CSRF-Token": options.csrfToken } : {}),
+  };
+  const response = await sendRaw(transport, {
+    method: "POST",
+    path,
+    headers,
+    body,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const replayedHeader = getHeader(response.headers, "x-atrium-idempotent-replay");
+  const requestId = getHeader(response.headers, "x-request-id");
+  return {
+    data: response.body as T,
+    idempotentReplay: replayedHeader?.toLowerCase() === "true",
+    ...(requestId ? { requestId } : {}),
+  };
 }
 
 function isAbortLike(error: unknown): boolean {
@@ -339,6 +412,110 @@ export function createOpsApi(transport: OpsTransport): OpsApi {
         ...(signal ? { signal } : {}),
       });
     },
+    async getLoops(query: OpsLoopListQuery = {}, signal) {
+      return send<OpsLoopListView>(transport, {
+        method: "GET",
+        path: "/api/v1/ops/loops",
+        query: { limit: query.limit, cursor: query.cursor },
+        ...(signal ? { signal } : {}),
+      });
+    },
+    async pauseLoop(projectId, body: OpsLoopActionRequest, options) {
+      return postOpsAction<OpsLoopActionResponse>(
+        transport,
+        `/api/v1/ops/actions/loops/${encodeURIComponent(projectId)}/pause`,
+        { ...body },
+        options,
+      );
+    },
+    async resumeLoop(projectId, body: OpsLoopActionRequest, options) {
+      return postOpsAction<OpsLoopActionResponse>(
+        transport,
+        `/api/v1/ops/actions/loops/${encodeURIComponent(projectId)}/resume`,
+        { ...body },
+        options,
+      );
+    },
+    async drainLoop(projectId, body: OpsLoopActionRequest, options) {
+      return postOpsAction<OpsLoopActionResponse>(
+        transport,
+        `/api/v1/ops/actions/loops/${encodeURIComponent(projectId)}/drain`,
+        { ...body },
+        options,
+      );
+    },
+    async recoverRun(runId, body: OpsRunActionRequest, options) {
+      return postOpsAction<OpsRunActionResponse>(
+        transport,
+        `/api/v1/ops/actions/runs/${encodeURIComponent(runId)}/recover`,
+        { ...body },
+        options,
+      );
+    },
+    async retryRun(runId, body: OpsRunActionRequest, options) {
+      return postOpsAction<OpsRunActionResponse>(
+        transport,
+        `/api/v1/ops/actions/runs/${encodeURIComponent(runId)}/retry`,
+        { ...body },
+        options,
+      );
+    },
+    async revokeWorker(workerId, body: OpsActionReasonedRequest, options) {
+      return postOpsAction<OpsWorkerRevokeResponse>(
+        transport,
+        `/api/v1/ops/actions/workers/${encodeURIComponent(workerId)}/revoke`,
+        { ...body },
+        options,
+      );
+    },
+    async revokePat(tokenId, body: OpsActionReasonedRequest, options) {
+      return postOpsAction<OpsPatRevokeResponse>(
+        transport,
+        `/api/v1/ops/actions/pat-tokens/${encodeURIComponent(tokenId)}/revoke`,
+        { ...body },
+        options,
+      );
+    },
+    async revokeAgentToken(tokenId, body: OpsActionReasonedRequest, options) {
+      return postOpsAction<OpsAgentTokenRevokeResponse>(
+        transport,
+        `/api/v1/ops/actions/agent-tokens/${encodeURIComponent(tokenId)}/revoke`,
+        { ...body },
+        options,
+      );
+    },
+    async revokeSession(sessionId, body: OpsActionReasonedRequest, options) {
+      return postOpsAction<OpsSessionRevokeResponse>(
+        transport,
+        `/api/v1/ops/actions/sessions/${encodeURIComponent(sessionId)}/revoke`,
+        { ...body },
+        options,
+      );
+    },
+    async revokeAccountSessions(accountId, body: OpsActionReasonedRequest, options) {
+      return postOpsAction<OpsAccountSessionsRevokeResponse>(
+        transport,
+        `/api/v1/ops/actions/accounts/${encodeURIComponent(accountId)}/sessions/revoke`,
+        { ...body },
+        options,
+      );
+    },
+    async verifyBackup(body: OpsActionReasonedRequest, options) {
+      return postOpsAction<OpsBackupVerifyResponse>(
+        transport,
+        "/api/v1/ops/actions/backup/verify",
+        { ...body },
+        options,
+      );
+    },
+    async restoreDrillPlan(body: OpsActionReasonedRequest, options) {
+      return postOpsAction<OpsRestoreDrillPlanResponse>(
+        transport,
+        "/api/v1/ops/actions/backup/restore-drill-plan",
+        { ...body },
+        options,
+      );
+    },
   };
 }
 
@@ -427,6 +604,12 @@ export function createFetchTransport(options: FetchTransportOptions = {}): OpsTr
     const headerMap: Record<string, string> = {};
     const etag = response.headers.get("etag");
     if (etag) headerMap.etag = etag;
+    const idempotentReplay = response.headers.get("x-atrium-idempotent-replay");
+    if (idempotentReplay) headerMap["x-atrium-idempotent-replay"] = idempotentReplay;
+    const requestId = response.headers.get("x-request-id");
+    if (requestId) headerMap["x-request-id"] = requestId;
+    const retryAfter = response.headers.get("retry-after");
+    if (retryAfter) headerMap["retry-after"] = retryAfter;
     return { ok: response.ok, status: response.status, headers: headerMap, body };
   };
 }

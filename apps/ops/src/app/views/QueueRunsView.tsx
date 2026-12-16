@@ -5,6 +5,7 @@ import { localizedError } from "../../lib/errors";
 import { useOpsI18n } from "../../lib/i18n";
 import { useOpsQuery } from "../../lib/use-query";
 import { OpsActionSlot } from "../../features/action-slot";
+import { isBuiltInOpsActionRenderer } from "../../features/actions";
 import type { OpsRunCategory, OpsRunView, OpsRunSummaryView } from "../../lib/types";
 import type { OpsViewProps } from "../view-types";
 import {
@@ -115,6 +116,7 @@ export function QueueRunsView({
 
   const selectedRun = runs.items.find((run) => run.run_id === selectedRunId);
   const projects = queueQuery.data?.projects ?? [];
+  const loopRenderer = isBuiltInOpsActionRenderer(renderAction) ? renderAction : undefined;
 
   return (
     <div data-testid="ops-queue-runs" className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2">
@@ -197,6 +199,7 @@ export function QueueRunsView({
                     <th>{t("queue.queuedCommands")}</th>
                     <th>{t("queue.activeCommands")}</th>
                     <th>{t("queue.activeRuns")}</th>
+                    {loopRenderer ? <th>{t("common.actions")}</th> : null}
                   </tr>
                 </thead>
                 <tbody>
@@ -219,6 +222,22 @@ export function QueueRunsView({
                       <td>{formatNumber(project.queued_commands)}</td>
                       <td>{formatNumber(project.active_commands)}</td>
                       <td>{formatNumber(project.active_runs)}</td>
+                      {loopRenderer ? (
+                        <td>
+                          <OpsActionSlot
+                            target={{
+                              kind: "loop",
+                              id: project.project_id,
+                              name: project.project_name,
+                              state: project.loop_state,
+                              projectStatus: project.project_status,
+                              revision: project.loop_revision,
+                            }}
+                            canMutate={permissions.canMutate}
+                            renderAction={loopRenderer}
+                          />
+                        </td>
+                      ) : null}
                     </tr>
                   ))}
                 </tbody>
@@ -429,6 +448,8 @@ export function QueueRunsView({
                       status: selectedRun.status,
                       stuck: selectedRun.stuck,
                       taskTitle: selectedRun.task_title,
+                      ...(selectedRun.lease_id ? { leaseId: selectedRun.lease_id } : {}),
+                      leaseExpired: selectedRun.lease_expired,
                     }}
                     canMutate={permissions.canMutate}
                     renderAction={renderAction}

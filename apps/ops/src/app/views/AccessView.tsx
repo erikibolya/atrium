@@ -64,6 +64,8 @@ export function AccessView({
             api={api}
             refreshKey={refreshKey}
             onAuthError={onAuthError}
+            canMutate={permissions.canMutate}
+            renderAction={renderAction}
           />
         </TabsContent>
         <TabsContent value="pats" className="min-h-0 flex-1">
@@ -125,10 +127,14 @@ function AccountsTab({
   api,
   refreshKey,
   onAuthError,
+  canMutate,
+  renderAction,
 }: {
   api: OpsViewProps["api"];
   refreshKey: number;
   onAuthError: (error: unknown) => boolean;
+  canMutate: boolean;
+  renderAction?: OpsViewProps["renderAction"];
 }) {
   const i18n = useOpsI18n();
   const { t, formatDateTime } = i18n;
@@ -210,6 +216,7 @@ function AccountsTab({
                     <th>{t("access.accounts.status")}</th>
                     <th>{t("access.accounts.id")}</th>
                     <th>{t("access.accounts.created")}</th>
+                    {renderAction ? <th>{t("common.actions")}</th> : null}
                   </tr>
                 </thead>
                 <tbody>
@@ -232,6 +239,19 @@ function AccountsTab({
                       <td className="whitespace-nowrap text-[11px]">
                         {formatDateTime(account.created_at)}
                       </td>
+                      {renderAction ? (
+                        <td>
+                          <OpsActionSlot
+                            target={{
+                              kind: "account",
+                              id: account.id,
+                              email: account.email,
+                            }}
+                            canMutate={canMutate}
+                            renderAction={renderAction}
+                          />
+                        </td>
+                      ) : null}
                     </tr>
                   ))}
                 </tbody>

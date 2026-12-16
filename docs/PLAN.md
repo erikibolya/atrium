@@ -196,7 +196,7 @@ Tasks:
   queue snapshots, alerts thresholds, build version reporting.
 - [x] **P7-02 Ops web UI**: services/workers/services status, queue/run monitor, logs viewer,
   metrics charts, alert states, token/session admin; admin-only auth tests.
-- [ ] **P7-03 Operations actions**: pause/resume/drain loops, retry/recover stuck runs, worker
+- [x] **P7-03 Operations actions**: pause/resume/drain loops, retry/recover stuck runs, worker
   revoke, backup/restore instructions + verification; typed reasons/audit.
 
 ### P8 — Brief/Task authoring, dogfooding, cutover

@@ -195,7 +195,12 @@ export function WorkersView({
                             {renderAction ? (
                               <td>
                                 <OpsActionSlot
-                                  target={{ kind: "worker", id: worker.worker_id, name: worker.name }}
+                                  target={{
+                                    kind: "worker",
+                                    id: worker.worker_id,
+                                    name: worker.name,
+                                    status: worker.status,
+                                  }}
                                   canMutate={permissions.canMutate}
                                   renderAction={renderAction}
                                 />
@@ -271,7 +276,12 @@ function WorkerDetail({
           <div className="font-mono text-[10px] text-muted">{detail.worker_id}</div>
         </div>
         <OpsActionSlot
-          target={{ kind: "worker", id: detail.worker_id, name: detail.name }}
+          target={{
+            kind: "worker",
+            id: detail.worker_id,
+            name: detail.name,
+            status: detail.status,
+          }}
           canMutate={canMutate}
           renderAction={renderAction}
         />

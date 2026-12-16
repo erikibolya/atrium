@@ -85,8 +85,9 @@ live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local
     logs/metrics/alerts/storage/access) + server admin read APIs and `/ops` static CSP serving;
     Ops actions backend (`/api/v1/ops/actions/*`, typed reasons, audited, idempotent; loop/
     recover/retry/revoke/backup verify/restore plan), backup/restore CLI & deploy scripts and
-    runbook. Ops action UI buttons remain a handoff via `OpsActionSlot` (P7-03 checkbox left
-    open for UI wiring; API/CLI/runbook verified).
+    runbook; Ops action UI (`ReasonedActionDialog` + controls via `OpsActionSlot` for loops,
+    runs, workers, tokens/sessions, accounts and backup verify/plan; 27 new UI tests, 71 total
+    in `apps/ops`).
   - **P8:** cutover runbook, draft v2 release notes, mobile thin-client API spike,
     sanitized legacy export→Atrium import CLI with deterministic IDs/hashes/redaction and 7
     tests; no live old-DB migration claimed.

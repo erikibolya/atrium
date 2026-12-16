@@ -31,6 +31,11 @@ import { OpsI18nProvider, useOpsI18n } from "../lib/i18n";
 import { deriveOpsPermissions, type OpsPermissions } from "../lib/permissions";
 import { isForbiddenError, isRevokedError } from "../lib/errors";
 import type { OpsActionContext, OpsActionRenderer } from "../features/action-slot";
+import {
+  OpsActionRuntimeProvider,
+  markBuiltInOpsActionRenderer,
+  opsActionRenderer,
+} from "../features/actions";
 import type {
   OpsApi,
   OpsLocale,
@@ -287,8 +292,11 @@ function OpsShell({
 
   const actionRenderer = React.useMemo<OpsActionRenderer | undefined>(() => {
     if (!renderAction) return undefined;
-    return (context: OpsActionContext) =>
+    const wrapped: OpsActionRenderer = (context: OpsActionContext) =>
       renderAction({ ...context, refresh: () => setRefreshKey((key) => key + 1) });
+    return renderAction === opsActionRenderer
+      ? markBuiltInOpsActionRenderer(wrapped)
+      : wrapped;
   }, [renderAction]);
 
   const viewContent = (() => {
@@ -448,7 +456,13 @@ function OpsShell({
               {t("app.readOnlyBanner")}
             </div>
           ) : null}
-          {viewContent}
+          <OpsActionRuntimeProvider
+            api={api}
+            onAuthError={onAuthError}
+            readOnly={permissions.readOnly}
+          >
+            {viewContent}
+          </OpsActionRuntimeProvider>
         </div>
       </AppShell>
     </>
