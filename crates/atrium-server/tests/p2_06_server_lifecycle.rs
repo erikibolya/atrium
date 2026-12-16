@@ -2185,6 +2185,122 @@ async fn dirty_tree_missing_verify_config_reviewer_failure_and_malformed_result(
 }
 
 #[tokio::test]
+async fn merge_conflict_returns_task_ready_with_guidance_within_attempt_budget() {
+    let Some(db) = migrated_test_db_or_skip("p206_merge_conflict_auto_retry").await else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let hook = RunsCompletionHook::new();
+    let account = seed_account(&pool, "p206-merge-auto@example.test").await;
+    let project = seed_project(
+        &pool,
+        "p206-merge-auto",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker = seed_worker(&pool, "p206-merge-auto-worker").await;
+    let task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Merge conflict auto retry",
+        at(0),
+    )
+    .await;
+    let run_claim = claim_next(&service, worker, project, at(1), &[CommandKind::RunTask]).await;
+    let branch = format!("atrium/task-{task}");
+    complete_run_task(
+        &service,
+        &hook,
+        &run_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(approve_result(&branch, "verify.sh")),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(2),
+    )
+    .await
+    .expect("run_task success");
+    let merge_claim = claim_next(&service, worker, project, at(3), &[CommandKind::MergeRun]).await;
+    let run_id = run_claim.run.as_ref().expect("run").id;
+    let conflict_result = MergeRunResult {
+        target_branch: "dev".to_owned(),
+        task_branch: Some(branch.clone()),
+        merge_commit: None,
+        target_head: Some("devhead".to_owned()),
+        merged: false,
+        conflict: Some(GitConflictInfo {
+            paths: vec!["src/lib.rs".to_owned()],
+            message: Some("CONFLICT (content): Merge conflict in src/lib.rs".to_owned()),
+        }),
+        failure_reason: Some("merge_conflict".to_owned()),
+        failure: None,
+        post_merge_status: Some("target_unchanged".to_owned()),
+    };
+    complete_merge_run(
+        &service,
+        &hook,
+        &merge_claim,
+        CommandCompletionStatus::Failed,
+        Some(conflict_result),
+        Some(CommandError {
+            code: "merge_conflict".to_owned(),
+            classification: ProtocolFailureClass::Task,
+            retryable: false,
+            message: "Merge conflict in src/lib.rs".to_owned(),
+            details: serde_json::Map::new(),
+        }),
+        at(4),
+    )
+    .await
+    .expect("merge conflict auto retry");
+    let task_row = sqlx::query(
+        "SELECT status, needs_attention_reason, retry_guidance FROM tasks WHERE id = $1",
+    )
+    .bind(task)
+    .fetch_one(&pool)
+    .await
+    .expect("task row");
+    assert_eq!(task_row.get::<String, _>("status"), "ready");
+    assert!(
+        task_row
+            .get::<Option<String>, _>("needs_attention_reason")
+            .is_none()
+    );
+    let guidance = task_row
+        .get::<Option<String>, _>("retry_guidance")
+        .expect("retry guidance");
+    assert!(guidance.contains("src/lib.rs"));
+    let next_run_commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task' \
+         AND status = 'queued'",
+    )
+    .bind(task)
+    .fetch_one(&pool)
+    .await
+    .expect("queued retry command");
+    assert_eq!(next_run_commands, 1);
+    let conflict_event: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE run_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'merge.conflict' LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("conflict event");
+    let conflict_event = conflict_event.expect("merge conflict event");
+    assert_eq!(conflict_event["task_status"], "ready");
+    assert!(conflict_event["next_command_id"].is_string());
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn merge_conflict_blocks_target_unchanged_and_merge_infra_retries() {
     let Some(db) = migrated_test_db_or_skip("p206_merge_conflict_and_infra_retry").await else {
         return;
@@ -2277,7 +2393,9 @@ async fn merge_conflict_blocks_target_unchanged_and_merge_infra_retries() {
             .is_none()
     );
 
-    // Merge conflict blocks the task and leaves the target branch state unchanged.
+    // With the agent attempt budget already exhausted (attempts_used=1, max_attempts=1), a merge
+    // conflict blocks the task and leaves the target branch state unchanged.
+    set_task_limits(&pool, first_task, 1, 5).await;
     let conflict_result = MergeRunResult {
         target_branch: "dev".to_owned(),
         task_branch: Some(first_branch.clone()),

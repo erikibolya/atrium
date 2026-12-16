@@ -52,6 +52,9 @@ pub struct PrepareRequest {
     pub run_id: String,
     /// Optional project default branch override for base resolution (rejects `main`/`master`).
     pub default_branch: Option<String>,
+    /// When true, a dirty worktree left by an earlier attempt is preserved in a quarantine
+    /// directory instead of blocking the retry forever.
+    pub recover_dirty: bool,
 }
 
 impl PrepareRequest {
@@ -67,6 +70,7 @@ impl PrepareRequest {
             task_id: task_id.into(),
             run_id: run_id.into(),
             default_branch: None,
+            recover_dirty: false,
         }
     }
 
@@ -74,6 +78,13 @@ impl PrepareRequest {
     #[must_use]
     pub fn with_default_branch(mut self, branch: impl Into<String>) -> Self {
         self.default_branch = Some(branch.into());
+        self
+    }
+
+    /// Enables automatic quarantine of dirty worktrees left by earlier attempts.
+    #[must_use]
+    pub fn with_dirty_recovery(mut self, recover_dirty: bool) -> Self {
+        self.recover_dirty = recover_dirty;
         self
     }
 }
@@ -95,6 +106,9 @@ pub struct PreparedWorktree {
     pub reused: bool,
     /// True when syncing the default branch advanced the reused task branch head.
     pub synced: bool,
+    /// Conflict summary when syncing the default branch conflicted; the merge is materialized
+    /// in the run worktree so the coding agent can resolve it before committing.
+    pub sync_conflict: Option<String>,
 }
 
 /// Inspection snapshot of a worktree.
@@ -646,8 +660,14 @@ impl WorktreeService {
         git.prune_worktrees(&repo)?;
         let entries = git.worktree_list(&repo)?;
         let task_dir = self.task_dir_path(&request.project_id, &request.task_id);
-        let clean_worktrees =
-            self.associated_clean_worktrees(&git, &repo, &entries, &task_branch, &task_dir)?;
+        let clean_worktrees = self.associated_clean_worktrees(
+            &git,
+            &repo,
+            &entries,
+            &task_branch,
+            &task_dir,
+            request.recover_dirty,
+        )?;
         let run_path =
             self.run_worktree_path(&request.project_id, &request.task_id, &request.run_id)?;
         if let Ok(metadata) = fs::symlink_metadata(&run_path) {
@@ -693,9 +713,11 @@ impl WorktreeService {
                 head_commit,
                 reused: false,
                 synced: false,
+                sync_conflict: None,
             });
         };
 
+        let mut sync_conflict = None;
         let (new_head, synced) = if git.is_ancestor(&repo, &base_commit, &old_head)? {
             (old_head.clone(), false)
         } else {
@@ -715,10 +737,8 @@ impl WorktreeService {
                     (head, synced)
                 }
                 SyncResult::Conflict(summary) => {
-                    return Err(WorktreeError::WorktreeConflict {
-                        operation: "sync",
-                        summary,
-                    });
+                    sync_conflict = Some(summary);
+                    (old_head.clone(), false)
                 }
             }
         };
@@ -745,6 +765,58 @@ impl WorktreeService {
         let run_path = canonical_task_dir.join(format!("{RUN_DIR_PREFIX}{}", request.run_id));
         Self::create_worktree(&git, &repo, &run_path, None, Some(&task_branch))?;
         let canonical_run = canonical_contained_dir(&run_path, &self.worktree_root)?;
+        if let Some(summary) = sync_conflict.clone() {
+            // A clean task branch conflicted when syncing the default branch. Materialize the
+            // conflict inside the new run worktree so the coding agent can resolve it; the
+            // task branch and default branch stay untouched until the agent commits.
+            let message = format!("Sync {base_branch} into {task_branch}");
+            let merge_result = git.merge(&canonical_run, &message, &base_commit, false)?;
+            if merge_result.success() {
+                let merged_head = git.head_commit(&canonical_run)?;
+                let merged_synced = merged_head != old_head;
+                Self::verify_worktree(&git, &canonical_run, &task_branch, &merged_head)?;
+                return Ok(PreparedWorktree {
+                    path: canonical_run,
+                    branch: task_branch,
+                    base_branch,
+                    base_commit,
+                    head_commit: merged_head,
+                    reused: true,
+                    synced: merged_synced,
+                    sync_conflict: None,
+                });
+            }
+            let git_dir = git.absolute_git_dir(&canonical_run)?;
+            if !git_dir.join("MERGE_HEAD").exists() {
+                let _ = self.remove_registered_worktree(&git, &repo, &canonical_run);
+                return Err(git.failure("merge", &merge_result));
+            }
+            let head_commit = git.head_commit(&canonical_run)?;
+            if head_commit != old_head {
+                return Err(WorktreeError::BranchHeadMismatch {
+                    branch: task_branch,
+                    expected: old_head,
+                    actual: head_commit,
+                });
+            }
+            let branch = git.current_branch(&canonical_run)?;
+            if branch.as_deref() != Some(task_branch.as_str()) {
+                return Err(WorktreeError::BranchMismatch {
+                    expected: task_branch,
+                    actual: branch,
+                });
+            }
+            return Ok(PreparedWorktree {
+                path: canonical_run,
+                branch: task_branch,
+                base_branch,
+                base_commit,
+                head_commit,
+                reused: true,
+                synced: false,
+                sync_conflict: Some(summary),
+            });
+        }
         let head_commit = git.head_commit(&canonical_run)?;
         if head_commit != new_head {
             return Err(WorktreeError::BranchHeadMismatch {
@@ -762,6 +834,7 @@ impl WorktreeService {
             head_commit: new_head,
             reused: true,
             synced,
+            sync_conflict: None,
         })
     }
 
@@ -773,6 +846,7 @@ impl WorktreeService {
         entries: &[WorktreeEntry],
         task_branch: &str,
         task_dir: &Path,
+        recover_dirty: bool,
     ) -> Result<Vec<PathBuf>, WorktreeError> {
         let mut clean = Vec::new();
         for entry in entries {
@@ -814,6 +888,10 @@ impl WorktreeService {
             }
             let info = git.dirty_info_cwd(&canonical)?;
             if info.dirty {
+                if recover_dirty {
+                    self.quarantine_dirty_worktree(git, repo, &canonical, task_dir)?;
+                    continue;
+                }
                 return Err(WorktreeError::WorktreeDirty {
                     path: canonical,
                     reason: info.reason.unwrap_or_else(|| "dirty worktree".to_owned()),
@@ -828,6 +906,33 @@ impl WorktreeService {
             clean.push(canonical);
         }
         Ok(clean)
+    }
+
+    fn quarantine_dirty_worktree(
+        &self,
+        git: &GitClient<'_>,
+        repo: &Path,
+        canonical: &Path,
+        task_dir: &Path,
+    ) -> Result<PathBuf, WorktreeError> {
+        let name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("worktree");
+        let mut target = task_dir.join(format!("preserved-{name}"));
+        let mut suffix = 1_u32;
+        while fs::symlink_metadata(&target).is_ok() {
+            target = task_dir.join(format!("preserved-{name}-{suffix}"));
+            suffix = suffix.saturating_add(1);
+        }
+        fs::rename(canonical, &target).map_err(|error| WorktreeError::Io {
+            operation: "preserve dirty worktree",
+            message: error.to_string(),
+        })?;
+        // The moved directory is no longer at the registered path; prune clears the stale
+        // worktree entry without touching the preserved files.
+        git.prune_worktrees(repo)?;
+        Ok(target)
     }
 
     fn create_worktree(

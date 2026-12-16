@@ -178,7 +178,8 @@ pub(super) async fn execute(
     events.phase("worktree_prepare").await;
     let prepare_request =
         PrepareRequest::new(&identity.project_id, &identity.task_id, &identity.run_id)
-            .with_default_branch(identity.base_branch.clone());
+            .with_default_branch(identity.base_branch.clone())
+            .with_dirty_recovery(true);
     let prepared = match context.services.worktree().prepare(&prepare_request) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -207,6 +208,7 @@ pub(super) async fn execute(
                 "head_commit": prepared.head_commit,
                 "reused": prepared.reused,
                 "synced": prepared.synced,
+                "sync_conflict": prepared.sync_conflict.is_some(),
             }),
         )
         .await;
@@ -1228,10 +1230,21 @@ async fn run_agent_phase(
         }
     };
     let base_prompt = super::orchestrator::build_prompt(payload, &identity.task_id);
+    let conflict_notice = prepared.sync_conflict.as_deref().map(|summary| {
+        format!(
+            "IMPORTANT: Syncing the latest `{}` branch into this task branch produced merge conflicts. The conflicted merge is already in progress in your working tree. Resolve every conflict marker while preserving all required changes from both sides, run the relevant tests, and leave the worktree committable before finishing.\nConflict summary: {}\n\n",
+            prepared.base_branch,
+            redactor.text(summary, 2_000)
+        )
+    });
     let prompt = if payload.task.kind == WireTaskKind::Audit {
         super::audit::audit_prompt(&base_prompt)
     } else {
         base_prompt
+    };
+    let prompt = match conflict_notice {
+        Some(notice) => format!("{notice}{prompt}"),
+        None => prompt,
     };
     let request = SessionRequest {
         working_directory: prepared.path.clone(),

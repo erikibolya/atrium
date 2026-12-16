@@ -23,11 +23,12 @@ use crate::queue::UpdateRunInput;
 use crate::queue::update_run_in_tx;
 use crate::queue::{
     CommandCompletionHook, CommandCompletionStatus, CommandKind, CompletionContext,
-    CompletionHookFuture, EnqueueMergeRunRequest, InsertReviewDecisionInput, QueueActor,
-    QueueError, ReviewDecisionSource, ReviewDecisionVerdict, RunRecord, RunTransitionInput,
-    TaskRecord, TaskReviewStateInput, TaskTransitionInput, enqueue_merge_run_in_tx,
-    insert_review_decision_in_tx, lock_run_in_tx, lock_task_in_tx, record_audit_in_tx,
-    transition_run_in_tx, transition_task_in_tx, update_task_review_state_in_tx,
+    CompletionHookFuture, EnqueueMergeRunRequest, EnqueueRunTaskRequest, InsertReviewDecisionInput,
+    QueueActor, QueueError, ReviewDecisionSource, ReviewDecisionVerdict, RunRecord,
+    RunTransitionInput, TaskRecord, TaskReviewStateInput, TaskTransitionInput,
+    enqueue_merge_run_in_tx, enqueue_run_task_in_tx, insert_review_decision_in_tx, lock_run_in_tx,
+    lock_task_in_tx, record_audit_in_tx, transition_run_in_tx, transition_task_in_tx,
+    update_task_review_state_in_tx,
 };
 use crate::review::gate::{RejectionGateContext, SignatureEvidence, apply_rejection_gate_in_tx};
 use crate::review::policy::{
@@ -1129,20 +1130,80 @@ impl RunsCompletionHook {
                 .or_else(|| reason_text.clone())
                 .unwrap_or_else(|| "Merge conflict; target branch was left unchanged.".to_owned());
             let conflict_message = redact_bounded(&conflict_message, 1_000);
-            let blocked_task = transition_task_in_tx(
-                tx,
-                &TaskTransitionInput {
-                    task_id: task.id,
-                    expected_status: Some(TaskStatus::Review),
-                    expected_revision: Some(task.revision),
-                    to: TaskStatus::Blocked,
-                    reason: Some("merge_conflict".to_owned()),
-                    attempt_budget: None,
-                    actor,
-                    now,
-                },
-            )
-            .await?;
+            // Merge conflicts are usually caused by concurrent tasks touching the same files.
+            // Return the task to Ready with explicit guidance and let the coding agent resolve
+            // the conflict on its next attempt while the agent attempt budget allows it. Only
+            // block for attention once the budget is exhausted.
+            let mut next_command_id = None;
+            let updated_task = if task.attempts_used < task.max_attempts {
+                let guidance = redact_bounded(
+                    &format!(
+                        "The automatic merge into `{}` conflicted and the target branch was left unchanged. Sync the latest `{}` into the task branch, resolve every merge conflict marker while preserving all required changes from both sides, run verification again, and commit a clean worktree.\nConflict: {}",
+                        project.default_branch.trim(),
+                        project.default_branch.trim(),
+                        conflict_message
+                    ),
+                    16_000,
+                );
+                let review_state = update_task_review_state_in_tx(
+                    tx,
+                    &TaskReviewStateInput {
+                        task_id: task.id,
+                        expected_revision: Some(task.revision),
+                        last_feedback_signature: None,
+                        same_signature_streak: None,
+                        needs_attention_reason: Some(None),
+                        branch_name: None,
+                        retry_guidance: Some(Some(guidance)),
+                        actor,
+                        now,
+                    },
+                )
+                .await?;
+                let ready_task = transition_task_in_tx(
+                    tx,
+                    &TaskTransitionInput {
+                        task_id: review_state.id,
+                        expected_status: Some(TaskStatus::Review),
+                        expected_revision: Some(review_state.revision),
+                        to: TaskStatus::Ready,
+                        reason: Some("merge_conflict_retry".to_owned()),
+                        attempt_budget: None,
+                        actor,
+                        now,
+                    },
+                )
+                .await?;
+                let enqueue = enqueue_run_task_in_tx(
+                    tx,
+                    &EnqueueRunTaskRequest {
+                        task_id: ready_task.id,
+                        idempotency_key: None,
+                        payload: json!({}),
+                        priority: None,
+                        actor,
+                        now,
+                    },
+                )
+                .await?;
+                next_command_id = Some(enqueue.command.id);
+                ready_task
+            } else {
+                transition_task_in_tx(
+                    tx,
+                    &TaskTransitionInput {
+                        task_id: task.id,
+                        expected_status: Some(TaskStatus::Review),
+                        expected_revision: Some(task.revision),
+                        to: TaskStatus::Blocked,
+                        reason: Some("merge_conflict".to_owned()),
+                        attempt_budget: None,
+                        actor,
+                        now,
+                    },
+                )
+                .await?
+            };
             let updated_run = transition_run_in_tx(
                 tx,
                 &RunTransitionInput {
@@ -1181,8 +1242,9 @@ impl RunsCompletionHook {
                     "conflict_paths": paths,
                     "message": conflict_message,
                     "target_unchanged": true,
-                    "task_status": blocked_task.status.as_str(),
+                    "task_status": updated_task.status.as_str(),
                     "run_status": updated_run.status.as_str(),
+                    "next_command_id": next_command_id,
                 }),
                 actor,
                 now,
@@ -1198,10 +1260,11 @@ impl RunsCompletionHook {
                 run.id,
                 json!({
                     "task_id": task.id,
-                    "task_status": blocked_task.status.as_str(),
+                    "task_status": updated_task.status.as_str(),
                     "run_status": updated_run.status.as_str(),
                     "conflict_path_count": paths.len(),
                     "target_branch": result.map(|result| bound_identifier(&result.target_branch, 256)),
+                    "next_command_id": next_command_id,
                 }),
             )
             .await?;

@@ -835,7 +835,7 @@ fn reuse_clean_branch_syncs_new_default_commits_and_removes_stale_clean_worktree
 }
 
 #[test]
-fn sync_conflict_aborts_cleanly_and_leaves_task_branch_and_worktree_untouched() {
+fn sync_conflict_stays_resolvable_in_new_run_worktree() {
     let env = TestEnv::new("sync-conflict");
     let repo = env.init_repo("project-1", "dev");
     let service = env.service();
@@ -854,38 +854,95 @@ fn sync_conflict_aborts_cleanly_and_leaves_task_branch_and_worktree_untouched() 
         "dev version\n",
         "dev: conflicting change",
     );
-    let error = service
+    let second = service
         .prepare(&PrepareRequest::new("project-1", "T-1", "run-2"))
-        .expect_err("sync conflict");
-    match &error {
-        WorktreeError::WorktreeConflict { operation, .. } => assert_eq!(*operation, "sync"),
-        other => panic!("expected sync conflict, got {other:?}"),
-    }
-    assert_infra(&error);
+        .expect("sync conflict stays agent-resolvable");
+    assert_eq!(
+        second
+            .sync_conflict
+            .as_deref()
+            .map(|text| text.contains("CONFLICT")),
+        Some(true),
+        "{second:?}"
+    );
+    assert!(!second.synced);
+    assert_eq!(second.branch, "atrium/task-T-1");
+    assert_eq!(second.head_commit, task_head);
     assert_eq!(env.head_of(&repo, "atrium/task-T-1"), task_head);
     assert_eq!(env.head_of(&repo, "dev"), dev_head);
+    let conflicted = fs::read_to_string(second.path.join("shared.txt")).expect("shared file");
+    assert!(conflicted.contains("<<<<<<<"), "{conflicted}");
+    assert!(conflicted.contains("task version"));
+    assert!(conflicted.contains("dev version"));
+    assert!(service.is_dirty(&second.path).expect("conflict dirty"));
+    assert!(env.status_porcelain(&repo).trim().is_empty());
+    let conflicted_status = env.status_porcelain(&second.path);
+    assert!(
+        conflicted_status
+            .lines()
+            .any(|line| line.ends_with("shared.txt")),
+        "{conflicted_status}"
+    );
+
+    fs::write(second.path.join("shared.txt"), "resolved version\n").expect("resolve conflict");
+    let resolved_head = service
+        .commit_all(&second.path, "task: resolve dev sync conflict")
+        .expect("commit resolution")
+        .expect("resolution commit");
+    assert_ne!(resolved_head, task_head);
+    assert_eq!(env.head_of(&repo, "atrium/task-T-1"), resolved_head);
+    assert_eq!(env.head_of(&repo, "dev"), dev_head);
+    assert!(!service.is_dirty(&second.path).expect("resolved clean"));
+    assert_eq!(
+        fs::read_to_string(second.path.join("shared.txt")).expect("resolved file"),
+        "resolved version\n"
+    );
+}
+
+#[test]
+fn dirty_recovery_quarantines_previous_worktree_and_prepares_clean_run() {
+    let env = TestEnv::new("dirty-recovery");
+    let repo = env.init_repo("project-1", "dev");
+    let service = env.service();
+    let first = service
+        .prepare(&PrepareRequest::new("project-1", "T-recover", "run-1"))
+        .expect("prepare first run");
+    fs::write(first.path.join("README.md"), "partial timed-out work\n").expect("dirty");
+    fs::write(first.path.join("untracked.txt"), "preserved untracked\n").expect("untracked");
+
+    // Default strict preparation still preserves and rejects dirty worktrees.
+    let strict = service
+        .prepare(&PrepareRequest::new("project-1", "T-recover", "run-strict"))
+        .expect_err("strict prepare rejects dirty");
+    assert!(matches!(strict, WorktreeError::WorktreeDirty { .. }));
     assert!(first.path.is_dir());
-    assert!(!service.is_dirty(&first.path).expect("old worktree clean"));
+
+    let recovered = service
+        .prepare(&PrepareRequest::new("project-1", "T-recover", "run-2").with_dirty_recovery(true))
+        .expect("recovery prepare");
+    assert!(!recovered.path.exists() || recovered.path != first.path);
+    assert!(!service.is_dirty(&recovered.path).expect("recovered clean"));
     assert_eq!(
-        service.current_branch(&first.path).expect("branch"),
-        Some("atrium/task-T-1".to_owned())
+        service.head_commit(&recovered.path).expect("head"),
+        env.head_of(&repo, "dev")
     );
-    assert_eq!(service.head_commit(&first.path).expect("head"), task_head);
-    assert_eq!(env.status_porcelain(&first.path).trim(), "");
+    let preserved = first
+        .path
+        .parent()
+        .expect("task dir")
+        .join("preserved-run-run-1");
+    assert!(
+        preserved.is_dir(),
+        "dirty worktree quarantined at {preserved:?}"
+    );
     assert_eq!(
-        fs::read_to_string(first.path.join("shared.txt")).expect("shared file"),
-        "task version\n"
+        fs::read_to_string(preserved.join("README.md")).expect("preserved tracked"),
+        "partial timed-out work\n"
     );
-    let run2 = service
-        .run_worktree_path("project-1", "T-1", "run-2")
-        .expect("run2 path");
-    assert!(!run2.exists());
-    let listing = env.worktree_list(&repo);
-    assert_eq!(listing.matches("worktree ").count(), 2, "{listing}");
-    assert!(listing.contains("run-run-1"), "{listing}");
-    assert!(!listing.contains("run-run-2"), "{listing}");
-    assert!(!listing.contains(".atrium-tmp"), "{listing}");
-    assert_eq!(env.head_of(&repo, "atrium/task-T-1"), task_head);
+    assert_eq!(
+        fs::read_to_string(preserved.join("untracked.txt")).expect("preserved untracked"),
+        "preserved untracked\n"
+    );
     assert_eq!(env.status_porcelain(&repo).trim(), "");
 }
 
