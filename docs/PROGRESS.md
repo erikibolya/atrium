@@ -3,6 +3,24 @@
 Rolling checkpoint for the autonomous build (updated by the orchestrator). Detailed task specs
 live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local/CI verification.
 
+## 2026-12-16 — Final overnight state (branch `dev`)
+
+- **CI green on final code commit `7084a8d`** (all jobs: Rust workspace fmt/clippy/tests with
+  Postgres 17, Atrium Ops web UI, Shared UI + desktop shell, Atrium Capture extension,
+  Annotations, Design tokens).
+- **Local verification:** 162 Rust test binaries ok (real Postgres 17; Windows local, plus Linux
+  target clippy clean); npm: tokens 50, annotations 41, ui 50, extension 130, desktop 264,
+  ops 71; Tauri separate workspace 79 Rust tests; desktop-release + legacy-import scripts 16;
+  Tauri debug NSIS build succeeded; real local headless Chrome + .NET adapter fixture renders
+  passed; Ops/extension/desktop TypeScript typechecks + Vite builds passed.
+- **Main checkout:** `D:\dev\Atrium`, branch `dev`, pushed to `erikibolya/atrium`; `main`
+  untouched; old `D:\dev\AgentAtrium` and `Z:\repos\redline` untouched.
+- **Remaining owner/environment-gated items:** see `docs/tasks/BLOCKERS.md` (live WSL
+  OpenCode smoke, real Windows capture backend/clean-profile smoke, real bubblewrap/Docker
+  containment + CI browser/toolchain provisioning, updater key ceremony, derived media jobs,
+  extension browser e2e, P8-03 live legacy DB import, P8-04 dogfooding/burn-in, P8-05 final
+  brand/domain/release/archive, P0-03 Docker Desktop compose smoke).
+
 ## 2026-12-16 — P1 complete; P2 in progress
 
 - **P1 complete (auth/accounts/projects/tokens/audit/contracts/core):** P1-02 auth core,
