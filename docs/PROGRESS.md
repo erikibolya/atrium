@@ -5,9 +5,9 @@ live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local
 
 ## 2026-12-16 — Final overnight state (branch `dev`)
 
-- **CI green on final code commit `7084a8d`** (all jobs: Rust workspace fmt/clippy/tests with
-  Postgres 17, Atrium Ops web UI, Shared UI + desktop shell, Atrium Capture extension,
-  Annotations, Design tokens).
+- **CI green on final tip `5f64ca3`** (feature code `7084a8d` + README/Tauri tidy + CI flake
+  headroom; all jobs: Rust workspace fmt/clippy/tests with Postgres 17, Atrium Ops web UI,
+  Shared UI + desktop shell, Atrium Capture extension, Annotations, Design tokens).
 - **Local verification:** 162 Rust test binaries ok (real Postgres 17; Windows local, plus Linux
   target clippy clean); npm: tokens 50, annotations 41, ui 50, extension 130, desktop 264,
   ops 71; Tauri separate workspace 79 Rust tests; desktop-release + legacy-import scripts 16;
