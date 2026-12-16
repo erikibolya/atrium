@@ -7,10 +7,11 @@ use atrium_core::knowledge::{
     CANONICAL_ROLE_KEYS, CURATOR_GUIDELINES, CURATOR_STABLE_KEYS, CitationKind, DocumentStatus,
     KnowledgeCaps, KnowledgeCitation, KnowledgeDocumentDraft, KnowledgeDocumentSnapshot,
     KnowledgeError, KnowledgeScope, TransitionActor, authorize_transition, build_active_slice,
-    contains_secret, curator_guideline, is_canonical_role_key, is_canonical_uuid_v7,
-    is_curator_stable_key, is_valid_citation_url, is_valid_stable_key, truncate_utf8_bytes,
-    validate_curator_draft, validate_curator_provenance, validate_curator_target,
-    validate_decision_note, validate_document_fields, validate_proposal_draft,
+    contains_secret, curator_guideline, default_guideline_draft, default_guideline_drafts,
+    is_canonical_role_key, is_canonical_uuid_v7, is_curator_stable_key, is_valid_citation_url,
+    is_valid_stable_key, truncate_utf8_bytes, validate_curator_draft, validate_curator_provenance,
+    validate_curator_target, validate_decision_note, validate_document_fields,
+    validate_proposal_draft,
 };
 use atrium_core::prompt::KnowledgeScope as PromptKnowledgeScope;
 use atrium_core::redaction::{REDACTED, RedactionConfig};
@@ -83,16 +84,17 @@ fn assert_secret_error(errors: &[KnowledgeError], secret: &str) {
 }
 
 #[test]
-fn curator_allowlist_is_exactly_four_stable_guidelines() {
-    assert_eq!(CURATOR_STABLE_KEYS.len(), 4);
-    assert_eq!(CURATOR_GUIDELINES.len(), 4);
+fn curator_allowlist_covers_project_and_four_role_guidelines() {
+    assert_eq!(CURATOR_STABLE_KEYS.len(), 5);
+    assert_eq!(CURATOR_GUIDELINES.len(), 5);
     assert_eq!(
         CURATOR_STABLE_KEYS,
         [
             "project-guidelines",
             "role-guidelines-programmer",
             "role-guidelines-reviewer",
-            "role-guidelines-orchestrator"
+            "role-guidelines-orchestrator",
+            "role-guidelines-qa"
         ]
     );
     for guideline in CURATOR_GUIDELINES {
@@ -138,6 +140,38 @@ fn curator_allowlist_is_exactly_four_stable_guidelines() {
         ),
         Err(KnowledgeError::CuratorScopeMismatch)
     ));
+}
+
+#[test]
+fn default_guideline_drafts_are_valid_substantive_and_cover_qa() {
+    let caps = KnowledgeCaps::default();
+    let drafts = default_guideline_drafts();
+    assert_eq!(drafts.len(), CURATOR_GUIDELINES.len());
+    assert_eq!(
+        drafts
+            .iter()
+            .filter_map(|draft| draft.stable_key.as_deref())
+            .collect::<Vec<_>>(),
+        CURATOR_STABLE_KEYS.to_vec()
+    );
+    for draft in &drafts {
+        let validated = validate_curator_draft(draft, &caps).expect("valid default guideline");
+        assert!(
+            validated.body.len() > 500,
+            "default guideline must be substantive"
+        );
+        assert!(validated.body.contains("AGENTS.md"));
+        assert!(
+            draft
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.len() > 40)
+        );
+    }
+    let qa = default_guideline_draft("role-guidelines-qa").expect("qa guideline draft");
+    assert_eq!(qa.scope, KnowledgeScope::Role);
+    assert_eq!(qa.role_key.as_deref(), Some("qa"));
+    assert!(qa.body.contains("acceptance criteria"));
 }
 
 #[test]
@@ -238,7 +272,7 @@ fn lifecycle_transition_matrix_never_allows_proposer_activation() {
         }
     }
 
-    // Trusted curator: only one of the four allowlisted keys, correct scope/role, and only
+    // Trusted curator: only one of the allowlisted keys, correct scope/role, and only
     // activate/supersede - never reject a general proposal.
     assert!(
         authorize_transition(
@@ -693,7 +727,7 @@ fn decision_notes_and_curator_provenance_are_bounded_and_scanned() {
 }
 
 #[test]
-fn curator_draft_validation_allows_only_the_four_guidelines() {
+fn curator_draft_validation_allows_only_the_allowlisted_guidelines() {
     let caps = KnowledgeCaps::default();
     for guideline in CURATOR_GUIDELINES {
         let mut input = draft(guideline.scope);
