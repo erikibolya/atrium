@@ -13,11 +13,34 @@
 --
 -- DDL/DML is guarded so upgrade verification can safely re-apply the file.
 
+-- Application-generated durable IDs are canonical UUIDv7 values. PostgreSQL 17 has no built-in
+-- uuidv7(), so construct one from the current Unix epoch milliseconds plus 74 random bits.
+CREATE OR REPLACE FUNCTION atrium_guideline_uuid_v7() RETURNS uuid
+LANGUAGE plpgsql VOLATILE AS $$
+DECLARE
+    unix_ms bigint := floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint;
+    bytes bytea := decode(
+        md5(
+            clock_timestamp()::text || ':' || random()::text || ':' || pg_backend_pid()::text
+        ),
+        'hex'
+    );
+BEGIN
+    bytes := substring(int8send(unix_ms) FROM 3 FOR 6) || substring(bytes FROM 7 FOR 10);
+    bytes := set_byte(bytes, 6, (get_byte(bytes, 6) & 15) | 112);
+    bytes := set_byte(bytes, 8, (get_byte(bytes, 8) & 63) | 128);
+    RETURN encode(bytes, 'hex')::uuid;
+END;
+$$;
+
 DO $$
 DECLARE
     project_row record;
     guideline_row record;
     new_doc_id uuid;
+    new_history_id uuid;
+    new_event_id uuid;
+    new_audit_id uuid;
     actor constant text := 'orchestrator';
     source constant text := 'auto_curator';
     provenance constant jsonb := '{"actor":"orchestrator","source":"auto_curator"}'::jsonb;
@@ -122,7 +145,10 @@ What to test:
 - Check that docs/PLAN.md checkboxes reflect only verified criteria, docs/TESTING.md is updated when coverage changes, and blockers are recorded honestly. Reject weakened tests, fake state or unverified assertions.', 1966, 'sha256:79bd600fa4333e66929392a3633a2a10d6134889cb90864925054fdc7bf15f50')
               ) AS v(stable_key, scope, role_key, title, summary, body, content_bytes, content_hash)
         LOOP
-            new_doc_id := gen_random_uuid();
+            new_doc_id := atrium_guideline_uuid_v7();
+            new_history_id := atrium_guideline_uuid_v7();
+            new_event_id := atrium_guideline_uuid_v7();
+            new_audit_id := atrium_guideline_uuid_v7();
             INSERT INTO knowledge_documents (
                 id, project_id, stable_key, scope, role_key, status, origin, title, summary, body,
                 citations, content_bytes, content_hash, caps, version, supersedes_id,
@@ -141,7 +167,7 @@ What to test:
                 actor_id, actor_account_id, provenance, supersedes_id, superseded_by, note,
                 created_at
             ) VALUES (
-                gen_random_uuid(), new_doc_id, project_row.id, 'curated', 'active', 1,
+                new_history_id, new_doc_id, project_row.id, 'curated', 'active', 1,
                 'system', actor, NULL, provenance, NULL, NULL, NULL, now()
             );
 
@@ -149,7 +175,7 @@ What to test:
                 event_id, type, schema_version, project_id, actor_type, actor_id,
                 resource_kind, resource_id, resource_revision, payload, occurred_at, created_at
             ) VALUES (
-                gen_random_uuid(), 'knowledge.curated', 1, project_row.id, 'system', actor,
+                new_event_id, 'knowledge.curated', 1, project_row.id, 'system', actor,
                 'knowledge_document', new_doc_id::text, 1,
                 jsonb_build_object(
                     'document_id', new_doc_id,
@@ -169,7 +195,7 @@ What to test:
                 id, actor_type, project_id, action, target_type, target_id, outcome, metadata,
                 created_at
             ) VALUES (
-                gen_random_uuid(), 'system', project_row.id, 'knowledge.curated',
+                new_audit_id, 'system', project_row.id, 'knowledge.curated',
                 'knowledge_document', new_doc_id, 'success',
                 jsonb_build_object(
                     'document_id', new_doc_id,
@@ -188,3 +214,5 @@ What to test:
     END LOOP;
 END;
 $$;
+
+DROP FUNCTION IF EXISTS atrium_guideline_uuid_v7();

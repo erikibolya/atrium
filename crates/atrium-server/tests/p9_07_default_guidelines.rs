@@ -12,11 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use atrium_core::knowledge::{
     CURATOR_GUIDELINES, CURATOR_STABLE_KEYS, CitationKind, DocumentStatus, KnowledgeCitation,
-    KnowledgeDocumentDraft, KnowledgeError, KnowledgeScope as CoreScope,
+    KnowledgeDocumentDraft, KnowledgeError, KnowledgeScope as CoreScope, is_canonical_uuid_v7,
 };
 use atrium_server::knowledge::{
     ActiveKnowledgeProvider, CuratorError, CuratorService, CuratorWriteInput, CuratorWriteOutcome,
-    GuidelinesSeedOutcome, KnowledgeRequestMeta, KnowledgeService, ProposalContext,
+    GuidelinesSeedOutcome, KnowledgeRequestMeta, KnowledgeService, ListKnowledgeFilter,
+    ProposalContext,
 };
 use axum::http::{Method, StatusCode};
 use p7_03_support::{TestApp, login, seed_account, send, send_json};
@@ -429,6 +430,106 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
         "User authored proposal must remain Proposed."
     );
 
+    // Fetch the backfilled project's knowledge list/detail/history through the server service and
+    // verify every seeded document, history, event and audit id is a canonical UUIDv7.
+    let service = KnowledgeService::new(pool.clone());
+    let list_filter = ListKnowledgeFilter {
+        project_id: empty_project,
+        account_id: account,
+        manager_view: true,
+        statuses: Vec::new(),
+        scope: None,
+        role_key: None,
+        stable_key: None,
+        limit: 50,
+        cursor: None,
+    };
+    let listed = service
+        .list(&list_filter)
+        .await
+        .expect("backfilled knowledge list");
+    assert_eq!(listed.items.len(), 5);
+    assert!(listed.next_cursor.is_none());
+    let mut seeded_doc_ids = BTreeSet::new();
+    let mut seeded_history_ids = BTreeSet::new();
+    for item in &listed.items {
+        assert!(
+            is_canonical_uuid_v7(&item.id.to_string()),
+            "seeded document id is not UUIDv7: {}",
+            item.id
+        );
+        assert!(seeded_doc_ids.insert(item.id));
+        let detail = service
+            .get(empty_project, item.id, account, true)
+            .await
+            .expect("backfilled knowledge detail");
+        assert_eq!(detail.id, item.id);
+        assert_eq!(detail.status, DocumentStatus::Active);
+        assert!(is_canonical_uuid_v7(&detail.id.to_string()));
+        let history = service
+            .history(empty_project, item.id, account, true)
+            .await
+            .expect("backfilled knowledge history");
+        assert_eq!(history.document.id, item.id);
+        assert_eq!(history.versions.len(), 1);
+        assert_eq!(history.history.len(), 1);
+        for entry in &history.history {
+            assert!(
+                is_canonical_uuid_v7(&entry.id.to_string()),
+                "seeded history id is not UUIDv7: {}",
+                entry.id
+            );
+            assert_eq!(entry.document_id, item.id);
+            assert!(seeded_history_ids.insert(entry.id));
+        }
+    }
+    assert_eq!(seeded_doc_ids.len(), 5);
+    assert_eq!(seeded_history_ids.len(), 5);
+
+    let event_rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT event_id, resource_id FROM events \
+         WHERE project_id = $1 AND type = 'knowledge.curated'",
+    )
+    .bind(empty_project)
+    .fetch_all(pool)
+    .await
+    .expect("seeded events");
+    assert_eq!(event_rows.len(), 5);
+    let mut seeded_event_ids = BTreeSet::new();
+    for (event_id, resource_id) in &event_rows {
+        assert!(
+            is_canonical_uuid_v7(&event_id.to_string()),
+            "event id is not UUIDv7: {event_id}"
+        );
+        assert!(seeded_event_ids.insert(*event_id));
+        let resource_id = Uuid::parse_str(resource_id).expect("event resource id");
+        assert!(is_canonical_uuid_v7(&resource_id.to_string()));
+        assert!(seeded_doc_ids.contains(&resource_id));
+    }
+    assert_eq!(seeded_event_ids.len(), 5);
+
+    let audit_rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, target_id FROM audit_events \
+         WHERE project_id = $1 AND action = 'knowledge.curated'",
+    )
+    .bind(empty_project)
+    .fetch_all(pool)
+    .await
+    .expect("seeded audit rows");
+    assert_eq!(audit_rows.len(), 5);
+    let mut seeded_audit_ids = BTreeSet::new();
+    for (audit_id, target_id) in &audit_rows {
+        assert!(
+            is_canonical_uuid_v7(&audit_id.to_string()),
+            "audit id is not UUIDv7: {audit_id}"
+        );
+        assert!(seeded_audit_ids.insert(*audit_id));
+        let target_id = target_id.expect("audit target id");
+        assert!(is_canonical_uuid_v7(&target_id.to_string()));
+        assert!(seeded_doc_ids.contains(&target_id));
+    }
+    assert_eq!(seeded_audit_ids.len(), 5);
+
     // Audit/history/events exist once per seeded document and the proposed row stayed Proposed.
     let history_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM knowledge_document_history \
@@ -463,6 +564,12 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
     .await
     .expect("history after");
     assert_eq!(history_after, 5);
+    let listed_after = service
+        .list(&list_filter)
+        .await
+        .expect("backfilled knowledge list after rerun");
+    let ids_after: BTreeSet<Uuid> = listed_after.items.iter().map(|item| item.id).collect();
+    assert_eq!(ids_after, seeded_doc_ids);
     let existing_status: String =
         sqlx::query_scalar("SELECT status FROM knowledge_documents WHERE id = $1")
             .bind(existing_doc)
