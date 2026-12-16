@@ -20,6 +20,8 @@ FROM rust:1-bookworm AS builder
 WORKDIR /workspace
 COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
 COPY crates ./crates
+ARG ATRIUM_BUILD_COMMIT=unknown
+ENV ATRIUM_BUILD_COMMIT=${ATRIUM_BUILD_COMMIT}
 RUN cargo build --release --locked -p atrium-worker --bin atrium-worker
 
 FROM debian:bookworm-slim
