@@ -3,8 +3,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import {
   CAPTURE_THUMBNAIL_REFRESH_MS,
+  CaptureI18nProvider,
   CaptureModule,
+  CaptureSetup,
+  type CaptureCapabilities,
   type CaptureDisplaySource,
+  type CaptureSetupProps,
 } from "../src/modules/capture/index";
 import {
   FIXED_NOW,
@@ -220,12 +224,21 @@ describe("P5-05 Capture live source thumbnail previews", () => {
     await settle(2);
     expect(sourceButton("screen-2")).toHaveAttribute("aria-pressed", "true");
     expect(sourceButton("screen-1")).toHaveAttribute("aria-pressed", "false");
-    expect(thumbnailImage("screen-2")).toHaveAttribute("src", pngUrl("screen-2-v2"));
-    expect(pickerPreview()).toHaveAttribute("src", pngUrl("screen-2-v2"));
+    const expectedScreen2Src = () => {
+      const calls = provider.calls.captureThumbnail.filter(
+        (call) => call.source_id === "screen-2",
+      ).length;
+      return pngUrl(`screen-2-v${calls}`);
+    };
+    const selectedScreen2Src = expectedScreen2Src();
+    expect(thumbnailImage("screen-2")).toHaveAttribute("src", selectedScreen2Src);
+    expect(pickerPreview()).toHaveAttribute("src", selectedScreen2Src);
 
     await advancePoll();
-    expect(thumbnailImage("screen-2")).toHaveAttribute("src", pngUrl("screen-2-v3"));
-    expect(pickerPreview()).toHaveAttribute("src", pngUrl("screen-2-v3"));
+    const refreshedScreen2Src = expectedScreen2Src();
+    expect(refreshedScreen2Src).not.toBe(selectedScreen2Src);
+    expect(thumbnailImage("screen-2")).toHaveAttribute("src", refreshedScreen2Src);
+    expect(pickerPreview()).toHaveAttribute("src", refreshedScreen2Src);
   });
 
   it("falls back safely when live thumbnails fail or return invalid payloads", async () => {
@@ -317,5 +330,100 @@ describe("P5-05 Capture live source thumbnail previews", () => {
     });
     await settle(2);
     expect(provider.calls.captureThumbnail.length).toBe(unmountedCalls);
+  });
+
+  it("restarts polling for the refreshed source list and stops removed sources", async () => {
+    vi.useFakeTimers();
+    const provider = createFakeProvider({
+      sources: SOURCES,
+      thumbnail: (request, _callIndex, sourceCallIndex) => ({
+        image_data_url: pngUrl(`${request.source_id}-v${sourceCallIndex}`),
+      }),
+    });
+    const capabilities: CaptureCapabilities = {
+      screenshots: true,
+      regions: true,
+      windows: true,
+      video: {
+        available: false,
+        max_duration_ms: 120000,
+        max_width: 1920,
+        max_height: 1080,
+        max_fps: 30,
+        max_bytes: 500 * 1024 * 1024,
+      },
+      backend: "fake",
+      platform: "test",
+      unavailable_reason: null,
+    };
+    const setupProps: CaptureSetupProps = {
+      provider,
+      capabilities,
+      capabilitiesLoading: false,
+      capabilitiesError: null,
+      sources: SOURCES,
+      sourcesLoading: false,
+      sourcesError: null,
+      mode: "screen",
+      onModeChange: () => {},
+      selectedSourceId: "screen-1",
+      onSelectSource: () => {},
+      onRetrySources: () => {},
+      captureBusy: false,
+      captureError: null,
+      onCapture: () => {},
+      region: null,
+      onRegionChange: () => {},
+      regionError: false,
+      onRegionInvalid: () => {},
+      videoConsent: false,
+      onVideoConsentChange: () => {},
+      recording: null,
+      videoBusy: false,
+      videoError: null,
+      onStartVideo: () => {},
+      onStopVideo: () => {},
+      onCancelVideo: () => {},
+    };
+    const renderSetup = (sources: CaptureDisplaySource[]) => (
+      <CaptureI18nProvider locale="en">
+        <CaptureSetup {...setupProps} sources={sources} />
+      </CaptureI18nProvider>
+    );
+    const callCount = (sourceId: string) =>
+      provider.calls.captureThumbnail.filter((call) => call.source_id === sourceId).length;
+
+    const view = render(renderSetup(SOURCES));
+    await settle();
+    expect(callCount("screen-1")).toBeGreaterThan(0);
+    expect(callCount("screen-2")).toBeGreaterThan(0);
+    await advancePoll();
+    const screen1Calls = callCount("screen-1");
+    const screen2Calls = callCount("screen-2");
+
+    const screen1 = SOURCES[0]!;
+    const screen3: CaptureDisplaySource = {
+      id: "screen-3",
+      kind: "screen",
+      title: "Display 3",
+      bounds: { x: 3200, y: 0, width: 1280, height: 720 },
+      scale_factor: 1,
+      primary: false,
+      preview_data_url: null,
+    };
+    view.rerender(renderSetup([screen1, screen3]));
+    await settle();
+
+    // Removed source stops polling immediately; the added source starts polling.
+    expect(callCount("screen-2")).toBe(screen2Calls);
+    expect(callCount("screen-1")).toBeGreaterThan(screen1Calls);
+    expect(callCount("screen-3")).toBeGreaterThan(0);
+
+    const refreshedScreen1Calls = callCount("screen-1");
+    const refreshedScreen3Calls = callCount("screen-3");
+    await advancePoll();
+    expect(callCount("screen-2")).toBe(screen2Calls);
+    expect(callCount("screen-1")).toBe(refreshedScreen1Calls + 1);
+    expect(callCount("screen-3")).toBe(refreshedScreen3Calls + 1);
   });
 });
