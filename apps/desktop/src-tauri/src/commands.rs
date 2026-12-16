@@ -257,7 +257,10 @@ pub fn settings_update(
             manager.disable()
         };
         result.map_err(|_| {
-            ApiErrorPayload::new("autostart_failed", "Autostart preference could not be updated.")
+            ApiErrorPayload::new(
+                "autostart_failed",
+                "Autostart preference could not be updated.",
+            )
         })?;
     }
     let updated = state
@@ -422,7 +425,8 @@ pub async fn auth_login_pat(
     token: String,
 ) -> Result<AuthStatusView, ApiErrorPayload> {
     let profile = resolve_profile(&state, Some(&profile_id))?;
-    let (credential, body) = login_with_pat(state.api().http(), &profile.server_url, &token).await?;
+    let (credential, body) =
+        login_with_pat(state.api().http(), &profile.server_url, &token).await?;
     let session = parse_session_value(&body)?;
     state.streams().cancel_profile(&profile.id);
     state.credentials().set(&profile.id, &credential)?;
@@ -599,9 +603,9 @@ pub fn window_control(
 ) -> Result<(), ApiErrorPayload> {
     let label = WindowLabel::parse(&label)
         .ok_or_else(|| ApiErrorPayload::new("invalid_window", "Unknown window label."))?;
-    let window = app.get_webview_window(label.as_str()).ok_or_else(|| {
-        ApiErrorPayload::new("window_not_found", "The window is not open.")
-    })?;
+    let window = app
+        .get_webview_window(label.as_str())
+        .ok_or_else(|| ApiErrorPayload::new("window_not_found", "The window is not open."))?;
     let result = match action.as_str() {
         "minimize" => window.minimize(),
         "maximize" => {
@@ -619,9 +623,7 @@ pub fn window_control(
             ));
         }
     };
-    result.map_err(|_| {
-        ApiErrorPayload::new("window_action_failed", "The window action failed.")
-    })
+    result.map_err(|_| ApiErrorPayload::new("window_action_failed", "The window action failed."))
 }
 
 /// Tauri command: validate a deep link and dispatch it (open/focus window + notify UI).
@@ -638,7 +640,10 @@ pub fn deep_link_open(app: AppHandle, raw: String) -> Result<DeepLinkAction, Api
 pub fn external_open(url: String) -> Result<(), ApiErrorPayload> {
     let validated = crate::security::validate_external_url(&url)?;
     open::that_detached(validated).map_err(|_| {
-        ApiErrorPayload::new("external_open_failed", "The external link could not be opened.")
+        ApiErrorPayload::new(
+            "external_open_failed",
+            "The external link could not be opened.",
+        )
     })?;
     Ok(())
 }

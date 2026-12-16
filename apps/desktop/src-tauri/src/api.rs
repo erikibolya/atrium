@@ -15,9 +15,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{
-    validate_pat_input, CredentialError, StoredCredential,
-};
+use crate::auth::{validate_pat_input, CredentialError, StoredCredential};
 use crate::security::{resolve_api_url, ValidationError};
 
 /// Maximum response body forwarded to the WebView (bytes).
@@ -231,7 +229,9 @@ pub fn extract_cookie(set_cookies: &[String], name: &str) -> Option<String> {
         if let Some(value) = first.strip_prefix(&prefix) {
             let value = value.trim();
             if !value.is_empty()
-                && !value.chars().any(|ch| ch.is_control() || ch == ';' || ch == ',')
+                && !value
+                    .chars()
+                    .any(|ch| ch.is_control() || ch == ';' || ch == ',')
             {
                 return Some(value.to_owned());
             }
@@ -305,13 +305,11 @@ pub fn error_from_response(status: u16, body: &str, request_id: Option<&str>) ->
 
 fn map_reqwest_error(error: &reqwest::Error) -> ApiErrorPayload {
     if error.is_timeout() {
-        ApiErrorPayload::new("timeout", "The Atrium server did not respond in time.").with_retryable(true)
+        ApiErrorPayload::new("timeout", "The Atrium server did not respond in time.")
+            .with_retryable(true)
     } else if error.is_connect() {
-        ApiErrorPayload::new(
-            "network_error",
-            "Could not connect to the Atrium server.",
-        )
-        .with_retryable(true)
+        ApiErrorPayload::new("network_error", "Could not connect to the Atrium server.")
+            .with_retryable(true)
     } else {
         ApiErrorPayload::new("network_error", "The server request failed.").with_retryable(true)
     }
@@ -335,18 +333,21 @@ pub async fn execute_http(
 ) -> Result<ApiResponse, ApiErrorPayload> {
     let method = parse_method(&request.method)?;
     let url = resolve_api_url(base_url, &request.path)?;
-    let mut builder = client.request(method.clone(), url).header(ACCEPT, "application/json");
+    let mut builder = client
+        .request(method.clone(), url)
+        .header(ACCEPT, "application/json");
     if let Some(credential) = credential {
         for (name, value) in auth_headers(credential, &method)? {
             builder = builder.header(name, value);
         }
     }
     if let Some(body) = request.body.as_ref() {
-        builder = builder
-            .header(CONTENT_TYPE, "application/json")
-            .json(body);
+        builder = builder.header(CONTENT_TYPE, "application/json").json(body);
     }
-    let response = builder.send().await.map_err(|error| map_reqwest_error(&error))?;
+    let response = builder
+        .send()
+        .await
+        .map_err(|error| map_reqwest_error(&error))?;
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let content_type = headers
@@ -403,10 +404,7 @@ pub async fn execute_http(
 }
 
 /// Checks server liveness (`GET /health/live`).
-pub async fn check_health(
-    client: &Client,
-    base_url: &str,
-) -> Result<ApiResponse, ApiErrorPayload> {
+pub async fn check_health(client: &Client, base_url: &str) -> Result<ApiResponse, ApiErrorPayload> {
     execute_http(
         client,
         base_url,
@@ -533,7 +531,11 @@ pub async fn login_with_password(
 }
 
 /// Best-effort server-side session logout.
-pub async fn logout_session(client: &Client, base_url: &str, credential: &StoredCredential) -> bool {
+pub async fn logout_session(
+    client: &Client,
+    base_url: &str,
+    credential: &StoredCredential,
+) -> bool {
     let Ok(response) = execute_http(
         client,
         base_url,
@@ -651,7 +653,8 @@ mod tests {
                         Ok(read) => buffer.extend_from_slice(&chunk[..read]),
                     }
                 }
-                let body_bytes = &buffer[header_end..(header_end + content_length).min(buffer.len())];
+                let body_bytes =
+                    &buffer[header_end..(header_end + content_length).min(buffer.len())];
                 let request_body = String::from_utf8_lossy(body_bytes).into_owned();
                 if let Ok(mut guard) = captured_clone.lock() {
                     *guard = Some(CapturedRequest {
@@ -728,11 +731,17 @@ mod tests {
         );
         assert_eq!(extract_cookie(&cookies, "missing"), None);
         assert_eq!(
-            extract_cookie(&["atrium_session=bad,value; Path=/".to_owned()], "atrium_session"),
+            extract_cookie(
+                &["atrium_session=bad,value; Path=/".to_owned()],
+                "atrium_session"
+            ),
             None
         );
         assert_eq!(
-            extract_cookie(&["atrium_session=bad\nvalue; Path=/".to_owned()], "atrium_session"),
+            extract_cookie(
+                &["atrium_session=bad\nvalue; Path=/".to_owned()],
+                "atrium_session"
+            ),
             None
         );
     }
@@ -772,7 +781,10 @@ mod tests {
         let captured = captured.lock().unwrap().clone().expect("request captured");
         let head_lower = captured.head.to_ascii_lowercase();
         assert!(head_lower.starts_with("get /api/v1/auth/me http/1.1"));
-        assert!(head_lower.contains(&format!("authorization: bearer {}", token.to_ascii_lowercase())));
+        assert!(head_lower.contains(&format!(
+            "authorization: bearer {}",
+            token.to_ascii_lowercase()
+        )));
         assert!(!captured.head.contains("?token"));
     }
 
@@ -789,13 +801,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, "invalid_token");
         assert_eq!(error.status, Some(401));
-        let error = login_with_pat(
-            client.http(),
-            &base,
-            "atr_agt_TEST_0123456789abcdef",
-        )
-        .await
-        .unwrap_err();
+        let error = login_with_pat(client.http(), &base, "atr_agt_TEST_0123456789abcdef")
+            .await
+            .unwrap_err();
         assert_eq!(error.code, "invalid_token_format");
     }
 
@@ -834,7 +842,10 @@ mod tests {
         );
         assert!(body.contains("\"csrf_token\""));
         let captured = captured.lock().unwrap().clone().expect("request captured");
-        assert!(captured.head.to_ascii_lowercase().starts_with("post /api/v1/auth/login"));
+        assert!(captured
+            .head
+            .to_ascii_lowercase()
+            .starts_with("post /api/v1/auth/login"));
         assert!(captured.body.contains("owner@example.test"));
     }
 

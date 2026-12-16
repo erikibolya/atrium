@@ -144,7 +144,8 @@ pub fn current_bounds(window: &WebviewWindow) -> Option<WindowBounds> {
     let height = ((f64::from(size.height)) / scale).round();
     let x = (f64::from(position.x) / scale).round();
     let y = (f64::from(position.y) / scale).round();
-    if width <= 0.0 || height <= 0.0 || width > f64::from(u32::MAX) || height > f64::from(u32::MAX) {
+    if width <= 0.0 || height <= 0.0 || width > f64::from(u32::MAX) || height > f64::from(u32::MAX)
+    {
         return None;
     }
     Some(WindowBounds {
@@ -193,16 +194,13 @@ pub fn ensure_window(
     }
     let spec = window_spec(label);
     let (red, green, blue) = theme.background;
-    let builder = WebviewWindowBuilder::new(
-        app,
-        spec.label.as_str(),
-        WebviewUrl::App(spec.route.into()),
-    )
-    .title(spec.title)
-    .inner_size(spec.width, spec.height)
-    .min_inner_size(spec.min_width, spec.min_height)
-    .visible(false)
-    .background_color(tauri::window::Color(red, green, blue, 255));
+    let builder =
+        WebviewWindowBuilder::new(app, spec.label.as_str(), WebviewUrl::App(spec.route.into()))
+            .title(spec.title)
+            .inner_size(spec.width, spec.height)
+            .min_inner_size(spec.min_width, spec.min_height)
+            .visible(false)
+            .background_color(tauri::window::Color(red, green, blue, 255));
     let builder = match bounds {
         Some(raw) => {
             let safe = sanitize_bounds(raw, spec);
@@ -336,7 +334,9 @@ mod tests {
         let config = read_json("tauri.conf.json");
         assert_eq!(config["identifier"].as_str(), Some("dev.erikibolya.atrium"));
         assert_eq!(config["app"]["withGlobalTauri"].as_bool(), Some(false));
-        let csp = config["app"]["security"]["csp"].as_str().expect("non-null CSP");
+        let csp = config["app"]["security"]["csp"]
+            .as_str()
+            .expect("non-null CSP");
         assert!(!csp.trim().is_empty());
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("script-src 'self'"));

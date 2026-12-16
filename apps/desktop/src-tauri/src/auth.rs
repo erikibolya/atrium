@@ -133,7 +133,10 @@ pub fn validate_pat_input(raw: &str) -> Result<String, ValidationError> {
             "Personal access token is empty or too long.",
         ));
     }
-    if trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
         return Err(ValidationError::new(
             "invalid_token_format",
             "Personal access token contains whitespace or control characters.",
@@ -345,28 +348,25 @@ impl CredentialBackend for MemoryCredentialBackend {
     }
 
     fn get(&self, profile_id: &str) -> Result<Option<StoredCredential>, CredentialError> {
-        let guard = self
-            .entries
-            .lock()
-            .map_err(|_| CredentialError::new("keyring_error", "Credential store is unavailable."))?;
+        let guard = self.entries.lock().map_err(|_| {
+            CredentialError::new("keyring_error", "Credential store is unavailable.")
+        })?;
         Ok(guard.get(profile_id).cloned())
     }
 
     fn set(&self, profile_id: &str, credential: &StoredCredential) -> Result<(), CredentialError> {
         credential.validate()?;
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| CredentialError::new("keyring_error", "Credential store is unavailable."))?;
+        let mut guard = self.entries.lock().map_err(|_| {
+            CredentialError::new("keyring_error", "Credential store is unavailable.")
+        })?;
         guard.insert(profile_id.to_owned(), credential.clone());
         Ok(())
     }
 
     fn delete(&self, profile_id: &str) -> Result<(), CredentialError> {
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| CredentialError::new("keyring_error", "Credential store is unavailable."))?;
+        let mut guard = self.entries.lock().map_err(|_| {
+            CredentialError::new("keyring_error", "Credential store is unavailable.")
+        })?;
         guard.remove(profile_id);
         Ok(())
     }
@@ -425,14 +425,12 @@ mod tests {
         assert!(!debug.contains("csrf-secret-value"));
         assert_eq!(session.kind(), "session");
         assert!(session.validate().is_ok());
-        assert!(
-            StoredCredential::Session {
-                session_cookie: "bad;cookie".to_owned(),
-                csrf_token: "csrf".to_owned(),
-            }
-            .validate()
-            .is_err()
-        );
+        assert!(StoredCredential::Session {
+            session_cookie: "bad;cookie".to_owned(),
+            csrf_token: "csrf".to_owned(),
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
@@ -454,9 +452,6 @@ mod tests {
     fn keyring_target_name_is_profile_scoped_and_frozen() {
         assert_eq!(KEYRING_SERVICE, "dev.erikibolya.atrium");
         assert_eq!(credential_username("work"), "profile:work:credential");
-        assert_ne!(
-            credential_username("work"),
-            credential_username("personal")
-        );
+        assert_ne!(credential_username("work"), credential_username("personal"));
     }
 }

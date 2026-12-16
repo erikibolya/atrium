@@ -310,15 +310,24 @@ mod tests {
         let badge = TrayBadge::clamped(3, 2);
         assert_eq!(badge.unread, 3);
         assert_eq!(badge.needs_attention, 2);
-        assert_eq!(tray_tooltip(badge), "Atrium — 3 unread · 2 needing attention");
+        assert_eq!(
+            tray_tooltip(badge),
+            "Atrium — 3 unread · 2 needing attention"
+        );
         assert_eq!(tray_tooltip(TrayBadge::clamped(0, 0)), "Atrium");
         assert_eq!(tray_tooltip(TrayBadge::clamped(1, 0)), "Atrium — 1 unread");
         assert_eq!(
             tray_tooltip(TrayBadge::clamped(0, 4)),
             "Atrium — 4 needing attention"
         );
-        assert_eq!(TrayBadge::clamped(u32::MAX, 100_000).unread, MAX_BADGE_COUNT);
-        assert_eq!(TrayBadge::clamped(0, u32::MAX).needs_attention, MAX_BADGE_COUNT);
+        assert_eq!(
+            TrayBadge::clamped(u32::MAX, 100_000).unread,
+            MAX_BADGE_COUNT
+        );
+        assert_eq!(
+            TrayBadge::clamped(0, u32::MAX).needs_attention,
+            MAX_BADGE_COUNT
+        );
         assert_eq!(tray_attention_label(0), "Needs attention (0)");
         assert_eq!(tray_attention_label(7), "Needs attention (7)");
         let state = TrayBadgeState::default();

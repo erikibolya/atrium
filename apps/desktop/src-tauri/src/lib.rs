@@ -85,7 +85,8 @@ impl BackendState {
             .map_err(|_| ("settings_unavailable", "Settings are unavailable."))?;
         let mut next = guard.clone();
         update(&mut next).map_err(|error| (error.code, error.message))?;
-        next.validate().map_err(|error| (error.code, error.message))?;
+        next.validate()
+            .map_err(|error| (error.code, error.message))?;
         self.store
             .save(&next)
             .map_err(|error| (error.code, error.message))?;
@@ -114,10 +115,7 @@ impl BackendState {
     /// Remembered bounds for a window label.
     #[must_use]
     pub fn bounds_for(&self, label: WindowLabel) -> Option<WindowBounds> {
-        self.settings()
-            .window_bounds
-            .get(label.as_str())
-            .copied()
+        self.settings().window_bounds.get(label.as_str()).copied()
     }
 
     /// Persists sanitized bounds for a window label (best effort).
@@ -244,9 +242,10 @@ pub fn run() {
             capture::commands::capture_intake_attach,
         ])
         .setup(|app| {
-            let config_dir = app.path().app_config_dir().unwrap_or_else(|_| {
-                std::env::temp_dir().join("dev.erikibolya.atrium")
-            });
+            let config_dir = app
+                .path()
+                .app_config_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("dev.erikibolya.atrium"));
             let _ = std::fs::create_dir_all(&config_dir);
             let state = BackendState::new(config_dir, Arc::new(KeyringBackend));
             let startup_theme = state.native_theme();

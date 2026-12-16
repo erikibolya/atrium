@@ -37,7 +37,9 @@ impl fmt::Display for ValidationError {
 impl std::error::Error for ValidationError {}
 
 fn has_control_or_space(value: &str) -> bool {
-    value.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    value
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 fn parse_url(raw: &str) -> Result<Url, ValidationError> {
@@ -98,7 +100,10 @@ pub fn normalize_server_url(raw: &str) -> Result<String, ValidationError> {
     normalized.set_fragment(None);
     let text = normalized.as_str().trim_end_matches('/').to_owned();
     if text.is_empty() || text.len() > MAX_URL_LEN {
-        return Err(ValidationError::new("invalid_url", "Server URL is invalid."));
+        return Err(ValidationError::new(
+            "invalid_url",
+            "Server URL is invalid.",
+        ));
     }
     Ok(text)
 }
@@ -127,7 +132,10 @@ pub fn resolve_api_url(base: &str, path: &str) -> Result<Url, ValidationError> {
         ));
     }
     let path_part = path.split('?').next().unwrap_or_default();
-    if path_part.split('/').any(|segment| segment == ".." || segment == ".") {
+    if path_part
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".")
+    {
         return Err(ValidationError::new(
             "invalid_path",
             "API path must not contain traversal segments.",
@@ -224,15 +232,12 @@ pub fn parse_hex_color(raw: &str) -> Result<(u8, u8, u8), ValidationError> {
             "Colour contains non-hex characters.",
         ));
     }
-    let red = u8::from_str_radix(&raw[1..3], 16).map_err(|_| {
-        ValidationError::new("invalid_color", "Colour could not be parsed.")
-    })?;
-    let green = u8::from_str_radix(&raw[3..5], 16).map_err(|_| {
-        ValidationError::new("invalid_color", "Colour could not be parsed.")
-    })?;
-    let blue = u8::from_str_radix(&raw[5..7], 16).map_err(|_| {
-        ValidationError::new("invalid_color", "Colour could not be parsed.")
-    })?;
+    let red = u8::from_str_radix(&raw[1..3], 16)
+        .map_err(|_| ValidationError::new("invalid_color", "Colour could not be parsed."))?;
+    let green = u8::from_str_radix(&raw[3..5], 16)
+        .map_err(|_| ValidationError::new("invalid_color", "Colour could not be parsed."))?;
+    let blue = u8::from_str_radix(&raw[5..7], 16)
+        .map_err(|_| ValidationError::new("invalid_color", "Colour could not be parsed."))?;
     Ok((red, green, blue))
 }
 
@@ -339,7 +344,9 @@ pub fn validate_theme_preference(raw: &str) -> Result<String, ValidationError> {
         ));
     };
     if !(first.is_ascii_lowercase() || first.is_ascii_digit())
-        || !chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-'))
+        || !chars.all(|ch| {
+            ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-')
+        })
     {
         return Err(ValidationError::new(
             "invalid_theme",
@@ -477,7 +484,15 @@ mod tests {
     fn hex_colors_and_theme_requests_are_strict() {
         assert_eq!(parse_hex_color("#14B8A6").unwrap(), (0x14, 0xB8, 0xA6));
         assert_eq!(parse_hex_color("#0f766e").unwrap(), (0x0f, 0x76, 0x6e));
-        for raw in ["#FFF", "#14B8A6FF", "14B8A6", "#14B8AG", "red", "", "#14B8A6 "] {
+        for raw in [
+            "#FFF",
+            "#14B8A6FF",
+            "14B8A6",
+            "#14B8AG",
+            "red",
+            "",
+            "#14B8A6 ",
+        ] {
             assert!(parse_hex_color(raw).is_err(), "expected {raw:?} to fail");
         }
         let theme = NativeTheme::from_request(&NativeThemeRequest {
@@ -488,22 +503,18 @@ mod tests {
         .unwrap();
         assert_eq!(theme.appearance, ThemeAppearance::Dark);
         assert_eq!(theme.background, (0x11, 0x18, 0x27));
-        assert!(
-            NativeTheme::from_request(&NativeThemeRequest {
-                appearance: "neon".to_owned(),
-                background: "#111827".to_owned(),
-                theme_id: None,
-            })
-            .is_err()
-        );
-        assert!(
-            NativeTheme::from_request(&NativeThemeRequest {
-                appearance: "dark".to_owned(),
-                background: "url(javascript:alert(1))".to_owned(),
-                theme_id: None,
-            })
-            .is_err()
-        );
+        assert!(NativeTheme::from_request(&NativeThemeRequest {
+            appearance: "neon".to_owned(),
+            background: "#111827".to_owned(),
+            theme_id: None,
+        })
+        .is_err());
+        assert!(NativeTheme::from_request(&NativeThemeRequest {
+            appearance: "dark".to_owned(),
+            background: "url(javascript:alert(1))".to_owned(),
+            theme_id: None,
+        })
+        .is_err());
         assert_eq!(
             NativeTheme::from_request(&NativeThemeRequest {
                 appearance: "high-contrast".to_owned(),
@@ -528,7 +539,14 @@ mod tests {
         ] {
             assert_eq!(validate_theme_preference(valid).unwrap(), valid);
         }
-        for invalid in ["", "Atrium Dark", "../theme", "a b", "x".repeat(65).as_str(), "evil;drop"] {
+        for invalid in [
+            "",
+            "Atrium Dark",
+            "../theme",
+            "a b",
+            "x".repeat(65).as_str(),
+            "evil;drop",
+        ] {
             assert!(validate_theme_preference(invalid).is_err());
         }
         assert_eq!(validate_locale("en").unwrap(), "en");

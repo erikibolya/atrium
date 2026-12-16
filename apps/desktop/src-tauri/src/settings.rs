@@ -293,9 +293,8 @@ impl Settings {
                 .map_err(|_| SettingsError::new("invalid_settings", "Invalid theme preference."))?;
         }
         if let Some(appearance) = patch.theme_appearance.as_deref() {
-            crate::security::ThemeAppearance::parse(appearance).map_err(|_| {
-                SettingsError::new("invalid_settings", "Invalid theme appearance.")
-            })?;
+            crate::security::ThemeAppearance::parse(appearance)
+                .map_err(|_| SettingsError::new("invalid_settings", "Invalid theme appearance."))?;
             next.theme_appearance = appearance.to_owned();
         }
         if let Some(background) = patch.theme_background.as_deref() {
@@ -355,7 +354,9 @@ impl Settings {
     /// Returns a profile by id.
     #[must_use]
     pub fn profile(&self, profile_id: &str) -> Option<&Profile> {
-        self.profiles.iter().find(|profile| profile.id == profile_id)
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
     }
 }
 
@@ -394,8 +395,9 @@ impl SettingsStore {
     /// Saves settings atomically. Creates the directory if required.
     pub fn save(&self, settings: &Settings) -> Result<(), SettingsError> {
         settings.validate()?;
-        fs::create_dir_all(&self.dir)
-            .map_err(|_| SettingsError::new("settings_io", "Could not create settings directory."))?;
+        fs::create_dir_all(&self.dir).map_err(|_| {
+            SettingsError::new("settings_io", "Could not create settings directory.")
+        })?;
         let json = serde_json::to_string_pretty(settings)
             .map_err(|_| SettingsError::new("settings_io", "Could not serialise settings."))?;
         let tmp = self.dir.join(format!("{SETTINGS_FILE}.tmp"));
@@ -453,11 +455,16 @@ mod tests {
     fn settings_round_trip_without_credential_fields() {
         let dir = temp_dir("roundtrip");
         let store = SettingsStore::new(&dir);
-        let mut settings = Settings::default();
-        settings.locale = "cs".to_owned();
-        settings.theme_preference = "system".to_owned();
-        settings.notifications.enabled = true;
-        settings.notifications.quiet_hours_enabled = true;
+        let mut settings = Settings {
+            locale: "cs".to_owned(),
+            theme_preference: "system".to_owned(),
+            notifications: NotificationPreferences {
+                enabled: true,
+                quiet_hours_enabled: true,
+                ..NotificationPreferences::default()
+            },
+            ..Settings::default()
+        };
         settings.window_bounds.insert(
             "hub".to_owned(),
             WindowBounds {
@@ -474,7 +481,10 @@ mod tests {
 
         let loaded = store.load();
         assert_eq!(loaded.locale, "cs");
-        assert_eq!(loaded.active_profile().unwrap().server_url, "http://127.0.0.1:8080");
+        assert_eq!(
+            loaded.active_profile().unwrap().server_url,
+            "http://127.0.0.1:8080"
+        );
         assert_eq!(loaded.window_bounds["hub"].width, 1200);
         assert!(loaded.notifications.enabled);
 
@@ -553,11 +563,17 @@ mod tests {
         let first = Profile::new("Local", "http://127.0.0.1:8080").unwrap();
         let second = Profile::new("Holly", "https://atrium.example.test/").unwrap();
         settings.upsert_profile(first.clone()).unwrap();
-        assert_eq!(settings.active_profile_id.as_deref(), Some(first.id.as_str()));
+        assert_eq!(
+            settings.active_profile_id.as_deref(),
+            Some(first.id.as_str())
+        );
         settings.upsert_profile(second.clone()).unwrap();
         assert_eq!(settings.profiles.len(), 2);
         assert!(settings.remove_profile(&first.id));
-        assert_eq!(settings.active_profile_id.as_deref(), Some(second.id.as_str()));
+        assert_eq!(
+            settings.active_profile_id.as_deref(),
+            Some(second.id.as_str())
+        );
         assert!(!settings.remove_profile("missing"));
     }
 

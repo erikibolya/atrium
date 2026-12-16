@@ -101,7 +101,10 @@ pub fn resolve_sse_url(base_url: &str, path: &str) -> Result<url::Url, ApiErrorP
             "SSE streams must use a documented events endpoint.",
         ));
     }
-    if url.query().is_some_and(|query| query.contains("token") || query.contains("auth")) {
+    if url
+        .query()
+        .is_some_and(|query| query.contains("token") || query.contains("auth"))
+    {
         return Err(ApiErrorPayload::new(
             "invalid_path",
             "Credentials must not be passed in stream URLs.",
@@ -132,15 +135,14 @@ pub async fn open_sse(
     }
     let response = builder.send().await.map_err(|error| {
         if error.is_timeout() {
-            ApiErrorPayload::new("timeout", "The event stream connection timed out.").with_retryable(true)
+            ApiErrorPayload::new("timeout", "The event stream connection timed out.")
+                .with_retryable(true)
         } else if error.is_connect() {
-            ApiErrorPayload::new(
-                "network_error",
-                "Could not connect to the event stream.",
-            )
-            .with_retryable(true)
+            ApiErrorPayload::new("network_error", "Could not connect to the event stream.")
+                .with_retryable(true)
         } else {
-            ApiErrorPayload::new("network_error", "The event stream request failed.").with_retryable(true)
+            ApiErrorPayload::new("network_error", "The event stream request failed.")
+                .with_retryable(true)
         }
     })?;
     let status = response.status().as_u16();
@@ -237,7 +239,10 @@ impl StreamRegistry {
         abort: tokio::task::AbortHandle,
     ) -> Result<u64, ApiErrorPayload> {
         let mut guard = self.inner.lock().map_err(|_| {
-            ApiErrorPayload::new("stream_registry_unavailable", "Stream registry is unavailable.")
+            ApiErrorPayload::new(
+                "stream_registry_unavailable",
+                "Stream registry is unavailable.",
+            )
         })?;
         if guard.contains_key(stream_id) {
             return Err(ApiErrorPayload::new(
@@ -343,7 +348,9 @@ pub async fn events_open(
         .settings()
         .profile(&request.profile_id)
         .cloned()
-        .ok_or_else(|| ApiErrorPayload::new("profile_not_found", "Server profile was not found."))?;
+        .ok_or_else(|| {
+            ApiErrorPayload::new("profile_not_found", "Server profile was not found.")
+        })?;
     let credential = state
         .credentials()
         .get(&profile.id)?
@@ -389,10 +396,7 @@ pub async fn events_open(
 
 /// Tauri command: cancel one open SSE stream.
 #[tauri::command]
-pub fn events_close(
-    state: tauri::State<'_, crate::BackendState>,
-    stream_id: String,
-) -> bool {
+pub fn events_close(state: tauri::State<'_, crate::BackendState>, stream_id: String) -> bool {
     state.streams().cancel(&stream_id)
 }
 
@@ -464,7 +468,13 @@ mod tests {
     #[test]
     fn stream_ids_and_paths_are_validated() {
         assert!(validate_stream_id("project:abc-123").is_ok());
-        for bad in ["", "has space", "semi;colon", "slash/path", &"a".repeat(200)] {
+        for bad in [
+            "",
+            "has space",
+            "semi;colon",
+            "slash/path",
+            &"a".repeat(200),
+        ] {
             assert!(validate_stream_id(bad).is_err());
         }
         let base = "https://atrium.example.test";
@@ -483,7 +493,10 @@ mod tests {
             "/api/v1/worker/events",
             "https://evil.example/events",
         ] {
-            assert!(resolve_sse_url(base, bad).is_err(), "expected {bad:?} to fail");
+            assert!(
+                resolve_sse_url(base, bad).is_err(),
+                "expected {bad:?} to fail"
+            );
         }
     }
 
@@ -515,7 +528,10 @@ mod tests {
             true
         })
         .await;
-        assert!(matches!(messages.first(), Some(SseStreamMessage::Opened { status: 200 })));
+        assert!(matches!(
+            messages.first(),
+            Some(SseStreamMessage::Opened { status: 200 })
+        ));
         let combined: String = messages
             .iter()
             .filter_map(|message| match message {
@@ -525,9 +541,17 @@ mod tests {
             .collect();
         assert!(combined.contains("id: 10"));
         assert!(combined.contains("id: 11"));
-        assert!(matches!(messages.last(), Some(SseStreamMessage::Closed { status: 200 })));
+        assert!(matches!(
+            messages.last(),
+            Some(SseStreamMessage::Closed { status: 200 })
+        ));
 
-        let head = captured.lock().unwrap().clone().expect("captured request").text;
+        let head = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured request")
+            .text;
         let lower = head.to_ascii_lowercase();
         let request_line = head.lines().next().unwrap_or_default();
         assert!(lower.starts_with("get /api/v1/events "));
@@ -583,11 +607,9 @@ mod tests {
         let gen_a = registry
             .insert("project:a", "profile-1", handles[0].abort_handle())
             .unwrap();
-        assert!(
-            registry
-                .insert("project:a", "profile-1", handles[1].abort_handle())
-                .is_err()
-        );
+        assert!(registry
+            .insert("project:a", "profile-1", handles[1].abort_handle())
+            .is_err());
         registry
             .insert("account:b", "profile-1", handles[1].abort_handle())
             .unwrap();

@@ -32,8 +32,13 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
     let open_design = MenuItem::with_id(app, "open-studio", "Open Design", true, None::<&str>)?;
     let open_capture = MenuItem::with_id(app, "open-capture", "Open Capture", true, None::<&str>)?;
     let open_brief = MenuItem::with_id(app, "open-brief", "Open Brief", true, None::<&str>)?;
-    let check_updates =
-        MenuItem::with_id(app, "check-updates", "Check for updates", true, None::<&str>)?;
+    let check_updates = MenuItem::with_id(
+        app,
+        "check-updates",
+        "Check for updates",
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "Quit Atrium", true, None::<&str>)?;
     let separator_a = PredefinedMenuItem::separator(app)?;
     let separator_b = PredefinedMenuItem::separator(app)?;
@@ -120,7 +125,9 @@ pub fn update_tray_badge(app: &AppHandle, badge: TrayBadge) {
         let _ = tray.set_tooltip(Some(tray_tooltip(badge)));
     }
     if let Some(handles) = app.try_state::<TrayHandles>() {
-        let _ = handles.attention.set_text(tray_attention_label(badge.needs_attention));
+        let _ = handles
+            .attention
+            .set_text(tray_attention_label(badge.needs_attention));
     }
 }
 
@@ -140,7 +147,10 @@ mod tests {
             unread: 5,
             needs_attention: 2,
         };
-        assert_eq!(tray_tooltip(active), "Atrium — 5 unread · 2 needing attention");
+        assert_eq!(
+            tray_tooltip(active),
+            "Atrium — 5 unread · 2 needing attention"
+        );
         assert_eq!(tray_attention_label(2), "Needs attention (2)");
     }
 }
