@@ -31,7 +31,7 @@ Tasks:
   registry/global config), cargo cache layout, dev scripts, WSL/Linux build notes.
 - [ ] **P0-03 Dev infrastructure**: `compose.yaml` with Postgres 17 + persistent test DB,
   healthchecks, `.env.example`, test fixture strategy for real Postgres.
-- [ ] **P0-04 CI**: lint/format/clippy/tests matrix (Rust, extension Node tests, desktop check),
+- [x] **P0-04 CI**: lint/format/clippy/tests matrix (Rust, extension Node tests, desktop check),
   Postgres service, caching, required checks documented.
 - [x] **P0-05 Contracts conventions**: OpenAPI/JSON Schema generation, versioning/compat rules,
   error envelope, event envelope, ID/timestamp conventions, adapter protocol v1 sketch.
@@ -132,15 +132,15 @@ Tasks:
   (bubblewrap/Docker/process rules), time/CPU/memory/address-space/file limits, source snapshot
   sanitization, no secrets, infrastructure classification; unit/containment tests.
 - [x] **P4-03 `static-html` adapter**: manifest validation, preview assets, security sanitization.
-- [ ] **P4-04 `playwright-web` adapter**: build/serve project profile, headless Chromium render
+- [x] **P4-04 `playwright-web` adapter**: build/serve project profile, headless Chromium render
   at viewports, screenshot/PDF/HTML output, Tailwind/build from source, offline safety.
-- [ ] **P4-05 `blazor-static` adapter**: .NET toolchain bridge, Razor component rendering,
+- [x] **P4-05 `blazor-static` adapter**: .NET toolchain bridge, Razor component rendering,
   Tailwind from source, correct dotnet/Tailwind/NuGet resolution; regression tests from
   AgentAtrium renderer audit.
 - [x] **P4-06 Design Studio domain/API**: studies, rounds, variants, comments, decisions, brief
   approval, revision request, variant approve/reject, implementation task handoff + reference
   materialization; never automerge.
-- [ ] **P4-07 Preview/recovery service**: static preview serving/CSP, missing artifact rebuild,
+- [x] **P4-07 Preview/recovery service**: static preview serving/CSP, missing artifact rebuild,
   live preview host contract (optional/disabled by default).
 
 ### P5 — Visual intake, capture and visual proof
@@ -156,14 +156,14 @@ Tasks:
 - [x] **P5-03 Extension port**: move Redline MV3 extension into `apps/extension`, rebrand to
   Atrium Capture, connect to Atrium API/PAT with origin-scoped permission, preserve overlay
   screenshots/annotations/drafts/offline export.
-- [ ] **P5-04 Extension recording/video**: tabCapture/offscreen/debugger trace/redaction caps,
+- [x] **P5-04 Extension recording/video**: tabCapture/offscreen/debugger trace/redaction caps,
   video annotation timeline/contact sheet; tests/e2e in Chromium.
-- [ ] **P5-05 Desktop capture module**: Tauri hotkey/tray screenshot + region capture (Windows
+- [x] **P5-05 Desktop capture module**: Tauri hotkey/tray screenshot + region capture (Windows
   first), frozen overlay/annotation, video/screen capture, local drafts/offline queue, upload.
-- [ ] **P5-06 Visual proof in runs/review**: agent prompt receives annotations; worker uploads
+- [x] **P5-06 Visual proof in runs/review**: agent prompt receives annotations; worker uploads
   proof artifacts/events; review UI/API compares original annotations and latest proof; no
   automerge bypass.
-- [ ] **P5-07 Task intake & handoff UX**: create task from capture, attach capture to existing
+- [x] **P5-07 Task intake & handoff UX**: create task from capture, attach capture to existing
   task, notifications/needs-attention, comments/thread, STOP/confirm semantics.
 
 ### P6 — Atrium Desktop suite (Tauri v2)
@@ -178,12 +178,12 @@ Tasks:
   notifications, needs-attention badge, shared contracts with server.
 - [x] **P6-03 Hub/Board UI**: projects, board tabs, task detail, needs-attention, run evidence,
   metrics summary; responsive/keyboard accessible; i18n EN/CS.
-- [ ] **P6-04 Studio UI**: variant compare/preview, viewports/resizer/fullscreen, brief/comment/
+- [x] **P6-04 Studio UI**: variant compare/preview, viewports/resizer/fullscreen, brief/comment/
   decision panels, annotations/visual proof comparison; keyboard/focus tests.
-- [ ] **P6-05 Capture UI integration**: desktop capture window + extension pairing/connection,
+- [x] **P6-05 Capture UI integration**: desktop capture window + extension pairing/connection,
   upload/draft status.
-- [ ] **P6-06 Brief shell**: placeholder/initial Brief window integrated with auth/navigation.
-- [ ] **P6-07 Packaging/release**: Windows installer (NSIS), dev/stable update manifests,
+- [x] **P6-06 Brief shell**: placeholder/initial Brief window integrated with auth/navigation.
+- [x] **P6-07 Packaging/release**: Windows installer (NSIS), dev/stable update manifests,
   version/build info, smoke test on clean profile.
 
 ### P7 — Atrium Ops dashboard and observability
@@ -192,9 +192,9 @@ worker/queue health, active/stuck runs, logs, metrics, alerts, storage and token
 actions audited; structured logs/tracing/metrics; backup/restore and deploy drain docs.
 
 Tasks:
-- [ ] **P7-01 Observability backend**: tracing/log fields, structured logs API, uptime/worker/
+- [x] **P7-01 Observability backend**: tracing/log fields, structured logs API, uptime/worker/
   queue snapshots, alerts thresholds, build version reporting.
-- [ ] **P7-02 Ops web UI**: services/workers/services status, queue/run monitor, logs viewer,
+- [x] **P7-02 Ops web UI**: services/workers/services status, queue/run monitor, logs viewer,
   metrics charts, alert states, token/session admin; admin-only auth tests.
 - [ ] **P7-03 Operations actions**: pause/resume/drain loops, retry/recover stuck runs, worker
   revoke, backup/restore instructions + verification; typed reasons/audit.
@@ -216,7 +216,7 @@ Tasks:
   burn-in; fix blockers; keep fallback.
 - [ ] **P8-05 Rebrand & release**: app ids/icons/domains, docs/website, archive old repos,
   mark Redline retired, publish v1/v2 notes.
-- [ ] **P8-06 Mobile thin client design spike**: API compatibility review for iOS/Android later.
+- [x] **P8-06 Mobile thin client design spike**: API compatibility review for iOS/Android later.
 
 ## Cross-cutting workstreams (run throughout)
 

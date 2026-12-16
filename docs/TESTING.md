@@ -54,7 +54,7 @@ feature without an automated test; no bug fix without a regression test that fai
 2. Run the clean-DB vertical smoke for the phase.
 3. Update `docs/TESTING.md` / task evidence with new test names and any known limitations.
 
-## Current automated suite inventory (as of P3 wave A)
+## Current automated suite inventory (final overnight snapshot)
 
 Run locally with the project-local toolchain and a disposable PostgreSQL 17 test server:
 
@@ -81,7 +81,9 @@ run in Linux CI.
 | P3 wave A (`atrium-server`) | `tests/p3_02_{feedback_db,gate_db,http}.rs`, `p3_03_{db,http}.rs`, `p3_04_{db,http,integration,migrations}.rs`, `p3_05_{service,curator,prompt,http,migration}.rs` |
 | Worker runtime/executor (`atrium-worker`) | inline unit tests plus `tests/p2_02_{config,worker_runtime}.rs`, `tests/p2_03_worktree.rs`, `tests/p2_04_{runner,unix}.rs`, `tests/p2_05_opencode.rs`, `tests/p2_06_worker_{run_task,merge}.rs` |
 | CLI (`atrium-cli`) | inline unit tests and `tests/` command/help/transport tests |
-| Design tokens / annotations / UI / extension / desktop | npm test in `packages/{tokens,annotations,ui}`, `apps/{extension,desktop}`; CI jobs `Design tokens package`, `Annotations package`, `Atrium Capture extension`, `Shared UI and desktop shell` |
+| P3 wave B (`atrium-server`/`atrium-worker`) | `tests/p3_01_{pure,migration,db,http_worker}.rs`, `p3_06_{unit,migration,db,http}.rs`, `p3_07_{http,migration}.rs`, `p3_08_{pure,db,http}.rs`, `p3_09_{sync_db,update_db,stale_migration_db,http}.rs`, worker `p3_06_worker_audit.rs`, `p3_09_{sync,update}.rs` |
+| P4/P5/P6/P7 (`atrium-*` crates) | `atrium-renderer/tests/{p4_02_*,p4_03_*,p4_04_playwright_web,p4_05_blazor_static}.rs`; server `p4_01_*`, `p4_06_*`, `p4_07_*`, `p5_02_*`, `p5_06_worker_proof`, `p5_07_*`, `p6_03_*`, `p7_01_*`, `p7_02_*`, `p7_03_*`; worker `p4_02_*`, `p5_06_worker_*`, executor `p2_06_*`; core/contracts P4-P7 suites |
+| Frontend / apps / tools | `packages/tokens` (50), `packages/annotations` (41), `packages/ui` (50), `apps/extension` (130), `apps/desktop` (260), `apps/ops` (44); `apps/desktop/src-tauri` cargo tests (79, separate workspace); `scripts/desktop-release` + `scripts/legacy-import` node tests (16); CI jobs `Design tokens package`, `Annotations package`, `Atrium Capture extension`, `Shared UI and desktop shell`, `Rust workspace` |
 
 Known environment-dependent gates: live real-OpenCode/WSL smoke (`deploy/wsl/SMOKE_RUNBOOK.md`) is
 **blocked/pending** until an owner-provided WSL OpenCode environment exists; `compose.yaml` smoke

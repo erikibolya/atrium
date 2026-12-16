@@ -60,17 +60,50 @@ live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local
   multi-window/tray/deep links, realtime reconciliation/notifications, Tauri debug+NSIS build),
   P6-03 Hub UI + per-account preferences/theme sync (`0014_preferences.sql`, EN/CS). CI fixes:
   Linux renderer stderr drain race, unix test shadowing, platform link check, Czech async wait.
-- **Wave D (implemented, pending commit/CI):** P4-07 preview/CSP serving + rebuild recovery
-  (`0015_preview.sql`), P5-04 extension recording/video/trace (125 extension tests), P5-05
-  desktop capture module (59 Tauri tests, 234 desktop tests), P5-06 visual proof compare
-  backend/worker/UI, P7-01 observability backend (redacted log ring/API, Ops snapshots,
-  alerts, read-only admin auth), P6-04 Studio UI module.
-- **In progress (wave E):** P7-02 Ops web UI + admin read APIs/static CSP serving, P7-03 Ops
-  actions + backup/restore tooling/runbook/CLI, P6-05/06 module integration + pairing + Brief
-  shell, P6-07 packaging/release config, P4-04/P4-05 playwright-web + blazor-static adapters.
-- **Next:** integrate wave D+E, regenerate schemas, update contract/docs for additive events,
-  final smoke/cleanup, honest blockers (live WSL OpenCode smoke, real Windows capture/screen
-  smoke, signing keys/clean-profile smoke, Playwright browser/CI provisioning).
+- **Wave D + E + P8 tooling (committed `aecb8ac` / `3f16d08`; locally verified):**
+  - **P4-07 preview/recovery:** sanitized preview serving with strict CSP/security headers +
+    missing-artifact rebuild/recovery (`0015_preview.sql`), manager+ idempotent rebuild,
+    descriptors, live preview disabled default; P4-04 `playwright-web` (real headless Chrome
+    CDP render locally, screenshots/PDF/Tailwind source rebuild, 6 tests) and P4-05
+    `blazor-static` (.NET offline restore/build/render, GC/address-space lessons, 5 tests).
+  - **P5-04/05/06/07:** extension recording/video/trace with explicit consent/optional
+    tabCapture+offscreen permissions and redaction (130 extension tests); desktop capture
+    module + Rust capture commands/draft store/redaction/offline queue (`59` src-tauri tests,
+    `260` desktop tests; production capture backend fails closed pending native provider);
+    visual proof worker upload/compare API/migration `0016_proof.sql`/`VisualProofCompare`
+    UI (`50` packages/ui tests) with prompt visual evidence; intake/comments/notifications/
+    STOP/confirm server APIs + extension/Hub integration.
+  - **P6-04/05/06/07:** Studio UI (sandboxed preview iframe, variants/viewports/fullscreen,
+    brief/render/comments/human decisions/handoff; 37 tests); runtime wiring for Hub/Design/
+    Capture/Brief + desktop↔extension pairing with bounded PAT scopes/one-time token; Brief
+    placeholder; packaging/release config (NSIS currentUser, fail-closed updater verification,
+    channel manifests/scripts/manual release workflow, owner runbook; `79` src-tauri tests,
+    9 release-script tests, debug NSIS build succeeded).
+  - **P7-01/02/03:** observability backend (redacted bounded log ring + `/api/v1/ops/logs`,
+    read-only overview/runs/workers/storage/version snapshots, 9 deterministic alerts; 15
+    tests); Ops web UI (`apps/ops`, 44 tests, EN/CS, admin login gate, overview/workers/queue/
+    logs/metrics/alerts/storage/access) + server admin read APIs and `/ops` static CSP serving;
+    Ops actions backend (`/api/v1/ops/actions/*`, typed reasons, audited, idempotent; loop/
+    recover/retry/revoke/backup verify/restore plan), backup/restore CLI & deploy scripts and
+    runbook. Ops action UI buttons remain a handoff via `OpsActionSlot` (P7-03 checkbox left
+    open for UI wiring; API/CLI/runbook verified).
+  - **P8:** cutover runbook, draft v2 release notes, mobile thin-client API spike,
+    sanitized legacy export→Atrium import CLI with deterministic IDs/hashes/redaction and 7
+    tests; no live old-DB migration claimed.
+  - **Contract/schema:** `ops:action` scope added; event/schema docs regenerated for additive
+    contract changes. Workspace verification: **158 Rust test binaries ok** (real Postgres,
+    fmt + clippy `-D warnings` clean), npm tokens 50 / annotations 41 / ui 50 / extension 130 /
+    desktop 260 / ops 44, desktop-release + legacy-import script tests 16.
+- **Honest owner/environment-gated items (not faked):** live WSL real-OpenCode smoke
+  (`deploy/wsl/SMOKE_EVIDENCE.md` stays blocked), real Windows screen/video capture backend and
+  clean-profile GUI smoke, real bubblewrap/Docker containment/CI browser+toolchain provisioning
+  (Windows process-mode tests only; adapters have explicit SKIP when tools absent), real
+  updater minisign key ceremony/clean-profile update smoke, derived media thumbnail/contact-
+  sheet jobs (`derivation_not_configured`), extension Playwright browser e2e (component/unit
+  coverage only), live legacy DB import/P8-01/02/04 Brief authoring/dogfooding/burn-in,
+  final brand/domain/trademark approval and archive of old repos (owner only).
+- **Next:** final CI verification on `dev`, owner-gated smoke/signing/cleanup, and cutover per
+  `docs/cutover/CUTOVER.md` once approved.
 
 ## 2026-12-15 — P0 foundation, P1 wave A, UI/Capture foundations
 
