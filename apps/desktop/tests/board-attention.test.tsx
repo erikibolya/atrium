@@ -439,8 +439,10 @@ function createAttentionServer(options: { locale?: "en" | "cs"; failAttention?: 
   return { handler, state, tasks };
 }
 
-async function waitForShell() {
-  await screen.findByRole("navigation", { name: "Workspace modules" });
+async function waitForShell(locale: "en" | "cs" = "en") {
+  await screen.findByRole("navigation", {
+    name: locale === "cs" ? "Moduly pracovního prostoru" : "Workspace modules",
+  });
 }
 
 function projectStream(fake: ReturnType<typeof createFakeRuntime>, projectId: string) {
@@ -536,8 +538,11 @@ describe("Board needs-attention reconciliation", () => {
 
     const status = await screen.findByRole("contentinfo", { name: "Status bar" });
     await waitFor(() => expect(within(status).getByText("3 need attention")).toBeInTheDocument());
-    const switcher = await screen.findByLabelText("Switch project");
-    await user.selectOptions(switcher, P2);
+    const switcher = await screen.findByRole("button", {
+      name: "Switch project (current: Checkout Revamp)",
+    });
+    await user.click(switcher);
+    await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
 
     await waitFor(() => expect(within(status).getByText("1 need attention")).toBeInTheDocument());
     const attentionTab = await screen.findByRole("tab", { name: /Needs attention: 1/ });
@@ -631,7 +636,7 @@ describe("Board needs-attention reconciliation", () => {
     const server = createAttentionServer({ locale: "cs" });
     const fake = createFakeRuntime({ initialAuth: "authenticated", apiHandler: server.handler });
     render(<App runtime={fake.runtime} initialSettings={fake.state.settings} locale="cs" />);
-    await waitForShell();
+    await waitForShell("cs");
     const attentionTab = await screen.findByRole("tab", { name: /Vyžaduje pozornost: 3/ });
     await userEvent.setup().click(attentionTab);
     expect(await screen.findByRole("list", { name: "Úkoly vyžadující pozornost" })).toBeInTheDocument();

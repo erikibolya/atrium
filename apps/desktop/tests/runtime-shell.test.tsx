@@ -295,7 +295,6 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
   it("opens the project settings dialog from the shell project menu", async () => {
     const user = userEvent.setup();
     await renderAuthenticated({ apiHandler: apiForProjects(), credentialKind: "session" });
-    await screen.findByRole("option", { name: "Checkout Revamp" });
     await user.click(
       await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
     );
