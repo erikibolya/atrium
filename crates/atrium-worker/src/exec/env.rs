@@ -43,6 +43,7 @@ const RESERVED_KEYS: &[&str] = &[
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
     "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
     "XDG_RUNTIME_DIR",
     "DOTNET_CLI_HOME",
     "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH",
@@ -150,6 +151,8 @@ pub struct IsolatedPaths {
     pub xdg_cache: PathBuf,
     /// Isolated XDG data directory.
     pub xdg_data: PathBuf,
+    /// Isolated XDG state directory.
+    pub xdg_state: PathBuf,
     /// Isolated XDG runtime directory.
     pub xdg_runtime: PathBuf,
     /// Isolated `DOTNET_CLI_HOME`.
@@ -260,6 +263,7 @@ impl EnvironmentPolicy {
             xdg_config: self.prepare_dir("xdg/config")?,
             xdg_cache: self.prepare_dir("xdg/cache")?,
             xdg_data: self.prepare_dir("xdg/data")?,
+            xdg_state: self.prepare_dir("xdg/state")?,
             xdg_runtime: self.prepare_dir("xdg/runtime")?,
             dotnet_home: self.prepare_dir("dotnet/home")?,
             nuget_packages: self.prepare_dir("cache/nuget")?,
@@ -341,6 +345,10 @@ impl EnvironmentPolicy {
         );
         env.insert("XDG_DATA_HOME".to_owned(), path_to_string(&paths.xdg_data)?);
         env.insert(
+            "XDG_STATE_HOME".to_owned(),
+            path_to_string(&paths.xdg_state)?,
+        );
+        env.insert(
             "XDG_RUNTIME_DIR".to_owned(),
             path_to_string(&paths.xdg_runtime)?,
         );
@@ -349,6 +357,26 @@ impl EnvironmentPolicy {
         }
 
         for (key, value) in additions {
+            if matches!(
+                key.as_str(),
+                "XDG_CONFIG_HOME" | "XDG_CACHE_HOME" | "XDG_DATA_HOME" | "XDG_STATE_HOME"
+            ) {
+                // Per-run isolated directory overrides are accepted only for existing canonical
+                // directories inside the configured run root.
+                validate_value(key, value, MAX_VALUE_BYTES)?;
+                let path = PathBuf::from(value);
+                let canonical = fs::canonicalize(&path).map_err(|_| EnvPolicyError::InvalidValue {
+                    key: key.clone(),
+                })?;
+                if !path.is_absolute()
+                    || !canonical.starts_with(&self.run_root)
+                    || !canonical.is_dir()
+                {
+                    return Err(EnvPolicyError::InvalidValue { key: key.clone() });
+                }
+                env.insert(key.clone(), path_to_string(&canonical)?);
+                continue;
+            }
             validate_explicit_env(key, value)?;
             env.insert(key.clone(), value.clone());
         }
@@ -645,6 +673,55 @@ mod tests {
         assert_ne!(env.get("HOME"), env.get("TMPDIR"));
         assert!(!env.keys().any(|key| key.starts_with("ATRIUM_")));
         assert!(!env.contains_key("DATABASE_URL"));
+        remove_dir(&root);
+    }
+
+    #[test]
+    fn xdg_overrides_require_existing_directories_inside_run_root() {
+        let root = unique_temp_dir("xdg-override");
+        let run_root = root.join("run");
+        let inside = run_root.join("opencode").join("data");
+        let outside = root.join("outside");
+        fs::create_dir_all(&inside).expect("inside dir");
+        fs::create_dir_all(&outside).expect("outside dir");
+        let tool_dir = if cfg!(windows) {
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+                .join("System32")
+        } else {
+            PathBuf::from("/bin")
+        };
+        let policy =
+            EnvironmentPolicy::new([tool_dir], &run_root).expect("environment policy");
+        let env = policy
+            .build_env(
+                &[(
+                    "XDG_DATA_HOME".to_owned(),
+                    inside.to_string_lossy().into_owned(),
+                )],
+                &[],
+            )
+            .expect("valid XDG override");
+        assert_eq!(
+            PathBuf::from(env.get("XDG_DATA_HOME").expect("XDG_DATA_HOME")),
+            fs::canonicalize(&inside).expect("canonical inside")
+        );
+        assert!(matches!(
+            policy.build_env(
+                &[(
+                    "XDG_DATA_HOME".to_owned(),
+                    outside.to_string_lossy().into_owned(),
+                )],
+                &[],
+            ),
+            Err(EnvPolicyError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            policy.build_env(
+                &[("XDG_STATE_HOME".to_owned(), "relative".to_owned())],
+                &[],
+            ),
+            Err(EnvPolicyError::InvalidValue { .. })
+        ));
         remove_dir(&root);
     }
 

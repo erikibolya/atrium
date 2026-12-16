@@ -38,6 +38,7 @@
 //! `ops.action_denied`.
 
 mod backup;
+mod drain;
 mod http;
 mod loop_actions;
 mod revocations;
@@ -58,6 +59,7 @@ pub fn router() -> Router<AppState> {
         .merge(run_actions::router())
         .merge(revocations::router())
         .merge(backup::router())
+        .merge(drain::router())
         .layer(axum::middleware::from_fn(
             crate::auth::request_context_middleware,
         ))

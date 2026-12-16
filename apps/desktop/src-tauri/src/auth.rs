@@ -391,6 +391,8 @@ mod tests {
         assert!(Profile::new("", "https://x.test").is_err());
         assert!(Profile::new(&"a".repeat(81), "https://x.test").is_err());
         assert!(Profile::new("Work", "file:///C:/secret").is_err());
+        assert!(Profile::new("Insecure", "http://atrium.example.test").is_err());
+        assert!(Profile::new("Loopback", "http://localhost:8080").is_ok());
         let mut tampered = profile.clone();
         tampered.server_url = "https://atrium.example.test/".to_owned();
         assert!(tampered.validate().is_err());

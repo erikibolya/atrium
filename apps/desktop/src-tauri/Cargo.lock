@@ -238,6 +238,7 @@ dependencies = [
  "keyring",
  "minisign-verify",
  "open",
+ "png",
  "reqwest",
  "serde",
  "serde_json",
@@ -253,6 +254,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

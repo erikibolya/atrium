@@ -27,6 +27,14 @@ pub const PATH_CLAIM: &str = "/api/v1/worker/commands/claim";
 pub const PATH_LEASE_HEARTBEAT: &str = "/api/v1/worker/leases";
 /// Command events endpoint prefix.
 pub const PATH_COMMANDS: &str = "/api/v1/worker/commands";
+/// Update job claim endpoint path.
+pub const PATH_UPDATE_JOBS_CLAIM: &str = "/api/v1/worker/update-jobs/claim";
+
+/// Formats the update job state report path for one job id.
+#[must_use]
+pub fn update_job_state_path(job_id: &str) -> String {
+    format!("/api/v1/worker/update-jobs/{job_id}/state")
+}
 
 /// Returns the current UTC wire timestamp truncated to milliseconds.
 ///

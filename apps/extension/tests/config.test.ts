@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   CONFIG_STORAGE_KEY,
+  ConfigError,
   DEFAULT_CONFIG,
   DEFAULT_SERVER_URL,
   FORBIDDEN_EXTENSION_SCOPES,
@@ -44,6 +45,50 @@ test("bad, non-http or credential-bearing server URLs are refused", () => {
   assert.throws(() => normalizeServerUrl("https://user:pass@atrium.test"), /credentials/i);
   assert.throws(() => normalizeServerUrl("https://atrium.test/?token=1"), /query/i);
   assert.throws(() => normalizeServerUrl("https://atrium.test/#frag"), /query/i);
+});
+
+test("plain http server URLs are limited to loopback hosts", () => {
+  assert.equal(normalizeServerUrl("http://localhost:8080/"), "http://localhost:8080");
+  assert.equal(normalizeServerUrl("http://127.0.0.1:8080"), "http://127.0.0.1:8080");
+  assert.equal(normalizeServerUrl("http://[::1]:8080/"), "http://[::1]:8080");
+  for (const raw of [
+    "http://atrium.test",
+    "http://192.168.1.20:8080",
+    "http://0.0.0.0:8080",
+    "http://127.0.0.2:8080",
+    "http://localhost.atrium.test",
+  ]) {
+    assert.throws(
+      () => normalizeServerUrl(raw),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.code === "validation_failed" &&
+        /https/i.test(error.message) &&
+        /localhost/i.test(error.message),
+      `expected ${raw} to require https`,
+    );
+  }
+  assert.equal(normalizeServerUrl("https://atrium.test"), "https://atrium.test");
+  assert.equal(normalizeServerUrl("https://192.168.1.20:8443/"), "https://192.168.1.20:8443");
+});
+
+test("stored insecure or malformed server URLs drop retained token and connection state", async () => {
+  const storage = createMemoryStorage({
+    [CONFIG_STORAGE_KEY]: {
+      server_url: "http://atrium.test",
+      token: VALID_PAT,
+      connected: true,
+      connected_at: BASE_TIME,
+      project_id: IDS.project,
+      projects: [{ id: IDS.project, name: "Atrium", role: "member" }],
+    },
+  });
+  const config = await loadConfig(storage);
+  assert.equal(config.server_url, DEFAULT_SERVER_URL);
+  assert.equal(config.token, "");
+  assert.equal(config.connected, false);
+  assert.equal(config.project_id, null);
+  assert.deepEqual(config.projects, []);
 });
 
 test("originPattern limits host permission to the configured origin", () => {
@@ -166,6 +211,10 @@ test("saveConfig validates URL and PAT and never leaks the token in display data
   await assert.rejects(
     async () => saveConfig({ server_url: "ftp://x", token: VALID_PAT, connected: false }, storage),
     /http/i,
+  );
+  await assert.rejects(
+    async () => saveConfig({ server_url: "http://atrium.test", token: VALID_PAT, connected: false }, storage),
+    /https/i,
   );
   await assert.rejects(
     async () => saveConfig({ server_url: "https://atrium.test", token: "bad", connected: false }, storage),

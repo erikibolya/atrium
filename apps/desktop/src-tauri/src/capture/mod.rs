@@ -1,19 +1,23 @@
 //! Atrium Capture desktop engine (P5-05).
 //!
-//! Windows-first capture engine seam with injectable backends for tests:
+//! Windows-first capture engine with injectable backends for tests:
 //! - `geometry`: multi-monitor / DPI / normalized-region coordinate math.
+//! - `image`: bounded BGRA/RGBA conversion, cropping and PNG encoding for native capture.
+//! - `plan`: pure snapshot -> bounded physical pixel plan resolution.
+//! - `windows` (cfg(windows)): GDI screen/region/window capture and Win32 global hotkeys.
 //! - `media`: source/snapshot/video types, validation, `CaptureBackend` / `VideoBackend` traits,
-//!   and fail-closed production placeholders (`capture_backend_unavailable` /
-//!   `video_capture_unavailable`).
-//! - `hotkey`: accelerator validation and conflict-safe registration manager (fail-closed).
+//!   and production `SystemCaptureBackend` (Windows GDI backend; fail-closed elsewhere).
+//! - `hotkey`: accelerator validation and conflict-safe registration manager (Windows backend,
+//!   fail-closed elsewhere).
 //! - `drafts`: user-scoped app-data draft store with redaction, path containment, bounded files
 //!   and persistence of offline queue state.
 //! - `upload`: authenticated multipart capture upload and intake JSON (create task / attach)
 //!   using the P6-01 keyring credential and authenticated transport.
 //! - `state` / `commands`: application state and Tauri command wrappers.
 //!
-//! Tokens never enter WebView payloads, drafts, offline exports or command errors. No raw shell
-//! commands or host configuration writes exist in this module.
+//! Video production remains fail-closed (`video_capture_unavailable`). Tokens never enter
+//! WebView payloads, drafts, offline exports or command errors. No raw shell commands or host
+//! configuration writes exist in this module.
 
 pub mod base64;
 pub mod commands;
@@ -21,11 +25,15 @@ pub mod drafts;
 pub mod error;
 pub mod geometry;
 pub mod hotkey;
+pub mod image;
 pub mod limits;
 pub mod media;
+pub mod plan;
 pub mod redaction;
 pub mod state;
 pub mod upload;
+#[cfg(windows)]
+pub mod windows;
 
 pub use error::{CaptureCommandError, CaptureResult};
 pub use state::CaptureState;

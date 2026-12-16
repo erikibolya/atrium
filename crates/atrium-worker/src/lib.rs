@@ -10,6 +10,7 @@ pub mod client;
 pub mod config;
 pub mod exec;
 pub mod executor;
+mod net;
 pub mod opencode;
 pub mod proof;
 pub mod protocol;

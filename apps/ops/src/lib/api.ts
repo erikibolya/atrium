@@ -1,5 +1,18 @@
 import type {
   AccountPreferencesView,
+  AccountView,
+  AgentTokenCreateResponse,
+  AgentTokenRevokeResponse,
+  CreateAccountRequest,
+  CreateAgentTokenRequest,
+  CreateTokenRequest,
+  DeployDrainView,
+  DrainWaitRequest,
+  StartDrainRequest,
+  InviteCreateRequest,
+  InviteCreatedResponse,
+  InviteListQuery,
+  InviteView,
   OpsAccountSessionsRevokeResponse,
   OpsActionCall,
   OpsActionOptions,
@@ -45,9 +58,21 @@ import type {
   OpsWorkersView,
   OpsWorkerDetailView,
   OpsWorkerRevokeResponse,
+  PasswordResetCreateRequest,
+  PasswordResetCreatedResponse,
+  PasswordResetListQuery,
+  PasswordResetView,
+  PatCreateResponse,
+  PatSelfRevokeResponse,
   PreferencesCache,
   PreferencesSnapshot,
+  ScheduleUpdateRequest,
+  ScheduleUpdateResponse,
   SessionView,
+  StaleBuildSnapshot,
+  UpdateAccountRequest,
+  UpdateJobListResponse,
+  UpdateJobView,
   UpdatePreferencesRequest,
   CursorPage,
 } from "./types";
@@ -411,6 +436,187 @@ export function createOpsApi(transport: OpsTransport): OpsApi {
         },
         ...(signal ? { signal } : {}),
       });
+    },
+    async createAccount(input: CreateAccountRequest) {
+      return send<AccountView>(transport, {
+        method: "POST",
+        path: "/api/v1/accounts",
+        body: { ...input },
+      });
+    },
+    async updateAccount(accountId: string, input: UpdateAccountRequest) {
+      return send<AccountView>(transport, {
+        method: "PATCH",
+        path: `/api/v1/accounts/${encodeURIComponent(accountId)}`,
+        body: { ...input },
+      });
+    },
+    async createPasswordReset(accountId: string, input: PasswordResetCreateRequest = {}) {
+      return send<PasswordResetCreatedResponse>(transport, {
+        method: "POST",
+        path: `/api/v1/accounts/${encodeURIComponent(accountId)}/password-reset`,
+        body: { ...input },
+      });
+    },
+    async listPasswordResets(
+      accountId: string,
+      query: PasswordResetListQuery = {},
+      signal?: AbortSignal,
+    ) {
+      return send<CursorPage<PasswordResetView>>(transport, {
+        method: "GET",
+        path: `/api/v1/accounts/${encodeURIComponent(accountId)}/password-resets`,
+        query: { limit: query.limit, cursor: query.cursor },
+        ...(signal ? { signal } : {}),
+      });
+    },
+    async revokePasswordReset(accountId: string, resetId: string) {
+      return send<PasswordResetView>(transport, {
+        method: "DELETE",
+        path: `/api/v1/accounts/${encodeURIComponent(accountId)}/password-resets/${encodeURIComponent(resetId)}`,
+      });
+    },
+    async listInvites(query: InviteListQuery, signal) {
+      return send<CursorPage<InviteView>>(transport, {
+        method: "GET",
+        path: "/api/v1/invites",
+        query: { limit: query.limit, cursor: query.cursor, status: query.status },
+        ...(signal ? { signal } : {}),
+      });
+    },
+    async createInvite(input: InviteCreateRequest) {
+      return send<InviteCreatedResponse>(transport, {
+        method: "POST",
+        path: "/api/v1/invites",
+        body: { ...input },
+      });
+    },
+    async revokeInvite(inviteId: string) {
+      return send<InviteView>(transport, {
+        method: "DELETE",
+        path: `/api/v1/invites/${encodeURIComponent(inviteId)}`,
+      });
+    },
+    async createPat(input: CreateTokenRequest) {
+      return send<PatCreateResponse>(transport, {
+        method: "POST",
+        path: "/api/v1/tokens",
+        body: { ...input },
+      });
+    },
+    async rotatePat(tokenId: string) {
+      return send<PatCreateResponse>(transport, {
+        method: "POST",
+        path: `/api/v1/tokens/${encodeURIComponent(tokenId)}/rotate`,
+        body: {},
+      });
+    },
+    async revokeOwnPat(tokenId: string) {
+      return send<PatSelfRevokeResponse>(transport, {
+        method: "DELETE",
+        path: `/api/v1/tokens/${encodeURIComponent(tokenId)}`,
+      });
+    },
+    async createAgentToken(input: CreateAgentTokenRequest) {
+      return send<AgentTokenCreateResponse>(transport, {
+        method: "POST",
+        path: "/api/v1/admin/agent-tokens",
+        body: { ...input },
+      });
+    },
+    async rotateAgentToken(tokenId: string) {
+      return send<AgentTokenCreateResponse>(transport, {
+        method: "POST",
+        path: `/api/v1/admin/agent-tokens/${encodeURIComponent(tokenId)}/rotate`,
+        body: {},
+      });
+    },
+    async revokeAgentTokenAdmin(tokenId: string) {
+      return send<AgentTokenRevokeResponse>(transport, {
+        method: "DELETE",
+        path: `/api/v1/admin/agent-tokens/${encodeURIComponent(tokenId)}`,
+      });
+    },
+    async listUpdateJobs(query: { limit?: number } = {}, signal) {
+      return send<UpdateJobListResponse>(transport, {
+        method: "GET",
+        path: "/api/v1/ops/updates",
+        query: { limit: query.limit },
+        ...(signal ? { signal } : {}),
+      });
+    },
+    async getUpdateJob(jobId: string, signal) {
+      return send<UpdateJobView>(transport, {
+        method: "GET",
+        path: `/api/v1/ops/updates/${encodeURIComponent(jobId)}`,
+        ...(signal ? { signal } : {}),
+      });
+    },
+    async scheduleUpdate(input: ScheduleUpdateRequest, options: OpsActionOptions = {}) {
+      return postOpsAction<ScheduleUpdateResponse>(
+        transport,
+        "/api/v1/ops/updates",
+        { ...input },
+        options,
+      );
+    },
+    async getStaleBuilds(signal) {
+      return send<StaleBuildSnapshot>(transport, {
+        method: "GET",
+        path: "/api/v1/ops/updates/stale-builds",
+        ...(signal ? { signal } : {}),
+      });
+    },
+    async refreshStaleBuilds(options: OpsActionOptions = {}) {
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+        ...(options.csrfToken ? { "X-CSRF-Token": options.csrfToken } : {}),
+      };
+      return send<StaleBuildSnapshot>(transport, {
+        method: "POST",
+        path: "/api/v1/ops/updates/stale-builds/refresh",
+        headers,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    },
+    async getDeployDrain(signal) {
+      return send<DeployDrainView>(transport, {
+        method: "GET",
+        path: "/api/v1/ops/drain",
+        ...(signal ? { signal } : {}),
+      });
+    },
+    async startDeployDrain(input: StartDrainRequest, options: OpsActionOptions = {}) {
+      return postOpsAction<DeployDrainView>(
+        transport,
+        "/api/v1/ops/drain/start",
+        { ...input },
+        options,
+      );
+    },
+    async waitDeployDrain(input: DrainWaitRequest = {}, options: OpsActionOptions = {}) {
+      return postOpsAction<DeployDrainView>(
+        transport,
+        "/api/v1/ops/drain/wait",
+        { ...input },
+        options,
+      );
+    },
+    async resumeDeployDrain(options: OpsActionOptions = {}) {
+      return postOpsAction<DeployDrainView>(
+        transport,
+        "/api/v1/ops/drain/resume",
+        {},
+        options,
+      );
+    },
+    async abortDeployDrain(options: OpsActionOptions = {}) {
+      return postOpsAction<DeployDrainView>(
+        transport,
+        "/api/v1/ops/drain/abort",
+        {},
+        options,
+      );
     },
     async getLoops(query: OpsLoopListQuery = {}, signal) {
       return send<OpsLoopListView>(transport, {

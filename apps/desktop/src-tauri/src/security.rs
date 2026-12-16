@@ -6,8 +6,9 @@
 //! value-free so secrets never leak into logs or UI error payloads.
 
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
-use url::Url;
+use url::{Host, Url};
 
 /// Maximum length accepted for server, API and external URLs.
 pub const MAX_URL_LEN: usize = 2048;
@@ -59,8 +60,18 @@ fn parse_url(raw: &str) -> Result<Url, ValidationError> {
     Url::parse(trimmed).map_err(|_| ValidationError::new("invalid_url", "URL could not be parsed."))
 }
 
-/// Validates and normalizes a server profile URL. Only `http` and `https` origins without
-/// credentials, path segments, query or fragment are accepted.
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(address)) => address == Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(address)) => address == Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+/// Validates and normalizes a server profile URL. Only `https` origins (or plain `http` for
+/// loopback development hosts `localhost`, `127.0.0.1` and `::1`) without credentials, path
+/// segments, query or fragment are accepted.
 pub fn normalize_server_url(raw: &str) -> Result<String, ValidationError> {
     let url = parse_url(raw)?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -79,6 +90,12 @@ pub fn normalize_server_url(raw: &str) -> Result<String, ValidationError> {
         return Err(ValidationError::new(
             "invalid_url",
             "Server URL must include a host.",
+        ));
+    }
+    if url.scheme() == "http" && !is_loopback_host(&url) {
+        return Err(ValidationError::new(
+            "insecure_scheme",
+            "Server URL must use https; plain http is allowed only for localhost, 127.0.0.1 or ::1.",
         ));
     }
     if url.query().is_some() || url.fragment().is_some() {
@@ -382,9 +399,50 @@ mod tests {
             "http://127.0.0.1:8080"
         );
         assert_eq!(
+            normalize_server_url("http://localhost:8080/").unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            normalize_server_url("HTTP://LOCALHOST:8080").unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            normalize_server_url("http://[::1]:8080").unwrap(),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
             normalize_server_url("https://example.test:8443").unwrap(),
             "https://example.test:8443"
         );
+    }
+
+    #[test]
+    fn rejects_plain_http_for_non_loopback_hosts() {
+        for raw in [
+            "http://atrium.example.test",
+            "http://atrium.example.test:8080",
+            "http://192.168.1.20:8080",
+            "http://0.0.0.0:8080",
+            "http://127.0.0.2:8080",
+            "http://localhost.atrium.example.test",
+            "http://[::2]:8080",
+        ] {
+            let error =
+                normalize_server_url(raw).expect_err(&format!("expected {raw:?} to be rejected"));
+            assert_eq!(error.code, "insecure_scheme");
+            assert!(error.message.contains("https"));
+            assert!(error.message.contains("localhost"));
+        }
+        for raw in [
+            "https://atrium.example.test",
+            "https://192.168.1.20:8443",
+            "https://[::2]:8443",
+        ] {
+            assert!(
+                normalize_server_url(raw).is_ok(),
+                "expected {raw:?} to be accepted"
+            );
+        }
     }
 
     #[test]
@@ -394,6 +452,7 @@ mod tests {
             "file:///C:/Windows/win.ini",
             "javascript:alert(1)",
             "ftp://example.test",
+            "http://atrium.example.test",
             "https://user:pass@example.test",
             "https://example.test/api",
             "https://example.test/?token=abc",

@@ -109,7 +109,7 @@ pub(crate) async fn load_project_access(
     let row = sqlx::query(
         "SELECT p.status, m.role FROM projects p \
          LEFT JOIN project_memberships m ON m.project_id = p.id AND m.account_id = $2 \
-         WHERE p.id = $1",
+         WHERE p.id = $1 AND p.deleted_at IS NULL",
     )
     .bind(project_id)
     .bind(account_id)
@@ -135,11 +135,12 @@ pub(crate) async fn lock_project_access(
     project_id: Uuid,
     account_id: Uuid,
 ) -> ApiResult<Option<(ProjectStatus, Option<ProjectRole>)>> {
-    let row = sqlx::query("SELECT status FROM projects WHERE id = $1 FOR UPDATE")
-        .bind(project_id)
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(|error| crate::api::http::database_error(&error))?;
+    let row =
+        sqlx::query("SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL FOR UPDATE")
+            .bind(project_id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(|error| crate::api::http::database_error(&error))?;
     let Some(row) = row else {
         return Ok(None);
     };

@@ -817,12 +817,13 @@ impl ArtifactService {
             .begin()
             .await
             .map_err(|error| database_error(&error))?;
-        let project_exists: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 FOR UPDATE")
-                .bind(project_id)
-                .fetch_optional(tx.as_mut())
-                .await
-                .map_err(|error| database_error(&error))?;
+        let project_exists: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(project_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
         if project_exists.is_none() {
             return Err(ApiError::not_found());
         }
@@ -989,12 +990,13 @@ async fn lock_project_status(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
 ) -> ApiResult<String> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 FOR UPDATE")
-            .bind(project_id)
-            .fetch_optional(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(project_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
     match status {
         Some(status) if status == "active" || status == "archived" => Ok(status),
         Some(_) => Err(internal_error(
@@ -1012,11 +1014,12 @@ async fn validate_links_in_tx(
     run_id: Option<Uuid>,
 ) -> ApiResult<Option<Uuid>> {
     if let Some(task_id) = task_id {
-        let found: Option<Uuid> = sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1")
-            .bind(task_id)
-            .fetch_optional(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
+        let found: Option<Uuid> =
+            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
+                .bind(task_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|error| database_error(&error))?;
         if found != Some(project_id) {
             return Err(ApiError::not_found());
         }
@@ -1025,7 +1028,7 @@ async fn validate_links_in_tx(
     if let Some(run_id) = run_id {
         let run_row = sqlx::query(
             "SELECT t.project_id, r.task_id FROM runs r JOIN tasks t ON t.id = r.task_id \
-             WHERE r.id = $1",
+             WHERE r.id = $1 AND t.deleted_at IS NULL",
         )
         .bind(run_id)
         .fetch_optional(tx.as_mut())

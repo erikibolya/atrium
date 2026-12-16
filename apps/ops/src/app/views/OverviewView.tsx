@@ -18,9 +18,11 @@ import {
   StateBadge,
   statusLabel,
 } from "../components";
+import { MaintenancePanel } from "./MaintenancePanel";
 
 export function OverviewView({
   api,
+  permissions,
   refreshKey,
   onAuthError,
   onNavigate,
@@ -44,6 +46,12 @@ export function OverviewView({
           </span>
         ) : null}
       </div>
+      <MaintenancePanel
+        api={api}
+        permissions={permissions}
+        refreshKey={refreshKey}
+        onAuthError={onAuthError}
+      />
       <ErrorOrLoading
         loading={query.loading}
         error={query.error}

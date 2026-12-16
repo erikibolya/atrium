@@ -380,9 +380,12 @@ retrievable later.
 `worker.env.example` shows the deployment contract env keys consumed by the P2-02 worker config
 loader (keep `worker.env.example`, `smoke.sh`, and this runbook synchronized):
 
-- Server URL (default loopback `http://127.0.0.1:8080`), worker name, token file path (0600),
-  data/repo/worktree/tmp roots, toolchain PATH allowlist, OpenCode binary/config dir, capacity,
-  poll/heartbeat/lease hints, `RUST_LOG`.
+- Server URL (`https://` for Holly or loopback `http://127.0.0.1:8080` for local dev; public
+  roots verified with the compiled-in Mozilla CA store), worker name, token file path (0600),
+  data/repo/worktree/tmp roots, toolchain PATH allowlist, OpenCode binary/config dir, accepted
+  OpenCode versions (`ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS`, default `2,0.15`), optional
+  allowlisted secret env names (`ATRIUM_WORKER_OPENCODE_SECRET_ENV`), capacity, poll/heartbeat/lease
+  hints, update env keys (`ATRIUM_WORKER_UPDATE_*`), `RUST_LOG`.
 - The worker persists a stable local `worker_key` under `data/`; re-registration with the same
   token+`worker_key` is idempotent and returns the same `worker_id`.
 - Project repository mapping: project `repository_url` (for local smoke, a `file:///...` git repo
@@ -391,10 +394,21 @@ loader (keep `worker.env.example`, `smoke.sh`, and this runbook synchronized):
   created under `ATRIUM_WORKER_WORKTREE_ROOT` (e.g. `worktrees/{project}/task-{task}/run-{run}`),
   never in the server checkout or a shared tree. Offline/local repositories are the P2 default;
   missing base branch/repo is a typed infrastructure failure, not a task attempt.
-- `ATRIUM_WORKER_OPENCODE_BIN`/`CONFIG_DIR`: owner-provided binary and auth directory. The P2-05
-  adapter detects OpenCode version/health, runs it with isolated run-scoped config/data dirs and
-  minimal env, and reports mismatches/offline as infrastructure failures. OpenCode is spawned per
-  run; there is deliberately no persistent `atrium-opencode.service` unit.
+- `ATRIUM_WORKER_OPENCODE_BIN`/`CONFIG_DIR`: owner-provided binary and auth directory. The
+  adapter detects OpenCode version/health (v2.5 API `/api/info`, `/api/session`, `/api/event` and
+  legacy fallbacks), spawns OpenCode per run with isolated run-scoped XDG config/data/cache/state
+  dirs and minimal env, injects a random per-process `OPENCODE_SERVER_PASSWORD` for v2 Basic auth
+  and privately copies owner config/auth/DB files (mode 0600; `service.json`, logs, repos and
+  symlinks excluded). Provider API keys can be forwarded only by name through
+  `ATRIUM_WORKER_OPENCODE_SECRET_ENV` (values stay in the owner-managed service environment,
+  never in `worker.env`). Mismatches/offline are reported as infrastructure failures. OpenCode is
+  spawned per run; there is deliberately no persistent `atrium-opencode.service` unit. The
+  deterministic fake runtime (`ATRIUM_WORKER_RUNTIME=fake`) advertises `opencode.version=fake`
+  and is for CI/smoke only, never real OpenCode evidence.
+- Worker update-job polling (`/api/v1/worker/update-jobs/claim` + `/{job_id}/state`) and
+  `worker.update` command routing are wired through the P3-09 update module. Production signature
+  verification and artifact fetch still fail closed until a real release verifier/fetcher is
+  injected (see `P3-09-UPDATES.md`); a failed verification is reported as job state `failed`.
 
 ### 5.2 Registration/heartbeat/claim (P2-02 protocol)
 

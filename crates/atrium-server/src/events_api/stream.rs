@@ -36,8 +36,12 @@ pub(crate) struct EventScope {
     pub run_id: Option<Uuid>,
     /// Exact event type filter.
     pub event_type: Option<String>,
-    /// `None` means unrestricted (global admin session); `Some(ids)` restricts to those projects.
-    pub visible_project_ids: Option<Vec<Uuid>>,
+    /// Visible non-deleted project ids for an unfiltered (non-project-scoped) stream. Membership,
+    /// PAT allowlists and soft-deleted project exclusion are already applied.
+    pub visible_project_ids: Vec<Uuid>,
+    /// The caller's own account stream id (`account:<account_id>`) included on unfiltered streams.
+    /// Other accounts' account-stream events are never delivered.
+    pub account_stream_id: Option<String>,
 }
 
 fn append_scope_filters(builder: &mut QueryBuilder<Postgres>, scope: &EventScope) {
@@ -57,6 +61,19 @@ fn append_scope_filters(builder: &mut QueryBuilder<Postgres>, scope: &EventScope
     }
 }
 
+fn push_unfiltered_visibility(builder: &mut QueryBuilder<Postgres>, scope: &EventScope) {
+    builder.push(" (project_id = ANY(");
+    builder.push_bind(scope.visible_project_ids.clone());
+    builder.push(")");
+    if let Some(stream_id) = scope.account_stream_id.as_deref() {
+        builder
+            .push(" OR (stream_id = ")
+            .push_bind(stream_id.to_owned())
+            .push(" AND project_id IS NULL)");
+    }
+    builder.push(")");
+}
+
 /// Fetches persisted events after `after_seq` in ascending `seq` order for the scope.
 pub(crate) async fn fetch_events(
     state: &AppState,
@@ -64,71 +81,49 @@ pub(crate) async fn fetch_events(
     after_seq: u64,
     limit: u32,
 ) -> ApiResult<Vec<EventRecord>> {
-    let multi_project = scope.project_id.is_none()
-        && scope
-            .visible_project_ids
-            .as_ref()
-            .is_some_and(|ids| !ids.is_empty());
-    if multi_project {
-        let ids = scope.visible_project_ids.clone().unwrap_or_default();
-        let mut builder = QueryBuilder::<Postgres>::new("SELECT ");
-        builder.push(EVENT_COLUMNS);
-        builder.push(" FROM events WHERE project_id = ANY(");
-        builder.push_bind(ids);
-        builder.push(") AND seq > ");
-        builder.push_bind(i64::try_from(after_seq).map_err(|_| ApiError::internal_error())?);
-        append_scope_filters(&mut builder, scope);
-        builder
-            .push(" ORDER BY seq ASC LIMIT ")
-            .push_bind(i64::from(limit));
-        let rows = builder
-            .build()
-            .fetch_all(state.pool())
+    if let Some(project_id) = scope.project_id {
+        let service = QueueService::new(state.pool().clone());
+        let events = service
+            .fetch_events(&EventQuery {
+                project_id: Some(project_id),
+                task_id: scope.task_id,
+                run_id: scope.run_id,
+                worker_id: None,
+                event_type: scope.event_type.clone(),
+                after_seq: Some(after_seq),
+                limit: Some(limit),
+            })
             .await
-            .map_err(|error| database_error(&error))?;
-        let mut events = Vec::with_capacity(rows.len());
-        for row in &rows {
-            events.push(map_event_row(row).map_err(map_queue_error)?);
-        }
+            .map_err(map_queue_error)?;
         return Ok(events);
     }
-    if scope.project_id.is_none()
-        && scope
-            .visible_project_ids
-            .as_ref()
-            .is_some_and(Vec::is_empty)
-    {
-        return Ok(Vec::new());
-    }
-    let service = QueueService::new(state.pool().clone());
-    let events = service
-        .fetch_events(&EventQuery {
-            project_id: scope.project_id,
-            task_id: scope.task_id,
-            run_id: scope.run_id,
-            worker_id: None,
-            event_type: scope.event_type.clone(),
-            after_seq: Some(after_seq),
-            limit: Some(limit),
-        })
+    let mut builder = QueryBuilder::<Postgres>::new("SELECT ");
+    builder.push(EVENT_COLUMNS);
+    builder.push(" FROM events WHERE seq > ");
+    builder.push_bind(i64::try_from(after_seq).map_err(|_| ApiError::internal_error())?);
+    builder.push(" AND ");
+    push_unfiltered_visibility(&mut builder, scope);
+    append_scope_filters(&mut builder, scope);
+    builder
+        .push(" ORDER BY seq ASC LIMIT ")
+        .push_bind(i64::from(limit));
+    let rows = builder
+        .build()
+        .fetch_all(state.pool())
         .await
-        .map_err(map_queue_error)?;
+        .map_err(|error| database_error(&error))?;
+    let mut events = Vec::with_capacity(rows.len());
+    for row in &rows {
+        events.push(map_event_row(row).map_err(map_queue_error)?);
+    }
     Ok(events)
 }
 
 /// Returns the current head `seq` for the scope, or `None` when no event matches.
 pub(crate) async fn fetch_head(state: &AppState, scope: &EventScope) -> ApiResult<Option<u64>> {
-    let multi_project = scope.project_id.is_none()
-        && scope
-            .visible_project_ids
-            .as_ref()
-            .is_some_and(|ids| !ids.is_empty());
-    if multi_project {
-        let ids = scope.visible_project_ids.clone().unwrap_or_default();
-        let mut builder =
-            QueryBuilder::<Postgres>::new("SELECT MAX(seq) FROM events WHERE project_id = ANY(");
-        builder.push_bind(ids);
-        builder.push(")");
+    if scope.project_id.is_none() {
+        let mut builder = QueryBuilder::<Postgres>::new("SELECT MAX(seq) FROM events WHERE ");
+        push_unfiltered_visibility(&mut builder, scope);
         append_scope_filters(&mut builder, scope);
         let max: Option<i64> = builder
             .build_query_scalar()
@@ -138,14 +133,6 @@ pub(crate) async fn fetch_head(state: &AppState, scope: &EventScope) -> ApiResul
         return max
             .map(|value| u64::try_from(value).map_err(|_| ApiError::internal_error()))
             .transpose();
-    }
-    if scope.project_id.is_none()
-        && scope
-            .visible_project_ids
-            .as_ref()
-            .is_some_and(Vec::is_empty)
-    {
-        return Ok(None);
     }
     let service = QueueService::new(state.pool().clone());
     let max = service
@@ -206,11 +193,15 @@ pub(crate) fn envelope_from_record(
     })
 }
 
-/// Computes accessible project ids for an unfiltered stream.
+/// Computes accessible non-deleted project ids for an unfiltered stream.
+///
+/// Global admins receive every visible (non-deleted) project; members receive their membership
+/// projects; PATs are additionally restricted by their project allowlist. Account-stream events
+/// are never part of this list; callers include only the caller's own account stream separately.
 pub(crate) async fn accessible_project_ids(
     state: &AppState,
     principal: &Principal,
-) -> ApiResult<Option<Vec<Uuid>>> {
+) -> ApiResult<Vec<Uuid>> {
     let account = principal.account().ok_or_else(|| {
         ApiError::new(
             crate::error::ErrorCode::InsufficientScope,
@@ -230,17 +221,37 @@ pub(crate) async fn accessible_project_ids(
         None
     };
     if global_admin && allowlist.is_none() {
-        return Ok(None);
+        let mut visible: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM projects WHERE deleted_at IS NULL")
+                .fetch_all(state.pool())
+                .await
+                .map_err(|error| database_error(&error))?;
+        visible.sort_unstable();
+        visible.dedup();
+        return Ok(visible);
     }
-    let memberships: Vec<Uuid> =
-        sqlx::query_scalar("SELECT project_id FROM project_memberships WHERE account_id = $1")
-            .bind(account.id)
+    let memberships: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT pm.project_id FROM project_memberships pm \
+         JOIN projects p ON p.id = pm.project_id \
+         WHERE pm.account_id = $1 AND p.deleted_at IS NULL",
+    )
+    .bind(account.id)
+    .fetch_all(state.pool())
+    .await
+    .map_err(|error| database_error(&error))?;
+    if let Some(allowlist) = allowlist {
+        if global_admin {
+            let allowlisted: Vec<Uuid> = allowlist.into_iter().collect();
+            let mut visible: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM projects WHERE id = ANY($1) AND deleted_at IS NULL",
+            )
+            .bind(&allowlisted)
             .fetch_all(state.pool())
             .await
             .map_err(|error| database_error(&error))?;
-    if let Some(allowlist) = allowlist {
-        if global_admin {
-            return Ok(Some(allowlist.into_iter().collect()));
+            visible.sort_unstable();
+            visible.dedup();
+            return Ok(visible);
         }
         let mut visible = memberships
             .into_iter()
@@ -248,12 +259,12 @@ pub(crate) async fn accessible_project_ids(
             .collect::<Vec<_>>();
         visible.sort_unstable();
         visible.dedup();
-        return Ok(Some(visible));
+        return Ok(visible);
     }
     let mut visible = memberships;
     visible.sort_unstable();
     visible.dedup();
-    Ok(Some(visible))
+    Ok(visible)
 }
 
 /// Re-checks session/PAT validity (and explicit project membership) while a stream is open.
@@ -307,18 +318,26 @@ pub(crate) async fn stream_access_still_valid(
     let Some(account) = principal.account() else {
         return false;
     };
-    if crate::authz::AccessPolicy::is_global_admin(account.global_role) {
-        return true;
-    }
-    let member: Result<bool, sqlx::Error> = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM project_memberships \
-         WHERE project_id = $1 AND account_id = $2)",
-    )
-    .bind(project_id)
-    .bind(account.id)
-    .fetch_one(state.pool())
-    .await;
-    matches!(member, Ok(true))
+    let exists_result: Result<bool, sqlx::Error> =
+        if crate::authz::AccessPolicy::is_global_admin(account.global_role) {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1 AND deleted_at IS NULL)",
+            )
+            .bind(project_id)
+            .fetch_one(state.pool())
+            .await
+        } else {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM project_memberships m \
+                 JOIN projects p ON p.id = m.project_id \
+                 WHERE m.project_id = $1 AND m.account_id = $2 AND p.deleted_at IS NULL)",
+            )
+            .bind(project_id)
+            .bind(account.id)
+            .fetch_one(state.pool())
+            .await
+        };
+    matches!(exists_result, Ok(true))
 }
 
 /// Fetches one channel capacity constant used by the SSE stream.

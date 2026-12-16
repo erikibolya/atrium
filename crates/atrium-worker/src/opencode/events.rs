@@ -204,9 +204,111 @@ pub(crate) fn map_event(
                 _ => {}
             }
         }
-        "session.idle" => {
+        "session.idle" | "session.execution.succeeded" => {
             event.kind = OpenCodeEventKind::Idle;
             terminal = Some(TerminalSignal::Idle);
+        }
+        "session.execution.failed" => {
+            event.kind = OpenCodeEventKind::Error;
+            let (code, message) = error_details(properties, redactor, max_text_bytes);
+            let code = code.or_else(|| Some("session_execution_failed".to_owned()));
+            let message = if message == "OpenCode session reported an error" {
+                "OpenCode session execution failed".to_owned()
+            } else {
+                message
+            };
+            event.error_code.clone_from(&code);
+            event.text = Some(message.clone());
+            terminal = Some(TerminalSignal::Error { code, message });
+        }
+        "session.execution.interrupted" => {
+            event.kind = OpenCodeEventKind::Error;
+            let code = Some("session_execution_interrupted".to_owned());
+            let message = "OpenCode session execution was interrupted".to_owned();
+            event.error_code.clone_from(&code);
+            event.text = Some(message.clone());
+            terminal = Some(TerminalSignal::Error { code, message });
+        }
+        "session.text.started" | "session.text.delta" | "session.text.ended" => {
+            event.kind = OpenCodeEventKind::Text;
+            let message_id = properties_object.and_then(|object| {
+                read_string(object, &["assistantMessageID", "messageID", "messageId"])
+            });
+            assign_message_id(&mut event, message_id, redactor, &mut truncated);
+            let text = properties_object.and_then(|object| {
+                read_string(object, &["delta", "text"]).or_else(|| {
+                    object
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .and_then(|parts| {
+                            parts.iter().find_map(|part| {
+                                (part.get("type").and_then(Value::as_str) == Some("text"))
+                                    .then(|| part.get("text").and_then(Value::as_str))
+                                    .flatten()
+                                    .map(str::to_owned)
+                            })
+                        })
+                })
+            });
+            assign_text(&mut event, text.as_deref(), redactor, max_text_bytes, &mut truncated);
+        }
+        "session.reasoning.started"
+        | "session.reasoning.delta"
+        | "session.reasoning.ended" => {
+            event.kind = OpenCodeEventKind::Reasoning;
+            let message_id = properties_object.and_then(|object| {
+                read_string(object, &["assistantMessageID", "messageID", "messageId"])
+            });
+            assign_message_id(&mut event, message_id, redactor, &mut truncated);
+            let text = properties_object
+                .and_then(|object| read_string(object, &["delta", "text"]));
+            assign_text(&mut event, text.as_deref(), redactor, max_text_bytes, &mut truncated);
+        }
+        "session.tool.called"
+        | "session.tool.durable"
+        | "session.tool.progress"
+        | "session.tool.success"
+        | "session.tool.failed" => {
+            event.kind = OpenCodeEventKind::Tool;
+            let message_id = properties_object.and_then(|object| {
+                read_string(object, &["assistantMessageID", "messageID", "messageId"])
+            });
+            assign_message_id(&mut event, message_id, redactor, &mut truncated);
+            if let Some(object) = properties_object {
+                if let Some(name) = read_string(object, &["tool", "name", "toolName"]) {
+                    let (name, was_truncated) = bound(redactor, &name, 128);
+                    truncated |= was_truncated;
+                    event.tool_name = Some(name);
+                }
+                if let Some(status) = read_string(object, &["status", "state"]) {
+                    let (status, was_truncated) = bound(redactor, &status, 64);
+                    truncated |= was_truncated;
+                    event.tool_status = Some(status);
+                } else {
+                    event.tool_status = Some(
+                        match raw_type {
+                            "session.tool.called" => "called",
+                            "session.tool.durable" | "session.tool.progress" => "running",
+                            "session.tool.success" => "completed",
+                            "session.tool.failed" => "error",
+                            _ => "unknown",
+                        }
+                        .to_owned(),
+                    );
+                }
+                let output = read_string(object, &["output", "result", "error", "delta"]);
+                assign_text(&mut event, output.as_deref(), redactor, max_text_bytes, &mut truncated);
+            }
+        }
+        "session.step.ended" | "session.usage.updated" => {
+            if let Some((input, output, cost)) = read_usage(properties)
+                .or_else(|| properties_object.and_then(read_usage_map))
+            {
+                event.kind = OpenCodeEventKind::Usage;
+                event.input_tokens = input;
+                event.output_tokens = output;
+                event.cost_micros = cost;
+            }
         }
         "session.error" | "error" => {
             event.kind = OpenCodeEventKind::Error;
@@ -572,6 +674,50 @@ mod tests {
         assert_eq!(mapped.event.input_tokens, Some(10));
         assert_eq!(mapped.event.output_tokens, Some(5));
         assert_eq!(mapped.event.cost_micros, Some(250_000));
+    }
+
+    #[test]
+    fn maps_v2_text_tool_usage_and_execution_events() {
+        let redactor = redactor();
+        let text = r#"{"id":"evt_1","type":"session.text.delta","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","ordinal":0,"delta":"hello TEST_KnownSecret"}}"#;
+        let mapped = map_event(None, text, Some("ses_1"), &redactor, 2048).expect("text");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Text);
+        assert_eq!(mapped.event.message_id.as_deref(), Some("msg_1"));
+        assert!(mapped.event.text.expect("text").contains("hello"));
+        assert!(mapped.terminal.is_none());
+
+        let reasoning = r#"{"type":"session.reasoning.delta","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","delta":"thinking"}}"#;
+        let mapped = map_event(None, reasoning, Some("ses_1"), &redactor, 2048).expect("reasoning");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Reasoning);
+        assert_eq!(mapped.event.text.as_deref(), Some("thinking"));
+
+        let tool = r#"{"type":"session.tool.success","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","tool":"bash","output":"ok"}}"#;
+        let mapped = map_event(None, tool, Some("ses_1"), &redactor, 2048).expect("tool");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Tool);
+        assert_eq!(mapped.event.tool_name.as_deref(), Some("bash"));
+        assert_eq!(mapped.event.tool_status.as_deref(), Some("completed"));
+        assert_eq!(mapped.event.text.as_deref(), Some("ok"));
+
+        let usage = r#"{"type":"session.usage.updated","data":{"sessionID":"ses_1","cost":0,"tokens":{"input":253,"output":12,"reasoning":17,"cache":{"read":3584,"write":0}}}}"#;
+        let mapped = map_event(None, usage, Some("ses_1"), &redactor, 2048).expect("usage");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.input_tokens, Some(253));
+        assert_eq!(mapped.event.output_tokens, Some(12));
+
+        let succeeded = r#"{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}"#;
+        let mapped = map_event(None, succeeded, Some("ses_1"), &redactor, 2048)
+            .expect("execution succeeded");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Idle);
+        assert_eq!(mapped.terminal, Some(TerminalSignal::Idle));
+
+        let failed = r#"{"type":"session.execution.failed","data":{"sessionID":"ses_1","error":{"type":"ProviderError","message":"bad TEST_KnownSecret"}}}"#;
+        let mapped = map_event(None, failed, Some("ses_1"), &redactor, 2048).expect("failed");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Error);
+        assert!(matches!(mapped.terminal, Some(TerminalSignal::Error { .. })));
+        assert!(!serde_json::to_string(&mapped.event).expect("json").contains("TEST_KnownSecret"));
+
+        let other = r#"{"type":"session.execution.succeeded","data":{"sessionID":"ses_2"}}"#;
+        assert!(map_event(None, other, Some("ses_1"), &redactor, 2048).is_none());
     }
 
     #[test]

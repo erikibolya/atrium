@@ -1,10 +1,12 @@
-//! Persisted-event SSE stream (`GET /api/v1/events` and the project alias
+//! Persisted-event SSE stream (`GET /api/v1/events`, `GET /api/v1/me/events` and the project alias
 //! `GET /api/v1/projects/{project_id}/events`).
 //!
 //! Authentication accepts session cookies or PATs with `events:read`; agent tokens are rejected by
 //! the shared token policy middleware and again here. Project visibility/membership and PAT
-//! allowlists are enforced before reading any event; unfiltered streams are restricted to the
-//! principal's visible projects. Replay uses `Last-Event-ID` (or the documented
+//! allowlists are enforced before reading any event; unfiltered/account streams are restricted to
+//! the principal's visible non-deleted projects plus only the caller's own `account:<id>` stream
+//! (never other accounts' account events, including for global admins); project-scoped streams
+//! deliver only that project's events. Replay uses `Last-Event-ID` (or the documented
 //! `?last_event_id=`/`?after_seq=` fallback) with `seq > last` ordering, then live tailing with no
 //! duplicates or gaps. Each frame is `id: <seq>\nevent: <type>\ndata: <envelope JSON>\n\n` with
 //! `retry: 3000` on connect and `: keepalive` comments. Session/token revocation and explicit
@@ -115,6 +117,7 @@ fn env_duration(name: &str) -> Option<Duration> {
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/events", get(stream_events))
+        .route("/api/v1/me/events", get(stream_events))
         .route(
             "/api/v1/projects/{project_id}/events",
             get(stream_project_events),
@@ -346,9 +349,14 @@ async fn resolve_scope(
         return Err(insufficient_scope_error("Token lacks the required scope."));
     }
     let visible_project_ids = if resolved_project.is_some() {
-        None
+        Vec::new()
     } else {
         accessible_project_ids(state, principal).await?
+    };
+    let account_stream_id = if resolved_project.is_some() {
+        None
+    } else {
+        Some(format!("account:{}", actor.account_id))
     };
     Ok(EventScope {
         project_id: resolved_project,
@@ -356,6 +364,7 @@ async fn resolve_scope(
         run_id,
         event_type,
         visible_project_ids,
+        account_stream_id,
     })
 }
 

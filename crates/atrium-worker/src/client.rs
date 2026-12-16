@@ -12,7 +12,11 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use atrium_contracts::common::HEADER_ATRIUM_PROTOCOL;
-use atrium_contracts::ids::{CommandId, LeaseId};
+use atrium_contracts::ids::{CommandId, LeaseId, WorkerId};
+use atrium_contracts::updates::{
+    WorkerUpdateClaimRequest, WorkerUpdateJobDispatch, WorkerUpdateJobResponse,
+    WorkerUpdateStateReport, WorkerUpdateStateResponse,
+};
 use atrium_contracts::worker::{
     ClaimRequest, ClaimResponse, CommandResultRequest, CommandResultResponse, HeartbeatRequest,
     HeartbeatResponse, LeaseExtendRequest, LeaseExtendResponse, RegisterRequest, RegisterResponse,
@@ -22,13 +26,13 @@ use atrium_core::redaction::RedactionConfig;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use url::Url;
 
 use crate::config::{SecretToken, WorkerConfig, worker_version};
+use crate::net::{self, BoxedIo, ConnectError};
 use crate::protocol::{
-    PATH_CLAIM, PATH_HEARTBEAT, PATH_REGISTER, command_events_path, command_result_path,
-    lease_heartbeat_path,
+    PATH_CLAIM, PATH_HEARTBEAT, PATH_REGISTER, PATH_UPDATE_JOBS_CLAIM, command_events_path,
+    command_result_path, lease_heartbeat_path, update_job_state_path,
 };
 
 /// Default TCP connect timeout for worker protocol requests.
@@ -160,33 +164,42 @@ impl ClientError {
     }
 }
 
-/// Parsed loopback/local server endpoint.
+/// Parsed loopback/local or HTTPS server endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerEndpoint {
     host: String,
     port: u16,
+    tls: bool,
     base_path: String,
     url: String,
 }
 
 impl ServerEndpoint {
-    /// Parses an `http://host[:port][/base]` server URL.
+    /// Parses an `http://` or `https://host[:port][/base]` server URL.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::InvalidServerUrl`] for malformed URLs, credentials, query/fragment
-    /// or non-http schemes.
+    /// or schemes other than `http`/`https`.
     pub fn parse(raw: &str) -> Result<Self, ClientError> {
         let parsed = Url::parse(raw)
             .map_err(|_| ClientError::InvalidServerUrl("malformed URL".to_owned()))?;
-        if parsed.scheme() != "http" {
-            return Err(ClientError::InvalidServerUrl(
-                "only http:// loopback transport is supported".to_owned(),
-            ));
-        }
+        let tls = match parsed.scheme() {
+            "http" => false,
+            "https" => true,
+            _ => {
+                return Err(ClientError::InvalidServerUrl(
+                    "only http:// and https:// server URLs are supported".to_owned(),
+                ));
+            }
+        };
         let Some(host) = parsed.host_str() else {
             return Err(ClientError::InvalidServerUrl("missing host".to_owned()));
         };
+        let host = host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host);
         if !parsed.username().is_empty()
             || parsed.password().is_some()
             || parsed.query().is_some()
@@ -196,7 +209,9 @@ impl ServerEndpoint {
                 "credentials, query and fragment are not allowed".to_owned(),
             ));
         }
-        let port = parsed.port().unwrap_or(80);
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if tls { 443 } else { 80 });
         let base_path = parsed.path().trim_end_matches('/').to_owned();
         if !base_path.is_empty()
             && (!base_path.starts_with('/')
@@ -211,6 +226,7 @@ impl ServerEndpoint {
         Ok(Self {
             host: host.to_owned(),
             port,
+            tls,
             base_path,
             url: raw.trim_end_matches('/').to_owned(),
         })
@@ -222,13 +238,30 @@ impl ServerEndpoint {
         &self.url
     }
 
+    /// True when the endpoint uses TLS (`https://`).
+    #[must_use]
+    pub const fn uses_tls(&self) -> bool {
+        self.tls
+    }
+
+    /// Resolved host/port/TLS transport hint for other worker uploaders.
+    #[must_use]
+    pub fn transport(&self) -> (&str, u16, bool) {
+        (&self.host, self.port, self.tls)
+    }
+
     fn host_header(&self) -> String {
         let host = if self.host.contains(':') && !self.host.starts_with('[') {
             format!("[{}]", self.host)
         } else {
             self.host.clone()
         };
-        format!("{host}:{}", self.port)
+        let default_port = if self.tls { 443 } else { 80 };
+        if self.port == default_port {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
     }
 
     fn target(&self, path: &str) -> String {
@@ -410,6 +443,57 @@ impl WorkerClient {
         post_json(self, "command_result", &path, request).await
     }
 
+    /// Claims or re-delivers the active signed update job for this worker
+    /// (`POST /api/v1/worker/update-jobs/claim`), or returns `None` on `204 No Content`.
+    ///
+    /// # Errors
+    ///
+    /// Returns typed [`ClientError`] for transport, auth/scope, protocol or API failures.
+    pub async fn claim_update_job(
+        &self,
+        worker_id: WorkerId,
+    ) -> Result<Option<WorkerUpdateJobDispatch>, ClientError> {
+        let request = WorkerUpdateClaimRequest { worker_id };
+        let body = serde_json::to_vec(&request).map_err(|_| ClientError::Encode)?;
+        let response = self
+            .send_raw("POST", PATH_UPDATE_JOBS_CLAIM, Some(&body))
+            .await?;
+        if response.status == 204 {
+            return Ok(None);
+        }
+        if (200..300).contains(&response.status) {
+            let parsed = serde_json::from_slice::<WorkerUpdateJobResponse>(&response.body)
+                .map_err(|_| ClientError::Decode)?;
+            return Ok(Some(parsed.job));
+        }
+        Err(map_api_error(&response, "update_job_claim"))
+    }
+
+    /// Reports an idempotent typed update job lifecycle state
+    /// (`POST /api/v1/worker/update-jobs/{job_id}/state`).
+    ///
+    /// # Errors
+    ///
+    /// Returns typed [`ClientError`] for transport, auth/scope, conflict or API failures.
+    pub async fn report_update_state(
+        &self,
+        job_id: &str,
+        report: &WorkerUpdateStateReport,
+    ) -> Result<WorkerUpdateStateResponse, ClientError> {
+        if job_id.is_empty()
+            || job_id.len() > 64
+            || !job_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return Err(ClientError::InvalidServerUrl(
+                "invalid update job id".to_owned(),
+            ));
+        }
+        let path = update_job_state_path(job_id);
+        post_json(self, "update_job_state", &path, report).await
+    }
+
     async fn send_raw(
         &self,
         method: &str,
@@ -423,20 +507,27 @@ impl WorkerClient {
                 message: "invalid request target".to_owned(),
             });
         }
-        let stream = tokio::time::timeout(
+        let stream = net::connect(
+            &self.endpoint.host,
+            self.endpoint.port,
+            self.endpoint.tls,
             self.connect_timeout,
-            TcpStream::connect((self.endpoint.host.as_str(), self.endpoint.port)),
         )
         .await
-        .map_err(|_| ClientError::Transport {
-            operation: "connect",
-            message: "connection timed out".to_owned(),
-        })?
-        .map_err(|_| ClientError::Transport {
-            operation: "connect",
-            message: "could not connect to server".to_owned(),
+        .map_err(|error| match error {
+            ConnectError::Timeout => ClientError::Transport {
+                operation: "connect",
+                message: "connection timed out".to_owned(),
+            },
+            ConnectError::Tls | ConnectError::InvalidHost => ClientError::Transport {
+                operation: "connect",
+                message: "TLS connection to server failed".to_owned(),
+            },
+            ConnectError::Connect => ClientError::Transport {
+                operation: "connect",
+                message: "could not connect to server".to_owned(),
+            },
         })?;
-        let _ = stream.set_nodelay(true);
         let mut head = String::new();
         let _ = write!(head, "{method} {target} HTTP/1.1\r\n");
         let _ = write!(head, "Host: {}\r\n", self.endpoint.host_header());
@@ -491,7 +582,7 @@ impl WorkerClient {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn read_response(&self, stream: TcpStream) -> Result<RawResponse, ClientError> {
+    async fn read_response(&self, stream: BoxedIo) -> Result<RawResponse, ClientError> {
         let mut reader = BufReader::new(stream);
         let mut header_bytes = 0usize;
         let (status, headers) = loop {
@@ -615,7 +706,7 @@ impl WorkerClient {
 
     async fn read_chunked_body(
         &self,
-        reader: &mut BufReader<TcpStream>,
+        reader: &mut BufReader<BoxedIo>,
     ) -> Result<Vec<u8>, ClientError> {
         let mut body = Vec::new();
         loop {
@@ -745,6 +836,59 @@ where
         serde_json::from_slice::<T>(&response.body).map_err(|_| ClientError::Decode)
     } else {
         Err(map_api_error(&response, operation))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_endpoint_validates_http_https_and_base_paths() {
+        let plain = ServerEndpoint::parse("http://127.0.0.1:8080").expect("plain");
+        assert!(!plain.uses_tls());
+        assert_eq!(plain.transport(), ("127.0.0.1", 8080, false));
+        assert_eq!(plain.url(), "http://127.0.0.1:8080");
+
+        let https = ServerEndpoint::parse("https://atrium.example.test").expect("https");
+        assert!(https.uses_tls());
+        assert_eq!(https.transport(), ("atrium.example.test", 443, true));
+        assert_eq!(https.host_header(), "atrium.example.test");
+
+        let https_port = ServerEndpoint::parse("https://atrium.example.test:8443/base/")
+            .expect("https with port/base");
+        assert_eq!(https_port.transport(), ("atrium.example.test", 8443, true));
+        assert_eq!(https_port.host_header(), "atrium.example.test:8443");
+        assert_eq!(https_port.target("/api/v1/worker/register"), "/base/api/v1/worker/register");
+
+        let http_default = ServerEndpoint::parse("http://atrium.example.test").expect("http default");
+        assert_eq!(http_default.transport(), ("atrium.example.test", 80, false));
+        assert_eq!(http_default.host_header(), "atrium.example.test");
+
+        for invalid in [
+            "ftp://127.0.0.1:8080",
+            "https://user:secret@example.test",
+            "https://example.test?token=secret",
+            "https://example.test#fragment",
+            "https://",
+            "not-a-url",
+            "http://:8080",
+        ] {
+            assert!(
+                ServerEndpoint::parse(invalid).is_err(),
+                "expected invalid server URL: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_endpoint_tracks_tls_for_https_ip_hosts_and_ipv6() {
+        let ipv4 = ServerEndpoint::parse("https://127.0.0.1:8443").expect("ipv4");
+        assert!(ipv4.uses_tls());
+        let ipv6 = ServerEndpoint::parse("https://[::1]:8443").expect("ipv6");
+        assert_eq!(ipv6.transport(), ("::1", 8443, true));
+        assert_eq!(ipv6.host_header(), "[::1]:8443");
     }
 }
 

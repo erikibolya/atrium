@@ -29,11 +29,16 @@ pub const PROJECT_COLUMNS: &str = concat!(
 );
 
 /// Active role columns used by all role queries (table alias `r`).
-pub const ROLE_COLUMNS: &str =
-    "r.id, r.project_id, r.key, r.name, r.description, r.system, r.created_at, r.updated_at";
+pub const ROLE_COLUMNS: &str = concat!(
+    "r.id, r.project_id, r.key, r.name, r.description, r.system, r.status, ",
+    "r.team_id, r.agent_name, r.model, r.prompt, r.permissions, r.created_at, r.updated_at"
+);
 
 /// Agent instance columns used by all agent queries (table alias `a`).
-pub const AGENT_COLUMNS: &str = "a.id, a.project_id, a.role_id, a.role_key, a.name, a.status, a.config, a.created_at, a.updated_at";
+pub const AGENT_COLUMNS: &str = concat!(
+    "a.id, a.project_id, a.role_id, a.role_key, a.team_id, a.name, a.status, a.desk_index, ",
+    "a.model, a.avatar, a.config, a.created_at, a.updated_at"
+);
 
 /// Errors returned by the projects store with fixed, secret-free messages.
 #[derive(Debug, thiserror::Error)]
@@ -169,6 +174,12 @@ pub struct RoleRow {
     pub name: String,
     pub description: String,
     pub system: bool,
+    pub status: String,
+    pub team_id: Option<Uuid>,
+    pub agent_name: String,
+    pub model: Option<String>,
+    pub prompt: String,
+    pub permissions: Metadata,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
@@ -196,8 +207,12 @@ pub struct AgentRow {
     pub project_id: Uuid,
     pub role_id: Option<Uuid>,
     pub role_key: Option<String>,
+    pub team_id: Option<Uuid>,
     pub name: String,
     pub status: AgentStatus,
+    pub desk_index: Option<i32>,
+    pub model: Option<String>,
+    pub avatar: Option<String>,
     pub config: Metadata,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
@@ -353,6 +368,7 @@ pub fn membership_from_joined_row(row: &PgRow) -> Result<MembershipRow, StoreErr
 }
 
 pub fn role_from_row(row: &PgRow) -> Result<RoleRow, StoreError> {
+    let permissions: Json<Value> = row.try_get("permissions")?;
     Ok(RoleRow {
         id: row.try_get("id")?,
         project_id: row.try_get("project_id")?,
@@ -360,6 +376,12 @@ pub fn role_from_row(row: &PgRow) -> Result<RoleRow, StoreError> {
         name: row.try_get("name")?,
         description: row.try_get("description")?,
         system: row.try_get("system")?,
+        status: row.try_get("status")?,
+        team_id: row.try_get("team_id")?,
+        agent_name: row.try_get("agent_name")?,
+        model: row.try_get("model")?,
+        prompt: row.try_get("prompt")?,
+        permissions: metadata_from_json(permissions)?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
@@ -374,8 +396,12 @@ pub fn agent_from_row(row: &PgRow) -> Result<AgentRow, StoreError> {
         project_id: row.try_get("project_id")?,
         role_id: row.try_get("role_id")?,
         role_key: row.try_get("role_key")?,
+        team_id: row.try_get("team_id")?,
         name: row.try_get("name")?,
         status,
+        desk_index: row.try_get("desk_index")?,
+        model: row.try_get("model")?,
+        avatar: row.try_get("avatar")?,
         config: metadata_from_json(config)?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
@@ -392,7 +418,7 @@ pub async fn fetch_project_with_role(
         "SELECT {PROJECT_COLUMNS}, m.role AS membership_role \
          FROM projects p \
          LEFT JOIN project_memberships m ON m.project_id = p.id AND m.account_id = $2 \
-         WHERE p.id = $1"
+         WHERE p.id = $1 AND p.deleted_at IS NULL"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
@@ -416,7 +442,10 @@ pub async fn lock_project(
     connection: &mut PgConnection,
     project_id: Uuid,
 ) -> Result<Option<ProjectRow>, StoreError> {
-    let sql = format!("SELECT {PROJECT_COLUMNS} FROM projects p WHERE p.id = $1 FOR UPDATE");
+    let sql = format!(
+        "SELECT {PROJECT_COLUMNS} FROM projects p \
+         WHERE p.id = $1 AND p.deleted_at IS NULL FOR UPDATE"
+    );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
         .fetch_optional(connection)

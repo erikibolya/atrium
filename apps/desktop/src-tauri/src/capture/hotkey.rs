@@ -1,9 +1,10 @@
-//! Global hotkey validation and registration state (Windows first, fail-closed).
+//! Global hotkey validation and registration state (Windows first, fail-closed elsewhere).
 //!
-//! OS-level hotkey registration requires a native backend (not registered by this crate yet);
-//! the default registrar fails closed with `hotkey_unavailable`. The manager keeps conflict-safe
-//! registration/unregistration state behind an injectable [`HotkeyRegistrar`] trait so tests and
-//! future platform backends can exercise it without modifying host configuration.
+//! On Windows [`SystemHotkeyRegistrar`] uses the native `RegisterHotKey` backend on a dedicated
+//! message-pump thread; on other platforms it fails closed with `hotkey_unavailable`. The manager
+//! keeps conflict-safe registration/unregistration state behind an injectable
+//! [`HotkeyRegistrar`] trait so tests and platform backends can exercise it without modifying
+//! host configuration.
 
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +41,20 @@ pub trait HotkeyRegistrar: Send + Sync {
 /// Default fail-closed registrar: no OS hotkey is registered in this build.
 pub struct UnavailableHotkeyRegistrar;
 
+impl UnavailableHotkeyRegistrar {
+    /// Creates the fail-closed registrar.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for UnavailableHotkeyRegistrar {
+    fn default() -> Self {
+        Self
+    }
+}
+
 impl HotkeyRegistrar for UnavailableHotkeyRegistrar {
     fn backend_name(&self) -> &str {
         "unavailable"
@@ -60,6 +75,14 @@ impl HotkeyRegistrar for UnavailableHotkeyRegistrar {
         Ok(())
     }
 }
+
+/// Production hotkey registrar: Windows `RegisterHotKey` backend, fail-closed elsewhere.
+#[cfg(windows)]
+pub type SystemHotkeyRegistrar = super::windows::WindowsHotkeyRegistrar;
+
+/// Production hotkey registrar: Windows `RegisterHotKey` backend, fail-closed elsewhere.
+#[cfg(not(windows))]
+pub type SystemHotkeyRegistrar = UnavailableHotkeyRegistrar;
 
 /// Validates and canonicalizes an accelerator string (e.g. `Ctrl+Shift+4`).
 ///

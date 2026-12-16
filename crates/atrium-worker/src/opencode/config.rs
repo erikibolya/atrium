@@ -5,6 +5,7 @@
 //! redacted, bounded diagnostics.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -23,8 +24,10 @@ pub const PINNED_OPENCODE_VERSION: &str = "0.15";
 pub const DEFAULT_HEALTH_PATH: &str = "/api/info";
 /// Legacy health endpoint path used when the v2 path is unavailable.
 pub const LEGACY_HEALTH_PATH: &str = "/global/health";
-/// Default SSE event stream endpoint path.
-pub const DEFAULT_EVENT_PATH: &str = "/event";
+/// Default SSE event stream endpoint path (`OpenCode` v2.x).
+pub const DEFAULT_EVENT_PATH: &str = "/api/event";
+/// Legacy SSE event stream endpoint path used as fallback when v2 is unavailable.
+pub const LEGACY_EVENT_PATH: &str = "/event";
 /// Default per-request timeout for control API calls.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default health/version probe timeout.
@@ -171,6 +174,11 @@ pub struct OpenCodeConfig {
     pub legacy_health_path: String,
     /// SSE event stream endpoint path.
     pub event_path: String,
+    /// Legacy SSE event stream fallback path.
+    pub legacy_event_path: String,
+    /// Optional owner-managed config/auth directory copied into the isolated per-run config/data
+    /// directories before launching a managed process.
+    pub owner_config_dir: Option<PathBuf>,
     /// Event delivery mode.
     pub event_mode: EventMode,
     /// Per-request timeout for JSON control calls.
@@ -225,6 +233,8 @@ impl Default for OpenCodeConfig {
             health_path: DEFAULT_HEALTH_PATH.to_owned(),
             legacy_health_path: LEGACY_HEALTH_PATH.to_owned(),
             event_path: DEFAULT_EVENT_PATH.to_owned(),
+            legacy_event_path: LEGACY_EVENT_PATH.to_owned(),
+            owner_config_dir: None,
             event_mode: EventMode::Sse,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             health_timeout: DEFAULT_HEALTH_TIMEOUT,
@@ -395,6 +405,13 @@ impl OpenCodeConfig {
         self.process = Some(process);
         self
     }
+
+    /// Sets the owner-managed config/auth directory copied into the isolated run layout.
+    #[must_use]
+    pub fn with_owner_config_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.owner_config_dir = Some(directory.into());
+        self
+    }
 }
 
 /// Parsed, validated base URL used by the HTTP/1.1 loopback transport.
@@ -489,6 +506,7 @@ impl ResolvedConfig {
         validate_path(&config.health_path, "health_path")?;
         validate_path(&config.legacy_health_path, "legacy_health_path")?;
         validate_path(&config.event_path, "event_path")?;
+        validate_path(&config.legacy_event_path, "legacy_event_path")?;
         for (name, value) in [
             ("request_timeout", config.request_timeout),
             ("health_timeout", config.health_timeout),

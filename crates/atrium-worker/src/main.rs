@@ -7,12 +7,17 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use atrium_contracts::updates::PlatformExpectation;
 use atrium_contracts::worker::CommandKind;
 use atrium_worker::config::{WorkerConfig, build_commit, worker_version};
 use atrium_worker::executor::AtriumExecutor;
+use atrium_worker::protocol::timestamp_now;
 use atrium_worker::renderer::RendererDispatchHandler;
-use atrium_worker::renderer::upload::UnconfiguredRenderArtifactUploader;
-use atrium_worker::runtime::WorkerRuntime;
+use atrium_worker::renderer::upload::HttpRenderArtifactUploader;
+use atrium_worker::runtime::{RuntimeError, WorkerRuntime};
+use atrium_worker::update::bridge::WorkerUpdateBridge;
+use atrium_worker::update::gate::UpdateAwareExecutor;
+use atrium_worker::update::policy::WorkerBuildProfile;
 
 const HELP: &str = "\
 atrium-worker — Atrium headless worker (worker protocol v1)
@@ -31,13 +36,16 @@ ENVIRONMENT (see deploy/wsl/worker.env.example):
   ATRIUM_SERVER_URL, ATRIUM_WORKER_NAME, ATRIUM_WORKER_TOKEN_FILE,
   ATRIUM_WORKER_DATA_DIR, ATRIUM_WORKER_REPO_ROOT, ATRIUM_WORKER_WORKTREE_ROOT,
   ATRIUM_WORKER_TMP_ROOT, ATRIUM_WORKER_TOOLCHAIN_PATH, ATRIUM_WORKER_OPENCODE_BIN,
-  ATRIUM_WORKER_OPENCODE_CONFIG_DIR, ATRIUM_WORKER_RUNTIME, ATRIUM_WORKER_CAPACITY,
+  ATRIUM_WORKER_OPENCODE_CONFIG_DIR, ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS,
+  ATRIUM_WORKER_OPENCODE_SECRET_ENV, ATRIUM_WORKER_RUNTIME, ATRIUM_WORKER_CAPACITY,
   ATRIUM_WORKER_POLL_INTERVAL_MS, ATRIUM_WORKER_HEARTBEAT_INTERVAL_MS,
-  ATRIUM_WORKER_LEASE_TTL_MS, RUST_LOG
+  ATRIUM_WORKER_LEASE_TTL_MS, ATRIUM_WORKER_UPDATE_*, RUST_LOG
 
-Secrets are read only from the mode-0600 token file and are never printed or logged.";
+Secrets are read only from the mode-0600 token file and allowlisted secret env names; they are
+never printed or logged.";
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -80,12 +88,27 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let executor: Arc<dyn atrium_worker::runtime::CommandHandler> =
-        Arc::new(AtriumExecutor::real());
+    let executor_impl = match config.runtime() {
+        atrium_worker::config::WorkerRuntimeKind::Opencode => AtriumExecutor::real(),
+        atrium_worker::config::WorkerRuntimeKind::Fake => {
+            eprintln!(
+                "atrium-worker: deterministic fake runtime enabled; this is not real OpenCode"
+            );
+            AtriumExecutor::fake()
+        }
+    };
+    let executor: Arc<dyn atrium_worker::runtime::CommandHandler> = Arc::new(executor_impl);
+    let uploader = match HttpRenderArtifactUploader::from_config(&config) {
+        Ok(uploader) => Arc::new(uploader),
+        Err(error) => {
+            eprintln!("atrium-worker: renderer uploader configuration error: {}", error.message);
+            return ExitCode::from(3);
+        }
+    };
     let renderer_handler = match RendererDispatchHandler::from_worker_config(
         &config,
         executor,
-        Arc::new(UnconfiguredRenderArtifactUploader),
+        uploader,
     ) {
         Ok(handler) => handler,
         Err(error) => {
@@ -97,14 +120,37 @@ async fn main() -> ExitCode {
         CommandKind::RunTask,
         CommandKind::MergeRun,
         CommandKind::DesignRender,
+        CommandKind::WorkerUpdate,
     ];
     let renderers = renderer_handler.registrations();
     let sandbox_modes = renderer_handler.sandbox_modes();
-    let runtime = match WorkerRuntime::new(config, Arc::new(renderer_handler)) {
+    let update_bridge = match WorkerUpdateBridge::production(&config, &renderers) {
+        Ok(bridge) => Arc::new(bridge),
+        Err(error) => {
+            eprintln!("atrium-worker: update configuration error: {error}");
+            return ExitCode::from(3);
+        }
+    };
+    let update_dispatcher = update_bridge.dispatcher();
+    let update_executor = update_bridge.executor();
+    let update_profile = WorkerBuildProfile::current(renderers.clone());
+    let clock: Arc<dyn Fn() -> atrium_contracts::time::Timestamp + Send + Sync> =
+        Arc::new(timestamp_now);
+    let handler: Arc<dyn atrium_worker::runtime::CommandHandler> =
+        Arc::new(UpdateAwareExecutor::new(
+            Arc::new(renderer_handler),
+            update_profile,
+            PlatformExpectation::default(),
+            update_executor,
+            update_dispatcher,
+            clock,
+        ));
+    let runtime = match WorkerRuntime::new(config, handler) {
         Ok(runtime) => runtime
             .with_command_kinds(command_kinds)
             .with_renderers(renderers)
-            .with_sandbox_modes(sandbox_modes),
+            .with_sandbox_modes(sandbox_modes)
+            .with_updates(update_bridge),
         Err(error) => {
             eprintln!("atrium-worker: startup error: {error}");
             return ExitCode::from(3);
@@ -112,6 +158,9 @@ async fn main() -> ExitCode {
     };
     match runtime.run().await {
         Ok(()) => ExitCode::SUCCESS,
+        Err(RuntimeError::RestartRequired { exit_code }) => {
+            ExitCode::from(u8::try_from(exit_code).unwrap_or(75))
+        }
         Err(error) => {
             eprintln!("atrium-worker: stopped: {error}");
             ExitCode::from(4)

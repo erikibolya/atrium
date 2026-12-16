@@ -44,8 +44,8 @@ use atrium_contracts::ErrorCode as ContractErrorCode;
 use atrium_contracts::auth::{AccountStatus, PrincipalKind};
 use atrium_contracts::mcp::{
     MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpCallToolResult, McpInitializeResult,
-    McpServerCapabilities, McpServerInfo, McpTextContent, McpToolsCapability, tool_registry,
-    tool_spec,
+    McpServerCapabilities, McpServerInfo, McpTextContent, McpToolsCapability, canonical_tool_name,
+    tool_registry,
 };
 use atrium_contracts::projects::ProjectStatus;
 use atrium_contracts::validation::{ValidationIssue, ValidationLocation, sort_issues};
@@ -452,7 +452,7 @@ async fn handle_tools_call(
             );
         }
     };
-    if tool_spec(tool_name).is_none() {
+    let Some(canonical_name) = canonical_tool_name(tool_name) else {
         let body = McpError::tool(ContractErrorCode::NotFound, "Unknown or unsupported tool.")
             .to_body(RequestId::from_uuid(context.request_id));
         return mcp_json_response(
@@ -460,8 +460,17 @@ async fn handle_tools_call(
             false,
             context,
         );
-    }
-    match tools::execute_tool(state, principal, context, headers, tool_name, arguments).await {
+    };
+    match tools::execute_tool(
+        state,
+        principal,
+        context,
+        headers,
+        canonical_name,
+        arguments,
+    )
+    .await
+    {
         Ok(outcome) => {
             let result = tool_success_result(tool_name, outcome.data);
             mcp_json_response(json_rpc_success(id, result), outcome.replayed, context)

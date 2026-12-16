@@ -43,7 +43,7 @@ use crate::api::http::{
 };
 use crate::auth::Principal;
 use crate::authz::{AccessPolicy, Capability, GlobalCapability};
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::tokens::principal_has_any_scope;
 
 pub use service::MetricsService;
@@ -54,6 +54,7 @@ pub const PROJECT_METRICS_READ_SCOPES: &[&str] = &["project:read", "run:read"];
 pub const OPS_METRICS_READ_SCOPES: &[&str] = &["ops:read", "ops:admin"];
 
 const METRICS_QUERY_PARAMS: &[&str] = &["from", "to", "bucket"];
+const PROJECT_METRICS_QUERY_PARAMS: &[&str] = &["from", "to", "bucket", "role_key"];
 
 /// Returns the metrics router merged by [`crate::build_router`].
 pub fn router() -> Router<AppState> {
@@ -96,13 +97,30 @@ async fn get_project_metrics(
         PROJECT_METRICS_READ_SCOPES,
     )
     .await?;
-    let query = parse_metrics_query(request.uri())?;
+    let (query, role_key) = parse_metrics_query_with_role(request.uri(), true)?;
     let now = state.auth().now();
-    let view = metrics_service_for(&state)
+    let service = metrics_service_for(&state);
+    let view = service
         .load_project_metrics_in_tx(&mut tx, project_id, &query, now)
         .await?;
+    let role_metrics = service
+        .load_project_role_metrics_in_tx(&mut tx, project_id, &query, role_key.as_deref(), now)
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
-    json_ok(&view, None)
+    let mut value = serde_json::to_value(&view).map_err(|_| ApiError::internal_error())?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "role_metrics".to_owned(),
+            serde_json::to_value(&role_metrics).map_err(|_| ApiError::internal_error())?,
+        );
+        if let Some(role_key) = role_key.as_deref() {
+            object.insert(
+                "role_filter".to_owned(),
+                serde_json::Value::String(role_key.to_owned()),
+            );
+        }
+    }
+    json_ok(&value, None)
 }
 
 async fn get_ops_metrics(
@@ -111,7 +129,7 @@ async fn get_ops_metrics(
     request: Request,
 ) -> ApiResult<Response> {
     require_ops_reader(&principal)?;
-    let query = parse_metrics_query(request.uri())?;
+    let (query, _) = parse_metrics_query_with_role(request.uri(), false)?;
     let now = state.auth().now();
     let view = metrics_service_for(&state)
         .load_ops_metrics(&query, now)
@@ -158,9 +176,19 @@ fn require_ops_reader(principal: &Principal) -> ApiResult<()> {
     Ok(())
 }
 
-fn parse_metrics_query(uri: &Uri) -> ApiResult<MetricsQuery> {
+fn parse_metrics_query_with_role(
+    uri: &Uri,
+    allow_role_key: bool,
+) -> ApiResult<(MetricsQuery, Option<String>)> {
     let params = parse_query_pairs(uri);
-    reject_unknown_query(&params, METRICS_QUERY_PARAMS)?;
+    reject_unknown_query(
+        &params,
+        if allow_role_key {
+            PROJECT_METRICS_QUERY_PARAMS
+        } else {
+            METRICS_QUERY_PARAMS
+        },
+    )?;
     let from = single_query_value(&params, "from")?
         .map(|raw| parse_timestamp_query(raw, "from"))
         .transpose()?;
@@ -170,9 +198,28 @@ fn parse_metrics_query(uri: &Uri) -> ApiResult<MetricsQuery> {
     let bucket = single_query_value(&params, "bucket")?
         .map(parse_bucket_query)
         .transpose()?;
+    let role_key = if allow_role_key {
+        let raw = single_query_value(&params, "role_key")?;
+        match raw {
+            None => None,
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 64 {
+                    return Err(query_validation_failed(vec![ValidationIssue::query(
+                        "/role_key",
+                        "invalid_format",
+                        "role_key must be 1..=64 characters.",
+                    )]));
+                }
+                Some(trimmed.to_owned())
+            }
+        }
+    } else {
+        None
+    };
     let query = MetricsQuery { from, to, bucket };
     query.validate().map_err(query_validation_failed)?;
-    Ok(query)
+    Ok((query, role_key))
 }
 
 fn reject_all_query_params(uri: &Uri) -> ApiResult<()> {

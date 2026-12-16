@@ -3,7 +3,7 @@
 //! Routes:
 //! - `POST /api/v1/projects/{project_id}/tasks`
 //! - `GET /api/v1/projects/{project_id}/tasks`
-//! - `GET|PATCH /api/v1/tasks/{task_id}`
+//! - `GET|PATCH|DELETE /api/v1/tasks/{task_id}`
 //! - `POST /api/v1/tasks/{task_id}/queue`
 //! - `POST /api/v1/tasks/{task_id}/cancel`
 //! - `GET /api/v1/tasks/{task_id}/runs`
@@ -26,6 +26,7 @@ use atrium_contracts::tasks::{
 };
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::{Validate, ValidationIssue};
+use atrium_core::ParentGoalStatusRule;
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -38,23 +39,25 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::api::access::{
     authorize_project, load_task_authorized, lock_and_authorize_project, map_queue_error,
-    require_actor,
+    record_audit_in_tx, require_actor,
 };
 use crate::api::http::{
-    CursorPosition, body_validation_failed, check_expected_revision, database_error,
-    datetime_from_micros, datetime_from_timestamp, datetime_micros, decode_cursor, encode_cursor,
-    escape_like_pattern, json_ok, parse_if_match, parse_path_uuid, parse_query_pairs,
-    parse_query_u32, parse_query_uuid, query_validation_failed, read_json_body,
+    CursorPosition, body_validation_failed, check_expected_revision, conflict_error,
+    database_error, datetime_from_micros, datetime_from_timestamp, datetime_micros, decode_cursor,
+    encode_cursor, escape_like_pattern, json_ok, parse_if_match, parse_path_uuid,
+    parse_query_pairs, parse_query_u32, parse_query_uuid, query_validation_failed, read_json_body,
     read_json_body_or_default, reject_unknown_query, single_query_value, timestamp_from_datetime,
     validate_body,
 };
-use crate::auth::Principal;
+use crate::audit::AuditRecord;
+use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult};
 use crate::queue::rows::{TASK_COLUMNS, map_run_row, map_task_row};
 use crate::queue::{
-    CancelTaskRequest, CreateTaskInput, QueueActor, QueueService, QueueTaskRequest, TaskRecord,
-    UpdateTaskInput, create_task_in_tx, load_task_in_tx, lock_task_in_tx, update_task_in_tx,
+    CancelTaskRequest, CreateTaskInput, NewEvent, QueueActor, QueueService, QueueTaskRequest,
+    TaskRecord, UpdateTaskInput, append_event_in_tx, create_task_in_tx, load_task_in_tx,
+    lock_task_in_tx, update_task_in_tx,
 };
 
 const TASK_LIST_LIMIT_DEFAULT: u32 = 50;
@@ -66,7 +69,10 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/projects/{project_id}/tasks",
             get(list_tasks).post(create_task),
         )
-        .route("/api/v1/tasks/{task_id}", get(get_task).patch(update_task))
+        .route(
+            "/api/v1/tasks/{task_id}",
+            get(get_task).patch(update_task).delete(delete_task),
+        )
         .route("/api/v1/tasks/{task_id}/queue", post(queue_task))
         .route("/api/v1/tasks/{task_id}/cancel", post(cancel_task))
         .route("/api/v1/tasks/{task_id}/runs", get(list_task_runs))
@@ -318,7 +324,8 @@ async fn list_tasks(
     builder.push(TASK_COLUMNS);
     builder
         .push(" FROM tasks WHERE project_id = ")
-        .push_bind(project_id);
+        .push_bind(project_id)
+        .push(" AND deleted_at IS NULL");
     if !query.status.is_empty() {
         let values: Vec<String> = query
             .status
@@ -592,6 +599,222 @@ async fn update_task(
         .map_err(map_queue_error)?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     json_ok(&task_view(&updated)?, Some(updated.revision))
+}
+
+/// Soft-deletes one inactive task, cleans up its artifact metadata, reconciles ancestor goal
+/// statuses and emits `task.deleted` event/audit rows in the same transaction.
+#[allow(clippy::too_many_lines)]
+async fn delete_task(
+    State(state): State<AppState>,
+    principal: Principal,
+    context: RequestContext,
+    Path(task_id): Path<String>,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let task_id = parse_path_uuid(&task_id)?;
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let task = lock_task_in_tx(&mut tx, task_id)
+        .await
+        .map_err(map_queue_error)?
+        .ok_or_else(ApiError::not_found)?;
+    // Only global owner/admin or a project manager may delete tasks; archived projects remain
+    // read-only. Reuses the manager-only archive capability so the role matrix stays central.
+    lock_and_authorize_project(
+        tx.as_mut(),
+        &actor,
+        task.project_id,
+        Capability::ProjectArchive,
+        &["task:write"],
+    )
+    .await?;
+    if matches!(
+        task.status,
+        atrium_core::TaskStatus::Running | atrium_core::TaskStatus::Review
+    ) {
+        return Err(conflict_error("Tasks with active work cannot be deleted."));
+    }
+    let has_children: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE parent_id = $1 AND deleted_at IS NULL)",
+    )
+    .bind(task.id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    if has_children {
+        return Err(conflict_error("Tasks with child tasks cannot be deleted."));
+    }
+    let has_active_work: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM worker_commands \
+             WHERE task_id = $1 AND status IN ('queued', 'claimed', 'running') \
+         ) OR EXISTS( \
+             SELECT 1 FROM runs \
+             WHERE task_id = $1 \
+               AND status IN ('starting', 'running', 'waiting_for_approval') \
+         )",
+    )
+    .bind(task.id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    if has_active_work {
+        return Err(conflict_error(
+            "Tasks with active runs or leases cannot be deleted.",
+        ));
+    }
+
+    let now = state.auth().now();
+    let deleted_revision: i64 = sqlx::query_scalar(
+        "UPDATE tasks SET deleted_at = $2, updated_at = $2, \
+         updated_by = COALESCE($3, updated_by), revision = revision + 1 \
+         WHERE id = $1 AND deleted_at IS NULL RETURNING revision",
+    )
+    .bind(task.id)
+    .bind(now)
+    .bind(actor.account_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?
+    .ok_or_else(ApiError::not_found)?;
+
+    // Soft-delete artifact metadata linked directly to the task or through its runs; the shared
+    // P4-01 cleanup worker purges unreferenced content-addressed blobs after the grace window.
+    let soft_deleted_artifacts = sqlx::query(
+        "UPDATE artifacts SET deleted_at = $2, deleted_by = COALESCE(deleted_by, $3), \
+         updated_at = $2, revision = revision + 1 \
+         WHERE purged_at IS NULL AND deleted_at IS NULL \
+           AND (task_id = $1 OR run_id IN (SELECT id FROM runs WHERE task_id = $1))",
+    )
+    .bind(task.id)
+    .bind(now)
+    .bind(actor.account_id)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?
+    .rows_affected();
+
+    let event = NewEvent::new(
+        "task.deleted",
+        Some(task.project_id),
+        actor.queue_actor(),
+        json!({
+            "task_id": task.id,
+            "title": task.title,
+            "status": task.status.as_str(),
+            "deleted": true,
+            "soft_deleted_artifacts": soft_deleted_artifacts,
+        }),
+        now,
+    )
+    .with_links(Some(task.id), None, None)
+    .with_resource(
+        "task",
+        task.id.to_string(),
+        u64::try_from(deleted_revision).ok(),
+    );
+    append_event_in_tx(&mut tx, &event)
+        .await
+        .map_err(map_queue_error)?;
+    let audit = AuditRecord::custom(actor.audit_actor(), "task.deleted")
+        .with_project_id(task.project_id)
+        .with_target_ref("task", task.id)
+        .with_metadata(json!({
+            "title": task.title,
+            "status": task.status.as_str(),
+            "deleted": true,
+            "soft_deleted_artifacts": soft_deleted_artifacts,
+        }));
+    record_audit_in_tx(&mut tx, &context, audit).await?;
+
+    reconcile_ancestor_goals_after_delete(&mut tx, task.parent_id, task.id, &actor, now, &context)
+        .await?;
+
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    json_ok(&json!({ "deleted": true, "task_id": task.id }), None)
+}
+
+async fn reconcile_ancestor_goals_after_delete(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    mut parent_id: Option<Uuid>,
+    deleted_task_id: Uuid,
+    actor: &crate::api::access::Actor<'_>,
+    now: OffsetDateTime,
+    context: &RequestContext,
+) -> ApiResult<()> {
+    let mut depth = 0_u32;
+    while let Some(id) = parent_id {
+        depth += 1;
+        if depth > 128 {
+            return Err(ApiError::internal_error());
+        }
+        let Some(parent) = lock_task_in_tx(tx, id).await.map_err(map_queue_error)? else {
+            break;
+        };
+        let status_rows: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM tasks WHERE parent_id = $1 AND deleted_at IS NULL \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(parent.id)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        let mut child_statuses = Vec::with_capacity(status_rows.len());
+        for raw in &status_rows {
+            let status =
+                crate::queue::parse_task_status(raw).ok_or_else(ApiError::internal_error)?;
+            child_statuses.push(status);
+        }
+        let Some(next) = ParentGoalStatusRule::next(parent.status, &child_statuses) else {
+            break;
+        };
+        let sql = format!(
+            "UPDATE tasks SET status = $2, revision = revision + 1, \
+             updated_by = COALESCE($3, updated_by), updated_at = $4 \
+             WHERE id = $1 AND deleted_at IS NULL RETURNING {TASK_COLUMNS}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(parent.id)
+            .bind(next.as_str())
+            .bind(actor.account_id)
+            .bind(now)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?
+            .ok_or_else(ApiError::not_found)?;
+        let updated = map_task_row(&row).map_err(map_queue_error)?;
+        let event = NewEvent::new(
+            "task.status_changed",
+            Some(updated.project_id),
+            actor.queue_actor(),
+            json!({
+                "from_status": parent.status.as_str(),
+                "to_status": next.as_str(),
+                "reason": "child_deleted",
+            }),
+            now,
+        )
+        .with_links(Some(updated.id), None, None)
+        .with_resource("task", updated.id.to_string(), Some(updated.revision));
+        append_event_in_tx(tx, &event)
+            .await
+            .map_err(map_queue_error)?;
+        let audit = AuditRecord::custom(actor.audit_actor(), "task.status_changed")
+            .with_project_id(updated.project_id)
+            .with_target_ref("task", updated.id)
+            .with_metadata(json!({
+                "from_status": parent.status.as_str(),
+                "to_status": next.as_str(),
+                "reason": "child_deleted",
+                "trigger_task_id": deleted_task_id,
+            }));
+        record_audit_in_tx(tx, context, audit).await?;
+        parent_id = updated.parent_id;
+    }
+    Ok(())
 }
 
 async fn queue_task(

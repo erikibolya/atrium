@@ -30,6 +30,7 @@
 //!   [`ActiveKnowledgeProvider::load_slice`] to obtain Active-only, same-project, role-filtered,
 //!   ordered, cited, redacted and byte-capped entries for `atrium_core::prompt` renderers.
 
+mod curation;
 mod curator;
 mod handlers;
 mod model;
@@ -47,11 +48,11 @@ pub use model::{
 pub use provider::{ActiveKnowledgeProvider, active_slice_to_view};
 pub use service::{
     DecisionContext, IdempotencyContext, KnowledgeHistoryResult, KnowledgeKeysetPosition,
-    KnowledgeListResult, KnowledgeRequestMeta, KnowledgeService, ListKnowledgeFilter,
-    ProposalContext, WriteOutcome, can_view_document, request_fingerprint,
+    KnowledgeListResult, KnowledgeRequestMeta, KnowledgeService, ListKnowledgeExtra,
+    ListKnowledgeFilter, ProposalContext, WriteOutcome, can_view_document, request_fingerprint,
 };
 
 /// Returns the knowledge router merged by [`crate::build_router`].
 pub fn router() -> Router<AppState> {
-    handlers::router()
+    handlers::router().merge(curation::router())
 }

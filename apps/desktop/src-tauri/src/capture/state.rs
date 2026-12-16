@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::drafts::{DraftStore, DraftSummaryView};
 use super::error::{CaptureCommandError, CaptureResult};
-use super::hotkey::{HotkeyManager, HotkeyRegistrar, HotkeyStatus, UnavailableHotkeyRegistrar};
+use super::hotkey::{HotkeyManager, HotkeyRegistrar, HotkeyStatus, SystemHotkeyRegistrar};
 use super::media::{
     self, CaptureBackend, CaptureCapabilities, CaptureSnapshotView, CaptureSourceInfo,
     CapturedVideo, SnapshotRequest, SystemCaptureBackend, UnavailableVideoBackend, VideoBackend,
@@ -37,13 +37,14 @@ pub struct CaptureState {
 }
 
 impl CaptureState {
-    /// Production state: fail-closed capture/video/hotkey backends + app-data draft store.
+    /// Production state: native Windows capture/hotkey backends (fail-closed elsewhere),
+    /// fail-closed video backend and app-data draft store.
     #[must_use]
     pub fn new(app_data_dir: PathBuf) -> Self {
         Self::with_parts(
             Arc::new(SystemCaptureBackend),
             Arc::new(UnavailableVideoBackend),
-            Arc::new(UnavailableHotkeyRegistrar),
+            Arc::new(SystemHotkeyRegistrar::new()),
             DraftStore::new(app_data_dir),
             Arc::new(unix_ms_now),
         )

@@ -18,7 +18,7 @@ use atrium_contracts::auth::PrincipalKind;
 use atrium_contracts::common::weak_etag;
 use atrium_contracts::knowledge::{
     KnowledgeDecisionRequest, KnowledgeDocumentStatus, KnowledgeDocumentView, KnowledgeHistoryView,
-    KnowledgePage, KnowledgeScope as WireScope, ProposeKnowledgeRequest,
+    KnowledgeScope as WireScope, ProposeKnowledgeRequest,
 };
 use atrium_contracts::validation::{Validate, ValidationIssue};
 use axum::Router;
@@ -27,10 +27,12 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::Value;
+use sqlx::Row as _;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::access::{Actor, authorize_project, require_actor};
+use crate::api::http::timestamp_from_datetime;
 use crate::api::http::{
     CursorPosition, body_validation_failed, database_error, datetime_from_micros, datetime_micros,
     decode_cursor, encode_cursor, invalid_query_value, parse_if_match, parse_path_uuid,
@@ -91,7 +93,7 @@ fn core_issue(error: &KnowledgeError) -> ValidationIssue {
     ValidationIssue::body(error.path(), error.code(), error.message())
 }
 
-fn map_service_error(error: KnowledgeServiceError) -> ApiError {
+pub(crate) fn map_service_error(error: KnowledgeServiceError) -> ApiError {
     match error {
         KnowledgeServiceError::Validation(errors) => {
             validation_failed_error(errors.iter().map(core_issue).collect())
@@ -217,7 +219,70 @@ fn json_value_response(
     Ok(response)
 }
 
-fn write_outcome_response(
+async fn extend_document_value(state: &AppState, mut body: Value) -> ApiResult<Value> {
+    let Some(id) = body
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())
+    else {
+        return Ok(body);
+    };
+    let row = sqlx::query(
+        "SELECT tags, pinned, archived_at, disabled_at, review_after \
+         FROM knowledge_documents WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let Some(row) = row else {
+        return Ok(body);
+    };
+    let tags: Value = row
+        .try_get("tags")
+        .map_err(|_| ApiError::internal_error())?;
+    let pinned: bool = row
+        .try_get("pinned")
+        .map_err(|_| ApiError::internal_error())?;
+    let archived_at: Option<time::OffsetDateTime> = row
+        .try_get("archived_at")
+        .map_err(|_| ApiError::internal_error())?;
+    let disabled_at: Option<time::OffsetDateTime> = row
+        .try_get("disabled_at")
+        .map_err(|_| ApiError::internal_error())?;
+    let review_after: Option<time::OffsetDateTime> = row
+        .try_get("review_after")
+        .map_err(|_| ApiError::internal_error())?;
+    if let Some(object) = body.as_object_mut() {
+        object.insert("tags".to_owned(), tags);
+        object.insert("pinned".to_owned(), Value::Bool(pinned));
+        if let Some(ts) = archived_at {
+            object.insert(
+                "archived_at".to_owned(),
+                serde_json::to_value(timestamp_from_datetime(ts)?)
+                    .map_err(|_| ApiError::internal_error())?,
+            );
+        }
+        if let Some(ts) = disabled_at {
+            object.insert(
+                "disabled_at".to_owned(),
+                serde_json::to_value(timestamp_from_datetime(ts)?)
+                    .map_err(|_| ApiError::internal_error())?,
+            );
+        }
+        if let Some(ts) = review_after {
+            object.insert(
+                "review_after".to_owned(),
+                serde_json::to_value(timestamp_from_datetime(ts)?)
+                    .map_err(|_| ApiError::internal_error())?,
+            );
+        }
+    }
+    Ok(body)
+}
+
+async fn write_outcome_response(
+    state: &AppState,
     outcome: WriteOutcome<KnowledgeDocumentView>,
     applied_status: StatusCode,
 ) -> ApiResult<Response> {
@@ -225,17 +290,22 @@ fn write_outcome_response(
         WriteOutcome::Applied(view) => {
             let revision = view.revision;
             let body = serde_json::to_value(view).map_err(|_| ApiError::internal_error())?;
+            let body = extend_document_value(state, body).await?;
             json_value_response(applied_status, body, Some(revision), false)
         }
         WriteOutcome::Replayed { status, body } => {
             let status = StatusCode::from_u16(status).map_err(|_| ApiError::internal_error())?;
+            let body = extend_document_value(state, body).await?;
             let revision = body.get("revision").and_then(Value::as_u64);
             json_value_response(status, body, revision, true)
         }
     }
 }
 
-fn json_ok_with_etag<T: serde::Serialize>(body: &T, revision: Option<u64>) -> ApiResult<Response> {
+pub(crate) fn json_ok_with_etag<T: serde::Serialize>(
+    body: &T,
+    revision: Option<u64>,
+) -> ApiResult<Response> {
     let mut response = (StatusCode::OK, axum::Json(body)).into_response();
     if let Some(revision) = revision {
         let etag =
@@ -311,17 +381,38 @@ async fn list_knowledge(
     Path(project_id): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
-    let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
+    list_knowledge_inner(&state, &principal, project_id, request).await
+}
+
+/// Public wrapper used by the alias `/knowledge/search` route.
+pub(crate) async fn list_knowledge_public(
+    state: &AppState,
+    principal: &Principal,
+    project_id: &str,
+    request: Request,
+) -> ApiResult<Response> {
+    let project_id = parse_path_uuid(project_id)?;
+    list_knowledge_inner(state, principal, project_id, request).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn list_knowledge_inner(
+    state: &AppState,
+    principal: &Principal,
+    project_id: Uuid,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(principal)?;
     authorize_project(
-        &state,
+        state,
         &actor,
         project_id,
         Capability::KnowledgeRead,
         &["knowledge:read"],
     )
     .await?;
-    let manager_view = manager_view(&state, &actor, project_id).await?;
+    let manager_view = manager_view(state, &actor, project_id).await?;
 
     let params = parse_query_pairs(request.uri());
     reject_unknown_query(
@@ -333,8 +424,14 @@ async fn list_knowledge(
             "scope",
             "role_key",
             "stable_key",
+            "q",
+            "query",
+            "pinned",
+            "review_after",
+            "include_archived",
         ],
     )?;
+    let extra = crate::knowledge::curation::parse_extra_filters(&params)?;
     let limit = parse_query_u32(&params, "limit")?.unwrap_or(50);
     if !(1..=200).contains(&limit) {
         return Err(query_validation_failed(vec![ValidationIssue::query(
@@ -365,12 +462,23 @@ async fn list_knowledge(
             "Stable key must be 1-64 lowercase letters, digits and single hyphens.",
         ));
     }
-    let scope_token = knowledge_list_scope(
-        project_id,
-        &statuses,
-        scope,
-        role_key.as_deref(),
-        stable_key.as_deref(),
+    let scope_token = format!(
+        "{}:q={}:pinned={}:review_after={}:include_archived={}",
+        knowledge_list_scope(
+            project_id,
+            &statuses,
+            scope,
+            role_key.as_deref(),
+            stable_key.as_deref(),
+        ),
+        extra.query.as_deref().unwrap_or(""),
+        extra
+            .pinned
+            .map_or("", |value| if value { "true" } else { "false" }),
+        extra
+            .review_after
+            .map_or_else(String::new, |value| value.unix_timestamp().to_string()),
+        extra.include_archived,
     );
     let cursor = single_query_value(&params, "cursor")?
         .map(|raw| decode_cursor(raw, &scope_token))
@@ -385,22 +493,25 @@ async fn list_knowledge(
 
     let service = KnowledgeService::new(state.pool().clone());
     let page = service
-        .list(&ListKnowledgeFilter {
-            project_id,
-            account_id: actor.account_id,
-            manager_view,
-            statuses,
-            scope: scope.map(Into::into),
-            role_key,
-            stable_key,
-            limit,
-            cursor,
-        })
+        .list_with_extra(
+            &ListKnowledgeFilter {
+                project_id,
+                account_id: actor.account_id,
+                manager_view,
+                statuses,
+                scope: scope.map(Into::into),
+                role_key,
+                stable_key,
+                limit,
+                cursor,
+            },
+            &extra,
+        )
         .await
         .map_err(map_service_error)?;
     let mut items = Vec::with_capacity(page.items.len());
     for record in &page.items {
-        items.push(record.to_view().map_err(map_service_error)?);
+        items.push(record.to_ext_view().map_err(map_service_error)?);
     }
     let next_cursor = page
         .next_cursor
@@ -414,7 +525,13 @@ async fn list_knowledge(
             )
         })
         .transpose()?;
-    let response = KnowledgePage::new(items, next_cursor);
+    let has_more = next_cursor.is_some();
+    let mut response = serde_json::json!({ "items": items, "has_more": has_more });
+    if let Some(next_cursor) = next_cursor
+        && let Some(object) = response.as_object_mut()
+    {
+        object.insert("next_cursor".to_owned(), Value::String(next_cursor));
+    }
     json_ok_with_etag(&response, None)
 }
 
@@ -459,7 +576,7 @@ async fn propose_knowledge(
         )
         .await
         .map_err(map_service_error)?;
-    write_outcome_response(outcome, StatusCode::OK)
+    write_outcome_response(&state, outcome, StatusCode::OK).await
 }
 
 async fn decide_knowledge(
@@ -513,7 +630,7 @@ async fn decide_knowledge(
         service.reject(&decision).await
     }
     .map_err(map_service_error)?;
-    write_outcome_response(outcome, StatusCode::OK)
+    write_outcome_response(state, outcome, StatusCode::OK).await
 }
 
 async fn approve_knowledge(
@@ -576,8 +693,9 @@ async fn get_knowledge(
         .get(project_id, document_id, actor.account_id, manager_view)
         .await
         .map_err(map_service_error)?;
-    let view = record.to_view().map_err(map_service_error)?;
-    json_ok_with_etag(&view, Some(view.revision))
+    let view = record.to_ext_view().map_err(map_service_error)?;
+    let revision = view.base.revision;
+    json_ok_with_etag(&view, Some(revision))
 }
 
 async fn get_knowledge_history(
@@ -605,7 +723,7 @@ async fn get_knowledge_history(
     let version_views = result
         .versions
         .iter()
-        .map(|record| record.to_view().map_err(map_service_error))
+        .map(|record| record.to_ext_view().map_err(map_service_error))
         .collect::<ApiResult<Vec<_>>>()?;
     let history_views = result
         .history
@@ -619,10 +737,17 @@ async fn get_knowledge_history(
         stable_key: target.stable_key.clone(),
         scope: WireScope::from(target.scope),
         role_key: target.role_key.clone(),
-        versions: version_views,
+        versions: Vec::new(),
         history: history_views,
     };
-    json_ok_with_etag(&view, None)
+    let mut value = serde_json::to_value(&view).map_err(|_| ApiError::internal_error())?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "versions".to_owned(),
+            serde_json::to_value(&version_views).map_err(|_| ApiError::internal_error())?,
+        );
+    }
+    json_ok_with_etag(&value, None)
 }
 
 async fn get_active_slice(

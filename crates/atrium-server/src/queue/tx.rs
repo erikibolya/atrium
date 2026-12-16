@@ -301,7 +301,7 @@ pub async fn load_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     task_id: Uuid,
 ) -> Result<Option<TaskRecord>, QueueError> {
-    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1");
+    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1 AND deleted_at IS NULL");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(task_id)
         .fetch_optional(tx.as_mut())
@@ -318,7 +318,8 @@ pub async fn lock_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     task_id: Uuid,
 ) -> Result<Option<TaskRecord>, QueueError> {
-    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1 FOR UPDATE");
+    let sql =
+        format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1 AND deleted_at IS NULL FOR UPDATE");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(task_id)
         .fetch_optional(tx.as_mut())
@@ -401,10 +402,11 @@ async fn task_project_id_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     task_id: Uuid,
 ) -> Result<Uuid, QueueError> {
-    let project_id: Option<Uuid> = sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1")
-        .bind(task_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
+    let project_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
+            .bind(task_id)
+            .fetch_optional(tx.as_mut())
+            .await?;
     project_id.ok_or(QueueError::NotFound("task"))
 }
 
@@ -827,7 +829,7 @@ pub async fn create_task_in_tx(
     validate_priority(input.priority)?;
 
     let project_status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1")
+        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL")
             .bind(input.project_id)
             .fetch_optional(tx.as_mut())
             .await?;
@@ -837,7 +839,7 @@ pub async fn create_task_in_tx(
     }
     if let Some(parent_id) = input.parent_id {
         let parent_project: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1")
+            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
                 .bind(parent_id)
                 .fetch_optional(tx.as_mut())
                 .await?;
@@ -936,10 +938,13 @@ pub async fn update_task_in_tx(
         });
     }
     let project_status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1")
+        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL")
             .bind(task.project_id)
             .fetch_optional(tx.as_mut())
             .await?;
+    if project_status.is_none() {
+        return Err(QueueError::NotFound("project"));
+    }
     if project_status.as_deref() == Some("archived") {
         return Err(QueueError::Conflict("Project is archived and read-only."));
     }
@@ -994,7 +999,7 @@ pub async fn update_task_in_tx(
             return Err(QueueError::Validation("A task cannot be its own parent."));
         }
         let parent_project: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1")
+            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
                 .bind(parent_id)
                 .fetch_optional(tx.as_mut())
                 .await?;
@@ -1005,10 +1010,11 @@ pub async fn update_task_in_tx(
         }
         let creates_cycle: bool = sqlx::query_scalar(
             "WITH RECURSIVE ancestors AS ( \
-                 SELECT id, parent_id FROM tasks WHERE id = $1 \
+                 SELECT id, parent_id FROM tasks WHERE id = $1 AND deleted_at IS NULL \
                  UNION ALL \
                  SELECT t.id, t.parent_id FROM tasks t \
                  JOIN ancestors a ON t.id = a.parent_id \
+                 WHERE t.deleted_at IS NULL \
              ) \
              SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = $2)",
         )
@@ -1476,10 +1482,13 @@ pub async fn enqueue_run_task_in_tx(
         ));
     }
     let project_status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1")
+        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL")
             .bind(task.project_id)
             .fetch_optional(tx.as_mut())
             .await?;
+    if project_status.is_none() {
+        return Err(QueueError::NotFound("project"));
+    }
     if project_status.as_deref() == Some("archived") {
         return Err(QueueError::Conflict("Project is archived and read-only."));
     }
@@ -1629,10 +1638,13 @@ pub async fn enqueue_merge_run_in_tx(
         .await?
         .ok_or(QueueError::NotFound("run"))?;
     let project_status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1")
+        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL")
             .bind(task.project_id)
             .fetch_optional(tx.as_mut())
             .await?;
+    if project_status.is_none() {
+        return Err(QueueError::NotFound("project"));
+    }
     if project_status.as_deref() == Some("archived") {
         return Err(QueueError::Conflict("Project is archived and read-only."));
     }
@@ -1910,10 +1922,12 @@ pub async fn ensure_project_loop_in_tx(
     project_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<ProjectLoopRecord, QueueError> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1)")
-        .bind(project_id)
-        .fetch_one(tx.as_mut())
-        .await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1 AND deleted_at IS NULL)",
+    )
+    .bind(project_id)
+    .fetch_one(tx.as_mut())
+    .await?;
     if !exists {
         return Err(QueueError::NotFound("project"));
     }
@@ -1981,7 +1995,8 @@ pub async fn set_project_loop_state_in_tx(
     }
     let update_sql = format!(
         "UPDATE project_loops SET state = $1, revision = revision + 1, updated_by = $2, \
-         updated_at = $3 WHERE project_id = $4 AND revision = $5 \
+         paused_by_schedule = false, updated_at = $3 \
+         WHERE project_id = $4 AND revision = $5 \
          RETURNING {LOOP_COLUMNS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(update_sql))

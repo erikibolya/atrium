@@ -1,8 +1,10 @@
 //! HTTP handlers for budget limits and temporary boosts (`/api/v1/projects/{project_id}/...`).
 
 use atrium_contracts::budgets::{
-    BoostListQuery, CreateBoostRequest, RevokeBoostRequest, UpdateBudgetLimitsRequest,
+    BoostKind, BoostListQuery, BoostView, CreateBoostRequest, RevokeBoostRequest,
+    UpdateBudgetLimitsRequest,
 };
+use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::{Validate, ValidationIssue};
 use atrium_core::budget::BudgetLimit;
 use axum::Router;
@@ -20,7 +22,7 @@ use crate::api::http::{
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::budgets::boosts::{
-    BoostService, GrantBoostInput, RevokeBoostInput, grant_boost_in_tx, revoke_boost_in_tx,
+    BoostService, GrantBoostInput, RevokeBoostInput, grant_boost_for_team_in_tx, revoke_boost_in_tx,
 };
 use crate::budgets::error::BudgetActor;
 use crate::budgets::gate::reconcile_waits_in_tx;
@@ -38,6 +40,36 @@ fn parse_query<T: serde::de::DeserializeOwned>(request: &Request) -> ApiResult<T
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyQuery {}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateBoostBody {
+    #[serde(default)]
+    kind: BoostKind,
+    slots: u32,
+    starts_at: Timestamp,
+    expires_at: Timestamp,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    team_id: Option<uuid::Uuid>,
+}
+
+fn boost_view_with_team(
+    view: BoostView,
+    team_id: Option<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    let mut value = serde_json::to_value(view).map_err(|_| ApiError::internal_error())?;
+    if let Some(team_id) = team_id
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert(
+            "team_id".to_owned(),
+            serde_json::Value::String(team_id.to_string()),
+        );
+    }
+    Ok(value)
+}
 
 /// Returns the budgets router merged by `build_router`.
 pub(crate) fn router() -> Router<AppState> {
@@ -199,7 +231,36 @@ async fn list_boosts(
     let service = BoostService::new(state.pool().clone());
     let now = state.auth().now();
     let page = service.list_boosts(project_id, &query, now).await?;
-    json_ok(&page, None)
+    let mut value = serde_json::to_value(&page).map_err(|_| ApiError::internal_error())?;
+    if let Some(items) = value
+        .get_mut("items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for item in items {
+            if let Some(id) = item.get("id").and_then(serde_json::Value::as_str)
+                && let Ok(boost_id) = uuid::Uuid::parse_str(id)
+            {
+                let team_id: Option<uuid::Uuid> = sqlx::query_scalar(
+                    "SELECT team_id FROM temporary_boosts WHERE id = $1 AND project_id = $2",
+                )
+                .bind(boost_id)
+                .bind(project_id)
+                .fetch_optional(state.pool())
+                .await
+                .map_err(|error| database_error(&error))?
+                .flatten();
+                if let Some(team_id) = team_id
+                    && let Some(object) = item.as_object_mut()
+                {
+                    object.insert(
+                        "team_id".to_owned(),
+                        serde_json::Value::String(team_id.to_string()),
+                    );
+                }
+            }
+        }
+    }
+    json_ok(&value, None)
 }
 
 async fn grant_boost(
@@ -224,20 +285,35 @@ async fn grant_boost(
         &["project:write"],
     )
     .await?;
-    let body: CreateBoostRequest = read_json_body(request).await?;
-    validate_body(&body)?;
+    let body: CreateBoostBody = read_json_body(request).await?;
+    let request_body = CreateBoostRequest {
+        kind: body.kind,
+        slots: body.slots,
+        starts_at: body.starts_at,
+        expires_at: body.expires_at,
+        reason: body.reason.clone(),
+    };
+    validate_body(&request_body)?;
+    let team_id = crate::teams::validate_team_in_project_in_tx(
+        &mut tx,
+        project_id,
+        body.team_id,
+        true,
+        "/team_id",
+    )
+    .await?;
     let now = state.auth().now();
     let budget_actor = budget_actor_for(&actor, &context);
     let input = GrantBoostInput::from_request(
         project_id,
-        &body,
+        &request_body,
         Some(actor.account_id),
         now,
         budget_actor,
     )?;
-    let record = grant_boost_in_tx(&mut tx, &input).await?;
+    let record = grant_boost_for_team_in_tx(&mut tx, &input, team_id).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
-    let view = record.to_view(now)?;
+    let view = boost_view_with_team(record.to_view(now)?, record.team_id)?;
     json_ok(&view, None)
 }
 
@@ -262,7 +338,8 @@ async fn get_boost(
     let service = BoostService::new(state.pool().clone());
     let now = state.auth().now();
     let record = service.get_boost(project_id, boost_id, now).await?;
-    json_ok(&record.to_view(now)?, None)
+    let view = boost_view_with_team(record.to_view(now)?, record.team_id)?;
+    json_ok(&view, None)
 }
 
 async fn revoke_boost(
@@ -302,5 +379,6 @@ async fn revoke_boost(
     };
     let outcome = revoke_boost_in_tx(&mut tx, &input).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
-    json_ok(&outcome.boost.to_view(now)?, None)
+    let view = boost_view_with_team(outcome.boost.to_view(now)?, outcome.boost.team_id)?;
+    json_ok(&view, None)
 }

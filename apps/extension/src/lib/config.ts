@@ -88,6 +88,11 @@ export const DEFAULT_CONFIG: Readonly<ConnectionConfig> = Object.freeze({
   projects: [],
 });
 
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+}
+
 export function normalizeServerUrl(value: unknown): string {
   const text = String(value ?? "").trim();
   if (!text) throw new ConfigError("validation_failed", "Server URL is required.");
@@ -99,6 +104,12 @@ export function normalizeServerUrl(value: unknown): string {
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new ConfigError("validation_failed", "Server URL must use http or https.");
+  }
+  if (url.protocol === "http:" && !isLoopbackHostname(url.hostname)) {
+    throw new ConfigError(
+      "validation_failed",
+      "Server URL must use https; plain http is allowed only for localhost, 127.0.0.1 or ::1.",
+    );
   }
   if (url.username || url.password) {
     throw new ConfigError("validation_failed", "Server URL must not contain credentials.");
@@ -233,13 +244,18 @@ function sanitizeConfig(raw: unknown): ConnectionConfig {
     return { ...DEFAULT_CONFIG, profile: null, projects: [] };
   }
   const record = raw as Record<string, unknown>;
-  let serverUrl = DEFAULT_CONFIG.server_url;
+  let serverUrl: string | null = null;
   if (typeof record.server_url === "string") {
     try {
       serverUrl = normalizeServerUrl(record.server_url);
     } catch {
-      serverUrl = DEFAULT_CONFIG.server_url;
+      serverUrl = null;
     }
+  }
+  if (serverUrl === null) {
+    // An invalid/insecure stored origin must never be paired with a retained token (which could
+    // otherwise be replayed against the fallback loopback origin).
+    return { ...DEFAULT_CONFIG, profile: null, projects: [] };
   }
   const token = typeof record.token === "string" ? record.token.trim() : "";
   const hasValidToken = token !== "" && PAT_PATTERN.test(token);

@@ -23,12 +23,13 @@ use crate::auth::RequestContext;
 use crate::authz::{AccessPolicy, Capability, ProjectListScope};
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::projects::access::{
-    authorize_read, lock_and_authorize, record_audit_in_tx, require_actor,
+    authorize_read, lock_and_authorize, lock_and_authorize_lifecycle, record_audit_in_tx,
+    require_actor,
 };
 use crate::projects::http::{
-    BASELINE_REVISION, body_validation_failed, check_expected_revision, database_error,
-    decode_cursor, effective_limit, encode_cursor, escape_like_pattern, json_ok, parse_if_match,
-    parse_path_uuid, parse_query, query_validation_failed, read_json_body,
+    BASELINE_REVISION, body_validation_failed, check_expected_revision, conflict_error,
+    database_error, decode_cursor, effective_limit, encode_cursor, escape_like_pattern, json_ok,
+    parse_if_match, parse_path_uuid, parse_query, query_validation_failed, read_json_body,
     read_json_body_or_default, validate_body, write_error,
 };
 use crate::projects::store;
@@ -247,7 +248,8 @@ async fn list_projects(
     }
     builder
         .push(" WHERE p.status = ")
-        .push_bind(status_str(status));
+        .push_bind(status_str(status))
+        .push(" AND p.deleted_at IS NULL");
     if let Some(q) = q {
         let pattern = format!("%{}%", escape_like_pattern(q));
         builder
@@ -465,15 +467,122 @@ async fn archive_project(
     json_ok(&project.to_view()?, Some(BASELINE_REVISION))
 }
 
+async fn restore_project(
+    State(state): State<AppState>,
+    principal: Principal,
+    context: RequestContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let project =
+        lock_and_authorize_lifecycle(tx.as_mut(), project_id, &actor, Capability::ProjectArchive)
+            .await?;
+    if project.status != ProjectStatus::Archived {
+        return Err(conflict_error("Project is not archived."));
+    }
+    let now = state.auth().now();
+    let row = sqlx::query(
+        "UPDATE projects SET status = 'active', archived_at = NULL, updated_at = $2 \
+         WHERE id = $1 AND deleted_at IS NULL RETURNING id, name, slug, description, status, \
+         archived_at, default_branch, repository_url, verify_command, review_policy, settings, \
+         created_by, created_at, updated_at",
+    )
+    .bind(project_id)
+    .bind(now)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?
+    .ok_or_else(ApiError::not_found)?;
+    let restored = store::project_from_row(&row)?;
+    let audit = AuditRecord::custom(actor.audit_actor(), "project.restored")
+        .with_project_id(project_id)
+        .with_target_ref("project", project_id)
+        .with_metadata(json!({ "status": "active" }));
+    record_audit_in_tx(&mut tx, &context, audit).await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    json_ok(&restored.to_view()?, Some(BASELINE_REVISION))
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    principal: Principal,
+    context: RequestContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    lock_and_authorize_lifecycle(tx.as_mut(), project_id, &actor, Capability::ProjectArchive)
+        .await?;
+    let active_work: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM worker_commands \
+             WHERE project_id = $1 AND status IN ('queued', 'claimed', 'running') \
+         ) OR EXISTS( \
+             SELECT 1 FROM runs r JOIN tasks t ON t.id = r.task_id \
+             WHERE t.project_id = $1 AND t.deleted_at IS NULL \
+               AND r.status IN ('starting', 'running', 'waiting_for_approval') \
+         ) OR EXISTS( \
+             SELECT 1 FROM tasks \
+             WHERE project_id = $1 AND deleted_at IS NULL AND status IN ('running', 'review') \
+         )",
+    )
+    .bind(project_id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    if active_work {
+        return Err(conflict_error(
+            "Project has active work and cannot be deleted.",
+        ));
+    }
+    let now = state.auth().now();
+    let updated = sqlx::query(
+        "UPDATE projects SET deleted_at = $2, updated_at = $2 \
+         WHERE id = $1 AND deleted_at IS NULL RETURNING id",
+    )
+    .bind(project_id)
+    .bind(now)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    if updated.is_none() {
+        return Err(ApiError::not_found());
+    }
+    let audit = AuditRecord::custom(actor.audit_actor(), "project.deleted")
+        .with_project_id(project_id)
+        .with_target_ref("project", project_id)
+        .with_metadata(json!({ "deleted": true }));
+    record_audit_in_tx(&mut tx, &context, audit).await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    json_ok(&json!({ "deleted": true, "project_id": project_id }), None)
+}
+
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/projects", get(list_projects).post(create_project))
         .route(
             "/api/v1/projects/{project_id}",
-            get(get_project).patch(update_project),
+            get(get_project)
+                .patch(update_project)
+                .delete(delete_project),
         )
         .route(
             "/api/v1/projects/{project_id}/archive",
             post(archive_project),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/restore",
+            post(restore_project),
         )
 }

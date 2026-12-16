@@ -61,9 +61,9 @@ async fn load_loop_counts(state: &AppState, project_id: Uuid) -> ApiResult<LoopC
              JOIN tasks t ON t.id = wc.task_id \
              WHERE wc.project_id = $1 AND wc.kind = 'run_task' AND wc.status = 'queued' \
                AND t.project_id = $1)::bigint AS queued, \
-            (SELECT count(*) FROM tasks WHERE project_id = $1 AND status = 'ready')::bigint AS ready, \
-            (SELECT count(*) FROM tasks WHERE project_id = $1 AND status = 'running')::bigint AS running, \
-            (SELECT count(*) FROM tasks WHERE project_id = $1 AND status = 'blocked')::bigint AS blocked",
+            (SELECT count(*) FROM tasks WHERE project_id = $1 AND deleted_at IS NULL AND status = 'ready')::bigint AS ready, \
+            (SELECT count(*) FROM tasks WHERE project_id = $1 AND deleted_at IS NULL AND status = 'running')::bigint AS running, \
+            (SELECT count(*) FROM tasks WHERE project_id = $1 AND deleted_at IS NULL AND status = 'blocked')::bigint AS blocked",
     )
     .bind(project_id)
     .fetch_one(state.pool())

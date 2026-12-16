@@ -31,7 +31,7 @@ use atrium_contracts::reviews::{
 };
 use atrium_contracts::runs::{
     FailureSummaryView, RunCancelRequest, RunCancelResponse, RunDetailView, RunEventListQuery,
-    RunEventPage, RunEventView, RunEvidenceView, RunView, VerifyResultView,
+    RunEventPage, RunEventView, RunEvidenceView, RunPage, RunView, VerifyResultView,
 };
 use atrium_contracts::validation::Validate;
 use axum::Router;
@@ -42,27 +42,32 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::access::{Actor, load_run_authorized, map_queue_error, require_actor};
+use crate::api::access::{
+    Actor, authorize_project, load_run_authorized, map_queue_error, require_actor,
+};
 use crate::api::http::{
-    CursorPosition, check_expected_revision, conflict_error, database_error, decode_cursor,
-    encode_cursor, json_ok, parse_if_match, parse_path_uuid, parse_query_pairs, parse_query_u32,
-    parse_query_u64, query_validation_failed, read_json_body, read_json_body_or_default,
-    reject_unknown_query, single_query_value, timestamp_from_datetime, validate_body,
+    CursorPosition, check_expected_revision, conflict_error, database_error, datetime_from_micros,
+    datetime_micros, decode_cursor, encode_cursor, invalid_query_value, json_ok, parse_if_match,
+    parse_path_uuid, parse_query_pairs, parse_query_u32, parse_query_u64, parse_query_uuid,
+    query_validation_failed, read_json_body, read_json_body_or_default, reject_unknown_query,
+    single_query_value, timestamp_from_datetime, validate_body,
 };
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::queue::rows::{EVENT_COLUMNS, map_event_row};
+use crate::queue::rows::{EVENT_COLUMNS, RUN_COLUMNS, map_event_row, map_run_row};
 use crate::queue::{
     QueueService, ReviewDecisionRecord, ReviewDecisionSource, ReviewDecisionVerdict, RunRecord,
-    RunTransitionInput, lock_run_in_tx, transition_run_in_tx,
+    RunTransitionInput, lock_run_in_tx, parse_run_status, transition_run_in_tx,
 };
+use sqlx::{Postgres, QueryBuilder};
 
 const RUN_LIST_LIMIT_DEFAULT: u32 = 50;
 
 /// Returns the runs/review router merged by [`crate::api::router`].
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/v1/projects/{project_id}/runs", get(list_project_runs))
         .route("/api/v1/runs/{run_id}", get(get_run))
         .route("/api/v1/runs/{run_id}/evidence", get(get_run_evidence))
         .route("/api/v1/runs/{run_id}/events", get(list_run_events))
@@ -333,6 +338,136 @@ async fn build_run_detail(
         run: run_view(run, project_id)?,
         evidence,
     })
+}
+
+/// Lists runs for a project as a cursor page of existing `RunView` records.
+///
+/// Query parameters: `limit` (default 50, 1..=200), `cursor`, repeatable `status`, and optional
+/// `task_id`. Project visibility, deleted-project hiding, archived-project read access and the
+/// `run:read`/`project:read` capability/PAT scope checks reuse the shared authorization helpers.
+#[allow(clippy::too_many_lines)]
+async fn list_project_runs(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project_id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::RunRead,
+        &["project:read", "run:read"],
+    )
+    .await?;
+    let params = parse_query_pairs(request.uri());
+    reject_unknown_query(&params, &["limit", "cursor", "status", "task_id"])?;
+    let statuses = match params.get("status") {
+        Some(values) => {
+            let mut parsed = Vec::with_capacity(values.len());
+            for raw in values {
+                let trimmed = raw.trim();
+                if parse_run_status(trimmed).is_none() {
+                    return Err(invalid_query_value("status", "Unknown run status."));
+                }
+                if !parsed.iter().any(|value: &String| value == trimmed) {
+                    parsed.push(trimmed.to_owned());
+                }
+            }
+            parsed
+        }
+        None => Vec::new(),
+    };
+    let task_id = parse_query_uuid(&params, "task_id")?;
+    if let Some(task_id) = task_id {
+        let exists: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM tasks WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(task_id)
+        .bind(project_id)
+        .fetch_optional(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?;
+        if exists.is_none() {
+            return Err(ApiError::not_found());
+        }
+    }
+    let limit = parse_query_u32(&params, "limit")?.unwrap_or(RUN_LIST_LIMIT_DEFAULT);
+    if !(1..=200).contains(&limit) {
+        return Err(query_validation_failed(vec![
+            atrium_contracts::validation::ValidationIssue::query(
+                "/limit",
+                "out_of_range",
+                "Must be between 1 and 200.",
+            ),
+        ]));
+    }
+    let mut sorted_statuses = statuses.clone();
+    sorted_statuses.sort_unstable();
+    let scope = format!(
+        "project_runs:v1:project={project_id}:status={}:task={}",
+        sorted_statuses.join(","),
+        task_id.map_or_else(String::new, |id| id.to_string())
+    );
+    let cursor = single_query_value(&params, "cursor")?
+        .map(|raw| decode_cursor(raw, &scope))
+        .transpose()?;
+
+    let mut builder = QueryBuilder::<Postgres>::new(format!(
+        "SELECT {RUN_COLUMNS} FROM runs \
+         WHERE task_id IN (SELECT id FROM tasks WHERE project_id = "
+    ));
+    builder
+        .push_bind(project_id)
+        .push(" AND deleted_at IS NULL)");
+    if let Some(task_id) = task_id {
+        builder.push(" AND task_id = ").push_bind(task_id);
+    }
+    if !statuses.is_empty() {
+        builder
+            .push(" AND status = ANY(")
+            .push_bind(statuses.clone())
+            .push(")");
+    }
+    if let Some(cursor) = cursor {
+        builder
+            .push(" AND (created_at, id) < (")
+            .push_bind(datetime_from_micros(cursor.key)?)
+            .push(", ")
+            .push_bind(cursor.id)
+            .push(")");
+    }
+    builder
+        .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+        .push_bind(i64::from(limit) + 1);
+    let rows = builder
+        .build()
+        .fetch_all(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?;
+    let page_size = usize::try_from(limit).map_err(|_| ApiError::internal_error())?;
+    let has_more = rows.len() > page_size;
+    let mut items = Vec::with_capacity(rows.len().min(page_size));
+    let mut last_cursor = None;
+    for row in rows.iter().take(page_size) {
+        let run = map_run_row(row).map_err(map_queue_error)?;
+        last_cursor = Some(CursorPosition {
+            key: datetime_micros(run.created_at)?,
+            id: run.id,
+        });
+        items.push(run_view(&run, project_id)?);
+    }
+    let next_cursor = if has_more {
+        last_cursor
+            .map(|position| encode_cursor(&scope, position))
+            .transpose()?
+    } else {
+        None
+    };
+    let page = RunPage::new(items, next_cursor);
+    json_ok(&page, None)
 }
 
 async fn get_run(

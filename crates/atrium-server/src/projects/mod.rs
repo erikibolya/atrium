@@ -40,12 +40,12 @@
 //! P1-04 owns this module and mounts its routes through [`router`]. Shared server wiring lives in
 //! `lib.rs` and must not be edited concurrently by this module's owner.
 
-mod access;
+pub(crate) mod access;
 mod handlers_agents;
 mod handlers_memberships;
 mod handlers_projects;
 mod handlers_roles;
-mod http;
+pub(crate) mod http;
 mod store;
 
 use axum::Router;

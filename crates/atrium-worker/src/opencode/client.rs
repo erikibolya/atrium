@@ -624,6 +624,7 @@ impl OpenCodeClient {
         let mut skipped_events = 0u64;
         let mut events_truncated = false;
         let mut reconnects = 0usize;
+        let mut using_legacy_event_path = false;
         loop {
             if cancel.is_cancelled() {
                 return Err(OpenCodeError::cancelled("event stream"));
@@ -637,9 +638,14 @@ impl OpenCodeClient {
                 io_timeout: self.resolved.config.request_timeout.min(remaining),
                 max_header_bytes: self.resolved.config.max_header_bytes,
             };
+            let event_path = if using_legacy_event_path {
+                &self.resolved.config.legacy_event_path
+            } else {
+                &self.resolved.config.event_path
+            };
             let request = HttpRequest {
                 method: "GET",
-                path: &self.resolved.config.event_path,
+                path: event_path.as_str(),
                 accept: SSE_ACCEPT,
                 content_type: None,
                 body: None,
@@ -654,6 +660,20 @@ impl OpenCodeClient {
             .await
             .map_err(|error| self.map_http_error("event stream", error, overall, "event stream"))?;
             let status = response.status;
+            if matches!(status, 404 | 405 | 501)
+                && !using_legacy_event_path
+                && self.resolved.config.legacy_event_path != self.resolved.config.event_path
+            {
+                let _ = response
+                    .read_body(
+                        self.resolved.config.max_response_bytes.min(64 * 1024),
+                        timeouts.io_timeout,
+                        cancel,
+                    )
+                    .await;
+                using_legacy_event_path = true;
+                continue;
+            }
             if !(200..300).contains(&status) {
                 let body = match response
                     .read_body(

@@ -1,6 +1,6 @@
 import * as React from "react";
-import { Search, Server } from "lucide-react";
-import { Badge, Input, Select } from "@atrium/ui";
+import { RefreshCw, Search, Server } from "lucide-react";
+import { Badge, Button, Input, Select } from "@atrium/ui";
 import { localizedError } from "../../lib/errors";
 import { useOpsI18n } from "../../lib/i18n";
 import { useOpsQuery } from "../../lib/use-query";
@@ -15,7 +15,17 @@ import {
   StateBadge,
   statusLabel,
 } from "../components";
-import type { OpsWorkerDetailView, WorkerHealthStatus } from "../../lib/types";
+import type {
+  OpsWorkerDetailView,
+  StaleBuildSnapshot,
+  UpdateJobView,
+  WorkerHealthStatus,
+} from "../../lib/types";
+import {
+  ScheduleUpdateDialog,
+  UpdateJobDetailDialog,
+  WorkerUpdatesPanel,
+} from "./WorkerUpdates";
 
 const WORKER_STATUSES: WorkerHealthStatus[] = [
   "idle",
@@ -39,12 +49,58 @@ export function WorkersView({
   const [statusFilter, setStatusFilter] = React.useState<string>("all");
   const [nameFilter, setNameFilter] = React.useState("");
   const [selectedId, setSelectedId] = React.useState<string | undefined>(undefined);
+  const [updatesReloadKey, setUpdatesReloadKey] = React.useState(0);
+  const [jobDetailId, setJobDetailId] = React.useState<string | undefined>(undefined);
+  const [scheduleTarget, setScheduleTarget] = React.useState<{
+    workerIds: string[];
+    expectedCommit?: string;
+  } | null>(null);
+  const [staleOverride, setStaleOverride] = React.useState<StaleBuildSnapshot | undefined>(
+    undefined,
+  );
+  const [refreshingStale, setRefreshingStale] = React.useState(false);
+  const [staleActionError, setStaleActionError] = React.useState<unknown>(undefined);
 
   const listQuery = useOpsQuery(
     (signal) => api.getWorkers(signal),
     [api, refreshKey],
     onAuthError,
   );
+  const jobsQuery = useOpsQuery(
+    (signal) => api.listUpdateJobs({ limit: 50 }, signal),
+    [api, refreshKey, updatesReloadKey],
+    onAuthError,
+  );
+  const staleQuery = useOpsQuery(
+    (signal) => api.getStaleBuilds(signal),
+    [api, refreshKey, updatesReloadKey],
+    onAuthError,
+  );
+  const staleSnapshot = staleOverride ?? staleQuery.data;
+
+  const refreshStale = async () => {
+    if (!permissions.canManageUpdates || refreshingStale) return;
+    setRefreshingStale(true);
+    setStaleActionError(undefined);
+    try {
+      const snapshot = await api.refreshStaleBuilds();
+      setStaleOverride(snapshot);
+      setUpdatesReloadKey((key) => key + 1);
+    } catch (caught) {
+      if (onAuthError(caught)) return;
+      setStaleActionError(caught);
+    } finally {
+      setRefreshingStale(false);
+    }
+  };
+
+  const openScheduleForSelected = () => {
+    const snapshot = staleSnapshot;
+    setScheduleTarget({
+      workerIds: [],
+      ...(snapshot?.expected_commit ? { expectedCommit: snapshot.expected_commit } : {}),
+    });
+  };
 
   const workers = React.useMemo(() => {
     const items = listQuery.data?.workers ?? [];
@@ -67,8 +123,21 @@ export function WorkersView({
   }, [listQuery.data, selectedId]);
 
   return (
-    <div data-testid="ops-workers" className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-2">
-      <h1 className="text-sm font-semibold text-primary">{t("workers.title")}</h1>
+    <div data-testid="ops-workers" className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-sm font-semibold text-primary">{t("workers.title")}</h1>
+        <Button
+          type="button"
+          variant="primary"
+          size="xs"
+          disabled={!permissions.canManageUpdates}
+          title={!permissions.canManageUpdates ? t("access.locked.scope") : undefined}
+          onClick={openScheduleForSelected}
+        >
+          <RefreshCw aria-hidden="true" className="size-3" />
+          {t("workers.updates.schedule")}
+        </Button>
+      </div>
       <ErrorOrLoading
         loading={listQuery.loading}
         error={listQuery.error}
@@ -76,7 +145,8 @@ export function WorkersView({
         loadingLabel={t("workers.loading")}
       >
         {listQuery.data ? (
-          <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 xl:grid-cols-[minmax(0,1fr)_22rem]">
+          <div className="flex flex-col gap-2">
+          <div className="grid min-h-[24rem] grid-cols-1 gap-2 xl:grid-cols-[minmax(0,1fr)_22rem]">
             <OpsPanel
               title={t("workers.title")}
               icon={<Server aria-hidden="true" />}
@@ -223,15 +293,59 @@ export function WorkersView({
                   api={api}
                   workerId={selectedId}
                   canMutate={permissions.canMutate}
+                  canManageUpdates={permissions.canManageUpdates}
+                  updateJobs={jobsQuery.data?.items ?? []}
                   refreshKey={refreshKey}
                   onAuthError={onAuthError}
                   renderAction={renderAction}
+                  onRequestUpdate={(detail) =>
+                    setScheduleTarget({
+                      workerIds: [detail.worker_id],
+                      ...(detail.expected_commit
+                        ? { expectedCommit: detail.expected_commit }
+                        : {}),
+                    })
+                  }
                 />
               )}
             </OpsPanel>
           </div>
+          <WorkerUpdatesPanel
+            api={api}
+            refreshKey={refreshKey}
+            onAuthError={onAuthError}
+            permissions={permissions}
+            workers={listQuery.data.workers}
+            jobsQuery={jobsQuery}
+            staleQuery={staleQuery}
+            staleSnapshot={staleSnapshot}
+            refreshingStale={refreshingStale}
+            staleActionError={staleActionError}
+            onRefreshStale={() => void refreshStale()}
+            onInspectJob={(jobId) => setJobDetailId(jobId)}
+          />
+          </div>
         ) : null}
       </ErrorOrLoading>
+      {scheduleTarget ? (
+        <ScheduleUpdateDialog
+          api={api}
+          workers={listQuery.data?.workers ?? []}
+          initialWorkerIds={scheduleTarget.workerIds}
+          {...(scheduleTarget.expectedCommit ? { expectedCommit: scheduleTarget.expectedCommit } : {})}
+          onClose={() => setScheduleTarget(null)}
+          onScheduled={() => setUpdatesReloadKey((key) => key + 1)}
+          onAuthError={onAuthError}
+        />
+      ) : null}
+      {jobDetailId ? (
+        <UpdateJobDetailDialog
+          api={api}
+          jobId={jobDetailId}
+          onClose={() => setJobDetailId(undefined)}
+          onAuthError={onAuthError}
+        />
+      ) : null}
     </div>
   );
 }
@@ -240,16 +354,22 @@ function WorkerDetail({
   api,
   workerId,
   canMutate,
+  canManageUpdates,
+  updateJobs,
   refreshKey,
   onAuthError,
   renderAction,
+  onRequestUpdate,
 }: {
   api: OpsViewProps["api"];
   workerId: string;
   canMutate: boolean;
+  canManageUpdates: boolean;
+  updateJobs: UpdateJobView[];
   refreshKey: number;
   onAuthError: (error: unknown) => boolean;
   renderAction?: OpsViewProps["renderAction"];
+  onRequestUpdate?: (detail: OpsWorkerDetailView) => void;
 }) {
   const i18n = useOpsI18n();
   const { t, formatDateTime, formatDuration, formatNumber } = i18n;
@@ -268,6 +388,15 @@ function WorkerDetail({
   }
   if (!detailQuery.data) return <EmptyState message={t("workers.detailEmpty")} />;
   const detail: OpsWorkerDetailView = detailQuery.data;
+  const latestJob = [...updateJobs]
+    .filter((job) => job.worker_id === detail.worker_id)
+    .sort((left, right) => right.created_at.localeCompare(left.created_at))[0];
+  const requestLocked =
+    !canManageUpdates || detail.status === "revoked"
+      ? detail.status === "revoked"
+        ? t("workers.updates.workerLocked")
+        : t("access.locked.scope")
+      : undefined;
   return (
     <div data-testid="worker-detail" className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -275,16 +404,32 @@ function WorkerDetail({
           <div className="text-xs font-semibold text-primary">{detail.name}</div>
           <div className="font-mono text-[10px] text-muted">{detail.worker_id}</div>
         </div>
-        <OpsActionSlot
-          target={{
-            kind: "worker",
-            id: detail.worker_id,
-            name: detail.name,
-            status: detail.status,
-          }}
-          canMutate={canMutate}
-          renderAction={renderAction}
-        />
+        <div className="flex flex-wrap items-center gap-1">
+          <Button
+            type="button"
+            variant="primary"
+            size="xs"
+            data-testid="request-worker-update"
+            disabled={Boolean(requestLocked)}
+            title={requestLocked}
+            onClick={() => {
+              if (!requestLocked) onRequestUpdate?.(detail);
+            }}
+          >
+            <RefreshCw aria-hidden="true" className="size-3" />
+            {t("workers.updates.request")}
+          </Button>
+          <OpsActionSlot
+            target={{
+              kind: "worker",
+              id: detail.worker_id,
+              name: detail.name,
+              status: detail.status,
+            }}
+            canMutate={canMutate}
+            renderAction={renderAction}
+          />
+        </div>
       </div>
       <dl className="m-0">
         <KeyValue label={t("workers.status")}>
@@ -435,6 +580,34 @@ function WorkerDetail({
           </dl>
         ) : (
           <p className="m-0 text-xs text-muted">{t("workers.buildStatusUnavailable")}</p>
+        )}
+      </section>
+
+      <section
+        aria-label={t("workers.updates.latestStatus")}
+        data-testid="worker-latest-update"
+        className="rounded-sm border border-subtle p-2"
+      >
+        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {t("workers.updates.latestStatus")}
+        </h2>
+        {latestJob ? (
+          <dl className="m-0">
+            <KeyValue label={t("workers.updates.jobId")} mono>
+              {latestJob.job_id}
+            </KeyValue>
+            <KeyValue label={t("workers.updates.status")}>
+              <StateBadge state={latestJob.status} label={statusLabel(t, latestJob.status)} />
+            </KeyValue>
+            <KeyValue label={t("workers.updates.targetVersion")} mono>
+              {latestJob.target_version}
+            </KeyValue>
+            <KeyValue label={t("workers.updates.updated")}>
+              {formatDateTime(latestJob.updated_at)}
+            </KeyValue>
+          </dl>
+        ) : (
+          <p className="m-0 text-xs text-muted">{t("workers.updates.latestNone")}</p>
         )}
       </section>
     </div>

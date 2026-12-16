@@ -210,6 +210,8 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "created_by",
             "created_at",
             "updated_at",
+            // Added additively by forward migration 0019_lifecycle.sql (soft-delete lifecycle).
+            "deleted_at",
         ]),
     );
     tables.insert(
@@ -278,6 +280,12 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "status",
             "created_at",
             "updated_at",
+            // Added additively by forward migration 0020_teams.sql (team-scoped role authoring).
+            "team_id",
+            "agent_name",
+            "model",
+            "prompt",
+            "permissions",
         ]),
     );
     tables.insert(
@@ -292,6 +300,11 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "config",
             "created_at",
             "updated_at",
+            // Added additively by forward migration 0020_teams.sql (team/roster parity).
+            "team_id",
+            "desk_index",
+            "model",
+            "avatar",
         ]),
     );
     tables.insert(

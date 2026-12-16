@@ -153,6 +153,19 @@ pub struct ListKnowledgeFilter {
     pub cursor: Option<KnowledgeKeysetPosition>,
 }
 
+/// Extra curation filters applied additively by `list_with_extra`.
+#[derive(Debug, Clone, Default)]
+pub struct ListKnowledgeExtra {
+    /// Case-insensitive substring search over title/summary/body.
+    pub query: Option<String>,
+    /// Filter by pinned flag.
+    pub pinned: Option<bool>,
+    /// Filter to entries whose `review_after` is set and <= this timestamp.
+    pub review_after: Option<OffsetDateTime>,
+    /// Include archived/disabled rows (excluded by default).
+    pub include_archived: bool,
+}
+
 /// One page of knowledge document records.
 #[derive(Debug)]
 pub struct KnowledgeListResult {
@@ -741,6 +754,22 @@ impl KnowledgeService {
         &self,
         filter: &ListKnowledgeFilter,
     ) -> Result<KnowledgeListResult, KnowledgeServiceError> {
+        self.list_with_extra(filter, &ListKnowledgeExtra::default())
+            .await
+    }
+
+    /// Lists knowledge documents with additive curation filters (`q`, `pinned`, `review_after`,
+    /// `include_archived`) while preserving default Active-only listing and visibility rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, corrupt-row or database errors.
+    #[allow(clippy::too_many_lines)]
+    pub async fn list_with_extra(
+        &self,
+        filter: &ListKnowledgeFilter,
+        extra: &ListKnowledgeExtra,
+    ) -> Result<KnowledgeListResult, KnowledgeServiceError> {
         if filter.limit == 0 || filter.limit > 200 {
             return Err(KnowledgeServiceError::Conflict(
                 "Knowledge list limit is out of range.",
@@ -763,6 +792,28 @@ impl KnowledgeService {
                 .push(" AND status = ANY(")
                 .push_bind(statuses)
                 .push(")");
+        }
+        if !extra.include_archived {
+            builder.push(" AND archived_at IS NULL AND disabled_at IS NULL");
+        }
+        if let Some(query) = extra.query.as_deref() {
+            let pattern = format!("%{}%", crate::api::http::escape_like_pattern(query));
+            builder
+                .push(" AND (title ILIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '\\' OR COALESCE(summary, '') ILIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '\\' OR body ILIKE ")
+                .push_bind(pattern)
+                .push(" ESCAPE '\\')");
+        }
+        if let Some(pinned) = extra.pinned {
+            builder.push(" AND pinned = ").push_bind(pinned);
+        }
+        if let Some(review_after) = extra.review_after {
+            builder
+                .push(" AND review_after IS NOT NULL AND review_after <= ")
+                .push_bind(review_after);
         }
         if !filter.manager_view {
             builder
@@ -928,6 +979,7 @@ pub(crate) async fn load_active_snapshots(
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {DOCUMENT_COLUMNS} FROM knowledge_documents \
          WHERE project_id = $1 AND status = 'active' \
+           AND archived_at IS NULL AND disabled_at IS NULL \
          ORDER BY created_at ASC, id ASC"
     )))
     .bind(project_id)
@@ -1101,7 +1153,7 @@ pub(crate) async fn append_knowledge_event(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_audit_in_tx(
     tx: &mut Transaction<'_, Postgres>,
-    action: &'static str,
+    action: &str,
     actor: AuditActor,
     outcome: AuditOutcome,
     project_id: Uuid,

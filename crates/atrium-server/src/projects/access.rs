@@ -141,6 +141,35 @@ pub async fn lock_and_authorize(
     Ok(project)
 }
 
+/// Locks a non-deleted project row and checks visibility plus a manager-level capability without
+/// applying the archived read-only conflict.
+///
+/// Used by lifecycle transitions that intentionally operate on archived projects (restore) or
+/// remove the project altogether (soft delete); callers validate the allowed source status.
+pub async fn lock_and_authorize_lifecycle(
+    connection: &mut PgConnection,
+    project_id: Uuid,
+    actor: &Actor<'_>,
+    capability: Capability,
+) -> ApiResult<ProjectRow> {
+    let Some(project) = store::lock_project(connection, project_id)
+        .await
+        .map_err(role_from_store)?
+    else {
+        return Err(ApiError::not_found());
+    };
+    let role = store::fetch_membership_role(connection, project_id, actor.account_id)
+        .await
+        .map_err(role_from_store)?;
+    if !AccessPolicy::can_view_project(actor.global_role, role) {
+        return Err(ApiError::not_found());
+    }
+    if !AccessPolicy::can(actor.global_role, role, capability) {
+        return Err(forbidden_error());
+    }
+    Ok(project)
+}
+
 /// Attaches request correlation metadata to an audit record.
 pub fn with_request_context(mut record: AuditRecord, context: &RequestContext) -> AuditRecord {
     record = record.with_request_id(context.request_id);

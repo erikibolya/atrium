@@ -146,16 +146,27 @@ fn mcp_tool_schema_export_is_deterministic_and_fresh() {
     assert_eq!(doc["x-atrium-server-name"], "atrium");
     let tools = doc["tools"].as_array().expect("tools array");
     let expected_names = [
+        "atrium_agent_list",
+        "atrium_board_get",
         "atrium_capture_propose",
+        "atrium_knowledge_get",
         "atrium_knowledge_list",
         "atrium_knowledge_propose",
+        "atrium_knowledge_search",
+        "atrium_loop_get",
+        "atrium_metrics_get",
         "atrium_project_get",
         "atrium_project_list",
+        "atrium_queue_get",
+        "atrium_run_events_list",
         "atrium_run_evidence_get",
+        "atrium_run_get",
         "atrium_run_list",
         "atrium_task_create",
         "atrium_task_get",
         "atrium_task_list",
+        "atrium_task_status_get",
+        "atrium_task_transitions_list",
     ];
     let names: Vec<&str> = tools
         .iter()
@@ -231,7 +242,7 @@ fn mcp_tool_schema_export_is_deterministic_and_fresh() {
 
 #[test]
 fn mcp_tool_surface_excludes_human_only_admin_merge_and_token_tools() {
-    assert_eq!(tool_registry().len(), 10);
+    assert_eq!(tool_registry().len(), 21);
     for spec in MCP_TOOL_SPECS {
         assert!(spec.name.starts_with("atrium_"));
         let segments: Vec<&str> = spec.name.split('_').collect();
@@ -247,8 +258,8 @@ fn mcp_tool_surface_excludes_human_only_admin_merge_and_token_tools() {
         }
         let lower = spec.name.to_lowercase();
         for forbidden in [
-            "approve", "activate", "reject", "curate", "merge", "queue", "cancel", "token",
-            "admin", "ops", "budget", "boost", "worker", "design", "review", "command", "secret",
+            "approve", "activate", "reject", "curate", "merge", "cancel", "token", "admin", "ops",
+            "budget", "boost", "worker", "design", "review", "command", "secret",
         ] {
             assert!(
                 !lower.contains(forbidden),

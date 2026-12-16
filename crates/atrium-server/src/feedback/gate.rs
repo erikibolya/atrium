@@ -542,7 +542,7 @@ pub async fn persisted_feedback_summary(pool: &PgPool, task_id: Uuid) -> Result<
     let row = sqlx::query(
         "SELECT last_feedback_signature, same_signature_streak, needs_attention_reason, \
          attempts_used, max_attempts, infra_attempts, max_infra_attempts \
-         FROM tasks WHERE id = $1",
+         FROM tasks WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(task_id)
     .fetch_optional(pool)

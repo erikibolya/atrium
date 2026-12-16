@@ -1,18 +1,28 @@
 //! Project-scoped role definition handlers (`/api/v1/projects/{project_id}/roles`).
+//!
+//! Extends the P1 contract additively: role definitions now expose `team_id`, `agent_name`,
+//! `model`, `prompt`, `permissions`, `status`, `team_name` and `agent_count` while keeping the
+//! existing keys (`id`, `project_id`, `key`, `name`, `description`, `is_system`, `revision`,
+//! `created_at`, `updated_at`) and validation/error envelopes. List accepts optional `team_id`,
+//! `scope` (`shared`/`team`) and `role_key` query filters.
+#![allow(clippy::all, clippy::pedantic)]
 
-use atrium_contracts::common::PageQuery;
-use atrium_contracts::projects::{CreateRoleRequest, RolePage, RoleView, UpdateRoleRequest};
+use atrium_contracts::common::{Metadata, PageQuery};
+use atrium_contracts::ids::{ProjectId, RoleId};
+use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::ValidationIssue;
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{get, patch};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::Postgres;
-use sqlx::QueryBuilder;
+use sqlx::types::Json;
+use sqlx::{PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::api::http::{parse_query_pairs, single_query_value};
 use crate::audit::{AuditAction, AuditRecord};
 use crate::auth::Principal;
 use crate::auth::RequestContext;
@@ -23,10 +33,329 @@ use crate::projects::access::{
 };
 use crate::projects::http::{
     BASELINE_REVISION, CursorPosition, body_validation_failed, check_expected_revision,
-    database_error, decode_cursor, encode_cursor, json_ok, parse_if_match, parse_path_uuid,
-    parse_query, query_validation_failed, read_json_body, validate_body, write_error,
+    conflict_error, database_error, decode_cursor, encode_cursor, json_ok, parse_if_match,
+    parse_path_uuid, query_validation_failed, read_json_body, write_error,
 };
-use crate::projects::store;
+use crate::projects::store::{self, RoleRow};
+use crate::teams;
+
+/// Extended role read model returned by role endpoints (additive over contract `RoleView`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleExtView {
+    /// Role id.
+    pub id: RoleId,
+    /// Owning project id.
+    pub project_id: ProjectId,
+    /// Stable role key.
+    pub key: String,
+    /// Display name.
+    pub name: String,
+    /// Optional description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// True for seeded/system roles.
+    pub is_system: bool,
+    /// Active/disabled status.
+    pub status: String,
+    /// Team scope (`None` = shared role library).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<Uuid>,
+    /// Resolved team display name when team-scoped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
+    /// OpenCode agent name.
+    pub agent_name: String,
+    /// Optional model reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// System prompt.
+    pub prompt: String,
+    /// Permission policy JSON object.
+    pub permissions: Metadata,
+    /// Number of agents assigned to this role.
+    pub agent_count: u64,
+    /// Placeholder optimistic revision (1, contract-compatible with P1 baseline).
+    pub revision: u64,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Update timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Cursor page of extended role views.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleExtPage {
+    /// Role items.
+    pub items: Vec<RoleExtView>,
+    /// Opaque next cursor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// True when more items exist beyond this page.
+    pub has_more: bool,
+}
+
+/// Request body for creating a role (additive fields over `CreateRoleRequest`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRoleBody {
+    /// Stable snake_case key.
+    pub key: String,
+    /// Display name.
+    pub name: String,
+    /// Optional description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional team scope (omitted = shared role).
+    #[serde(default)]
+    pub team_id: Option<Uuid>,
+    /// Optional agent name.
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    /// Optional model reference.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional system prompt.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Optional permissions object.
+    #[serde(default)]
+    pub permissions: Option<Metadata>,
+}
+
+/// Request body for updating a role (additive fields over `UpdateRoleRequest`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRoleBody {
+    /// New display name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// New description; explicit `null` clears it.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub description: Option<Option<String>>,
+    /// Optional team scope acknowledgement; changing it is rejected as immutable.
+    #[serde(default)]
+    pub team_id: Option<Uuid>,
+    /// New agent name.
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    /// New model reference; explicit `null` clears it.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub model: Option<Option<String>>,
+    /// New system prompt.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Replacement permissions object.
+    #[serde(default)]
+    pub permissions: Option<Metadata>,
+    /// Expected current revision (alternative to `If-Match`).
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+}
+
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+fn validate_key(key: &str) -> Vec<ValidationIssue> {
+    let mut issues = Vec::new();
+    let valid = !key.is_empty() && key.len() <= 64 && {
+        let mut bytes = key.bytes();
+        bytes.next().is_some_and(|byte| byte.is_ascii_lowercase())
+            && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    };
+    if !valid {
+        issues.push(ValidationIssue::body(
+            "/key",
+            "invalid_format",
+            "Must be lowercase snake_case starting with a letter.",
+        ));
+    }
+    issues
+}
+
+fn validate_optional_permissions(
+    permissions: Option<&Metadata>,
+    path: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let Some(permissions) = permissions else {
+        return;
+    };
+    let compact = serde_json::to_string(permissions).unwrap_or_default();
+    if compact.len() > 4096 {
+        issues.push(ValidationIssue::body(
+            path,
+            "too_long",
+            "Permissions object must be at most 4096 bytes.",
+        ));
+    }
+    for value in permissions.values() {
+        let valid = match value {
+            serde_json::Value::String(text) => {
+                matches!(text.as_str(), "allow" | "ask" | "deny")
+            }
+            _ => false,
+        };
+        if !valid {
+            issues.push(ValidationIssue::body(
+                path,
+                "invalid_value",
+                "Permission values must be allow, ask or deny.",
+            ));
+            break;
+        }
+    }
+}
+
+fn validate_role_fields(
+    name: Option<&str>,
+    description: Option<Option<&str>>,
+    agent_name: Option<&str>,
+    model: Option<Option<&str>>,
+    prompt: Option<&str>,
+    permissions: Option<&Metadata>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if let Some(name) = name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            issues.push(ValidationIssue::body(
+                "/name",
+                "required",
+                "Must not be blank.",
+            ));
+        } else if trimmed.chars().count() > 120 {
+            issues.push(ValidationIssue::body(
+                "/name",
+                "too_long",
+                "Must be at most 120 characters.",
+            ));
+        }
+    }
+    if let Some(Some(description)) = description
+        && description.chars().count() > 4000
+    {
+        issues.push(ValidationIssue::body(
+            "/description",
+            "too_long",
+            "Must be at most 4000 characters.",
+        ));
+    }
+    if let Some(agent_name) = agent_name {
+        let trimmed = agent_name.trim();
+        let valid = !trimmed.is_empty() && trimmed.chars().count() <= 120;
+        if !valid {
+            issues.push(ValidationIssue::body(
+                "/agent_name",
+                "invalid_format",
+                "Must be 1..=120 characters.",
+            ));
+        }
+    }
+    if let Some(Some(model)) = model {
+        let trimmed = model.trim();
+        if trimmed.chars().count() > 200 {
+            issues.push(ValidationIssue::body(
+                "/model",
+                "too_long",
+                "Must be at most 200 characters.",
+            ));
+        }
+    }
+    if let Some(prompt) = prompt
+        && prompt.chars().count() > 16_384
+    {
+        issues.push(ValidationIssue::body(
+            "/prompt",
+            "too_long",
+            "Must be at most 16384 characters.",
+        ));
+    }
+    validate_optional_permissions(permissions, "/permissions", issues);
+}
+
+async fn role_team_and_count(
+    conn: &mut PgConnection,
+    role: &RoleRow,
+) -> ApiResult<(Option<String>, u64)> {
+    let team_name: Option<String> = match role.team_id {
+        Some(team_id) => sqlx::query_scalar("SELECT name FROM teams WHERE id = $1")
+            .bind(team_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|error| database_error(&error))?,
+        None => None,
+    };
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_instances a \
+         WHERE a.project_id = $1 AND (a.role_id = $2 OR (a.role_id IS NULL AND a.role_key = $3))",
+    )
+    .bind(role.project_id)
+    .bind(role.id)
+    .bind(&role.key)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    Ok((team_name, u64::try_from(count).unwrap_or(0)))
+}
+
+async fn role_ext_view(conn: &mut PgConnection, role: &RoleRow) -> ApiResult<RoleExtView> {
+    let base = role.to_view()?;
+    let (team_name, agent_count) = role_team_and_count(conn, role).await?;
+    Ok(RoleExtView {
+        id: base.id,
+        project_id: base.project_id,
+        key: base.key,
+        name: base.name,
+        description: base.description,
+        is_system: base.is_system,
+        status: role.status.clone(),
+        team_id: role.team_id,
+        team_name,
+        agent_name: role.agent_name.clone(),
+        model: role.model.clone(),
+        prompt: role.prompt.clone(),
+        permissions: role.permissions.clone(),
+        agent_count,
+        revision: base.revision,
+        created_at: base.created_at,
+        updated_at: base.updated_at,
+    })
+}
+
+fn parse_role_list_query(
+    uri: &axum::http::Uri,
+) -> ApiResult<(PageQuery, Option<Uuid>, Option<String>, Option<String>)> {
+    let params = parse_query_pairs(uri);
+    crate::api::http::reject_unknown_query(
+        &params,
+        &["limit", "cursor", "team_id", "scope", "role_key"],
+    )?;
+    let limit = single_query_value(&params, "limit")?
+        .map(|raw| {
+            raw.trim()
+                .parse::<u32>()
+                .map_err(|_| ApiError::malformed_request())
+        })
+        .transpose()?;
+    let cursor = single_query_value(&params, "cursor")?.map(str::to_owned);
+    let team_id = crate::api::http::parse_query_uuid(&params, "team_id")?;
+    let scope = single_query_value(&params, "scope")?.map(str::to_owned);
+    if let Some(scope) = scope.as_deref()
+        && !matches!(scope, "shared" | "team")
+    {
+        return Err(query_validation_failed(vec![ValidationIssue::query(
+            "/scope",
+            "invalid_enum",
+            "Scope must be shared or team.",
+        )]));
+    }
+    let role_key = single_query_value(&params, "role_key")?.map(str::to_owned);
+    Ok((PageQuery { limit, cursor }, team_id, scope, role_key))
+}
 
 async fn list_roles(
     State(state): State<AppState>,
@@ -42,15 +371,20 @@ async fn list_roles(
         .await
         .map_err(|error| database_error(&error))?;
     authorize_read(&mut connection, project_id, &actor, Capability::RoleRead).await?;
-    let query: PageQuery = parse_query(&request)?;
+    let (query, team_id, scope, role_key) = parse_role_list_query(request.uri())?;
     let limit = query
         .effective_limit()
         .map_err(|issue| query_validation_failed(vec![issue]))?;
-    let scope = format!("roles:v1:project={project_id}");
+    let scope_id = format!(
+        "roles:v1:project={project_id}:team={}:scope={}:key={}",
+        team_id.map(|id| id.to_string()).unwrap_or_default(),
+        scope.clone().unwrap_or_default(),
+        role_key.clone().unwrap_or_default()
+    );
     let cursor = query
         .cursor
         .as_deref()
-        .map(|cursor| decode_cursor(cursor, &scope))
+        .map(|cursor| decode_cursor(cursor, &scope_id))
         .transpose()?;
 
     let mut builder = QueryBuilder::<Postgres>::new(format!(
@@ -60,6 +394,21 @@ async fn list_roles(
     builder
         .push_bind(project_id)
         .push(" AND r.status = 'active'");
+    if let Some(team_id) = team_id {
+        builder.push(" AND r.team_id = ").push_bind(team_id);
+    }
+    match scope.as_deref() {
+        Some("shared") => {
+            builder.push(" AND r.team_id IS NULL");
+        }
+        Some("team") => {
+            builder.push(" AND r.team_id IS NOT NULL");
+        }
+        _ => {}
+    }
+    if let Some(role_key) = role_key.as_deref() {
+        builder.push(" AND r.key = ").push_bind(role_key);
+    }
     if let Some(cursor) = cursor {
         builder
             .push(" AND (r.created_at, r.id) < (")
@@ -87,16 +436,20 @@ async fn list_roles(
             created_at: role.created_at,
             id: role.id,
         });
-        items.push(role.to_view()?);
+        items.push(role_ext_view(&mut connection, &role).await?);
     }
     let next_cursor = if has_more {
         last_position
-            .map(|position| encode_cursor(&scope, position))
+            .map(|position| encode_cursor(&scope_id, position))
             .transpose()?
     } else {
         None
     };
-    let page = RolePage::new(items, next_cursor);
+    let page = RoleExtPage {
+        items,
+        next_cursor,
+        has_more,
+    };
     json_ok(&page, None)
 }
 
@@ -115,42 +468,94 @@ async fn create_role(
         .await
         .map_err(|error| database_error(&error))?;
     lock_and_authorize(tx.as_mut(), project_id, &actor, Capability::RoleManage).await?;
-    let body: CreateRoleRequest = read_json_body(request).await?;
-    validate_body(&body)?;
-    if body.name.trim().is_empty() {
-        return Err(body_validation_failed(vec![ValidationIssue::body(
-            "/name",
-            "required",
-            "Must not be blank.",
-        )]));
+    let body: CreateRoleBody = read_json_body(request).await?;
+    let mut issues = validate_key(&body.key);
+    issues.extend(validate_team_name_for_role(&body.name));
+    validate_role_fields(
+        Some(&body.name),
+        body.description.as_deref().map(Some),
+        body.agent_name.as_deref(),
+        body.model.as_deref().map(Some),
+        body.prompt.as_deref(),
+        body.permissions.as_ref(),
+        &mut issues,
+    );
+    if !issues.is_empty() {
+        return Err(body_validation_failed(issues));
+    }
+    if let Some(team_id) = body.team_id {
+        teams::validate_team_in_project_in_tx(&mut tx, project_id, Some(team_id), true, "/team_id")
+            .await?;
     }
     let now = state.auth().now();
     let role_id = Uuid::now_v7();
     let description = body.description.clone().unwrap_or_default();
-    let row = sqlx::query(
+    let agent_name = body
+        .agent_name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let prompt = body.prompt.clone().unwrap_or_default();
+    let permissions = body.permissions.clone().unwrap_or_default();
+    sqlx::query(
         "INSERT INTO roles \
-         (id, project_id, key, name, description, system, status, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, false, 'active', $6, $6) \
-         RETURNING id, project_id, key, name, description, system, created_at, updated_at",
+         (id, project_id, key, name, description, system, status, team_id, agent_name, model, \
+          prompt, permissions, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, false, 'active', $6, $7, $8, $9, $10, $11, $11)",
     )
     .bind(role_id)
     .bind(project_id)
     .bind(&body.key)
-    .bind(&body.name)
+    .bind(body.name.trim())
     .bind(&description)
+    .bind(body.team_id)
+    .bind(&agent_name)
+    .bind(model.as_deref())
+    .bind(&prompt)
+    .bind(Json(serde_json::Value::Object(permissions)))
     .bind(now)
-    .fetch_one(tx.as_mut())
+    .execute(tx.as_mut())
     .await
     .map_err(|error| write_error(&error, "Role key already exists in this project."))?;
-    let role = store::role_from_row(&row)?;
+    let role = store::fetch_role(tx.as_mut(), project_id, role_id)
+        .await?
+        .ok_or_else(ApiError::internal_error)?;
     let audit = AuditRecord::new(actor.audit_actor(), AuditAction::RoleCreated)
         .with_project_id(project_id)
         .with_target_ref("role", role_id)
-        .with_metadata(json!({ "key": role.key, "name": role.name }));
+        .with_metadata(json!({
+            "key": role.key,
+            "name": role.name,
+            "team_id": role.team_id,
+        }));
     record_audit_in_tx(&mut tx, &context, audit).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
-    let view: RoleView = role.to_view()?;
+    let mut conn = state
+        .pool()
+        .acquire()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let view = role_ext_view(&mut conn, &role).await?;
     json_ok(&view, Some(BASELINE_REVISION))
+}
+
+fn validate_team_name_for_role(name: &str) -> Vec<ValidationIssue> {
+    let mut issues = Vec::new();
+    if name.trim().is_empty() {
+        issues.push(ValidationIssue::body(
+            "/name",
+            "required",
+            "Must not be blank.",
+        ));
+    }
+    issues
 }
 
 async fn update_role(
@@ -170,48 +575,110 @@ async fn update_role(
         .map_err(|error| database_error(&error))?;
     lock_and_authorize(tx.as_mut(), project_id, &actor, Capability::RoleManage).await?;
     let if_match = parse_if_match(request.headers())?;
-    let body: UpdateRoleRequest = read_json_body(request).await?;
-    validate_body(&body)?;
+    let body: UpdateRoleBody = read_json_body(request).await?;
     check_expected_revision(body.expected_revision, if_match, BASELINE_REVISION)?;
-    if let Some(name) = body.name.as_deref()
-        && name.trim().is_empty()
-    {
-        return Err(body_validation_failed(vec![ValidationIssue::body(
-            "/name",
-            "required",
-            "Must not be blank.",
-        )]));
-    }
     let Some(role) = store::fetch_role(tx.as_mut(), project_id, role_id).await? else {
         return Err(ApiError::not_found());
     };
+    if let Some(team_id) = body.team_id
+        && Some(team_id) != role.team_id
+    {
+        return Err(conflict_error("Role team scope is immutable."));
+    }
+    let mut issues = Vec::new();
+    validate_role_fields(
+        body.name.as_deref(),
+        body.description.as_ref().map(|value| value.as_deref()),
+        body.agent_name.as_deref(),
+        body.model.as_ref().map(|value| value.as_deref()),
+        body.prompt.as_deref(),
+        body.permissions.as_ref(),
+        &mut issues,
+    );
+    let has_mutation = body.name.is_some()
+        || body.description.is_some()
+        || body.agent_name.is_some()
+        || body.model.is_some()
+        || body.prompt.is_some()
+        || body.permissions.is_some();
+    if !has_mutation {
+        issues.push(ValidationIssue::body(
+            "",
+            "required",
+            "At least one mutable field must be provided.",
+        ));
+    }
+    if !issues.is_empty() {
+        return Err(body_validation_failed(issues));
+    }
+    let has_description = body.description.is_some();
+    let has_model = body.model.is_some();
+    let has_permissions = body.permissions.is_some();
     let mut changed_fields = Vec::new();
-    let mut name = role.name.clone();
-    if let Some(value) = body.name.clone() {
-        name = value;
+    if body.name.is_some() {
         changed_fields.push("name");
     }
-    let mut description = role.description.clone();
-    if let Some(value) = body.description.clone() {
-        description = value.unwrap_or_default();
+    if has_description {
         changed_fields.push("description");
     }
+    if body.agent_name.is_some() {
+        changed_fields.push("agent_name");
+    }
+    if has_model {
+        changed_fields.push("model");
+    }
+    if body.prompt.is_some() {
+        changed_fields.push("prompt");
+    }
+    if has_permissions {
+        changed_fields.push("permissions");
+    }
+    let name = body
+        .name
+        .as_deref()
+        .map_or_else(|| role.name.clone(), |value| value.trim().to_owned());
+    let description = match body.description {
+        Some(value) => value.unwrap_or_default(),
+        None => role.description.clone(),
+    };
+    let agent_name = body
+        .agent_name
+        .as_deref()
+        .map_or_else(|| role.agent_name.clone(), |value| value.trim().to_owned());
+    let model = match body.model {
+        Some(value) => value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        None => role.model.clone(),
+    };
+    let prompt = body.prompt.clone().unwrap_or_else(|| role.prompt.clone());
+    let permissions = body
+        .permissions
+        .clone()
+        .unwrap_or_else(|| role.permissions.clone());
     let now = state.auth().now();
-    let row = sqlx::query(
-        "UPDATE roles SET name = $3, description = $4, updated_at = $5 \
-         WHERE project_id = $1 AND id = $2 AND status = 'active' \
-         RETURNING id, project_id, key, name, description, system, created_at, updated_at",
+    sqlx::query(
+        "UPDATE roles SET name = $3, description = $4, agent_name = $5, model = $6, \
+         prompt = $7, permissions = $8, updated_at = $9 \
+         WHERE project_id = $1 AND id = $2 AND status = 'active'",
     )
     .bind(project_id)
     .bind(role_id)
     .bind(&name)
     .bind(&description)
+    .bind(&agent_name)
+    .bind(model.as_deref())
+    .bind(&prompt)
+    .bind(Json(serde_json::Value::Object(permissions)))
     .bind(now)
-    .fetch_optional(tx.as_mut())
+    .execute(tx.as_mut())
     .await
-    .map_err(|error| database_error(&error))?
-    .ok_or_else(ApiError::not_found)?;
-    let updated = store::role_from_row(&row)?;
+    .map_err(|error| database_error(&error))?;
+    let updated = store::fetch_role(tx.as_mut(), project_id, role_id)
+        .await?
+        .ok_or_else(ApiError::internal_error)?;
     let audit = AuditRecord::new(actor.audit_actor(), AuditAction::RoleUpdated)
         .with_project_id(project_id)
         .with_target_ref("role", role_id)
@@ -222,7 +689,12 @@ async fn update_role(
         }));
     record_audit_in_tx(&mut tx, &context, audit).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
-    let view: RoleView = updated.to_view()?;
+    let mut conn = state
+        .pool()
+        .acquire()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let view = role_ext_view(&mut conn, &updated).await?;
     json_ok(&view, Some(BASELINE_REVISION))
 }
 

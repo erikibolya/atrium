@@ -90,9 +90,9 @@ async fn load_loop_counts(conn: &mut PgConnection, project_id: Uuid) -> ApiResul
              JOIN tasks t ON t.id = wc.task_id \
              WHERE wc.project_id = $1 AND wc.kind = 'run_task' AND wc.status = 'queued' \
                AND t.project_id = $1)::bigint AS queued, \
-            (SELECT count(*) FROM tasks WHERE project_id = $1 AND status = 'ready')::bigint AS ready, \
-            (SELECT count(*) FROM tasks WHERE project_id = $1 AND status = 'running')::bigint AS running, \
-            (SELECT count(*) FROM tasks WHERE project_id = $1 AND status = 'blocked')::bigint AS blocked",
+            (SELECT count(*) FROM tasks WHERE project_id = $1 AND deleted_at IS NULL AND status = 'ready')::bigint AS ready, \
+            (SELECT count(*) FROM tasks WHERE project_id = $1 AND deleted_at IS NULL AND status = 'running')::bigint AS running, \
+            (SELECT count(*) FROM tasks WHERE project_id = $1 AND deleted_at IS NULL AND status = 'blocked')::bigint AS blocked",
     )
     .bind(project_id)
     .fetch_one(conn)
@@ -145,11 +145,11 @@ async fn list_loops(
              JOIN tasks t ON t.id = wc.task_id \
              WHERE wc.project_id = p.id AND wc.kind = 'run_task' AND wc.status = 'queued' \
                AND t.project_id = p.id)::bigint AS queued, \
-            (SELECT count(*) FROM tasks WHERE project_id = p.id AND status = 'ready')::bigint AS ready, \
-            (SELECT count(*) FROM tasks WHERE project_id = p.id AND status = 'running')::bigint AS running, \
-            (SELECT count(*) FROM tasks WHERE project_id = p.id AND status = 'blocked')::bigint AS blocked \
+            (SELECT count(*) FROM tasks WHERE project_id = p.id AND deleted_at IS NULL AND status = 'ready')::bigint AS ready, \
+            (SELECT count(*) FROM tasks WHERE project_id = p.id AND deleted_at IS NULL AND status = 'running')::bigint AS running, \
+            (SELECT count(*) FROM tasks WHERE project_id = p.id AND deleted_at IS NULL AND status = 'blocked')::bigint AS blocked \
          FROM projects p LEFT JOIN project_loops pl ON pl.project_id = p.id \
-         WHERE ($1::uuid IS NULL OR p.id > $1) \
+         WHERE p.deleted_at IS NULL AND ($1::uuid IS NULL OR p.id > $1) \
          ORDER BY p.id ASC LIMIT $2",
     )
     .bind(cursor_id)
@@ -315,11 +315,12 @@ async fn set_loop_action(
             IdempotencyClaim::Proceed => {}
         }
     }
-    let project_row = sqlx::query("SELECT status FROM projects WHERE id = $1 FOR UPDATE")
-        .bind(project_id)
-        .fetch_optional(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
+    let project_row =
+        sqlx::query("SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL FOR UPDATE")
+            .bind(project_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?;
     let Some(project_row) = project_row else {
         return Err(ApiError::not_found());
     };

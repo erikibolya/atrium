@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::api::{
-    check_health, error_from_response, execute_http, fetch_me, login_with_password, login_with_pat,
-    logout_session, revoke_pat, ApiErrorPayload, ApiResponse, ProxyRequest,
+    accept_invite, check_health, error_from_response, execute_http_with_cookies, fetch_me,
+    is_password_change_request, login_with_password, login_with_pat, logout_session,
+    request_password_reset, reset_password, revoke_pat, rotated_session_credential,
+    should_revoke_on_unauthorized, ApiErrorPayload, ApiResponse, InviteAccepted,
+    PasswordForgotAccepted, PasswordResetCompleted, ProxyRequest,
 };
 use crate::auth::{CredentialError, Profile, StoredCredential};
 use crate::deeplink::DeepLinkAction;
@@ -58,8 +61,20 @@ pub struct ProfileInput {
     pub id: Option<String>,
     /// Display name.
     pub name: String,
-    /// Server origin (`http`/`https`).
+    /// Server origin (`https`, or `http` for loopback development hosts only).
     pub server_url: String,
+}
+
+/// Result of saving a profile: updated non-secret view and whether the profile's server origin
+/// changed (which invalidates keyring credentials and active streams).
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileSaveOutcome {
+    /// Updated profiles view.
+    pub view: ProfilesView,
+    /// True when the profile credential/streams were cleared because the server URL changed.
+    pub authentication_invalidated: bool,
+    /// Id of the saved profile.
+    pub profile_id: String,
 }
 
 /// Connection test result.
@@ -279,31 +294,64 @@ pub fn profiles_list(state: State<'_, BackendState>) -> ProfilesView {
     profiles_view(&state)
 }
 
-/// Tauri command: add or update a server profile (never touches credentials).
+/// Core profile save logic without a Tauri handle. A profile id is bound to one server origin:
+/// changing `server_url` deletes the keyring credential and cancels active streams *before*
+/// persisting the new origin, so an old PAT/session cookie can never be sent to the new origin.
+pub fn save_profile(
+    state: &BackendState,
+    input: ProfileInput,
+) -> Result<ProfileSaveOutcome, ApiErrorPayload> {
+    let existing = match input.id.as_deref() {
+        Some(id) => Some(state.settings().profile(id).cloned().ok_or_else(|| {
+            ApiErrorPayload::new("profile_not_found", "Server profile was not found.")
+        })?),
+        None => None,
+    };
+    let profile = match existing.as_ref() {
+        Some(existing) => Profile::with_id(Some(&existing.id), &input.name, &input.server_url)?,
+        None => Profile::new(&input.name, &input.server_url)?,
+    };
+    let identity_changed = existing.as_ref().is_some_and(|existing| {
+        existing.id != profile.id || existing.server_url != profile.server_url
+    });
+    if identity_changed {
+        // Fail closed if the keyring delete fails: abort before changing the origin while the old
+        // credential is still bound to the old server URL.
+        state.credentials().delete(&profile.id)?;
+        state.streams().cancel_profile(&profile.id);
+    }
+    state
+        .update_settings(|settings| settings.upsert_profile(profile.clone()))
+        .map_err(|(code, message)| ApiErrorPayload::new(code, message))?;
+    Ok(ProfileSaveOutcome {
+        view: profiles_view(state),
+        authentication_invalidated: identity_changed,
+        profile_id: profile.id,
+    })
+}
+
+/// Tauri command: add or update a server profile. Editing a profile's server URL clears its
+/// keyring credential and active streams and emits `atrium://auth-changed` so UI caches reset.
 #[tauri::command]
 pub fn profile_save(
     app: AppHandle,
     state: State<'_, BackendState>,
     input: ProfileInput,
 ) -> Result<ProfilesView, ApiErrorPayload> {
-    let profile = match input.id.as_deref() {
-        Some(id) => {
-            if state.settings().profile(id).is_none() {
-                return Err(ApiErrorPayload::new(
-                    "profile_not_found",
-                    "Server profile was not found.",
-                ));
-            }
-            Profile::with_id(Some(id), &input.name, &input.server_url)?
-        }
-        None => Profile::new(&input.name, &input.server_url)?,
-    };
-    state
-        .update_settings(|settings| settings.upsert_profile(profile.clone()))
-        .map_err(|(code, message)| ApiErrorPayload::new(code, message))?;
-    let view = profiles_view(&state);
-    emit_event(&app, "atrium://profiles-changed", view.clone());
-    Ok(view)
+    let outcome = save_profile(&state, input)?;
+    emit_event(&app, "atrium://profiles-changed", outcome.view.clone());
+    if outcome.authentication_invalidated {
+        emit_event(
+            &app,
+            "atrium://auth-changed",
+            serde_json::json!({
+                "profile_id": outcome.profile_id,
+                "status": "signed_out",
+                "reason": "server_url_changed"
+            }),
+        );
+    }
+    Ok(outcome.view)
 }
 
 /// Tauri command: remove a profile, its keyring credential and active streams.
@@ -531,6 +579,61 @@ pub async fn auth_logout(
     Ok(signed_out_view(Some(profile), None, keyring))
 }
 
+/// Tauri command: request a self-service password reset for the selected profile's server.
+///
+/// Unauthenticated endpoint: no stored credential, session cookie or CSRF header is attached.
+#[tauri::command]
+pub async fn auth_password_forgot(
+    state: State<'_, BackendState>,
+    profile_id: String,
+    email: String,
+) -> Result<PasswordForgotAccepted, ApiErrorPayload> {
+    let profile = resolve_profile(&state, Some(&profile_id))?;
+    request_password_reset(state.api().http(), &profile.server_url, &email).await
+}
+
+/// Tauri command: redeem a one-time password reset token for the selected profile's server.
+///
+/// Unauthenticated; the token and new password travel only in the JSON request body.
+#[tauri::command]
+pub async fn auth_password_reset(
+    state: State<'_, BackendState>,
+    profile_id: String,
+    token: String,
+    new_password: String,
+) -> Result<PasswordResetCompleted, ApiErrorPayload> {
+    let profile = resolve_profile(&state, Some(&profile_id))?;
+    reset_password(
+        state.api().http(),
+        &profile.server_url,
+        &token,
+        &new_password,
+    )
+    .await
+}
+
+/// Tauri command: accept a one-time invite for the selected profile's server.
+///
+/// Unauthenticated; the invite token and chosen password travel only in the JSON request body.
+#[tauri::command]
+pub async fn auth_invite_accept(
+    state: State<'_, BackendState>,
+    profile_id: String,
+    token: String,
+    display_name: String,
+    password: String,
+) -> Result<InviteAccepted, ApiErrorPayload> {
+    let profile = resolve_profile(&state, Some(&profile_id))?;
+    accept_invite(
+        state.api().http(),
+        &profile.server_url,
+        &token,
+        &display_name,
+        &password,
+    )
+    .await
+}
+
 /// Tauri command: authenticated REST proxy for the active/selected profile.
 #[tauri::command]
 pub async fn api_request(
@@ -548,14 +651,32 @@ pub async fn api_request(
             "Sign in before calling the Atrium API.",
         ));
     }
-    let response = execute_http(
+    let (response, set_cookies) = execute_http_with_cookies(
         state.api().http(),
         &profile.server_url,
         credential.as_ref(),
         &request,
     )
     .await?;
-    if response.status == 401 {
+    if response.status == 200 && is_password_change_request(&request.method, &request.path) {
+        if let Some(current) = credential.as_ref() {
+            if matches!(current, StoredCredential::Session { .. }) {
+                let Some(rotated) = rotated_session_credential(&set_cookies, current) else {
+                    return Err(ApiErrorPayload::new(
+                        "invalid_server_response",
+                        "The server did not return a rotated session.",
+                    ));
+                };
+                state.credentials().set(&profile.id, &rotated)?;
+                emit_event(
+                    &app,
+                    "atrium://auth-changed",
+                    serde_json::json!({ "profile_id": profile.id, "status": "authenticated" }),
+                );
+            }
+        }
+    }
+    if should_revoke_on_unauthorized(response.status, &response.body) {
         crate::handle_revocation(&app, &state, &profile.id);
     }
     Ok(response)

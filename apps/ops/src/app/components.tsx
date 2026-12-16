@@ -106,6 +106,11 @@ export function toneForStatus(status: string): BadgeVariant {
     case "ready":
     case "normal":
     case "ok":
+    case "verified":
+    case "installed":
+    case "restarted":
+    case "accepted":
+    case "used":
       return "success";
     case "busy":
     case "running":
@@ -114,6 +119,9 @@ export function toneForStatus(status: string): BadgeVariant {
     case "waiting_for_approval":
     case "degraded":
     case "warning":
+    case "requested":
+    case "pending":
+    case "expired":
       return "warning";
     case "failed":
     case "critical":
@@ -136,10 +144,37 @@ export function StateIcon({ state }: { state: string }) {
   if (["critical", "failed", "offline", "revoked", "denied", "failure"].includes(state)) {
     return <XCircle aria-hidden="true" className="size-3" />;
   }
-  if (["warning", "degraded", "draining", "updating", "paused", "waiting_for_approval"].includes(state)) {
+  if (
+    [
+      "warning",
+      "degraded",
+      "draining",
+      "updating",
+      "paused",
+      "waiting_for_approval",
+      "requested",
+      "pending",
+      "expired",
+    ].includes(state)
+  ) {
     return <AlertTriangle aria-hidden="true" className="size-3" />;
   }
-  if (["normal", "success", "succeeded", "active", "ready", "done", "ok"].includes(state)) {
+  if (
+    [
+      "normal",
+      "success",
+      "succeeded",
+      "active",
+      "ready",
+      "done",
+      "ok",
+      "verified",
+      "installed",
+      "restarted",
+      "accepted",
+      "used",
+    ].includes(state)
+  ) {
     return <CheckCircle2 aria-hidden="true" className="size-3" />;
   }
   return <Info aria-hidden="true" className="size-3" />;
@@ -189,6 +224,14 @@ const STATUS_KEYS: Record<string, OpsMessageKey> = {
   blocked: "status.blocked",
   done: "status.done",
   backlog: "status.backlog",
+  requested: "status.requested",
+  verified: "status.verified",
+  installed: "status.installed",
+  restarted: "status.restarted",
+  pending: "status.pending",
+  used: "status.used",
+  accepted: "status.accepted",
+  expired: "status.expired",
 };
 
 export function statusLabel(t: OpsI18n["t"], status: string): string {

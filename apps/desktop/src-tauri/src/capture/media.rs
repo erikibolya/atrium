@@ -1,10 +1,10 @@
 //! Capture source/snapshot/video types, validation and injectable backend traits.
 //!
-//! The production backends are Windows-first placeholders that fail closed
-//! (`capture_backend_unavailable` / `video_capture_unavailable`) because this crate does not
-//! link native capture APIs or add unsafe code yet; the same traits accept platform backends or
-//! deterministic test fakes. No always-on/background capture exists: video needs explicit
-//! consent + start/stop/cancel.
+//! On Windows the production `SystemCaptureBackend` uses the native GDI backend
+//! (`capture::windows`); on other platforms it fails closed with `capture_backend_unavailable`.
+//! Production video remains fail-closed (`video_capture_unavailable`). The same traits accept
+//! platform backends or deterministic test fakes. No always-on/background capture exists: video
+//! needs explicit consent + start/stop/cancel.
 
 use serde::{Deserialize, Serialize};
 
@@ -414,9 +414,33 @@ pub trait VideoBackend: Send + Sync {
     fn cancel(&self) -> CaptureResult<()>;
 }
 
-/// Production capture backend placeholder: fail closed until a Windows capture backend is linked.
+/// Production capture backend: native Windows GDI capture on Windows, fail-closed elsewhere.
 pub struct SystemCaptureBackend;
 
+#[cfg(windows)]
+impl CaptureBackend for SystemCaptureBackend {
+    fn backend_name(&self) -> &str {
+        "windows-gdi"
+    }
+
+    fn platform(&self) -> &str {
+        std::env::consts::OS
+    }
+
+    fn capabilities(&self) -> CaptureCapabilities {
+        super::windows::capabilities()
+    }
+
+    fn list_sources(&self) -> CaptureResult<Vec<CaptureSourceInfo>> {
+        super::windows::list_sources()
+    }
+
+    fn capture_snapshot(&self, request: &SnapshotRequest) -> CaptureResult<CapturedImage> {
+        super::windows::capture_snapshot(request)
+    }
+}
+
+#[cfg(not(windows))]
 impl CaptureBackend for SystemCaptureBackend {
     fn backend_name(&self) -> &str {
         "unavailable"

@@ -151,10 +151,13 @@ impl QueueService {
             });
         }
         let project_status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM projects WHERE id = $1")
+            sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL")
                 .bind(task.project_id)
                 .fetch_optional(tx.as_mut())
                 .await?;
+        if project_status.is_none() {
+            return Err(QueueError::NotFound("project"));
+        }
         if project_status.as_deref() == Some("archived") {
             return Err(QueueError::Conflict("Project is archived and read-only."));
         }
@@ -361,14 +364,17 @@ impl QueueService {
             "WHERE c.status = 'queued' ",
             "AND c.project_id = ANY($1) ",
             "AND c.kind = ANY($2) ",
-            "AND EXISTS (SELECT 1 FROM projects p WHERE p.id = c.project_id AND p.status = 'active') ",
+            "AND EXISTS (SELECT 1 FROM projects p WHERE p.id = c.project_id AND p.status = 'active' AND p.deleted_at IS NULL) ",
+            "AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = c.task_id AND t.deleted_at IS NULL) ",
             "AND COALESCE((SELECT pl.state FROM project_loops pl WHERE pl.project_id = c.project_id), 'active') = 'active' ",
+            "AND NOT EXISTS (SELECT 1 FROM project_schedules ps WHERE ps.project_id = c.project_id AND ps.enabled AND NOT atrium_schedule_open(ps.timezone, ps.windows, ps.manual_override_until, $3)) ",
             "ORDER BY c.priority DESC, c.created_at ASC, c.id ASC ",
             "FOR UPDATE OF c SKIP LOCKED LIMIT 1"
         );
         let candidate: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(candidate_sql))
             .bind(&allowed_projects)
             .bind(&supported_kinds)
+            .bind(context.now)
             .fetch_optional(tx.as_mut())
             .await?;
         let Some(command_id) = candidate else {
@@ -385,7 +391,8 @@ impl QueueService {
         };
         let gating_row = sqlx::query(
             "SELECT p.status, pl.state FROM projects p \
-             LEFT JOIN project_loops pl ON pl.project_id = p.id WHERE p.id = $1",
+             LEFT JOIN project_loops pl ON pl.project_id = p.id \
+             WHERE p.id = $1 AND p.deleted_at IS NULL",
         )
         .bind(locked.record.project_id)
         .fetch_optional(tx.as_mut())
@@ -410,6 +417,13 @@ impl QueueService {
                 .await?;
             tx.commit().await?;
             return Ok(ClaimAttempt::Stale);
+        }
+        if crate::schedule::schedule_closed_at(tx.as_mut(), locked.record.project_id, context.now)
+            .await
+            .map_err(|_| QueueError::Internal("schedule gate evaluation"))?
+        {
+            tx.rollback().await?;
+            return Ok(ClaimAttempt::Empty);
         }
 
         let lease_id = Uuid::now_v7();
@@ -1286,7 +1300,7 @@ impl QueueService {
     ///
     /// Returns database errors or [`QueueError::CorruptRow`].
     pub async fn get_task(&self, task_id: Uuid) -> Result<Option<TaskRecord>, QueueError> {
-        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1");
+        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1 AND deleted_at IS NULL");
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(task_id)
             .fetch_optional(&self.pool)
@@ -1308,6 +1322,7 @@ impl QueueService {
         builder.push(TASK_COLUMNS);
         builder.push(" FROM tasks WHERE project_id = ");
         builder.push_bind(filter.project_id);
+        builder.push(" AND deleted_at IS NULL");
         if let Some(status) = filter.status {
             builder.push(" AND status = ").push_bind(status.as_str());
         }
@@ -1661,11 +1676,12 @@ pub async fn recover_run_in_tx(
     if !matches!(run.status, RunStatus::Starting | RunStatus::Running) {
         return Err(QueueError::Conflict("Run is not active."));
     }
-    let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1")
-        .bind(run.task_id)
-        .fetch_optional(tx.as_mut())
-        .await?
-        .ok_or(QueueError::NotFound("task"))?;
+    let project_id: Uuid =
+        sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
+            .bind(run.task_id)
+            .fetch_optional(tx.as_mut())
+            .await?
+            .ok_or(QueueError::NotFound("task"))?;
     let mut lease_was_expired = false;
     let mut new_command_id = None;
     let mut previous_worker_id = run.worker_id;
@@ -2048,11 +2064,12 @@ async fn expire_command_in_tx(
                 };
                 let outcome = enqueue_merge_run_in_tx(tx, &enqueue).await?;
                 new_command_id = Some(outcome.command.id);
-                let project_id: Option<Uuid> =
-                    sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1")
-                        .bind(command.task_id)
-                        .fetch_optional(tx.as_mut())
-                        .await?;
+                let project_id: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL",
+                )
+                .bind(command.task_id)
+                .fetch_optional(tx.as_mut())
+                .await?;
                 if let Some(project_id) = project_id {
                     let event = NewEvent::new(
                         "run.event",

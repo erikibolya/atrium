@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use atrium_worker::config::{
-    CAPACITY_ENV, ConfigError, DATA_DIR_ENV, HEARTBEAT_INTERVAL_ENV, LEASE_TTL_ENV, LOG_FILTER_ENV,
-    OPENCODE_BIN_ENV, OPENCODE_CONFIG_DIR_ENV, POLL_INTERVAL_ENV, REPO_ROOT_ENV, RUNTIME_ENV,
-    SERVER_URL_ENV, TMP_ROOT_ENV, TOKEN_FILE_ENV, TOOLCHAIN_PATH_ENV, WORKER_KEY_FILE_NAME,
-    WORKER_NAME_ENV, WORKTREE_ROOT_ENV, WorkerConfig, WorkerRuntimeKind, build_commit,
-    token_mode_is_secure, validate_token_mode, worker_version,
+    CAPACITY_ENV, ConfigError, DATA_DIR_ENV, DEFAULT_OPENCODE_ACCEPTED_VERSIONS,
+    HEARTBEAT_INTERVAL_ENV, LEASE_TTL_ENV, LOG_FILTER_ENV, OPENCODE_ACCEPTED_VERSIONS_ENV,
+    OPENCODE_BIN_ENV, OPENCODE_CONFIG_DIR_ENV, OPENCODE_SECRET_ENV_ENV, POLL_INTERVAL_ENV,
+    REPO_ROOT_ENV, RUNTIME_ENV, SERVER_URL_ENV, TMP_ROOT_ENV, TOKEN_FILE_ENV, TOOLCHAIN_PATH_ENV,
+    WORKER_KEY_FILE_NAME, WORKER_NAME_ENV, WORKTREE_ROOT_ENV, WorkerConfig, WorkerRuntimeKind,
+    build_commit, token_mode_is_secure, validate_token_mode, worker_version,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -223,6 +224,15 @@ fn config_loads_documented_env_keys_and_persists_stable_worker_key() {
     assert_eq!(defaults.worktree_root(), fixture.data_dir.join("worktrees"));
     assert_eq!(defaults.tmp_root(), fixture.data_dir.join("tmp"));
     assert_eq!(defaults.runtime(), WorkerRuntimeKind::Opencode);
+    let expected_default_versions: Vec<String> = DEFAULT_OPENCODE_ACCEPTED_VERSIONS
+        .iter()
+        .map(|version| (*version).to_owned())
+        .collect();
+    assert_eq!(
+        defaults.opencode_accepted_versions(),
+        expected_default_versions.as_slice()
+    );
+    assert_eq!(defaults.opencode_secret_env().len(), 0);
     assert_eq!(defaults.capacity(), 1);
     assert_eq!(
         defaults.detected_opencode_version(),
@@ -232,6 +242,7 @@ fn config_loads_documented_env_keys_and_persists_stable_worker_key() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn config_validation_rejects_missing_and_invalid_values_without_echoing_inputs() {
     let fixture = TempFixture::new("invalid");
     let env = fixture.base_env("http://127.0.0.1:8080");
@@ -245,9 +256,10 @@ fn config_validation_rejects_missing_and_invalid_values_without_echoing_inputs()
     assert_eq!(load_err(&no_data), ConfigError::Missing(DATA_DIR_ENV));
 
     for url in [
-        "https://127.0.0.1:8080",
+        "ftp://127.0.0.1:8080",
         "http://user:TEST_secret@127.0.0.1:8080",
         "http://127.0.0.1:8080?token=TEST_secret",
+        "https://127.0.0.1:8080?token=TEST_secret",
         "not-a-url-TEST_secret",
     ] {
         let mut bad = env.clone();
@@ -257,19 +269,98 @@ fn config_validation_rejects_missing_and_invalid_values_without_echoing_inputs()
     }
 
     let mut scheme = env.clone();
-    scheme.insert(
-        SERVER_URL_ENV.to_owned(),
-        "https://127.0.0.1:8080".to_owned(),
-    );
+    scheme.insert(SERVER_URL_ENV.to_owned(), "ftp://127.0.0.1:8080".to_owned());
     assert_eq!(load_err(&scheme), ConfigError::UnsupportedServerScheme);
+
+    let mut https = env.clone();
+    https.insert(
+        SERVER_URL_ENV.to_owned(),
+        "https://atrium.example.test/base/".to_owned(),
+    );
+    let https_config = load(&https).expect("https URL accepted");
+    assert_eq!(
+        https_config.server_url(),
+        "https://atrium.example.test/base"
+    );
+    let https_default_port = load(&{
+        let mut env = env.clone();
+        env.insert(
+            SERVER_URL_ENV.to_owned(),
+            "https://atrium.example.test".to_owned(),
+        );
+        env
+    })
+    .expect("https default port accepted");
+    assert_eq!(
+        https_default_port.server_url(),
+        "https://atrium.example.test"
+    );
 
     let mut relative = env.clone();
     relative.insert(DATA_DIR_ENV.to_owned(), "relative/data".to_owned());
     assert_eq!(load_err(&relative), ConfigError::InvalidPath(DATA_DIR_ENV));
 
+    let mut opencode_env = env.clone();
+    opencode_env.insert(
+        OPENCODE_ACCEPTED_VERSIONS_ENV.to_owned(),
+        "2, 2.1, 0.15".to_owned(),
+    );
+    opencode_env.insert(
+        OPENCODE_SECRET_ENV_ENV.to_owned(),
+        "OPENAI_API_KEY, ANTHROPIC_API_KEY, MISSING_PROVIDER_KEY".to_owned(),
+    );
+    opencode_env.insert(
+        "OPENAI_API_KEY".to_owned(),
+        "TEST_ConfigProviderSecret_123".to_owned(),
+    );
+    opencode_env.insert(
+        "ANTHROPIC_API_KEY".to_owned(),
+        "TEST_ConfigAnthropicSecret_456".to_owned(),
+    );
+    let opencode_config = load(&opencode_env).expect("opencode env config");
+    assert_eq!(
+        opencode_config.opencode_accepted_versions(),
+        ["2", "2.1", "0.15"]
+    );
+    assert_eq!(opencode_config.opencode_secret_env().len(), 2);
+    assert_eq!(opencode_config.opencode_secret_env()[0].0, "OPENAI_API_KEY");
+    assert_eq!(
+        opencode_config.opencode_secret_env()[0].1.expose_secret(),
+        "TEST_ConfigProviderSecret_123"
+    );
+    let debug = format!("{opencode_config:?}");
+    assert!(debug.contains("OPENAI_API_KEY"));
+    assert!(!debug.contains("TEST_ConfigProviderSecret_123"));
+    assert!(!debug.contains("TEST_ConfigAnthropicSecret_456"));
+
     let mut runtime = env.clone();
     runtime.insert(RUNTIME_ENV.to_owned(), "bogus".to_owned());
     assert_eq!(load_err(&runtime), ConfigError::InvalidRuntime);
+
+    let mut bad_versions = env.clone();
+    bad_versions.insert(
+        OPENCODE_ACCEPTED_VERSIONS_ENV.to_owned(),
+        "2, bad version".to_owned(),
+    );
+    assert_eq!(
+        load_err(&bad_versions),
+        ConfigError::InvalidOpencodeAcceptedVersions
+    );
+    let mut empty_versions = env.clone();
+    empty_versions.insert(OPENCODE_ACCEPTED_VERSIONS_ENV.to_owned(), " , ".to_owned());
+    assert_eq!(
+        load_err(&empty_versions),
+        ConfigError::InvalidOpencodeAcceptedVersions
+    );
+    let mut bad_secret_key = env.clone();
+    bad_secret_key.insert(
+        OPENCODE_SECRET_ENV_ENV.to_owned(),
+        "OPENAI_API_KEY ATRIUM_WORKER_TOKEN".to_owned(),
+    );
+    assert_eq!(
+        load_err(&bad_secret_key),
+        ConfigError::InvalidOpencodeSecretEnv
+    );
 
     for value in ["0", "1025", "not-a-number"] {
         let mut capacity = env.clone();

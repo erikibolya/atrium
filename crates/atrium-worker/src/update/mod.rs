@@ -24,12 +24,14 @@
 //! * Worker configuration is read only through explicit lookup functions; pure policy rules live
 //!   in `atrium_contracts::updates` and never depend on the host environment.
 
+pub mod bridge;
 pub mod drain;
 pub mod gate;
 pub mod install;
 pub mod policy;
 pub mod sync;
 
+pub use bridge::{LatestUpdateDispatch, UpdateJobOutcome, WorkerUpdateBridge};
 pub use drain::{
     DrainController, DrainFinish, DrainGate, DrainGateError, DrainMode, DrainObservation,
     DrainReport, ImmediateDrainGate, UnwiredDrainGate,

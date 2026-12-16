@@ -71,7 +71,10 @@ pub async fn load_board_snapshot_in_tx(
         .transpose()?;
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
 
-    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 ORDER BY id ASC");
+    let sql = format!(
+        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
+         ORDER BY id ASC"
+    );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
         .fetch_all(tx.as_mut())
@@ -145,7 +148,8 @@ pub async fn load_task_children_in_tx(
         .transpose()?;
 
     let sql = format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND parent_id = $2 ORDER BY id ASC"
+        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND parent_id = $2 \
+         AND deleted_at IS NULL ORDER BY id ASC"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)

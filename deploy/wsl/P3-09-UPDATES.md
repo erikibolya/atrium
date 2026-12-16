@@ -49,6 +49,14 @@ expectation is configured, fail closed as stale.
 - The default artifact fetcher (`UnavailableArtifactFetcher`) and drain gate
   (`UnwiredDrainGate`) also fail closed until the release bundle transport and runtime drain
   observer are wired.
+- Worker wiring landed: the worker runtime polls `POST /api/v1/worker/update-jobs/claim` when idle,
+  executes claimed dispatches through the existing update executor, reports typed states to
+  `POST /api/v1/worker/update-jobs/{job_id}/state`, stores the signed dispatch for the
+  `UpdateAwareExecutor` `worker.update` command route, and exits with code 75 on a successful
+  restart handoff. Because the production verifier/fetcher remain fail-closed, real signed
+  updates currently report `failed` (`verifier_unavailable` / `artifact_fetch_unavailable`) until
+  the release pipeline injects a real verifier and fetcher via `WorkerUpdateBridge::with_verifier`
+  / `new`.
 
 ## 2. Checkout sync to `origin/dev`
 

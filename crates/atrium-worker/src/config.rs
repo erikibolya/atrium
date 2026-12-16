@@ -18,6 +18,9 @@ use std::time::Duration;
 
 use url::Url;
 
+use crate::exec::validate_secret_env;
+use crate::opencode::SecretValue;
+
 /// Environment variable holding the server base URL.
 pub const SERVER_URL_ENV: &str = "ATRIUM_SERVER_URL";
 /// Environment variable holding the worker display name.
@@ -38,6 +41,10 @@ pub const TOOLCHAIN_PATH_ENV: &str = "ATRIUM_WORKER_TOOLCHAIN_PATH";
 pub const OPENCODE_BIN_ENV: &str = "ATRIUM_WORKER_OPENCODE_BIN";
 /// Environment variable holding the owner-managed `OpenCode` config/auth directory.
 pub const OPENCODE_CONFIG_DIR_ENV: &str = "ATRIUM_WORKER_OPENCODE_CONFIG_DIR";
+/// Environment variable holding accepted `OpenCode` version prefixes (comma-separated).
+pub const OPENCODE_ACCEPTED_VERSIONS_ENV: &str = "ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS";
+/// Environment variable naming worker env variables passed as `OpenCode` process secrets.
+pub const OPENCODE_SECRET_ENV_ENV: &str = "ATRIUM_WORKER_OPENCODE_SECRET_ENV";
 /// Environment variable selecting the runtime (`opencode` or CI-only `fake`).
 pub const RUNTIME_ENV: &str = "ATRIUM_WORKER_RUNTIME";
 /// Environment variable holding the worker capacity in concurrent command slots.
@@ -67,6 +74,8 @@ pub const DEFAULT_LEASE_TTL_MS: u64 = 120_000;
 pub const MAX_CAPACITY: u32 = 1024;
 /// Default log filter.
 pub const DEFAULT_LOG_FILTER: &str = "atrium_worker=info";
+/// Default accepted `OpenCode` version prefixes (current v2.x and the legacy 0.15 adapter surface).
+pub const DEFAULT_OPENCODE_ACCEPTED_VERSIONS: &[&str] = &["2", "0.15"];
 /// File name of the stable local worker key under the data dir.
 pub const WORKER_KEY_FILE_NAME: &str = "worker_key";
 
@@ -140,6 +149,8 @@ pub struct WorkerConfig {
     toolchain_path: Vec<PathBuf>,
     opencode_bin: PathBuf,
     opencode_config_dir: Option<PathBuf>,
+    opencode_accepted_versions: Vec<String>,
+    opencode_secret_env: Vec<(String, SecretValue)>,
     runtime: WorkerRuntimeKind,
     capacity: u32,
     poll_interval: Duration,
@@ -163,6 +174,18 @@ impl fmt::Debug for WorkerConfig {
             .field("toolchain_path", &self.toolchain_path)
             .field("opencode_bin", &self.opencode_bin)
             .field("opencode_config_dir", &self.opencode_config_dir)
+            .field(
+                "opencode_accepted_versions",
+                &self.opencode_accepted_versions,
+            )
+            .field(
+                "opencode_secret_env_keys",
+                &self
+                    .opencode_secret_env
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .field("runtime", &self.runtime)
             .field("capacity", &self.capacity)
             .field("poll_interval", &self.poll_interval)
@@ -179,11 +202,11 @@ pub enum ConfigError {
     /// A required environment variable is missing.
     #[error("{0} is required")]
     Missing(&'static str),
-    /// The server URL is not a valid `http://` URL without credentials/query/fragment.
-    #[error("ATRIUM_SERVER_URL must be a valid http:// URL without credentials")]
+    /// The server URL is not a valid `http://`/`https://` URL without credentials/query/fragment.
+    #[error("ATRIUM_SERVER_URL must be a valid http:// or https:// URL without credentials")]
     InvalidServerUrl,
-    /// Only plain loopback HTTP is supported by the P2 worker transport.
-    #[error("ATRIUM_SERVER_URL must use http:// in P2 (no TLS stack)")]
+    /// Only `http://` (loopback/local) and `https://` server URLs are supported.
+    #[error("ATRIUM_SERVER_URL must use http:// or https://")]
     UnsupportedServerScheme,
     /// A path setting is relative or malformed.
     #[error("{0} must be an absolute path")]
@@ -209,6 +232,12 @@ pub enum ConfigError {
     /// Runtime setting is not recognized.
     #[error("ATRIUM_WORKER_RUNTIME must be opencode or fake")]
     InvalidRuntime,
+    /// Accepted `OpenCode` versions setting is malformed.
+    #[error("ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS is malformed")]
+    InvalidOpencodeAcceptedVersions,
+    /// `OpenCode` secret env allowlist contains an invalid/disallowed name or value.
+    #[error("ATRIUM_WORKER_OPENCODE_SECRET_ENV is malformed or names a disallowed variable")]
+    InvalidOpencodeSecretEnv,
     /// An integer setting is out of range.
     #[error("{0} has an invalid value")]
     InvalidNumber(&'static str),
@@ -284,7 +313,7 @@ fn parse_millis(
 
 fn parse_server_url(raw: &str) -> Result<String, ConfigError> {
     let parsed = Url::parse(raw).map_err(|_| ConfigError::InvalidServerUrl)?;
-    if parsed.scheme() != "http" {
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err(ConfigError::UnsupportedServerScheme);
     }
     if parsed.host_str().is_none()
@@ -314,6 +343,75 @@ fn parse_toolchain_path(raw: &str) -> Result<Vec<PathBuf>, ConfigError> {
         return Err(ConfigError::InvalidPath(TOOLCHAIN_PATH_ENV));
     }
     Ok(paths)
+}
+
+fn parse_opencode_accepted_versions(
+    raw: Option<String>,
+) -> Result<Vec<String>, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_OPENCODE_ACCEPTED_VERSIONS
+            .iter()
+            .map(|version| (*version).to_owned())
+            .collect());
+    };
+    let mut versions = Vec::new();
+    for item in raw.split(',') {
+        let version = item.trim();
+        if version.is_empty() {
+            continue;
+        }
+        if version.len() > 32
+            || !version
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+        {
+            return Err(ConfigError::InvalidOpencodeAcceptedVersions);
+        }
+        if !versions.iter().any(|existing| existing == version) {
+            versions.push(version.to_owned());
+        }
+    }
+    if versions.is_empty() {
+        return Err(ConfigError::InvalidOpencodeAcceptedVersions);
+    }
+    Ok(versions)
+}
+
+fn parse_opencode_secret_env<F>(
+    lookup: &F,
+    raw: Option<String>,
+) -> Result<Vec<(String, SecretValue)>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut secrets = Vec::new();
+    let mut seen = Vec::new();
+    for name in raw
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        if seen.iter().any(|existing| existing == name) {
+            continue;
+        }
+        validate_secret_env(name, "placeholder")
+            .map_err(|_| ConfigError::InvalidOpencodeSecretEnv)?;
+        seen.push(name.to_owned());
+        if let Some(value) = lookup(name)
+            && !value.is_empty()
+        {
+            validate_secret_env(name, &value)
+                .map_err(|_| ConfigError::InvalidOpencodeSecretEnv)?;
+            secrets.push((name.to_owned(), SecretValue::new(value)));
+        }
+    }
+    if seen.is_empty() {
+        return Err(ConfigError::InvalidOpencodeSecretEnv);
+    }
+    Ok(secrets)
 }
 
 /// Loads and validates the token file, rejecting group/world-readable files on Unix.
@@ -431,6 +529,10 @@ impl WorkerConfig {
         let opencode_config_dir = lookup_trimmed(&lookup, OPENCODE_CONFIG_DIR_ENV)
             .map(|value| parse_absolute_path(&value, OPENCODE_CONFIG_DIR_ENV))
             .transpose()?;
+        let opencode_accepted_versions =
+            parse_opencode_accepted_versions(lookup_trimmed(&lookup, OPENCODE_ACCEPTED_VERSIONS_ENV))?;
+        let opencode_secret_env =
+            parse_opencode_secret_env(&lookup, lookup_trimmed(&lookup, OPENCODE_SECRET_ENV_ENV))?;
         let runtime = match lookup_trimmed(&lookup, RUNTIME_ENV).as_deref() {
             None | Some("opencode") => WorkerRuntimeKind::Opencode,
             Some("fake") => WorkerRuntimeKind::Fake,
@@ -475,6 +577,8 @@ impl WorkerConfig {
             toolchain_path,
             opencode_bin,
             opencode_config_dir,
+            opencode_accepted_versions,
+            opencode_secret_env,
             runtime,
             capacity,
             poll_interval,
@@ -484,7 +588,7 @@ impl WorkerConfig {
         })
     }
 
-    /// Server base URL (`http://host:port`, no trailing slash).
+    /// Server base URL (`http://` or `https://`, no trailing slash).
     #[must_use]
     pub fn server_url(&self) -> &str {
         &self.server_url
@@ -557,6 +661,20 @@ impl WorkerConfig {
     #[must_use]
     pub fn opencode_config_dir(&self) -> Option<&Path> {
         self.opencode_config_dir.as_deref()
+    }
+
+    /// Accepted `OpenCode` version prefixes/exact versions.
+    #[must_use]
+    pub fn opencode_accepted_versions(&self) -> &[String] {
+        &self.opencode_accepted_versions
+    }
+
+    /// Explicitly allowlisted provider/runtime secret env variables for `OpenCode` processes.
+    ///
+    /// Values are held in redacted [`SecretValue`] wrappers; only names appear in `Debug`.
+    #[must_use]
+    pub fn opencode_secret_env(&self) -> &[(String, SecretValue)] {
+        &self.opencode_secret_env
     }
 
     /// Selected runtime (`opencode` or fake).

@@ -50,7 +50,7 @@ use crate::protocol::timestamp_now;
 use crate::runtime::{CommandContext, CommandExecutionResult, CommandHandler, HandlerFuture};
 
 use self::upload::{
-    RenderArtifactUploadRequest, RenderArtifactUploader, UnconfiguredRenderArtifactUploader,
+    HttpRenderArtifactUploader, RenderArtifactUploadRequest, RenderArtifactUploader,
 };
 
 /// Environment variable overriding the first-party `static-html` adapter executable path.
@@ -246,16 +246,19 @@ impl RendererDispatchHandler {
         Ok(Self::new(inner, Arc::new(service)))
     }
 
-    /// Creates a handler with the default fail-closed uploader (P4-01 integration pending).
+    /// Creates a handler wired to the lease-bound HTTP artifact uploader from worker config.
     ///
     /// # Errors
     ///
-    /// Returns a fixed configuration error message.
+    /// Returns a fixed configuration error message when the renderer or uploader configuration is
+    /// invalid.
     pub fn real_from_env(
         worker: &WorkerConfig,
         inner: Arc<dyn CommandHandler>,
     ) -> Result<Self, String> {
-        Self::from_worker_config(worker, inner, Arc::new(UnconfiguredRenderArtifactUploader))
+        let uploader = HttpRenderArtifactUploader::from_config(worker)
+            .map_err(|error| error.message)?;
+        Self::from_worker_config(worker, inner, Arc::new(uploader))
     }
 
     /// Registered adapter descriptors for worker capabilities.
@@ -673,7 +676,7 @@ fn phase_wire_name(phase: atrium_contracts::renderer::RenderPhase) -> &'static s
     }
 }
 
-fn artifact_kind_wire(kind: RenderArtifactKind) -> &'static str {
+pub(super) fn artifact_kind_wire(kind: RenderArtifactKind) -> &'static str {
     match kind {
         RenderArtifactKind::Screenshot => "screenshot",
         RenderArtifactKind::PreviewHtml => "preview_html",

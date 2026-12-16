@@ -107,7 +107,7 @@ pub(crate) async fn load_project_access(
     let row = sqlx::query(
         "SELECT p.status, m.role FROM projects p \
          LEFT JOIN project_memberships m ON m.project_id = p.id AND m.account_id = $2 \
-         WHERE p.id = $1",
+         WHERE p.id = $1 AND p.deleted_at IS NULL",
     )
     .bind(project_id)
     .bind(account_id)

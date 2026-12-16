@@ -495,32 +495,53 @@ fn hotkeys_validate_and_handle_conflicts_idempotently() {
 }
 
 #[test]
-fn system_backend_fails_closed_with_typed_errors() {
+fn system_backend_reports_platform_capabilities_and_validates_inputs() {
     let state = CaptureState::new(temp_dir("system"));
     let caps = state.capabilities();
-    assert!(!caps.screenshots);
-    assert!(!caps.regions);
-    assert!(!caps.windows);
     assert!(!caps.video.available);
-    assert_eq!(caps.backend, "unavailable");
-    assert_eq!(
-        caps.unavailable_reason.as_deref(),
-        Some("capture_backend_unavailable")
-    );
-    assert_eq!(
-        state.list_sources().unwrap_err().code,
-        "capture_backend_unavailable"
-    );
-    let snapshot = state
-        .capture_snapshot(&SnapshotRequest {
-            mode: "screen".to_string(),
-            source_id: Some("screen-1".to_string()),
-            region: None,
-        })
-        .unwrap_err();
-    assert_eq!(snapshot.code, "capture_backend_unavailable");
+    assert_eq!(caps.platform, std::env::consts::OS);
+    #[cfg(windows)]
+    {
+        assert!(caps.screenshots);
+        assert!(caps.regions);
+        assert!(caps.windows);
+        assert_eq!(caps.backend, "windows-gdi");
+        assert_eq!(caps.unavailable_reason, None);
+        assert_eq!(state.hotkey_status().backend, "windows");
+        assert!(state.hotkey_status().supported);
+        // Invalid inputs are rejected by the manager before touching the OS registrar.
+        assert_eq!(
+            state.hotkey_register("Ctrl+Shift+../x").unwrap_err().code,
+            "invalid_hotkey"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(!caps.screenshots);
+        assert!(!caps.regions);
+        assert!(!caps.windows);
+        assert_eq!(caps.backend, "unavailable");
+        assert_eq!(
+            caps.unavailable_reason.as_deref(),
+            Some("capture_backend_unavailable")
+        );
+        assert_eq!(
+            state.list_sources().unwrap_err().code,
+            "capture_backend_unavailable"
+        );
+        let snapshot = state
+            .capture_snapshot(&SnapshotRequest {
+                mode: "screen".to_string(),
+                source_id: Some("screen-1".to_string()),
+                region: None,
+            })
+            .unwrap_err();
+        assert_eq!(snapshot.code, "capture_backend_unavailable");
+        assert_eq!(state.hotkey_status().backend, "unavailable");
+        assert!(!state.hotkey_status().supported);
+    }
 
-    // Invalid inputs are rejected before reaching the backend.
+    // Invalid inputs are rejected before reaching the backend on every platform.
     for request in [
         SnapshotRequest {
             mode: "evil".to_string(),
@@ -547,6 +568,10 @@ fn system_backend_fails_closed_with_typed_errors() {
             validate_snapshot_request(&request).unwrap_err().code,
             "invalid_request"
         );
+        assert_eq!(
+            state.capture_snapshot(&request).unwrap_err().code,
+            "invalid_request"
+        );
     }
     assert!(validate_source_id("screen:1-A.b_c").is_ok());
     assert!(validate_source_id("../../x").is_err());
@@ -556,7 +581,18 @@ fn system_backend_fails_closed_with_typed_errors() {
     // SystemCaptureBackend capability shape mirrors the state default.
     let backend = SystemCaptureBackend;
     assert_eq!(backend.platform(), std::env::consts::OS);
-    assert!(!backend.capabilities().screenshots);
+    #[cfg(windows)]
+    {
+        assert_eq!(backend.backend_name(), "windows-gdi");
+        assert!(backend.capabilities().screenshots);
+        assert!(backend.capabilities().regions);
+        assert!(backend.capabilities().windows);
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(backend.backend_name(), "unavailable");
+        assert!(!backend.capabilities().screenshots);
+    }
     assert!(!UnavailableVideoBackend.capabilities().available);
     assert_eq!(
         UnavailableVideoBackend

@@ -739,6 +739,308 @@ export interface OpsAdminAuditEventListQuery {
 }
 
 // ---------------------------------------------------------------------------
+// P7-04 Ops parity admin DTOs (accounts, invites, resets, tokens, updates)
+// ---------------------------------------------------------------------------
+
+export interface CreateAccountRequest {
+  email: string;
+  display_name: string;
+  password: string;
+  global_role?: GlobalRole;
+}
+
+export interface UpdateAccountRequest {
+  display_name?: string;
+  global_role?: GlobalRole;
+  status?: AccountStatus;
+  expected_revision?: number;
+}
+
+export type InviteStatus = "pending" | "accepted" | "revoked" | "expired";
+
+export interface InviteView {
+  id: string;
+  email: string;
+  global_role: GlobalRole;
+  status: InviteStatus;
+  created_by?: string;
+  expires_at: string;
+  accepted_at?: string;
+  accepted_by?: string;
+  revoked_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InviteCreateRequest {
+  email: string;
+  global_role?: GlobalRole;
+  expires_in_ms?: number;
+}
+
+export interface InviteCreatedResponse {
+  invite: InviteView;
+  token: string;
+  accept_url: string;
+}
+
+export interface InviteListQuery {
+  limit?: number;
+  cursor?: string;
+  status?: InviteStatus;
+}
+
+export type PasswordResetStatus = "pending" | "used" | "revoked" | "expired";
+
+export interface PasswordResetView {
+  id: string;
+  account_id: string;
+  status: PasswordResetStatus;
+  created_by?: string;
+  expires_at: string;
+  used_at?: string;
+  revoked_at?: string;
+  created_at: string;
+}
+
+export interface PasswordResetCreateRequest {
+  expires_in_ms?: number;
+}
+
+export interface PasswordResetCreatedResponse {
+  password_reset: PasswordResetView;
+  token: string;
+  reset_url: string;
+}
+
+export interface PasswordResetListQuery {
+  limit?: number;
+  cursor?: string;
+}
+
+export interface PersonalAccessTokenView {
+  id: string;
+  account_id: string;
+  name: string;
+  token_prefix: string;
+  scopes: string[];
+  project_ids: string[];
+  read_only: boolean;
+  expires_at?: string;
+  last_used_at?: string;
+  revoked_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateTokenRequest {
+  name: string;
+  scopes: string[];
+  project_ids: string[];
+  read_only?: boolean;
+  expires_at?: string;
+}
+
+export interface PatCreateResponse {
+  token: string;
+  pat: PersonalAccessTokenView;
+}
+
+export interface PatSelfRevokeResponse {
+  pat: PersonalAccessTokenView;
+}
+
+export interface AgentTokenView {
+  id: string;
+  name: string;
+  token_prefix: string;
+  scopes: string[];
+  project_ids: string[];
+  worker_id?: string;
+  expires_at?: string;
+  last_used_at?: string;
+  revoked_at?: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateAgentTokenRequest {
+  name: string;
+  scopes: string[];
+  project_ids: string[];
+  worker_id?: string;
+  expires_at?: string;
+}
+
+export interface AgentTokenCreateResponse {
+  token: string;
+  agent_token: AgentTokenView;
+}
+
+export interface AgentTokenRevokeResponse {
+  agent_token: AgentTokenView;
+}
+
+export type RendererAdapterName = "static-html" | "playwright-web" | "blazor-static";
+export type WorkerRestartPolicy = "drain_then_restart";
+
+export interface UpdateWorkerArtifact {
+  version: string;
+  commit: string;
+  artifact_url: string;
+  sha256: string;
+  size_bytes: number;
+}
+
+export interface UpdateRendererArtifact {
+  name: RendererAdapterName;
+  adapter_version: string;
+  protocol_versions: number[];
+  artifact_url: string;
+  sha256: string;
+  size_bytes: number;
+}
+
+export interface UpdateDependencyArtifact {
+  name: string;
+  version: string;
+  artifact_url: string;
+  sha256: string;
+  size_bytes: number;
+}
+
+export interface UpdateManifest {
+  manifest_version: 1;
+  update_id: string;
+  target_version: string;
+  expected_commit: string;
+  issued_at: string;
+  expires_at: string;
+  worker: UpdateWorkerArtifact;
+  renderers: UpdateRendererArtifact[];
+  dependencies: UpdateDependencyArtifact[];
+  restart_policy: WorkerRestartPolicy;
+  drain_timeout_ms: number;
+}
+
+export interface SignedUpdateManifest {
+  signing_key_id: string;
+  signature: string;
+  manifest: UpdateManifest;
+}
+
+export interface ScheduleUpdateRequest {
+  worker_ids: string[];
+  signed_manifest: SignedUpdateManifest;
+}
+
+export type UpdateJobStatus =
+  | "requested"
+  | "verified"
+  | "draining"
+  | "installed"
+  | "restarted"
+  | "failed";
+
+export interface UpdateJobView {
+  job_id: string;
+  worker_id: string;
+  status: UpdateJobStatus;
+  target_version: string;
+  expected_commit: string;
+  artifact_url: string;
+  sha256: string;
+  signing_key_id: string;
+  restart_policy: WorkerRestartPolicy;
+  drain_timeout_ms: number;
+  attempt: number;
+  manifest: UpdateManifest;
+  requested_by?: string;
+  installed_version?: string;
+  drained?: boolean;
+  restart_scheduled?: boolean;
+  last_error_code?: string;
+  last_error_message?: string;
+  drain_deadline_at?: string;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string;
+}
+
+export interface ScheduleUpdateResponse {
+  jobs: UpdateJobView[];
+}
+
+export interface UpdateJobListResponse {
+  items: UpdateJobView[];
+}
+
+export type Freshness = "current" | "stale" | "unknown";
+
+export interface StaleReason {
+  code: string;
+  component?: string;
+  expected?: string;
+  actual?: string;
+}
+
+export interface RendererRegistration {
+  name: RendererAdapterName;
+  adapter_version: string;
+  protocol_versions: number[];
+}
+
+export interface WorkerStaleBuildView {
+  worker_id: string;
+  name: string;
+  reported_version: string;
+  reported_build_commit: string;
+  build_status: Freshness;
+  renderer_status: Freshness;
+  stale_build: boolean;
+  stale_renderer: boolean;
+  degraded: boolean;
+  design_render_allowed: boolean;
+  reasons: StaleReason[];
+  evaluated_at: string;
+}
+
+export interface StaleBuildSnapshot {
+  server_time: string;
+  expected_version?: string;
+  expected_commit?: string;
+  expected_renderers: RendererRegistration[];
+  workers: WorkerStaleBuildView[];
+}
+
+// P7-05 deploy-wide maintenance drain DTOs (`/api/v1/ops/drain*`).
+export interface DeployDrainView {
+  active: boolean;
+  drained: boolean;
+  timed_out: boolean;
+  revision: number;
+  started_at?: string;
+  drained_at?: string;
+  timed_out_at?: string;
+  resumed_at?: string;
+  timeout_ms?: number;
+  reason?: string;
+  active_leases: number;
+  active_projects: number;
+  active_workers: number;
+}
+
+export interface StartDrainRequest {
+  reason?: string;
+  timeout_ms?: number;
+}
+
+export interface DrainWaitRequest {
+  timeout_ms?: number;
+}
+
+// ---------------------------------------------------------------------------
 // P7-03 Ops actions DTOs (crates/atrium-contracts/src/ops_actions.rs)
 // ---------------------------------------------------------------------------
 
@@ -1008,6 +1310,45 @@ export interface OpsApi {
   listAgentTokens(query: OpsAdminAgentTokenListQuery, signal?: AbortSignal): Promise<CursorPage<OpsAdminAgentTokenView>>;
   listSessions(query: OpsAdminSessionListQuery, signal?: AbortSignal): Promise<CursorPage<OpsAdminSessionView>>;
   listAuditEvents(query: OpsAdminAuditEventListQuery, signal?: AbortSignal): Promise<CursorPage<OpsAdminAuditEventView>>;
+  // P7-04 Ops parity admin actions
+  createAccount(input: CreateAccountRequest): Promise<AccountView>;
+  updateAccount(accountId: string, input: UpdateAccountRequest): Promise<AccountView>;
+  createPasswordReset(accountId: string, input?: PasswordResetCreateRequest): Promise<PasswordResetCreatedResponse>;
+  listPasswordResets(
+    accountId: string,
+    query?: PasswordResetListQuery,
+    signal?: AbortSignal,
+  ): Promise<CursorPage<PasswordResetView>>;
+  revokePasswordReset(accountId: string, resetId: string): Promise<PasswordResetView>;
+  listInvites(query: InviteListQuery, signal?: AbortSignal): Promise<CursorPage<InviteView>>;
+  createInvite(input: InviteCreateRequest): Promise<InviteCreatedResponse>;
+  revokeInvite(inviteId: string): Promise<InviteView>;
+  createPat(input: CreateTokenRequest): Promise<PatCreateResponse>;
+  rotatePat(tokenId: string): Promise<PatCreateResponse>;
+  revokeOwnPat(tokenId: string): Promise<PatSelfRevokeResponse>;
+  createAgentToken(input: CreateAgentTokenRequest): Promise<AgentTokenCreateResponse>;
+  rotateAgentToken(tokenId: string): Promise<AgentTokenCreateResponse>;
+  revokeAgentTokenAdmin(tokenId: string): Promise<AgentTokenRevokeResponse>;
+  listUpdateJobs(query?: { limit?: number }, signal?: AbortSignal): Promise<UpdateJobListResponse>;
+  getUpdateJob(jobId: string, signal?: AbortSignal): Promise<UpdateJobView>;
+  scheduleUpdate(
+    input: ScheduleUpdateRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<ScheduleUpdateResponse>>;
+  getStaleBuilds(signal?: AbortSignal): Promise<StaleBuildSnapshot>;
+  refreshStaleBuilds(options?: OpsActionOptions): Promise<StaleBuildSnapshot>;
+  // P7-05 deploy-wide maintenance drain actions
+  getDeployDrain(signal?: AbortSignal): Promise<DeployDrainView>;
+  startDeployDrain(
+    input: StartDrainRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<DeployDrainView>>;
+  waitDeployDrain(
+    input?: DrainWaitRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<DeployDrainView>>;
+  resumeDeployDrain(options?: OpsActionOptions): Promise<OpsActionCall<DeployDrainView>>;
+  abortDeployDrain(options?: OpsActionOptions): Promise<OpsActionCall<DeployDrainView>>;
   // P7-03 Ops actions (cookie+CSRF session or owner/admin PAT with ops:action/ops:admin)
   getLoops(query?: OpsLoopListQuery, signal?: AbortSignal): Promise<OpsLoopListView>;
   pauseLoop(

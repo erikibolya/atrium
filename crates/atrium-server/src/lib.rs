@@ -14,6 +14,7 @@ pub mod audit;
 pub mod audit_tasks;
 pub mod auth;
 pub mod authz;
+pub mod autonomy;
 pub mod board;
 pub mod brief;
 pub mod brief_links;
@@ -39,7 +40,9 @@ pub mod projects;
 pub mod queue;
 pub mod review;
 pub mod runs;
+pub mod schedule;
 pub mod supervisor;
+pub mod teams;
 pub mod tokens;
 pub mod updates;
 pub mod visual;
@@ -188,6 +191,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(auth::router())
         .merge(accounts::router())
         .merge(projects::router())
+        .merge(teams::router())
+        .merge(schedule::router())
+        .merge(autonomy::router())
         .merge(tokens::router())
         .merge(api::router())
         .merge(events_api::router())

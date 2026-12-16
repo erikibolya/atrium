@@ -43,10 +43,13 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use crate::client::WorkerClient;
-use crate::config::{ConfigError, WorkerConfig, build_commit, worker_version};
+use crate::config::{
+    ConfigError, WorkerConfig, WorkerRuntimeKind, build_commit, worker_version,
+};
 use crate::exec::{CancelToken, CommandRunner, ExecPolicy};
 use crate::opencode::OpenCodeConfig;
 use crate::protocol::timestamp_now;
+use crate::update::bridge::{UpdateJobOutcome, WorkerUpdateBridge};
 use crate::worktree::{WorktreeConfig, WorktreeService};
 
 const EVENT_BATCH_SIZE: usize = 25;
@@ -206,9 +209,18 @@ impl WorkerServices {
                 safe_error(&error)
             ))
         })?;
-        let mut opencode_config = OpenCodeConfig::new(crate::opencode::DEFAULT_BASE_URL);
+        let mut opencode_config = OpenCodeConfig::new(crate::opencode::DEFAULT_BASE_URL)
+            .with_accepted_versions(config.opencode_accepted_versions().iter().cloned());
         if let Some(process) = opencode_config.process.as_mut() {
             process.program = config.opencode_bin().to_string_lossy().into_owned();
+        }
+        if let Some(owner_config_dir) = config.opencode_config_dir() {
+            opencode_config = opencode_config.with_owner_config_dir(owner_config_dir);
+        }
+        for (key, value) in config.opencode_secret_env() {
+            opencode_config
+                .process_secret_env
+                .push((key.clone(), value.clone()));
         }
         Ok(Self {
             config,
@@ -455,6 +467,12 @@ pub enum RuntimeError {
     /// Transport/runtime setup failure.
     #[error("worker runtime failed: {0}")]
     Transport(String),
+    /// A signed update was installed and the process should exit for restart.
+    #[error("worker update installed; restart required (exit code {exit_code})")]
+    RestartRequired {
+        /// Exit code requested by the restart handoff.
+        exit_code: i32,
+    },
 }
 
 impl From<ConfigError> for RuntimeError {
@@ -566,6 +584,7 @@ pub struct WorkerRuntime {
     handler: Arc<dyn CommandHandler>,
     capabilities: WorkerCapabilities,
     capabilities_digest: String,
+    updates: Option<Arc<WorkerUpdateBridge>>,
 }
 
 impl fmt::Debug for WorkerRuntime {
@@ -603,6 +622,7 @@ impl WorkerRuntime {
             handler,
             capabilities,
             capabilities_digest,
+            updates: None,
         })
     }
 
@@ -627,7 +647,15 @@ impl WorkerRuntime {
             handler,
             capabilities,
             capabilities_digest,
+            updates: None,
         })
+    }
+
+    /// Enables signed update-job polling/state reporting (`POST /api/v1/worker/update-jobs/*`).
+    #[must_use]
+    pub fn with_updates(mut self, updates: Arc<WorkerUpdateBridge>) -> Self {
+        self.updates = Some(updates);
+        self
     }
 
     /// Returns the detected/advertised capabilities.
@@ -726,12 +754,53 @@ impl WorkerRuntime {
         let mut next_claim = tokio::time::Instant::now();
         let mut claim_backoff = INITIAL_BACKOFF;
         let mut active_tasks: JoinSet<()> = JoinSet::new();
+        let mut next_update_poll = tokio::time::Instant::now();
+        let mut update_poll_enabled = self.updates.is_some();
+        let mut restart_exit_code: Option<i32> = None;
 
         loop {
             if shutdown.is_cancelled() || state.fatal().is_some() {
                 break;
             }
             let active_count = state.active_count();
+            if update_poll_enabled
+                && active_count == 0
+                && tokio::time::Instant::now() >= next_update_poll
+                && let Some(updates) = &self.updates
+            {
+                match updates
+                    .claim_and_execute(&self.client, worker_id, timestamp_now())
+                    .await
+                {
+                    Ok(UpdateJobOutcome::NoJob) => {
+                        next_update_poll = tokio::time::Instant::now() + poll_interval;
+                    }
+                    Ok(UpdateJobOutcome::Executed {
+                        job_id,
+                        succeeded,
+                        restart_exit_code: exit_code,
+                    }) => {
+                        next_update_poll = tokio::time::Instant::now() + poll_interval;
+                        if succeeded {
+                            info!(worker_id = %worker_id, update_job_id = %job_id, "worker update installed; requesting restart handoff");
+                            restart_exit_code = exit_code.or(Some(0));
+                            break;
+                        }
+                        warn!(worker_id = %worker_id, update_job_id = %job_id, "worker update job failed; failure reported to server");
+                    }
+                    Err(error) if error.is_auth_failure() => {
+                        warn!(
+                            error = %safe_error(&error),
+                            "update job polling is not authorized by the worker token; disabling update polling"
+                        );
+                        update_poll_enabled = false;
+                    }
+                    Err(error) => {
+                        warn!(error = %safe_error(&error), "update job poll failed; backing off");
+                        next_update_poll = tokio::time::Instant::now() + poll_interval;
+                    }
+                }
+            }
             let claim_enabled = claiming_allowed
                 && shutdown.reason() != Some(CommandCancelReason::Shutdown)
                 && active_count < self.config.capacity() as usize;
@@ -813,6 +882,9 @@ impl WorkerRuntime {
             }
         }
 
+        if let Some(exit_code) = restart_exit_code {
+            return Err(RuntimeError::RestartRequired { exit_code });
+        }
         if let Some(kind) = state.fatal() {
             let detail = shutdown
                 .reason()
@@ -1649,7 +1721,6 @@ fn sanitize_event_payload(redaction: &RedactionConfig, payload: &Value) -> Value
 }
 
 fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
-    let opencode_version = config.detected_opencode_version();
     let git_version = config.detected_git_version();
     let mut toolchains = Vec::new();
     if let Some(version) = &git_version {
@@ -1659,6 +1730,11 @@ fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
             path_class: ToolchainPathClass::System,
         });
     }
+    let opencode_version = match config.runtime() {
+        WorkerRuntimeKind::Opencode => config.detected_opencode_version(),
+        // The deterministic fake runtime never probes or claims a real OpenCode version.
+        WorkerRuntimeKind::Fake => "fake".to_owned(),
+    };
     if opencode_version != "unknown" {
         toolchains.push(ToolchainInfo {
             name: "opencode".to_owned(),

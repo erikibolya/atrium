@@ -134,6 +134,14 @@ impl SupervisorService {
             .await?;
         let mut state = ensure_and_lock_state_in_tx(&mut tx, now).await?;
 
+        // Apply per-project working-hours gating before planning so paused/resumed loops shape
+        // this tick's fair-share plan, then run the deterministic autonomy scheduler (due
+        // sessions/start/stop/report/proposals) in the same serialized transaction.
+        crate::schedule::apply_schedules_in_tx(&mut tx, now).await?;
+        crate::autonomy::apply_autonomy_in_tx(&mut tx, now)
+            .await
+            .map_err(|_| SupervisorError::Internal("autonomy scheduler tick failed"))?;
+
         let worker_snapshot =
             load_worker_capacity_in_tx(&mut tx, now, self.config.worker_offline_after).await?;
         let pool_capacity = worker_snapshot.capacity;
@@ -1183,7 +1191,8 @@ pub async fn evaluate_project_drains_in_tx(
     let rows = sqlx::query(
         "SELECT pl.project_id, pl.state, pl.revision \
          FROM project_loops pl JOIN projects p ON p.id = pl.project_id \
-         WHERE p.status = 'active' ORDER BY pl.project_id FOR UPDATE OF pl",
+         WHERE p.status = 'active' AND p.deleted_at IS NULL \
+         ORDER BY pl.project_id FOR UPDATE OF pl",
     )
     .fetch_all(tx.as_mut())
     .await?;
@@ -1596,7 +1605,7 @@ async fn load_planner_projects_in_tx(
     let rows = sqlx::query(
         "SELECT p.id, p.settings, COALESCE(pl.state, 'active') AS loop_state \
          FROM projects p LEFT JOIN project_loops pl ON pl.project_id = p.id \
-         WHERE p.status = 'active' ORDER BY p.id",
+         WHERE p.status = 'active' AND p.deleted_at IS NULL ORDER BY p.id",
     )
     .fetch_all(tx.as_mut())
     .await?;
@@ -1644,7 +1653,8 @@ async fn load_ready_snapshot_locked_in_tx(
         } else {
             sqlx::query(
                 "SELECT id, project_id, kind, priority, created_at FROM tasks \
-                 WHERE status = 'ready' AND project_id = ANY($1) ORDER BY id",
+                 WHERE status = 'ready' AND deleted_at IS NULL AND project_id = ANY($1) \
+                 ORDER BY id",
             )
             .bind(active_project_ids)
             .fetch_all(tx.as_mut())
@@ -1720,10 +1730,12 @@ async fn load_ready_snapshot_locked_in_tx(
             continue;
         }
         if !task_ids.is_empty() {
-            let status_rows = sqlx::query("SELECT id, status FROM tasks WHERE id = ANY($1)")
-                .bind(&task_ids)
-                .fetch_all(tx.as_mut())
-                .await?;
+            let status_rows = sqlx::query(
+                "SELECT id, status FROM tasks WHERE id = ANY($1) AND deleted_at IS NULL",
+            )
+            .bind(&task_ids)
+            .fetch_all(tx.as_mut())
+            .await?;
             let mut all_ready = status_rows.len() == task_ids.len();
             for row in &status_rows {
                 let status: String = row.try_get("status")?;

@@ -11,6 +11,7 @@ use atrium_contracts::time::Timestamp;
 use atrium_core::knowledge::{
     DocumentStatus, KnowledgeCitation as CoreCitation, KnowledgeError, KnowledgeScope as CoreScope,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -23,7 +24,8 @@ pub(crate) const DOCUMENT_COLUMNS: &str = concat!(
     "id, project_id, stable_key, scope, role_key, status, origin, title, summary, body, ",
     "citations, content_bytes, content_hash, caps, version, supersedes_id, superseded_by, ",
     "created_by, approved_by, approved_at, rejected_by, rejected_at, decision_note, ",
-    "curation_provenance, curation_idempotency_key, revision, created_at, updated_at"
+    "curation_provenance, curation_idempotency_key, revision, tags, pinned, archived_at, ",
+    "disabled_at, review_after, updated_by, created_at, updated_at"
 );
 
 /// Column list for history rows.
@@ -184,6 +186,18 @@ pub struct KnowledgeDocumentRecord {
     pub curation_idempotency_key: Option<String>,
     /// Optimistic concurrency revision.
     pub revision: u64,
+    /// Curation tags (bounded string list).
+    pub tags: Vec<String>,
+    /// Pinned flag for curation ordering.
+    pub pinned: bool,
+    /// Archive timestamp (hidden from active/prompt reads).
+    pub archived_at: Option<OffsetDateTime>,
+    /// Disable timestamp (hidden from active/prompt reads).
+    pub disabled_at: Option<OffsetDateTime>,
+    /// Optional next-review timestamp.
+    pub review_after: Option<OffsetDateTime>,
+    /// Last editor account.
+    pub updated_by: Option<Uuid>,
     /// Creation timestamp.
     pub created_at: OffsetDateTime,
     /// Update timestamp.
@@ -191,6 +205,24 @@ pub struct KnowledgeDocumentRecord {
 }
 
 impl KnowledgeDocumentRecord {
+    /// Converts the persisted row into the additive extended document view (base fields plus
+    /// curation tags/pin/archive/disable/review metadata).
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal/corrupt-row error when stored enum values or pointers are malformed.
+    pub fn to_ext_view(&self) -> Result<KnowledgeDocumentExtView, KnowledgeServiceError> {
+        let base = self.to_view()?;
+        Ok(KnowledgeDocumentExtView {
+            base,
+            tags: self.tags.clone(),
+            pinned: self.pinned,
+            archived_at: self.archived_at.map(wire_timestamp).transpose()?,
+            disabled_at: self.disabled_at.map(wire_timestamp).transpose()?,
+            review_after: self.review_after.map(wire_timestamp).transpose()?,
+        })
+    }
+
     /// Converts the persisted row into the wire document view.
     ///
     /// # Errors
@@ -235,6 +267,29 @@ impl KnowledgeDocumentRecord {
             updated_at: wire_timestamp(self.updated_at)?,
         })
     }
+}
+
+/// Extended knowledge document view (contract base fields plus curation metadata).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeDocumentExtView {
+    /// Base contract document view fields.
+    #[serde(flatten)]
+    pub base: KnowledgeDocumentView,
+    /// Curation tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Pinned flag for curation ordering.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Archive timestamp when archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<Timestamp>,
+    /// Disable timestamp when disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_at: Option<Timestamp>,
+    /// Optional next-review timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_after: Option<Timestamp>,
 }
 
 /// Persisted immutable history row.
@@ -328,6 +383,14 @@ pub(crate) fn map_document_row(
     let content_bytes: i32 = row.try_get("content_bytes")?;
     let version: i32 = row.try_get("version")?;
     let revision: i64 = row.try_get("revision")?;
+    let tags_value: Json<Value> = row.try_get("tags")?;
+    let tags = match tags_value.0 {
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        _ => return Err(KnowledgeServiceError::CorruptRow("document tags")),
+    };
     Ok(KnowledgeDocumentRecord {
         id: row.try_get("id")?,
         project_id: row.try_get("project_id")?,
@@ -358,6 +421,12 @@ pub(crate) fn map_document_row(
         curation_idempotency_key: row.try_get("curation_idempotency_key")?,
         revision: u64::try_from(revision)
             .map_err(|_| KnowledgeServiceError::CorruptRow("document revision"))?,
+        tags,
+        pinned: row.try_get("pinned")?,
+        archived_at: row.try_get("archived_at")?,
+        disabled_at: row.try_get("disabled_at")?,
+        review_after: row.try_get("review_after")?,
+        updated_by: row.try_get("updated_by")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })

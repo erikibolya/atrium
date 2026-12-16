@@ -71,7 +71,8 @@ pub async fn load_next_prompt_context(
                 p.name AS project_name, p.default_branch, p.verify_command, \
                 (COALESCE((SELECT MAX(attempt_number) FROM runs WHERE task_id = t.id), 0) + 1) \
                     ::bigint AS next_attempt \
-         FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = $1",
+         FROM tasks t JOIN projects p ON p.id = t.project_id \
+         WHERE t.id = $1 AND t.deleted_at IS NULL AND p.deleted_at IS NULL",
     )
     .bind(task_id)
     .fetch_optional(pool)

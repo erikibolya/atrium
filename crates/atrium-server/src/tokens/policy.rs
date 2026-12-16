@@ -323,7 +323,7 @@ async fn enforce_pat_project_route(
     let row = sqlx::query(
         "SELECT p.status, m.role FROM projects p \
          LEFT JOIN project_memberships m ON m.project_id = p.id AND m.account_id = $2 \
-         WHERE p.id = $1",
+         WHERE p.id = $1 AND p.deleted_at IS NULL",
     )
     .bind(project_uuid)
     .bind(account.id)
@@ -372,6 +372,9 @@ async fn enforce_pat_project_route(
     // (mirroring the metrics handler's documented scope set).
     let metrics_read =
         matches!(*method, Method::GET | Method::HEAD) && segments.as_slice() == ["metrics"];
+    // Project run listing accepts either `project:read` or `run:read` (read-only GET).
+    let project_runs_read =
+        matches!(*method, Method::GET | Method::HEAD) && segments.as_slice() == ["runs"];
     // P3-06: audit report reads accept `project:read`, `task:read` or `run:read` tokens.
     let audit_reports_read =
         matches!(*method, Method::GET | Method::HEAD) && segments.as_slice() == ["audit-reports"];
@@ -384,7 +387,7 @@ async fn enforce_pat_project_route(
         && segments.first().copied() == Some("briefs");
     let scope_ok = if board_read {
         principal_has_any_scope(principal, &["project:read", "task:read"])
-    } else if metrics_read {
+    } else if metrics_read || project_runs_read {
         principal_has_any_scope(principal, &["project:read", "run:read"])
     } else if audit_reports_read {
         principal_has_any_scope(principal, &["project:read", "task:read", "run:read"])

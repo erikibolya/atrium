@@ -1,7 +1,8 @@
 //! Bounded, cancellation-safe worker proof round upload transport with retries.
 //!
-//! The production wire speaks minimal plain HTTP/1.1 multipart/form-data to the configured
-//! loopback/local Atrium server (`POST /api/v1/worker/runs/{run_id}/proof-rounds`) using the
+//! The production wire speaks minimal HTTP/1.1 multipart/form-data over plain loopback/local HTTP
+//! or TLS (`https://`) to the configured Atrium server
+//! (`POST /api/v1/worker/runs/{run_id}/proof-rounds`) using the
 //! worker agent token and active lease credentials. Files stream from disk in bounded chunks
 //! (never buffered wholly in memory), lease/token values are never logged or embedded in URLs,
 //! retryable transport/5xx/429 failures retry with exponential backoff and a stable idempotency
@@ -22,10 +23,10 @@ use atrium_contracts::proof::MAX_PROOF_ARTIFACTS;
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::WORKER_PROTOCOL_VERSION;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use url::Url;
 
 use crate::config::{SecretToken, WorkerConfig, worker_version};
+use crate::net::{self, BoxedIo, ConnectError};
 use crate::runtime::Cancellation;
 
 /// Default maximum upload attempts per proof round (including the first attempt).
@@ -350,6 +351,7 @@ impl RetryingProofUploader<HttpProofWire> {
 struct Endpoint {
     host: String,
     port: u16,
+    tls: bool,
     target: String,
 }
 
@@ -362,13 +364,17 @@ impl Endpoint {
                 false,
             )
         })?;
-        if parsed.scheme() != "http" {
-            return Err(ProofUploadError::new(
-                ProofUploadErrorKind::Protocol,
-                "Worker proof upload requires an http:// server URL.",
-                false,
-            ));
-        }
+        let tls = match parsed.scheme() {
+            "http" => false,
+            "https" => true,
+            _ => {
+                return Err(ProofUploadError::new(
+                    ProofUploadErrorKind::Protocol,
+                    "Worker upload requires an http:// or https:// server URL.",
+                    false,
+                ));
+            }
+        };
         if !parsed.username().is_empty()
             || parsed.password().is_some()
             || parsed.query().is_some()
@@ -387,6 +393,10 @@ impl Endpoint {
                 false,
             ));
         };
+        let host = host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host);
         let base_path = parsed.path().trim_end_matches('/');
         if base_path.contains('\r')
             || base_path.contains('\n')
@@ -399,18 +409,27 @@ impl Endpoint {
                 false,
             ));
         }
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if tls { 443 } else { 80 });
         Ok(Self {
             host: host.to_owned(),
-            port: parsed.port().unwrap_or(80),
+            port,
+            tls,
             target: format!("{base_path}{path}"),
         })
     }
 
     fn host_header(&self) -> String {
-        if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]:{}", self.host, self.port)
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
         } else {
-            format!("{}:{}", self.host, self.port)
+            self.host.clone()
+        };
+        if self.port == if self.tls { 443 } else { 80 } {
+            host
+        } else {
+            format!("{host}:{}", self.port)
         }
     }
 }
@@ -566,26 +585,30 @@ impl ProofRoundWire for HttpProofWire {
                 head.push_str("Connection: close\r\n\r\n");
             }
             let connect_timeout = Duration::from_secs(3).min(self.request_timeout);
-            let stream = tokio::time::timeout(
+            let stream = net::connect(
+                &endpoint.host,
+                endpoint.port,
+                endpoint.tls,
                 connect_timeout,
-                TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
             )
             .await
-            .map_err(|_| {
-                ProofUploadError::new(
+            .map_err(|error| match error {
+                ConnectError::Timeout => ProofUploadError::new(
                     ProofUploadErrorKind::Transport,
                     "Proof upload connection timed out.",
                     true,
-                )
-            })?
-            .map_err(|_| {
-                ProofUploadError::new(
+                ),
+                ConnectError::Tls | ConnectError::InvalidHost => ProofUploadError::new(
+                    ProofUploadErrorKind::Transport,
+                    "Proof upload TLS connection failed.",
+                    false,
+                ),
+                ConnectError::Connect => ProofUploadError::new(
                     ProofUploadErrorKind::Transport,
                     "Proof upload could not connect to the server.",
                     true,
-                )
+                ),
             })?;
-            let _ = stream.set_nodelay(true);
             let exchange = async {
                 let mut stream = stream;
                 stream.write_all(head.as_bytes()).await.map_err(|_| {
@@ -691,8 +714,42 @@ impl ProofRoundWire for HttpProofWire {
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_upload_endpoint_accepts_https_and_rejects_unsafe_urls() {
+        let https = Endpoint::parse("https://atrium.example.test/base", "/upload").expect("https");
+        assert!(https.tls);
+        assert_eq!(https.port, 443);
+        assert_eq!(https.host_header(), "atrium.example.test");
+        assert_eq!(https.target, "/base/upload");
+
+        let custom = Endpoint::parse("https://atrium.example.test:8443", "/upload").expect("port");
+        assert_eq!(custom.port, 8443);
+        assert_eq!(custom.host_header(), "atrium.example.test:8443");
+
+        let plain = Endpoint::parse("http://127.0.0.1:8080", "/upload").expect("plain");
+        assert!(!plain.tls);
+        assert_eq!(plain.port, 8080);
+
+        for invalid in [
+            "ftp://127.0.0.1:8080",
+            "https://user:secret@example.test",
+            "https://example.test?token=secret",
+        ] {
+            assert!(
+                Endpoint::parse(invalid, "/upload").is_err(),
+                "expected invalid URL {invalid:?}"
+            );
+        }
+    }
+}
+
 async fn read_line_bounded(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<BoxedIo>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ProofUploadError> {
     let mut line = Vec::new();
@@ -811,7 +868,7 @@ fn map_upload_response(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn read_http_response(stream: TcpStream) -> Result<(u16, Vec<u8>), ProofUploadError> {
+async fn read_http_response(stream: BoxedIo) -> Result<(u16, Vec<u8>), ProofUploadError> {
     let mut reader = BufReader::new(stream);
     let mut header_bytes = 0usize;
     let (status, headers) = loop {

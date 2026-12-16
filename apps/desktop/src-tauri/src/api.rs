@@ -20,6 +20,16 @@ use crate::security::{resolve_api_url, ValidationError};
 
 /// Maximum response body forwarded to the WebView (bytes).
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum email length accepted by unauthenticated auth helper commands.
+pub const MAX_AUTH_EMAIL_CHARS: usize = 254;
+/// Maximum one-time invite/reset token length accepted by auth helper commands.
+pub const MAX_AUTH_TOKEN_CHARS: usize = 512;
+/// Maximum password length accepted by auth helper commands (characters).
+pub const MAX_AUTH_PASSWORD_CHARS: usize = 1024;
+/// Maximum display-name length accepted by invite acceptance.
+pub const MAX_AUTH_DISPLAY_NAME_CHARS: usize = 120;
+/// Maximum serialized JSON body accepted by auth helper requests.
+pub const MAX_AUTH_REQUEST_BYTES: usize = 16 * 1024;
 /// Default request timeout (REST proxy).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// User agent sent by the desktop proxy.
@@ -126,6 +136,38 @@ pub struct ApiResponse {
     /// Retry-After milliseconds/seconds hint when present.
     #[serde(default)]
     pub retry_after_ms: Option<u64>,
+}
+
+/// Generic accepted response returned by `POST /api/v1/auth/password/forgot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordForgotAccepted {
+    /// Always true for enumeration-safe acceptance.
+    pub accepted: bool,
+}
+
+/// Password reset completion returned by `POST /api/v1/auth/password/reset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordResetCompleted {
+    /// True when the password was updated and sessions were revoked.
+    pub ok: bool,
+}
+
+/// Minimal account fields returned after accepting an invite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteAcceptedAccount {
+    /// New account id.
+    pub id: String,
+    /// Normalized account email.
+    pub email: String,
+    /// Chosen display name.
+    pub display_name: String,
+}
+
+/// Response returned by `POST /api/v1/auth/invite/accept`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteAccepted {
+    /// Newly created active account.
+    pub account: InviteAcceptedAccount,
 }
 
 /// Shared HTTP client pair (REST + streaming) used by the proxy.
@@ -331,6 +373,21 @@ pub async fn execute_http(
     credential: Option<&StoredCredential>,
     request: &ProxyRequest,
 ) -> Result<ApiResponse, ApiErrorPayload> {
+    Ok(
+        execute_http_with_cookies(client, base_url, credential, request)
+            .await?
+            .0,
+    )
+}
+
+/// Executes a validated proxy request and also returns raw `Set-Cookie` headers for Rust-side
+/// session rotation. Callers must never forward these header values to the WebView.
+pub async fn execute_http_with_cookies(
+    client: &Client,
+    base_url: &str,
+    credential: Option<&StoredCredential>,
+    request: &ProxyRequest,
+) -> Result<(ApiResponse, Vec<String>), ApiErrorPayload> {
     let method = parse_method(&request.method)?;
     let url = resolve_api_url(base_url, &request.path)?;
     let mut builder = client
@@ -350,6 +407,11 @@ pub async fn execute_http(
         .map_err(|error| map_reqwest_error(&error))?;
     let status = response.status().as_u16();
     let headers = response.headers().clone();
+    let set_cookies: Vec<String> = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_owned))
+        .collect();
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -392,15 +454,283 @@ pub async fn execute_http(
         .with_status(413));
     }
     let body = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(ApiResponse {
-        status,
-        body,
-        content_type,
-        etag,
-        stream_seq,
-        request_id,
-        retry_after_ms,
-    })
+    Ok((
+        ApiResponse {
+            status,
+            body,
+            content_type,
+            etag,
+            stream_seq,
+            request_id,
+            retry_after_ms,
+        },
+        set_cookies,
+    ))
+}
+
+/// Returns true for the authenticated password-change route aliases whose success rotates the
+/// session cookie and CSRF token.
+#[must_use]
+pub fn is_password_change_request(method: &str, path: &str) -> bool {
+    if !method.trim().eq_ignore_ascii_case("POST") {
+        return false;
+    }
+    let path_part = path.split('?').next().unwrap_or_default();
+    path_part == "/api/v1/auth/change-password" || path_part == "/api/v1/auth/password/change"
+}
+
+/// Extracts a rotated session credential from `Set-Cookie` headers returned by password change.
+#[must_use]
+pub fn rotated_session_credential(
+    set_cookies: &[String],
+    current: &StoredCredential,
+) -> Option<StoredCredential> {
+    if !matches!(current, StoredCredential::Session { .. }) {
+        return None;
+    }
+    let session_cookie = extract_cookie(set_cookies, "atrium_session")?;
+    let csrf_token = extract_cookie(set_cookies, "atrium_csrf")?;
+    let next = StoredCredential::Session {
+        session_cookie,
+        csrf_token,
+    };
+    next.validate().ok()?;
+    Some(next)
+}
+
+/// Returns true when a 401 response should revoke the stored credential. Wrong current password
+/// errors are also HTTP 401 (`invalid_credentials`) and must not sign the user out.
+#[must_use]
+pub fn should_revoke_on_unauthorized(status: u16, body: &str) -> bool {
+    if status != 401 {
+        return false;
+    }
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(|error| error.get("code"))
+        .and_then(serde_json::Value::as_str);
+    code != Some("invalid_credentials")
+}
+
+fn validate_auth_email(raw: &str) -> Result<String, ApiErrorPayload> {
+    let email = raw.trim();
+    if email.is_empty()
+        || email.chars().count() > MAX_AUTH_EMAIL_CHARS
+        || email
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ApiErrorPayload::new(
+            "invalid_email",
+            "Enter a valid email address.",
+        ));
+    }
+    let mut parts = email.split('@');
+    let local = parts.next().unwrap_or_default();
+    let domain = parts.next().unwrap_or_default();
+    if parts.next().is_some()
+        || local.is_empty()
+        || domain.is_empty()
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return Err(ApiErrorPayload::new(
+            "invalid_email",
+            "Enter a valid email address.",
+        ));
+    }
+    Ok(email.to_owned())
+}
+
+fn validate_auth_token(raw: &str) -> Result<String, ApiErrorPayload> {
+    let token = raw.trim();
+    if token.is_empty()
+        || token.chars().count() > MAX_AUTH_TOKEN_CHARS
+        || token
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ApiErrorPayload::new(
+            "invalid_token_input",
+            "The token is invalid or no longer usable.",
+        ));
+    }
+    Ok(token.to_owned())
+}
+
+fn validate_auth_new_password(raw: &str) -> Result<String, ApiErrorPayload> {
+    let chars = raw.chars().count();
+    if chars == 0 || chars > MAX_AUTH_PASSWORD_CHARS || raw.contains('\0') {
+        return Err(ApiErrorPayload::new(
+            "invalid_password",
+            "Enter a valid new password.",
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn validate_auth_display_name(raw: &str) -> Result<String, ApiErrorPayload> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.chars().count() > MAX_AUTH_DISPLAY_NAME_CHARS
+        || name.chars().any(char::is_control)
+    {
+        return Err(ApiErrorPayload::new(
+            "invalid_display_name",
+            "Enter a valid display name.",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+fn ensure_auth_body_size(body: &serde_json::Value) -> Result<(), ApiErrorPayload> {
+    let bytes = serde_json::to_vec(body).map_err(|_| {
+        ApiErrorPayload::new(
+            "malformed_request",
+            "The request body could not be encoded.",
+        )
+    })?;
+    if bytes.len() > MAX_AUTH_REQUEST_BYTES {
+        return Err(
+            ApiErrorPayload::new("payload_too_large", "Request payload is too large.")
+                .with_status(413),
+        );
+    }
+    Ok(())
+}
+
+async fn public_auth_post(
+    client: &Client,
+    base_url: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> Result<ApiResponse, ApiErrorPayload> {
+    ensure_auth_body_size(&body)?;
+    execute_http(
+        client,
+        base_url,
+        None,
+        &ProxyRequest {
+            method: "POST".to_owned(),
+            path: path.to_owned(),
+            body: Some(body),
+        },
+    )
+    .await
+}
+
+fn invalid_auth_server_response() -> ApiErrorPayload {
+    ApiErrorPayload::new(
+        "invalid_server_response",
+        "The server returned an unexpected authentication response.",
+    )
+}
+
+/// Requests a self-service password reset (`POST /api/v1/auth/password/forgot`).
+///
+/// The request is unauthenticated (no keyring credential/headers) and the server response is
+/// enumeration-safe; no token is returned or logged.
+pub async fn request_password_reset(
+    client: &Client,
+    base_url: &str,
+    email: &str,
+) -> Result<PasswordForgotAccepted, ApiErrorPayload> {
+    let email = validate_auth_email(email)?;
+    let response = public_auth_post(
+        client,
+        base_url,
+        "/api/v1/auth/password/forgot",
+        serde_json::json!({ "email": email }),
+    )
+    .await?;
+    if !matches!(response.status, 200 | 202) {
+        return Err(error_from_response(
+            response.status,
+            &response.body,
+            response.request_id.as_deref(),
+        ));
+    }
+    let parsed: PasswordForgotAccepted =
+        serde_json::from_str(&response.body).map_err(|_| invalid_auth_server_response())?;
+    if !parsed.accepted {
+        return Err(invalid_auth_server_response());
+    }
+    Ok(parsed)
+}
+
+/// Completes a password reset (`POST /api/v1/auth/password/reset`).
+///
+/// Unauthenticated; the single-use token and new password are sent only in the JSON body.
+pub async fn reset_password(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+    new_password: &str,
+) -> Result<PasswordResetCompleted, ApiErrorPayload> {
+    let token = validate_auth_token(token)?;
+    let new_password = validate_auth_new_password(new_password)?;
+    let response = public_auth_post(
+        client,
+        base_url,
+        "/api/v1/auth/password/reset",
+        serde_json::json!({ "token": token, "new_password": new_password }),
+    )
+    .await?;
+    if response.status != 200 {
+        return Err(error_from_response(
+            response.status,
+            &response.body,
+            response.request_id.as_deref(),
+        ));
+    }
+    let parsed: PasswordResetCompleted =
+        serde_json::from_str(&response.body).map_err(|_| invalid_auth_server_response())?;
+    if !parsed.ok {
+        return Err(invalid_auth_server_response());
+    }
+    Ok(parsed)
+}
+
+/// Accepts an invite and creates the invited account (`POST /api/v1/auth/invite/accept`).
+///
+/// Unauthenticated; no session cookies are set by this endpoint.
+pub async fn accept_invite(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+    display_name: &str,
+    password: &str,
+) -> Result<InviteAccepted, ApiErrorPayload> {
+    let token = validate_auth_token(token)?;
+    let display_name = validate_auth_display_name(display_name)?;
+    let password = validate_auth_new_password(password)?;
+    let response = public_auth_post(
+        client,
+        base_url,
+        "/api/v1/auth/invite/accept",
+        serde_json::json!({
+            "token": token,
+            "display_name": display_name,
+            "password": password,
+        }),
+    )
+    .await?;
+    if response.status != 200 {
+        return Err(error_from_response(
+            response.status,
+            &response.body,
+            response.request_id.as_deref(),
+        ));
+    }
+    let parsed: InviteAccepted =
+        serde_json::from_str(&response.body).map_err(|_| invalid_auth_server_response())?;
+    if parsed.account.id.trim().is_empty() || parsed.account.email.trim().is_empty() {
+        return Err(invalid_auth_server_response());
+    }
+    Ok(parsed)
 }
 
 /// Checks server liveness (`GET /health/live`).
@@ -886,5 +1216,263 @@ mod tests {
         assert!(head_lower.contains("x-csrf-token: csrf"));
         assert!(head_lower.contains("cookie: atrium_session=sess; atrium_csrf=csrf"));
         assert_eq!(captured.body.trim(), "{}");
+    }
+
+    #[tokio::test]
+    async fn password_forgot_posts_json_unauthenticated_and_accepts_202() {
+        let (base, captured) = spawn_one_shot_server(
+            "202 Accepted",
+            vec![("content-type", "application/json")],
+            r#"{"accepted":true}"#,
+        );
+        let client = ApiClient::new();
+        let accepted = request_password_reset(client.http(), &base, "  Owner@Example.test ")
+            .await
+            .unwrap();
+        assert!(accepted.accepted);
+        let captured = captured.lock().unwrap().clone().expect("request captured");
+        let head_lower = captured.head.to_ascii_lowercase();
+        assert!(head_lower.starts_with("post /api/v1/auth/password/forgot"));
+        assert!(!head_lower.contains("authorization:"));
+        assert!(!head_lower.contains("cookie:"));
+        assert!(!head_lower.contains("x-csrf-token:"));
+        let body: serde_json::Value = serde_json::from_str(&captured.body).unwrap();
+        assert_eq!(body, serde_json::json!({ "email": "Owner@Example.test" }));
+    }
+
+    #[tokio::test]
+    async fn password_reset_posts_token_and_new_password_in_json_body() {
+        let (base, captured) = spawn_one_shot_server(
+            "200 OK",
+            vec![("content-type", "application/json")],
+            r#"{"ok":true}"#,
+        );
+        let client = ApiClient::new();
+        let completed = reset_password(
+            client.http(),
+            &base,
+            "reset-token-0123456789",
+            "a long replacement passphrase",
+        )
+        .await
+        .unwrap();
+        assert!(completed.ok);
+        let captured = captured.lock().unwrap().clone().expect("request captured");
+        let head_lower = captured.head.to_ascii_lowercase();
+        assert!(head_lower.starts_with("post /api/v1/auth/password/reset"));
+        assert!(!head_lower.contains("authorization:"));
+        let body: serde_json::Value = serde_json::from_str(&captured.body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "token": "reset-token-0123456789",
+                "new_password": "a long replacement passphrase"
+            })
+        );
+        assert!(!captured.head.contains("reset-token-0123456789"));
+    }
+
+    #[tokio::test]
+    async fn invite_accept_posts_contract_fields_and_returns_account() {
+        let (base, captured) = spawn_one_shot_server(
+            "200 OK",
+            vec![("content-type", "application/json")],
+            r#"{"account":{"id":"0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02","email":"invitee@example.test","display_name":"Invitee","global_role":"member","status":"active","revision":1,"created_at":"2026-12-16T10:00:00.000Z","updated_at":"2026-12-16T10:00:00.000Z"}}"#,
+        );
+        let client = ApiClient::new();
+        let accepted = accept_invite(
+            client.http(),
+            &base,
+            "invite-token-0123456789",
+            "  Invitee  ",
+            "another long passphrase",
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted.account.email, "invitee@example.test");
+        assert_eq!(accepted.account.display_name, "Invitee");
+        let captured = captured.lock().unwrap().clone().expect("request captured");
+        assert!(captured
+            .head
+            .to_ascii_lowercase()
+            .starts_with("post /api/v1/auth/invite/accept"));
+        let body: serde_json::Value = serde_json::from_str(&captured.body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "token": "invite-token-0123456789",
+                "display_name": "Invitee",
+                "password": "another long passphrase"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn public_auth_helpers_propagate_typed_errors_and_reject_bad_input_before_network() {
+        let (base, _captured) = spawn_one_shot_server(
+            "422 Unprocessable Entity",
+            vec![("content-type", "application/json")],
+            r#"{"error":{"code":"validation_failed","message":"Request validation failed.","request_id":"req-9","retryable":false}}"#,
+        );
+        let client = ApiClient::new();
+        let error = reset_password(
+            client.http(),
+            &base,
+            "bad-token",
+            "new password long enough",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "validation_failed");
+        assert_eq!(error.status, Some(422));
+        assert_eq!(error.request_id.as_deref(), Some("req-9"));
+
+        // Local validation rejects malformed/oversized input before any network request.
+        for (email, code) in [
+            ("", "invalid_email"),
+            ("not-an-email", "invalid_email"),
+            ("user name@example.test", "invalid_email"),
+            (
+                &format!("{}@example.test", "a".repeat(260)),
+                "invalid_email",
+            ),
+        ] {
+            let error = request_password_reset(client.http(), "http://127.0.0.1:9", email)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, code);
+        }
+        let long_token = "a".repeat(MAX_AUTH_TOKEN_CHARS + 1);
+        assert_eq!(
+            reset_password(
+                client.http(),
+                "http://127.0.0.1:9",
+                &long_token,
+                "valid password value"
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "invalid_token_input"
+        );
+        assert_eq!(
+            reset_password(
+                client.http(),
+                "http://127.0.0.1:9",
+                "token value with space",
+                "valid pass"
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "invalid_token_input"
+        );
+        assert_eq!(
+            accept_invite(
+                client.http(),
+                "http://127.0.0.1:9",
+                "token",
+                "  ",
+                "valid pass"
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "invalid_display_name"
+        );
+        assert_eq!(
+            accept_invite(client.http(), "http://127.0.0.1:9", "token", "Name", "")
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_password"
+        );
+    }
+
+    #[tokio::test]
+    async fn password_change_rotates_session_cookie_and_csrf_from_set_cookie() {
+        let (base, captured) = spawn_one_shot_server(
+            "200 OK",
+            vec![
+                ("content-type", "application/json"),
+                (
+                    "set-cookie",
+                    "atrium_session=rotated-session; HttpOnly; Secure; SameSite=Lax; Path=/",
+                ),
+                (
+                    "set-cookie",
+                    "atrium_csrf=rotated-csrf; Secure; SameSite=Lax; Path=/",
+                ),
+            ],
+            r#"{"account":{"id":"acc"},"principal":{"kind":"session"},"csrf_token":"rotated-csrf","available_projects":[]}"#,
+        );
+        let client = ApiClient::new();
+        let session = StoredCredential::Session {
+            session_cookie: "old-session".to_owned(),
+            csrf_token: "old-csrf".to_owned(),
+        };
+        let request = ProxyRequest {
+            method: "POST".to_owned(),
+            path: "/api/v1/auth/change-password".to_owned(),
+            body: Some(serde_json::json!({
+                "current_password": "old passphrase",
+                "new_password": "new passphrase long enough",
+            })),
+        };
+        let (response, set_cookies) =
+            execute_http_with_cookies(client.http(), &base, Some(&session), &request)
+                .await
+                .unwrap();
+        assert_eq!(response.status, 200);
+        let rotated = rotated_session_credential(&set_cookies, &session).expect("rotation");
+        assert_eq!(
+            rotated,
+            StoredCredential::Session {
+                session_cookie: "rotated-session".to_owned(),
+                csrf_token: "rotated-csrf".to_owned(),
+            }
+        );
+        assert!(rotated_session_credential(&[], &session).is_none());
+        let pat = StoredCredential::Pat {
+            token: "atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz".to_owned(),
+        };
+        assert!(rotated_session_credential(&set_cookies, &pat).is_none());
+        let captured = captured.lock().unwrap().clone().expect("request captured");
+        let head_lower = captured.head.to_ascii_lowercase();
+        assert!(head_lower.starts_with("post /api/v1/auth/change-password"));
+        assert!(head_lower.contains("x-csrf-token: old-csrf"));
+        assert!(head_lower.contains("cookie: atrium_session=old-session; atrium_csrf=old-csrf"));
+    }
+
+    #[test]
+    fn password_change_route_and_revocation_gate_are_precise() {
+        assert!(is_password_change_request(
+            "POST",
+            "/api/v1/auth/change-password"
+        ));
+        assert!(is_password_change_request(
+            "post",
+            "/api/v1/auth/password/change"
+        ));
+        assert!(!is_password_change_request(
+            "GET",
+            "/api/v1/auth/change-password"
+        ));
+        assert!(!is_password_change_request("POST", "/api/v1/tasks/1/queue"));
+
+        assert!(!should_revoke_on_unauthorized(
+            401,
+            r#"{"error":{"code":"invalid_credentials","message":"Current password is incorrect."}}"#
+        ));
+        assert!(should_revoke_on_unauthorized(
+            401,
+            r#"{"error":{"code":"session_expired","message":"Session expired."}}"#
+        ));
+        assert!(should_revoke_on_unauthorized(
+            401,
+            r#"{"error":{"code":"invalid_token","message":"Token invalid."}}"#
+        ));
+        assert!(should_revoke_on_unauthorized(401, "not json"));
+        assert!(!should_revoke_on_unauthorized(403, "{}"));
     }
 }

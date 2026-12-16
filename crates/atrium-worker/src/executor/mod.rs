@@ -138,6 +138,22 @@ impl AtriumExecutor {
         Self::new(Arc::new(move |_, _| Ok(Arc::clone(&runtime))))
     }
 
+    /// Creates the deterministic CI/smoke fake executor (`ATRIUM_WORKER_RUNTIME=fake`).
+    ///
+    /// It performs no network calls and never runs the real `OpenCode` binary. The scripted agent
+    /// completes immediately and the scripted reviewer emits a structured approve verdict.
+    #[must_use]
+    pub fn fake() -> Self {
+        let builder = crate::opencode::FakeScript::success(
+            "Deterministic fake runtime: task completed without invoking OpenCode.",
+        );
+        let reviewer = crate::opencode::FakeScript::success(
+            r#"{"verdict":"approve","summary":"Deterministic fake runtime approval.","findings":[]}"#,
+        );
+        let runtime = crate::opencode::FakeRuntime::with_scripts(vec![builder, reviewer]);
+        Self::with_runtime(Arc::new(runtime))
+    }
+
     async fn execute(&self, context: CommandContext) -> CommandExecutionResult {
         if context.cancellation.is_cancelled() {
             return cancelled_result(&context);
@@ -485,6 +501,18 @@ pub(super) fn session_runtime_config(
         };
         config.process = Some(process);
     }
+    // OpenCode v2.x protects its HTTP API with Basic auth and reads the password from the
+    // per-process `OPENCODE_SERVER_PASSWORD` environment variable. Generate one random password per
+    // session/process and pass it only through the secret-env channel (never logged).
+    if config.basic_auth_password.is_none()
+        && config.basic_auth_password_env.is_none()
+        && let Ok(password) = generate_process_password()
+    {
+        config.basic_auth_password = Some(SecretValue::new(password.clone()));
+        config
+            .process_secret_env
+            .push(("OPENCODE_SERVER_PASSWORD".to_owned(), SecretValue::new(password)));
+    }
     config
         .known_secrets
         .push(SecretValue::new(context.command.lease_token.clone()));
@@ -495,6 +523,18 @@ pub(super) fn session_runtime_config(
             .push(SecretValue::new(worker_token.to_owned()));
     }
     config
+}
+
+fn generate_process_password() -> Result<String, ()> {
+    use std::fmt::Write as _;
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| ())?;
+    let mut password = String::with_capacity(3 + 64);
+    password.push_str("oc_");
+    for byte in bytes {
+        let _ = write!(password, "{byte:02x}");
+    }
+    Ok(password)
 }
 
 pub(super) fn create_runtime(

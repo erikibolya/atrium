@@ -41,8 +41,9 @@
 //! - Rate limiting is single-process in-memory sliding-window storage (acceptable for the initial
 //!   single-server deployment; restarts reset windows and multiple instances do not share limits).
 //!   Per-IP limiting uses trusted `ConnectInfo<SocketAddr>` only; `X-Forwarded-For` is never trusted.
-//!   When `ConnectInfo` is absent (for example the current `main.rs` serve call without connect
-//!   info) only the account/email key is enforced.
+//!   `main.rs` serves the router with `into_make_service_with_connect_info`, so production requests
+//!   carry the peer socket address; tower `oneshot` tests without `ConnectInfo` still run with only
+//!   the account/email key enforced.
 //! - Error envelopes use the existing server `ApiError` shape and the `atrium-contracts` DTOs.
 //!   A request-id middleware in `auth/request.rs` aligns `error.request_id`, `X-Request-Id` and
 //!   audit `request_id`; client-supplied ids are honored when they are valid UUIDs because the

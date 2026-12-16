@@ -2,6 +2,12 @@ import { vi } from "vitest";
 import { OpsApiError } from "../src/lib/api";
 import type {
   AccountPreferencesView,
+  AgentTokenCreateResponse,
+  AgentTokenView,
+  DeployDrainView,
+  DrainWaitRequest,
+  InviteCreatedResponse,
+  InviteView,
   OpsAdminAccountView,
   OpsAdminAgentTokenView,
   OpsAdminAuditEventView,
@@ -18,8 +24,17 @@ import type {
   OpsStorageView,
   OpsWorkersView,
   OpsWorkerDetailView,
+  PasswordResetCreatedResponse,
+  PasswordResetView,
+  PatCreateResponse,
+  PersonalAccessTokenView,
   PreferencesCache,
   SessionView,
+  SignedUpdateManifest,
+  StaleBuildSnapshot,
+  StartDrainRequest,
+  UpdateJobView,
+  UpdateManifest,
 } from "../src/lib/types";
 import { BUILT_IN_THEMES } from "@atrium/tokens";
 
@@ -756,6 +771,307 @@ export function fixtureAuditEvents(): OpsAdminAuditEventView[] {
   return rows as unknown as OpsAdminAuditEventView[];
 }
 
+export const OWNER_ACCOUNT_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01";
+export const WORKER_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10";
+export const PROJECT_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20";
+const FULL_COMMIT = "a".repeat(40);
+const HASH = `sha256:${"1".repeat(64)}`;
+
+export function fixtureInvites(): InviteView[] {
+  return [
+    {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f10",
+      email: "invitee@ops.test",
+      global_role: "member",
+      status: "pending",
+      created_by: OWNER_ACCOUNT_ID,
+      expires_at: "2026-12-22T12:00:00.000Z",
+      created_at: "2026-12-15T12:00:00.000Z",
+      updated_at: "2026-12-15T12:00:00.000Z",
+      token_hash: "TEST_INVITE_TOKEN_HASH_SECRET",
+    },
+    {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f11",
+      email: "accepted@ops.test",
+      global_role: "admin",
+      status: "accepted",
+      created_by: OWNER_ACCOUNT_ID,
+      expires_at: "2026-12-22T12:00:00.000Z",
+      accepted_at: "2026-12-15T13:00:00.000Z",
+      accepted_by: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f99",
+      created_at: "2026-12-15T11:00:00.000Z",
+      updated_at: "2026-12-15T13:00:00.000Z",
+      token_hash: "TEST_INVITE_ACCEPTED_HASH_SECRET",
+    },
+  ] as unknown as InviteView[];
+}
+
+export function fixtureInviteCreated(
+  email = "new-invite@ops.test",
+  globalRole: InviteView["global_role"] = "member",
+): InviteCreatedResponse {
+  return {
+    invite: {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f12",
+      email,
+      global_role: globalRole,
+      status: "pending",
+      created_by: OWNER_ACCOUNT_ID,
+      expires_at: "2026-12-22T12:00:00.000Z",
+      created_at: NOW,
+      updated_at: NOW,
+    },
+    token: "atr_inv_TEST_ONE_TIME_INVITE_SECRET",
+    accept_url: "https://atrium.test/invite/atr_inv_TEST_ONE_TIME_INVITE_SECRET",
+  };
+}
+
+export function fixturePasswordResets(): PasswordResetView[] {
+  return [
+    {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f20",
+      account_id: OWNER_ACCOUNT_ID,
+      status: "pending",
+      created_by: OWNER_ACCOUNT_ID,
+      expires_at: "2026-12-15T13:05:00.000Z",
+      created_at: "2026-12-15T12:35:00.000Z",
+      token_hash: "TEST_RESET_HASH_SECRET",
+    },
+    {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f21",
+      account_id: OWNER_ACCOUNT_ID,
+      status: "used",
+      created_by: OWNER_ACCOUNT_ID,
+      expires_at: "2026-12-15T12:05:00.000Z",
+      used_at: "2026-12-15T11:50:00.000Z",
+      created_at: "2026-12-15T11:30:00.000Z",
+      token_hash: "TEST_RESET_USED_HASH_SECRET",
+    },
+  ] as unknown as PasswordResetView[];
+}
+
+export function fixturePasswordResetCreated(
+  accountId = OWNER_ACCOUNT_ID,
+): PasswordResetCreatedResponse {
+  return {
+    password_reset: {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f22",
+      account_id: accountId,
+      status: "pending",
+      created_by: OWNER_ACCOUNT_ID,
+      expires_at: "2026-12-15T13:05:00.000Z",
+      created_at: NOW,
+    },
+    token: "atr_rst_TEST_ONE_TIME_RESET_SECRET",
+    reset_url: "https://atrium.test/reset/atr_rst_TEST_ONE_TIME_RESET_SECRET",
+  };
+}
+
+function personalTokenView(prefix = "atr_pat_TESTprfx"): PersonalAccessTokenView {
+  return {
+    id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e70",
+    account_id: OWNER_ACCOUNT_ID,
+    name: "ops read token",
+    token_prefix: prefix,
+    scopes: ["ops:read"],
+    project_ids: [PROJECT_ID],
+    read_only: true,
+    created_at: "2026-12-15T10:00:00.000Z",
+    updated_at: NOW,
+  };
+}
+
+export function fixturePatCreateResponse(
+  token = "atr_pat_TEST_ONE_TIME_PAT_SECRET",
+): PatCreateResponse {
+  return { token, pat: personalTokenView() };
+}
+
+function agentTokenView(workerId?: string): AgentTokenView {
+  return {
+    id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e71",
+    name: "worker token",
+    token_prefix: "atr_agt_TESTprfx",
+    scopes: ["worker:claim", "worker:result", "worker:update"],
+    project_ids: [PROJECT_ID],
+    ...(workerId ? { worker_id: workerId } : {}),
+    created_by: OWNER_ACCOUNT_ID,
+    created_at: "2026-12-15T10:00:00.000Z",
+    updated_at: NOW,
+  };
+}
+
+export function fixtureAgentTokenCreateResponse(
+  workerId = WORKER_ID,
+  token = "atr_agt_TEST_ONE_TIME_AGENT_SECRET",
+): AgentTokenCreateResponse {
+  return { token, agent_token: agentTokenView(workerId) };
+}
+
+export function fixtureUpdateManifest(overrides: Partial<UpdateManifest> = {}): UpdateManifest {
+  return {
+    manifest_version: 1,
+    update_id: "upd-test-1",
+    target_version: "0.2.0",
+    expected_commit: FULL_COMMIT,
+    issued_at: "2026-12-15T12:00:00.000Z",
+    expires_at: "2026-12-15T13:00:00.000Z",
+    worker: {
+      version: "0.2.0",
+      commit: FULL_COMMIT,
+      artifact_url: "https://updates.atrium.invalid/worker-0.2.0.bin",
+      sha256: HASH,
+      size_bytes: 12,
+    },
+    renderers: [
+      {
+        name: "static-html",
+        adapter_version: "0.2.0",
+        protocol_versions: [1],
+        artifact_url: "https://updates.atrium.invalid/static-html.bin",
+        sha256: HASH,
+        size_bytes: 10,
+      },
+      {
+        name: "playwright-web",
+        adapter_version: "0.2.0",
+        protocol_versions: [1],
+        artifact_url: "https://updates.atrium.invalid/playwright-web.bin",
+        sha256: HASH,
+        size_bytes: 11,
+      },
+      {
+        name: "blazor-static",
+        adapter_version: "0.2.0",
+        protocol_versions: [1],
+        artifact_url: "https://updates.atrium.invalid/blazor-static.bin",
+        sha256: HASH,
+        size_bytes: 13,
+      },
+    ],
+    dependencies: [
+      {
+        name: "runtime-deps",
+        version: "2026.12",
+        artifact_url: "https://updates.atrium.invalid/deps.bin",
+        sha256: HASH,
+        size_bytes: 14,
+      },
+    ],
+    restart_policy: "drain_then_restart",
+    drain_timeout_ms: 60_000,
+    ...overrides,
+  };
+}
+
+export function fixtureSignedUpdateManifest(
+  overrides: Partial<UpdateManifest> = {},
+): SignedUpdateManifest {
+  return {
+    signing_key_id: "release-key-1",
+    signature: "fixture:v1:" + "f".repeat(64),
+    manifest: fixtureUpdateManifest(overrides),
+  };
+}
+
+export function fixtureUpdateJobView(overrides: Partial<UpdateJobView> = {}): UpdateJobView {
+  const manifest = overrides.manifest ?? fixtureUpdateManifest();
+  return {
+    job_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9a10",
+    worker_id: WORKER_ID,
+    status: "requested",
+    target_version: manifest.target_version,
+    expected_commit: manifest.expected_commit,
+    artifact_url: manifest.worker.artifact_url,
+    sha256: manifest.worker.sha256,
+    signing_key_id: "release-key-1",
+    restart_policy: "drain_then_restart",
+    drain_timeout_ms: manifest.drain_timeout_ms,
+    attempt: 1,
+    manifest,
+    requested_by: OWNER_ACCOUNT_ID,
+    created_at: "2026-12-15T12:10:00.000Z",
+    updated_at: "2026-12-15T12:10:00.000Z",
+    ...overrides,
+  };
+}
+
+export function fixtureUpdateJobs(): UpdateJobView[] {
+  return [
+    fixtureUpdateJobView(),
+    fixtureUpdateJobView({
+      job_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9a11",
+      worker_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e11",
+      status: "failed",
+      last_error_code: "verify_failed",
+      last_error_message: "signature rejected",
+    }),
+  ];
+}
+
+export function fixtureDeployDrain(overrides: Partial<DeployDrainView> = {}): DeployDrainView {
+  return {
+    active: false,
+    drained: false,
+    timed_out: false,
+    revision: 1,
+    active_leases: 0,
+    active_projects: 0,
+    active_workers: 2,
+    ...overrides,
+  };
+}
+
+export function fixtureStaleSnapshot(): StaleBuildSnapshot {
+  return {
+    server_time: NOW,
+    expected_version: "0.2.0",
+    expected_commit: FULL_COMMIT,
+    expected_renderers: [
+      { name: "static-html", adapter_version: "0.2.0", protocol_versions: [1] },
+      { name: "playwright-web", adapter_version: "0.2.0", protocol_versions: [1] },
+      { name: "blazor-static", adapter_version: "0.2.0", protocol_versions: [1] },
+    ],
+    workers: [
+      {
+        worker_id: WORKER_ID,
+        name: "wsl-worker-1",
+        reported_version: "0.2.0",
+        reported_build_commit: FULL_COMMIT,
+        build_status: "current",
+        renderer_status: "current",
+        stale_build: false,
+        stale_renderer: false,
+        degraded: false,
+        design_render_allowed: true,
+        reasons: [],
+        evaluated_at: NOW,
+      },
+      {
+        worker_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e11",
+        name: "offline-worker",
+        reported_version: "0.1.0",
+        reported_build_commit: "deadbeef",
+        build_status: "stale",
+        renderer_status: "stale",
+        stale_build: true,
+        stale_renderer: true,
+        degraded: true,
+        design_render_allowed: false,
+        reasons: [
+          {
+            code: "build_commit_mismatch",
+            component: "worker",
+            expected: FULL_COMMIT,
+            actual: "deadbeef",
+          },
+        ],
+        evaluated_at: NOW,
+      },
+    ],
+  };
+}
+
 export interface FakeApiCall {
   method: string;
   args: unknown[];
@@ -813,6 +1129,127 @@ export function createFakeApi(overrides: Partial<OpsApi> = {}): FakeOpsApi {
     listAgentTokens: async () => ({ items: fixtureAgentTokens(), has_more: false }),
     listSessions: async () => ({ items: fixtureSessions(), has_more: false }),
     listAuditEvents: async () => ({ items: fixtureAuditEvents(), has_more: false }),
+    createAccount: async (input: { email: string; display_name: string; global_role?: string }) => ({
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e99",
+      email: input.email,
+      display_name: input.display_name,
+      global_role: input.global_role ?? "member",
+      status: "active",
+      revision: 1,
+      created_at: NOW,
+      updated_at: NOW,
+    }),
+    updateAccount: async (
+      accountId: string,
+      input: { display_name?: string; global_role?: string; status?: string },
+    ) => ({
+      id: accountId,
+      email: "member@ops.test",
+      display_name: input.display_name ?? "Member",
+      global_role: input.global_role ?? "member",
+      status: input.status ?? "active",
+      revision: 1,
+      created_at: NOW,
+      updated_at: NOW,
+    }),
+    createPasswordReset: async (accountId: string) => fixturePasswordResetCreated(accountId),
+    listPasswordResets: async () => ({ items: fixturePasswordResets(), has_more: false }),
+    revokePasswordReset: async (_accountId: string, resetId: string) => ({
+      ...fixturePasswordResets()[0]!,
+      id: resetId,
+      status: "revoked",
+      revoked_at: NOW,
+    }),
+    listInvites: async () => ({ items: fixtureInvites(), has_more: false }),
+    createInvite: async (input: { email: string; global_role?: InviteView["global_role"] }) =>
+      fixtureInviteCreated(input.email, input.global_role ?? "member"),
+    revokeInvite: async (inviteId: string) => ({
+      ...fixtureInvites()[0]!,
+      id: inviteId,
+      status: "revoked",
+      revoked_at: NOW,
+    }),
+    createPat: async () => fixturePatCreateResponse(),
+    rotatePat: async () => fixturePatCreateResponse("atr_pat_TEST_ROTATED_PAT_SECRET"),
+    revokeOwnPat: async () => ({
+      pat: { ...personalTokenView(), revoked_at: NOW },
+    }),
+    createAgentToken: async (input: { worker_id?: string }) =>
+      fixtureAgentTokenCreateResponse(input.worker_id ?? WORKER_ID),
+    rotateAgentToken: async () =>
+      fixtureAgentTokenCreateResponse(WORKER_ID, "atr_agt_TEST_ROTATED_AGENT_SECRET"),
+    revokeAgentTokenAdmin: async () => ({
+      agent_token: { ...agentTokenView(WORKER_ID), revoked_at: NOW },
+    }),
+    listUpdateJobs: async () => ({ items: fixtureUpdateJobs() }),
+    getUpdateJob: async (jobId: string) =>
+      fixtureUpdateJobView({ job_id: jobId }),
+    scheduleUpdate: async (input: {
+      worker_ids: string[];
+      signed_manifest: SignedUpdateManifest;
+    }) => ({
+      data: {
+        jobs: input.worker_ids.map((workerId, index) =>
+          fixtureUpdateJobView({
+            job_id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d${String(9_900 + index).padStart(4, "0")}`,
+            worker_id: workerId,
+            manifest: input.signed_manifest.manifest,
+            target_version: input.signed_manifest.manifest.target_version,
+            expected_commit: input.signed_manifest.manifest.expected_commit,
+            artifact_url: input.signed_manifest.manifest.worker.artifact_url,
+            sha256: input.signed_manifest.manifest.worker.sha256,
+            signing_key_id: input.signed_manifest.signing_key_id,
+            drain_timeout_ms: input.signed_manifest.manifest.drain_timeout_ms,
+          }),
+        ),
+      },
+      idempotentReplay: false,
+      requestId: "req-update-schedule",
+    }),
+    getStaleBuilds: async () => fixtureStaleSnapshot(),
+    refreshStaleBuilds: async () => fixtureStaleSnapshot(),
+    getDeployDrain: async () => fixtureDeployDrain(),
+    startDeployDrain: async (input: StartDrainRequest = {}) => ({
+      data: fixtureDeployDrain({
+        active: true,
+        revision: 2,
+        started_at: NOW,
+        ...(input.reason ? { reason: input.reason } : {}),
+        ...(input.timeout_ms !== undefined ? { timeout_ms: input.timeout_ms } : {}),
+        active_workers: 2,
+      }),
+      idempotentReplay: false,
+    }),
+    waitDeployDrain: async (input: DrainWaitRequest = {}) => ({
+      data: fixtureDeployDrain({
+        active: true,
+        drained: true,
+        revision: 2,
+        started_at: NOW,
+        drained_at: NOW,
+        timeout_ms: input.timeout_ms ?? 5_000,
+        reason: "deploy",
+      }),
+      idempotentReplay: false,
+    }),
+    resumeDeployDrain: async () => ({
+      data: fixtureDeployDrain({
+        active: false,
+        revision: 3,
+        resumed_at: NOW,
+        reason: "deploy",
+      }),
+      idempotentReplay: false,
+    }),
+    abortDeployDrain: async () => ({
+      data: fixtureDeployDrain({
+        active: false,
+        revision: 3,
+        resumed_at: NOW,
+        reason: "deploy",
+      }),
+      idempotentReplay: false,
+    }),
   };
   const methods = [
     "getSession",
@@ -835,6 +1272,30 @@ export function createFakeApi(overrides: Partial<OpsApi> = {}): FakeOpsApi {
     "listAgentTokens",
     "listSessions",
     "listAuditEvents",
+    "createAccount",
+    "updateAccount",
+    "createPasswordReset",
+    "listPasswordResets",
+    "revokePasswordReset",
+    "listInvites",
+    "createInvite",
+    "revokeInvite",
+    "createPat",
+    "rotatePat",
+    "revokeOwnPat",
+    "createAgentToken",
+    "rotateAgentToken",
+    "revokeAgentTokenAdmin",
+    "listUpdateJobs",
+    "getUpdateJob",
+    "scheduleUpdate",
+    "getStaleBuilds",
+    "refreshStaleBuilds",
+    "getDeployDrain",
+    "startDeployDrain",
+    "waitDeployDrain",
+    "resumeDeployDrain",
+    "abortDeployDrain",
   ] as const;
   const api = {
     calls,

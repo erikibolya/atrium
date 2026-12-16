@@ -1719,8 +1719,8 @@ async fn mcp_write_tools_persist_proposals_with_audit_events_and_idempotency() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     for forbidden in [
-        "approve", "activate", "curate", "merge", "token", "admin", "design", "review", "queue",
-        "budget", "boost", "worker",
+        "approve", "activate", "curate", "merge", "token", "admin", "design", "review", "budget",
+        "boost", "worker",
     ] {
         assert!(!names.iter().any(|name| name.contains(forbidden)));
     }

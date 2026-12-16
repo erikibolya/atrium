@@ -36,7 +36,7 @@ pub const AUDIT_BOOST_REVOKED: &str = "budget.boost_revoked";
 pub const AUDIT_BOOST_EXPIRED: &str = "budget.boost_expired";
 
 const BOOST_COLUMNS: &str = concat!(
-    "id, project_id, kind, slots, reason, starts_at, expires_at, revoked_at, revoked_by, ",
+    "id, project_id, team_id, kind, slots, reason, starts_at, expires_at, revoked_at, revoked_by, ",
     "revoke_reason, released_at, released_reason, created_by, created_at, updated_at"
 );
 
@@ -47,6 +47,8 @@ pub struct BoostRecord {
     pub id: Uuid,
     /// Owning project.
     pub project_id: Uuid,
+    /// Team scope (defaults to the project default team when omitted).
+    pub team_id: Option<Uuid>,
     /// Boost kind.
     pub kind: CoreBoostKind,
     /// Configured capacity slots.
@@ -247,6 +249,7 @@ fn map_boost_row(row: &PgRow) -> Result<BoostRecord, BudgetError> {
     Ok(BoostRecord {
         id: row.try_get("id")?,
         project_id: row.try_get("project_id")?,
+        team_id: row.try_get("team_id")?,
         kind,
         slots,
         reason: row.try_get("reason")?,
@@ -497,6 +500,20 @@ pub async fn grant_boost_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &GrantBoostInput,
 ) -> Result<BoostRecord, BudgetError> {
+    grant_boost_for_team_in_tx(tx, input, None).await
+}
+
+/// Grants a temporary boost scoped to an explicit team (or project default when `None`).
+///
+/// # Errors
+///
+/// Returns validation, not-found, archived/combined-cap conflict or database errors.
+#[allow(clippy::too_many_lines)]
+pub async fn grant_boost_for_team_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &GrantBoostInput,
+    team_id: Option<Uuid>,
+) -> Result<BoostRecord, BudgetError> {
     lock_project_status(tx, input.project_id).await?;
     if !matches!(input.kind, WireBoostKind::CapacitySlots) {
         return Err(BudgetError::Validation("Unsupported boost kind."));
@@ -517,9 +534,9 @@ pub async fn grant_boost_in_tx(
     let id = Uuid::now_v7();
     let insert_sql = format!(
         "INSERT INTO temporary_boosts \
-            (id, project_id, kind, slots, reason, starts_at, expires_at, created_by, \
+            (id, project_id, team_id, kind, slots, reason, starts_at, expires_at, created_by, \
              created_at, updated_at) \
-         VALUES ($1, $2, 'capacity_slots', $3, $4, $5, $6, $7, $8, $8) \
+         VALUES ($1, $2, $9, 'capacity_slots', $3, $4, $5, $6, $7, $8, $8) \
          RETURNING {BOOST_COLUMNS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
@@ -534,6 +551,7 @@ pub async fn grant_boost_in_tx(
         .bind(input.expires_at)
         .bind(input.created_by)
         .bind(input.now)
+        .bind(team_id)
         .fetch_one(tx.as_mut())
         .await?;
     let record = map_boost_row(&row)?;

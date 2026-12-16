@@ -16,6 +16,11 @@
 //!   missing-cost rows counted separately, never float `runs.cost_usd`);
 //! - task, task-attempt, loop, worker and queue counters are current snapshot values at `now`.
 //!
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::doc_markdown,
+    clippy::items_after_statements
+)]
 //! No query scans the raw `events` table: only the latest stream sequence (`MAX(seq)`) is read
 //! using its index. No writes, events or audit rows are produced by these loaders.
 
@@ -54,6 +59,193 @@ use crate::queue::{
     CommandStatus, DEFAULT_WORKER_OFFLINE_AFTER, ProjectLoopState as QueueLoopState, WorkerStatus,
     parse_failure_class, parse_failure_reason, parse_run_status, parse_task_status,
 };
+
+/// Per-role capacity, utilization, queue/run breakdown and hiring projection row.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RoleMetricsView {
+    /// Role key (or `unassigned`).
+    pub role_key: String,
+    /// Capacity/utilization metrics.
+    pub capacity: RoleCapacityMetricsView,
+    /// Task queue status breakdown.
+    pub queue: RoleQueueMetricsView,
+    /// Windowed run status breakdown.
+    pub runs: RoleRunMetricsView,
+    /// Deterministic evidence-based hiring projection.
+    pub hiring_projection: HiringProjectionView,
+}
+
+impl RoleMetricsView {
+    fn new(role_key: &str) -> Self {
+        Self {
+            role_key: role_key.to_owned(),
+            capacity: RoleCapacityMetricsView {
+                active_agents: 0,
+                disabled_agents: 0,
+                active_runs: 0,
+                utilization_ratio: None,
+                utilization_percent: None,
+            },
+            queue: RoleQueueMetricsView {
+                total: 0,
+                backlog: 0,
+                ready: 0,
+                running: 0,
+                review: 0,
+                done: 0,
+                blocked: 0,
+                cancelled: 0,
+                queue_depth: 0,
+            },
+            runs: RoleRunMetricsView {
+                total: 0,
+                active_in_window: 0,
+                succeeded: 0,
+                failed: 0,
+                cancelled: 0,
+            },
+            hiring_projection: HiringProjectionView {
+                recommendation: "no_hire".to_owned(),
+                rationale: String::new(),
+                evidence: HiringProjectionEvidence {
+                    queue_depth: 0,
+                    ready_tasks: 0,
+                    active_agents: 0,
+                    active_runs: 0,
+                    runs_succeeded: 0,
+                    runs_failed: 0,
+                },
+            },
+        }
+    }
+
+    fn finalize_derived(&mut self) {
+        let ratio = if self.capacity.active_agents > 0 {
+            Some(
+                (self.capacity.active_runs as f64 / self.capacity.active_agents as f64 * 10_000.0)
+                    .round()
+                    / 10_000.0,
+            )
+        } else {
+            None
+        };
+        self.capacity.utilization_ratio = ratio;
+        self.capacity.utilization_percent = ratio.map(|value| (value * 10_000.0).round() / 100.0);
+        let (recommendation, rationale) =
+            if self.queue.queue_depth > 0 && self.capacity.active_agents == 0 {
+                (
+                    "hire",
+                    "Queued work exists for a role with no active agents.",
+                )
+            } else if self.queue.queue_depth > 0
+                && self.capacity.active_agents > 0
+                && (self.capacity.active_runs >= self.capacity.active_agents
+                    || self.queue.queue_depth > self.capacity.active_agents)
+            {
+                (
+                    "hire",
+                    "Queued work exceeds the role's active agent capacity.",
+                )
+            } else if self.queue.queue_depth > 0 {
+                ("no_hire", "Active agent capacity covers the current queue.")
+            } else {
+                ("no_hire", "No queued work for this role.")
+            };
+        self.hiring_projection = HiringProjectionView {
+            recommendation: recommendation.to_owned(),
+            rationale: rationale.to_owned(),
+            evidence: HiringProjectionEvidence {
+                queue_depth: self.queue.queue_depth,
+                ready_tasks: self.queue.ready,
+                active_agents: self.capacity.active_agents,
+                active_runs: self.capacity.active_runs,
+                runs_succeeded: self.runs.succeeded,
+                runs_failed: self.runs.failed,
+            },
+        };
+    }
+}
+
+/// Per-role capacity and utilization snapshot.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RoleCapacityMetricsView {
+    /// Enabled agents assigned to the role.
+    pub active_agents: u64,
+    /// Disabled agents assigned to the role.
+    pub disabled_agents: u64,
+    /// Active runs (starting/running/waiting_for_approval) for the role.
+    pub active_runs: u64,
+    /// Active runs divided by active agents (null when no active agents).
+    pub utilization_ratio: Option<f64>,
+    /// Utilization percentage (null when no active agents).
+    pub utilization_percent: Option<f64>,
+}
+
+/// Per-role task queue breakdown.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RoleQueueMetricsView {
+    /// Total non-deleted tasks.
+    pub total: u64,
+    /// Backlog tasks.
+    pub backlog: u64,
+    /// Ready tasks.
+    pub ready: u64,
+    /// Running tasks.
+    pub running: u64,
+    /// Review tasks.
+    pub review: u64,
+    /// Done tasks.
+    pub done: u64,
+    /// Blocked tasks.
+    pub blocked: u64,
+    /// Cancelled tasks.
+    pub cancelled: u64,
+    /// Ready tasks that still have attempts remaining.
+    pub queue_depth: u64,
+}
+
+/// Per-role run breakdown in the resolved window.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RoleRunMetricsView {
+    /// Runs created in the window.
+    pub total: u64,
+    /// Runs active in the window.
+    pub active_in_window: u64,
+    /// Succeeded runs in the window.
+    pub succeeded: u64,
+    /// Failed runs in the window.
+    pub failed: u64,
+    /// Cancelled runs in the window.
+    pub cancelled: u64,
+}
+
+/// Deterministic hiring projection derived only from persisted counts.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HiringProjectionView {
+    /// `hire` or `no_hire`.
+    pub recommendation: String,
+    /// Human-readable deterministic rationale.
+    pub rationale: String,
+    /// Raw persisted counts backing the recommendation.
+    pub evidence: HiringProjectionEvidence,
+}
+
+/// Raw persisted evidence for a hiring projection.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HiringProjectionEvidence {
+    /// Ready tasks with attempts remaining.
+    pub queue_depth: u64,
+    /// Ready tasks for the role.
+    pub ready_tasks: u64,
+    /// Enabled agents assigned to the role.
+    pub active_agents: u64,
+    /// Active runs for the role.
+    pub active_runs: u64,
+    /// Succeeded runs in the window.
+    pub runs_succeeded: u64,
+    /// Failed runs in the window.
+    pub runs_failed: u64,
+}
 
 const RUN_AGGREGATE_SQL: &str = "SELECT \
     COUNT(*)::bigint AS total_runs, \
@@ -108,10 +300,10 @@ const TASK_AGGREGATE_SQL: &str = "SELECT \
         AS agent_attempts_total, \
     LEAST(COALESCE(SUM(infra_attempts::bigint), 0), 9223372036854775807)::bigint \
         AS infra_attempts_total \
- FROM tasks WHERE ($1::uuid IS NULL OR project_id = $1)";
+ FROM tasks WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1)";
 
 const TASK_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint AS count FROM tasks \
- WHERE ($1::uuid IS NULL OR project_id = $1) GROUP BY status";
+ WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1) GROUP BY status";
 
 const REVIEW_SQL: &str = "SELECT \
     COUNT(*)::bigint AS total_decisions, \
@@ -227,11 +419,12 @@ impl MetricsService {
         let from_dt = datetime_from_timestamp(resolved.window.from)?;
         let to_dt = datetime_from_timestamp(resolved.window.to)?;
         let bucket = resolved.window.bucket;
-        let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM projects WHERE id = $1")
-            .bind(project_id)
-            .fetch_optional(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
+        let exists: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM projects WHERE id = $1 AND deleted_at IS NULL")
+                .bind(project_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|error| database_error(&error))?;
         if exists.is_none() {
             return Err(ApiError::not_found());
         }
@@ -274,6 +467,181 @@ impl MetricsService {
             cost,
             loop_summary,
         })
+    }
+
+    /// Loads project metrics plus the additive role metrics in one snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation/database errors.
+    pub async fn load_project_metrics_full(
+        &self,
+        project_id: Uuid,
+        query: &MetricsQuery,
+        role_key: Option<&str>,
+        now: OffsetDateTime,
+    ) -> ApiResult<serde_json::Value> {
+        let mut tx = self.begin_snapshot_tx().await?;
+        let view = self
+            .load_project_metrics_in_tx(&mut tx, project_id, query, now)
+            .await?;
+        let role_metrics = self
+            .load_project_role_metrics_in_tx(&mut tx, project_id, query, role_key, now)
+            .await?;
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        let mut value = serde_json::to_value(&view).map_err(|_| ApiError::internal_error())?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "role_metrics".to_owned(),
+                serde_json::to_value(&role_metrics).map_err(|_| ApiError::internal_error())?,
+            );
+            if let Some(role_key) = role_key {
+                object.insert(
+                    "role_filter".to_owned(),
+                    serde_json::Value::String(role_key.to_owned()),
+                );
+            }
+        }
+        Ok(value)
+    }
+
+    /// Loads the additive per-role capacity/utilization, queue/run breakdown and deterministic
+    /// evidence-based hiring projection inside an existing snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation/database errors.
+    #[allow(clippy::too_many_lines)]
+    pub async fn load_project_role_metrics_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        project_id: Uuid,
+        query: &MetricsQuery,
+        role_filter: Option<&str>,
+        now: OffsetDateTime,
+    ) -> ApiResult<Vec<RoleMetricsView>> {
+        let now_ms = clock_millis(now);
+        let resolved = resolve_window(query, now_ms)?;
+        let from_dt = datetime_from_timestamp(resolved.window.from)?;
+        let to_dt = datetime_from_timestamp(resolved.window.to)?;
+        let mut rows: BTreeMap<String, RoleMetricsView> = BTreeMap::new();
+        fn role_entry<'a>(
+            rows: &'a mut BTreeMap<String, RoleMetricsView>,
+            role_key: &str,
+        ) -> &'a mut RoleMetricsView {
+            rows.entry(role_key.to_owned())
+                .or_insert_with(|| RoleMetricsView::new(role_key))
+        }
+        let agent_rows = sqlx::query(
+            "SELECT COALESCE(a.role_key, r.key, 'unassigned') AS role_key, \
+                    COUNT(*) FILTER (WHERE a.status = 'active')::bigint AS active_agents, \
+                    COUNT(*) FILTER (WHERE a.status = 'disabled')::bigint AS disabled_agents \
+             FROM agent_instances a LEFT JOIN roles r ON r.id = a.role_id \
+             WHERE a.project_id = $1 GROUP BY 1",
+        )
+        .bind(project_id)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        for row in &agent_rows {
+            let role_key: String = row
+                .try_get("role_key")
+                .map_err(|error| database_error(&error))?;
+            let target = role_entry(&mut rows, &role_key);
+            target.capacity.active_agents = row_u64(row, "active_agents")?;
+            target.capacity.disabled_agents = row_u64(row, "disabled_agents")?;
+        }
+        let task_rows = sqlx::query(
+            "SELECT COALESCE(role_key, 'unassigned') AS role_key, \
+                COUNT(*)::bigint AS total, \
+                COUNT(*) FILTER (WHERE status = 'backlog')::bigint AS backlog, \
+                COUNT(*) FILTER (WHERE status = 'ready')::bigint AS ready, \
+                COUNT(*) FILTER (WHERE status = 'running')::bigint AS running, \
+                COUNT(*) FILTER (WHERE status = 'review')::bigint AS review, \
+                COUNT(*) FILTER (WHERE status = 'done')::bigint AS done, \
+                COUNT(*) FILTER (WHERE status = 'blocked')::bigint AS blocked, \
+                COUNT(*) FILTER (WHERE status = 'cancelled')::bigint AS cancelled, \
+                COUNT(*) FILTER (WHERE status = 'ready' AND attempts_used < max_attempts)::bigint \
+                    AS queue_depth \
+             FROM tasks WHERE project_id = $1 AND deleted_at IS NULL GROUP BY 1",
+        )
+        .bind(project_id)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        for row in &task_rows {
+            let role_key: String = row
+                .try_get("role_key")
+                .map_err(|error| database_error(&error))?;
+            let target = role_entry(&mut rows, &role_key);
+            target.queue.total = row_u64(row, "total")?;
+            target.queue.backlog = row_u64(row, "backlog")?;
+            target.queue.ready = row_u64(row, "ready")?;
+            target.queue.running = row_u64(row, "running")?;
+            target.queue.review = row_u64(row, "review")?;
+            target.queue.done = row_u64(row, "done")?;
+            target.queue.blocked = row_u64(row, "blocked")?;
+            target.queue.cancelled = row_u64(row, "cancelled")?;
+            target.queue.queue_depth = row_u64(row, "queue_depth")?;
+        }
+        let run_rows = sqlx::query(
+            "SELECT COALESCE(t.role_key, 'unassigned') AS role_key, \
+                COUNT(*)::bigint AS total, \
+                COUNT(*) FILTER (WHERE r.status IN ('starting','running','waiting_for_approval'))::bigint \
+                    AS active, \
+                COUNT(*) FILTER (WHERE r.status = 'succeeded')::bigint AS succeeded, \
+                COUNT(*) FILTER (WHERE r.status = 'failed')::bigint AS failed, \
+                COUNT(*) FILTER (WHERE r.status = 'cancelled')::bigint AS cancelled \
+             FROM runs r JOIN tasks t ON t.id = r.task_id \
+             WHERE t.project_id = $1 AND r.created_at >= $2 AND r.created_at < $3 \
+             GROUP BY 1",
+        )
+        .bind(project_id)
+        .bind(from_dt)
+        .bind(to_dt)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        for row in &run_rows {
+            let role_key: String = row
+                .try_get("role_key")
+                .map_err(|error| database_error(&error))?;
+            let target = role_entry(&mut rows, &role_key);
+            target.runs.total = row_u64(row, "total")?;
+            target.runs.active_in_window = row_u64(row, "active")?;
+            target.runs.succeeded = row_u64(row, "succeeded")?;
+            target.runs.failed = row_u64(row, "failed")?;
+            target.runs.cancelled = row_u64(row, "cancelled")?;
+        }
+        let active_rows = sqlx::query(
+            "SELECT COALESCE(t.role_key, 'unassigned') AS role_key, COUNT(*)::bigint AS active \
+             FROM runs r JOIN tasks t ON t.id = r.task_id \
+             WHERE t.project_id = $1 AND r.status IN ('starting','running','waiting_for_approval') \
+             GROUP BY 1",
+        )
+        .bind(project_id)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        for row in &active_rows {
+            let role_key: String = row
+                .try_get("role_key")
+                .map_err(|error| database_error(&error))?;
+            let active = row_u64(row, "active")?;
+            let target = role_entry(&mut rows, &role_key);
+            target.capacity.active_runs = active;
+        }
+        let mut out = Vec::new();
+        for (role_key, mut view) in rows {
+            if let Some(filter) = role_filter
+                && role_key != filter
+            {
+                continue;
+            }
+            view.finalize_derived();
+            out.push(view);
+        }
+        Ok(out)
     }
 
     /// Loads global Ops metrics in its own repeatable-read, read-only snapshot transaction.
@@ -1145,7 +1513,7 @@ async fn load_project_summaries_in_tx(
                     (needs_attention_reason IS NOT NULL \
                         AND btrim(needs_attention_reason) <> ''))::bigint \
                     AS needs_attention_tasks \
-            FROM tasks GROUP BY project_id \
+            FROM tasks WHERE deleted_at IS NULL GROUP BY project_id \
         ), command_counts AS ( \
             SELECT project_id, \
                 COUNT(*) FILTER (WHERE status = 'queued')::bigint AS queued_commands, \
@@ -1172,6 +1540,7 @@ async fn load_project_summaries_in_tx(
          LEFT JOIN task_counts tc ON tc.project_id = p.id \
          LEFT JOIN command_counts cc ON cc.project_id = p.id \
          LEFT JOIN run_counts rc ON rc.project_id = p.id \
+         WHERE p.deleted_at IS NULL \
          ORDER BY p.id ASC",
     )
     .fetch_all(&mut *conn)

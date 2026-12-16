@@ -630,6 +630,7 @@ async fn load_project_storage_in_tx(
          FROM projects p \
          LEFT JOIN usage u ON u.project_id = p.id \
          LEFT JOIN project_artifact_quotas q ON q.project_id = p.id \
+         WHERE p.deleted_at IS NULL \
          ORDER BY COALESCE(u.total_bytes, 0) DESC, COALESCE(u.artifact_count, 0) DESC, \
                   p.id ASC \
          LIMIT $1",
@@ -701,6 +702,7 @@ async fn load_storage_quota_usage_bps_in_tx(
             FROM projects p \
             LEFT JOIN usage u ON u.project_id = p.id \
             LEFT JOIN project_artifact_quotas q ON q.project_id = p.id \
+            WHERE p.deleted_at IS NULL \
          ), ratios AS ( \
             SELECT CASE \
                      WHEN max_bytes IS NULL THEN 0 \
@@ -1093,7 +1095,7 @@ async fn load_worker_project_allowlist_in_tx(
          FROM agent_tokens t \
          JOIN agent_token_projects tp ON tp.token_id = t.id \
          JOIN projects p ON p.id = tp.project_id \
-         WHERE t.worker_id = $1 \
+         WHERE t.worker_id = $1 AND p.deleted_at IS NULL \
          ORDER BY p.id ASC",
     )
     .bind(worker_id)

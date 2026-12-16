@@ -748,12 +748,14 @@ impl FeedbackService {
         };
         let existing_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH RECURSIVE anc AS ( \
-                 SELECT id, parent_id FROM tasks WHERE id = $2 \
+                 SELECT id, parent_id FROM tasks WHERE id = $2 AND deleted_at IS NULL \
                  UNION \
                  SELECT t.id, t.parent_id FROM tasks t JOIN anc a ON t.id = a.parent_id \
+                 WHERE t.deleted_at IS NULL \
              ) \
              SELECT {TASK_COLUMNS} FROM tasks \
-             WHERE id = $1 OR id IN (SELECT id FROM anc) OR parent_id = $1"
+             WHERE deleted_at IS NULL \
+               AND (id = $1 OR id IN (SELECT id FROM anc) OR parent_id = $1)"
         )))
         .bind(task.id)
         .bind(task.parent_id)
@@ -885,11 +887,12 @@ impl FeedbackService {
         &self,
         project_id: Uuid,
     ) -> Result<ReviewerConfigFailurePolicy, FeedbackError> {
-        let settings: Option<Json<Value>> =
-            sqlx::query_scalar("SELECT settings FROM projects WHERE id = $1")
-                .bind(project_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let settings: Option<Json<Value>> = sqlx::query_scalar(
+            "SELECT settings FROM projects WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await?;
         let settings = settings.ok_or(FeedbackError::NotFound)?;
         Ok(parse_reviewer_config_failure_policy(&settings.0))
     }
@@ -1301,7 +1304,7 @@ async fn update_task_max_attempts_in_tx(
 }
 
 async fn load_task_by_id(pool: &PgPool, task_id: Uuid) -> Result<TaskRecord, FeedbackError> {
-    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1");
+    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1 AND deleted_at IS NULL");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(task_id)
         .fetch_optional(pool)
@@ -1314,7 +1317,7 @@ async fn load_task_row_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     task_id: Uuid,
 ) -> Result<Option<TaskRecord>, FeedbackError> {
-    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1");
+    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1 AND deleted_at IS NULL");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(task_id)
         .fetch_optional(tx.as_mut())
@@ -1329,10 +1332,11 @@ async fn ensure_project_active_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
 ) -> Result<(), FeedbackError> {
-    let status: Option<String> = sqlx::query_scalar("SELECT status FROM projects WHERE id = $1")
-        .bind(project_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL")
+            .bind(project_id)
+            .fetch_optional(tx.as_mut())
+            .await?;
     match status.as_deref() {
         Some("archived") => Err(FeedbackError::Conflict(
             "Project is archived and read-only.",
