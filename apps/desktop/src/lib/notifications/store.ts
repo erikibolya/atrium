@@ -121,7 +121,12 @@ export class NotificationsStore {
       this.setNeedsAttention(result.items, result.count);
     } catch (error) {
       if (requestId !== this.needsAttentionRequestId) return;
-      this.setState({ errorCode: errorCodeFrom(error) });
+      // Never leave a stale project-scoped attention count on screen after a failed load.
+      this.setState({
+        needsAttentionItems: [],
+        needsAttentionCount: 0,
+        errorCode: errorCodeFrom(error),
+      });
     }
   }
 
