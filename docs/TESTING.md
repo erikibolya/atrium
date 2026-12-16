@@ -53,3 +53,37 @@ feature without an automated test; no bug fix without a regression test that fai
 1. Run format/clippy/tests for touched crates/apps.
 2. Run the clean-DB vertical smoke for the phase.
 3. Update `docs/TESTING.md` / task evidence with new test names and any known limitations.
+
+## Current automated suite inventory (as of P3 wave A)
+
+Run locally with the project-local toolchain and a disposable PostgreSQL 17 test server:
+
+```bash
+export PATH="/c/Users/eriki/.cargo/bin:$PATH"        # Windows Git Bash, project/user toolchain
+export TEST_DATABASE_URL='postgres://atrium:atrium@localhost:55432/atrium_test'
+export DATABASE_URL="$TEST_DATABASE_URL"
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+```
+
+The DB fixture (`crates/atrium-server/tests/support/db.rs`) creates and drops an isolated database
+per test; tests use injected clocks, explicit transactions and real Postgres constraints (no
+sleep-based races or fake SQL retries). `p2_04_unix` process-containment tests are `cfg(unix)` and
+run in Linux CI.
+
+| Area | Test locations |
+|---|---|
+| Core pure rules (`atrium-core`) | inline unit tests plus `tests/{model_and_state,goal,failure_and_attempts,review,fair_share,prompt}.rs`; P3 `tests/{p3_02_split,p3_03_board,p3_04_budget_boost,p3_05_knowledge}.rs` |
+| Contracts (`atrium-contracts`) | inline unit tests plus `tests/{schema_export,events,errors_and_common,domain_alignment,worker_protocol,renderer_protocol,capture_schema,auth_and_resources}.rs`; P3 `tests/{p3_03_board,p3_04_budgets,p3_05_knowledge}.rs` and fixtures |
+| Auth/accounts/projects/tokens/audit (`atrium-server`) | `tests/p1_01_{config,http,migrations}.rs`, `p1_02_{db,http,unit}.rs`, `p1_03_{db,http,unit}.rs`, `p1_04_{authz,db,http}.rs`, `p1_05_{db,http,unit}.rs`, `p1_08_audit_{db,pure}.rs` |
+| Queue/runtime/worker protocol/runs API (`atrium-server`) | `tests/p2_01_{queue_db,events_completion_db,state_db,runtime_schema,unit}.rs`, `p2_02_worker_db.rs`, `p2_06_server_{lifecycle,review_http}.rs`, `p2_07_{pure,http,migration,tasks_loop_db,runs_artifacts_db,sse_db}.rs` |
+| P3 wave A (`atrium-server`) | `tests/p3_02_{feedback_db,gate_db,http}.rs`, `p3_03_{db,http}.rs`, `p3_04_{db,http,integration,migrations}.rs`, `p3_05_{service,curator,prompt,http,migration}.rs` |
+| Worker runtime/executor (`atrium-worker`) | inline unit tests plus `tests/p2_02_{config,worker_runtime}.rs`, `tests/p2_03_worktree.rs`, `tests/p2_04_{runner,unix}.rs`, `tests/p2_05_opencode.rs`, `tests/p2_06_worker_{run_task,merge}.rs` |
+| CLI (`atrium-cli`) | inline unit tests and `tests/` command/help/transport tests |
+| Design tokens / annotations / UI / extension / desktop | npm test in `packages/{tokens,annotations,ui}`, `apps/{extension,desktop}`; CI jobs `Design tokens package`, `Annotations package`, `Atrium Capture extension`, `Shared UI and desktop shell` |
+
+Known environment-dependent gates: live real-OpenCode/WSL smoke (`deploy/wsl/SMOKE_RUNBOOK.md`) is
+**blocked/pending** until an owner-provided WSL OpenCode environment exists; `compose.yaml` smoke
+and the Tauri installer bundle remain manual/owner-gated and are tracked in `docs/PROGRESS.md` and
+`docs/tasks/P0.md`/`P2.md`. CI fake-server/fake-runtime coverage is authoritative for P2/P3.

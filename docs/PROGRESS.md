@@ -30,11 +30,17 @@ live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local
   sessions, verify runner, reviewer mutation checks, typed results/failures and fake-runtime
   tests. Core redaction word-boundary fix for `sk-` inside branch names. All workspace tests
   (Postgres, contracts, core, server, worker, CLI) passed locally; CI green on `414bb23`.
-- **In progress:** P3 wave A — P3-02 retry/feedback/split, P3-03 board projection/API, P3-04
-  budgets/spend/boosts, P3-05 knowledge store + trusted curator.
-- **Next:** integrate P3 wave A, then P3-01 supervisor loop / P3-06 audits / P3-08 metrics,
-  update docs/TESTING test inventory, finalize P2-08 smoke status (live WSL OpenCode smoke
-  remains owner/environment dependent).
+- **P3 wave A (verified locally + CI green `311c501`):** P3-02 feedback/retry/unblock/split,
+  P3-03 deterministic board projection/API (`/projects/{id}/board`, `/tasks/{id}/children`,
+  repeatable-read snapshots, counts == cards), P3-04 budgets/spend ledger/temporary
+  boosts/reservations/waits (`0005_budgets.sql`, `cost_micros`, default
+  `BudgetSpendCompletionHook`), P3-05 knowledge Proposed/Active lifecycle, human approval,
+  four-document trusted curator, active-only prompt slice (`0006_knowledge.sql`). Event catalog
+  and generated docs/api schemas updated additively; PAT `task:read` allowed on board reads.
+- **In progress:** P3 wave B — P3-01 supervisor loop, P3-06 audit tasks/remediation, P3-07
+  MCP tool surface, P3-08 metrics/Ops read models, P3-09 checkout sync/self-update.
+- **Next:** integrate wave B, update docs/CONTRACTS + generated schemas for wave B additions,
+  final full-workspace/CI verification, finalize P2-08/P3-09 live smoke blockers honestly.
 
 ## 2026-12-15 — P0 foundation, P1 wave A, UI/Capture foundations
 
