@@ -801,12 +801,12 @@ async fn playwright_web_renders_static_fixture_offline_in_real_headless_chrome()
         Ok(outcome) => outcome,
         Err(error) if browser_launch_failure(&error) => {
             eprintln!(
-                "SKIP: playwright-web real render skipped: headless browser cannot launch in this environment: {error}"
+                "SKIP: playwright-web real render skipped: headless browser cannot launch in this environment: {error:?}"
             );
             let _ = fs::remove_dir_all(&root);
             return;
         }
-        Err(error) => panic!("render succeeds: {error}"),
+        Err(error) => panic!("render succeeds: {error:?}"),
     };
     assert_eq!(outcome.adapter, RendererAdapter::PlaywrightWeb);
     assert_eq!(outcome.adapter_version, PLAYWRIGHT_WEB_ADAPTER_VERSION);
@@ -1023,12 +1023,12 @@ async fn playwright_web_rebuilds_tailwind_from_source_and_ignores_stale_css() {
         Ok(outcome) => outcome,
         Err(error) if browser_launch_failure(&error) => {
             eprintln!(
-                "SKIP: playwright-web Tailwind render skipped: headless browser cannot launch in this environment: {error}"
+                "SKIP: playwright-web Tailwind render skipped: headless browser cannot launch in this environment: {error:?}"
             );
             let _ = fs::remove_dir_all(&root);
             return;
         }
-        Err(error) => panic!("tailwind render succeeds: {error}"),
+        Err(error) => panic!("tailwind render succeeds: {error:?}"),
     };
     assert_eq!(
         outcome.manifest.metadata["build"]["tailwind_from_source"],
