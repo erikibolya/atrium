@@ -27,6 +27,12 @@ tauri-plugin-single-instance = "=2.5.5"
 tauri-plugin-notification = "=2.8.1"
 tauri-plugin-autostart = "=2.7.0"
 tauri-plugin-updater = "=2.14.1"
+# Direct dependencies already present transitively via tauri-plugin-updater 2.14.1: used for
+# offline updater manifest verification (minisign signature, SHA-256 artifact hash, base64
+# pubkey/signature envelope) without adding new supply-chain surface.
+base64 = "=0.23.1"
+minisign-verify = "=0.3.2"
+sha2 = "=0.11.3"
 keyring = "=4.2.0"
 reqwest = { version = "=0.13.5", features = ["json", "stream"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

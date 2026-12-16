@@ -21,6 +21,14 @@ use atrium_core::renderer::{
 pub const STATIC_HTML_ADAPTER_NAME: &str = "static-html";
 /// First-party `static-html` adapter version (compile/package version of this crate).
 pub const STATIC_HTML_ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// First-party `playwright-web` adapter name.
+pub const PLAYWRIGHT_WEB_ADAPTER_NAME: &str = "playwright-web";
+/// First-party `playwright-web` adapter version (compile/package version of this crate).
+pub const PLAYWRIGHT_WEB_ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// First-party `blazor-static` adapter name.
+pub const BLAZOR_STATIC_ADAPTER_NAME: &str = "blazor-static";
+/// First-party `blazor-static` adapter version (compile/package version of this crate).
+pub const BLAZOR_STATIC_ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Registered adapter descriptor with its local executable invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +227,42 @@ impl RendererRegistry {
         Ok(registry)
     }
 
+    /// Creates a registry containing the first-party `playwright-web` adapter executable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] when the descriptor is invalid.
+    pub fn with_playwright_web(program: PathBuf) -> Result<Self, RegistryError> {
+        let mut registry = Self::new();
+        registry.register(AdapterDescriptor::new(
+            RendererAdapter::PlaywrightWeb,
+            PLAYWRIGHT_WEB_ADAPTER_VERSION,
+            vec![RENDERER_PROTOCOL_VERSION],
+            vec![RenderAction::Validate, RenderAction::Render],
+            program,
+            Vec::new(),
+        )?)?;
+        Ok(registry)
+    }
+
+    /// Creates a registry containing the first-party `blazor-static` adapter executable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] when the descriptor is invalid.
+    pub fn with_blazor_static(program: PathBuf) -> Result<Self, RegistryError> {
+        let mut registry = Self::new();
+        registry.register(AdapterDescriptor::new(
+            RendererAdapter::BlazorStatic,
+            BLAZOR_STATIC_ADAPTER_VERSION,
+            vec![RENDERER_PROTOCOL_VERSION],
+            vec![RenderAction::Validate, RenderAction::Render],
+            program,
+            Vec::new(),
+        )?)?;
+        Ok(registry)
+    }
+
     /// Returns registered descriptors in deterministic order.
     #[must_use]
     pub fn descriptors(&self) -> &[AdapterDescriptor] {
@@ -308,6 +352,30 @@ pub fn static_html_package() -> RendererAdapterPackage {
         protocol_version: RENDERER_PROTOCOL_VERSION,
         actions: vec![RenderAction::Validate, RenderAction::Render],
         executable: adapter_executable_label(RendererAdapter::StaticHtml).to_owned(),
+    }
+}
+
+/// Package manifest descriptor for the first-party `playwright-web` adapter.
+#[must_use]
+pub fn playwright_web_package() -> RendererAdapterPackage {
+    RendererAdapterPackage {
+        name: RendererAdapter::PlaywrightWeb,
+        version: PLAYWRIGHT_WEB_ADAPTER_VERSION.to_owned(),
+        protocol_version: RENDERER_PROTOCOL_VERSION,
+        actions: vec![RenderAction::Validate, RenderAction::Render],
+        executable: adapter_executable_label(RendererAdapter::PlaywrightWeb).to_owned(),
+    }
+}
+
+/// Package manifest descriptor for the first-party `blazor-static` adapter.
+#[must_use]
+pub fn blazor_static_package() -> RendererAdapterPackage {
+    RendererAdapterPackage {
+        name: RendererAdapter::BlazorStatic,
+        version: BLAZOR_STATIC_ADAPTER_VERSION.to_owned(),
+        protocol_version: RENDERER_PROTOCOL_VERSION,
+        actions: vec![RenderAction::Validate, RenderAction::Render],
+        executable: adapter_executable_label(RendererAdapter::BlazorStatic).to_owned(),
     }
 }
 

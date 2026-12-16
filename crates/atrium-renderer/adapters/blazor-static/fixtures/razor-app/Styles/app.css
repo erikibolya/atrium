@@ -1,0 +1,8 @@
+/* Tailwind source input for the offline fixture generator. */
+@import "tailwindcss";
+
+.hero {
+  background-color: #0f172a;
+  color: #14b8a6;
+  padding: 1rem;
+}

@@ -1,0 +1,11 @@
+@import url("https://evil.example/import.css");
+
+body {
+  background-image: url(https://evil.example/bg.png);
+  width: expression(alert(1));
+  behavior: url(x.htc);
+}
+
+.safe-only {
+  color: #14b8a6;
+}

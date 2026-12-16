@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "console": [
+    {
+      "level": "error",
+      "text": "Authorization: Bearer TEST_FAKE_TRACE_BEARER_333"
+    }
+  ],
+  "network": [
+    {
+      "method": "GET",
+      "url": "https://example.test/api?token=TEST_FAKE_TRACE_TOKEN_222&x=1"
+    }
+  ],
+  "actions": []
+}

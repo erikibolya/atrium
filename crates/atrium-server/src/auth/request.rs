@@ -7,6 +7,7 @@
 //! error envelopes with that header and the audit row.
 
 use std::net::SocketAddr;
+use std::time::Instant;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, FromRequestParts};
@@ -15,6 +16,7 @@ use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Request, header
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
+use tracing::Instrument;
 use uuid::Uuid;
 
 use atrium_contracts::HEADER_REQUEST_ID;
@@ -97,13 +99,38 @@ impl FromRequestParts<AppState> for RequestContext {
 
 /// Axum middleware that creates [`RequestContext`], attaches it to the request, normalizes error
 /// envelope `request_id`, and sets `X-Request-Id` and `Cache-Control: no-store` on responses.
+///
+/// It also emits one structured request completion log line with `request_id`, method, redacted
+/// path (never the query string), action, status and latency. Request/response bodies, headers,
+/// cookies and credentials are never logged, including on auth/token routes.
 pub async fn request_context_middleware(mut request: Request<Body>, next: Next) -> Response {
+    let started = Instant::now();
     let context =
         RequestContext::from_headers_and_extensions(request.headers(), request.extensions());
     let request_id_string = context.request_id.to_string();
+    let method = request.method().as_str().to_owned();
+    let path = crate::audit::redact_log_field("path", request.uri().path());
     request.extensions_mut().insert(context);
 
-    let mut response = next.run(request).await;
+    let span = tracing::info_span!(
+        "http.request",
+        request_id = %request_id_string,
+        method = %method,
+        path = %path,
+    );
+    let mut response = next.run(request).instrument(span).await;
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let status = response.status();
+    tracing::info!(
+        target: "atrium_server::http",
+        request_id = %request_id_string,
+        method = %method,
+        path = %path,
+        action = "http.request",
+        status = %status.as_u16(),
+        latency_ms = latency_ms,
+        "http request completed"
+    );
     if response.status().is_client_error() || response.status().is_server_error() {
         let is_json = response
             .headers()

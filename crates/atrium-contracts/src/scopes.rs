@@ -34,6 +34,7 @@ pub const SCOPE_CATALOG: &[&str] = &[
     "events:read",
     "knowledge:propose",
     "knowledge:read",
+    "ops:action",
     "ops:admin",
     "ops:read",
     "project:read",

@@ -11,6 +11,7 @@ workspace = true
 argon2 = "0.6"
 atrium-contracts = { path = "../atrium-contracts" }
 atrium-core = { path = "../atrium-core" }
+atrium-renderer = { path = "../atrium-renderer" }
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 getrandom = "0.4"

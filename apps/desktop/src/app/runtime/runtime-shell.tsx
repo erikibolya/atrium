@@ -50,7 +50,7 @@ import { createBridgeSseTransport } from "../../lib/events/transport";
 import { RealtimeStreamClient, type ConnectionState } from "../../lib/events/client";
 import { queryKeys, RealtimeQueryBridge } from "../../lib/events/reconcile";
 import type { EventEnvelope } from "../../lib/events/types";
-import { translate, useI18n } from "../../lib/i18n";
+import { translate, useI18n, type Locale } from "../../lib/i18n";
 import { createHttpNotificationsAdapter } from "../../lib/notifications/adapter";
 import { NotificationDelivery } from "../../lib/notifications/delivery";
 import { NotificationsStore } from "../../lib/notifications/store";
@@ -61,18 +61,40 @@ import {
   type NotificationView,
 } from "../../lib/notifications/types";
 import type {
+  AuthSessionView,
   DeepLinkAction,
   DesktopRuntime,
   NotificationPreferences,
 } from "../../lib/runtime/types";
 import { SETTINGS_EVENTS } from "../../lib/runtime/types";
 import { useSettings } from "../../lib/settings/SettingsContext";
+import { BriefModule } from "../../modules/brief";
+import { CaptureModule, type CaptureProjectOption, type CaptureRuntimeContext } from "../../modules/capture";
+import {
+  PairingConnection,
+  createDesktopPairingClient,
+} from "../../modules/capture/connection";
+import { createHubApi, type HubModuleProps } from "../../modules/hub";
+import {
+  StudioModule,
+  createStudioApi,
+  parseStudioRouteParams,
+  type StudioProjectView,
+  type StudioSessionView,
+} from "../../modules/studio";
 import { MODULES, moduleForLabel, moduleForWindowLabel } from "../modules";
 import type { ModuleId } from "../mock-data";
 import { WINDOW_META, type WindowLabel } from "../window";
+import {
+  briefConnectionState,
+  captureConnectionState,
+  createCaptureDefaultsForRuntime,
+  createHubBridgeTransport,
+  createStudioBridgeTransport,
+} from "./module-clients";
+import { ModuleErrorBoundary } from "./module-error-boundary";
 import { NotificationBell, NotificationCenter } from "./notification-center";
 import { RuntimeHub } from "./runtime-hub";
-import { RuntimePlaceholder } from "./runtime-placeholder";
 import { SettingsDialog } from "./settings-dialog";
 
 const systemNow = () => new Date();
@@ -146,6 +168,122 @@ function isNotificationEvent(event: EventEnvelope): boolean {
   return event.type.startsWith("notification.");
 }
 
+function connectionDotClass(state: ConnectionState): string {
+  switch (state) {
+    case "live":
+      return "bg-success";
+    case "connecting":
+    case "reconnecting":
+      return "bg-warning";
+    case "offline":
+    case "revoked":
+    case "error":
+      return "bg-danger";
+    default:
+      return "bg-muted";
+  }
+}
+
+/** Maps the P6-01 auth session view to the Studio module's preloaded session context. */
+export function toStudioSession(session: AuthSessionView | null): StudioSessionView | null {
+  if (!session) return null;
+  const globalRole =
+    session.account.global_role === "owner" || session.account.global_role === "admin"
+      ? session.account.global_role
+      : "member";
+  const principalKind =
+    session.principal.kind === "session" ||
+    session.principal.kind === "pat" ||
+    session.principal.kind === "agent_token"
+      ? session.principal.kind
+      : "session";
+  const projectRole = (role: string | null | undefined) =>
+    role === "manager" || role === "member" || role === "viewer" || role === "tester"
+      ? role
+      : undefined;
+  return {
+    account: {
+      id: session.account.id,
+      email: session.account.email,
+      display_name: session.account.display_name,
+      global_role: globalRole,
+      status: session.account.status === "disabled" ? "disabled" : "active",
+      ...(typeof session.account.revision === "number"
+        ? { revision: session.account.revision }
+        : {}),
+    },
+    principal: {
+      kind: principalKind,
+      ...(session.principal.account_id ? { account_id: session.principal.account_id } : {}),
+      ...(session.principal.global_role === "owner" ||
+      session.principal.global_role === "admin" ||
+      session.principal.global_role === "member"
+        ? { global_role: session.principal.global_role }
+        : {}),
+      scopes: Array.isArray(session.principal.scopes) ? [...session.principal.scopes] : [],
+      project_ids: Array.isArray(session.principal.project_ids)
+        ? [...session.principal.project_ids]
+        : [],
+      read_only: Boolean(session.principal.read_only),
+    },
+    available_projects: (session.available_projects ?? []).map((project) => {
+      const role = projectRole(project.role);
+      return {
+        id: project.id,
+        name: project.name,
+        slug: project.slug,
+        status: project.status === "archived" ? "archived" : "active",
+        ...(role ? { role } : {}),
+      };
+    }),
+    ...(session.server_time ? { server_time: session.server_time } : {}),
+  };
+}
+
+export function toStudioProjects(projects: readonly ProjectView[]): StudioProjectView[] {
+  return projects.map((project) => ({
+    id: project.id,
+    name: project.name,
+    ...(typeof project.slug === "string" ? { slug: project.slug } : {}),
+    ...(typeof project.description === "string" ? { description: project.description } : {}),
+    status: project.status === "archived" ? "archived" : "active",
+    ...(typeof project.default_branch === "string"
+      ? { default_branch: project.default_branch }
+      : {}),
+    ...(typeof project.revision === "number" ? { revision: project.revision } : {}),
+  }));
+}
+
+export function toCaptureProjects(projects: readonly ProjectView[]): CaptureProjectOption[] {
+  return projects.map((project) => ({
+    id: project.id,
+    name: project.name,
+    ...(typeof project.slug === "string" ? { slug: project.slug } : {}),
+    archived: project.status === "archived",
+  }));
+}
+
+function connectionPill(
+  connection: ConnectionState,
+  label: string,
+  locale: Locale,
+): React.ReactNode {
+  return (
+    <span
+      role="status"
+      data-connection-state={connection}
+      lang={locale}
+      className="inline-flex h-6 items-center gap-1 rounded-full border border-default bg-panel-raised px-2 text-[11px] text-secondary"
+    >
+      <span
+        aria-hidden="true"
+        className={`size-1.5 rounded-full ${connectionDotClass(connection)}`}
+      />
+      {label}
+    </span>
+  );
+}
+
 export function RuntimeShell({
   windowLabel,
   runtime,
@@ -171,6 +309,23 @@ export function RuntimeShell({
   const apiClient = React.useMemo(
     () => createApiClient(runtime.native, () => activeProfileRef.current ?? undefined),
     [runtime.native],
+  );
+  const hubApi = React.useMemo(() => createHubApi(createHubBridgeTransport(apiClient)), [apiClient]);
+  const studioApi = React.useMemo(
+    () => createStudioApi(createStudioBridgeTransport(apiClient)),
+    [apiClient],
+  );
+  const pairingClient = React.useMemo(
+    () => createDesktopPairingClient(apiClient),
+    [apiClient],
+  );
+  const captureDefaults = React.useMemo(
+    () => createCaptureDefaultsForRuntime(runtime, () => activeProfileRef.current),
+    [runtime],
+  );
+  const studioRouteParams = React.useMemo(
+    () => parseStudioRouteParams(typeof window !== "undefined" ? window.location.search : ""),
+    [],
   );
 
   const notificationsStore = React.useMemo(
@@ -223,7 +378,7 @@ export function RuntimeShell({
     () => notificationsStore.subscribe(setNotificationsState),
     [notificationsStore],
   );
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     void traySyncer.sync(
       notificationsState.unreadCount,
       notificationsState.needsAttentionCount,
@@ -236,6 +391,7 @@ export function RuntimeShell({
   const projectClientRef = React.useRef<RealtimeStreamClient<BoardSnapshot> | null>(null);
 
   const [selectedProjectId, setSelectedProjectId] = React.useState<string | null>(null);
+  const [hubTaskId, setHubTaskId] = React.useState<string | null>(null);
   const [activeModule, setActiveModule] = React.useState<ModuleId>(
     () => moduleForWindowLabel(windowLabel).id,
   );
@@ -245,7 +401,6 @@ export function RuntimeShell({
   const [notificationsOpen, setNotificationsOpen] = React.useState(false);
   const [permissionState, setPermissionState] = React.useState("unavailable");
 
-  const selectedModule = moduleForLabel(activeModule);
   const profile = auth.profile ?? undefined;
   const profileId = profile?.id;
 
@@ -404,6 +559,7 @@ export function RuntimeShell({
         return;
       }
       if (action.project_id) setSelectedProjectId(action.project_id);
+      setHubTaskId(action.task_id ?? null);
       toastRef.current({
         title: translate(localeRef.current, "shell.deepLink.opened"),
         description: action.task_id ?? action.run_id ?? action.round_id ?? action.project_id,
@@ -461,6 +617,37 @@ export function RuntimeShell({
         openWindow(module.windowLabel);
       }
     }
+  };
+
+  const openHubTask = (projectId: string | undefined, taskId: string | undefined) => {
+    if (projectId) setSelectedProjectId(projectId);
+    if (taskId) setHubTaskId(taskId);
+    if (windowLabel !== "hub") openWindow("hub");
+  };
+
+  const handleStudioOpenTask = (taskId: string, projectId?: string) => {
+    openHubTask(projectId ?? selectedProjectId ?? undefined, taskId);
+  };
+
+  const handleCaptureOpenTask = (task: { projectId: string; taskId: string }) => {
+    openHubTask(task.projectId, task.taskId);
+  };
+
+  const handleHubOpenModule: NonNullable<HubModuleProps["onOpenModule"]> = (
+    module,
+    context,
+  ) => {
+    if (context?.projectId) setSelectedProjectId(context.projectId);
+    if (context?.taskId) setHubTaskId(context.taskId);
+    if (module === "hub") {
+      if (windowLabel !== "hub") openWindow("hub");
+      return;
+    }
+    if (module === "ops") {
+      handleSelectModule("ops");
+      return;
+    }
+    handleSelectModule(module);
   };
 
   React.useEffect(() => {
@@ -525,6 +712,42 @@ export function RuntimeShell({
   const accountLabel = t("shell.account.label", { name: displayName });
   const connection = combineConnectionState(accountConnection, projectConnection);
   const connectionTone = CONNECTION_TONE[connection];
+  const moduleConnectionSlot = connectionPill(
+    connection,
+    t(connectionKey(connection)),
+    locale,
+  );
+  const captureProjects = React.useMemo(() => toCaptureProjects(projects), [projects]);
+  const studioProjects = React.useMemo(() => toStudioProjects(projects), [projects]);
+  const studioSession = React.useMemo(() => toStudioSession(auth.session), [auth.session]);
+  const captureRuntime: CaptureRuntimeContext = {
+    authStatus: auth.phase,
+    connection: captureConnectionState(connection),
+    profileId: auth.activeProfileId,
+    ...(profile?.name ? { profileName: profile.name } : {}),
+    ...(profile?.server_url ? { serverUrl: profile.server_url } : {}),
+    keyring: auth.keyring,
+    projects: captureProjects,
+    activeProjectId: selectedProjectId,
+    projectLoadError: projectsQuery.isError ? "projects_load_failed" : null,
+  };
+  const studioRuntime = {
+    session: studioSession,
+    projects: studioProjects,
+    locale,
+    openTask: handleStudioOpenTask,
+    openModule: (module: "hub" | "design", context?: { projectId?: string; taskId?: string }) =>
+      handleHubOpenModule(module, context),
+    openExternal: (url: string) => {
+      void runtime.native.externalOpen(url).catch(() => undefined);
+    },
+    connectionSlot: moduleConnectionSlot,
+  };
+  const errorBoundaryLabels = {
+    titleLabel: t("shell.module.error.title"),
+    body: t("shell.module.error.body"),
+    retryLabel: t("shell.module.error.retry"),
+  };
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -565,6 +788,7 @@ export function RuntimeShell({
                     <DropdownMenuRadioGroup
                       value={selectedProjectId ?? ""}
                       onValueChange={(next) => {
+                        setHubTaskId(null);
                         setSelectedProjectId(next);
                         const project = projects.find((item) => item.id === next);
                         if (project) {
@@ -845,16 +1069,76 @@ export function RuntimeShell({
         {activeModule === "hub" ? (
           <RuntimeHub
             apiClient={apiClient}
+            hubApi={hubApi}
             selectedProjectId={selectedProjectId}
-            onSelectProject={setSelectedProjectId}
+            onSelectProject={(projectId) => {
+              setHubTaskId(null);
+              setSelectedProjectId(projectId);
+            }}
             onOpenWindow={openWindow}
+            initialTaskId={hubTaskId}
+            locale={locale}
+            onOpenModule={handleHubOpenModule}
+            connectionSlot={moduleConnectionSlot}
           />
-        ) : (
-          <RuntimePlaceholder
-            module={selectedModule}
-            onBackToHub={() => openWindow("hub")}
-          />
-        )}
+        ) : null}
+        {activeModule === "design" ? (
+          <ModuleErrorBoundary key="design" title="Atrium Design" {...errorBoundaryLabels}>
+            <StudioModule
+              api={studioApi}
+              locale={locale}
+              initialProjectId={studioRouteParams.projectId ?? selectedProjectId ?? undefined}
+              initialStudyId={studioRouteParams.studyId}
+              runtime={studioRuntime}
+              onHandoffCreated={() => {
+                void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+              }}
+              className="min-h-0 flex-1"
+            />
+          </ModuleErrorBoundary>
+        ) : null}
+        {activeModule === "capture" ? (
+          <ModuleErrorBoundary key="capture" title="Atrium Capture" {...errorBoundaryLabels}>
+            <CaptureModule
+              provider={captureDefaults.provider}
+              api={captureDefaults.api}
+              storage={captureDefaults.storage}
+              runtime={captureRuntime}
+              locale={locale}
+              now={runtime.now}
+              onOpenTask={handleCaptureOpenTask}
+              onOpenHub={() => openWindow("hub")}
+              connectionSlot={
+                <PairingConnection
+                  locale={locale}
+                  profileId={auth.activeProfileId}
+                  serverUrl={profile?.server_url}
+                  profileName={profile?.name}
+                  projects={captureProjects}
+                  activeProjectId={selectedProjectId}
+                  client={pairingClient}
+                />
+              }
+              className="min-h-0 flex-1"
+            />
+          </ModuleErrorBoundary>
+        ) : null}
+        {activeModule === "brief" ? (
+          <ModuleErrorBoundary key="brief" title="Atrium Brief" {...errorBoundaryLabels}>
+            <BriefModule
+              authStatus={auth.phase}
+              connection={briefConnectionState(connection)}
+              project={
+                selectedProject ? { id: selectedProject.id, name: selectedProject.name } : null
+              }
+              locale={locale}
+              version="0.1.0"
+              connectionSlot={moduleConnectionSlot}
+              onBackToHub={() => openWindow("hub")}
+              className="min-h-0 flex-1"
+            />
+          </ModuleErrorBoundary>
+        ) : null}
       </AppShell>
 
       {notificationsOpen ? (

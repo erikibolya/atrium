@@ -1,0 +1,848 @@
+/**
+ * Ops wire DTOs mirroring `crates/atrium-contracts` (P7-01/P7-02, snake_case preserved) and the
+ * injectable `OpsApi` adapter surface. Only safe metadata ever appears here; hashes and secret
+ * values are never part of these views.
+ */
+
+export type OpsLocale = "en" | "cs";
+export type GlobalRole = "owner" | "admin" | "member";
+export type AccountStatus = "active" | "disabled";
+export type PrincipalKind = "session" | "pat" | "agent_token";
+export type PreferencesDensity = "compact" | "comfortable";
+
+export interface AccountView {
+  id: string;
+  email: string;
+  display_name: string;
+  global_role: GlobalRole;
+  status: AccountStatus;
+  revision?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SessionView {
+  account: AccountView;
+  principal: {
+    kind: PrincipalKind;
+    account_id?: string;
+    global_role?: GlobalRole;
+    scopes: string[];
+    project_ids: string[];
+    read_only: boolean;
+    token_id?: string;
+    agent_token_id?: string;
+    worker_id?: string;
+  };
+  csrf_token?: string;
+  available_projects?: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    status: string;
+    role?: string;
+  }>;
+  session_id?: string;
+  expires_at?: string;
+  server_time: string;
+}
+
+export interface CursorPage<T> {
+  items: T[];
+  next_cursor?: string;
+  has_more: boolean;
+}
+
+export interface OpsApiErrorShape {
+  code?: string;
+  message?: string;
+  request_id?: string;
+  retryable?: boolean;
+  details?: Record<string, unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// P7-01 observability DTOs
+// ---------------------------------------------------------------------------
+
+export type ComponentStatus = "ok" | "failing";
+export type ReadinessStatus = "ready" | "not_ready";
+export type OpsAlertState = "normal" | "warning" | "critical";
+
+export interface OpsConfigSummaryView {
+  supervisor_enabled: boolean;
+  supervisor_tick_interval_ms: number;
+  supervisor_wake_fallback_ms: number;
+  deploy_drain_timeout_ms: number;
+  worker_offline_after_ms: number;
+  cookie_secure: boolean;
+  dev_insecure_cookies: boolean;
+  public_url_configured: boolean;
+  log_filter: string;
+  log_ring_capacity_entries: number;
+  log_ring_max_bytes: number;
+  log_ring_retention_ms: number;
+  artifact_project_quota_bytes?: number | null;
+  artifact_project_quota_count?: number | null;
+  artifact_total_quota_bytes?: number | null;
+  artifact_total_quota_count?: number | null;
+}
+
+export interface OpsRuntimeView {
+  service: string;
+  version: string;
+  build_commit?: string;
+  expected_worker_commit?: string;
+  migration_version?: number;
+  started_at: string;
+  uptime_ms: number;
+  config: OpsConfigSummaryView;
+}
+
+export interface OpsVersionView {
+  server_time: string;
+  as_of: string;
+  as_of_seq: number;
+  runtime: OpsRuntimeView;
+}
+
+export interface OpsReadinessView {
+  status: ReadinessStatus;
+  checks: {
+    database: ComponentStatus;
+    migrations: ComponentStatus;
+    artifact_store: ComponentStatus;
+  };
+  db_latency_ms?: number;
+  migration_version?: number;
+  artifact_root_writable: boolean;
+}
+
+export interface OpsQuotaView {
+  max_bytes?: number | null;
+  max_count?: number | null;
+}
+
+export interface OpsStorageSummaryView {
+  artifact_root_writable: boolean;
+  total_artifacts: number;
+  active_artifacts: number;
+  soft_deleted_artifacts: number;
+  purged_artifacts: number;
+  total_metadata_bytes: number;
+  total_quota: OpsQuotaView;
+}
+
+export interface OpsRetentionConfigView {
+  soft_delete_grace_seconds: number;
+  tombstone_retention_seconds: number;
+  default_retention_seconds?: number | null;
+  orphan_temp_max_age_seconds: number;
+}
+
+export interface OpsBackupVerificationView {
+  verified_at: string;
+  healthy: boolean;
+  total_artifacts: number;
+  active_artifacts: number;
+  soft_deleted_artifacts: number;
+  purged_artifacts: number;
+  total_metadata_bytes: number;
+  referenced_blobs: number;
+  verified_blobs: number;
+  missing_blobs: number;
+  hash_mismatches: number;
+  size_mismatches: number;
+  unsafe_blobs: number;
+  stored_blobs: number;
+  stored_bytes: number;
+  orphan_blobs: number;
+  orphan_bytes: number;
+  temp_files: number;
+}
+
+export interface OpsProjectStorageView {
+  project_id: string;
+  project_name: string;
+  artifact_count: number;
+  total_bytes: number;
+  quota: OpsQuotaView;
+  bytes_usage_bps?: number;
+  count_usage_bps?: number;
+  over_quota: boolean;
+}
+
+export interface OpsStorageView {
+  server_time: string;
+  as_of: string;
+  as_of_seq: number;
+  summary: OpsStorageSummaryView;
+  retention: OpsRetentionConfigView;
+  last_cleanup_at?: string;
+  projects: OpsProjectStorageView[];
+  backup_verification: OpsBackupVerificationView;
+}
+
+export type WorkerHealthStatus =
+  | "idle"
+  | "busy"
+  | "draining"
+  | "updating"
+  | "degraded"
+  | "offline"
+  | "revoked";
+
+export interface WorkerHealthView {
+  worker_id: string;
+  name: string;
+  worker_key?: string;
+  version: string;
+  build_commit: string;
+  opencode_version?: string;
+  platform: string;
+  arch?: string;
+  status: WorkerHealthStatus;
+  wire_status: string;
+  stale_build: boolean;
+  last_heartbeat_at?: string;
+  last_heartbeat_age_ms?: number;
+  registered_at: string;
+  updated_at: string;
+  revoked_at?: string;
+  capacity_slots: number;
+  used_slots: number;
+  active_leases: number;
+}
+
+export interface WorkerHealthSummaryView {
+  registered: number;
+  online: number;
+  idle: number;
+  busy: number;
+  offline: number;
+  revoked: number;
+  degraded: number;
+  draining: number;
+  updating: number;
+  stale_build: number;
+  total_capacity_slots: number;
+  used_slots: number;
+  active_leases: number;
+}
+
+export interface OpsWorkersView {
+  server_time: string;
+  as_of: string;
+  as_of_seq: number;
+  expected_commit?: string;
+  summary: WorkerHealthSummaryView;
+  workers: WorkerHealthView[];
+}
+
+export interface OpsProjectAllowlistView {
+  project_id: string;
+  name: string;
+  status: "active" | "archived";
+}
+
+export interface OpsWorkerDetailView extends WorkerHealthView {
+  server_time: string;
+  as_of: string;
+  as_of_seq: number;
+  expected_commit?: string;
+  protocol_version: number;
+  desired_state: string;
+  capabilities?: {
+    command_kinds?: string[];
+    sandboxes?: string[];
+    renderers?: Array<{ name?: string; adapter_version?: string; protocol_versions?: number[] }>;
+    opencode?: { version?: string };
+    [key: string]: unknown;
+  };
+  toolchains?: Array<{ name: string; version: string; path_class?: string }>;
+  capacity_labels?: string[];
+  project_allowlist: OpsProjectAllowlistView[];
+  build_status?: {
+    worker_id: string;
+    build_status: string;
+    renderer_status: string;
+    stale_build: boolean;
+    stale_renderer: boolean;
+    degraded: boolean;
+    design_render_allowed: boolean;
+    reasons?: unknown[];
+    evaluated_at: string;
+  };
+}
+
+export interface CommandStatusCountsView {
+  queued: number;
+  claimed: number;
+  running: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  total: number;
+}
+
+export interface TaskStatusCountsView {
+  backlog: number;
+  ready: number;
+  running: number;
+  review: number;
+  done: number;
+  blocked: number;
+  cancelled: number;
+  total: number;
+}
+
+export interface LoopStateCountsView {
+  active: number;
+  paused: number;
+  draining: number;
+  total: number;
+}
+
+export interface QueueHealthView {
+  commands: CommandStatusCountsView;
+  tasks: TaskStatusCountsView;
+  active_leases: number;
+  expired_leases: number;
+  pending_recovery: number;
+  oldest_queued_age_ms?: number;
+  oldest_queued_at?: string;
+  oldest_queued_command_id?: string;
+  stuck_runs: number;
+  loops: LoopStateCountsView;
+}
+
+export interface ProjectQueueSummaryView {
+  project_id: string;
+  project_name: string;
+  project_status: "active" | "archived";
+  loop_state: "active" | "paused" | "draining";
+  loop_revision: number;
+  ready_tasks: number;
+  running_tasks: number;
+  blocked_tasks: number;
+  needs_attention_tasks: number;
+  queued_commands: number;
+  active_commands: number;
+  active_runs: number;
+}
+
+export interface OpsQueueView {
+  server_time: string;
+  as_of: string;
+  as_of_seq: number;
+  health: QueueHealthView;
+  projects: ProjectQueueSummaryView[];
+}
+
+export interface OpsRunSummaryView {
+  active: number;
+  stuck: number;
+  awaiting_review: number;
+  recent_failed: number;
+  recent_failed_window_ms: number;
+  expired_leases: number;
+}
+
+export type OpsRunCategory = "active" | "stuck" | "awaiting_review" | "recent_failed";
+
+export interface OpsRunView {
+  run_id: string;
+  task_id: string;
+  task_title: string;
+  project_id: string;
+  project_name: string;
+  status: string;
+  failure_class?: string;
+  failure_reason?: string;
+  attempt_number: number;
+  worker_id?: string;
+  worker_name?: string;
+  worker_last_heartbeat_at?: string;
+  worker_heartbeat_age_ms?: number;
+  lease_id?: string;
+  lease_claimed_at?: string;
+  lease_expires_at?: string;
+  lease_age_ms?: number;
+  lease_expired: boolean;
+  stuck: boolean;
+  awaiting_review: boolean;
+  created_at: string;
+  started_at?: string;
+  finished_at?: string;
+  last_event_at?: string;
+  last_event_type?: string;
+  last_event_summary?: string;
+}
+
+export interface OpsRunsView {
+  server_time: string;
+  as_of: string;
+  as_of_seq: number;
+  summary: OpsRunSummaryView;
+  stuck_criteria: string;
+  items: OpsRunView[];
+  next_cursor?: string;
+  has_more: boolean;
+}
+
+export type OpsLogLevel = "trace" | "debug" | "info" | "warn" | "error";
+
+export interface OpsLogEntry {
+  seq: number;
+  timestamp: string;
+  level: OpsLogLevel;
+  target: string;
+  message: string;
+  request_id?: string;
+  project_id?: string;
+  actor_id?: string;
+  worker_id?: string;
+  action?: string;
+  status?: string;
+  latency_ms?: number;
+  fields?: Record<string, unknown>;
+}
+
+export interface OpsLogRetentionView {
+  capacity_entries: number;
+  max_bytes: number;
+  retention_ms: number;
+  stored_entries: number;
+  stored_bytes: number;
+  dropped_entries: number;
+  oldest_timestamp?: string;
+  newest_timestamp?: string;
+  persistent: boolean;
+  single_process: boolean;
+}
+
+export interface OpsLogsView {
+  server_time: string;
+  as_of: string;
+  items: OpsLogEntry[];
+  next_cursor?: string;
+  has_more: boolean;
+  retention: OpsLogRetentionView;
+}
+
+export interface OpsLogsQuery {
+  level?: OpsLogLevel;
+  target?: string;
+  request_id?: string;
+  project_id?: string;
+  worker_id?: string;
+  actor_id?: string;
+  q?: string;
+  since?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface RunStatusCountsView {
+  starting: number;
+  running: number;
+  waiting_for_approval: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  total: number;
+}
+
+export interface RunMetricsView {
+  total_runs: number;
+  tasks_with_runs: number;
+  by_status: RunStatusCountsView;
+  active_runs: number;
+  retry_runs: number;
+  max_attempt_number: number;
+  verify: {
+    passed: number;
+    failed: number;
+    not_run: number;
+    total: number;
+  };
+  durations: {
+    started_runs: number;
+    finished_runs: number;
+    timed_runs: number;
+    total_ms: number;
+    average_ms: number;
+    max_ms: number;
+  };
+  completed_runs: number;
+  merged_runs: number;
+}
+
+export interface ThroughputBucketView {
+  bucket_start: string;
+  bucket_end: string;
+  runs_started: number;
+  runs_finished: number;
+  runs_succeeded: number;
+  runs_failed: number;
+  runs_cancelled: number;
+}
+
+export interface CostBucketView {
+  bucket_start: string;
+  bucket_end: string;
+  entries: number;
+  cost_micros: number;
+  tokens_in: number;
+  tokens_out: number;
+  total_tokens: number;
+  known_cost_entries: number;
+  unknown_cost_entries: number;
+  known_token_entries: number;
+  unknown_token_entries: number;
+}
+
+export interface OpsMetricsView {
+  server_time: string;
+  as_of: string;
+  as_of_seq: number;
+  window: {
+    from: string;
+    to: string;
+    bucket: "hour" | "day";
+  };
+  runs: RunMetricsView;
+  throughput: ThroughputBucketView[];
+  tasks: TaskStatusCountsView;
+  failures: {
+    classified_failures: number;
+    infrastructure: number;
+    task_attributable: number;
+    review_rejection: number;
+    configuration: number;
+    non_infrastructure: number;
+    by_reason: Array<{ reason: string; count: number }>;
+  };
+  reviews: {
+    total_decisions: number;
+    approve: number;
+    reject: number;
+    request_changes: number;
+    reviewer_agent: number;
+    human: number;
+    system: number;
+    with_feedback_signature: number;
+    distinct_feedback_signatures: number;
+  };
+  cost: {
+    entries: number;
+    cost_micros: number;
+    tokens_in: number;
+    tokens_out: number;
+    total_tokens: number;
+    known_cost_entries: number;
+    unknown_cost_entries: number;
+    known_token_entries: number;
+    unknown_token_entries: number;
+    by_bucket: CostBucketView[];
+  };
+  workers: WorkerHealthSummaryView;
+  queue: QueueHealthView;
+  projects: ProjectQueueSummaryView[];
+}
+
+export interface OpsMetricsQuery {
+  from?: string;
+  to?: string;
+  bucket?: "hour" | "day";
+}
+
+export interface OpsAlertView {
+  kind: string;
+  state: OpsAlertState;
+  measured_value: number;
+  unit: "count" | "milliseconds" | "basis_points" | "boolean";
+  warning_threshold?: number;
+  critical_threshold?: number;
+  description: string;
+  since: string;
+  last_changed: string;
+  evaluated_at: string;
+}
+
+export interface OpsAlertSummaryView {
+  normal: number;
+  warning: number;
+  critical: number;
+  total: number;
+  highest: OpsAlertState;
+}
+
+export interface OpsAlertsView {
+  server_time: string;
+  as_of: string;
+  items: OpsAlertView[];
+  summary: OpsAlertSummaryView;
+}
+
+export interface OpsOverviewView {
+  server_time: string;
+  as_of: string;
+  as_of_seq: number;
+  runtime: OpsRuntimeView;
+  readiness: OpsReadinessView;
+  workers: WorkerHealthSummaryView;
+  queue: QueueHealthView;
+  runs: OpsRunSummaryView;
+  storage: OpsStorageSummaryView;
+  alerts: OpsAlertSummaryView;
+}
+
+// ---------------------------------------------------------------------------
+// P7-02 Ops admin read DTOs
+// ---------------------------------------------------------------------------
+
+export interface OpsAdminAccountView {
+  id: string;
+  email: string;
+  display_name: string;
+  global_role: GlobalRole;
+  status: AccountStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OpsAdminAccountListQuery {
+  limit?: number;
+  cursor?: string;
+  q?: string;
+  status?: AccountStatus;
+  global_role?: GlobalRole;
+}
+
+export type OpsAdminTokenState = "active" | "revoked" | "expired";
+
+export interface OpsAdminPatView {
+  id: string;
+  account_id: string;
+  account_email: string;
+  account_display_name: string;
+  account_global_role: GlobalRole;
+  name: string;
+  token_prefix: string;
+  scopes: string[];
+  read_only: boolean;
+  state: OpsAdminTokenState;
+  project_ids: string[];
+  projects: OpsProjectAllowlistView[];
+  expires_at?: string;
+  last_used_at?: string;
+  revoked_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OpsAdminPatListQuery {
+  limit?: number;
+  cursor?: string;
+  status?: OpsAdminTokenState;
+  account_id?: string;
+}
+
+export interface OpsAdminAgentTokenView {
+  id: string;
+  name: string;
+  token_prefix: string;
+  scopes: string[];
+  state: OpsAdminTokenState;
+  worker_id?: string;
+  project_ids: string[];
+  projects: OpsProjectAllowlistView[];
+  created_by: string;
+  created_by_email: string;
+  created_by_display_name: string;
+  expires_at?: string;
+  last_used_at?: string;
+  revoked_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OpsAdminAgentTokenListQuery {
+  limit?: number;
+  cursor?: string;
+  status?: OpsAdminTokenState;
+  account_id?: string;
+}
+
+export type OpsAdminSessionState =
+  | "active"
+  | "idle_expired"
+  | "expired"
+  | "revoked"
+  | "account_disabled";
+
+export interface OpsAdminSessionView {
+  id: string;
+  account_id: string;
+  account_email: string;
+  account_display_name: string;
+  account_global_role: GlobalRole;
+  account_status: AccountStatus;
+  state: OpsAdminSessionState;
+  current: boolean;
+  ip_address?: string;
+  user_agent?: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  revoked_at?: string;
+}
+
+export interface OpsAdminSessionListQuery {
+  limit?: number;
+  cursor?: string;
+  status?: OpsAdminSessionState;
+  account_id?: string;
+}
+
+export type OpsAdminAuditOutcome = "success" | "failure" | "denied";
+export type OpsAdminAuditActorType = "user" | "agent" | "worker" | "system" | "anonymous";
+
+export interface OpsAdminAuditEventView {
+  id: string;
+  seq: number;
+  actor_type: OpsAdminAuditActorType;
+  actor_id?: string;
+  account_id?: string;
+  actor_token_id?: string;
+  project_id?: string;
+  action: string;
+  target?: { kind: string; id: string };
+  outcome: OpsAdminAuditOutcome;
+  metadata: Record<string, unknown>;
+  ip_address?: string;
+  user_agent?: string;
+  request_id?: string;
+  created_at: string;
+}
+
+export interface OpsAdminAuditEventListQuery {
+  limit?: number;
+  cursor?: string;
+  account_id?: string;
+  action?: string;
+  project_id?: string;
+  outcome?: OpsAdminAuditOutcome;
+  created_after?: string;
+  created_before?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Preferences (P6-03) and API surface
+// ---------------------------------------------------------------------------
+
+export interface ThemeDocument {
+  schemaVersion: number;
+  id: string;
+  name: string;
+  description?: string;
+  extends?: string;
+  appearance?: "dark" | "light" | "high-contrast";
+  tokens?: Record<string, Record<string, string | number>>;
+}
+
+export interface LayoutHints {
+  inspector_width?: number;
+  inspector_percent?: number;
+  inspector_collapsed?: boolean;
+  sidebar_width?: number;
+  sidebar_collapsed?: boolean;
+  window_width?: number;
+  window_height?: number;
+  window_maximized?: boolean;
+}
+
+export interface AccountPreferencesView {
+  schema_version: number;
+  revision: number;
+  updated_at?: string;
+  theme_id: string;
+  accent_override?: string;
+  density: PreferencesDensity;
+  locale: OpsLocale;
+  layout: LayoutHints;
+  custom_themes: ThemeDocument[];
+}
+
+export interface UpdatePreferencesRequest {
+  schema_version: 1;
+  theme_id: string;
+  accent_override?: string | null;
+  density: PreferencesDensity;
+  locale: OpsLocale;
+  layout: LayoutHints;
+  custom_themes: ThemeDocument[];
+  expected_revision?: number;
+}
+
+export interface PreferencesSnapshot {
+  preferences: AccountPreferencesView;
+  etag?: string;
+}
+
+export interface PreferencesCache {
+  load: () => AccountPreferencesView | null;
+  save: (preferences: AccountPreferencesView) => void;
+  clear: () => void;
+}
+
+export interface OpsTransportRequest {
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  path: string;
+  query?: Record<string, string | number | boolean | undefined | null>;
+  body?: unknown;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+export interface OpsTransportResponse {
+  ok: boolean;
+  status: number;
+  headers?: Record<string, string>;
+  body: unknown;
+}
+
+export type OpsTransport = (request: OpsTransportRequest) => Promise<OpsTransportResponse>;
+
+export interface OpsApiErrorShapeView extends OpsApiErrorShape {}
+
+export interface OpsInitialCredentials {
+  csrfToken?: string;
+  bearerToken?: string;
+}
+
+export interface OpsApi {
+  /** Optional credential hook implemented by the browser transport wrapper (memory only). */
+  setCredentials?(credentials: OpsInitialCredentials): void;
+  getSession(signal?: AbortSignal): Promise<SessionView>;
+  login(input: { email: string; password: string }): Promise<SessionView>;
+  logout(csrfToken?: string): Promise<void>;
+  getPreferences(signal?: AbortSignal): Promise<PreferencesSnapshot>;
+  putPreferences(input: UpdatePreferencesRequest, expectedRevision: number): Promise<PreferencesSnapshot>;
+  getOverview(signal?: AbortSignal): Promise<OpsOverviewView>;
+  getVersion(signal?: AbortSignal): Promise<OpsVersionView>;
+  getWorkers(signal?: AbortSignal): Promise<OpsWorkersView>;
+  getWorkerDetail(workerId: string, signal?: AbortSignal): Promise<OpsWorkerDetailView>;
+  getQueue(signal?: AbortSignal): Promise<OpsQueueView>;
+  getRuns(query: { category?: OpsRunCategory; project_id?: string; limit?: number; cursor?: string }, signal?: AbortSignal): Promise<OpsRunsView>;
+  getLogs(query: OpsLogsQuery, signal?: AbortSignal): Promise<OpsLogsView>;
+  getMetrics(query: OpsMetricsQuery, signal?: AbortSignal): Promise<OpsMetricsView>;
+  getAlerts(signal?: AbortSignal): Promise<OpsAlertsView>;
+  getStorage(signal?: AbortSignal): Promise<OpsStorageView>;
+  listAccounts(query: OpsAdminAccountListQuery, signal?: AbortSignal): Promise<CursorPage<OpsAdminAccountView>>;
+  listPats(query: OpsAdminPatListQuery, signal?: AbortSignal): Promise<CursorPage<OpsAdminPatView>>;
+  listAgentTokens(query: OpsAdminAgentTokenListQuery, signal?: AbortSignal): Promise<CursorPage<OpsAdminAgentTokenView>>;
+  listSessions(query: OpsAdminSessionListQuery, signal?: AbortSignal): Promise<CursorPage<OpsAdminSessionView>>;
+  listAuditEvents(query: OpsAdminAuditEventListQuery, signal?: AbortSignal): Promise<CursorPage<OpsAdminAuditEventView>>;
+}

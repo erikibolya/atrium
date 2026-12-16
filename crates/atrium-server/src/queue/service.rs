@@ -34,10 +34,11 @@ use crate::queue::model::{
     MAX_EVENT_BATCH_SIZE, MAX_EVENT_FETCH_LIMIT, MAX_PAYLOAD_BYTES, MAX_RESULT_BYTES,
     NoopCompletionHook, ProjectLoopRecord, QueueActor, QueueTaskOutcome, QueueTaskRequest,
     RecoveredCommand, RecoveryReport, ReleaseLeaseRequest, RenewLeaseRequest, ReviewDecisionRecord,
-    RunRecord, RunTransitionInput, SetProjectLoopStateRequest, TaskCancelOutcome, TaskListFilter,
-    TaskRecord, TaskReviewStateInput, TaskTransitionInput, UpdateRunInput, UpdateTaskInput,
-    WorkerCommandRecord, WorkerHeartbeatUpdate, WorkerRecord, WorkerStatus, normalize_json_value,
-    normalize_object_payload, unix_millis, validate_event_type,
+    RunRecord, RunRecoveryOutcome, RunTransitionInput, SetProjectLoopStateRequest,
+    TaskCancelOutcome, TaskListFilter, TaskRecord, TaskReviewStateInput, TaskTransitionInput,
+    UpdateRunInput, UpdateTaskInput, WorkerCommandRecord, WorkerHeartbeatUpdate, WorkerRecord,
+    WorkerRevocationOutcome, WorkerStatus, normalize_json_value, normalize_object_payload,
+    unix_millis, validate_event_type,
 };
 use crate::queue::rows::{
     COMMAND_COLUMNS, EVENT_COLUMNS, LOOP_COLUMNS, RUN_COLUMNS, TASK_COLUMNS, WORKER_COLUMNS,
@@ -46,10 +47,10 @@ use crate::queue::rows::{
 use crate::queue::tx::{
     LockedCommand, NewEvent, append_event_in_tx, cancel_command_in_tx, cancel_task_in_tx,
     create_task_in_tx, enqueue_merge_run_in_tx, enqueue_run_task_in_tx, ensure_project_loop_in_tx,
-    fetch_project_loop_in_tx, insert_review_decision_in_tx, load_task_in_tx, lock_command_in_tx,
-    lock_run_in_tx, lock_task_in_tx, record_audit_in_tx, set_project_loop_state_in_tx,
-    transition_run_in_tx, transition_task_in_tx, update_run_in_tx, update_task_in_tx,
-    update_task_review_state_in_tx,
+    fetch_project_loop_in_tx, insert_review_decision_in_tx, load_run_in_tx, load_task_in_tx,
+    lock_command_in_tx, lock_run_in_tx, lock_task_in_tx, record_audit_in_tx,
+    set_project_loop_state_in_tx, transition_run_in_tx, transition_task_in_tx, update_run_in_tx,
+    update_task_in_tx, update_task_review_state_in_tx,
 };
 
 /// Default lease TTL (2 minutes), aligned with worker protocol defaults.
@@ -1604,6 +1605,248 @@ impl QueueService {
     ) -> Result<Option<TaskRecord>, QueueError> {
         load_task_in_tx(tx, task_id).await
     }
+}
+
+/// Recovers one stuck active run inside the caller's transaction (P7-03 Ops action reuse of
+/// P2-01 lease/task/run rules).
+///
+/// - An active run with an unexpired command lease is refused with [`QueueError::Conflict`]
+///   (`active_lease`); force recovery is intentionally not provided in v1.
+/// - An active run whose command lease is expired is reconciled through the same internal
+///   expiry path as [`QueueService::recover_expired`]: the run fails with
+///   [`FailureReason::LeaseExpired`] (infrastructure class), the task's agent attempt is
+///   refunded and the infrastructure budget is spent through `AttemptBudget::apply_failure`, and
+///   a fresh `run_task` command is enqueued when the task returns to `Ready`.
+/// - An orphan active run with no claimed/running command row is failed through the core run
+///   state machine and reconciled with the same task/budget/enqueue rules.
+///
+/// The caller owns the transaction and must commit it together with audit/event rows.
+///
+/// # Errors
+///
+/// Returns [`QueueError::NotFound`] for an unknown run/task, [`QueueError::Conflict`] when the
+/// run is not active or holds an unexpired lease, or database/transition errors.
+#[allow(clippy::too_many_lines)]
+pub async fn recover_run_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    run_id: Uuid,
+    actor: QueueActor,
+    now: OffsetDateTime,
+) -> Result<RunRecoveryOutcome, QueueError> {
+    // Lock any active command before the run row so concurrent result submission
+    // (`complete_command`, which locks the command first) serializes without deadlocking.
+    let active_command_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM worker_commands \
+         WHERE run_id = $1 AND status IN ('claimed', 'running') \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_optional(tx.as_mut())
+    .await?;
+    let locked_command = match active_command_id {
+        Some(command_id) => match lock_command_in_tx(tx, command_id).await? {
+            Some(locked) if locked.record.status.is_active() => {
+                if locked.record.run_id != Some(run_id) {
+                    return Err(QueueError::Conflict("Run lease changed during recovery."));
+                }
+                Some(locked)
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    let run = lock_run_in_tx(tx, run_id)
+        .await?
+        .ok_or(QueueError::NotFound("run"))?;
+    if !matches!(run.status, RunStatus::Starting | RunStatus::Running) {
+        return Err(QueueError::Conflict("Run is not active."));
+    }
+    let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1")
+        .bind(run.task_id)
+        .fetch_optional(tx.as_mut())
+        .await?
+        .ok_or(QueueError::NotFound("task"))?;
+    let mut lease_was_expired = false;
+    let mut new_command_id = None;
+    let mut previous_worker_id = run.worker_id;
+    if let Some(locked) = locked_command {
+        let Some(expires_at) = locked.record.lease_expires_at else {
+            return Err(QueueError::Conflict("Run has an active lease."));
+        };
+        if expires_at > now {
+            return Err(QueueError::Conflict("Run has an active lease."));
+        }
+        lease_was_expired = true;
+        previous_worker_id = locked.record.worker_id.or(previous_worker_id);
+        let recovered = expire_command_in_tx(tx, &locked, FailureReason::LeaseExpired, actor, now)
+            .await?
+            .ok_or(QueueError::Conflict("Run lease changed during recovery."))?;
+        new_command_id = recovered.new_command_id;
+    } else {
+        let run_transition = RunTransitionInput {
+            run_id,
+            expected_status: Some(run.status),
+            expected_revision: Some(run.revision),
+            to: RunStatus::Failed,
+            failure_reason: Some(FailureReason::LeaseExpired),
+            failure_feedback: None,
+            failure_message: None,
+            actor,
+            now,
+        };
+        transition_run_in_tx(tx, &run_transition).await?;
+        if let Some(task) = lock_task_in_tx(tx, run.task_id).await? {
+            match task.status {
+                TaskStatus::Running => {
+                    let resolution = task
+                        .attempt_budget()
+                        .apply_failure(FailureReason::LeaseExpired, None);
+                    let transition_reason = if resolution.next_status == TaskStatus::Blocked {
+                        resolution
+                            .block_reason
+                            .map_or("infrastructure_exhausted", block_reason_code)
+                            .to_owned()
+                    } else {
+                        FailureReason::LeaseExpired.as_str().to_owned()
+                    };
+                    let task_transition = TaskTransitionInput {
+                        task_id: task.id,
+                        expected_status: Some(TaskStatus::Running),
+                        expected_revision: Some(task.revision),
+                        to: resolution.next_status,
+                        reason: Some(transition_reason),
+                        attempt_budget: Some(resolution.budget),
+                        actor,
+                        now,
+                    };
+                    let updated_task = transition_task_in_tx(tx, &task_transition).await?;
+                    if updated_task.status == TaskStatus::Ready {
+                        let enqueue = EnqueueRunTaskRequest {
+                            task_id: updated_task.id,
+                            idempotency_key: None,
+                            payload: json!({}),
+                            priority: Some(task.priority),
+                            actor,
+                            now,
+                        };
+                        let outcome = enqueue_run_task_in_tx(tx, &enqueue).await?;
+                        new_command_id = Some(outcome.command.id);
+                    }
+                }
+                TaskStatus::Ready => {
+                    let enqueue = EnqueueRunTaskRequest {
+                        task_id: task.id,
+                        idempotency_key: None,
+                        payload: json!({}),
+                        priority: Some(task.priority),
+                        actor,
+                        now,
+                    };
+                    let outcome = enqueue_run_task_in_tx(tx, &enqueue).await?;
+                    new_command_id = Some(outcome.command.id);
+                }
+                _ => {}
+            }
+        }
+        record_audit_in_tx(
+            tx,
+            actor,
+            "queue.run_recovered",
+            Some(project_id),
+            "run",
+            run_id,
+            json!({
+                "run_id": run_id,
+                "task_id": run.task_id,
+                "failure_reason": FailureReason::LeaseExpired.as_str(),
+                "new_command_id": new_command_id,
+                "lease_was_expired": false,
+            }),
+        )
+        .await?;
+    }
+    let updated_run = load_run_in_tx(tx, run_id)
+        .await?
+        .ok_or(QueueError::Internal("run reload"))?;
+    let task = load_task_in_tx(tx, run.task_id)
+        .await?
+        .ok_or(QueueError::NotFound("task"))?;
+    Ok(RunRecoveryOutcome {
+        run_id,
+        task_id: run.task_id,
+        project_id,
+        previous_run_status: run.status,
+        run_status: updated_run.status,
+        failure_reason: FailureReason::LeaseExpired,
+        task_status: task.status,
+        attempts_used: task.attempts_used,
+        infra_attempts: task.infra_attempts,
+        new_command_id,
+        lease_was_expired,
+        previous_worker_id,
+    })
+}
+
+/// Revokes a worker registration and its bound agent token(s) inside the caller's transaction.
+///
+/// Sets `revoked_at` and `status = 'offline'` on the worker on first revoke and revokes every
+/// still-active agent token bound to that worker so all worker routes are rejected immediately.
+/// Idempotent: replaying returns the existing revocation timestamp without duplicating token
+/// revocation or state changes. The caller owns the transaction and writes Ops audit/event rows.
+///
+/// # Errors
+///
+/// Returns [`QueueError::NotFound`] for an unknown worker or database errors.
+pub async fn revoke_worker_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    worker_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<WorkerRevocationOutcome, QueueError> {
+    let row = sqlx::query("SELECT revoked_at FROM workers WHERE id = $1 FOR UPDATE")
+        .bind(worker_id)
+        .fetch_optional(tx.as_mut())
+        .await?
+        .ok_or(QueueError::NotFound("worker"))?;
+    let existing_revoked_at: Option<OffsetDateTime> = row.try_get("revoked_at")?;
+    let previously_revoked = existing_revoked_at.is_some();
+    let revoked_at = existing_revoked_at.unwrap_or(now);
+    if !previously_revoked {
+        sqlx::query(
+            "UPDATE workers SET revoked_at = $2, status = 'offline', updated_at = $2 \
+             WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(worker_id)
+        .bind(now)
+        .execute(tx.as_mut())
+        .await?;
+    }
+    let token_rows = sqlx::query(
+        "UPDATE agent_tokens SET revoked_at = $2, updated_at = $2 \
+         WHERE worker_id = $1 AND revoked_at IS NULL RETURNING id",
+    )
+    .bind(worker_id)
+    .bind(now)
+    .fetch_all(tx.as_mut())
+    .await?;
+    let mut revoked_agent_token_ids = Vec::with_capacity(token_rows.len());
+    for token_row in &token_rows {
+        let token_id: Uuid = token_row.try_get("id")?;
+        revoked_agent_token_ids.push(token_id);
+    }
+    let active_leases: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands \
+         WHERE worker_id = $1 AND status IN ('claimed', 'running')",
+    )
+    .bind(worker_id)
+    .fetch_one(tx.as_mut())
+    .await?;
+    Ok(WorkerRevocationOutcome {
+        worker_id,
+        revoked_at,
+        previously_revoked,
+        revoked_agent_token_ids,
+        active_leases: u64::try_from(active_leases).unwrap_or(0),
+    })
 }
 
 fn lease_is_valid(

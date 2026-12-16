@@ -23,6 +23,7 @@
 mod handlers;
 mod http;
 mod payload;
+pub(crate) mod proof;
 
 use axum::Router;
 use axum::routing::post;
@@ -68,6 +69,7 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/worker/commands/{command_id}/result",
             post(handlers::command_result),
         )
+        .merge(proof::router())
         .layer(axum::middleware::from_fn(
             crate::auth::request_context_middleware,
         ))

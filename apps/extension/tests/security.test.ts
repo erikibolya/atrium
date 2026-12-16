@@ -63,11 +63,22 @@ test("extension source avoids HTML injection, eval, sync storage and console tok
     assert.equal(hostBundle.includes("chrome.storage"), false);
     assert.equal(hostBundle.includes("atrium.config"), false);
     assert.equal(hostBundle.includes("atrium.drafts"), false);
+    if (existsSync(path.join(distDir, "action-trace.js"))) {
+      const traceBundle = readFileSync(path.join(distDir, "action-trace.js"), "utf8");
+      assert.equal(traceBundle.includes("chrome.storage"), false);
+      assert.equal(traceBundle.includes("atrium.config"), false);
+      assert.equal(traceBundle.includes("atrium.drafts"), false);
+    }
+    if (existsSync(path.join(distDir, "offscreen.js"))) {
+      const offscreenBundle = readFileSync(path.join(distDir, "offscreen.js"), "utf8");
+      assert.equal(offscreenBundle.includes("atrium.config"), false);
+      assert.equal(offscreenBundle.includes("chrome.storage"), false);
+    }
   }
 });
 
 test("extension pages use strict static markup with no inline handlers or remote scripts", () => {
-  for (const page of ["src/sidepanel/sidepanel.html", "src/overlay/overlay.html"]) {
+  for (const page of ["src/sidepanel/sidepanel.html", "src/overlay/overlay.html", "src/offscreen/offscreen.html"]) {
     const html = readFileSync(path.join(extensionRoot, page), "utf8");
     assert.match(html, /<html lang="en"/);
     assert.equal(/<script\b(?![^>]*\bsrc=)[^>]*>/i.test(html), false, `${page} inline script`);
@@ -83,9 +94,15 @@ test("extension pages use strict static markup with no inline handlers or remote
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
   assert.deepEqual([...manifest.optional_host_permissions].sort(), ["http://*/*", "https://*/*"]);
+  // P5-04 privacy gating: tabCapture/offscreen stay optional (requested on explicit Record click);
+  // debugger is required because Chromium forbids optional debugger, and is gated by explicit
+  // trace consent, visible banner and immediate detach.
+  assert.deepEqual([...manifest.optional_permissions].sort(), ["offscreen", "tabCapture"]);
   assert.equal(manifest.permissions.includes("tabCapture"), false);
   assert.equal(manifest.permissions.includes("offscreen"), false);
-  assert.equal(manifest.permissions.includes("debugger"), false);
+  assert.equal(manifest.permissions.includes("debugger"), true);
+  assert.equal(manifest.optional_permissions.includes("debugger"), false);
+  assert.equal(manifest.permissions.includes("<all_urls>"), false);
   assert.equal(manifest.action.default_popup, undefined);
 });
 

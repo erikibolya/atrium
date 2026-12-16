@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use thiserror::Error;
@@ -34,11 +35,27 @@ pub const DEPLOY_DRAIN_TIMEOUT_MS_ENV: &str = "ATRIUM_DEPLOY_DRAIN_TIMEOUT_MS";
 pub const SUPERVISOR_BASE_PROJECT_SLOTS_ENV: &str = "ATRIUM_SUPERVISOR_BASE_PROJECT_SLOTS";
 /// Environment variable configuring the worker heartbeat staleness threshold in milliseconds.
 pub const WORKER_OFFLINE_AFTER_MS_ENV: &str = "ATRIUM_WORKER_OFFLINE_AFTER_MS";
+/// Environment variable overriding the built Atrium Ops static UI directory (`ATRIUM_OPS_UI_DIR`).
+pub const OPS_UI_DIR_ENV: &str = "ATRIUM_OPS_UI_DIR";
 
 /// Default bind address: loopback only unless configured otherwise.
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 /// Default tracing filter when `RUST_LOG` is not set.
 pub const DEFAULT_LOG_FILTER: &str = "atrium_server=info";
+
+/// Returns the default built Atrium Ops UI directory (`apps/ops/dist` in the repository).
+///
+/// The static directory is resolved at serve time; tests and deployments override it with
+/// [`OPS_UI_DIR_ENV`]. No directory path is ever exposed in Ops API responses or error bodies.
+#[must_use]
+pub fn default_ops_ui_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("apps")
+        .join("ops")
+        .join("dist")
+}
 /// Default supervisor tick interval in milliseconds (1 second).
 pub const DEFAULT_SUPERVISOR_TICK_INTERVAL_MS: u64 = 1_000;
 /// Default supervisor wake fallback poll interval in milliseconds (5 seconds).
@@ -66,6 +83,7 @@ pub struct ServerConfig {
     deploy_drain_timeout_ms: u32,
     supervisor_base_project_slots: Option<u32>,
     worker_offline_after_ms: u64,
+    ops_ui_dir: PathBuf,
 }
 
 impl ServerConfig {
@@ -153,6 +171,8 @@ impl ServerConfig {
             lookup_value(&lookup, WORKER_OFFLINE_AFTER_MS_ENV).as_deref(),
             DEFAULT_WORKER_OFFLINE_AFTER_MS,
         )?;
+        let ops_ui_dir =
+            lookup_value(&lookup, OPS_UI_DIR_ENV).map_or_else(default_ops_ui_dir, PathBuf::from);
 
         Ok(Self {
             database_url,
@@ -167,6 +187,7 @@ impl ServerConfig {
             deploy_drain_timeout_ms,
             supervisor_base_project_slots,
             worker_offline_after_ms,
+            ops_ui_dir,
         })
     }
 
@@ -250,6 +271,12 @@ impl ServerConfig {
         self.worker_offline_after_ms
     }
 
+    /// Configured directory holding the built Atrium Ops static UI (`apps/ops/dist` by default).
+    #[must_use]
+    pub fn ops_ui_dir(&self) -> &Path {
+        &self.ops_ui_dir
+    }
+
     /// Returns the database URL with any password redacted.
     #[must_use]
     pub fn redacted_database_url(&self) -> String {
@@ -282,6 +309,7 @@ impl fmt::Debug for ServerConfig {
                 &self.supervisor_base_project_slots,
             )
             .field("worker_offline_after_ms", &self.worker_offline_after_ms)
+            .field("ops_ui_dir", &self.ops_ui_dir)
             .finish()
     }
 }

@@ -1,0 +1,40 @@
+{
+  "format_version": 1,
+  "created_at": "2026-12-15T12:00:00.000Z",
+  "database": {
+    "table_counts": {
+      "accounts": 4,
+      "projects": 2,
+      "tasks": 7,
+      "runs": 9,
+      "workers": 1,
+      "artifacts": 3,
+      "audit_events": 21,
+      "events": 35
+    },
+    "total_artifacts": 3,
+    "active_artifacts": 2,
+    "soft_deleted_artifacts": 1,
+    "purged_artifacts": 0,
+    "total_metadata_bytes": 4096,
+    "metadata_digest": "0123456789abcdef0123456789abcdef",
+    "migration_version": 16
+  },
+  "dump": {
+    "file": "database.dump",
+    "sha256": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "size_bytes": 2048
+  },
+  "artifacts": [
+    {
+      "storage_key": "sha256/aa/bb/aabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sha256": "sha256:aabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "size_bytes": 1024
+    },
+    {
+      "storage_key": "sha256/dd/dd/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "sha256": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "size_bytes": 3072
+    }
+  ]
+}

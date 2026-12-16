@@ -226,6 +226,12 @@ export interface DesktopRuntime {
   mode: "tauri" | "test";
   native: NativeBridge;
   now?: () => Date;
+  /**
+   * Optional raw Tauri invoke for P5-05 capture commands (`capture_*`). Never used for
+   * credentials; capture uploads resolve the keyring credential inside Rust. Fakes/tests may
+   * inject a deterministic implementation; non-Tauri previews omit it (fail-closed fallback).
+   */
+  invoke?: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 }
 
 export const SETTINGS_EVENTS = {

@@ -16,3 +16,4 @@ export * from "./shell/toolbar";
 export * from "./shell/status-bar";
 export * from "./shell/split-pane";
 export * from "./shell/app-shell";
+export * from "./visual-proof";

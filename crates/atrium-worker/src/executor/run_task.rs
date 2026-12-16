@@ -2,6 +2,7 @@
 //! cleanup -> typed result.
 #![allow(clippy::too_many_arguments, clippy::result_large_err)]
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atrium_contracts::common::{Metadata, TokenUsage};
@@ -19,6 +20,7 @@ use serde_json::json;
 
 use crate::exec::{CommandSpec, OutputCaps, RunOptions};
 use crate::opencode::SessionStats;
+use crate::proof::{HttpProofRoundUploader, ProofRoundUploader};
 use crate::runtime::{CommandContext, CommandExecutionResult};
 use crate::worktree::{
     CleanupRequest, PrepareRequest, PreparedWorktree, WorktreeError, task_branch_name,
@@ -90,6 +92,7 @@ impl RunTaskResultBuilder {
 #[allow(clippy::too_many_lines)]
 pub(super) async fn execute(
     provider: &RuntimeProvider,
+    proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
     context: &CommandContext,
     payload: &RunTaskPayload,
 ) -> CommandExecutionResult {
@@ -1084,6 +1087,7 @@ pub(super) async fn execute(
                             acc,
                             agent_usage,
                             &prepared,
+                            proof_uploader.clone(),
                         )
                         .await
                     } else {
@@ -1354,7 +1358,10 @@ async fn finish_audit(
     };
     acc.summary = Some(redactor.text(&report.summary, 4000));
     acc.audit_report = Some(report);
-    finish_success(context, events, redactor, identity, acc, usage, prepared).await
+    finish_success(
+        context, events, redactor, identity, acc, usage, prepared, None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2060,7 +2067,40 @@ async fn finish_success(
     mut acc: RunTaskResultBuilder,
     usage: TokenUsage,
     prepared: &PreparedWorktree,
+    proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
 ) -> CommandExecutionResult {
+    if context.cancellation.is_cancelled() {
+        return cancelled_result(context);
+    }
+    let is_audit = matches!(
+        &context.command.payload,
+        atrium_contracts::worker::CommandPayload::RunTask(payload)
+            if payload.task.kind == WireTaskKind::Audit
+    );
+    if !is_audit
+        && let Err(failure) = upload_run_proof(
+            context,
+            events,
+            redactor,
+            &mut acc,
+            prepared,
+            proof_uploader,
+        )
+        .await
+    {
+        return finish_failure(
+            context,
+            events,
+            redactor,
+            identity,
+            acc,
+            failure,
+            Some(usage),
+            Some(prepared),
+            true,
+        )
+        .await;
+    }
     if context.cancellation.is_cancelled() {
         return cancelled_result(context);
     }
@@ -2122,6 +2162,128 @@ async fn finish_success(
     events.phase("completed").await;
     events.progress(1.0, "run completed").await;
     succeeded_result(result, Some(usage))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn upload_run_proof(
+    context: &CommandContext,
+    events: &ExecEvents,
+    redactor: &ExecRedactor,
+    acc: &mut RunTaskResultBuilder,
+    prepared: &PreparedWorktree,
+    proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
+) -> Result<(), ExecFailure> {
+    let collected = match crate::proof::collect_worktree_proof(&prepared.path) {
+        Ok(Some(collected)) => collected,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            events
+                .log(
+                    "error",
+                    format!("Proof artifact collection failed: {error}"),
+                )
+                .await;
+            let failure = ExecFailure::new(
+                FailureReason::ArtifactIoFailed,
+                "proof_upload_failed",
+                true,
+                format!("Proof artifact collection failed: {error}"),
+                redactor,
+            )
+            .with_diagnostic("stage", json!("proof_upload"), redactor);
+            return Err(failure);
+        }
+    };
+    if context.cancellation.is_cancelled() {
+        return Err(ExecFailure::new(
+            FailureReason::ArtifactIoFailed,
+            "proof_upload_failed",
+            true,
+            "Proof upload was cancelled because the command was cancelled.",
+            redactor,
+        )
+        .with_diagnostic("stage", json!("proof_upload"), redactor));
+    }
+    let request = match crate::proof::build_proof_upload_request(
+        context.command.as_ref(),
+        &collected,
+        Some(redactor.config()),
+    ) {
+        Ok(request) => request,
+        Err(error) => {
+            let failure = ExecFailure::new(
+                FailureReason::ArtifactIoFailed,
+                "proof_upload_failed",
+                error.retryable,
+                format!("Proof round upload failed: {}", error.message),
+                redactor,
+            )
+            .with_diagnostic("stage", json!("proof_upload"), redactor)
+            .with_diagnostic(
+                "proof_upload_category",
+                json!(error.kind.as_str()),
+                redactor,
+            );
+            return Err(failure);
+        }
+    };
+    let artifact_refs = crate::proof::proof_artifact_refs(&collected);
+    let artifact_count = request.artifacts.len();
+    let uploader: Arc<dyn ProofRoundUploader> = match proof_uploader {
+        Some(uploader) => uploader,
+        None => Arc::new(HttpProofRoundUploader::from_config(
+            context.services.config(),
+        )),
+    };
+    events.phase("proof_upload").await;
+    match uploader
+        .upload_proof_round(request, context.cancellation.clone())
+        .await
+    {
+        Ok(receipt) => {
+            events
+                .signal(
+                    "info",
+                    "proof.uploaded",
+                    json!({
+                        "round_id": receipt.round_id,
+                        "round_number": receipt.round_number,
+                        "artifact_count": artifact_count,
+                        "artifact_ids": receipt.artifact_ids,
+                    }),
+                )
+                .await;
+            acc.artifacts.extend(artifact_refs);
+            Ok(())
+        }
+        Err(error) => {
+            events
+                .signal(
+                    "error",
+                    "proof.upload_failed",
+                    json!({
+                        "category": error.kind.as_str(),
+                        "retryable": error.retryable,
+                        "message": redactor.text(&error.message, 500),
+                    }),
+                )
+                .await;
+            let failure = ExecFailure::new(
+                FailureReason::ArtifactIoFailed,
+                "proof_upload_failed",
+                error.retryable,
+                format!("Proof round upload failed: {}", error.message),
+                redactor,
+            )
+            .with_diagnostic("stage", json!("proof_upload"), redactor)
+            .with_diagnostic(
+                "proof_upload_category",
+                json!(error.kind.as_str()),
+                redactor,
+            );
+            Err(failure)
+        }
+    }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

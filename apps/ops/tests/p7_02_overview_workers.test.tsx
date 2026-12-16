@@ -1,0 +1,157 @@
+import { describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { OpsApp } from "../src/app/OpsApp";
+import {
+  createFakeApi,
+  createPreferencesCache,
+  fixtureOverview,
+  fixtureWorkerDetail,
+  networkError,
+} from "./fakes";
+
+function renderView(api: ReturnType<typeof createFakeApi>, initialView: Parameters<typeof OpsApp>[0]["initialView"]) {
+  return render(
+    <OpsApp
+      api={api}
+      initialView={initialView}
+      preferencesCache={createPreferencesCache()}
+    />,
+  );
+}
+
+describe("Ops overview and workers views", () => {
+  it("renders runtime, readiness, worker/queue/run/storage and alert summaries", async () => {
+    const api = createFakeApi();
+    renderView(api, "overview");
+    expect(await screen.findByTestId("ops-overview")).toBeInTheDocument();
+    const runtime = await screen.findByTestId("overview-runtime");
+    expect(within(runtime).getByText("atrium-server")).toBeInTheDocument();
+    expect(within(runtime).getByText("0.1.0")).toBeInTheDocument();
+    expect(within(runtime).getAllByText("abc1234").length).toBeGreaterThan(0);
+    expect(within(runtime).getByText("Enabled")).toBeInTheDocument();
+    expect(within(screen.getByTestId("overview-readiness")).getByText("Ready")).toBeInTheDocument();
+    expect(within(screen.getByTestId("overview-readiness")).getByText("4 ms")).toBeInTheDocument();
+    expect(within(screen.getByTestId("overview-workers")).getByText("2")).toBeInTheDocument();
+    expect(within(screen.getByTestId("overview-queue")).getByText("15 min")).toBeInTheDocument();
+    expect(within(screen.getByTestId("overview-runs")).getByText("Stuck")).toBeInTheDocument();
+    expect(within(screen.getByTestId("overview-storage")).getByText("1.4 MiB")).toBeInTheDocument();
+    const alerts = screen.getByTestId("overview-alerts");
+    expect(within(alerts).getAllByText("Critical").length).toBeGreaterThan(0);
+    expect(within(alerts).getByText("Normal 7 · Warning 1 · Critical 1")).toBeInTheDocument();
+    expect(screen.getByText(/Snapshot Dec 15, 2026, 12:35:00 PM UTC/)).toBeInTheDocument();
+    // No raw data leaks from fixture extra fields.
+    expect(document.body.innerHTML).not.toContain("TEST_PASSWORD");
+  });
+
+  it("shows loading then error with retry that recovers", async () => {
+    const user = userEvent.setup();
+    let resolveFirst: ((value: ReturnType<typeof fixtureOverview>) => void) | undefined;
+    const first = new Promise<ReturnType<typeof fixtureOverview>>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const getOverview = vi
+      .fn()
+      .mockReturnValueOnce(first)
+      .mockRejectedValueOnce(networkError())
+      .mockResolvedValueOnce(fixtureOverview());
+    const api = createFakeApi({ getOverview });
+    renderView(api, "overview");
+    expect(await screen.findByText("Loading overview…")).toBeInTheDocument();
+    resolveFirst?.(fixtureOverview());
+    expect(await screen.findByTestId("overview-runtime")).toBeInTheDocument();
+
+    const errorApi = createFakeApi({ getOverview });
+    // use a dedicated api for error/retry to avoid multiple calls from the first mount
+    getOverview.mockReset();
+    getOverview
+      .mockRejectedValueOnce(networkError())
+      .mockResolvedValueOnce(fixtureOverview());
+    render(
+      <OpsApp api={errorApi} initialView="overview" preferencesCache={createPreferencesCache()} />,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(/server is unreachable/i);
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(getOverview).toHaveBeenCalledTimes(2));
+  });
+
+  it("navigates via the activity rail and renders workers list, filters and detail", async () => {
+    const user = userEvent.setup();
+    const api = createFakeApi();
+    renderView(api, "overview");
+    await screen.findByTestId("ops-overview");
+    const rail = screen.getByRole("navigation", { name: "Ops sections" });
+    const workersButton = within(rail).getByRole("button", { name: "Workers & services" });
+    expect(within(rail).getByRole("button", { name: "Overview" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    workersButton.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByTestId("ops-workers")).toBeInTheDocument();
+    expect(workersButton).toHaveAttribute("aria-current", "page");
+    expect(await screen.findByText("wsl-worker-1")).toBeInTheDocument();
+    expect(screen.getByText("offline-worker")).toBeInTheDocument();
+    expect(screen.getAllByText("Idle").length).toBeGreaterThan(0);
+    expect(screen.getByText("Offline", { selector: "[data-slot='ops-state-badge'] span" })).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("Status filter"), "offline");
+    expect(screen.queryByText("wsl-worker-1")).not.toBeInTheDocument();
+    expect(screen.getByText("offline-worker")).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Status filter"), "all");
+    await user.type(screen.getByLabelText("Filter by name or commit"), "abc1234");
+    expect(screen.getByText("wsl-worker-1")).toBeInTheDocument();
+    expect(screen.queryByText("offline-worker")).not.toBeInTheDocument();
+    await user.clear(screen.getByLabelText("Filter by name or commit"));
+
+    await user.click(screen.getByRole("button", { name: "Inspect worker: wsl-worker-1" }));
+    expect(await screen.findByTestId("worker-detail")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(api.calls.some((call) => call.method === "getWorkerDetail")).toBe(true);
+    });
+    const detail = screen.getByTestId("worker-detail");
+    expect(within(detail).getByText("run_task")).toBeInTheDocument();
+    expect(within(detail).getByText("bubblewrap")).toBeInTheDocument();
+    expect(within(detail).getByText("playwright-web 0.1.0")).toBeInTheDocument();
+    expect(within(detail).getByText("node 22.11.0")).toBeInTheDocument();
+    expect(within(detail).getByText("P702 Project")).toBeInTheDocument();
+    expect(within(detail).getByText("fresh")).toBeInTheDocument();
+  });
+
+  it("injects P7-03 action slots only when a renderer is supplied and respects permissions", async () => {
+    const user = userEvent.setup();
+    const api = createFakeApi({
+      getWorkerDetail: vi.fn().mockResolvedValue(fixtureWorkerDetail()),
+    });
+    const { unmount } = render(
+      <OpsApp
+        api={api}
+        initialView="workers"
+        preferencesCache={createPreferencesCache()}
+        renderAction={({ target, canMutate }) => (
+          <button type="button">
+            Action for {target.kind} {target.id.slice(0, 4)} {canMutate ? "enabled" : "disabled"}
+          </button>
+        )}
+      />,
+    );
+    await screen.findByText("wsl-worker-1");
+    expect(screen.getAllByText(/Action for worker/).length).toBeGreaterThan(0);
+    await user.click(screen.getByRole("button", { name: "Inspect worker: wsl-worker-1" }));
+    const detail = await screen.findByTestId("worker-detail");
+    const slots = await within(detail).findAllByText(/Action for worker 0193 enabled/);
+    expect(slots.length).toBeGreaterThan(0);
+    expect(slots[0]!.closest("[data-slot='ops-action-slot']")).toHaveAttribute(
+      "data-can-mutate",
+      "true",
+    );
+    unmount();
+
+    const plain = createFakeApi();
+    const { container } = render(
+      <OpsApp api={plain} initialView="workers" preferencesCache={createPreferencesCache()} />,
+    );
+    await screen.findByText("wsl-worker-1");
+    expect(container.querySelector("[data-slot='ops-action-slot']")).toBeNull();
+  });
+});

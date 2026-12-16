@@ -1,0 +1,469 @@
+import * as React from "react";
+import { FolderGit2, PenTool, RefreshCw, ShieldAlert } from "lucide-react";
+import {
+  Badge,
+  Button,
+  Select,
+  ThemeProvider,
+  cn,
+  type CustomThemeInput,
+} from "@atrium/ui";
+import { isNetworkError, isRevokedError, localizedError } from "./errors";
+import { useStudioI18n, StudioI18nProvider } from "./i18n";
+import { deriveStudioPermissions, principalHasScope } from "./permissions";
+import { StudyDetail } from "./StudyDetail";
+import { StudyListView } from "./StudyListView";
+import type {
+  CreateDesignHandoffResponse,
+  StudioApi,
+  StudioLocale,
+  StudioProjectView,
+  StudioRuntimeContext,
+  StudioSessionView,
+  StudioThemeContext,
+  StudioVisualProofComponent,
+  StudioVisualProofContext,
+} from "./types";
+
+export interface StudioModuleProps {
+  /** Injectable design API adapter (fetch transport or test fake). */
+  api: StudioApi;
+  /** Fallback locale; runtime.locale wins when provided here and in props. */
+  locale?: StudioLocale;
+  initialProjectId?: string;
+  initialStudyId?: string;
+  /** Injected shell runtime context (preloaded session/projects, navigation, connection slot). */
+  runtime?: StudioRuntimeContext;
+  /** Injectable theme wrapper/controlled preference for the Studio subtree. */
+  theme?: StudioThemeContext;
+  /** Optional P5-06 VisualProofCompare component (from @atrium/ui) mounted in the Proof panel. */
+  visualProofCompare?: StudioVisualProofComponent;
+  /** Optional custom visual proof slot (node or render function). */
+  visualProofSlot?: React.ReactNode | ((ctx: StudioVisualProofContext) => React.ReactNode);
+  /** Optional render job polling interval in ms (0 disables; default 0). */
+  pollIntervalMs?: number;
+  onHandoffCreated?: (response: CreateDesignHandoffResponse) => void;
+  /** Notified when the active study snapshot changes (e.g. for shell realtime caches). */
+  onStudyUpdated?: (study: import("./types").DesignStudyDetailView) => void;
+  className?: string;
+}
+
+interface Notice {
+  key: "studio.studies.created";
+}
+
+function ThemeBoundary({
+  theme,
+  children,
+}: {
+  theme?: StudioThemeContext;
+  children: React.ReactNode;
+}) {
+  if (theme?.provider) {
+    const Provider = theme.provider;
+    return <Provider>{children}</Provider>;
+  }
+  if (theme?.preference) {
+    return (
+      <ThemeProvider
+        defaultTheme={theme.preference}
+        customThemes={theme.customThemes as readonly CustomThemeInput[] | undefined}
+      >
+        {children}
+      </ThemeProvider>
+    );
+  }
+  return <>{children}</>;
+}
+
+export function StudioModule(props: StudioModuleProps) {
+  const {
+    api,
+    initialProjectId,
+    initialStudyId,
+    runtime,
+    theme,
+    visualProofCompare,
+    visualProofSlot,
+    pollIntervalMs,
+    onHandoffCreated,
+    onStudyUpdated,
+    className,
+  } = props;
+  const locale = props.locale ?? runtime?.locale ?? "en";
+
+  return (
+    <ThemeBoundary theme={theme}>
+      <StudioI18nProvider locale={locale}>
+        <StudioShell
+          api={api}
+          locale={locale}
+          initialProjectId={initialProjectId}
+          initialStudyId={initialStudyId}
+          runtime={runtime}
+          visualProofCompare={visualProofCompare}
+          visualProofSlot={visualProofSlot}
+          pollIntervalMs={pollIntervalMs ?? 0}
+          onHandoffCreated={onHandoffCreated}
+          onStudyUpdated={onStudyUpdated}
+          className={className}
+        />
+      </StudioI18nProvider>
+    </ThemeBoundary>
+  );
+}
+
+function StudioShell({
+  api,
+  locale,
+  initialProjectId,
+  initialStudyId,
+  runtime,
+  visualProofCompare,
+  visualProofSlot,
+  pollIntervalMs,
+  onHandoffCreated,
+  onStudyUpdated,
+  className,
+}: {
+  api: StudioApi;
+  locale: StudioLocale;
+  initialProjectId?: string;
+  initialStudyId?: string;
+  runtime?: StudioRuntimeContext;
+  visualProofCompare?: StudioVisualProofComponent;
+  visualProofSlot?: React.ReactNode | ((ctx: StudioVisualProofContext) => React.ReactNode);
+  pollIntervalMs: number;
+  onHandoffCreated?: (response: CreateDesignHandoffResponse) => void;
+  onStudyUpdated?: StudioModuleProps["onStudyUpdated"];
+  className?: string;
+}) {
+  const i18n = useStudioI18n();
+  const { t } = i18n;
+  const injectedSession = runtime?.session;
+  const injectedProjects = runtime?.projects;
+
+  const [session, setSession] = React.useState<StudioSessionView | null | undefined>(
+    injectedSession !== undefined ? injectedSession : undefined,
+  );
+  const [projects, setProjects] = React.useState<StudioProjectView[] | undefined>(
+    injectedProjects,
+  );
+  const [loading, setLoading] = React.useState(
+    injectedSession === undefined || injectedProjects === undefined,
+  );
+  const [bootstrapError, setBootstrapError] = React.useState<unknown>(null);
+  const [reloadKey, setReloadKey] = React.useState(0);
+  const [selectedProjectId, setSelectedProjectId] = React.useState<string | undefined>(
+    initialProjectId,
+  );
+  const [selectedStudyId, setSelectedStudyId] = React.useState<string | undefined>(initialStudyId);
+  const [notice, setNotice] = React.useState<Notice | null>(null);
+
+  React.useEffect(() => {
+    resetForRuntime();
+    setBootstrapError(null);
+    let cancelled = false;
+
+    const load = async () => {
+      const needsSession = injectedSession === undefined;
+      const needsProjects = injectedProjects === undefined;
+      if (!needsSession && !needsProjects) {
+        setSession(injectedSession ?? null);
+        setProjects(injectedProjects ?? []);
+        setLoading(false);
+        return;
+      }
+      setLoading(true);
+      try {
+        let nextSession = injectedSession;
+        if (needsSession) {
+          nextSession = await api.getSession();
+          if (cancelled) return;
+          setSession(nextSession);
+        }
+        if (!nextSession) {
+          if (needsProjects) setProjects([]);
+          setLoading(false);
+          return;
+        }
+        if (nextSession.principal.kind === "agent_token") {
+          // Agent/worker tokens are denied all design routes; do not call project APIs.
+          if (needsProjects) setProjects([]);
+          setLoading(false);
+          return;
+        }
+        if (needsProjects) {
+          const nextProjects = await api.listProjects();
+          if (cancelled) return;
+          setProjects(nextProjects);
+        }
+        setLoading(false);
+      } catch (caught) {
+        if (cancelled) return;
+        setBootstrapError(caught);
+        setLoading(false);
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, injectedSession, injectedProjects, reloadKey]);
+
+  function resetForRuntime() {
+    setNotice(null);
+    if (injectedSession !== undefined) setSession(injectedSession);
+    else setSession(undefined);
+    if (injectedProjects !== undefined) setProjects(injectedProjects);
+    else setProjects(undefined);
+    setSelectedStudyId(initialStudyId);
+  }
+
+  const projectList = projects ?? [];
+
+  React.useEffect(() => {
+    setSelectedProjectId((previous) => {
+      const candidates = [previous, initialProjectId].filter((id): id is string => Boolean(id));
+      for (const candidate of candidates) {
+        if (projectList.some((project) => project.id === candidate)) return candidate;
+      }
+      const active = projectList.find((project) => project.status === "active");
+      return active?.id ?? projectList[0]?.id;
+    });
+  }, [projectList, initialProjectId]);
+
+  const selectedProject =
+    projectList.find((project) => project.id === selectedProjectId) ?? projectList[0];
+  const permissions = React.useMemo(
+    () => deriveStudioPermissions(session, selectedProject),
+    [session, selectedProject],
+  );
+
+  const openTask = React.useMemo(() => {
+    if (runtime?.openTask) {
+      return (taskId: string, projectId?: string) =>
+        runtime.openTask?.(taskId, projectId ?? selectedProject?.id);
+    }
+    if (runtime?.openModule) {
+      return (taskId: string, projectId?: string) =>
+        runtime.openModule?.("hub", { taskId, projectId: projectId ?? selectedProject?.id });
+    }
+    return undefined;
+  }, [runtime, selectedProject?.id]);
+
+  const bootstrapState = isRevokedError(bootstrapError)
+    ? "revoked"
+    : isNetworkError(bootstrapError)
+      ? "offline"
+      : "error";
+
+  return (
+    <div
+      data-studio-module="studio"
+      data-studio-locale={locale}
+      className={cn(
+        "flex min-h-0 min-w-0 flex-1 flex-col bg-window text-primary",
+        className,
+      )}
+    >
+      <header className="flex h-9 shrink-0 items-center gap-2 border-b border-subtle bg-toolbar px-2">
+        <span
+          data-slot="studio-brand-mark"
+          className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm bg-brand text-on-brand"
+        >
+          <PenTool className="size-3" aria-hidden="true" />
+        </span>
+        <h1 className="shrink-0 text-sm font-semibold text-primary">{t("studio.title")}</h1>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <FolderGit2 className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
+          <label htmlFor="studio-project-switcher" className="sr-only">
+            {t("studio.project.label")}
+          </label>
+          <Select
+            id="studio-project-switcher"
+            aria-label={t("studio.project.switchLabel")}
+            value={selectedProject?.id ?? ""}
+            onChange={(event) => {
+              setSelectedProjectId(event.target.value || undefined);
+              setSelectedStudyId(undefined);
+              setNotice(null);
+            }}
+            wrapperClassName="w-52"
+            disabled={projectList.length === 0}
+          >
+            {projectList.length === 0 ? (
+              <option value="">{t("studio.project.empty")}</option>
+            ) : null}
+            {projectList.map((project) => (
+              <option key={project.id} value={project.id}>
+                {project.status === "archived"
+                  ? `${project.name} · ${t("studio.project.archived")}`
+                  : project.name}
+              </option>
+            ))}
+          </Select>
+          {selectedProject?.status === "archived" ? (
+            <Badge variant="warning" data-project-archived="true">
+              {t("studio.project.archived")}
+            </Badge>
+          ) : null}
+        </div>
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {runtime?.connectionSlot ?? (
+            <span
+              data-connection="online"
+              title={t("studio.connection")}
+              className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-bg px-1.5 py-0.5 text-[10px] text-success"
+            >
+              <span aria-hidden="true" className="size-1.5 rounded-full bg-success" />
+              {t("studio.connection.online")}
+            </span>
+          )}
+        </div>
+      </header>
+
+      {notice ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-studio-notice={notice.key}
+          className="border-b border-success-border bg-success-bg px-3 py-1 text-[11px] text-success"
+        >
+          {t(notice.key)}
+        </div>
+      ) : null}
+      {selectedProject?.status === "archived" ? (
+        <div
+          role="status"
+          data-studio-readonly="true"
+          className="border-b border-warning-border bg-warning-bg px-3 py-1 text-[11px] text-warning"
+        >
+          {t("studio.project.readOnly")}
+        </div>
+      ) : null}
+
+      {loading ? (
+        <div
+          role="status"
+          data-studio-state="loading"
+          className="flex flex-1 items-center justify-center p-6 text-xs text-secondary"
+        >
+          {t("studio.loading")}
+        </div>
+      ) : bootstrapError ? (
+        <div className="flex flex-1 items-center justify-center p-4">
+          <div
+            role="alert"
+            data-studio-state={bootstrapState}
+            className="grid max-w-md gap-2 rounded-md border border-danger-border bg-panel p-4 text-sm"
+          >
+            <h2 className="text-base font-semibold text-primary">
+              {bootstrapState === "revoked"
+                ? t("studio.session.revokedTitle")
+                : bootstrapState === "offline"
+                  ? t("studio.session.offlineTitle")
+                  : t("common.error.generic")}
+            </h2>
+            <p className="text-xs text-secondary">
+              {bootstrapState === "revoked"
+                ? t("studio.session.revokedBody")
+                : bootstrapState === "offline"
+                  ? t("studio.session.offlineBody")
+                  : localizedError(i18n, bootstrapError)}
+            </p>
+            <div>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => setReloadKey((key) => key + 1)}
+                className="motion-reduce:transition-none"
+              >
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+                {t("common.retry")}
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : !session ? (
+        <div className="flex flex-1 items-center justify-center p-4">
+          <div
+            role="alert"
+            data-studio-state="revoked"
+            className="grid max-w-md gap-2 rounded-md border border-danger-border bg-panel p-4 text-sm"
+          >
+            <h2 className="text-base font-semibold text-primary">
+              {t("studio.session.revokedTitle")}
+            </h2>
+            <p className="text-xs text-secondary">{t("studio.session.revokedBody")}</p>
+          </div>
+        </div>
+      ) : session.principal.kind === "agent_token" ? (
+        <div className="flex flex-1 items-center justify-center p-4">
+          <div
+            role="alert"
+            data-studio-state="human-only"
+            className="grid max-w-md gap-2 rounded-md border border-warning-border bg-panel p-4 text-sm"
+          >
+            <h2 className="inline-flex items-center gap-2 text-base font-semibold text-primary">
+              <ShieldAlert className="size-4 text-warning" aria-hidden="true" />
+              {t("studio.session.humanOnlyTitle")}
+            </h2>
+            <p className="text-xs text-secondary">{t("studio.session.humanOnlyBody")}</p>
+          </div>
+        </div>
+      ) : projectList.length === 0 || !selectedProject ? (
+        <div
+          data-studio-state="empty"
+          className="m-3 grid gap-2 rounded-md border border-dashed border-default bg-panel p-4 text-sm text-secondary"
+        >
+          <p>{t("studio.project.empty")}</p>
+        </div>
+      ) : !permissions.designRead ? (
+        <div className="flex flex-1 items-center justify-center p-4">
+          <div
+            role="alert"
+            data-studio-state="forbidden"
+            className="grid max-w-md gap-2 rounded-md border border-danger-border bg-panel p-4 text-sm"
+          >
+            <h2 className="text-base font-semibold text-primary">
+              {t("common.error.forbidden")}
+            </h2>
+            <p className="text-xs text-secondary">
+              {session.principal.kind === "pat" && !principalHasScope(session, "design:read")
+                ? t("common.error.scope")
+                : t("studio.session.humanOnlyBody")}
+            </p>
+          </div>
+        </div>
+      ) : selectedStudyId ? (
+        <StudyDetail
+          key={`${selectedProject.id}:${selectedStudyId}`}
+          api={api}
+          project={selectedProject}
+          studyId={selectedStudyId}
+          permissions={permissions}
+          locale={locale}
+          onBack={() => setSelectedStudyId(undefined)}
+          {...(openTask ? { onOpenTask: openTask } : {})}
+          {...(visualProofCompare ? { visualProofCompare } : {})}
+          {...(visualProofSlot !== undefined ? { visualProofSlot } : {})}
+          pollIntervalMs={pollIntervalMs}
+          {...(onHandoffCreated ? { onHandoffCreated } : {})}
+          {...(onStudyUpdated ? { onStudyUpdated } : {})}
+        />
+      ) : (
+        <StudyListView
+          api={api}
+          project={selectedProject}
+          permissions={permissions}
+          onOpenStudy={(studyId) => {
+            setSelectedStudyId(studyId);
+          }}
+          onStudyCreated={() => setNotice({ key: "studio.studies.created" })}
+        />
+      )}
+    </div>
+  );
+}

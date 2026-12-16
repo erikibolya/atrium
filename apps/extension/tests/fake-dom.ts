@@ -170,6 +170,12 @@ export class FakeElement {
     }
   }
 
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name === "hidden") this.hidden = false;
+    if (name === "disabled") this.disabled = false;
+  }
+
   getAttribute(name: string): string | null {
     return this.attributes.has(name) ? (this.attributes.get(name) as string) : null;
   }
@@ -337,7 +343,7 @@ export class FakeDocument {
 
 /** Parse tag/id/attributes from an HTML page into the fake DOM (enough for sidepanel.ts). */
 export function parseHtmlIntoDocument(html: string, doc: FakeDocument): void {
-  const tagPattern = /<(input|select|textarea|button|span|p|div|section|h1|h2|h3|form|label|footer|main|header|option|details|a)\b([^>]*)>/gi;
+  const tagPattern = /<(input|select|textarea|button|span|p|div|section|h1|h2|h3|video|output|form|label|footer|main|header|option|details|a)\b([^>]*)>/gi;
   for (const match of html.matchAll(tagPattern)) {
     const tag = match[1]!;
     const attrs = match[2] ?? "";

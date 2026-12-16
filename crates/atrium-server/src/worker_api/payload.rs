@@ -189,6 +189,9 @@ async fn build_run_task_payload(
         .and_then(|feedback| feedback.previous_feedback.clone());
     let reviewer_head_commit = run.head_commit.clone();
     let reviewer_base_commit = run.base_commit.clone();
+    let caps = PromptCaps::default();
+    let visual_context =
+        crate::visual_proof::load_prompt_visual_context(state, task.id, &caps).await?;
 
     let agent_input = AgentPromptInput {
         project_name: project.name.clone(),
@@ -206,9 +209,8 @@ async fn build_run_task_payload(
         failure_reason: previous_failure.map(Into::into),
         knowledge: Vec::new(),
         evidence: Vec::new(),
-        visual_context: Vec::new(),
+        visual_context: visual_context.clone(),
     };
-    let caps = PromptCaps::default();
     let rendered_agent = render_agent_prompt(&agent_input, &caps);
 
     let reviewer_input = ReviewerPromptInput {
@@ -226,7 +228,7 @@ async fn build_run_task_payload(
         run_summary: None,
         knowledge: Vec::new(),
         evidence: Vec::new(),
-        visual_context: Vec::new(),
+        visual_context,
     };
     let rendered_reviewer = render_reviewer_prompt(&reviewer_input, &caps);
 

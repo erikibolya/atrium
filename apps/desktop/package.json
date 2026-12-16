@@ -22,6 +22,7 @@
     "tauri:build:debug": "tauri build --debug"
   },
   "dependencies": {
+    "@atrium/annotations": "file:../../packages/annotations",
     "@atrium/tokens": "file:../../packages/tokens",
     "@atrium/ui": "file:../../packages/ui",
     "@tanstack/react-query": "5.108.7",

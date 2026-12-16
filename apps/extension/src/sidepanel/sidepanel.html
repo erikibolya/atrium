@@ -28,6 +28,16 @@
     </header>
 
     <main class="panel-stack">
+      <section id="pairing-card" class="card" aria-labelledby="pairing-heading">
+        <div class="card-head">
+          <h2 id="pairing-heading" class="card-title" data-i18n="pair.heading">Connect from Atrium Desktop</h2>
+        </div>
+        <p class="hint" data-i18n="pair.intro">Create a one-time scoped token in Atrium Desktop: Capture → Connect extension. Then enter the server URL and token in Connection below.</p>
+        <div id="pairing-steps" class="pairing-steps" role="list" aria-label="Pairing instructions" data-i18n-aria-label="pair.aria"></div>
+        <p id="pairing-status" class="status" role="status" aria-live="polite"></p>
+        <p class="hint" data-i18n="pair.security">Host permission is requested only for the configured server origin. Tokens are never rendered back or logged after save.</p>
+      </section>
+
       <section class="card" aria-labelledby="connection-heading">
         <div class="card-head">
           <h2 id="connection-heading" class="card-title" data-i18n="conn.heading">Connection</h2>
@@ -87,6 +97,99 @@
         <button id="capture-button" class="button button--primary button--wide" type="button" data-i18n="capture.button">Screenshot current tab</button>
         <p class="hint" data-i18n="capture.hint">Freezes the visible tab in an in-page overlay. Notes stay in this panel; shapes are stored as normalized coordinates.</p>
         <p id="capture-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="record-card" class="card record-card" aria-labelledby="record-heading">
+        <div class="card-head">
+          <h2 id="record-heading" class="card-title" data-i18n="record.heading">Recording &amp; trace</h2>
+          <span id="record-state-badge" class="pill pill--neutral" data-i18n="record.state.idle">Idle</span>
+        </div>
+        <p class="hint" data-i18n="record.consentHint">Recording and trace capture start only when you click a button.</p>
+        <div id="record-indicator" class="record-indicator" role="status" aria-live="polite" hidden>
+          <span class="record-dot" aria-hidden="true"></span>
+          <span id="record-indicator-text"></span>
+        </div>
+        <label class="checkbox-field">
+          <input id="record-trace-consent" type="checkbox" />
+          <span data-i18n="record.traceConsent">Also capture a redacted action/network trace</span>
+        </label>
+        <p class="hint" data-i18n="record.traceOnlyHint">Trace capture records network metadata, console text and click/key timestamps only.</p>
+        <div class="button-row">
+          <button id="record-start" class="button button--primary" type="button" data-i18n="record.start">Record tab</button>
+          <button id="record-stop" class="button" type="button" data-i18n="record.stop" disabled>Stop</button>
+          <button id="record-cancel" class="button button--danger" type="button" data-i18n="record.cancel" disabled>Cancel</button>
+          <button id="trace-start" class="button" type="button" data-i18n="record.traceStart">Capture trace</button>
+        </div>
+        <p class="hint" data-i18n="record.limitsHint">Bounded capture: up to 120 s, 1920×1080, 30 fps and the 500 MiB server cap.</p>
+        <p id="record-debugger-banner" class="debugger-banner" role="status" aria-live="polite" hidden data-i18n="record.debuggerBanner">Debugger attached by Atrium Capture for trace capture.</p>
+        <p id="record-status" class="status" role="status" aria-live="polite"></p>
+
+        <p id="record-list-empty" class="empty-state" data-i18n="record.listEmpty">No recording or trace drafts yet.</p>
+        <div id="record-draft-list" class="draft-list" role="list" aria-label="Recording and trace drafts" data-i18n-aria-label="record.draftListLabel"></div>
+
+        <div id="record-detail" class="record-detail" hidden>
+          <div class="card-head">
+            <h3 id="record-detail-title" class="card-title"></h3>
+            <span id="record-detail-badge" class="pill pill--neutral">Local</span>
+          </div>
+          <p id="record-detail-meta" class="footnote"></p>
+          <p id="record-trace-summary" class="hint" hidden></p>
+
+          <video id="record-video" class="record-video" controls hidden></video>
+
+          <div id="record-timeline" class="timeline" hidden>
+            <div class="timeline-toolbar" role="toolbar" aria-label="Video timeline" data-i18n-aria-label="record.timelineLabel">
+              <button id="timeline-play" class="button button--compact" type="button" data-i18n="record.play">Play</button>
+              <button id="timeline-prev-frame" class="button button--compact" type="button" data-i18n="record.prevFrame">Previous frame</button>
+              <button id="timeline-next-frame" class="button button--compact" type="button" data-i18n="record.nextFrame">Next frame</button>
+              <span id="timeline-timecode" class="timeline-timecode">00:00.000</span>
+              <button id="timeline-zoom-in" class="button button--compact" type="button" data-i18n="record.zoomIn">Zoom in timeline</button>
+              <button id="timeline-zoom-out" class="button button--compact" type="button" data-i18n="record.zoomOut">Zoom out timeline</button>
+              <button id="timeline-zoom-reset" class="button button--compact" type="button" data-i18n="record.zoomReset">Reset timeline zoom</button>
+            </div>
+            <input id="timeline-scrub" class="timeline-scrub" type="range" min="0" max="1" step="1" value="0" aria-label="Timeline position" data-i18n-aria-label="record.timelineScrub" />
+            <div id="timeline-track" class="timeline-track" tabindex="0" role="slider" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0" aria-label="Timeline markers and ranges" data-i18n-aria-label="record.timelineTrack"></div>
+            <div class="timeline-range-row">
+              <label class="field">
+                <span class="field-label" data-i18n="record.rangeStart">Range start (ms)</span>
+                <input id="timeline-range-start" class="input" type="number" min="0" step="1" />
+              </label>
+              <label class="field">
+                <span class="field-label" data-i18n="record.rangeEnd">Range end (ms)</span>
+                <input id="timeline-range-end" class="input" type="number" min="0" step="1" />
+              </label>
+            </div>
+            <div class="button-row">
+              <button id="timeline-add-marker" class="button" type="button" data-i18n="record.addMarker">Add marker at playhead</button>
+              <button id="timeline-add-range" class="button" type="button" data-i18n="record.addRange">Add time range</button>
+              <button id="timeline-undo" class="button" type="button" data-i18n="record.undo" disabled>Undo annotation</button>
+              <button id="timeline-redo" class="button" type="button" data-i18n="record.redo" disabled>Redo annotation</button>
+            </div>
+            <p id="timeline-status" class="status" role="status" aria-live="polite"></p>
+          </div>
+
+          <div id="record-trace-preview" class="trace-preview" hidden>
+            <p class="field-label" data-i18n="record.tracePreviewHeading">Scrubbed trace preview</p>
+            <p id="record-trace-lines" class="context-line trace-lines"></p>
+            <p class="hint" data-i18n="record.traceScrubNote">Scrubbed offline.</p>
+          </div>
+
+          <div id="record-contact-sheet" class="contact-sheet" hidden>
+            <p id="record-contact-sheet-text" class="hint" data-i18n="record.contactSheetHint">Contact-sheet frames are generated by Atrium after upload.</p>
+          </div>
+
+          <div id="record-annotation-list" class="annotation-list"></div>
+          <p id="record-annotation-empty" class="empty-state" data-i18n="record.noAnnotations">No timeline annotations yet.</p>
+          <label class="field">
+            <span class="field-label" data-i18n="draft.summaryLabel">Summary for Atrium</span>
+            <textarea id="record-summary" class="input textarea" rows="3" maxlength="4000" placeholder="What should the agent look at?" data-i18n-placeholder="draft.summaryPlaceholder"></textarea>
+          </label>
+          <div class="button-row">
+            <button id="record-submit" class="button button--primary" type="button" data-i18n="record.send">Send to Atrium</button>
+            <button id="record-discard" class="button button--danger" type="button" data-i18n="record.discard">Discard recording</button>
+          </div>
+          <p id="record-detail-status" class="status" role="status" aria-live="polite"></p>
+        </div>
       </section>
 
       <section id="draft-card" class="card" aria-labelledby="draft-heading" hidden>

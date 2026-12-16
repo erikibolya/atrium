@@ -26,6 +26,8 @@
 
 #![allow(clippy::too_many_lines, clippy::semicolon_if_nothing_returned)]
 
+mod ops;
+
 use std::env;
 use std::fmt;
 use std::fmt::Write as _;
@@ -90,9 +92,25 @@ COMMANDS:
   artifact upload --run RUN_ID --file PATH [--kind KIND]
   artifact download ARTIFACT_ID --output PATH
 
+  ops backup create --backup-dir DIR --artifact-root DIR
+                  [--database-url-env VAR] [--pg-dump-tool PATH]
+                                               Create a verified backup manifest, pg_dump and
+                                               content-addressed artifact snapshot (secrets via env)
+  ops backup verify --backup-dir DIR [--database-url-env VAR]
+                                               Verify manifest, dump hash, artifact hashes/sizes
+                                               and optionally database counts/digest (exit 6 on
+                                               verification failure; 7 when tooling is blocked)
+  ops backup restore-drill --backup-dir DIR --admin-database-url-env VAR
+                  [--pg-restore-tool PATH]      Restore into a disposable PostgreSQL database and
+                                               temp artifact root, verify counts/hashes, then clean
+                                               up (never targets live DBs or host services)
+
 Secrets are read from environment variables, stdin or a token file, never argv. Passwords use
 --password-env VAR or --password-stdin. The prototype HTTP client supports http:// loopback/local
-servers only (terminate TLS in a reverse proxy for remote deployments).";
+servers only (terminate TLS in a reverse proxy for remote deployments).
+
+Exit codes: 0 success, 2 usage, 3 configuration/auth/IO, 4 API, 5 transport, 6 verification
+failed, 7 backup tooling blocked (pg_dump/pg_restore unavailable).";
 
 #[derive(Debug, Clone)]
 struct CliError {
@@ -1554,6 +1572,9 @@ fn run() -> Result<u8, CliError> {
     }
     let command = options.args[0].as_str();
     let args = &options.args[1..];
+    if command == "ops" {
+        return crate::ops::run_ops(args, options.json_output);
+    }
     if command == "bootstrap-owner" {
         let value = cmd_bootstrap_owner(args)?;
         print_output(&options, &value, |value| {

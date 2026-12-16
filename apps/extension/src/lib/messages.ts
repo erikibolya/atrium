@@ -31,6 +31,35 @@ export const MSG = {
   apiListTasks: "atrium.api.listTasks",
   apiCreateTaskFromCapture: "atrium.api.createTaskFromCapture",
   apiAttachCapture: "atrium.api.attachCapture",
+  /** P5-04 recording/video/trace control messages (explicit user click only) */
+  recordingStart: "atrium.recording.start",
+  recordingStop: "atrium.recording.stop",
+  recordingCancel: "atrium.recording.cancel",
+  recordingStatusGet: "atrium.recording.status",
+  recordingList: "atrium.recording.list",
+  recordingGet: "atrium.recording.get",
+  recordingSetActive: "atrium.recording.setActive",
+  recordingDelete: "atrium.recording.delete",
+  recordingSetAnnotations: "atrium.recording.setAnnotations",
+  recordingUpdateNote: "atrium.recording.updateNote",
+  recordingSetSummary: "atrium.recording.setSummary",
+  recordingSetDestination: "atrium.recording.setDestination",
+  apiSubmitRecording: "atrium.api.submitRecording",
+  traceStart: "atrium.trace.start",
+  traceStop: "atrium.trace.stop",
+  /** content/action-trace.ts -> background: sanitized action metadata (never keystrokes) */
+  traceAction: "atrium.trace.action",
+  /** background -> content/action-trace.ts: remove listeners for this tab */
+  traceStopInTab: "atrium.trace.stopInTab",
+  /** background <-> offscreen recording document */
+  offscreenRecordingStart: "atrium.offscreen.recording.start",
+  offscreenRecordingStop: "atrium.offscreen.recording.stop",
+  offscreenRecordingCancel: "atrium.offscreen.recording.cancel",
+  recordingChunk: "atrium.recording.chunk",
+  recordingWarningEvent: "atrium.recording.warning",
+  recordingCompleteEvent: "atrium.recording.complete",
+  recordingErrorEvent: "atrium.recording.error",
+  recordingStateEvent: "atrium.recording.stateEvent",
 } as const;
 
 export interface RuntimeMessage {

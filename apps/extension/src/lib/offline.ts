@@ -24,6 +24,17 @@ import {
   type DraftStore,
 } from "./drafts.ts";
 import { redactDraftForUpload, redactSecrets } from "./redaction.ts";
+import {
+  allRecordingItems,
+  loadRecordingStore,
+  persistRecordingStore,
+  redactRecordingItemForUpload,
+  upsertRecordingItem,
+  validateRecordingItem,
+  type RecordingDraft,
+  type RecordingDraftLike,
+  type TraceDraft,
+} from "./recording-drafts.ts";
 import { defaultLocalStorage, type StorageAreaLike } from "./storage.ts";
 
 export const QUEUE_STORAGE_KEY = "atrium.queue.v1";
@@ -424,6 +435,8 @@ export interface OfflineBundleFiles {
   "annotations.json": string;
   "review.md": string;
   "AI-PROMPT.md": string;
+  "recordings.json"?: string;
+  "traces.json"?: string;
 }
 
 export interface OfflineBundle {
@@ -432,6 +445,8 @@ export interface OfflineBundle {
   exported_at: string;
   generator: { app: string; version: string };
   drafts: CaptureDraft[];
+  recordings?: RecordingDraft[];
+  traces?: TraceDraft[];
   files: OfflineBundleFiles;
 }
 
@@ -456,9 +471,15 @@ function shapeDescription(annotation: Annotation): string {
   }
 }
 
-function annotationSummaryLines(draft: CaptureDraft): string[] {
-  if (draft.annotations.length === 0) return ["- No annotations."];
-  return draft.annotations.map((annotation, index) => {
+function annotationTimeSuffix(annotation: Annotation): string {
+  if (!annotation.time) return "";
+  if ("at_ms" in annotation.time) return ` @ ${annotation.time.at_ms}ms`;
+  return ` @ ${annotation.time.start_ms}-${annotation.time.end_ms}ms`;
+}
+
+function annotationSummaryLines(source: { annotations: readonly Annotation[] }): string[] {
+  if (source.annotations.length === 0) return ["- No annotations."];
+  return source.annotations.map((annotation, index) => {
     const shape = shapeDescription(annotation);
     const box =
       annotation.type === "pin"
@@ -469,12 +490,35 @@ function annotationSummaryLines(draft: CaptureDraft): string[] {
             ? `at (${annotation.points[0]?.x.toFixed(4) ?? "0"}, ${annotation.points[0]?.y.toFixed(4) ?? "0"})`
             : `x=${annotation.x.toFixed(4)} y=${annotation.y.toFixed(4)} w=${annotation.width.toFixed(4)} h=${annotation.height.toFixed(4)}`;
     const note = annotation.note ? `\n  Note: ${annotation.note}` : "";
-    return `- ${index + 1}. ${shape} ${box}, color ${annotation.style.color}${note}`;
+    return `- ${index + 1}. ${shape} ${box}${annotationTimeSuffix(annotation)}, color ${annotation.style.color}${note}`;
   });
 }
 
+function redactRecordingsForExport(
+  items: readonly RecordingDraftLike[],
+): { recordings: RecordingDraft[]; traces: TraceDraft[] } {
+  const recordings: RecordingDraft[] = [];
+  const traces: TraceDraft[] = [];
+  for (const item of items) {
+    try {
+      const redacted = redactRecordingItemForUpload(validateRecordingItem(item));
+      if (redacted.kind === "video") {
+        if (recordings.length < MAX_BUNDLE_DRAFTS) recordings.push(redacted);
+      } else if (traces.length < MAX_BUNDLE_DRAFTS) {
+        traces.push(redacted);
+      }
+    } catch {
+      throw new OfflineBundleError("A local recording/trace draft is invalid and cannot be exported.");
+    }
+  }
+  return { recordings, traces };
+}
+
 /** Deterministic human-review markdown (captured evidence only, redacted). */
-export function buildReviewMarkdown(drafts: readonly CaptureDraft[]): string {
+export function buildReviewMarkdown(
+  drafts: readonly CaptureDraft[],
+  recordings: readonly RecordingDraftLike[] = [],
+): string {
   const lines: string[] = ["# Atrium Capture review", ""];
   lines.push(`Drafts: ${drafts.length}`, "");
   for (const draft of drafts) {
@@ -493,6 +537,44 @@ export function buildReviewMarkdown(drafts: readonly CaptureDraft[]): string {
     lines.push(...annotationSummaryLines(safe));
     lines.push("");
   }
+  if (recordings.length > 0) {
+    const safeItems = redactRecordingsForExport(recordings);
+    lines.push("# Recordings and traces", "");
+    for (const recording of safeItems.recordings) {
+      lines.push(`## ${recording.page_title || "Untitled"} (video)`);
+      lines.push("");
+      lines.push(`- Draft: ${recording.draft_id}`);
+      lines.push(`- Created: ${recording.created_at}`);
+      lines.push(`- URL: ${recording.url || "(none)"}`);
+      lines.push(
+        `- Media: ${recording.media.width}x${recording.media.height} ${recording.media.mime}, ${recording.media.size_bytes} bytes, ${recording.media.duration_ms}ms, ${recording.media.fps} fps, ${recording.media.frame_count} frames`,
+      );
+      if (recording.media_omitted) lines.push("- Video binary omitted from offline export (size cap)");
+      if (recording.summary) lines.push("", "### Summary", "", recording.summary);
+      lines.push("", "### Annotations", "");
+      lines.push(...annotationSummaryLines(recording));
+      if (recording.trace) {
+        lines.push(
+          `- Attached trace: ${recording.trace.console.length} console, ${recording.trace.network.length} network, ${recording.trace.actions.length} actions (scrubbed)`,
+        );
+      }
+      lines.push("");
+    }
+    for (const trace of safeItems.traces) {
+      lines.push(`## ${trace.page_title || "Untitled"} (trace)`);
+      lines.push("");
+      lines.push(`- Draft: ${trace.draft_id}`);
+      lines.push(`- Created: ${trace.created_at}`);
+      lines.push(`- URL: ${trace.url || "(none)"}`);
+      lines.push(
+        `- Trace: ${trace.trace.console.length} console, ${trace.trace.network.length} network, ${trace.trace.actions.length} actions (headers/cookies/query tokens/keystrokes scrubbed)`,
+      );
+      if (trace.summary) lines.push("", "### Summary", "", trace.summary);
+      lines.push("", "### Annotations", "");
+      lines.push(...annotationSummaryLines(trace));
+      lines.push("");
+    }
+  }
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
@@ -500,7 +582,10 @@ export function buildReviewMarkdown(drafts: readonly CaptureDraft[]): string {
  * Deterministic AI prompt fallback. Captured content is wrapped in explicit delimiters and marked
  * as untrusted evidence (mirrors docs/SECURITY.md §4.6).
  */
-export function buildAiPromptMarkdown(drafts: readonly CaptureDraft[]): string {
+export function buildAiPromptMarkdown(
+  drafts: readonly CaptureDraft[],
+  recordings: readonly RecordingDraftLike[] = [],
+): string {
   const lines: string[] = [
     "# Atrium Capture offline prompt",
     "",
@@ -521,6 +606,42 @@ export function buildAiPromptMarkdown(drafts: readonly CaptureDraft[]): string {
     lines.push("<<<END_ATRIUM_VISUAL_EVIDENCE>>>");
     lines.push("");
   }
+  if (recordings.length > 0) {
+    const safeItems = redactRecordingsForExport(recordings);
+    for (const recording of safeItems.recordings) {
+      lines.push("<<<ATRIUM_VISUAL_EVIDENCE trust=\"untrusted\" source=\"extension\" kind=\"video\" >>>");
+      lines.push(`draft_id: ${recording.draft_id}`);
+      lines.push(`url: ${recording.url || "(none)"}`);
+      lines.push(`page_title: ${recording.page_title || "(untitled)"}`);
+      lines.push(
+        `media: ${recording.media.width}x${recording.media.height} ${recording.media.mime} duration_ms=${recording.media.duration_ms} fps=${recording.media.fps} frames=${recording.media.frame_count}`,
+      );
+      lines.push(`summary: ${recording.summary || "(none)"}`);
+      lines.push("annotations:");
+      lines.push(...annotationSummaryLines(recording));
+      if (recording.trace) {
+        lines.push(
+          `trace_counts: console=${recording.trace.console.length} network=${recording.trace.network.length} actions=${recording.trace.actions.length}`,
+        );
+      }
+      lines.push("<<<END_ATRIUM_VISUAL_EVIDENCE>>>");
+      lines.push("");
+    }
+    for (const trace of safeItems.traces) {
+      lines.push("<<<ATRIUM_VISUAL_EVIDENCE trust=\"untrusted\" source=\"extension\" kind=\"trace\" >>>");
+      lines.push(`draft_id: ${trace.draft_id}`);
+      lines.push(`url: ${trace.url || "(none)"}`);
+      lines.push(`page_title: ${trace.page_title || "(untitled)"}`);
+      lines.push(
+        `trace_counts: console=${trace.trace.console.length} network=${trace.trace.network.length} actions=${trace.trace.actions.length}`,
+      );
+      lines.push(`summary: ${trace.summary || "(none)"}`);
+      lines.push("annotations:");
+      lines.push(...annotationSummaryLines(trace));
+      lines.push("<<<END_ATRIUM_VISUAL_EVIDENCE>>>");
+      lines.push("");
+    }
+  }
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
@@ -539,6 +660,8 @@ export function buildAnnotationsJson(drafts: readonly CaptureDraft[]): string {
 export interface BuildBundleOptions {
   now?: Date | string | number;
   version?: string;
+  /** Video/trace drafts to include (redacted); loaded from storage by exportOfflineBundle. */
+  recordings?: readonly RecordingDraftLike[];
 }
 
 /**
@@ -556,18 +679,41 @@ export function buildOfflineBundle(
     redacted.push(result.value);
     if (redacted.length >= MAX_BUNDLE_DRAFTS) break;
   }
+  const exportItems = redactRecordingsForExport(options.recordings ?? []);
   const exportedAt = iso(options.now ?? new Date());
   const files: OfflineBundleFiles = {
     "annotations.json": buildAnnotationsJson(redacted),
-    "review.md": buildReviewMarkdown(redacted),
-    "AI-PROMPT.md": buildAiPromptMarkdown(redacted),
+    "review.md": buildReviewMarkdown(redacted, options.recordings ?? []),
+    "AI-PROMPT.md": buildAiPromptMarkdown(redacted, options.recordings ?? []),
   };
+  if (exportItems.recordings.length > 0) {
+    files["recordings.json"] = stableStringify(
+      {
+        schema_version: 1,
+        export_kind: "atrium.capture.recordings",
+        recordings: exportItems.recordings,
+      },
+      { pretty: true },
+    );
+  }
+  if (exportItems.traces.length > 0) {
+    files["traces.json"] = stableStringify(
+      {
+        schema_version: 1,
+        export_kind: "atrium.capture.traces",
+        traces: exportItems.traces,
+      },
+      { pretty: true },
+    );
+  }
   return {
     bundle_schema_version: OFFLINE_BUNDLE_VERSION,
     kind: OFFLINE_BUNDLE_KIND,
     exported_at: exportedAt,
     generator: { app: "Atrium Capture", version: options.version ?? "0.1.0" },
     drafts: redacted,
+    ...(exportItems.recordings.length > 0 ? { recordings: exportItems.recordings } : {}),
+    ...(exportItems.traces.length > 0 ? { traces: exportItems.traces } : {}),
     files,
   };
 }
@@ -587,6 +733,8 @@ const BUNDLE_KEYS = [
   "exported_at",
   "generator",
   "drafts",
+  "recordings",
+  "traces",
   "files",
 ] as const;
 
@@ -619,8 +767,20 @@ export function parseOfflineBundle(json: string): OfflineBundle {
     throw new OfflineBundleError("Offline bundle generator is invalid.");
   }
   if (!isRecord(raw.files)) throw new OfflineBundleError("Offline bundle files are missing.");
+  if (raw.recordings !== undefined && (!Array.isArray(raw.recordings) || raw.recordings.length > MAX_BUNDLE_DRAFTS)) {
+    throw new OfflineBundleError("Offline bundle recordings are invalid.");
+  }
+  if (raw.traces !== undefined && (!Array.isArray(raw.traces) || raw.traces.length > MAX_BUNDLE_DRAFTS)) {
+    throw new OfflineBundleError("Offline bundle traces are invalid.");
+  }
+  const rawRecordings = (raw.recordings as unknown[] | undefined) ?? [];
+  const rawTraces = (raw.traces as unknown[] | undefined) ?? [];
+  const expectedFiles = ["AI-PROMPT.md", "annotations.json", "review.md"];
+  if (rawRecordings.length > 0) expectedFiles.push("recordings.json");
+  if (rawTraces.length > 0) expectedFiles.push("traces.json");
+  expectedFiles.sort();
   const fileKeys = Object.keys(raw.files).sort();
-  if (JSON.stringify(fileKeys) !== JSON.stringify(["AI-PROMPT.md", "annotations.json", "review.md"])) {
+  if (JSON.stringify(fileKeys) !== JSON.stringify(expectedFiles)) {
     throw new OfflineBundleError("Offline bundle files are invalid.");
   }
   for (const key of fileKeys) {
@@ -647,17 +807,52 @@ export function parseOfflineBundle(json: string): OfflineBundle {
     // Defensively redact imported text too (a bundle could come from an untrusted file).
     drafts.push(redactDraftForUpload(result.value));
   }
+  const recordings: RecordingDraft[] = [];
+  const traces: TraceDraft[] = [];
+  for (const item of rawRecordings) {
+    let valid: RecordingDraftLike;
+    try {
+      valid = redactRecordingItemForUpload(validateRecordingItem(item));
+    } catch {
+      throw new OfflineBundleError("Offline bundle contains an invalid recording.");
+    }
+    if (valid.kind !== "video") {
+      throw new OfflineBundleError("Offline bundle recordings must be video drafts.");
+    }
+    if (seen.has(valid.draft_id)) throw new OfflineBundleError("Offline bundle has duplicate draft ids.");
+    seen.add(valid.draft_id);
+    recordings.push(valid);
+  }
+  for (const item of rawTraces) {
+    let valid: RecordingDraftLike;
+    try {
+      valid = redactRecordingItemForUpload(validateRecordingItem(item));
+    } catch {
+      throw new OfflineBundleError("Offline bundle contains an invalid trace.");
+    }
+    if (valid.kind !== "trace") {
+      throw new OfflineBundleError("Offline bundle traces must be trace drafts.");
+    }
+    if (seen.has(valid.draft_id)) throw new OfflineBundleError("Offline bundle has duplicate draft ids.");
+    seen.add(valid.draft_id);
+    traces.push(valid);
+  }
+  const files: OfflineBundleFiles = {
+    "annotations.json": raw.files["annotations.json"] as string,
+    "review.md": raw.files["review.md"] as string,
+    "AI-PROMPT.md": raw.files["AI-PROMPT.md"] as string,
+    ...(rawRecordings.length > 0 ? { "recordings.json": raw.files["recordings.json"] as string } : {}),
+    ...(rawTraces.length > 0 ? { "traces.json": raw.files["traces.json"] as string } : {}),
+  };
   return {
     bundle_schema_version: OFFLINE_BUNDLE_VERSION,
     kind: OFFLINE_BUNDLE_KIND,
     exported_at: raw.exported_at,
     generator: { app: "Atrium Capture", version: raw.generator.version },
     drafts,
-    files: {
-      "annotations.json": raw.files["annotations.json"] as string,
-      "review.md": raw.files["review.md"] as string,
-      "AI-PROMPT.md": raw.files["AI-PROMPT.md"] as string,
-    },
+    ...(recordings.length > 0 ? { recordings } : {}),
+    ...(traces.length > 0 ? { traces } : {}),
+    files,
   };
 }
 
@@ -681,7 +876,16 @@ export async function exportOfflineBundle(
   options: BuildBundleOptions & { drafts?: readonly CaptureDraft[] } = {},
 ): Promise<{ bundle: OfflineBundle; filename: string; json: string }> {
   const drafts = options.drafts ?? (await loadDraftStore(storage)).drafts;
-  const bundle = buildOfflineBundle(drafts, options);
+  let recordings = options.recordings;
+  if (recordings === undefined) {
+    try {
+      recordings = allRecordingItems(await loadRecordingStore(storage));
+    } catch {
+      recordings = [];
+    }
+  }
+  // Re-validate inputs: `buildOfflineBundle` redacts and bounds every item.
+  const bundle = buildOfflineBundle(drafts, { ...options, recordings });
   return {
     bundle,
     filename: offlineBundleFilename(options.now ?? new Date()),
@@ -692,11 +896,34 @@ export async function exportOfflineBundle(
 export async function importOfflineBundle(
   json: string,
   storage: StorageAreaLike = defaultLocalStorage(),
-): Promise<{ bundle: OfflineBundle; store: DraftStore; imported_count: number }> {
+): Promise<{
+  bundle: OfflineBundle;
+  store: DraftStore;
+  imported_count: number;
+  imported_recordings_count: number;
+}> {
   const bundle = parseOfflineBundle(json);
   const current = await loadDraftStore(storage);
   const next = mergeImportedDrafts(current, bundle.drafts);
   const store = await persistDraftStore(next, storage);
-  return { bundle, store, imported_count: bundle.drafts.length };
+  const importedItems = [...(bundle.recordings ?? []), ...(bundle.traces ?? [])];
+  if (importedItems.length > 0) {
+    let recordingStore = await loadRecordingStore(storage);
+    for (const item of importedItems) {
+      const clean = redactRecordingItemForUpload({
+        ...item,
+        upload_state: "local",
+      } as RecordingDraftLike);
+      const { last_error: _lastError, ...withoutError } = clean;
+      recordingStore = upsertRecordingItem(recordingStore, withoutError as RecordingDraftLike);
+    }
+    await persistRecordingStore(recordingStore, storage);
+  }
+  return {
+    bundle,
+    store,
+    imported_count: bundle.drafts.length,
+    imported_recordings_count: importedItems.length,
+  };
 }
 

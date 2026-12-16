@@ -1,0 +1,810 @@
+import * as React from "react";
+import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { PIN_RADIUS_FRACTION } from "@atrium/annotations";
+import {
+  CaptureModule,
+  annotationColorHex,
+  type CaptureProvider,
+  type CaptureRuntimeContext,
+  type DesktopCaptureDraft,
+} from "../src/modules/capture/index";
+import {
+  CAPTURE_ID,
+  DRAFT_ID,
+  DRAFT_ID_2,
+  FIXED_NOW,
+  PNG_DATA_URL,
+  PROJECT_ID,
+  ROUND_ID,
+  TASK_ID,
+  apiError,
+  createFakeApi,
+  createFakeProvider,
+  createFakeStorage,
+  defaultReceipt,
+  makeDraft,
+  makeRuntime,
+  mockRect,
+} from "./p5_05_fakes";
+
+function renderModule(
+  overrides: Partial<React.ComponentProps<typeof CaptureModule>> = {},
+) {
+  const provider = (overrides.provider as ReturnType<typeof createFakeProvider> | undefined) ?? createFakeProvider();
+  const api = (overrides.api as ReturnType<typeof createFakeApi> | undefined) ?? createFakeApi();
+  const storage = overrides.storage ?? createFakeStorage();
+  const runtime = overrides.runtime ?? makeRuntime();
+  const utils = render(
+    <CaptureModule
+      provider={provider}
+      api={api}
+      storage={storage}
+      runtime={runtime}
+      now={() => FIXED_NOW}
+      {...overrides}
+    />,
+  );
+  return { ...utils, provider, api, storage, runtime };
+}
+
+async function captureScreen(provider = createFakeProvider()) {
+  const api = createFakeApi();
+  const storage = createFakeStorage();
+  const runtime = makeRuntime();
+  const utils = renderModule({ provider, api, storage, runtime });
+  const sourceButton = await screen.findByRole("button", { name: /Display 1/ });
+  await waitFor(() => expect(sourceButton).toHaveAttribute("aria-pressed", "true"));
+  await userEvent.setup().click(screen.getByTestId("capture-capture-button"));
+  await screen.findByTestId("capture-editor");
+  return { ...utils, provider, api, storage, runtime };
+}
+
+function selectTool(name: RegExp) {
+  const button = screen.getByRole("button", { name });
+  fireEvent.click(button);
+  return button;
+}
+
+describe("P5-05 Capture window setup, status and provider states", () => {
+  it("renders unavailable capture/video fail-closed state, empty drafts, connection/auth status and slot", async () => {
+    const provider = createFakeProvider({
+      screenshots: false,
+      regions: false,
+      windows: false,
+      videoAvailable: false,
+    });
+    const runtime = makeRuntime({ connection: "offline", authStatus: "signed_out", profileName: "Work" });
+    renderModule({
+      provider,
+      runtime,
+      connectionSlot: <span data-testid="pairing-slot">Pairing owned by P6-05</span>,
+    });
+
+    expect(screen.getByRole("heading", { name: "Atrium Capture" })).toBeInTheDocument();
+    expect(await screen.findByTestId("capture-unavailable")).toHaveTextContent(
+      "Screen capture is unavailable on this build.",
+    );
+    expect(screen.getByTestId("capture-video-unavailable")).toHaveTextContent(
+      "Video recording is unavailable in this build.",
+    );
+    expect(screen.getByTestId("capture-capture-button")).toBeDisabled();
+    expect(screen.getByTestId("capture-offline-banner")).toHaveTextContent(
+      "You are offline. Captures stay in local drafts and upload after reconnecting.",
+    );
+    expect(screen.getByTestId("capture-auth-banner")).toHaveTextContent(
+      "Sign in to upload captures. Drafts and offline export still work.",
+    );
+    expect(screen.getByTestId("capture-drafts-empty")).toHaveTextContent(
+      "No local drafts. Capture something to get started.",
+    );
+    expect(screen.getByTestId("pairing-slot")).toHaveTextContent("Pairing owned by P6-05");
+    expect(screen.getByTestId("capture-status-connection")).toHaveTextContent("Offline");
+    expect(screen.getByTestId("capture-status-auth")).toHaveTextContent("Sign in required");
+    expect(screen.getByTestId("capture-drafts-panel")).toHaveClass("border-subtle");
+    expect(screen.getByTestId("capture-inspector")).toHaveClass("border-subtle");
+    expect(provider.calls.capabilities).toBe(1);
+    expect(provider.calls.listSources).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Export offline bundle" }));
+    expect(await screen.findByTestId("capture-notice")).toHaveTextContent("No drafts to export.");
+  });
+
+  it("shows loading, source error + retry and empty source states", async () => {
+    let rejectFirst = true;
+    let resolveCaps!: (value: Awaited<ReturnType<CaptureProvider["capabilities"]>>) => void;
+    const capsPromise = new Promise<Awaited<ReturnType<CaptureProvider["capabilities"]>>>(
+      (resolve) => {
+        resolveCaps = resolve;
+      },
+    );
+    const base = createFakeProvider();
+    const provider: CaptureProvider = {
+      capabilities: async () => capsPromise,
+      listSources: async () => {
+        if (rejectFirst) {
+          rejectFirst = false;
+          throw apiError(503, "network_error", { status: 503, retryable: true });
+        }
+        return [];
+      },
+      captureSnapshot: base.captureSnapshot,
+      startVideo: base.startVideo,
+      stopVideo: base.stopVideo,
+      cancelVideo: base.cancelVideo,
+    };
+    renderModule({ provider });
+    expect(screen.getByText("Loading capture sources…")).toBeInTheDocument();
+    await act(async () => {
+      resolveCaps({
+        screenshots: true,
+        regions: true,
+        windows: true,
+        video: {
+          available: false,
+          max_duration_ms: 120000,
+          max_width: 1920,
+          max_height: 1080,
+          max_fps: 30,
+          max_bytes: 500 * 1024 * 1024,
+        },
+        backend: "fake",
+        platform: "test",
+        unavailable_reason: null,
+      });
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Capture sources could not be loaded.",
+    );
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /Retry sources/ }));
+    expect(await screen.findByTestId("capture-sources-empty")).toHaveTextContent(
+      "No capture sources available.",
+    );
+    await user.click(screen.getByTestId("capture-capture-button"));
+    expect(await screen.findByTestId("capture-capture-error")).toHaveTextContent(
+      "Select a source first.",
+    );
+    // Online/authenticated status renders without offline banners.
+    expect(screen.queryByTestId("capture-offline-banner")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("capture-auth-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("capture-status-connection")).toHaveTextContent("Online");
+    expect(screen.getByTestId("capture-status-auth")).toHaveTextContent("Signed in");
+  });
+
+  it("maps capability errors and snapshot errors to localized alerts", async () => {
+    const capsErrorProvider = createFakeProvider({
+      capabilitiesError: apiError(503, "internal_error", { status: 503 }),
+    });
+    const view = renderModule({ provider: capsErrorProvider });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The server failed to process the capture. Try again later.",
+    );
+    view.unmount();
+
+    const snapshotErrorProvider = createFakeProvider({
+      snapshotError: apiError(0, "capture_backend_unavailable", { status: null, retryable: false }),
+    });
+    renderModule({ provider: snapshotErrorProvider });
+    const sourceButton = await screen.findByRole("button", { name: /Display 1/ });
+    await waitFor(() => expect(sourceButton).toHaveAttribute("aria-pressed", "true"));
+    fireEvent.click(screen.getByTestId("capture-capture-button"));
+    expect(await screen.findByTestId("capture-capture-error")).toHaveTextContent(
+      "Screen capture is unavailable on this build.",
+    );
+    expect(snapshotErrorProvider.calls.captureSnapshot).toHaveLength(1);
+  });
+});
+
+describe("P5-05 Capture flows: screen, window, region and video seam", () => {
+  it("captures a screen and window with the injectable provider", async () => {
+    const provider = createFakeProvider();
+    const { api } = renderModule({ provider });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    expect(screen.getByRole("button", { name: "Screen" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByTestId("capture-capture-button"));
+    await screen.findByTestId("capture-editor");
+    expect(provider.calls.captureSnapshot[0]).toEqual({ mode: "screen", source_id: "screen-1" });
+    const frozen = screen.getByTestId("capture-frozen-image");
+    expect(frozen).toHaveAttribute("src", PNG_DATA_URL);
+    expect(frozen).toHaveClass("pointer-events-none");
+    expect(screen.getByTestId("capture-editor")).toHaveTextContent("Annotate capture");
+    expect(screen.getByTestId("capture-editor")).toHaveClass("bg-canvas");
+
+    // New capture -> window mode -> select window source -> capture.
+    await user.click(screen.getByRole("button", { name: "New capture" }));
+    await screen.findByTestId("capture-setup");
+    await user.click(screen.getByRole("button", { name: "Window" }));
+    const windowSource = await screen.findByRole("button", { name: /Checkout — Browser/ });
+    expect(windowSource).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: "Capture window" }));
+    await screen.findByTestId("capture-editor");
+    expect(provider.calls.captureSnapshot[1]).toEqual({ mode: "window", source_id: "window-7" });
+    expect(frozen).toBeDefined();
+    expect(api.calls.upload).toHaveLength(0);
+  });
+
+  it("supports region selection with normalized pointer geometry and validation", async () => {
+    const provider = createFakeProvider();
+    renderModule({ provider });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    await user.click(screen.getByRole("button", { name: "Region" }));
+    const picker = await screen.findByTestId("capture-region-picker");
+    expect(screen.getByTestId("capture-region-preview")).toHaveAttribute("src", PNG_DATA_URL);
+
+    // Capture without a region -> inline validation error, no provider call.
+    await user.click(screen.getByRole("button", { name: "Capture region" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Drag a non-empty region first.");
+    expect(provider.calls.captureSnapshot).toHaveLength(0);
+
+    mockRect(picker, { left: 100, top: 50, width: 400, height: 200 });
+    fireEvent.pointerDown(picker, { clientX: 200, clientY: 100, button: 0, pointerId: 1 });
+    fireEvent.pointerMove(picker, { clientX: 400, clientY: 200, pointerId: 1 });
+    fireEvent.pointerUp(picker, { clientX: 400, clientY: 200, pointerId: 1 });
+    expect(await screen.findByTestId("capture-region-summary")).toHaveTextContent(
+      "Region 50% × 50%",
+    );
+    const selection = screen.getByTestId("capture-region-selection");
+    expect(selection).toHaveAttribute("data-region", "0.2500,0.2500,0.5000,0.5000");
+    expect(selection).toHaveStyle({ left: "25%", top: "25%", width: "50%", height: "50%" });
+    expect(selection).toHaveClass("border-brand");
+
+    // Clear resets; re-select with a drag; capture forwards normalized region.
+    fireEvent.pointerDown(picker, { clientX: 200, clientY: 100, button: 0, pointerId: 2 });
+    fireEvent.pointerUp(picker, { clientX: 400, clientY: 200, pointerId: 2 });
+    await user.click(screen.getByRole("button", { name: "Capture region" }));
+    await screen.findByTestId("capture-editor");
+    expect(provider.calls.captureSnapshot[0]).toEqual({
+      mode: "region",
+      source_id: "screen-1",
+      region: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+    });
+  });
+
+  it("requires explicit video consent, enforces caps display and supports stop/cancel seam", async () => {
+    const provider = createFakeProvider();
+    renderModule({ provider });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    expect(screen.getByText(/Up to 02:00, 1920×1080 at 30 fps, 500 MiB\./)).toBeInTheDocument();
+    const start = screen.getByTestId("capture-video-start");
+    expect(start).toBeDisabled();
+    await user.click(start);
+    expect(provider.calls.startVideo).toHaveLength(0);
+
+    await user.click(screen.getByRole("checkbox", { name: "I confirm I want to record the selected source." }));
+    expect(start).toBeEnabled();
+    await user.click(start);
+    await waitFor(() => expect(provider.calls.startVideo).toHaveLength(1));
+    expect(provider.calls.startVideo[0]).toEqual({
+      source_id: "screen-1",
+      consent: true,
+      max_duration_ms: 120000,
+    });
+    const indicator = await screen.findByTestId("capture-recording-indicator");
+    expect(indicator).toHaveClass("bg-danger");
+    expect(indicator).toHaveAttribute("aria-label", "Recording indicator");
+    expect(screen.getByTestId("capture-recording-status")).toHaveTextContent("Recording… 00:00");
+
+    await user.click(screen.getByRole("button", { name: "Cancel recording" }));
+    await waitFor(() => expect(provider.calls.cancelVideo).toBe(1));
+    expect(screen.queryByTestId("capture-recording-status")).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId("capture-video-start"));
+    await waitFor(() => expect(provider.calls.startVideo).toHaveLength(2));
+    await user.click(screen.getByRole("button", { name: "Stop recording" }));
+    await screen.findByTestId("capture-editor");
+    expect(provider.calls.stopVideo).toBe(1);
+    expect(screen.getByTestId("capture-notice")).toHaveTextContent("Recording finished.");
+    expect(screen.getByTestId("capture-editor")).toHaveTextContent("video/webm");
+  });
+});
+
+describe("P5-05 annotation editor UI, geometry, notes, keyboard and CS localization", () => {
+  it("draws normalized shapes with pointer events and renders schema geometry/SVG tokens", async () => {
+    await captureScreen();
+    const surface = screen.getByTestId("capture-surface");
+    mockRect(surface, { left: 0, top: 0, width: 1280, height: 720 });
+
+    const rectButton = selectTool(/^Rectangle/);
+    expect(rectButton).toHaveAttribute("aria-pressed", "true");
+    expect(rectButton).toHaveClass("border-brand", "bg-selected");
+    fireEvent.pointerDown(surface, { clientX: 128, clientY: 72, button: 0, pointerId: 1 });
+    fireEvent.pointerMove(surface, { clientX: 384, clientY: 288, pointerId: 1 });
+    fireEvent.pointerUp(surface, { clientX: 384, clientY: 288, pointerId: 1 });
+
+    const annotation = surface.querySelector('[data-annotation-type="rectangle"]');
+    expect(annotation).not.toBeNull();
+    expect(annotation).toHaveAttribute("data-selected", "true");
+    expect(Number(annotation?.getAttribute("x"))).toBeCloseTo(128);
+    expect(Number(annotation?.getAttribute("y"))).toBeCloseTo(72);
+    expect(Number(annotation?.getAttribute("width"))).toBeCloseTo(256);
+    expect(Number(annotation?.getAttribute("height"))).toBeCloseTo(216);
+    expect(annotation).toHaveAttribute("stroke", annotationColorHex("red"));
+    expect(annotation).toHaveClass("pointer-events-none");
+    expect(screen.getByTestId("capture-selection-box")).toHaveAttribute("stroke", "var(--atrium-focus-ring)");
+    expect(screen.getByTestId("capture-selection-label")).toHaveTextContent("Selected: Rectangle");
+
+    // Keyboard shortcuts switch tools: E ellipse, A arrow, F freehand, P pin.
+    fireEvent.keyDown(window, { key: "e" });
+    expect(screen.getByRole("button", { name: /^Ellipse/ })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.pointerDown(surface, { clientX: 640, clientY: 360, button: 0, pointerId: 2 });
+    fireEvent.pointerUp(surface, { clientX: 768, clientY: 432, pointerId: 2 });
+    const ellipse = surface.querySelector('[data-annotation-type="ellipse"]');
+    expect(ellipse).not.toBeNull();
+    expect(Number(ellipse?.getAttribute("cx"))).toBeCloseTo(704);
+    expect(Number(ellipse?.getAttribute("cy"))).toBeCloseTo(396);
+    expect(Number(ellipse?.getAttribute("rx"))).toBeCloseTo(64);
+    expect(Number(ellipse?.getAttribute("ry"))).toBeCloseTo(36);
+
+    fireEvent.keyDown(window, { key: "a" });
+    fireEvent.pointerDown(surface, { clientX: 64, clientY: 72, button: 0, pointerId: 3 });
+    fireEvent.pointerUp(surface, { clientX: 192, clientY: 144, pointerId: 3 });
+    const arrowGroup = surface.querySelector('[data-annotation-type="arrow"]');
+    expect(arrowGroup).not.toBeNull();
+    expect(arrowGroup?.querySelector("line")).not.toBeNull();
+    expect(arrowGroup?.querySelector("polygon")).not.toBeNull();
+
+    fireEvent.keyDown(window, { key: "f" });
+    fireEvent.pointerDown(surface, { clientX: 100, clientY: 100, button: 0, pointerId: 4 });
+    fireEvent.pointerMove(surface, { clientX: 160, clientY: 140, pointerId: 4 });
+    fireEvent.pointerMove(surface, { clientX: 220, clientY: 180, pointerId: 4 });
+    fireEvent.pointerUp(surface, { clientX: 220, clientY: 180, pointerId: 4 });
+    const freehand = surface.querySelector('[data-annotation-type="freehand"]');
+    expect(freehand).not.toBeNull();
+    expect(freehand?.getAttribute("points")?.split(" ").length).toBeGreaterThanOrEqual(2);
+
+    fireEvent.keyDown(window, { key: "p" });
+    fireEvent.pointerDown(surface, { clientX: 640, clientY: 360, button: 0, pointerId: 5 });
+    const pinGroup = surface.querySelector('[data-annotation-type="pin"]');
+    expect(pinGroup).not.toBeNull();
+    const circle = pinGroup?.querySelector("circle");
+    expect(Number(circle?.getAttribute("cx"))).toBeCloseTo(640);
+    expect(Number(circle?.getAttribute("cy"))).toBeCloseTo(360);
+    expect(Number(circle?.getAttribute("r"))).toBeCloseTo(PIN_RADIUS_FRACTION * 720);
+    expect(pinGroup?.querySelector("text")).toHaveTextContent("1");
+    expect(pinGroup?.querySelector("text")).toHaveAttribute("fill", "var(--atrium-on-brand)");
+    expect(screen.getByTestId("capture-inspector")).toHaveTextContent("Pin 1");
+
+    // Palette color switches style for new shapes (token classes, no raw hex).
+    const blueButton = screen.getByRole("button", { name: "Blue" });
+    expect(blueButton).toHaveClass("bg-annotation-blue");
+    fireEvent.click(blueButton);
+    fireEvent.pointerDown(surface, { clientX: 32, clientY: 36, button: 0, pointerId: 6 });
+    const pins = surface.querySelectorAll('[data-annotation-type="pin"]');
+    expect(pins).toHaveLength(2);
+    const secondPinCircle = pins[1]?.querySelector("circle");
+    expect(secondPinCircle).toHaveAttribute("fill", annotationColorHex("blue"));
+    expect(pins[1]?.querySelector("text")).toHaveTextContent("2");
+    expect(screen.getByTestId("capture-keyboard-hint")).toHaveTextContent("Shortcuts:");
+  });
+
+  it("supports notes plain text, selection/delete, undo/redo, zoom/pan and keyboard shortcuts", async () => {
+    const user = userEvent.setup();
+    await captureScreen();
+    const surface = screen.getByTestId("capture-surface");
+    mockRect(surface, { left: 0, top: 0, width: 1000, height: 500 });
+    expect(screen.getByTestId("capture-notes-empty")).toHaveTextContent(
+      "Annotations appear here with plain-text notes.",
+    );
+
+    selectTool(/^Rectangle/);
+    fireEvent.pointerDown(surface, { clientX: 100, clientY: 100, button: 0, pointerId: 1 });
+    fireEvent.pointerUp(surface, { clientX: 300, clientY: 200, pointerId: 1 });
+    const note = screen.getByLabelText("Note for Rectangle");
+    expect(note).toHaveAttribute("maxlength", "4000");
+    const payload = "Fix <img src=x onerror=alert(1)> & report";
+    fireEvent.change(note, { target: { value: payload } });
+    expect(note).toHaveValue(payload);
+    expect(screen.getByTestId("capture-inspector").querySelector("img")).toBeNull();
+    expect(document.querySelector("script")).toBeNull();
+
+    // Add a pin via toolbar, delete via keyboard after selecting its note row.
+    fireEvent.click(screen.getByRole("button", { name: /^Pin/ }));
+    fireEvent.pointerDown(surface, { clientX: 500, clientY: 250, button: 0, pointerId: 2 });
+    expect(screen.getByTestId("capture-selection-label")).toHaveTextContent("Selected: Pin 1");
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(screen.queryByText("Pin 1")).not.toBeInTheDocument();
+    expect(surface.querySelectorAll('[data-annotation-type="pin"]')).toHaveLength(0);
+    expect(screen.getByLabelText("Note for Rectangle")).toBeInTheDocument();
+
+    // Undo restores the pin, redo removes it; buttons reflect disabled state.
+    const undoButton = screen.getByRole("button", { name: "Undo" });
+    const redoButton = screen.getByRole("button", { name: "Redo" });
+    expect(redoButton).toBeDisabled();
+    await user.click(undoButton);
+    expect(surface.querySelectorAll('[data-annotation-type="pin"]')).toHaveLength(1);
+    expect(redoButton).toBeEnabled();
+    fireEvent.keyDown(window, { key: "y", ctrlKey: true });
+    expect(surface.querySelectorAll('[data-annotation-type="pin"]')).toHaveLength(0);
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(surface.querySelectorAll('[data-annotation-type="pin"]')).toHaveLength(1);
+
+    // Zoom controls update transform/geometry label; fit resets; pan works at zoom > 1.
+    const zoomLabel = screen.getByTestId("capture-zoom-label");
+    expect(zoomLabel).toHaveTextContent("Zoom 100%");
+    await user.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(zoomLabel).toHaveTextContent("Zoom 125%");
+    const transform = screen.getByTestId("capture-canvas-transform");
+    expect(transform).toHaveAttribute("data-zoom", "1.25");
+    expect(transform.style.transform).toContain("scale(1.25)");
+    fireEvent.keyDown(window, { key: "-" });
+    expect(zoomLabel).toHaveTextContent("Zoom 100%");
+    fireEvent.keyDown(window, { key: "+" });
+    expect(zoomLabel).toHaveTextContent("Zoom 125%");
+    fireEvent.click(screen.getByRole("button", { name: /^Select/ }));
+    fireEvent.pointerDown(surface, { clientX: 400, clientY: 300, button: 0, pointerId: 9 });
+    fireEvent.pointerMove(surface, { clientX: 440, clientY: 330, pointerId: 9 });
+    fireEvent.pointerUp(surface, { clientX: 440, clientY: 330, pointerId: 9 });
+    expect(transform).toHaveAttribute("data-pan-x", "40");
+    expect(transform).toHaveAttribute("data-pan-y", "30");
+    fireEvent.keyDown(window, { key: "0" });
+    expect(zoomLabel).toHaveTextContent("Zoom 100%");
+    expect(transform).toHaveAttribute("data-pan-x", "0");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("capture-selection-label")).toHaveTextContent("Nothing selected");
+
+    // Summary is plain text and persists on save.
+    const summary = screen.getByLabelText("Summary");
+    fireEvent.change(summary, { target: { value: "Checkout button overlaps footer" } });
+    expect(summary).toHaveValue("Checkout button overlaps footer");
+  });
+
+  it("renders Czech catalog strings and keeps focus-visible classes on controls", async () => {
+    renderModule({ locale: "cs" });
+    expect(await screen.findByRole("heading", { name: "Nový snímek" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Obrazovka" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Zachytit obrazovku" })).toHaveClass(
+      "focus-visible:ring-focus-ring",
+    );
+    expect(screen.getByText("Koncepty a fronta")).toBeInTheDocument();
+    expect(screen.getByTestId("capture-drafts-empty")).toHaveTextContent(
+      "Žádné lokální koncepty.",
+    );
+    expect(screen.getByTestId("capture-status-connection")).toHaveTextContent("Online");
+    expect(screen.getByTestId("capture-status-auth")).toHaveTextContent("Přihlášeno");
+    const sourceButton = await screen.findByRole("button", { name: /Display 1/ });
+    await waitFor(() => expect(sourceButton).toHaveAttribute("aria-pressed", "true"));
+    fireEvent.click(screen.getByRole("button", { name: "Zachytit obrazovku" }));
+    await screen.findByTestId("capture-editor");
+    expect(screen.getByText("Okomentovat snímek")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Obdélník/ })).toBeInTheDocument();
+    expect(screen.getByLabelText("Shrnutí")).toBeInTheDocument();
+    expect(screen.getByTestId("capture-keyboard-hint")).toHaveTextContent("Zkratky:");
+  });
+});
+
+describe("P5-05 drafts, offline queue, submit receipt and task actions UI", () => {
+  it("saves draft offline, queues it, uploads when online and shows receipt + task actions", async () => {
+    const provider = createFakeProvider();
+    const api = createFakeApi();
+    const storage = createFakeStorage();
+    const onOpenTask = vi.fn();
+    const onOpenHub = vi.fn();
+    let runtime: CaptureRuntimeContext = makeRuntime({
+      connection: "offline",
+      authStatus: "authenticated",
+    });
+    const view = renderModule({
+      provider,
+      api,
+      storage,
+      runtime,
+      onOpenTask,
+      onOpenHub,
+    });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    await user.click(screen.getByTestId("capture-capture-button"));
+    await screen.findByTestId("capture-editor");
+    selectTool(/^Rectangle/);
+    const surface = screen.getByTestId("capture-surface");
+    mockRect(surface, { left: 0, top: 0, width: 1280, height: 720 });
+    fireEvent.pointerDown(surface, { clientX: 128, clientY: 72, button: 0, pointerId: 1 });
+    fireEvent.pointerUp(surface, { clientX: 384, clientY: 288, pointerId: 1 });
+    fireEvent.change(screen.getByLabelText("Summary"), {
+      target: { value: "Footer overlap token=summarysecret" },
+    });
+
+    await user.click(screen.getByTestId("capture-save-draft"));
+    expect(await screen.findByTestId("capture-notice")).toHaveTextContent(
+      "Draft saved locally.",
+    );
+    const saved = storage.snapshot();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.summary).toContain("[REDACTED]");
+    expect(saved[0]!.upload_state).toBe("local");
+    expect(saved[0]!.annotations).toHaveLength(1);
+    expect(saved[0]!.project_id).toBe(PROJECT_ID);
+    const savedDraft = saved[0]!;
+    await waitFor(() =>
+      expect(screen.getByTestId("capture-drafts-panel")).toHaveTextContent("Local draft"),
+    );
+    expect(screen.getByTestId("capture-drafts-panel")).toHaveTextContent("Display 1");
+
+    // Submit while offline: queued locally, no API call, waiting-for-connection badge.
+    await user.click(screen.getByTestId("capture-submit"));
+    await waitFor(() =>
+      expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Waiting for connection"),
+    );
+    expect(api.calls.upload).toHaveLength(0);
+    expect(storage.snapshot()[0]!.upload_state).toBe("queued");
+    expect(screen.getByTestId("capture-offline-banner")).toBeInTheDocument();
+
+    // Reconnect: the queue flushes automatically with the same idempotency key.
+    runtime = makeRuntime({ connection: "online", authStatus: "authenticated" });
+    view.rerender(
+      <CaptureModule
+        provider={provider}
+        api={api}
+        storage={storage}
+        runtime={runtime}
+        now={() => FIXED_NOW}
+        onOpenTask={onOpenTask}
+        onOpenHub={onOpenHub}
+      />,
+    );
+    const receiptPanel = await screen.findByTestId("capture-receipt");
+    expect(api.calls.upload).toHaveLength(1);
+    const request = api.calls.upload[0]!;
+    expect(request.idempotency_key).toBe(savedDraft.idempotency_key);
+    expect(request.project_id).toBe(PROJECT_ID);
+    expect(request.metadata.source).toBe("desktop");
+    expect(request.metadata.summary).toContain("[REDACTED]");
+    expect(request.metadata.annotations).toHaveLength(1);
+    expect(request.media.base64).not.toBe("");
+    expect(receiptPanel).toHaveTextContent("Receipt");
+    expect(receiptPanel).toHaveTextContent(CAPTURE_ID);
+    expect(receiptPanel).toHaveTextContent(ROUND_ID);
+    expect(receiptPanel).toHaveTextContent("Round 1");
+    expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Uploaded");
+    expect(screen.getByTestId("capture-inspector")).toHaveTextContent(
+      "Submitted captures are immutable. Editing creates a new local draft.",
+    );
+    expect(storage.snapshot()[0]!.upload_state).toBe("uploaded");
+    expect(storage.snapshot()[0]!.receipt?.capture_id).toBe(CAPTURE_ID);
+
+    // Task create/attach actions with validation and receipts.
+    await user.click(screen.getByRole("button", { name: "Create visual task" }));
+    expect(await screen.findByTestId("capture-task-action-error")).toHaveTextContent(
+      "Enter a task title.",
+    );
+    await user.type(screen.getByLabelText("Task title"), "Fix overlapping button");
+    await user.click(screen.getByRole("button", { name: "Create visual task" }));
+    expect(await screen.findByTestId("capture-task-action-result")).toHaveTextContent("Task created");
+    expect(api.calls.createTask[0]).toMatchObject({
+      capture_id: CAPTURE_ID,
+      request: { title: "Fix overlapping button", kind: "visual_task" },
+    });
+    expect(api.calls.createTask[0]!.idempotency_key).toMatch(/^desktop-task:/);
+    expect(screen.getByTestId("capture-task-action-result")).toHaveTextContent(TASK_ID);
+    await user.click(screen.getByRole("button", { name: "Open task" }));
+    expect(onOpenTask).toHaveBeenCalledWith({ projectId: PROJECT_ID, taskId: TASK_ID });
+
+    await user.click(screen.getByRole("button", { name: "Attach capture" }));
+    expect(await screen.findByTestId("capture-task-action-error")).toHaveTextContent(
+      "Enter a task ID.",
+    );
+    await user.type(screen.getByLabelText("Task ID"), TASK_ID);
+    await user.click(screen.getByRole("button", { name: "Attach capture" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("capture-task-action-result")).toHaveTextContent("Capture attached"),
+    );
+    expect(api.calls.attach[0]).toMatchObject({
+      capture_id: CAPTURE_ID,
+      request: { task_id: TASK_ID, kind: "intake" },
+    });
+    expect(api.calls.attach[0]!.idempotency_key).toMatch(/^desktop-attach:/);
+
+    // Editing an uploaded draft forks a new local draft, preserving the receipt on the original.
+    fireEvent.change(screen.getByLabelText("Summary"), {
+      target: { value: "Follow-up edit" },
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("capture-notice")).toHaveTextContent(
+        "Editing created a new local draft.",
+      ),
+    );
+    expect(storage.snapshot()).toHaveLength(2);
+    const fork = storage.snapshot().find((draft) => draft.draft_id !== savedDraft.draft_id)!;
+    expect(fork.upload_state).toBe("local");
+    expect(fork.receipt).toBeNull();
+    expect(fork.summary).toBe("Follow-up edit");
+    const original = storage.snapshot().find((draft) => draft.draft_id === savedDraft.draft_id)!;
+    expect(original.upload_state).toBe("uploaded");
+    expect(original.receipt?.capture_id).toBe(CAPTURE_ID);
+    expect(screen.getByTestId("capture-drafts-panel")).toHaveTextContent("Uploaded");
+  });
+
+  it("shows typed upload errors, retry/cancel queue controls and restores/deletes drafts with confirmation", async () => {
+    const provider = createFakeProvider();
+    let attempts = 0;
+    const api = createFakeApi({
+      async upload() {
+        attempts += 1;
+        if (attempts === 1) {
+          throw apiError(413, "payload_too_large", { retryable: false });
+        }
+        return { receipt: defaultReceipt() };
+      },
+    });
+    const preloaded = [
+      makeDraft({
+        draft_id: DRAFT_ID,
+        page_title: "First draft",
+        summary: "First summary",
+        upload_state: "local",
+      }),
+      makeDraft({
+        draft_id: DRAFT_ID_2,
+        page_title: "Second draft",
+        summary: "Second summary",
+        upload_state: "local",
+      }),
+    ];
+    const storage = createFakeStorage(preloaded);
+    const runtime = makeRuntime();
+    renderModule({ provider, api, storage, runtime });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    await waitFor(() => expect(screen.getByTestId("capture-drafts-panel")).toHaveTextContent("First draft"));
+
+    // Restore the second draft and check its summary loads into the editor.
+    const secondItem = screen
+      .getByTestId("capture-drafts-panel")
+      .querySelector(`[data-draft-id="${DRAFT_ID_2}"]`) as HTMLElement;
+    await user.click(within(secondItem).getByRole("button", { name: /Restore: Second draft/ }));
+    await screen.findByTestId("capture-editor");
+    expect(screen.getByLabelText("Summary")).toHaveValue("Second summary");
+    expect(within(secondItem).getByText("Second draft")).toBeInTheDocument();
+
+    // Delete requires explicit confirmation with typed consequences.
+    await user.click(within(secondItem).getByRole("button", { name: /Delete draft: Second draft/ }));
+    expect(await screen.findByRole("heading", { name: "Delete this draft?" })).toBeInTheDocument();
+    expect(screen.getByText("Local media and annotations are removed.")).toBeInTheDocument();
+    expect(screen.getByText("Any queued upload for this draft is cancelled.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Delete draft" }));
+    await waitFor(() => expect(storage.snapshot().map((d) => d.draft_id)).toEqual([DRAFT_ID]));
+    expect(await screen.findByTestId("capture-setup")).toBeInTheDocument();
+
+    // Capture -> submit -> 413 typed error -> failed status -> retry succeeds.
+    await user.click(screen.getByTestId("capture-capture-button"));
+    await screen.findByTestId("capture-editor");
+    await user.click(screen.getByTestId("capture-submit"));
+    await waitFor(() =>
+      expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Upload failed"),
+    );
+    expect(screen.getByTestId("capture-status-error")).toHaveTextContent(
+      "The capture exceeds the server size limit.",
+    );
+    const failedItem = screen
+      .getByTestId("capture-drafts-panel")
+      .querySelector('[data-upload-state="failed"]') as HTMLElement;
+    expect(failedItem).not.toBeNull();
+    expect(within(failedItem).getByTestId("capture-draft-error")).toHaveTextContent(
+      "The capture exceeds the server size limit.",
+    );
+    await user.click(within(failedItem).getByRole("button", { name: /Retry upload:/ }));
+    await screen.findByTestId("capture-receipt");
+    expect(api.calls.upload).toHaveLength(2);
+    expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Uploaded");
+    expect(screen.getByTestId("capture-status-queue")).toHaveTextContent("0 queued · 0 failed");
+  });
+
+  it("shows authentication-waiting queue state, retry/cancel controls and project requirement", async () => {
+    const provider = createFakeProvider();
+    const api = createFakeApi();
+    const runtime = makeRuntime({ authStatus: "signed_out", connection: "online" });
+    const queued = makeDraft({
+      draft_id: DRAFT_ID,
+      upload_state: "queued",
+      page_title: "Queued capture",
+    });
+    const storage = createFakeStorage([queued]);
+    const first = renderModule({
+      provider,
+      api,
+      storage,
+      runtime,
+      autoFlush: false,
+    });
+    await screen.findByRole("button", { name: /Display 1/ });
+    await waitFor(() =>
+      expect(screen.getByTestId("capture-drafts-panel")).toHaveTextContent("Queued capture"),
+    );
+    expect(screen.getByTestId("capture-drafts-panel")).toHaveTextContent("Waiting for sign-in");
+    expect(screen.getByTestId("capture-auth-banner")).toHaveTextContent(
+      "Sign in to upload captures.",
+    );
+    expect(screen.getByTestId("capture-header-queue")).toHaveTextContent("1 queued · 0 failed");
+    const item = screen
+      .getByTestId("capture-drafts-panel")
+      .querySelector(`[data-draft-id="${DRAFT_ID}"]`) as HTMLElement;
+    await userEvent.setup().click(within(item).getByRole("button", { name: /Cancel queued upload/ }));
+    await waitFor(() => expect(storage.snapshot()[0]!.upload_state).toBe("local"));
+    expect(api.calls.upload).toHaveLength(0);
+    first.unmount();
+
+    // Project missing: submission shows a localized error without queueing.
+    const emptyProjects = renderModule({
+      provider: createFakeProvider(),
+      runtime: makeRuntime({ projects: [], activeProjectId: null }),
+      storage: createFakeStorage(),
+    });
+    const emptySource = await screen.findByRole("button", { name: /Display 1/ });
+    await waitFor(() => expect(emptySource).toHaveAttribute("aria-pressed", "true"));
+    await userEvent.setup().click(screen.getByTestId("capture-capture-button"));
+    await screen.findByTestId("capture-editor");
+    await userEvent.setup().click(screen.getByTestId("capture-submit"));
+    expect(await screen.findByTestId("capture-submit-error")).toHaveTextContent(
+      "Select a project before uploading.",
+    );
+    expect(emptyProjects.api.calls.upload).toHaveLength(0);
+  });
+
+  it("exports and imports redacted offline bundles through the dialog without native file dialogs", async () => {
+    const provider = createFakeProvider();
+    const api = createFakeApi();
+    const runtime = makeRuntime();
+    const draft = makeDraft({
+      draft_id: DRAFT_ID,
+      page_title: "Checkout token=topsecret",
+      summary: "Bearer supersecretvalue and atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz",
+      upload_state: "local",
+    });
+    const storage = createFakeStorage([draft]);
+    const downloadBundle = vi.fn();
+    renderModule({ provider, api, runtime, storage, downloadBundle });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    await waitFor(() =>
+      expect(screen.getByTestId("capture-drafts-panel")).toHaveTextContent("Checkout"),
+    );
+    await user.click(screen.getByRole("button", { name: "Export offline bundle" }));
+    expect(await screen.findByRole("heading", { name: "Export offline bundle" })).toBeInTheDocument();
+    const bundleArea = screen.getByLabelText("Bundle JSON");
+    const bundleJson = (bundleArea as HTMLTextAreaElement).value;
+    expect(bundleJson).toContain("atrium.capture.desktop-offline");
+    expect(bundleJson).toContain("[REDACTED]");
+    expect(bundleJson).not.toContain("topsecret");
+    expect(bundleJson).not.toContain("supersecretvalue");
+    expect(bundleJson).not.toContain("atr_pat_TEST_");
+    expect(bundleJson).not.toContain("idempotency_key");
+    expect(bundleJson).not.toContain("os_keyring");
+    expect(bundleJson).not.toContain("profile-1");
+    await user.click(screen.getByRole("button", { name: "Download JSON" }));
+    expect(downloadBundle).toHaveBeenCalledWith(
+      expect.stringMatching(/^atrium-capture-desktop-offline-.*\.json$/),
+      bundleJson,
+    );
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    // Import invalid JSON shows typed error.
+    await user.click(screen.getByRole("button", { name: "Import offline bundle" }));
+    expect(await screen.findByRole("heading", { name: "Import offline bundle" })).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("capture-offline-import-json"), {
+      target: { value: "{" },
+    });
+    await user.click(screen.getByRole("button", { name: "Import bundle" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The offline bundle is invalid.");
+
+    // Import a valid bundle exported from another store.
+    const tampered = JSON.parse(bundleJson) as { drafts: Array<{ summary: string }> };
+    tampered.drafts[0]!.summary = "Imported token=importsecret";
+    fireEvent.change(screen.getByTestId("capture-offline-import-json"), {
+      target: { value: JSON.stringify(tampered) },
+    });
+    await user.click(screen.getByRole("button", { name: "Import bundle" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("capture-notice")).toHaveTextContent("Imported 1 draft(s)."),
+    );
+    const imported = storage.snapshot()[0]!;
+    expect(imported.upload_state).toBe("local");
+    expect(imported.summary).not.toContain("importsecret");
+    expect(imported.summary).toContain("[REDACTED]");
+    expect(JSON.stringify(storage.snapshot())).not.toContain("atr_pat_TEST_");
+  });
+});

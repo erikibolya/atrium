@@ -4,7 +4,9 @@
 
 use std::process::ExitCode;
 
-use atrium_renderer::registry::static_html_package;
+use atrium_renderer::registry::{
+    blazor_static_package, playwright_web_package, static_html_package,
+};
 use atrium_renderer::sandbox::{SandboxConfig, probe_sandbox_capabilities, sandbox_mode_caveat};
 
 const HELP: &str = "\
@@ -26,8 +28,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--adapters") => {
-            let package = static_html_package();
-            match serde_json::to_string_pretty(&package) {
+            let packages = [
+                static_html_package(),
+                playwright_web_package(),
+                blazor_static_package(),
+            ];
+            match serde_json::to_string_pretty(&packages) {
                 Ok(json) => {
                     println!("{json}");
                     ExitCode::SUCCESS

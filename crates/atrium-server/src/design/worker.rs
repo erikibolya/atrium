@@ -425,6 +425,22 @@ pub(crate) async fn recover_expired_design_render_jobs(
                 "artifacts": [],
             });
             let stored = normalize_json_value(&stored, MAX_RESULT_BYTES)?;
+            if let Some(rebuild) =
+                crate::preview::rebuild::lock_preview_rebuild_for_design_job(&mut tx, job.id)
+                    .await?
+            {
+                crate::preview::rebuild::recover_expired_rebuild_in_tx(
+                    &mut tx,
+                    command_id,
+                    &job,
+                    &rebuild,
+                    stored,
+                    row.worker_id,
+                    now,
+                )
+                .await?;
+                continue;
+            }
             sqlx::query(
                 "UPDATE worker_commands SET status = 'failed', result = $1, finished_at = $2, \
                  updated_at = $2, lease_token_hash = NULL \
@@ -1027,6 +1043,21 @@ pub(crate) async fn complete_design_render_command(
     let Some(study) = lock_study(&mut tx, job.study_id).await? else {
         return Err(QueueError::Conflict("Render study is missing."));
     };
+    if let Some(rebuild) =
+        crate::preview::rebuild::lock_preview_rebuild_for_design_job(&mut tx, job.id).await?
+    {
+        let outcome = crate::preview::rebuild::complete_rebuild_command_in_tx(
+            &mut tx,
+            request,
+            stored_result,
+            &job,
+            &rebuild,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(outcome);
+    }
 
     if matches!(
         request.status,
@@ -1464,7 +1495,7 @@ pub(crate) async fn complete_design_render_command(
     Ok(outcome)
 }
 
-async fn finish_completion(
+pub(crate) async fn finish_completion(
     tx: &mut Transaction<'_, Postgres>,
     request: &CompleteCommandRequest,
     stored_result: Value,

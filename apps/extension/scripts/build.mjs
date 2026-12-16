@@ -39,6 +39,7 @@ const sources = {
   html: [
     ["src/sidepanel/sidepanel.html", "sidepanel.html"],
     ["src/overlay/overlay.html", "overlay.html"],
+    ["src/offscreen/offscreen.html", "offscreen.html"],
   ],
   css: [
     ["src/sidepanel/sidepanel.css", "sidepanel.css"],
@@ -50,7 +51,9 @@ const entries = [
   { in: "src/background.ts", out: "background.js", format: "esm" },
   { in: "src/sidepanel/sidepanel.ts", out: "sidepanel.js", format: "esm" },
   { in: "src/overlay/overlay.ts", out: "overlay.js", format: "esm" },
+  { in: "src/offscreen/offscreen.ts", out: "offscreen.js", format: "esm" },
   { in: "src/content/overlay-host.ts", out: "overlay-host.js", format: "iife" },
+  { in: "src/content/action-trace.ts", out: "action-trace.js", format: "iife" },
   { in: "src/theme-init.ts", out: "theme-init.js", format: "iife" },
 ];
 
@@ -99,8 +102,18 @@ writeFileSync(path.join(distDir, "manifest.json"), `${JSON.stringify(manifest, n
 
 // ---------------------------------------------------------------- validation
 
-const EXPECTED_PERMISSIONS = ["activeTab", "tabs", "storage", "sidePanel", "scripting"];
-const FORBIDDEN_PERMISSIONS = ["tabCapture", "offscreen", "debugger", "<all_urls>"];
+const EXPECTED_PERMISSIONS = ["activeTab", "tabs", "storage", "sidePanel", "scripting", "debugger"];
+const EXPECTED_OPTIONAL_PERMISSIONS = ["tabCapture", "offscreen"];
+const FORBIDDEN_PERMISSIONS = [
+  "<all_urls>",
+  "desktopCapture",
+  "webRequest",
+  "webRequestBlocking",
+  "cookies",
+  "history",
+  "nativeMessaging",
+  "management",
+];
 
 function validateManifest(m) {
   if (m.manifest_version !== 3) fail("manifest_version must be 3");
@@ -111,10 +124,24 @@ function validateManifest(m) {
   }
   for (const forbidden of FORBIDDEN_PERMISSIONS) {
     if ((m.permissions ?? []).includes(forbidden)) fail(`forbidden permission: ${forbidden}`);
+    if ((m.optional_permissions ?? []).includes(forbidden)) fail(`forbidden optional permission: ${forbidden}`);
   }
   const permissions = [...(m.permissions ?? [])].sort();
   if (JSON.stringify(permissions) !== JSON.stringify([...EXPECTED_PERMISSIONS].sort())) {
     fail(`permissions must be exactly: ${EXPECTED_PERMISSIONS.join(", ")}`);
+  }
+  // Privacy review (P5-04): tabCapture/offscreen are optional and requested only from the
+  // explicit Record click; debugger cannot be optional in Chromium, so it stays declared but
+  // is only attached after explicit trace consent with a visible banner and immediate detach.
+  if ((m.optional_permissions ?? []).includes("debugger")) {
+    fail("debugger must not be listed as optional (Chromium forbids it)");
+  }
+  const optionalPermissions = [...(m.optional_permissions ?? [])].sort();
+  if (JSON.stringify(optionalPermissions) !== JSON.stringify([...EXPECTED_OPTIONAL_PERMISSIONS].sort())) {
+    fail(`optional_permissions must be exactly: ${EXPECTED_OPTIONAL_PERMISSIONS.join(", ")}`);
+  }
+  for (const permission of optionalPermissions) {
+    if (permissions.includes(permission)) fail(`permission listed twice: ${permission}`);
   }
   if (m.host_permissions !== undefined) fail("host_permissions must not be declared at install time");
   const optionalHosts = [...(m.optional_host_permissions ?? [])].sort();
@@ -142,6 +169,7 @@ function validateManifest(m) {
   const referenced = new Set();
   referenced.add(m.background.service_worker);
   referenced.add(m.side_panel.default_path);
+  referenced.add("offscreen.html");
   for (const icon of Object.values(m.action?.default_icon ?? {})) referenced.add(icon);
   for (const icon of Object.values(m.icons ?? {})) referenced.add(icon);
   for (const entry of m.web_accessible_resources ?? []) {
@@ -151,6 +179,9 @@ function validateManifest(m) {
     if (!existsSync(path.join(distDir, file)) || !statSync(path.join(distDir, file)).isFile()) {
       fail(`manifest references missing file in dist: ${file}`);
     }
+  }
+  for (const file of ["offscreen.html", "offscreen.js", "action-trace.js"]) {
+    if (!existsSync(path.join(distDir, file))) fail(`missing required P5-04 bundle file: ${file}`);
   }
   for (const size of iconSizes) {
     if (!(m.icons?.[size] === `icons/${size}.png`)) fail(`icons.${size} must be icons/${size}.png`);
@@ -174,7 +205,22 @@ function validateHtml(htmlFile) {
 }
 
 validateManifest(manifest);
-for (const htmlFile of ["sidepanel.html", "overlay.html"]) validateHtml(htmlFile);
+for (const htmlFile of ["sidepanel.html", "overlay.html", "offscreen.html"]) validateHtml(htmlFile);
+
+const offscreenBundle = readFileSync(path.join(distDir, "offscreen.js"), "utf8");
+if (!/atrium\.offscreen\.recording\.start/.test(offscreenBundle)) {
+  fail("offscreen.js must implement the recording bridge");
+}
+if (/atrium\.config\.v1|chrome\.storage\.sync/.test(offscreenBundle)) {
+  fail("offscreen.js must not touch connection config or sync storage");
+}
+const actionTraceBundle = readFileSync(path.join(distDir, "action-trace.js"), "utf8");
+if (!actionTraceBundle.includes("atrium.trace.action")) {
+  fail("action-trace.js must report sanitized actions");
+}
+if (/chrome\.storage|atrium\.config|innerHTML|outerHTML/.test(actionTraceBundle)) {
+  fail("action-trace.js must stay minimal (no storage/config/HTML sinks)");
+}
 
 function listFiles(dir, prefix = "") {
   const result = [];

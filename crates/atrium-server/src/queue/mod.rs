@@ -59,15 +59,16 @@ pub use model::{
     MAX_TASK_TITLE_CHARS, MAX_VERIFY_OUTPUT_CHARS, NoopCompletionHook, ProjectLoopRecord,
     ProjectLoopState, QueueActor, QueueTaskOutcome, QueueTaskRequest, RecoveredCommand,
     RecoveryReport, ReleaseLeaseRequest, RenewLeaseRequest, ReviewDecisionRecord,
-    ReviewDecisionSource, ReviewDecisionVerdict, RunRecord, RunTransitionInput,
+    ReviewDecisionSource, ReviewDecisionVerdict, RunRecord, RunRecoveryOutcome, RunTransitionInput,
     SetProjectLoopStateRequest, TaskCancelOutcome, TaskListFilter, TaskRecord,
     TaskReviewStateInput, TaskTransitionInput, UpdateRunInput, UpdateTaskInput,
-    WorkerCommandRecord, WorkerEventInput, WorkerHeartbeatUpdate, WorkerRecord, WorkerStatus,
-    parse_failure_class, parse_failure_reason, parse_run_status, parse_task_kind,
-    parse_task_status,
+    WorkerCommandRecord, WorkerEventInput, WorkerHeartbeatUpdate, WorkerRecord,
+    WorkerRevocationOutcome, WorkerStatus, parse_failure_class, parse_failure_reason,
+    parse_run_status, parse_task_kind, parse_task_status,
 };
 pub use service::{
     DEFAULT_LEASE_TTL, DEFAULT_WORKER_OFFLINE_AFTER, MAX_LEASE_EXTEND, QueueConfig, QueueService,
+    recover_run_in_tx, revoke_worker_in_tx,
 };
 pub use tx::{
     NewEvent, append_event_in_tx, cancel_command_in_tx, cancel_task_in_tx, create_task_in_tx,

@@ -33,6 +33,12 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
+    "publisher": "Erik Ibolya",
+    "copyright": "Copyright (c) 2026 Erik Ibolya",
+    "license": "MIT",
+    "shortDescription": "Atrium Desktop",
+    "longDescription": "Atrium Desktop — operations floor for autonomous AI agents (Hub, Atrium Design, Atrium Capture, Atrium Brief).",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -41,9 +47,31 @@
       "icons/icon.png"
     ],
     "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "allowDowngrades": false,
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "languages": ["English", "Czech"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": [],
+      "windows": {
+        "installMode": "passive"
+      },
+      "dangerousInsecureTransportProtocol": false,
+      "dangerousAcceptInvalidCerts": false,
+      "dangerousAcceptInvalidHostnames": false,
+      "requireSignedVersion": true,
+      "allowDowngrades": false
     }
   }
 }

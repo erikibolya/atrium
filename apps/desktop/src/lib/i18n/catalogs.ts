@@ -147,6 +147,10 @@ export const MESSAGES = {
     "shell.toast.signOut": "Signed out",
     "shell.toast.profileSwitched": "Profile switched",
     "shell.deepLink.opened": "Opened from link",
+    "shell.module.error.title": "Module error",
+    "shell.module.error.body":
+      "This module could not be displayed. Reload the module or switch to Hub. No tokens or request data are shown.",
+    "shell.module.error.retry": "Reload module",
 
     "auth.login.title": "Sign in to Atrium",
     "auth.login.subtitle": "Connect to your self-hosted Atrium server. Credentials stay in the operating system keyring and never enter web storage.",
@@ -404,6 +408,10 @@ export const MESSAGES = {
     "shell.toast.signOut": "Odhlášeno",
     "shell.toast.profileSwitched": "Profil přepnut",
     "shell.deepLink.opened": "Otevřeno z odkazu",
+    "shell.module.error.title": "Chyba modulu",
+    "shell.module.error.body":
+      "Tento modul se nepodařilo zobrazit. Načtěte modul znovu nebo přejděte do Hubu. Nezobrazují se žádné tokeny ani data požadavku.",
+    "shell.module.error.retry": "Načíst modul znovu",
 
     "auth.login.title": "Přihlásit se do Atria",
     "auth.login.subtitle": "Připojte se k vlastnímu serveru Atrium. Přihlašovací údaje zůstávají v klíčence operačního systému a nikdy se neukládají do webového úložiště.",

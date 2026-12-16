@@ -1,0 +1,246 @@
+//! Shared capture state managed by Tauri: capture/video backends, hotkeys, draft store and
+//! injectable clock. Backend traits make the engine deterministic/testable without OS APIs.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::drafts::{DraftStore, DraftSummaryView};
+use super::error::{CaptureCommandError, CaptureResult};
+use super::hotkey::{HotkeyManager, HotkeyRegistrar, HotkeyStatus, UnavailableHotkeyRegistrar};
+use super::media::{
+    self, CaptureBackend, CaptureCapabilities, CaptureSnapshotView, CaptureSourceInfo,
+    CapturedVideo, SnapshotRequest, SystemCaptureBackend, UnavailableVideoBackend, VideoBackend,
+    VideoStartRequest, VideoStatusView,
+};
+use super::{format_unix_ms_rfc3339, unix_ms_now};
+
+/// Injectable millisecond clock.
+pub type CaptureClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+struct VideoSession {
+    source_id: String,
+    started_ms: u64,
+    max_duration_ms: u64,
+}
+
+/// Application-managed capture state shared by capture Tauri commands.
+pub struct CaptureState {
+    backend: Arc<dyn CaptureBackend>,
+    video_backend: Arc<dyn VideoBackend>,
+    hotkeys: HotkeyManager,
+    drafts: DraftStore,
+    video_session: Mutex<Option<VideoSession>>,
+    now_ms: CaptureClock,
+}
+
+impl CaptureState {
+    /// Production state: fail-closed capture/video/hotkey backends + app-data draft store.
+    #[must_use]
+    pub fn new(app_data_dir: PathBuf) -> Self {
+        Self::with_parts(
+            Arc::new(SystemCaptureBackend),
+            Arc::new(UnavailableVideoBackend),
+            Arc::new(UnavailableHotkeyRegistrar),
+            DraftStore::new(app_data_dir),
+            Arc::new(unix_ms_now),
+        )
+    }
+
+    /// Injected state for tests/future platform backends.
+    #[must_use]
+    pub fn with_parts(
+        backend: Arc<dyn CaptureBackend>,
+        video_backend: Arc<dyn VideoBackend>,
+        hotkey_registrar: Arc<dyn HotkeyRegistrar>,
+        drafts: DraftStore,
+        now_ms: CaptureClock,
+    ) -> Self {
+        Self {
+            backend,
+            video_backend,
+            hotkeys: HotkeyManager::new(hotkey_registrar),
+            drafts,
+            video_session: Mutex::new(None),
+            now_ms,
+        }
+    }
+
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        (self.now_ms)()
+    }
+
+    #[must_use]
+    pub fn drafts(&self) -> &DraftStore {
+        &self.drafts
+    }
+
+    /// Merged capture + video capabilities.
+    #[must_use]
+    pub fn capabilities(&self) -> CaptureCapabilities {
+        let mut capabilities = self.backend.capabilities();
+        capabilities.video = self.video_backend.capabilities();
+        capabilities.backend = self.backend.backend_name().to_string();
+        capabilities.platform = self.backend.platform().to_string();
+        capabilities
+    }
+
+    /// Lists validated capture sources from the backend.
+    pub fn list_sources(&self) -> CaptureResult<Vec<CaptureSourceInfo>> {
+        let sources = self.backend.list_sources()?;
+        for source in &sources {
+            media::validate_source_info(source)?;
+        }
+        Ok(sources)
+    }
+
+    /// Captures a frozen screenshot and returns a WebView view with PNG data URL.
+    pub fn capture_snapshot(
+        &self,
+        request: &SnapshotRequest,
+    ) -> CaptureResult<CaptureSnapshotView> {
+        media::validate_snapshot_request(request)?;
+        let image = self.backend.capture_snapshot(request)?;
+        image.validate()?;
+        let id = Uuid::new_v4().to_string();
+        let captured_at = format_unix_ms_rfc3339(self.now_ms());
+        image.to_view(id, captured_at)
+    }
+
+    /// Starts an explicit, consented, bounded recording session.
+    pub fn video_start(&self, request: &VideoStartRequest) -> CaptureResult<VideoStatusView> {
+        if !request.consent {
+            return Err(CaptureCommandError::new(
+                "consent_required",
+                "Recording requires explicit consent.",
+            ));
+        }
+        media::validate_source_id(&request.source_id)?;
+        let caps = self.video_backend.capabilities();
+        if !caps.available {
+            return Err(CaptureCommandError::new(
+                "video_capture_unavailable",
+                "Video recording is unavailable on this build.",
+            ));
+        }
+        let width = request.width.unwrap_or(caps.max_width);
+        let height = request.height.unwrap_or(caps.max_height);
+        let fps = request.fps.unwrap_or(caps.max_fps);
+        let max_duration_ms = request.max_duration_ms.unwrap_or(caps.max_duration_ms);
+        if width == 0
+            || height == 0
+            || width > caps.max_width
+            || height > caps.max_height
+            || fps == 0
+            || fps > caps.max_fps
+            || max_duration_ms == 0
+            || max_duration_ms > caps.max_duration_ms
+        {
+            return Err(CaptureCommandError::new(
+                "video_limit_exceeded",
+                "Recording settings exceed the allowed caps.",
+            ));
+        }
+        let mut guard = self
+            .video_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_some() {
+            return Err(CaptureCommandError::new(
+                "video_already_recording",
+                "A recording session is already active.",
+            ));
+        }
+        self.video_backend.start(request)?;
+        let started_ms = self.now_ms();
+        *guard = Some(VideoSession {
+            source_id: request.source_id.clone(),
+            started_ms,
+            max_duration_ms,
+        });
+        Ok(VideoStatusView {
+            recording: true,
+            started_at_ms: Some(started_ms),
+            max_duration_ms,
+        })
+    }
+
+    /// Stops the active recording; enforces the duration cap and validates the result.
+    pub fn video_stop(&self) -> CaptureResult<media::CaptureVideoResultView> {
+        let mut guard = self
+            .video_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(session) = guard.take() else {
+            return Err(CaptureCommandError::new(
+                "video_not_recording",
+                "No recording session is active.",
+            ));
+        };
+        let elapsed = self.now_ms().saturating_sub(session.started_ms);
+        if elapsed > session.max_duration_ms {
+            let _ = self.video_backend.cancel();
+            return Err(CaptureCommandError::new(
+                "video_duration_exceeded",
+                "Recording reached the maximum duration.",
+            ));
+        }
+        let result: CapturedVideo = self.video_backend.stop()?;
+        let caps = self.video_backend.capabilities();
+        if let Err(error) = result.validate(&caps) {
+            let _ = self.video_backend.cancel();
+            return Err(error);
+        }
+        let _ = session.source_id;
+        result.to_view(&caps)
+    }
+
+    /// Cancels the active recording (idempotent when idle).
+    pub fn video_cancel(&self) -> CaptureResult<VideoStatusView> {
+        let mut guard = self
+            .video_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let caps = self.video_backend.capabilities();
+        if guard.take().is_some() {
+            self.video_backend.cancel()?;
+        }
+        Ok(VideoStatusView {
+            recording: false,
+            started_at_ms: None,
+            max_duration_ms: caps.max_duration_ms,
+        })
+    }
+
+    #[must_use]
+    pub fn hotkey_status(&self) -> HotkeyStatus {
+        self.hotkeys.status()
+    }
+
+    pub fn hotkey_register(&self, accelerator: &str) -> CaptureResult<HotkeyStatus> {
+        self.hotkeys.register(accelerator)
+    }
+
+    pub fn hotkey_unregister(&self) -> CaptureResult<HotkeyStatus> {
+        self.hotkeys.unregister()
+    }
+
+    pub fn save_draft(&self, draft: Value) -> CaptureResult<DraftSummaryView> {
+        self.drafts.save_draft(draft)
+    }
+
+    pub fn load_draft(&self, draft_id: &str) -> CaptureResult<Option<Value>> {
+        self.drafts.load_draft(draft_id)
+    }
+
+    pub fn list_drafts(&self) -> CaptureResult<Vec<DraftSummaryView>> {
+        self.drafts.list_drafts()
+    }
+
+    pub fn delete_draft(&self, draft_id: &str) -> CaptureResult<()> {
+        self.drafts.delete_draft(draft_id)
+    }
+}

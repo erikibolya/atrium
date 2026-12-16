@@ -1,0 +1,31 @@
+@using System.Threading
+@using System.Threading.Tasks
+
+<div class="hero bg-[#0f172a] text-[#14b8a6] p-4" data-test="home">
+  <h1>Hello Blazor Fixture</h1>
+  <p class="workload" data-test="workload">@WorkloadResult</p>
+</div>
+
+@code {
+    private string WorkloadResult { get; set; } = "pending";
+
+    protected override async Task OnInitializedAsync()
+    {
+        var result = await Task.Run(() =>
+        {
+            long[] total = { 0 };
+            Parallel.For(0, 4, i =>
+            {
+                var buffer = new byte[64 * 1024];
+                for (var j = 0; j < 128; j++)
+                {
+                    buffer[(j * 97) % buffer.Length] = (byte)(j + i);
+                }
+                Interlocked.Add(ref total[0], buffer.Length);
+            });
+            var collected = GC.GetTotalMemory(false);
+            return $"gc-work-ok-{total[0]}-{collected > 0}";
+        });
+        WorkloadResult = result;
+    }
+}

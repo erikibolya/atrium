@@ -1,0 +1,349 @@
+{
+  "schema": "atrium.legacy.agentatrium.export.v1",
+  "exported_at": "2026-12-01T10:00:00.000Z",
+  "accounts": [
+    {
+      "id": "acct-erik",
+      "email": "erik@example.test",
+      "display_name": "Erik Owner",
+      "global_role": "Owner",
+      "password_hash": "FAKE_PBKDF2_HASH_0123456789",
+      "security_stamp": "FAKE_STAMP_0123456789"
+    },
+    {
+      "id": "acct-martina",
+      "email": "martina@example.test",
+      "display_name": "Martina Dev",
+      "global_role": "User"
+    },
+    {
+      "id": "acct-unmapped",
+      "email": "former@example.test",
+      "display_name": "Former Member",
+      "global_role": "User",
+      "password_hash": "FAKE_PBKDF2_HASH_OTHER"
+    },
+    {
+      "id": "acct-legacy-admin",
+      "email": "admin@example.test",
+      "display_name": "Legacy Admin",
+      "role": "Admin"
+    }
+  ],
+  "roles": [
+    {
+      "id": "role-programmer",
+      "name": "Programmer",
+      "system_prompt": "SECRET_PROMPT_SHOULD_NOT_BE_COPIED token=TEST_FAKE_PROMPT_TOKEN"
+    },
+    {
+      "id": "role-reviewer",
+      "name": "Reviewer",
+      "system_prompt": ""
+    },
+    {
+      "id": "role-designer",
+      "name": "Designer",
+      "system_prompt": ""
+    }
+  ],
+  "projects": [
+    {
+      "id": "proj-main",
+      "name": "Atrium Main",
+      "slug": "atrium-main",
+      "description": "Main product project",
+      "repository_url": "https://example.test/git/atrium.git",
+      "repo_path": "D:\\dev\\secret-repo",
+      "default_branch": "dev",
+      "verify_command": "node scripts/verify.mjs",
+      "review_mode": "Human",
+      "status": "Active",
+      "owner_account_id": "acct-erik",
+      "created_at": "2026-10-01T08:00:00Z",
+      "updated_at": "2026-11-20T09:30:00+01:00"
+    },
+    {
+      "id": "proj-archive",
+      "name": "Old Archive",
+      "slug": "old-archive",
+      "description": "Archived project",
+      "default_branch": "main",
+      "review_policy": "autonomous",
+      "status": "Archived",
+      "archived_at": "2026-11-01T00:00:00Z",
+      "budget_usd": 25
+    }
+  ],
+  "memberships": [
+    {
+      "id": "mem-1",
+      "project_id": "proj-main",
+      "account_id": "acct-martina",
+      "can_review": true,
+      "created_at": "2026-10-02T08:00:00Z"
+    },
+    {
+      "id": "mem-2",
+      "project_id": "proj-main",
+      "account_id": "acct-unmapped",
+      "can_review": false
+    },
+    {
+      "id": "mem-3",
+      "project_id": "proj-archive",
+      "account_id": "acct-martina",
+      "role": "developer",
+      "can_review": false
+    }
+  ],
+  "tasks": [
+    {
+      "id": "task-goal",
+      "project_id": "proj-main",
+      "title": "Ship Atrium v2",
+      "description": "Parent goal for v2 work",
+      "acceptance_criteria": "Parity checklist complete",
+      "status": "Running",
+      "kind": "Implementation",
+      "priority": 5,
+      "max_attempts": 4,
+      "agent_attempts": 2,
+      "budget_usd": 12.5,
+      "role_id": "role-programmer",
+      "work_scope": "release",
+      "created_at": "2026-11-01T09:00:00Z",
+      "updated_at": "2026-11-02T10:00:00Z"
+    },
+    {
+      "id": "task-child-1",
+      "project_id": "proj-main",
+      "parent_task_id": "task-goal",
+      "title": "Implement auth",
+      "description": "Auth work with token=TEST_FAKE_TASK_TOKEN_1234 and path C:\\Users\\erik\\secret.txt",
+      "acceptance_criteria": "Sessions and PATs work",
+      "status": "Done",
+      "kind": "Implementation",
+      "priority": 4,
+      "max_attempts": 3,
+      "agent_attempts": 1,
+      "role_id": "role-programmer",
+      "depends_on_task_ids": [],
+      "created_at": "2026-11-01T10:00:00Z",
+      "updated_at": "2026-11-03T10:00:00Z",
+      "completed_at": "2026-11-03T10:00:00Z",
+      "retry_guidance": "Retry note with token=TEST_FAKE_GUIDANCE_TOKEN"
+    },
+    {
+      "id": "task-child-2",
+      "project_id": "proj-main",
+      "parent_task_id": "task-goal",
+      "title": "Review design",
+      "status": "Ready",
+      "kind": "DesignStudy",
+      "priority": 3,
+      "role_id": "role-designer",
+      "depends_on_task_ids": [
+        "task-child-1"
+      ],
+      "created_at": "2026-11-02T10:00:00Z",
+      "updated_at": "2026-11-02T11:00:00Z"
+    },
+    {
+      "id": "task-audit",
+      "project_id": "proj-main",
+      "title": "Security audit",
+      "status": "Backlog",
+      "kind": "Audit",
+      "priority": 2,
+      "created_at": "2026-11-04T10:00:00Z",
+      "updated_at": "2026-11-04T10:00:00Z"
+    },
+    {
+      "id": "task-archived",
+      "project_id": "proj-archive",
+      "title": "Old task",
+      "status": "Cancelled",
+      "kind": "Implementation",
+      "priority": 1,
+      "created_at": "2026-09-01T10:00:00Z",
+      "updated_at": "2026-09-02T10:00:00Z"
+    }
+  ],
+  "runs": [
+    {
+      "id": "run-1",
+      "task_id": "task-child-1",
+      "status": "Succeeded",
+      "attempt": 1,
+      "branch_name": "feat/auth",
+      "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+      "summary": "Implemented auth",
+      "failure_reason": null,
+      "feedback": "Looks good",
+      "verify_command": "node scripts/verify.mjs",
+      "verify_exit_code": 0,
+      "verify_stdout": "Authorization: Bearer TEST_FAKE_RUN_BEARER_555\nok",
+      "verify_stderr": "path /home/erik/secret/verify.err",
+      "prompt_text": "Prompt with atr_pat_TESTFAKE_PROMPT_0123456789abcdef",
+      "started_at": "2026-11-01T11:00:00Z",
+      "ended_at": "2026-11-01T11:30:00Z",
+      "cost_usd": 1.25,
+      "tokens": 4200,
+      "worktree_path": "D:\\dev\\secret-repo-worktrees\\task-child-1",
+      "opencode_session_id": "oc-123"
+    }
+  ],
+  "run_events": [
+    {
+      "id": "evt-1",
+      "run_id": "run-1",
+      "type": "run.log",
+      "payload": {
+        "message": "running",
+        "authorization": "Bearer TEST_FAKE_EVENT_BEARER_777",
+        "password_hash": "FAKE_EVENT_HASH",
+        "nested": {
+          "api_key": "TEST_FAKE_KEY_111",
+          "ok": true
+        }
+      },
+      "created_at": "2026-11-01T11:05:00Z"
+    }
+  ],
+  "knowledge_documents": [
+    {
+      "id": "know-active",
+      "project_id": "proj-main",
+      "scope": "Project",
+      "key": "guidelines-general",
+      "title": "General Guidelines",
+      "body": "Use tests and keep secrets out of logs. token=TEST_FAKE_KNOWLEDGE_TOKEN",
+      "tags": [
+        "guidelines",
+        "testing"
+      ],
+      "status": "Active",
+      "pinned": true,
+      "citations": [
+        {
+          "kind": "url",
+          "reference": "https://example.test/knowledge/guidelines",
+          "label": "Guidelines source"
+        }
+      ],
+      "created_at": "2026-10-10T10:00:00Z",
+      "updated_at": "2026-11-10T10:00:00Z"
+    },
+    {
+      "id": "know-role",
+      "project_id": "proj-main",
+      "scope": "Role",
+      "role_id": "role-programmer",
+      "title": "Programmer Notes",
+      "body": "Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. Prefer small PRs. ",
+      "status": "Proposed",
+      "tags": [
+        "code"
+      ],
+      "created_at": "2026-10-11T10:00:00Z",
+      "updated_at": "2026-10-11T10:00:00Z"
+    },
+    {
+      "id": "know-unsupported-role",
+      "project_id": "proj-main",
+      "scope": "Role",
+      "role_id": "role-designer",
+      "title": "Designer Notes",
+      "body": "Design notes",
+      "status": "Proposed"
+    },
+    {
+      "id": "know-superseded",
+      "project_id": "proj-main",
+      "scope": "Project",
+      "title": "Old Guidance",
+      "body": "Old text",
+      "status": "Superseded"
+    }
+  ],
+  "design_studies": [
+    {
+      "id": "study-1",
+      "project_id": "proj-main",
+      "task_id": "task-child-2",
+      "title": "Auth screen study",
+      "brief": "Design a compact auth screen",
+      "status": "Review",
+      "adapter_key": "static-html",
+      "branch_name": "design/auth-screen",
+      "created_at": "2026-11-02T12:00:00Z",
+      "updated_at": "2026-11-03T12:00:00Z",
+      "variants": [
+        {
+          "id": "var-1",
+          "round": 1,
+          "index": 0,
+          "name": "Variant A",
+          "rationale": "Compact layout",
+          "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "status": "Rendered",
+          "render_path": "variants/a/index.html"
+        },
+        {
+          "id": "var-2",
+          "round": 1,
+          "index": 1,
+          "name": "Variant B",
+          "rationale": "Airy layout",
+          "content_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "status": "Selected"
+        }
+      ],
+      "decisions": [
+        {
+          "id": "dec-1",
+          "variant_id": "var-2",
+          "round": 1,
+          "decision": "Approve",
+          "note": "Use B",
+          "actor_account_id": "acct-erik",
+          "variant_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "created_at": "2026-11-03T12:00:00Z"
+        }
+      ]
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "art-logo",
+      "project_id": "proj-main",
+      "kind": "screenshot",
+      "mime": "image/png",
+      "filename": "logo.png",
+      "path": "agentatrium/logo.png",
+      "size_bytes": 68,
+      "sha256": "sha256:6fe16215eecc29012e918376652e6ee7dbecc307cdf245fa5bdb76855d912b94"
+    },
+    {
+      "id": "art-log",
+      "project_id": "proj-main",
+      "task_id": "task-child-1",
+      "run_id": "run-1",
+      "kind": "verify_log",
+      "filename": "verify.log",
+      "path": "agentatrium/verify.log",
+      "size_bytes": 225,
+      "sha256": "sha256:223df1172a8e5d6ddcac6aa841492c0a9c10c07b30972dce9c29b9d887d509d2"
+    },
+    {
+      "id": "art-design",
+      "project_id": "proj-main",
+      "design_study_id": "study-1",
+      "kind": "manifest",
+      "filename": "design-manifest.json",
+      "path": "agentatrium/design-manifest.json",
+      "sha256": "sha256:3f2a0e06e1cc771bc42a64476220e7f8451ad173824bdb0090db8d5ad9a24e68"
+    }
+  ]
+}

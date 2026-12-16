@@ -1,0 +1,632 @@
+import * as React from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ExternalLink,
+  Gavel,
+  Send,
+  ShieldAlert,
+  ThumbsDown,
+  ThumbsUp,
+} from "lucide-react";
+import {
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Textarea,
+} from "@atrium/ui";
+import { localizedError } from "./errors";
+import { decideDeniedMessage, shortId, variantStateBadge } from "./helpers";
+import { useStudioI18n } from "./i18n";
+import type { StudioPermissions } from "./permissions";
+import type {
+  CreateDesignDecisionRequest,
+  CreateDesignHandoffRequest,
+  CreateDesignHandoffResponse,
+  DesignDecisionDetailView,
+  DesignDecisionResponse,
+  DesignStudyDetailView,
+  DesignVariantDetailView,
+} from "./types";
+
+type DecisionDialog =
+  | { type: "approve_variant"; variantId: string }
+  | { type: "reject_variant"; variantId: string }
+  | { type: "request_revision"; variantId: string }
+  | null;
+
+export interface DecisionPanelProps {
+  study: DesignStudyDetailView;
+  variants: DesignVariantDetailView[];
+  decisions: DesignDecisionDetailView[];
+  selectedVariant?: DesignVariantDetailView;
+  handoff: CreateDesignHandoffResponse | null;
+  permissions: StudioPermissions;
+  onDecide: (input: {
+    kind: CreateDesignDecisionRequest["decision"];
+    variantId?: string;
+    feedback?: string;
+  }) => Promise<DesignDecisionResponse>;
+  onCreateHandoff: (
+    input: CreateDesignHandoffRequest,
+    expectedRevision?: number,
+  ) => Promise<CreateDesignHandoffResponse>;
+  onOpenTask?: (taskId: string, projectId?: string) => void;
+  onReload?: () => void;
+}
+
+export function DecisionPanel({
+  study,
+  variants,
+  decisions,
+  selectedVariant,
+  handoff,
+  permissions,
+  onDecide,
+  onCreateHandoff,
+  onOpenTask,
+  onReload,
+}: DecisionPanelProps) {
+  const i18n = useStudioI18n();
+  const { t } = i18n;
+  const [dialog, setDialog] = React.useState<DecisionDialog>(null);
+  const [feedback, setFeedback] = React.useState("");
+  const [handoffOnApprove, setHandoffOnApprove] = React.useState(true);
+  const [busy, setBusy] = React.useState(false);
+  const [dialogError, setDialogError] = React.useState<unknown>(null);
+  const [validationError, setValidationError] = React.useState<string | null>(null);
+  const [handoffBusy, setHandoffBusy] = React.useState(false);
+  const [handoffError, setHandoffError] = React.useState<unknown>(null);
+  const [approvedNotice, setApprovedNotice] = React.useState(false);
+
+  const variantNames = React.useMemo(
+    () => new Map(variants.map((variant) => [variant.id, variant.name])),
+    [variants],
+  );
+
+  const approvedVariant =
+    variants.find((variant) => variant.state === "approved") ??
+    variants.find((variant) => variant.id === study.selected_variant_id);
+
+  const humanOnlyBlocked =
+    !permissions.humanPrincipal ||
+    permissions.decideDeniedReason === "agent_token" ||
+    !permissions.designRead;
+  const decideDisabled = !permissions.canDecideDesign;
+
+  const openDialog = (next: Exclude<DecisionDialog, null>) => {
+    if (humanOnlyBlocked) return;
+    setFeedback("");
+    setValidationError(null);
+    setDialogError(null);
+    if (next.type === "approve_variant") setHandoffOnApprove(true);
+    setDialog(next);
+  };
+
+  const closeDialog = () => {
+    if (busy) return;
+    setDialog(null);
+    setDialogError(null);
+    setValidationError(null);
+  };
+
+  const validateFeedback = (required: boolean): { ok: boolean; value?: string } => {
+    const text = feedback.trim();
+    if (required && !text) {
+      setValidationError(t("studio.decision.feedbackRequired"));
+      return { ok: false };
+    }
+    if (feedback.length > 8000) {
+      setValidationError(t("studio.decision.feedbackTooLong"));
+      return { ok: false };
+    }
+    return { ok: true, ...(text ? { value: text } : {}) };
+  };
+
+  const confirmDecision = async () => {
+    if (!dialog || busy) return;
+    if (humanOnlyBlocked || !permissions.canDecideDesign) return;
+    const required = dialog.type !== "approve_variant";
+    setValidationError(null);
+    setDialogError(null);
+    const validation = validateFeedback(required);
+    if (!validation.ok) return;
+    const cleanFeedback = validation.value;
+    setBusy(true);
+    try {
+      const kind =
+        dialog.type === "approve_variant"
+          ? "approve_variant"
+          : dialog.type === "reject_variant"
+            ? "reject_variant"
+            : "request_revision";
+      const response = await onDecide({
+        kind,
+        variantId: dialog.variantId,
+        ...(cleanFeedback ? { feedback: cleanFeedback } : {}),
+      });
+      if (dialog.type === "approve_variant") {
+        if (handoffOnApprove) {
+          try {
+            setHandoffError(null);
+            await onCreateHandoff(
+              { variant_id: dialog.variantId, decision_id: response.decision.id },
+              response.study.revision,
+            );
+            setApprovedNotice(false);
+          } catch (handoffFailure) {
+            setHandoffError(handoffFailure);
+            setApprovedNotice(true);
+          }
+        } else {
+          setApprovedNotice(true);
+        }
+      } else {
+        setApprovedNotice(false);
+      }
+      setDialog(null);
+    } catch (error) {
+      setDialogError(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const createStandaloneHandoff = async () => {
+    if (!approvedVariant || handoffBusy || humanOnlyBlocked || !permissions.canDecideDesign) {
+      return;
+    }
+    setHandoffBusy(true);
+    setHandoffError(null);
+    try {
+      await onCreateHandoff({ variant_id: approvedVariant.id }, study.revision);
+      setApprovedNotice(false);
+    } catch (error) {
+      setHandoffError(error);
+    } finally {
+      setHandoffBusy(false);
+    }
+  };
+
+  const dialogTitle = dialog
+    ? dialog.type === "approve_variant"
+      ? t("studio.decision.approveTitle", {
+          name: variantNames.get(dialog.variantId) ?? shortId(dialog.variantId),
+        })
+      : dialog.type === "reject_variant"
+        ? t("studio.decision.rejectTitle", {
+            name: variantNames.get(dialog.variantId) ?? shortId(dialog.variantId),
+          })
+        : t("studio.decision.revisionVariantTitle", {
+            name: variantNames.get(dialog.variantId) ?? shortId(dialog.variantId),
+          })
+    : "";
+
+  const consequences = dialog
+    ? dialog.type === "approve_variant"
+      ? [
+          t("studio.decision.approveConsequence1"),
+          t("studio.decision.approveConsequence2"),
+          t("studio.decision.approveConsequence3"),
+          t("studio.decision.approveConsequence4"),
+        ]
+      : dialog.type === "reject_variant"
+        ? [
+            t("studio.decision.rejectConsequence1"),
+            t("studio.decision.rejectConsequence2"),
+            t("studio.decision.rejectConsequence3"),
+          ]
+        : [
+            t("studio.decision.revisionConsequence1"),
+            t("studio.decision.revisionConsequence2"),
+            t("studio.decision.revisionConsequence3"),
+          ]
+    : [];
+
+  const sortedDecisions = React.useMemo(
+    () =>
+      [...decisions].sort(
+        (a, b) =>
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime() ||
+          b.id.localeCompare(a.id),
+      ),
+    [decisions],
+  );
+
+  if (humanOnlyBlocked) {
+    return (
+      <div data-decision-panel="true" className="grid gap-2">
+        <h3 className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          <Gavel className="size-3.5" aria-hidden="true" />
+          {t("studio.decision.heading")}
+        </h3>
+        <div
+          role="alert"
+          data-decision-human-only="true"
+          className="flex items-start gap-2 rounded-sm border border-warning-border bg-warning-bg px-2 py-2 text-[11px] text-warning"
+        >
+          <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          <span>{t("studio.decision.humanOnly")}</span>
+        </div>
+        <p className="text-[10px] text-muted">{t("studio.decision.noMerge")}</p>
+      </div>
+    );
+  }
+
+  return (
+    <div data-decision-panel="true" className="grid gap-3">
+      <section className="grid gap-1.5">
+        <div className="flex items-center justify-between gap-1">
+          <h3 className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+            <Gavel className="size-3.5" aria-hidden="true" />
+            {t("studio.decision.heading")}
+          </h3>
+          <Badge variant="brand" data-human-only-badge="true">
+            {t("studio.decision.humanOnlyShort")}
+          </Badge>
+        </div>
+        <p className="text-[10px] text-muted">{t("studio.decision.noMerge")}</p>
+        {decideDisabled ? (
+          <p
+            role="alert"
+            data-decision-gated="true"
+            className="rounded-sm border border-subtle bg-panel-raised px-2 py-1 text-[10px] text-secondary"
+          >
+            {decideDeniedMessage(i18n, permissions.decideDeniedReason)}
+          </p>
+        ) : null}
+      </section>
+
+      <section className="grid gap-1.5" aria-label={t("studio.decision.variantSection")}>
+        <h4 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+          {t("studio.decision.variantSection")}
+        </h4>
+        {!selectedVariant ? (
+          <p className="text-xs text-muted">{t("studio.decision.noVariant")}</p>
+        ) : (
+          <div className="grid gap-1.5 rounded-sm border border-subtle bg-panel-raised p-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-medium text-primary">{selectedVariant.name}</span>
+              <Badge variant={variantStateBadge(selectedVariant.state)}>
+                {t(`studio.variant.state.${selectedVariant.state}` as const)}
+              </Badge>
+              {selectedVariant.state === "approved" ? (
+                <span className="text-[10px] text-success">{t("studio.decision.approvedBadge")}</span>
+              ) : null}
+            </div>
+            {study.selected_variant_id ? (
+              <p className="text-[10px] text-secondary">
+                {t("studio.decision.selected", {
+                  name: variantNames.get(study.selected_variant_id) ?? shortId(study.selected_variant_id),
+                })}
+              </p>
+            ) : null}
+            {selectedVariant.state === "ready" && study.state === "variants_ready" ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  variant="primary"
+                  size="xs"
+                  disabled={decideDisabled}
+                  onClick={() => openDialog({ type: "approve_variant", variantId: selectedVariant.id })}
+                  data-decision-approve="true"
+                  className="motion-reduce:transition-none"
+                >
+                  <ThumbsUp className="size-3" aria-hidden="true" />
+                  {t("studio.decision.approve")}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={decideDisabled}
+                  onClick={() => openDialog({ type: "reject_variant", variantId: selectedVariant.id })}
+                  data-decision-reject="true"
+                  className="motion-reduce:transition-none"
+                >
+                  <ThumbsDown className="size-3" aria-hidden="true" />
+                  {t("studio.decision.reject")}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={decideDisabled}
+                  onClick={() => openDialog({ type: "request_revision", variantId: selectedVariant.id })}
+                  data-decision-revision="true"
+                  className="motion-reduce:transition-none"
+                >
+                  <Send className="size-3" aria-hidden="true" />
+                  {t("studio.decision.requestRevision")}
+                </Button>
+              </div>
+            ) : selectedVariant.state === "ready" ? (
+              <p className="text-[10px] text-muted">{t("studio.decision.variantNotReady")}</p>
+            ) : null}
+          </div>
+        )}
+        {approvedNotice && !handoff ? (
+          <p role="status" className="text-[10px] text-secondary">
+            {t("studio.decision.approvedNoHandoff")}
+          </p>
+        ) : null}
+      </section>
+
+      <section className="grid gap-1.5" aria-label={t("studio.decision.handoffSection")}>
+        <h4 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+          {t("studio.decision.handoffSection")}
+        </h4>
+        {handoff ? (
+          <div
+            data-handoff-result="true"
+            data-handoff-pending-rebuild={handoff.handoff.pending_rebuild ? "true" : "false"}
+            className="grid gap-1 rounded-sm border border-success-border bg-success-bg px-2 py-1.5 text-[11px] text-success"
+          >
+            <span className="inline-flex items-center gap-1 font-semibold">
+              <CheckCircle2 className="size-3.5" aria-hidden="true" />
+              {t("studio.decision.handoffExists")}
+            </span>
+            <span className="text-primary" data-handoff-task-title="true">
+              {t("studio.decision.handoffTask", { title: handoff.implementation_task.title })}
+            </span>
+            <span className="font-mono text-[10px] text-secondary" data-handoff-task-id={handoff.implementation_task.id}>
+              {handoff.implementation_task.id}
+            </span>
+            <span className="text-[10px] text-secondary">
+              {t("studio.decision.handoffReferences", {
+                count: handoff.handoff.references.length,
+              })}
+            </span>
+            {handoff.handoff.pending_rebuild ? (
+              <span
+                role="alert"
+                className="rounded-sm border border-warning-border bg-warning-bg px-1.5 py-0.5 text-[10px] text-warning"
+              >
+                {t("studio.decision.handoffPendingRebuild")}
+              </span>
+            ) : null}
+            {handoff.replayed ? (
+              <span className="text-[10px] text-secondary">{t("studio.decision.handoffReplayed")}</span>
+            ) : null}
+            {onOpenTask ? (
+              <div>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() =>
+                    onOpenTask(handoff.implementation_task.id, handoff.implementation_task.project_id)
+                  }
+                  data-handoff-open-task="true"
+                  className="motion-reduce:transition-none"
+                >
+                  <ExternalLink className="size-3" aria-hidden="true" />
+                  {t("studio.decision.handoffOpenTask")}
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div className="grid gap-1.5 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5">
+            <p className="text-[10px] leading-relaxed text-secondary">
+              {t("studio.decision.handoffDesc")}
+            </p>
+            {study.state === "approved" && approvedVariant ? (
+              <div>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  disabled={decideDisabled || handoffBusy}
+                  onClick={() => void createStandaloneHandoff()}
+                  data-handoff-create="true"
+                  className="motion-reduce:transition-none"
+                >
+                  <Send className="size-3" aria-hidden="true" />
+                  {handoffBusy ? t("studio.decision.handoffCreating") : t("studio.decision.handoffCreate")}
+                </Button>
+              </div>
+            ) : (
+              <p className="text-[10px] text-muted">{t("studio.decision.handoffNeedApproval")}</p>
+            )}
+          </div>
+        )}
+        {handoffError ? (
+          <div
+            role="alert"
+            data-handoff-error="true"
+            className="grid gap-1 rounded-sm border border-danger-border bg-danger-bg px-2 py-1.5 text-[10px] text-danger"
+          >
+            <span>
+              {t("studio.decision.handoffError")} {localizedError(i18n, handoffError)}
+            </span>
+            {study.state === "approved" && approvedVariant ? (
+              <div>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={handoffBusy || decideDisabled}
+                  onClick={() => void createStandaloneHandoff()}
+                  className="motion-reduce:transition-none"
+                >
+                  {t("studio.decision.retryHandoff")}
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
+
+      <section className="grid gap-1.5" data-decision-history="true">
+        <h4 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+          {t("studio.decision.history")}
+        </h4>
+        {sortedDecisions.length === 0 ? (
+          <p className="text-xs text-muted">{t("studio.decision.historyEmpty")}</p>
+        ) : (
+          <ol className="grid gap-1.5">
+            {sortedDecisions.map((decision) => (
+              <li
+                key={decision.id}
+                data-decision-id={decision.id}
+                data-decision-kind={decision.decision}
+                className="grid gap-1 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-[10px]"
+              >
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <Badge variant="brand" className="px-1 py-0 text-[9px]">
+                    {t(`studio.decision.${decision.decision}` as const)}
+                  </Badge>
+                  {decision.variant_id ? (
+                    <span className="text-secondary">
+                      {variantNames.get(decision.variant_id) ?? shortId(decision.variant_id)}
+                    </span>
+                  ) : null}
+                  <span className="text-muted">
+                    {decision.decided_via === "pat"
+                      ? t("studio.via.pat")
+                      : t("studio.via.session")}
+                  </span>
+                  <span className="text-muted">{i18n.formatDate(decision.created_at)}</span>
+                  <span className="font-mono text-muted">
+                    {shortId(decision.decided_by, 8)}
+                  </span>
+                </span>
+                {decision.feedback ? (
+                  <span className="whitespace-pre-wrap break-words text-[11px] text-secondary">
+                    {decision.feedback}
+                  </span>
+                ) : null}
+                {decision.implementation_task_id ? (
+                  <span className="flex items-center gap-1 text-secondary">
+                    {t("studio.proof.task", { id: shortId(decision.implementation_task_id, 8) })}
+                    {onOpenTask ? (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => onOpenTask(decision.implementation_task_id ?? "", study.project_id)}
+                        className="h-4 px-1 motion-reduce:transition-none"
+                      >
+                        <ExternalLink className="size-3" aria-hidden="true" />
+                        {t("studio.decision.handoffOpenTask")}
+                      </Button>
+                    ) : null}
+                  </span>
+                ) : null}
+              </li>
+            ))}
+          </ol>
+        )}
+      </section>
+
+      <Dialog open={dialog !== null} onOpenChange={(open) => (!open ? closeDialog() : undefined)}>
+        <DialogContent className="max-w-md" data-decision-dialog={dialog?.type ?? ""}>
+          <DialogHeader>
+            <DialogTitle>{dialogTitle}</DialogTitle>
+            <DialogDescription>
+              {dialog?.type === "approve_variant"
+                ? t("studio.decision.approveDesc")
+                : dialog?.type === "reject_variant"
+                  ? t("studio.decision.rejectDesc")
+                  : t("studio.decision.revisionDesc")}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <ul
+              data-decision-consequences="true"
+              className="list-disc space-y-1 rounded-sm border border-default bg-panel px-4 py-2 text-xs text-secondary"
+            >
+              {consequences.map((item) => (
+                <li key={item}>{item}</li>
+              ))}
+            </ul>
+            {dialog?.type === "approve_variant" ? (
+              <label className="flex items-start gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-[11px] text-secondary">
+                <input
+                  type="checkbox"
+                  checked={handoffOnApprove}
+                  onChange={(event) => setHandoffOnApprove(event.target.checked)}
+                  data-handoff-checkbox="true"
+                  className="mt-0.5 size-3 accent-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                />
+                <span className="grid gap-0.5">
+                  <span className="text-primary">{t("studio.decision.handoffCheckbox")}</span>
+                  <span className="text-[10px] text-muted">{t("studio.decision.handoffHint")}</span>
+                </span>
+              </label>
+            ) : null}
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="studio-decision-feedback">
+              {dialog?.type === "approve_variant"
+                ? t("studio.decision.feedbackOptional")
+                : t("studio.decision.feedback")}
+              <Textarea
+                id="studio-decision-feedback"
+                rows={4}
+                value={feedback}
+                onChange={(event) => {
+                  setFeedback(event.target.value);
+                  setValidationError(null);
+                }}
+                maxLength={8000}
+                required={dialog?.type !== "approve_variant"}
+                aria-invalid={validationError ? true : undefined}
+              />
+            </label>
+            {dialog?.type === "reject_variant" ? (
+              <p className="inline-flex items-center gap-1 text-[10px] text-muted">
+                <AlertTriangle className="size-3 text-warning" aria-hidden="true" />
+                {t("studio.decision.requiresBullet")}
+              </p>
+            ) : null}
+            {validationError ? (
+              <p role="alert" className="text-xs text-danger">
+                {validationError}
+              </p>
+            ) : null}
+            {dialogError ? (
+              <div role="alert" className="grid gap-1 text-xs text-danger">
+                <span>
+                  {t("studio.decision.error")} {localizedError(i18n, dialogError)}
+                </span>
+                {(dialogError as { code?: string }).code === "revision_conflict" && onReload ? (
+                  <div>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => {
+                        closeDialog();
+                        onReload();
+                      }}
+                      className="motion-reduce:transition-none"
+                    >
+                      {t("common.reload")}
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button
+              variant="secondary"
+              onClick={closeDialog}
+              disabled={busy}
+              data-decision-cancel="true"
+              className="motion-reduce:transition-none"
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant={dialog?.type === "reject_variant" ? "danger" : "primary"}
+              onClick={() => void confirmDecision()}
+              disabled={busy || decideDisabled}
+              data-decision-confirm="true"
+              className="motion-reduce:transition-none"
+            >
+              {busy ? t("studio.decision.submitting") : t("studio.decision.submit")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

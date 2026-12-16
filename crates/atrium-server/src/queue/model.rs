@@ -946,6 +946,50 @@ pub struct RecoveryReport {
     pub workers_marked_offline: Vec<Uuid>,
 }
 
+/// Outcome of targeted stuck-run recovery (P7-03 Ops action reusing P2-01 rules).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRecoveryOutcome {
+    /// Recovered run id.
+    pub run_id: Uuid,
+    /// Owning task id.
+    pub task_id: Uuid,
+    /// Owning project id.
+    pub project_id: Uuid,
+    /// Run status before recovery.
+    pub previous_run_status: RunStatus,
+    /// Run status after recovery.
+    pub run_status: RunStatus,
+    /// Infrastructure failure reason recorded on the run.
+    pub failure_reason: FailureReason,
+    /// Task status after recovery.
+    pub task_status: TaskStatus,
+    /// Normal agent attempts used after recovery.
+    pub attempts_used: u32,
+    /// Infrastructure failures spent after recovery.
+    pub infra_attempts: u32,
+    /// Replacement/queued `run_task` command id when the task returned to Ready.
+    pub new_command_id: Option<Uuid>,
+    /// True when an expired command lease was reconciled through P2-01 expiry rules.
+    pub lease_was_expired: bool,
+    /// Previous lease owner worker id when known.
+    pub previous_worker_id: Option<Uuid>,
+}
+
+/// Outcome of worker revocation through the worker-domain transaction helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerRevocationOutcome {
+    /// Revoked worker id.
+    pub worker_id: Uuid,
+    /// Revocation timestamp (existing value on replay).
+    pub revoked_at: OffsetDateTime,
+    /// True when the worker was already revoked before this call.
+    pub previously_revoked: bool,
+    /// Bound agent tokens revoked by this call (ids only, never secrets).
+    pub revoked_agent_token_ids: Vec<Uuid>,
+    /// Number of active claimed/running leases still held by the worker.
+    pub active_leases: u64,
+}
+
 /// One worker-supplied run event in an ingestion batch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkerEventInput {

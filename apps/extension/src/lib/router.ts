@@ -28,6 +28,31 @@ import {
   type TaskSummary,
 } from "./api.ts";
 import {
+  RecordingError,
+  RecordingManager,
+} from "../background/recording.ts";
+import {
+  allRecordingItems,
+  attachExportMedia,
+  deleteRecordingItem,
+  loadRecordingItem,
+  loadRecordingStore,
+  persistRecordingStore,
+  recordingItemBlob,
+  recordingItemToUploadMetadata,
+  redactRecordingItemForUpload,
+  removeRecordingItem,
+  replaceRecordingAnnotations,
+  saveRecordingItem,
+  setActiveRecordingItem,
+  setRecordingDestination,
+  setRecordingSummary,
+  updateRecordingAnnotationNote,
+  clearRecordingStore,
+  type RecordingDraftLike,
+} from "./recording-drafts.ts";
+import { traceDocumentToJson } from "../background/recording-trace.ts";
+import {
   ConfigError,
   MAX_CACHED_PROJECTS,
   disconnectConfig,
@@ -105,6 +130,8 @@ export interface RouterDeps {
   readViewport(tabId: number): Promise<Viewport>;
   injectOverlayHost(tabId: number): Promise<void>;
   sendToTab(tabId: number, message: unknown): Promise<void>;
+  /** P5-04 recording/video/trace orchestrator (Chrome APIs injected into it). */
+  recording?: RecordingManager;
 }
 
 export class RouterError extends Error {
@@ -504,6 +531,20 @@ export function createRouter(deps: RouterDeps): Router {
     if (session) await closeOverlayForSession(session.draft_id);
     const store = await clearAllDrafts(deps.storage);
     try {
+      const recordingStore = await loadRecordingStore(deps.storage);
+      for (const item of allRecordingItems(recordingStore)) {
+        try {
+          await deps.recording?.mediaStore.delete(item.draft_id);
+        } catch {
+          // best effort
+        }
+      }
+      await clearRecordingStore(deps.storage);
+      await deps.recording?.cancelRecording().catch(() => {});
+    } catch {
+      // recording cleanup is best effort for screenshot-only stores
+    }
+    try {
       await persistQueueStore({ schema_version: 1, items: [] }, deps.storage);
     } catch {
       // best effort
@@ -513,15 +554,28 @@ export function createRouter(deps: RouterDeps): Router {
 
   async function handleDraftExportBundle(): Promise<MessageResponse> {
     const draftStore = await loadDraftStore(deps.storage);
+    let recordingStore;
+    try {
+      recordingStore = await loadRecordingStore(deps.storage);
+    } catch {
+      recordingStore = { schema_version: 1 as const, active_id: null, recordings: [], traces: [] };
+    }
+    const recordings: RecordingDraftLike[] = [];
+    for (const item of allRecordingItems(recordingStore)) {
+      recordings.push(
+        await attachExportMedia(item, deps.recording?.mediaStore ?? null, 2 * 1024 * 1024),
+      );
+    }
     const exported = await exportOfflineBundle(deps.storage, {
       now: now(),
       version: deps.version ?? "0.1.0",
       drafts: draftStore.drafts,
+      recordings,
     });
     return okResponse({
       filename: exported.filename,
       json: exported.json,
-      count: draftStore.drafts.length,
+      count: draftStore.drafts.length + recordings.length,
     });
   }
 
@@ -534,6 +588,7 @@ export function createRouter(deps: RouterDeps): Router {
       return okResponse({
         store: imported.store,
         imported_count: imported.imported_count,
+        imported_recordings_count: imported.imported_recordings_count,
       });
     } catch (error) {
       if (error instanceof OfflineBundleError) {
@@ -836,15 +891,287 @@ export function createRouter(deps: RouterDeps): Router {
     }
   }
 
+  async function uploadAnyDraft(
+    draftId: string,
+    raw: { projectId?: string; taskId?: string | null },
+  ): Promise<{ result: SubmitCaptureResult; receipt: UploadReceipt }> {
+    const screenshot = await loadDraft(draftId, deps.storage);
+    if (screenshot) return uploadDraft(draftId, raw);
+    if (deps.recording) {
+      const recording = await loadRecordingItem(draftId, deps.storage);
+      if (recording) return uploadRecordingDraft(draftId, recording, raw);
+    }
+    throw new RouterError("not_found", "Draft not found.", { status: 404 });
+  }
+
+  async function enforceUploadInitCaps(
+    api: AtriumApi,
+    projectId: string,
+    draft: RecordingDraftLike,
+    mediaBlob: Blob | undefined,
+    traceBlob: Blob | undefined,
+  ): Promise<void> {
+    const declaredSize = draft.kind === "video" ? (mediaBlob?.size ?? draft.media.size_bytes) : (traceBlob?.size ?? 0);
+    let limits: Record<string, unknown>;
+    try {
+      limits = await api.initUpload(projectId, {
+        kind: draft.kind,
+        source: "extension",
+        ...(declaredSize > 0 ? { declared_size_bytes: declaredSize } : {}),
+      });
+    } catch (error) {
+      if (error instanceof ApiError && [404, 405, 501].includes(error.status)) return;
+      throw error;
+    }
+    const numberField = (key: string): number | null => {
+      const value = limits[key];
+      return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+    };
+    if (draft.kind === "video") {
+      const maxMedia = numberField("max_media_bytes_for_kind");
+      if (maxMedia !== null && declaredSize > maxMedia) {
+        throw new ApiError({
+          status: 413,
+          code: "payload_too_large",
+          message: "Recording exceeds the server media size cap.",
+          details: { max_bytes: maxMedia },
+        });
+      }
+      const maxDuration = numberField("max_duration_ms");
+      if (maxDuration !== null && draft.media.duration_ms > maxDuration) {
+        throw new ApiError({
+          status: 422,
+          code: "validation_failed",
+          message: "Recording exceeds the server duration cap.",
+        });
+      }
+      const maxFps = numberField("max_fps");
+      if (maxFps !== null && draft.media.fps > maxFps) {
+        throw new ApiError({
+          status: 422,
+          code: "validation_failed",
+          message: "Recording exceeds the server frame-rate cap.",
+        });
+      }
+      const maxFrames = numberField("max_frame_count");
+      if (maxFrames !== null && draft.media.frame_count > maxFrames) {
+        throw new ApiError({
+          status: 422,
+          code: "validation_failed",
+          message: "Recording exceeds the server frame cap.",
+        });
+      }
+      const maxDimension = numberField("max_dimension");
+      if (
+        maxDimension !== null &&
+        (draft.media.width > maxDimension || draft.media.height > maxDimension)
+      ) {
+        throw new ApiError({
+          status: 422,
+          code: "validation_failed",
+          message: "Recording dimensions exceed the server cap.",
+        });
+      }
+      const allowed = Array.isArray(limits.allowed_media_mimes)
+        ? limits.allowed_media_mimes.filter((value): value is string => typeof value === "string")
+        : [];
+      if (allowed.length > 0 && !allowed.includes(draft.media.mime)) {
+        throw new ApiError({
+          status: 415,
+          code: "unsupported_media_type",
+          message: "Recording container is not accepted by the server.",
+        });
+      }
+    } else {
+      const maxTrace = numberField("max_trace_bytes");
+      if (maxTrace !== null && declaredSize > maxTrace) {
+        throw new ApiError({
+          status: 413,
+          code: "payload_too_large",
+          message: "Trace exceeds the server trace size cap.",
+          details: { max_bytes: maxTrace },
+        });
+      }
+    }
+  }
+
+  async function uploadRecordingDraft(
+    draftId: string,
+    draft: RecordingDraftLike,
+    raw: { projectId?: string; taskId?: string | null },
+  ): Promise<{ result: SubmitCaptureResult; receipt: UploadReceipt }> {
+    if (!deps.recording) {
+      throw new RouterError("recording_unavailable", "Recording upload is unavailable.", { status: 422 });
+    }
+    const config = await requireConnectedConfig();
+    const projectId =
+      typeof raw.projectId === "string" && raw.projectId.trim()
+        ? raw.projectId.trim()
+        : config.project_id;
+    if (!projectId) {
+      throw new RouterError(
+        "project_required",
+        "No project is selected for this connection. Reconnect to Atrium to pick a project.",
+        { status: 422 },
+      );
+    }
+    if (!isAllowedProjectId(config, projectId)) {
+      throw new RouterError("validation_failed", "Project is not available to this connection.", {
+        status: 422,
+      });
+    }
+    let resolvedTaskId: string | null | undefined;
+    if ("taskId" in raw) {
+      if (raw.taskId === null || raw.taskId === "") resolvedTaskId = null;
+      else if (typeof raw.taskId === "string" && isUuidV7(raw.taskId.trim())) {
+        resolvedTaskId = raw.taskId.trim();
+      } else {
+        throw new RouterError("validation_failed", "taskId must be a UUIDv7.", { status: 422 });
+      }
+    } else {
+      resolvedTaskId = draft.task_id;
+    }
+    const metadata = recordingItemToUploadMetadata(draft, {
+      ...(resolvedTaskId !== undefined ? { task_id: resolvedTaskId } : {}),
+    });
+    let mediaBlob: Blob | undefined;
+    let traceBlob: Blob | undefined;
+    if (draft.kind === "video") {
+      const blob = await recordingItemBlob(draft, deps.recording.mediaStore);
+      if (!blob || blob.size <= 0) {
+        throw new RouterError(
+          "recording_media_missing",
+          "The recorded video is no longer available locally.",
+          { status: 422 },
+        );
+      }
+      mediaBlob = blob;
+      if (draft.trace) {
+        traceBlob = new Blob([traceDocumentToJson(draft.trace)], { type: "application/json" });
+      }
+    } else {
+      traceBlob = new Blob([traceDocumentToJson(draft.trace)], { type: "application/json" });
+    }
+    const scope = uploadScope(config.server_url, config.profile?.account_id ?? null);
+    let queue = await loadQueueStore(deps.storage);
+    let queueItem = queueItemForDraft(queue, draftId);
+    if (
+      !queueItem ||
+      queueItem.server_origin !== scope.server_origin ||
+      queueItem.account_id !== scope.account_id
+    ) {
+      queue = enqueueDraft(removeQueueItem(queue, draftId), draft, {
+        projectId,
+        serverUrl: config.server_url,
+        accountId: config.profile?.account_id ?? null,
+        now: now(),
+      });
+      queueItem = queueItemForDraft(queue, draftId);
+      await persistQueueStore(queue, deps.storage);
+    }
+    if (!queueItem) {
+      throw new RouterError("failed", "Could not queue the recording for upload.");
+    }
+    const api = apiFor(config);
+    try {
+      await enforceUploadInitCaps(api, projectId, draft, mediaBlob, traceBlob);
+      const mediaFilename =
+        draft.kind === "video"
+          ? draft.media.mime === "video/mp4"
+            ? "capture.mp4"
+            : "capture.webm"
+          : undefined;
+      const result = await api.submitCapture({
+        projectId,
+        submission: metadata,
+        ...(mediaBlob ? { mediaBlob, ...(mediaFilename ? { mediaFilename } : {}) } : {}),
+        ...(traceBlob ? { traceBlob, traceFilename: "trace.json" } : {}),
+        idempotencyKey: queueItem.idempotency_key,
+      });
+      const latestQueue = await loadQueueStore(deps.storage);
+      await persistQueueStore(removeQueueItem(latestQueue, draftId), deps.storage);
+      await deleteRecordingItem(draftId, deps.storage);
+      try {
+        await deps.recording.mediaStore.delete(draftId);
+      } catch {
+        // best effort
+      }
+      const safeDraft = redactRecordingItemForUpload(draft);
+      const receipt: UploadReceipt = {
+        schema_version: 1,
+        draft_id: draftId,
+        capture_id: result.capture_id,
+        round_id: result.round_id,
+        project_id: projectId,
+        server_origin: scope.server_origin,
+        page_title: safeDraft.page_title,
+        url: safeDraft.url,
+        created_at: now().toISOString(),
+        ...(resolvedTaskId ? { task_id: resolvedTaskId } : {}),
+      };
+      await appendReceipt(receipt, deps.storage);
+      return { result, receipt };
+    } catch (error) {
+      const message = redactSecrets(errorMessage(error), [config.token]).slice(0, 500) || "Upload failed.";
+      const retryable = isRetryableApiError(error);
+      const retryAfterMs = error instanceof ApiError ? error.retryAfterMs : null;
+      const latestQueue = await loadQueueStore(deps.storage);
+      if (queueItemForDraft(latestQueue, draftId)) {
+        await persistQueueStore(
+          recordUploadFailure(latestQueue, draftId, {
+            retryable,
+            error: message,
+            retryAfterMs,
+            now: now(),
+          }),
+          deps.storage,
+        );
+      }
+      try {
+        const safe = redactRecordingItemForUpload(draft);
+        if (retryable) {
+          const { last_error: _drop, ...rest } = safe;
+          await saveRecordingItem({ ...rest, upload_state: "local" }, { activate: false }, deps.storage);
+        } else {
+          await saveRecordingItem(
+            { ...safe, upload_state: "failed", last_error: message },
+            { activate: false },
+            deps.storage,
+          );
+        }
+      } catch {
+        // Draft persistence is best effort; original error is returned.
+      }
+      throw error;
+    }
+  }
+
   async function handleApiSubmitCapture(raw: Record<string, unknown>): Promise<MessageResponse> {
     const draftId = requireDraftId(raw);
-    const upload = await uploadDraft(draftId, {
+    const upload = await uploadAnyDraft(draftId, {
       ...(typeof raw.projectId === "string" ? { projectId: raw.projectId } : {}),
       ...("taskId" in raw ? { taskId: raw.taskId as string | null } : {}),
     });
     return okResponse({
       result: upload.result,
       draft_id: draftId,
+      receipt: upload.receipt,
+    });
+  }
+
+  async function handleApiSubmitRecording(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const recordingId =
+      typeof raw.recordingId === "string" && raw.recordingId.trim() ? raw.recordingId.trim() : requireDraftId(raw);
+    if (!isUuidV7(recordingId)) {
+      throw new RouterError("validation_failed", "A valid recordingId is required.", { status: 422 });
+    }
+    const upload = await uploadAnyDraft(recordingId, {
+      ...(typeof raw.projectId === "string" ? { projectId: raw.projectId } : {}),
+      ...("taskId" in raw ? { taskId: raw.taskId as string | null } : {}),
+    });
+    return okResponse({
+      result: upload.result,
+      recording_id: recordingId,
       receipt: upload.receipt,
     });
   }
@@ -869,7 +1196,7 @@ export function createRouter(deps: RouterDeps): Router {
     let remaining = 0;
     for (const item of due) {
       try {
-        await uploadDraft(item.draft_id, { projectId: item.project_id });
+        await uploadAnyDraft(item.draft_id, { projectId: item.project_id });
         sent.push(item.draft_id);
       } catch (error) {
         if (error instanceof ApiError || error instanceof RouterError || error instanceof Error) {
@@ -898,6 +1225,185 @@ export function createRouter(deps: RouterDeps): Router {
   async function handleReceiptList(): Promise<MessageResponse> {
     const store = await loadReceiptStore(deps.storage);
     return okResponse({ store });
+  }
+
+  // ------------------------------------------------------------------ P5-04 recording/video/trace
+
+  function requireRecordingManager(): RecordingManager {
+    if (!deps.recording) {
+      throw new RouterError("recording_unavailable", "Recording is unavailable in this context.", {
+        status: 422,
+      });
+    }
+    return deps.recording;
+  }
+
+  async function activeTabViewport(tabId: number | undefined): Promise<Viewport | undefined> {
+    if (typeof tabId !== "number") return undefined;
+    try {
+      return await deps.readViewport(tabId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  function requireRecordingId(raw: Record<string, unknown>): string {
+    if (typeof raw.recordingId !== "string" || !isUuidV7(raw.recordingId.trim())) {
+      throw new RouterError("validation_failed", "A valid recordingId is required.", { status: 422 });
+    }
+    return raw.recordingId.trim();
+  }
+
+  async function handleRecordingStart(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const manager = requireRecordingManager();
+    const tab = await deps.getActiveTab();
+    const viewport = await activeTabViewport(tab.id);
+    const status = await manager.startRecording({
+      tab,
+      ...(viewport ? { viewport } : {}),
+      attachTrace: raw.attachTrace === true,
+      userInitiated: raw.userInitiated === true,
+    });
+    return okResponse({ status });
+  }
+
+  async function handleTraceStart(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const manager = requireRecordingManager();
+    const tab = await deps.getActiveTab();
+    const viewport = await activeTabViewport(tab.id);
+    const status = await manager.startTrace({
+      tab,
+      ...(viewport ? { viewport } : {}),
+      userInitiated: raw.userInitiated === true,
+    });
+    return okResponse({ status });
+  }
+
+  async function handleRecordingStop(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const manager = requireRecordingManager();
+    if (raw.kind === "trace") {
+      return okResponse({ status: await manager.stopTrace() });
+    }
+    return okResponse({ status: await manager.stopRecording() });
+  }
+
+  async function handleRecordingList(): Promise<MessageResponse> {
+    const store = await loadRecordingStore(deps.storage);
+    return okResponse({ store });
+  }
+
+  async function handleRecordingGet(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const recordingId = requireRecordingId(raw);
+    const draft = await loadRecordingItem(recordingId, deps.storage);
+    if (!draft) throw new RouterError("not_found", "Recording draft not found.", { status: 404 });
+    return okResponse({ draft });
+  }
+
+  async function handleRecordingSetActive(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const recordingId = raw.recordingId === null ? null : requireRecordingId(raw);
+    try {
+      const store = await setActiveRecordingItem(recordingId, deps.storage);
+      return okResponse({ store });
+    } catch {
+      throw new RouterError("not_found", "Recording draft not found.", { status: 404 });
+    }
+  }
+
+  async function handleRecordingDelete(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const recordingId = requireRecordingId(raw);
+    try {
+      await deps.recording?.mediaStore.delete(recordingId);
+    } catch {
+      // best effort
+    }
+    const store = await deleteRecordingItem(recordingId, deps.storage);
+    try {
+      const queue = await loadQueueStore(deps.storage);
+      if (queueItemForDraft(queue, recordingId)) {
+        await persistQueueStore(removeQueueItem(queue, recordingId), deps.storage);
+      }
+    } catch {
+      // queue cleanup is best effort
+    }
+    return okResponse({ store });
+  }
+
+  async function handleRecordingSetAnnotations(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const recordingId = requireRecordingId(raw);
+    const draft = await loadRecordingItem(recordingId, deps.storage);
+    if (!draft) throw new RouterError("not_found", "Recording draft not found.", { status: 404 });
+    const updated = replaceRecordingAnnotations(draft, raw.annotations as Annotation[], now());
+    await saveRecordingItem(updated, { activate: true }, deps.storage);
+    return okResponse({ draft: updated });
+  }
+
+  async function handleRecordingUpdateNote(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const recordingId = requireRecordingId(raw);
+    if (typeof raw.annotationId !== "string" || typeof raw.note !== "string") {
+      throw new RouterError("malformed_request", "annotationId and note are required.", {
+        status: 400,
+      });
+    }
+    const draft = await loadRecordingItem(recordingId, deps.storage);
+    if (!draft) throw new RouterError("not_found", "Recording draft not found.", { status: 404 });
+    const updated = updateRecordingAnnotationNote(draft, raw.annotationId, raw.note, now());
+    await saveRecordingItem(updated, { activate: true }, deps.storage);
+    return okResponse({ draft: updated });
+  }
+
+  async function handleRecordingSetSummary(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const recordingId = requireRecordingId(raw);
+    if (typeof raw.summary !== "string") {
+      throw new RouterError("malformed_request", "summary is required.", { status: 400 });
+    }
+    const draft = await loadRecordingItem(recordingId, deps.storage);
+    if (!draft) throw new RouterError("not_found", "Recording draft not found.", { status: 404 });
+    const updated = setRecordingSummary(draft, raw.summary, now());
+    await saveRecordingItem(updated, { activate: true }, deps.storage);
+    return okResponse({ draft: updated });
+  }
+
+  async function handleRecordingSetDestination(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const recordingId = requireRecordingId(raw);
+    const draft = await loadRecordingItem(recordingId, deps.storage);
+    if (!draft) throw new RouterError("not_found", "Recording draft not found.", { status: 404 });
+    const destination: { project_id?: string | null; task_id?: string | null } = {};
+    if ("projectId" in raw) {
+      if (raw.projectId !== null && typeof raw.projectId !== "string") {
+        throw new RouterError("malformed_request", "projectId must be a string or null.", { status: 400 });
+      }
+      if (typeof raw.projectId === "string" && raw.projectId.trim()) {
+        const projectId = raw.projectId.trim();
+        const config = await loadConfig(deps.storage);
+        if (!isAllowedProjectId(config, projectId)) {
+          throw new RouterError("validation_failed", "Project is not available to this connection.", {
+            status: 422,
+          });
+        }
+        destination.project_id = projectId;
+      } else {
+        destination.project_id = null;
+      }
+    }
+    if ("taskId" in raw) {
+      if (raw.taskId !== null && typeof raw.taskId !== "string") {
+        throw new RouterError("malformed_request", "taskId must be a string or null.", { status: 400 });
+      }
+      const taskId = typeof raw.taskId === "string" ? raw.taskId.trim() : "";
+      if (taskId && !isUuidV7(taskId)) {
+        throw new RouterError("validation_failed", "taskId must be a UUIDv7.", { status: 422 });
+      }
+      destination.task_id = taskId || null;
+    }
+    const updated = setRecordingDestination(draft, destination, now());
+    await saveRecordingItem(updated, { activate: true }, deps.storage);
+    return okResponse({ draft: updated });
+  }
+
+  async function handleOffscreenRecordingMessage(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const manager = requireRecordingManager();
+    const status = await manager.handleOffscreenMessage(raw);
+    return okResponse({ status });
   }
 
   async function route(raw: Record<string, unknown>): Promise<MessageResponse> {
@@ -943,6 +1449,8 @@ export function createRouter(deps: RouterDeps): Router {
         return handleApiTestConnection(raw);
       case MSG.apiSubmitCapture:
         return handleApiSubmitCapture(raw);
+      case MSG.apiSubmitRecording:
+        return handleApiSubmitRecording(raw);
       case MSG.apiProcessQueue:
         return handleApiProcessQueue(raw);
       case MSG.apiListTasks:
@@ -951,6 +1459,56 @@ export function createRouter(deps: RouterDeps): Router {
         return handleApiCreateTaskFromCapture(raw);
       case MSG.apiAttachCapture:
         return handleApiAttachCapture(raw);
+      case MSG.recordingStart:
+        return handleRecordingStart(raw);
+      case MSG.recordingStop:
+        return handleRecordingStop(raw);
+      case MSG.recordingCancel: {
+        const manager = requireRecordingManager();
+        return okResponse({ status: await manager.cancelRecording() });
+      }
+      case MSG.recordingStatusGet: {
+        const manager = requireRecordingManager();
+        return okResponse({ status: await manager.getStatus() });
+      }
+      case MSG.recordingList:
+        return handleRecordingList();
+      case MSG.recordingGet:
+        return handleRecordingGet(raw);
+      case MSG.recordingSetActive:
+        return handleRecordingSetActive(raw);
+      case MSG.recordingDelete:
+        return handleRecordingDelete(raw);
+      case MSG.recordingSetAnnotations:
+        return handleRecordingSetAnnotations(raw);
+      case MSG.recordingUpdateNote:
+        return handleRecordingUpdateNote(raw);
+      case MSG.recordingSetSummary:
+        return handleRecordingSetSummary(raw);
+      case MSG.recordingSetDestination:
+        return handleRecordingSetDestination(raw);
+      case MSG.traceStart:
+        return handleTraceStart(raw);
+      case MSG.traceStop: {
+        const manager = requireRecordingManager();
+        return okResponse({ status: await manager.stopTrace() });
+      }
+      case MSG.traceAction: {
+        const manager = deps.recording;
+        if (manager) {
+          manager.handleActionMessage(
+            raw,
+            typeof raw.tabId === "number" && Number.isInteger(raw.tabId) ? raw.tabId : undefined,
+          );
+        }
+        return okResponse({ accepted: true });
+      }
+      case MSG.recordingChunk:
+      case MSG.recordingWarningEvent:
+      case MSG.recordingCompleteEvent:
+      case MSG.recordingErrorEvent:
+      case MSG.recordingStateEvent:
+        return handleOffscreenRecordingMessage(raw);
       case MSG.receiptList:
         return handleReceiptList();
       default:
@@ -979,6 +1537,12 @@ export function createRouter(deps: RouterDeps): Router {
         ...(error.details !== undefined
           ? { details: redactJsonValue(error.details) }
           : {}),
+      });
+    }
+    if (error instanceof RecordingError) {
+      return errorResponse(error.code, redactSecrets(error.message), {
+        ...(error.status !== undefined ? { status: error.status } : {}),
+        ...(error.details !== undefined ? { details: redactJsonValue(error.details) } : {}),
       });
     }
     if (error instanceof ConfigError) {

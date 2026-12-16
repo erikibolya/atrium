@@ -13,6 +13,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod capture;
 pub mod commands;
 pub mod deeplink;
 pub mod events;
@@ -21,6 +22,7 @@ pub mod security;
 pub mod settings;
 pub mod tray;
 pub mod updater;
+pub mod version;
 pub mod windows;
 
 use std::path::PathBuf;
@@ -223,6 +225,23 @@ pub fn run() {
             notifications::notification_show,
             notifications::tray_set_badge,
             updater::updater_status,
+            version::version_info,
+            capture::commands::capture_capabilities,
+            capture::commands::capture_list_sources,
+            capture::commands::capture_snapshot,
+            capture::commands::capture_video_start,
+            capture::commands::capture_video_stop,
+            capture::commands::capture_video_cancel,
+            capture::commands::capture_hotkey_status,
+            capture::commands::capture_hotkey_register,
+            capture::commands::capture_hotkey_unregister,
+            capture::commands::capture_draft_save,
+            capture::commands::capture_draft_load,
+            capture::commands::capture_draft_list,
+            capture::commands::capture_draft_delete,
+            capture::commands::capture_upload,
+            capture::commands::capture_intake_create_task,
+            capture::commands::capture_intake_attach,
         ])
         .setup(|app| {
             let config_dir = app.path().app_config_dir().unwrap_or_else(|_| {
@@ -232,6 +251,12 @@ pub fn run() {
             let state = BackendState::new(config_dir, Arc::new(KeyringBackend));
             let startup_theme = state.native_theme();
             app.manage(state);
+            let capture_data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("dev.erikibolya.atrium"));
+            let _ = std::fs::create_dir_all(&capture_data_dir);
+            app.manage(capture::CaptureState::new(capture_data_dir));
             app.manage(notifications::TrayBadgeState::default());
             tray::setup_tray(app)?;
             // Apply the cached theme before showing the Hub window (no white flash).

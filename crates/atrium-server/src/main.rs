@@ -1,11 +1,13 @@
 //! Atrium control-plane server binary entry point.
 
-use atrium_server::{AppState, ServerConfig, build_router, db, init_tracing};
+use atrium_server::{AppState, ServerConfig, build_router, db};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig::from_env()?;
-    init_tracing(config.log_filter());
+    let log_config = atrium_server::observability::LogStoreConfig::from_env();
+    let _ = atrium_server::observability::init_tracing(config.log_filter(), log_config);
+    atrium_server::observability::mark_process_started();
     tracing::info!(
         bind = %config.bind_addr(),
         database = %config.redacted_database_url(),

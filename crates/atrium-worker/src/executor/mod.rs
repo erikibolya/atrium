@@ -68,6 +68,7 @@ use crate::opencode::{
     OpenCodeClient, OpenCodeConfig, OpenCodeError, OpenCodeProcessConfig, OpenCodeResult,
     OpenCodeRuntime, SecretValue,
 };
+use crate::proof::ProofRoundUploader;
 use crate::runtime::{
     CommandCancelReason, CommandContext, CommandExecutionResult, CommandHandler, EventSink,
     HandlerFuture,
@@ -89,6 +90,7 @@ pub type RuntimeProvider = Arc<
 #[derive(Clone)]
 pub struct AtriumExecutor {
     provider: RuntimeProvider,
+    proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
 }
 
 impl std::fmt::Debug for AtriumExecutor {
@@ -107,7 +109,18 @@ impl AtriumExecutor {
     /// Creates an executor with an injectable runtime provider.
     #[must_use]
     pub fn new(provider: RuntimeProvider) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            proof_uploader: None,
+        }
+    }
+
+    /// Overrides the proof round uploader (tests inject a fake; production builds the HTTP wire
+    /// on demand from the worker configuration).
+    #[must_use]
+    pub fn with_proof_uploader(mut self, uploader: Arc<dyn ProofRoundUploader>) -> Self {
+        self.proof_uploader = Some(uploader);
+        self
     }
 
     /// Creates the production executor using the P2-05 HTTP+SSE `OpenCodeClient` and P2-04 runner.
@@ -131,7 +144,13 @@ impl AtriumExecutor {
         }
         match &context.command.payload {
             CommandPayload::RunTask(payload) => {
-                run_task::execute(&self.provider, &context, payload).await
+                run_task::execute(
+                    &self.provider,
+                    self.proof_uploader.clone(),
+                    &context,
+                    payload,
+                )
+                .await
             }
             CommandPayload::MergeRun(payload) => {
                 merge_run::execute(&self.provider, &context, payload).await

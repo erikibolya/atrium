@@ -36,13 +36,22 @@ test("source manifest is MV3 Atrium Capture with minimal least-privilege permiss
   assert.equal(manifest.minimum_chrome_version, "116");
   assert.deepEqual([...manifest.permissions].sort(), [
     "activeTab",
+    "debugger",
     "scripting",
     "sidePanel",
     "storage",
     "tabs",
   ]);
-  for (const forbidden of ["tabCapture", "offscreen", "debugger", "<all_urls>"]) {
+  // Privacy review (P5-04): tabCapture/offscreen are optional and requested only from the
+  // explicit Record click; debugger is declared because Chromium forbids it as optional, but is
+  // attached only after explicit trace consent with a visible banner and immediate detach.
+  assert.deepEqual([...manifest.optional_permissions].sort(), ["offscreen", "tabCapture"]);
+  assert.equal(manifest.optional_permissions.includes("debugger"), false);
+  assert.equal(manifest.permissions.includes("tabCapture"), false);
+  assert.equal(manifest.permissions.includes("offscreen"), false);
+  for (const forbidden of ["<all_urls>", "desktopCapture", "webRequest", "cookies", "history"]) {
     assert.equal(manifest.permissions.includes(forbidden), false);
+    assert.equal((manifest.optional_permissions ?? []).includes(forbidden), false);
   }
   assert.equal(manifest.host_permissions, undefined);
   assert.deepEqual([...manifest.optional_host_permissions].sort(), [
@@ -65,16 +74,20 @@ test("source manifest is MV3 Atrium Capture with minimal least-privilege permiss
   assert.match(csp, /frame-src 'self'/);
   assert.equal(/unsafe-inline|unsafe-eval|unsafe-hashes|wasm-unsafe-eval/.test(csp), false);
   assert.equal(/https?:\/\//.test(csp), false);
-  // Recording/video/debugger permissions stay deferred to P5-04 with privacy review.
-  for (const deferred of ["tabCapture", "offscreen", "debugger"]) {
-    assert.equal(manifest.permissions.includes(deferred), false);
-  }
+  // Offscreen document is extension-origin only (no web_accessible_resources entry needed).
+  assert.equal(
+    manifest.web_accessible_resources.some((entry: { resources: string[] }) =>
+      entry.resources.includes("offscreen.html"),
+    ),
+    false,
+  );
 });
 
 test("build stamps package version into dist manifest and ships every referenced file", () => {
   assert.ok(distManifest, "dist/manifest.json must exist (run npm run build)");
   assert.equal(distManifest.version, pkg.version);
   assert.deepEqual(distManifest.permissions, manifest.permissions);
+  assert.deepEqual(distManifest.optional_permissions, manifest.optional_permissions);
   assert.deepEqual(distManifest.optional_host_permissions, manifest.optional_host_permissions);
   for (const file of [
     distManifest.background.service_worker,
@@ -87,7 +100,7 @@ test("build stamps package version into dist manifest and ships every referenced
   ]) {
     assert.equal(distFileExists(String(file)), true, `missing dist file: ${file}`);
   }
-  for (const htmlFile of ["sidepanel.html", "overlay.html"]) {
+  for (const htmlFile of ["sidepanel.html", "overlay.html", "offscreen.html"]) {
     const html = readFileSync(path.join(distDir, htmlFile), "utf8");
     assert.equal(/<script\b(?![^>]*\bsrc=)[^>]*>/i.test(html), false, `${htmlFile} has inline script`);
     for (const match of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
@@ -107,6 +120,9 @@ test("dist includes bundled entries, theme tokens, icons and no source maps in p
     "overlay.js",
     "overlay.css",
     "overlay-host.js",
+    "offscreen.js",
+    "offscreen.html",
+    "action-trace.js",
     "theme-init.js",
     "tokens.css",
     "icons/16.png",
@@ -143,12 +159,26 @@ test("dist includes bundled entries, theme tokens, icons and no source maps in p
   assert.ok(backgroundBundle.includes("/api/v1/projects"));
   assert.ok(backgroundBundle.includes("/api/v1/auth/me"));
   assert.ok(backgroundBundle.includes("metadata"));
+  assert.ok(backgroundBundle.includes("atrium.recording.start"));
+  assert.ok(backgroundBundle.includes("atrium.offscreen.recording.start"));
+  assert.ok(backgroundBundle.includes("atrium.trace.start"));
+  // P5-04 offscreen/action-trace bundles stay isolated from connection config/storage.
+  const offscreenBundle = readFileSync(path.join(distDir, "offscreen.js"), "utf8");
+  assert.ok(offscreenBundle.includes("atrium.offscreen.recording.start"));
+  assert.equal(offscreenBundle.includes("atrium.config.v1"), false);
+  assert.equal(offscreenBundle.includes("chrome.storage"), false);
+  const actionTraceBundle = readFileSync(path.join(distDir, "action-trace.js"), "utf8");
+  assert.ok(actionTraceBundle.includes("atrium.trace.action"));
+  assert.equal(actionTraceBundle.includes("chrome.storage"), false);
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(actionTraceBundle), false);
   // No framework runtime in injected pages / extension bundles.
   for (const frameworkMarker of ["react.production", "ReactDOM", "__REACT_DEVTOOLS", "vue.runtime"]) {
     assert.equal(backgroundBundle.includes(frameworkMarker), false);
     assert.equal(hostBundle.includes(frameworkMarker), false);
+    assert.equal(offscreenBundle.includes(frameworkMarker), false);
+    assert.equal(actionTraceBundle.includes(frameworkMarker), false);
   }
-  for (const htmlFile of ["sidepanel.html", "overlay.html"]) {
+  for (const htmlFile of ["sidepanel.html", "overlay.html", "offscreen.html"]) {
     const html = readFileSync(path.join(distDir, htmlFile), "utf8");
     assert.equal(/\beval\s*\(/.test(html), false);
     assert.equal(/<script[^>]+src=["']https?:/i.test(html), false);

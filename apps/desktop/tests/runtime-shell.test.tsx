@@ -161,10 +161,12 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     );
     expect(document.title).toBe("Atrium Design");
     expect(screen.getByRole("heading", { name: "Atrium Design" })).toBeInTheDocument();
-    expect(screen.getByText("window: studio")).toBeInTheDocument();
+    // P6-05 wires the real Studio module here; the P6-01 placeholder is gone.
+    expect(document.querySelector('[data-studio-module="studio"]')).not.toBeNull();
+    expect(screen.queryByText("window: studio")).not.toBeInTheDocument();
     const rail = screen.getByRole("navigation", { name: "Workspace modules" });
     expect(within(rail).getByRole("button", { name: "Design" })).toHaveAttribute("aria-current", "page");
-    await user.click(screen.getByRole("button", { name: "Back to Hub" }));
+    await user.click(within(rail).getByRole("button", { name: "Hub" }));
     expect(fake.calls.windowOpen).toContain("hub");
   });
 

@@ -1,0 +1,1338 @@
+//! P4-07 rebuild/recovery HTTP tests: manager+ auth/CSRF/PAT/read-only/archived, idempotency,
+//! concurrent single-active job, retry cap/backoff, typed unrecoverable states, provenance/handoff
+//! recovery, audit/events and immutable decisions/history with no merge side effects.
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::too_many_arguments
+)]
+
+#[path = "p2_07_support/mod.rs"]
+mod p207;
+#[path = "p4_06_support/mod.rs"]
+mod p406;
+#[path = "p4_07_support/mod.rs"]
+mod p407;
+mod support;
+
+use atrium_contracts::design::{CreateDesignDecisionRequest, DesignDecisionKind};
+use axum::http::{HeaderMap, Method, StatusCode};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use p207::{TestApp, bearer_headers, create_pat, send, send_json};
+use p407::{
+    approve_variant_decision, assert_preview_headers, complete_rebuild_with_preview,
+    design_job_count_for_study, event_types_for_project, fail_rebuild_command, fetch_preview,
+    preview_job_count, preview_rebuild_row, rebuild_url, render_one_variant, send_rebuild,
+    send_scan, soft_delete_artifact, with_idem, worker_command_count_for_project,
+};
+use support::db::migrated_test_db_or_skip;
+
+async fn create_handoff(
+    app: &TestApp,
+    session: &p207::Session,
+    project: Uuid,
+    study_id: Uuid,
+) -> Value {
+    let response = send_json(
+        app,
+        Method::POST,
+        &p406::study_child_url(project, study_id, "/decision-handoff"),
+        session.mutation_headers(),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    response.body
+}
+
+#[tokio::test]
+async fn rebuild_manual_idempotency_auth_provenance_handoff_and_immutable_history() {
+    let Some(db) = migrated_test_db_or_skip(
+        "rebuild_manual_idempotency_auth_provenance_handoff_and_immutable_history",
+    )
+    .await
+    else {
+        return;
+    };
+    let app = TestApp::new(&db, 4 * 1024 * 1024);
+    let (
+        _owner,
+        manager,
+        _member,
+        _viewer,
+        _tester,
+        _outsider,
+        project,
+        project_b,
+        _owner_session,
+        manager_session,
+        member_session,
+        viewer_session,
+        _tester_session,
+    ) = p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member_session,
+        project,
+        b"<!doctype html><html><body><h1>Original preview</h1></body></html>",
+    )
+    .await;
+    let decision_id = approve_variant_decision(
+        &app,
+        &member_session,
+        project,
+        rendered.study_id,
+        rendered.variant_id,
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let handoff = create_handoff(&app, &member_session, project, rendered.study_id).await;
+    assert_eq!(handoff["handoff"]["pending_rebuild"], true);
+    let implementation_task_id = handoff["implementation_task"]["id"]
+        .as_str()
+        .expect("impl task id")
+        .to_owned();
+    let handoff_id = handoff["handoff"]["id"]
+        .as_str()
+        .expect("handoff id")
+        .to_owned();
+
+    // Snapshot immutable/history state before rebuilding.
+    let decision_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM design_decisions WHERE study_id = $1")
+            .bind(rendered.study_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("decision count");
+    let decision_id_check: Uuid =
+        sqlx::query_scalar("SELECT id FROM design_decisions WHERE study_id = $1")
+            .bind(rendered.study_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("decision id");
+    assert_eq!(decision_id_check, decision_id);
+    let variant_count_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM design_variants WHERE study_id = $1")
+            .bind(rendered.study_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("variant count");
+    let original_job = sqlx::query(
+        "SELECT state, result_manifest::text AS manifest, artifact_refs::text AS refs \
+         FROM design_render_jobs WHERE id = $1",
+    )
+    .bind(rendered.design_job_id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("original job");
+    let original_job_state: String = original_job.get("state");
+    let original_job_manifest: String = original_job.get("manifest");
+    let original_job_refs: String = original_job.get("refs");
+    let study_state_before: String =
+        sqlx::query_scalar("SELECT state FROM design_studies WHERE id = $1")
+            .bind(rendered.study_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("study state");
+    assert_eq!(study_state_before, "approved");
+
+    // Auth matrix: unauthenticated 401, member/viewer 403, CSRF required, PAT scope/read-only.
+    let unauth = send(
+        &app,
+        Method::POST,
+        &rebuild_url(project, rendered.variant_id),
+        HeaderMap::new(),
+        Some(b"{}".to_vec()),
+    )
+    .await;
+    unauth.assert_error(StatusCode::UNAUTHORIZED, "auth_required");
+    send_rebuild(
+        &app,
+        member_session.mutation_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await
+    .assert_error(StatusCode::FORBIDDEN, "forbidden");
+    send_rebuild(
+        &app,
+        viewer_session.mutation_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await
+    .assert_error(StatusCode::FORBIDDEN, "forbidden");
+    send_rebuild(
+        &app,
+        member_session.read_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await
+    .assert_error(StatusCode::FORBIDDEN, "csrf_failed");
+    let manager_read_pat = create_pat(
+        &app.pool,
+        manager,
+        &[project],
+        &["design:read"],
+        false,
+        "p407-manager-read",
+    )
+    .await;
+    send_rebuild(
+        &app,
+        bearer_headers(&manager_read_pat),
+        project,
+        rendered.variant_id,
+    )
+    .await
+    .assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+    let manager_readonly_pat = create_pat(
+        &app.pool,
+        manager,
+        &[project],
+        &["design:write"],
+        true,
+        "p407-manager-readonly",
+    )
+    .await;
+    send_rebuild(
+        &app,
+        bearer_headers(&manager_readonly_pat),
+        project,
+        rendered.variant_id,
+    )
+    .await
+    .assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+    let wrong_project_pat = create_pat(
+        &app.pool,
+        manager,
+        &[project_b],
+        &["design:write"],
+        false,
+        "p407-manager-wrong-project",
+    )
+    .await;
+    send_rebuild(
+        &app,
+        bearer_headers(&wrong_project_pat),
+        project,
+        rendered.variant_id,
+    )
+    .await
+    .assert_error(StatusCode::NOT_FOUND, "not_found");
+
+    let manager_write_pat = create_pat(
+        &app.pool,
+        manager,
+        &[project],
+        &["design:write"],
+        false,
+        "p407-manager-write",
+    )
+    .await;
+    let headers = with_idem(bearer_headers(&manager_write_pat), "p407-rebuild-key-1");
+    let created = send_json(
+        &app,
+        Method::POST,
+        &rebuild_url(project, rendered.variant_id),
+        headers.clone(),
+        Some(&json!({ "reason": "handoff pending rebuild" })),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text);
+    assert_eq!(created.header("x-atrium-idempotent-replay"), None);
+    assert_eq!(created.body["replayed"], false);
+    let job = created.body["job"].clone();
+    let rebuild_job_id = job["id"].as_str().expect("job id").to_owned();
+    assert_eq!(job["state"], "queued");
+    assert_eq!(job["trigger"], "manual");
+    assert_eq!(job["attempt"], 1);
+    assert_eq!(job["max_attempts"], 3);
+    assert_eq!(job["adapter"], "static-html");
+    assert_eq!(job["source_ref"], "dev");
+    assert_eq!(job["variant_id"], rendered.variant_id.to_string());
+    assert_eq!(job["study_id"], rendered.study_id.to_string());
+    assert!(job["design_render_job_id"].is_string());
+    assert!(job["command_id"].is_string());
+    assert_eq!(job["idempotency_key"], "p407-rebuild-key-1");
+    let original_refs = job["original_artifacts"].as_array().expect("original refs");
+    assert!(original_refs.iter().any(|item| {
+        item["role"] == "preview" && item["artifact_id"] == rendered.preview_artifact_id.to_string()
+    }));
+    assert!(
+        original_refs
+            .iter()
+            .any(|item| item["role"] == "screenshot")
+    );
+
+    let preview_jobs_after_first = preview_job_count(&app, rendered.variant_id).await;
+    let design_jobs_after_first = design_job_count_for_study(&app, rendered.study_id).await;
+    let commands_after_first = worker_command_count_for_project(&app, project).await;
+    assert_eq!(preview_jobs_after_first, 1);
+    assert_eq!(design_jobs_after_first, 2);
+    assert_eq!(commands_after_first, 2);
+
+    // Idempotent replay of the same key/body returns the same job and creates no new work.
+    let replay = send_json(
+        &app,
+        Method::POST,
+        &rebuild_url(project, rendered.variant_id),
+        headers.clone(),
+        Some(&json!({ "reason": "handoff pending rebuild" })),
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::OK, "{}", replay.text);
+    assert_eq!(replay.header("x-atrium-idempotent-replay"), Some("true"));
+    assert_eq!(replay.body["replayed"], true);
+    assert_eq!(replay.body["job"]["id"], rebuild_job_id);
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 1);
+    assert_eq!(design_job_count_for_study(&app, rendered.study_id).await, 2);
+    assert_eq!(worker_command_count_for_project(&app, project).await, 2);
+
+    // Same idempotency key with different body -> 409 idempotency_conflict.
+    let conflict = send_json(
+        &app,
+        Method::POST,
+        &rebuild_url(project, rendered.variant_id),
+        headers,
+        Some(&json!({ "reason": "different body" })),
+    )
+    .await;
+    conflict.assert_error(StatusCode::CONFLICT, "idempotency_conflict");
+
+    // Worker claims and succeeds the single rebuild command.
+    let command = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+    assert_eq!(command["kind"], "design.render");
+    assert_eq!(
+        command["command_id"].as_str().expect("command id"),
+        job["command_id"].as_str().expect("job command id")
+    );
+    assert_eq!(command["payload"]["adapter"], "static-html");
+    assert_eq!(command["payload"]["variants"].as_array().unwrap().len(), 1);
+    assert_eq!(command["payload"]["variants"][0]["id"], "desktop");
+    assert_eq!(command["payload"]["source_ref"], "dev");
+    let completed = complete_rebuild_with_preview(
+        &app,
+        &rendered.token,
+        rendered.worker_id,
+        &command,
+        b"<!doctype html><html><body><h1>Rebuilt preview</h1></body></html>",
+    )
+    .await;
+    assert_eq!(completed.status, StatusCode::OK, "{}", completed.text);
+
+    // New preview serves sanitized rebuilt content and variant references update with provenance.
+    let preview = fetch_preview(&app, member_session.read_headers(), rendered.variant_id).await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.text);
+    assert_preview_headers(&preview, "text/html; charset=utf-8");
+    assert_eq!(preview.header("x-atrium-preview-state"), Some("available"));
+    assert!(preview.text.contains("Rebuilt preview"));
+    let variants = send_json(
+        &app,
+        Method::GET,
+        &p406::study_child_url(project, rendered.study_id, "/variants"),
+        member_session.read_headers(),
+        None,
+    )
+    .await;
+    let variant = variants.body["items"]
+        .as_array()
+        .expect("variants")
+        .iter()
+        .find(|item| item["id"] == rendered.variant_id.to_string())
+        .expect("variant")
+        .clone();
+    assert_eq!(variant["state"], "approved");
+    assert_eq!(variant["status"], "approved");
+    let new_preview_id = Uuid::parse_str(
+        variant["preview_artifact_id"]
+            .as_str()
+            .expect("new preview id"),
+    )
+    .expect("uuid");
+    let new_screenshot_id = Uuid::parse_str(
+        variant["screenshot_artifact_id"]
+            .as_str()
+            .expect("new screenshot id"),
+    )
+    .expect("uuid");
+    assert_ne!(new_preview_id, rendered.preview_artifact_id);
+    assert_ne!(new_screenshot_id, rendered.screenshot_artifact_id);
+    assert_eq!(
+        variant["metadata"]["rebuilt_from"]["preview_artifact_id"],
+        rendered.preview_artifact_id.to_string()
+    );
+    assert_eq!(
+        variant["metadata"]["rebuilt_from"]["screenshot_artifact_id"],
+        rendered.screenshot_artifact_id.to_string()
+    );
+    assert_eq!(
+        variant["metadata"]["rebuilt_from"]["rebuild_job_id"],
+        rebuild_job_id
+    );
+    assert_eq!(
+        variant["metadata"]["rebuild_provenance"]["content_hash_equivalent"],
+        false
+    );
+    assert!(
+        variant["metadata"]["rebuild_provenance"]["hash_matches"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+    assert!(
+        variant["metadata"]["rebuild_provenance"]["rebuilt_from"]["original_artifacts"].is_array()
+    );
+
+    let row = preview_rebuild_row(&app, rendered.variant_id).await;
+    let state: String = row.get("state");
+    let equivalent: Option<bool> = row.get("content_hash_equivalent");
+    let provenance: Value = row.get("provenance");
+    let history: Value = row.get("attempt_history");
+    assert_eq!(state, "succeeded");
+    assert_eq!(equivalent, Some(false));
+    assert_eq!(
+        provenance["rebuilt_from"]["preview_artifact_id"],
+        rendered.preview_artifact_id.to_string()
+    );
+    assert_eq!(provenance["content_hash_equivalent"], false);
+    assert!(history.as_array().is_some_and(|items| items.len() == 1));
+    assert!(
+        row.get::<Option<OffsetDateTime>, _>("finished_at")
+            .is_some()
+    );
+
+    // Handoff pending_rebuild clears and references new live preview/screenshot artifacts.
+    let handoff_after = send_json(
+        &app,
+        Method::GET,
+        &p406::study_child_url(project, rendered.study_id, "/decision-handoff"),
+        member_session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        handoff_after.status,
+        StatusCode::OK,
+        "{}",
+        handoff_after.text
+    );
+    assert_eq!(handoff_after.body["handoff"]["pending_rebuild"], false);
+    let refs = handoff_after.body["handoff"]["references"]
+        .as_array()
+        .expect("refs");
+    assert!(refs.iter().any(|item| {
+        item["role"] == "preview" && item["artifact_id"] == new_preview_id.to_string()
+    }));
+    assert!(refs.iter().any(|item| {
+        item["role"] == "screenshot" && item["artifact_id"] == new_screenshot_id.to_string()
+    }));
+    assert!(
+        refs.iter()
+            .all(|item| item["artifact_id"] != rendered.preview_artifact_id.to_string())
+    );
+    let handoff_row_check: (bool, Uuid) =
+        sqlx::query_as("SELECT pending_rebuild, id FROM design_handoffs WHERE id = $1")
+            .bind(Uuid::parse_str(&handoff_id).expect("handoff uuid"))
+            .fetch_one(&app.pool)
+            .await
+            .expect("handoff row");
+    assert!(!handoff_row_check.0);
+
+    // Immutable decisions, original job/round/history and no fake variants or merge side effects.
+    let decision_count_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM design_decisions WHERE study_id = $1")
+            .bind(rendered.study_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("decision count");
+    assert_eq!(decision_count_after, decision_count);
+    let decision_still: Uuid =
+        sqlx::query_scalar("SELECT id FROM design_decisions WHERE study_id = $1")
+            .bind(rendered.study_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("decision id");
+    assert_eq!(decision_still, decision_id);
+    let variant_count_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM design_variants WHERE study_id = $1")
+            .bind(rendered.study_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("variant count");
+    assert_eq!(variant_count_after, variant_count_before);
+    let original_job_after = sqlx::query(
+        "SELECT state, result_manifest::text AS manifest, artifact_refs::text AS refs \
+         FROM design_render_jobs WHERE id = $1",
+    )
+    .bind(rendered.design_job_id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("original job after");
+    assert_eq!(
+        original_job_after.get::<String, _>("state"),
+        original_job_state
+    );
+    assert_eq!(
+        original_job_after.get::<String, _>("manifest"),
+        original_job_manifest
+    );
+    assert_eq!(
+        original_job_after.get::<String, _>("refs"),
+        original_job_refs
+    );
+    let study_state_after: String =
+        sqlx::query_scalar("SELECT state FROM design_studies WHERE id = $1")
+            .bind(rendered.study_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("study state");
+    assert_eq!(study_state_after, "approved");
+    let merge_commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE project_id = $1 AND kind <> 'design.render'",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .expect("other commands");
+    assert_eq!(merge_commands, 0);
+    let impl_task_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1")
+        .bind(Uuid::parse_str(&implementation_task_id).expect("task uuid"))
+        .fetch_one(&app.pool)
+        .await
+        .expect("impl task");
+    assert_eq!(impl_task_status, "backlog");
+
+    // Requested/succeeded events and audit records exist with no path/secret leakage.
+    let events = event_types_for_project(&app, project).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "preview.rebuild.requested")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "preview.rebuild.dispatched")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "preview.rebuild.succeeded")
+    );
+    assert!(events.iter().all(|event| !event.contains("merge")));
+    let actions = p407::audit_actions_for_project(&app, project).await;
+    assert!(
+        actions
+            .iter()
+            .any(|action| action == "preview.rebuild.requested")
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|action| action == "preview.rebuild.succeeded")
+    );
+    let event_payloads: Vec<String> =
+        sqlx::query_scalar("SELECT payload::text FROM events WHERE project_id = $1")
+            .bind(project)
+            .fetch_all(&app.pool)
+            .await
+            .expect("event payloads");
+    let audit_meta: Vec<String> =
+        sqlx::query_scalar("SELECT metadata::text FROM audit_events WHERE project_id = $1")
+            .bind(project)
+            .fetch_all(&app.pool)
+            .await
+            .expect("audit metadata");
+    let old_key = p407::artifact_storage_key(&app, rendered.preview_artifact_id).await;
+    for text in event_payloads.iter().chain(audit_meta.iter()) {
+        assert!(!text.contains(&old_key));
+        assert!(!text.contains(p406::host_path_sentinel()));
+        assert!(!text.contains(&rendered.token));
+    }
+
+    // Rebuild after recovery is idempotent when artifacts are available; stale revision conflicts.
+    let repeat = send_rebuild(
+        &app,
+        manager_session.mutation_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    assert_eq!(repeat.status, StatusCode::OK, "{}", repeat.text);
+    assert_eq!(repeat.body["replayed"], true);
+    assert_eq!(repeat.body["job"]["state"], "succeeded");
+    assert_eq!(repeat.body["job"]["id"], rebuild_job_id);
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 1);
+    let stale = send_json(
+        &app,
+        Method::POST,
+        &rebuild_url(project, rendered.variant_id),
+        manager_session.mutation_headers(),
+        Some(&json!({ "expected_revision": 999_999 })),
+    )
+    .await;
+    stale.assert_error(StatusCode::CONFLICT, "revision_conflict");
+
+    // Archived project rejects mutations with 409 conflict.
+    sqlx::query("UPDATE projects SET status = 'archived', archived_at = now() WHERE id = $1")
+        .bind(project)
+        .execute(&app.pool)
+        .await
+        .expect("archive");
+    let archived = send_rebuild(
+        &app,
+        bearer_headers(&manager_write_pat),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    archived.assert_error(StatusCode::CONFLICT, "conflict");
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn rebuild_concurrent_requests_single_active_job_and_bounded_retry_cap() {
+    let Some(db) = migrated_test_db_or_skip(
+        "rebuild_concurrent_requests_single_active_job_and_bounded_retry_cap",
+    )
+    .await
+    else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (
+        _owner,
+        manager,
+        _member,
+        _viewer,
+        _tester,
+        _outsider,
+        project,
+        _project_b,
+        _os,
+        manager_session,
+        member_session,
+        _vs,
+        _ts,
+    ) = p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member_session,
+        project,
+        b"<!doctype html><html><body><h1>Concurrency original</h1></body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+
+    let h1 = with_idem(manager_session.mutation_headers(), "p407-concurrent-a");
+    let h2 = with_idem(manager_session.mutation_headers(), "p407-concurrent-b");
+    let (r1, r2) = tokio::join!(
+        p407::send_rebuild(&app, h1, project, rendered.variant_id),
+        p407::send_rebuild(&app, h2, project, rendered.variant_id)
+    );
+    assert_eq!(r1.status, StatusCode::OK, "{}", r1.text);
+    assert_eq!(r2.status, StatusCode::OK, "{}", r2.text);
+    let id1 = r1.body["job"]["id"].as_str().expect("job 1");
+    let id2 = r2.body["job"]["id"].as_str().expect("job 2");
+    assert_eq!(id1, id2, "concurrent rebuilds must share one job");
+    let replays = [
+        r1.body["replayed"].as_bool().unwrap_or(false),
+        r2.body["replayed"].as_bool().unwrap_or(false),
+    ];
+    assert!(
+        replays.contains(&false) && replays.contains(&true),
+        "one request should create the job and the other replay it: {replays:?}"
+    );
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 1);
+    assert_eq!(design_job_count_for_study(&app, rendered.study_id).await, 2);
+    assert_eq!(worker_command_count_for_project(&app, project).await, 2);
+
+    // Attempt 1 failure: infrastructure -> failed retryable with backoff recorded.
+    let command1 = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+    let failed1 = fail_rebuild_command(
+        &app,
+        &rendered.token,
+        rendered.worker_id,
+        &command1,
+        "sandbox_start_failed",
+    )
+    .await;
+    assert_eq!(failed1.status, StatusCode::OK, "{}", failed1.text);
+    let row = preview_rebuild_row(&app, rendered.variant_id).await;
+    assert_eq!(row.get::<String, _>("state"), "failed");
+    assert!(row.get::<bool, _>("retryable"));
+    assert_eq!(row.get::<i32, _>("attempt"), 1);
+    assert_eq!(
+        row.get::<Option<String>, _>("failure_code").as_deref(),
+        Some("sandbox_start_failed")
+    );
+    assert_eq!(
+        row.get::<Option<String>, _>("failure_class").as_deref(),
+        Some("infrastructure")
+    );
+    let next_attempt_at: Option<OffsetDateTime> = row.get("next_attempt_at");
+    assert!(next_attempt_at.is_some_and(|value| value > OffsetDateTime::now_utc()));
+    assert!(
+        row.get::<Value, _>("attempt_history")
+            .as_array()
+            .is_some_and(|items| items.len() == 1)
+    );
+    // Failure did not mutate study/variant or fabricate preview artifacts.
+    let study_state: String = sqlx::query_scalar("SELECT state FROM design_studies WHERE id = $1")
+        .bind(rendered.study_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("study state");
+    assert_eq!(study_state, "variants_ready");
+    let variant_preview: Option<Uuid> =
+        sqlx::query_scalar("SELECT preview_artifact_id FROM design_variants WHERE id = $1")
+            .bind(rendered.variant_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("variant preview");
+    assert_eq!(variant_preview, Some(rendered.preview_artifact_id));
+
+    // Manual retry (human override of backoff) -> attempt 2.
+    let retry1 = send_rebuild(
+        &app,
+        manager_session.mutation_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    assert_eq!(retry1.status, StatusCode::OK, "{}", retry1.text);
+    assert_eq!(retry1.body["replayed"], false);
+    assert_eq!(retry1.body["job"]["id"], id1);
+    assert_eq!(retry1.body["job"]["state"], "queued");
+    assert_eq!(retry1.body["job"]["attempt"], 2);
+    assert_eq!(design_job_count_for_study(&app, rendered.study_id).await, 3);
+    assert_eq!(worker_command_count_for_project(&app, project).await, 3);
+    let command2 = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+    let failed2 = fail_rebuild_command(
+        &app,
+        &rendered.token,
+        rendered.worker_id,
+        &command2,
+        "sandbox_start_failed",
+    )
+    .await;
+    assert_eq!(failed2.status, StatusCode::OK, "{}", failed2.text);
+    let row = preview_rebuild_row(&app, rendered.variant_id).await;
+    assert_eq!(row.get::<String, _>("state"), "failed");
+    assert!(row.get::<bool, _>("retryable"));
+    assert_eq!(row.get::<i32, _>("attempt"), 2);
+    assert!(
+        row.get::<Value, _>("attempt_history")
+            .as_array()
+            .is_some_and(|items| items.len() == 2)
+    );
+
+    // Attempt 3 reaches the cap -> terminal unrecoverable.
+    let retry2 = send_rebuild(
+        &app,
+        manager_session.mutation_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    assert_eq!(retry2.status, StatusCode::OK, "{}", retry2.text);
+    assert_eq!(retry2.body["job"]["attempt"], 3);
+    let command3 = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+    let failed3 = fail_rebuild_command(
+        &app,
+        &rendered.token,
+        rendered.worker_id,
+        &command3,
+        "sandbox_start_failed",
+    )
+    .await;
+    assert_eq!(failed3.status, StatusCode::OK, "{}", failed3.text);
+    let row = preview_rebuild_row(&app, rendered.variant_id).await;
+    assert_eq!(row.get::<String, _>("state"), "unrecoverable");
+    assert!(!row.get::<bool, _>("retryable"));
+    assert_eq!(row.get::<i32, _>("attempt"), 3);
+    assert_eq!(row.get::<i32, _>("max_attempts"), 3);
+    assert!(
+        row.get::<Option<OffsetDateTime>, _>("next_attempt_at")
+            .is_none()
+    );
+    assert!(
+        row.get::<Option<OffsetDateTime>, _>("finished_at")
+            .is_some()
+    );
+    assert!(
+        row.get::<Value, _>("attempt_history")
+            .as_array()
+            .is_some_and(|items| items.len() == 3)
+    );
+    let design_jobs_before_repeat = design_job_count_for_study(&app, rendered.study_id).await;
+    let commands_before_repeat = worker_command_count_for_project(&app, project).await;
+    assert_eq!(design_jobs_before_repeat, 4);
+    assert_eq!(commands_before_repeat, 4);
+
+    // Further manual requests cannot reset the attempt cap.
+    let terminal = send_rebuild(
+        &app,
+        manager_session.mutation_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    assert_eq!(terminal.status, StatusCode::OK, "{}", terminal.text);
+    assert_eq!(terminal.body["replayed"], true);
+    assert_eq!(terminal.body["job"]["state"], "unrecoverable");
+    assert_eq!(terminal.body["job"]["attempt"], 3);
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 1);
+    assert_eq!(
+        design_job_count_for_study(&app, rendered.study_id).await,
+        design_jobs_before_repeat
+    );
+    assert_eq!(
+        worker_command_count_for_project(&app, project).await,
+        commands_before_repeat
+    );
+
+    let events = event_types_for_project(&app, project).await;
+    assert!(
+        events
+            .iter()
+            .filter(|event| *event == "preview.rebuild.failed")
+            .count()
+            >= 3
+    );
+    let actions = p407::audit_actions_for_project(&app, project).await;
+    assert!(
+        actions
+            .iter()
+            .any(|action| action == "preview.rebuild.failed")
+    );
+    // Preview still serves a safe placeholder, never fabricated content.
+    let preview = fetch_preview(&app, member_session.read_headers(), rendered.variant_id).await;
+    assert_eq!(preview.header("x-atrium-preview-state"), Some("deleted"));
+    assert!(preview.text.contains("Preview unavailable"));
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn rebuild_unavailable_adapter_and_source_are_typed_unrecoverable() {
+    let Some(db) =
+        migrated_test_db_or_skip("rebuild_unavailable_adapter_and_source_are_typed_unrecoverable")
+            .await
+    else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (
+        _owner,
+        manager,
+        _member,
+        _viewer,
+        _tester,
+        _outsider,
+        project,
+        _project_b,
+        _os,
+        manager_session,
+        member_session,
+        _vs,
+        _ts,
+    ) = p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member_session,
+        project,
+        b"<!doctype html><html><body><h1>Adapter unavailable</h1></body></html>",
+    )
+    .await;
+    approve_variant_decision(
+        &app,
+        &member_session,
+        project,
+        rendered.study_id,
+        rendered.variant_id,
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let handoff = create_handoff(&app, &member_session, project, rendered.study_id).await;
+    assert_eq!(handoff["handoff"]["pending_rebuild"], true);
+
+    // Revoke the renderer worker so no active adapter is available.
+    sqlx::query("UPDATE workers SET revoked_at = now() WHERE id = $1")
+        .bind(rendered.worker_id)
+        .execute(&app.pool)
+        .await
+        .expect("revoke worker");
+    let design_jobs_before = design_job_count_for_study(&app, rendered.study_id).await;
+    let commands_before = worker_command_count_for_project(&app, project).await;
+    let response = send_rebuild(
+        &app,
+        manager_session.mutation_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    assert_eq!(response.body["replayed"], false);
+    let job = response.body["job"].clone();
+    assert_eq!(job["state"], "unrecoverable");
+    assert_eq!(job["retryable"], false);
+    assert_eq!(job["failure_code"], "renderer_unavailable");
+    assert_eq!(job["failure_class"], "infrastructure");
+    assert!(job["design_render_job_id"].is_null());
+    assert!(job["command_id"].is_null());
+    assert_eq!(job["attempt"], 0);
+    assert!(job["finished_at"].is_string());
+    assert!(
+        job["original_artifacts"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 1);
+    assert_eq!(
+        design_job_count_for_study(&app, rendered.study_id).await,
+        design_jobs_before,
+        "unrecoverable rebuild must not create a fake render job"
+    );
+    assert_eq!(
+        worker_command_count_for_project(&app, project).await,
+        commands_before,
+        "unrecoverable rebuild must not enqueue a worker command"
+    );
+    let variant_preview: Option<Uuid> =
+        sqlx::query_scalar("SELECT preview_artifact_id FROM design_variants WHERE id = $1")
+            .bind(rendered.variant_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("variant preview");
+    assert_eq!(variant_preview, Some(rendered.preview_artifact_id));
+    let handoff_after = send_json(
+        &app,
+        Method::GET,
+        &p406::study_child_url(project, rendered.study_id, "/decision-handoff"),
+        member_session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(handoff_after.body["handoff"]["pending_rebuild"], true);
+    let events = event_types_for_project(&app, project).await;
+    assert!(events.iter().any(|event| event == "preview.rebuild.failed"));
+    let actions = p407::audit_actions_for_project(&app, project).await;
+    assert!(
+        actions
+            .iter()
+            .any(|action| action == "preview.rebuild.failed")
+    );
+    let preview = fetch_preview(&app, member_session.read_headers(), rendered.variant_id).await;
+    assert_eq!(preview.header("x-atrium-preview-state"), Some("deleted"));
+    assert!(preview.text.contains("Preview unavailable"));
+
+    // Terminal replay is idempotent and creates nothing new.
+    let replay = send_rebuild(
+        &app,
+        manager_session.mutation_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::OK, "{}", replay.text);
+    assert_eq!(replay.body["replayed"], true);
+    assert_eq!(replay.body["job"]["state"], "unrecoverable");
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 1);
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn rebuild_source_unavailable_is_terminal_and_fabricates_nothing() {
+    let Some(db) =
+        migrated_test_db_or_skip("rebuild_source_unavailable_is_terminal_and_fabricates_nothing")
+            .await
+    else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (
+        _owner,
+        manager,
+        _member,
+        _viewer,
+        _tester,
+        _outsider,
+        project,
+        _project_b,
+        _os,
+        manager_session,
+        member_session,
+        _vs,
+        _ts,
+    ) = p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member_session,
+        project,
+        b"<!doctype html><html><body><h1>Source missing</h1></body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    // Remove the original plan reference and mark the original job non-succeeded.
+    sqlx::query("UPDATE design_variants SET render_job_id = NULL WHERE id = $1")
+        .bind(rendered.variant_id)
+        .execute(&app.pool)
+        .await
+        .expect("unlink job");
+    sqlx::query(
+        "UPDATE design_render_jobs SET state = 'failed', failure_class = 'infrastructure', \
+         failure_code = 'timeout', finished_at = now() WHERE id = $1",
+    )
+    .bind(rendered.design_job_id)
+    .execute(&app.pool)
+    .await
+    .expect("mark job failed");
+    let design_jobs_before = design_job_count_for_study(&app, rendered.study_id).await;
+    let response = send_rebuild(
+        &app,
+        manager_session.mutation_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    let job = &response.body["job"];
+    assert_eq!(job["state"], "unrecoverable");
+    assert_eq!(job["failure_code"], "source_unavailable");
+    assert_eq!(job["failure_class"], "infrastructure");
+    assert_eq!(job["retryable"], false);
+    assert!(job["design_render_job_id"].is_null());
+    assert_eq!(
+        design_job_count_for_study(&app, rendered.study_id).await,
+        design_jobs_before
+    );
+    let row = preview_rebuild_row(&app, rendered.variant_id).await;
+    assert_eq!(row.get::<String, _>("state"), "unrecoverable");
+    assert_eq!(
+        row.get::<Option<String>, _>("failure_code").as_deref(),
+        Some("source_unavailable")
+    );
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn recovery_scan_detects_missing_handoff_enqueues_single_rebuild_and_recovers() {
+    let Some(db) = migrated_test_db_or_skip(
+        "recovery_scan_detects_missing_handoff_enqueues_single_rebuild_and_recovers",
+    )
+    .await
+    else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (
+        _owner,
+        manager,
+        _member,
+        _viewer,
+        _tester,
+        _outsider,
+        project,
+        _project_b,
+        _os,
+        manager_session,
+        member_session,
+        _vs,
+        _ts,
+    ) = p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member_session,
+        project,
+        b"<!doctype html><html><body><h1>Scan original</h1></body></html>",
+    )
+    .await;
+    approve_variant_decision(
+        &app,
+        &member_session,
+        project,
+        rendered.study_id,
+        rendered.variant_id,
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let handoff = create_handoff(&app, &member_session, project, rendered.study_id).await;
+    assert_eq!(handoff["handoff"]["pending_rebuild"], true);
+
+    // Auth/CSRF/archived checks on the recovery scan endpoint.
+    send(
+        &app,
+        Method::POST,
+        &p407::scan_url(project),
+        HeaderMap::new(),
+        None,
+    )
+    .await
+    .assert_error(StatusCode::UNAUTHORIZED, "auth_required");
+    send_scan(&app, member_session.mutation_headers(), project)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "forbidden");
+    send_scan(&app, manager_session.read_headers(), project)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "csrf_failed");
+    sqlx::query("UPDATE projects SET status = 'archived', archived_at = now() WHERE id = $1")
+        .bind(project)
+        .execute(&app.pool)
+        .await
+        .expect("archive");
+    send_scan(&app, manager_session.mutation_headers(), project)
+        .await
+        .assert_error(StatusCode::CONFLICT, "conflict");
+    sqlx::query("UPDATE projects SET status = 'active', archived_at = NULL WHERE id = $1")
+        .bind(project)
+        .execute(&app.pool)
+        .await
+        .expect("restore active");
+
+    let scan = send_scan(&app, manager_session.mutation_headers(), project).await;
+    assert_eq!(scan.status, StatusCode::OK, "{}", scan.text);
+    assert_eq!(scan.body["scanned_variants"], 1);
+    assert_eq!(scan.body["missing_variants"], 1);
+    assert_eq!(scan.body["pending_handoffs"], 1);
+    let jobs = scan.body["jobs"].as_array().expect("jobs");
+    assert_eq!(jobs.len(), 1);
+    let job = jobs[0].clone();
+    assert_eq!(job["variant_id"], rendered.variant_id.to_string());
+    assert_eq!(job["trigger"], "handoff_pending_rebuild");
+    assert_eq!(job["state"], "queued");
+    assert_eq!(job["attempt"], 1);
+    assert!(job["design_render_job_id"].is_string());
+    assert!(job["command_id"].is_string());
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 1);
+    assert_eq!(design_job_count_for_study(&app, rendered.study_id).await, 2);
+    assert_eq!(worker_command_count_for_project(&app, project).await, 2);
+    let events = event_types_for_project(&app, project).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "preview.artifact.missing_detected")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "preview.rebuild.requested")
+    );
+    let actions = p407::audit_actions_for_project(&app, project).await;
+    assert!(
+        actions
+            .iter()
+            .any(|action| action == "preview.artifact.missing_detected")
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|action| action == "preview.rebuild.requested")
+    );
+
+    // Repeated/concurrent scan dedupes to the same single active job.
+    let second = send_scan(&app, manager_session.mutation_headers(), project).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text);
+    assert_eq!(second.body["missing_variants"], 1);
+    assert_eq!(second.body["jobs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(second.body["jobs"][0]["id"], job["id"]);
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 1);
+    assert_eq!(design_job_count_for_study(&app, rendered.study_id).await, 2);
+    assert_eq!(worker_command_count_for_project(&app, project).await, 2);
+
+    // Complete rebuild; handoff clears and a later scan reports clean.
+    let command = p406::claim_design_render(&app, &rendered.token, rendered.worker_id).await;
+    let completed = complete_rebuild_with_preview(
+        &app,
+        &rendered.token,
+        rendered.worker_id,
+        &command,
+        b"<!doctype html><html><body><h1>Scan rebuilt</h1></body></html>",
+    )
+    .await;
+    assert_eq!(completed.status, StatusCode::OK, "{}", completed.text);
+    let handoff_after = send_json(
+        &app,
+        Method::GET,
+        &p406::study_child_url(project, rendered.study_id, "/decision-handoff"),
+        member_session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(handoff_after.body["handoff"]["pending_rebuild"], false);
+    let preview = fetch_preview(&app, member_session.read_headers(), rendered.variant_id).await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.text);
+    assert!(preview.text.contains("Scan rebuilt"));
+    let clean = send_scan(&app, manager_session.mutation_headers(), project).await;
+    assert_eq!(clean.status, StatusCode::OK, "{}", clean.text);
+    assert_eq!(clean.body["missing_variants"], 0);
+    assert_eq!(clean.body["pending_handoffs"], 0);
+    assert_eq!(clean.body["jobs"].as_array().map(Vec::len), Some(0));
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 1);
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn rebuild_skips_superseded_and_rejected_domain_references() {
+    let Some(db) =
+        migrated_test_db_or_skip("rebuild_skips_superseded_and_rejected_domain_references").await
+    else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (
+        _owner,
+        manager,
+        _member,
+        _viewer,
+        _tester,
+        _outsider,
+        project,
+        _project_b,
+        _os,
+        manager_session,
+        member_session,
+        _vs,
+        _ts,
+    ) = p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member_session,
+        project,
+        b"<!doctype html><html><body><h1>Superseded original</h1></body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    let revision = p406::decide(
+        &app,
+        member_session.mutation_headers(),
+        project,
+        rendered.study_id,
+        &CreateDesignDecisionRequest {
+            decision: DesignDecisionKind::RequestRevision,
+            variant_id: Some(
+                atrium_contracts::ids::DesignVariantId::parse(&rendered.variant_id.to_string())
+                    .expect("variant id"),
+            ),
+            feedback: Some("Please revise the layout.".to_owned()),
+            expected_revision: None,
+        },
+    )
+    .await;
+    assert_eq!(revision.status, StatusCode::OK, "{}", revision.text);
+    let variant_state: String =
+        sqlx::query_scalar("SELECT state FROM design_variants WHERE id = $1")
+            .bind(rendered.variant_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("variant state");
+    assert_eq!(variant_state, "superseded");
+    let manual = send_rebuild(
+        &app,
+        manager_session.mutation_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    manual.assert_error(StatusCode::CONFLICT, "conflict");
+    let scan = send_scan(&app, manager_session.mutation_headers(), project).await;
+    assert_eq!(scan.status, StatusCode::OK, "{}", scan.text);
+    assert_eq!(scan.body["scanned_variants"], 0);
+    assert_eq!(scan.body["missing_variants"], 0);
+    assert_eq!(scan.body["pending_handoffs"], 0);
+    assert_eq!(scan.body["jobs"].as_array().map(Vec::len), Some(0));
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 0);
+    // Original artifact metadata was not resurrected or recreated.
+    let preview_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT preview_artifact_id FROM design_variants WHERE id = $1")
+            .bind(rendered.variant_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("preview id");
+    assert_eq!(preview_id, Some(rendered.preview_artifact_id));
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn rebuild_endpoint_rate_limits_repeated_requests() {
+    let Some(db) = migrated_test_db_or_skip("rebuild_endpoint_rate_limits_repeated_requests").await
+    else {
+        return;
+    };
+    let app = TestApp::new(&db, 2 * 1024 * 1024);
+    let (
+        _owner,
+        manager,
+        _member,
+        _viewer,
+        _tester,
+        _outsider,
+        project,
+        _project_b,
+        _os,
+        manager_session,
+        member_session,
+        _vs,
+        _ts,
+    ) = p406::seed_design_project(&app).await;
+    let rendered = render_one_variant(
+        &app,
+        manager,
+        &member_session,
+        project,
+        b"<!doctype html><html><body><h1>Rate limit</h1></body></html>",
+    )
+    .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
+    for index in 0..30 {
+        let response = send_rebuild(
+            &app,
+            manager_session.mutation_headers(),
+            project,
+            rendered.variant_id,
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "request {index} failed: {}",
+            response.text
+        );
+        assert_eq!(response.body["job"]["state"], "queued");
+    }
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 1);
+    let limited = send_rebuild(
+        &app,
+        manager_session.mutation_headers(),
+        project,
+        rendered.variant_id,
+    )
+    .await;
+    limited.assert_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    assert!(limited.header("retry-after").is_some());
+    assert!(
+        limited.body["error"]["details"]["retry_after_ms"]
+            .as_u64()
+            .is_some_and(|value| value > 0)
+    );
+    assert_eq!(preview_job_count(&app, rendered.variant_id).await, 1);
+
+    db.cleanup().await.expect("cleanup");
+}

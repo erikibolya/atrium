@@ -565,6 +565,7 @@ pub async fn seed_design_project(
     )
 }
 
+#[allow(clippy::unused_async)]
 pub async fn handoff_body(variant_id: Option<&str>, decision_id: Option<&str>) -> Value {
     let request = CreateDesignHandoffRequest {
         variant_id: variant_id

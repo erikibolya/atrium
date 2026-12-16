@@ -30,6 +30,7 @@ pub mod observability;
 pub mod ops_actions;
 pub mod ops_admin;
 pub mod ops_api;
+pub mod ops_ui;
 pub mod preferences;
 pub mod preview;
 pub mod projects;
@@ -205,6 +206,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(ops_api::router())
         .merge(ops_actions::router())
         .merge(ops_admin::router())
+        .merge(ops_ui::router())
         .fallback(fallback_not_found)
         // P1-05 token policy enforcement: bearer PAT/agent-token restrictions are applied ahead
         // of every module router; session-authenticated requests pass through untouched.

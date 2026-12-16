@@ -196,5 +196,6 @@ export function createTauriRuntime(): DesktopRuntime {
   return {
     mode: "tauri",
     native: createTauriNativeBridge(),
+    invoke: (command, args) => tauriInvoke(command, args),
   };
 }

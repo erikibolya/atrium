@@ -1,0 +1,267 @@
+/**
+ * Typed capture/upload errors. Status codes 401/403/404/409/413/429 map to localized catalog
+ * messages; raw server text is never rendered directly.
+ */
+import type { CaptureApiErrorPayload } from "./types";
+import type { CaptureMessageKey, CaptureMessageParams } from "./catalog";
+import { redactSecrets } from "./redaction";
+
+export class CaptureApiError extends Error {
+  readonly code: string;
+  readonly status: number | null;
+  readonly retryable: boolean;
+  readonly requestId: string | null;
+  readonly retryAfterMs: number | null;
+  readonly details: unknown;
+
+  constructor(payload: CaptureApiErrorPayload) {
+    super(redactSecrets(payload.message || "Request failed.").slice(0, 200));
+    this.name = "CaptureApiError";
+    this.code = (payload.code || "request_failed").slice(0, 64);
+    this.status = typeof payload.status === "number" ? payload.status : null;
+    this.retryable = Boolean(payload.retryable);
+    this.requestId = payload.request_id ?? null;
+    this.retryAfterMs =
+      typeof payload.retry_after_ms === "number" && Number.isFinite(payload.retry_after_ms)
+        ? Math.max(0, Math.round(payload.retry_after_ms))
+        : extractRetryAfterMs(payload.details);
+    this.details = payload.details;
+  }
+
+  toPayload(): CaptureApiErrorPayload {
+    return {
+      code: this.code,
+      message: this.message,
+      status: this.status,
+      retryable: this.retryable,
+      request_id: this.requestId,
+      retry_after_ms: this.retryAfterMs,
+      details: this.details,
+    };
+  }
+}
+
+function extractRetryAfterMs(details: unknown): number | null {
+  if (!details || typeof details !== "object") return null;
+  const candidate = (details as { retry_after_ms?: unknown }).retry_after_ms;
+  return typeof candidate === "number" && Number.isFinite(candidate)
+    ? Math.max(0, Math.round(candidate))
+    : null;
+}
+
+function fallbackCode(status: number | null): string {
+  if (status === 400) return "malformed_request";
+  if (status === 401) return "session_expired";
+  if (status === 403) return "forbidden";
+  if (status === 404) return "not_found";
+  if (status === 409) return "conflict";
+  if (status === 413) return "payload_too_large";
+  if (status === 415) return "unsupported_media_type";
+  if (status === 422) return "validation_failed";
+  if (status === 429) return "rate_limited";
+  if (status !== null && status >= 500) return "internal_error";
+  return "request_failed";
+}
+
+function defaultRetryable(status: number | null, code: string): boolean {
+  if (status === null || status === 0) return true;
+  if (status === 429 || status === 502 || status === 503 || status === 504 || status === 408) {
+    return true;
+  }
+  return code === "network_error" || code === "timeout";
+}
+
+/** Normalizes anything thrown by an adapter/bridge into a typed CaptureApiError. */
+export function toCaptureApiError(error: unknown): CaptureApiError {
+  if (error instanceof CaptureApiError) return error;
+  if (error && typeof error === "object") {
+    const candidate = error as {
+      code?: unknown;
+      message?: unknown;
+      status?: unknown;
+      retryable?: unknown;
+      request_id?: unknown;
+      retry_after_ms?: unknown;
+      details?: unknown;
+      error?: unknown;
+    };
+    // Tauri invoke rejections can be plain ApiErrorPayload objects or { error: {...} }.
+    const nested =
+      candidate.error && typeof candidate.error === "object"
+        ? (candidate.error as Record<string, unknown>)
+        : null;
+    const source = nested ?? (candidate as Record<string, unknown>);
+    const status =
+      typeof source.status === "number" && Number.isFinite(source.status)
+        ? source.status
+        : null;
+    const code =
+      typeof source.code === "string" && source.code.length > 0
+        ? source.code
+        : fallbackCode(status);
+    const message =
+      typeof source.message === "string" && source.message.trim()
+        ? source.message
+        : "Request failed.";
+    const retryable =
+      typeof source.retryable === "boolean"
+        ? source.retryable
+        : defaultRetryable(status, code);
+    const retryAfter =
+      typeof source.retry_after_ms === "number" && Number.isFinite(source.retry_after_ms)
+        ? source.retry_after_ms
+        : null;
+    if (
+      typeof source.code === "string" ||
+      status !== null ||
+      typeof source.details === "object"
+    ) {
+      return new CaptureApiError({
+        code,
+        message,
+        status,
+        retryable,
+        request_id: typeof source.request_id === "string" ? source.request_id : null,
+        retry_after_ms: retryAfter,
+        details: source.details,
+      });
+    }
+  }
+  return new CaptureApiError({
+    code: "request_failed",
+    message: error instanceof Error ? error.message : "Request failed.",
+    status: null,
+    retryable: false,
+    request_id: null,
+  });
+}
+
+/** Parses a contract error envelope or HTTP status into a typed error. */
+export function parseCaptureErrorEnvelope(
+  body: string,
+  status: number,
+  requestId?: string | null,
+  retryAfterMs?: number | null,
+): CaptureApiError {
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(body) as unknown;
+  } catch {
+    parsed = null;
+  }
+  const envelope =
+    parsed && typeof parsed === "object"
+      ? (parsed as { error?: unknown }).error
+      : undefined;
+  const record =
+    envelope && typeof envelope === "object"
+      ? (envelope as Record<string, unknown>)
+      : {};
+  const code =
+    typeof record.code === "string" && record.code.length > 0
+      ? record.code.replace(/[^a-z_]/g, "").slice(0, 64) || fallbackCode(status)
+      : fallbackCode(status);
+  const message =
+    typeof record.message === "string" && record.message.trim()
+      ? record.message
+      : "Request failed.";
+  const retryable =
+    typeof record.retryable === "boolean"
+      ? record.retryable
+      : defaultRetryable(status, code);
+  const details =
+    record.details && typeof record.details === "object"
+      ? (record.details as Record<string, unknown>)
+      : undefined;
+  const detailRetry =
+    typeof details?.retry_after_ms === "number" && Number.isFinite(details.retry_after_ms)
+      ? details.retry_after_ms
+      : null;
+  return new CaptureApiError({
+    code,
+    message,
+    status,
+    retryable,
+    request_id:
+      typeof record.request_id === "string" ? record.request_id : (requestId ?? null),
+    retry_after_ms: retryAfterMs ?? detailRetry,
+    details,
+  });
+}
+
+export function captureErrorKey(error: unknown): CaptureMessageKey {
+  const typed = toCaptureApiError(error);
+  const status = typed.status;
+  if (status === 401) return "capture.error.auth";
+  if (status === 403) {
+    return typed.code.includes("scope")
+      ? "capture.error.forbiddenScope"
+      : "capture.error.forbidden";
+  }
+  if (status === 404) return "capture.error.notFound";
+  if (status === 409) return "capture.error.conflict";
+  if (status === 413) return "capture.error.tooLarge";
+  if (status === 415) return "capture.error.unsupportedMedia";
+  if (status === 429) return "capture.error.rateLimited";
+  if (status === 400 || status === 422) return "capture.error.validation";
+  if (status !== null && status >= 500) return "capture.error.server";
+  switch (typed.code) {
+    case "network_error":
+    case "offline":
+    case "timeout":
+      return "capture.error.network";
+    case "project_required":
+      return "capture.error.projectRequired";
+    case "source_required":
+      return "capture.capture.selectSource";
+    case "region_required":
+      return "capture.region.invalid";
+    case "task_title_required":
+      return "capture.receipt.taskTitleRequired";
+    case "task_id_required":
+      return "capture.receipt.taskIdRequired";
+    case "capture_backend_unavailable":
+      return "capture.error.captureBackend";
+    case "hotkey_unavailable":
+    case "hotkey_conflict":
+    case "invalid_hotkey":
+      return "capture.error.hotkey";
+    case "video_capture_unavailable":
+      return "capture.error.videoUnavailable";
+    case "consent_required":
+      return "capture.error.videoConsent";
+    case "video_limit_exceeded":
+      return "capture.error.videoLimit";
+    case "video_duration_exceeded":
+      return "capture.error.videoDuration";
+    case "offline_bundle_invalid":
+      return "capture.error.offlineBundle";
+    case "storage_error":
+    case "draft_store_failed":
+      return "capture.error.storage";
+    case "malformed_request":
+    case "validation_failed":
+    case "invalid_request":
+      return "capture.error.validation";
+    default:
+      return "capture.error.generic";
+  }
+}
+
+export function captureErrorParams(error: unknown): CaptureMessageParams {
+  const typed = toCaptureApiError(error);
+  const seconds =
+    typed.retryAfterMs !== null ? Math.max(1, Math.ceil(typed.retryAfterMs / 1000)) : 5;
+  return { seconds };
+}
+
+export function captureErrorLabel(
+  t: (key: CaptureMessageKey, params?: CaptureMessageParams) => string,
+  error: unknown,
+): string {
+  return t(captureErrorKey(error), captureErrorParams(error));
+}
+
+export function isRetryableCaptureError(error: unknown): boolean {
+  return toCaptureApiError(error).retryable;
+}

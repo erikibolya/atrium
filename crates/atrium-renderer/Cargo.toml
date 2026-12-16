@@ -16,6 +16,14 @@ name = "atrium-renderer-static-html"
 path = "adapters/static-html/src/main.rs"
 
 [[bin]]
+name = "atrium-renderer-playwright-web"
+path = "adapters/playwright-web/src/main.rs"
+
+[[bin]]
+name = "atrium-renderer-blazor-static"
+path = "adapters/blazor-static/src/main.rs"
+
+[[bin]]
 name = "atrium-renderer"
 path = "src/bin/atrium-renderer.rs"
 
