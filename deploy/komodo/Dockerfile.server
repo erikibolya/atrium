@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1
+# Atrium control-plane image for the Holly Komodo stack.
+# Build from the repository root:
+#   docker build -f deploy/komodo/Dockerfile.server -t atrium-server:dev .
+#
+# Multi-stage:
+#  1. web: builds Atrium Ops static UI (packages/tokens + packages/ui + apps/ops).
+#  2. rust: builds the release `atrium-server` and `atrium-cli` binaries.
+#  3. runtime: minimal Debian with non-root uid 1000, Ops UI and embedded migrations.
+#
+# Runtime configuration is supplied by the Komodo stack .env (mode 0600):
+#   DATABASE_URL, ATRIUM_BIND, ATRIUM_PUBLIC_URL, ATRIUM_OPS_UI_DIR,
+#   ATRIUM_ARTIFACT_ROOT, ATRIUM_EXPECTED_COMMIT, RUST_LOG.
+# No secrets are baked into the image.
+
+FROM node:24-bookworm-slim AS web
+WORKDIR /src
+COPY packages/tokens ./packages/tokens
+COPY packages/ui ./packages/ui
+COPY apps/ops ./apps/ops
+RUN cd packages/tokens && npm ci && npm run build \
+    && cd ../ui && npm ci && npm run build \
+    && cd ../../apps/ops && npm ci && npm run build
+
+FROM rust:1-bookworm AS rust
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
+COPY crates ./crates
+ARG ATRIUM_BUILD_COMMIT=unknown
+ENV ATRIUM_BUILD_COMMIT=${ATRIUM_BUILD_COMMIT}
+RUN cargo build --locked --release -p atrium-server -p atrium-cli
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl passwd tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --user-group --create-home \
+         --home-dir /var/lib/atrium-server --shell /usr/sbin/nologin atrium \
+    && install -d -m 0750 -o 1000 -g 1000 /var/lib/atrium-server/artifacts /app/ops
+
+WORKDIR /app
+COPY --from=rust /src/target/release/atrium-server /usr/local/bin/atrium-server
+COPY --from=rust /src/target/release/atrium-cli /usr/local/bin/atrium-cli
+COPY --from=web --chown=1000:1000 /src/apps/ops/dist /app/ops
+
+ENV ATRIUM_BIND=0.0.0.0:8080 \
+    ATRIUM_OPS_UI_DIR=/app/ops \
+    ATRIUM_ARTIFACT_ROOT=/var/lib/atrium-server/artifacts
+EXPOSE 8080
+USER 1000:1000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=5 \
+    CMD curl -fsS http://127.0.0.1:8080/health/live >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/atrium-server"]

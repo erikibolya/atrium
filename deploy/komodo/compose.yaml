@@ -1,0 +1,77 @@
+# Atrium control-plane stack for Holly (Komodo-managed, files_on_host = true).
+#
+# Live stack directory on Holly:
+#   /mnt/user/appdata/komodo/periphery/stacks/atrium
+#
+# LAN/VPN-only preview behind Traefik (`atrium.ibolya.cz`). The app requires a first-party
+# account session; bootstrap the first owner from the app container with `atrium-cli
+# bootstrap-owner` (password via --password-stdin, never argv). Keep this stack separate from the
+# legacy `agentatrium-preview` stack and its Postgres volume.
+name: atrium
+
+services:
+  app:
+    image: ${ATRIUM_APP_IMAGE:-atrium-server:dev}
+    container_name: atrium-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://atrium:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/atrium
+      ATRIUM_BIND: 0.0.0.0:8080
+      ATRIUM_PUBLIC_URL: ${ATRIUM_PUBLIC_URL:-https://atrium.ibolya.cz}
+      ATRIUM_OPS_UI_DIR: /app/ops
+      ATRIUM_ARTIFACT_ROOT: /var/lib/atrium-server/artifacts
+      ATRIUM_EXPECTED_COMMIT: ${ATRIUM_EXPECTED_COMMIT:-}
+      RUST_LOG: ${RUST_LOG:-atrium_server=info}
+    volumes:
+      - /mnt/user/appdata/atrium/artifacts:/var/lib/atrium-server/artifacts
+    expose:
+      - "8080"
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+      - traefik_network
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: traefik_network
+      traefik.http.routers.atrium.middlewares: atrium-lan
+      traefik.http.middlewares.atrium-lan.ipallowlist.sourcerange: 192.168.0.0/16,10.0.0.0/8,172.16.0.0/12
+      traefik.http.routers.atrium.rule: Host(`atrium.ibolya.cz`)
+      traefik.http.routers.atrium.entrypoints: websecure
+      traefik.http.routers.atrium.tls: "true"
+      traefik.http.routers.atrium.tls.certresolver: cloudflare
+      traefik.http.services.atrium.loadbalancer.server.port: "8080"
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: atrium-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: atrium
+      POSTGRES_USER: atrium
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - atrium-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U atrium -d atrium"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    command:
+      - postgres
+      - -c
+      - timezone=UTC
+    networks:
+      - default
+
+volumes:
+  atrium-pgdata:
+
+networks:
+  default:
+    name: atrium
+  traefik_network:
+    external: true
