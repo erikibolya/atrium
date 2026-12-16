@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Camera, FileText, FolderGit2, Loader2, PenTool, RefreshCw } from "lucide-react";
+import { FolderGit2, Loader2, RefreshCw } from "lucide-react";
 import { Badge, Button, Panel, PanelBody, PanelHeader, cn } from "@atrium/ui";
 
 import type { AtriumApiClient } from "../../lib/api/client";
@@ -16,7 +16,8 @@ export interface RuntimeHubProps {
   hubApi: HubApi;
   selectedProjectId: string | null;
   onSelectProject: (projectId: string) => void;
-  onOpenWindow: (label: WindowLabel) => void;
+  /** @deprecated Module switching happens in-window from the activity rail. */
+  onOpenWindow?: (label: WindowLabel) => void;
   /** Deep-link task reference forwarded to the Hub module. */
   initialTaskId?: string | null;
   locale?: Locale;
@@ -30,7 +31,6 @@ export function RuntimeHub({
   hubApi,
   selectedProjectId,
   onSelectProject,
-  onOpenWindow,
   initialTaskId,
   locale = "en",
   onOpenModule,
@@ -50,20 +50,6 @@ export function RuntimeHub({
         <FolderGit2 className="size-4 text-brand" aria-hidden="true" />
         <h1 className="text-xs font-semibold text-primary">{t("shell.hub.projects")}</h1>
         <Badge variant="outline">{projects.data?.length ?? 0}</Badge>
-        <div className="ml-auto flex items-center gap-1">
-          <Button variant="secondary" size="xs" onClick={() => onOpenWindow("studio")}>
-            <PenTool className="size-3" aria-hidden="true" />
-            {t("shell.hub.openDesign")}
-          </Button>
-          <Button variant="secondary" size="xs" onClick={() => onOpenWindow("capture")}>
-            <Camera className="size-3" aria-hidden="true" />
-            {t("shell.hub.openCapture")}
-          </Button>
-          <Button variant="secondary" size="xs" onClick={() => onOpenWindow("brief")}>
-            <FileText className="size-3" aria-hidden="true" />
-            {t("shell.hub.openBrief")}
-          </Button>
-        </div>
       </div>
 
       <div className="grid min-h-0 flex-1 gap-2 overflow-hidden p-2 md:grid-cols-[minmax(220px,280px)_1fr]">

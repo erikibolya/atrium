@@ -1,8 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { BUILT_IN_THEMES, getBuiltInTheme } from "@atrium/tokens";
 import { App } from "../src/app/App";
+
+afterEach(() => {
+  window.localStorage.clear();
+});
 
 function brandVar() {
   return document.documentElement.style.getPropertyValue("--atrium-brand");
@@ -208,6 +212,33 @@ describe("Atrium Desktop shell", () => {
     await user.click(within(rail).getByRole("button", { name: "Capture" }));
     expect(screen.getByRole("heading", { name: "Atrium Capture" })).toBeInTheDocument();
     expect(screen.getByText("window: capture")).toBeInTheDocument();
+  });
+
+  it("expands and collapses the mock activity rail with persisted labels", async () => {
+    const user = userEvent.setup();
+    const first = render(<App />);
+    const rail = screen.getByRole("navigation", { name: "Workspace modules" });
+    expect(rail).toHaveClass("w-11");
+    const toggle = screen.getByRole("button", { name: "Expand activity rail" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(rail).queryByText("Design")).not.toBeInTheDocument();
+    await user.click(toggle);
+    expect(rail).toHaveClass("w-44");
+    expect(within(rail).getByText("Design")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Collapse activity rail" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(window.localStorage.getItem("atrium.activity-rail.expanded")).toBe("true");
+
+    first.unmount();
+    render(<App />);
+    const railAfterRemount = screen.getByRole("navigation", { name: "Workspace modules" });
+    expect(railAfterRemount).toHaveClass("w-44");
+    expect(within(railAfterRemount).getByText("Brief")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Collapse activity rail" }));
+    expect(railAfterRemount).toHaveClass("w-11");
+    expect(within(railAfterRemount).queryByText("Brief")).not.toBeInTheDocument();
   });
 
   it("starts on the window selected by the window label prop", () => {
