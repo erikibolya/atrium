@@ -353,7 +353,7 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(
       within(settings).getByRole("button", { name: "Theme: Atrium Light" }),
     ).toBeInTheDocument();
-    await user.click(within(settings).getByRole("button", { name: "Close" }));
+    await user.click(within(settings).getByText("Close"));
     await waitFor(() => {
       expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
     });
