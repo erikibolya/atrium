@@ -39,6 +39,7 @@ pub mod knowledge;
 pub mod mcp;
 pub mod metrics;
 pub mod ops;
+pub mod ops_actions;
 pub mod preferences;
 pub mod preview;
 pub mod projects;
