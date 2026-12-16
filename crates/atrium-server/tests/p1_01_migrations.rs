@@ -1177,15 +1177,6 @@ async fn foreign_key_cascade_and_restrict_behaviour_is_enforced() {
     .execute(pool)
     .await
     .expect("insert membership");
-    let role = new_id();
-    sqlx::query(
-        "INSERT INTO roles (id, project_id, key, name) VALUES ($1, $2, 'programmer', 'Programmer')",
-    )
-    .bind(role)
-    .bind(project)
-    .execute(pool)
-    .await
-    .expect("insert role");
     sqlx::query("INSERT INTO agent_instances (id, project_id, role_key, name) VALUES ($1, $2, 'programmer', 'Agent')")
         .bind(new_id())
         .bind(project)
@@ -1243,15 +1234,12 @@ async fn foreign_key_cascade_and_restrict_behaviour_is_enforced() {
 
     // Referenced project roles and audit rows restrict hard deletion.
     let restrict_project = insert_project(pool, creator, "restrict-project").await;
-    let restrict_role = new_id();
-    sqlx::query(
-        "INSERT INTO roles (id, project_id, key, name) VALUES ($1, $2, 'reviewer', 'Reviewer')",
-    )
-    .bind(restrict_role)
-    .bind(restrict_project)
-    .execute(pool)
-    .await
-    .expect("insert referenced role");
+    let restrict_role: Uuid =
+        sqlx::query_scalar("SELECT id FROM roles WHERE project_id = $1 AND key = 'reviewer'")
+            .bind(restrict_project)
+            .fetch_one(pool)
+            .await
+            .expect("seeded reviewer role");
     sqlx::query(
         "INSERT INTO agent_instances (id, project_id, role_id, name)
          VALUES ($1, $2, $3, 'Role-bound Agent')",

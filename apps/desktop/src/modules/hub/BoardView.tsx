@@ -1,5 +1,6 @@
 import * as React from "react";
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   Plus,
@@ -21,6 +22,7 @@ import { queryKeys } from "../../lib/events/reconcile";
 import { useHubI18n } from "./i18n";
 import { localizedError, isNetworkError } from "./errors";
 import { TaskCreateDialog } from "./TaskCreateDialog";
+import type { HubMessageKey } from "./catalog";
 import type {
   BoardCardView,
   BoardChildView,
@@ -28,12 +30,28 @@ import type {
   BoardSnapshotView,
   BoardTab,
   HubApi,
+  NeedsAttentionItemView,
   TaskKind,
   TaskStatus,
 } from "./types";
 import type { HubPermissions } from "./permissions";
 
 const DEFAULT_TABS: BoardTab[] = ["queued", "in_progress", "failed", "done"];
+
+type BoardViewTab = BoardTab | "attention";
+
+const ATTENTION_REASON_KEYS: Record<string, HubMessageKey> = {
+  blocked: "board.attention.reason.blocked",
+  repeated_failure_signature: "board.attention.reason.repeated_failure_signature",
+  attempts_exhausted: "board.attention.reason.attempts_exhausted",
+  configuration_failure: "board.attention.reason.configuration_failure",
+  awaiting_human_review: "board.attention.reason.awaiting_human_review",
+  proof_ready: "board.attention.reason.proof_ready",
+  design_decision_pending: "board.attention.reason.design_decision_pending",
+  merge_conflict: "board.attention.reason.merge_conflict",
+  integration_render_attention: "board.attention.reason.integration_render_attention",
+  needs_attention: "board.attention.reason.needs_attention",
+};
 
 export interface BoardViewProps {
   api: HubApi;
@@ -72,7 +90,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
   const i18n = useHubI18n();
   const { t } = i18n;
   const queryClient = useQueryClient();
-  const [activeTab, setActiveTab] = React.useState<BoardTab>("queued");
+  const [activeTab, setActiveTab] = React.useState<BoardViewTab>("queued");
   const [search, setSearch] = React.useState("");
   const [priorityInput, setPriorityInput] = React.useState("");
   const [expandedIds, setExpandedIds] = React.useState<string[]>([]);
@@ -111,15 +129,18 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
+  const boardTab: BoardTab = activeTab === "attention" ? "queued" : activeTab;
+  const attentionActive = activeTab === "attention";
+
   const query: BoardQueryParams = React.useMemo(
     () => ({
-      tab: activeTab,
+      tab: boardTab,
       ...(trimmedSearch ? { q: trimmedSearch } : {}),
       ...(priority !== undefined ? { priority } : {}),
       ...(expansionTouched ? { expanded: expandedIds } : {}),
     }),
     // expandedIds array identity changes only when toggled; join keeps memo stable.
-    [activeTab, trimmedSearch, priority, expansionTouched, expandedIds.join("|")],
+    [boardTab, trimmedSearch, priority, expansionTouched, expandedIds.join("|")],
   );
 
   const queryKey = React.useMemo(
@@ -134,6 +155,21 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
     placeholderData: keepPreviousData,
   });
   const snapshot: BoardSnapshotView | null = boardQuery.data ?? null;
+
+  const attentionQuery = useQuery({
+    queryKey: queryKeys.needsAttention(projectId),
+    queryFn: () => api.getNeedsAttention(projectId),
+  });
+  const attentionItems = React.useMemo(
+    () => (attentionQuery.isError ? [] : (attentionQuery.data?.items ?? [])),
+    [attentionQuery.isError, attentionQuery.data],
+  );
+  const attentionCount = attentionQuery.isError ? 0 : (attentionQuery.data?.count ?? 0);
+  const attentionByTaskId = React.useMemo(() => {
+    const map = new Map<string, NeedsAttentionItemView>();
+    for (const item of attentionItems) map.set(item.task_id, item);
+    return map;
+  }, [attentionItems]);
 
   React.useEffect(() => {
     // Reset pagination extras and expansion when switching project.
@@ -216,7 +252,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
     cancelled: 0,
     total: 0,
   };
-  const tabItems = items.filter((item) => item.tab === activeTab);
+  const tabItems = items.filter((item) => item.tab === boardTab);
   const hasActiveFilter = Boolean(trimmedSearch) || priority !== undefined;
   const loading = boardQuery.isPending || (boardQuery.isFetching && !snapshot);
   const error = boardQuery.error ?? pageError;
@@ -232,7 +268,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
         <div className="flex flex-wrap items-center gap-2">
           <Tabs
             value={activeTab}
-            onValueChange={(value) => setActiveTab(value as BoardTab)}
+            onValueChange={(value) => setActiveTab(value as BoardViewTab)}
             className="min-w-0"
           >
             <TabsList aria-label={t("board.tabs.aria")}>
@@ -254,6 +290,30 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
                   </Badge>
                 </TabsTrigger>
               ))}
+              <TabsTrigger
+                value="attention"
+                data-board-tab="attention"
+                data-tab-count={attentionCount}
+                aria-label={t("board.attention.badgeAria", {
+                  count: i18n.formatNumber(attentionCount),
+                })}
+                className="gap-1.5 motion-reduce:transition-none"
+              >
+                <AlertTriangle className="size-3.5 text-warning" aria-hidden="true" />
+                <span>{t("board.tab.attention")}</span>
+                <Badge
+                  variant={activeTab === "attention" ? "warning" : "outline"}
+                  data-board-tab-badge="attention"
+                  data-board-attention-count={attentionCount}
+                  className="px-1.5 py-0 text-[10px]"
+                >
+                  {attentionQuery.isError
+                    ? i18n.formatNumber(0)
+                    : attentionQuery.data
+                      ? i18n.formatNumber(attentionCount)
+                      : "…"}
+                </Badge>
+              </TabsTrigger>
             </TabsList>
           </Tabs>
           <div className="relative min-w-40 flex-1 sm:max-w-64">
@@ -344,94 +404,108 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto p-2">
-        {loading && !snapshot ? (
-          <div role="status" className="rounded-md border border-subtle bg-panel p-4 text-sm text-secondary">
-            {t("board.loading")}
-          </div>
-        ) : null}
+        {attentionActive ? (
+          <AttentionPanel
+            query={attentionQuery}
+            items={attentionItems}
+            count={attentionCount}
+            onSelectTask={onSelectTask}
+            onRetry={() => void attentionQuery.refetch()}
+          />
+        ) : (
+          <>
+            {loading && !snapshot ? (
+              <div role="status" className="rounded-md border border-subtle bg-panel p-4 text-sm text-secondary">
+                {t("board.loading")}
+              </div>
+            ) : null}
 
-        {error ? (
-          <div
-            role="alert"
-            data-hub-state={isNetworkError(error) ? "offline" : "error"}
-            className="mb-2 flex items-center justify-between gap-2 rounded-md border border-danger-border bg-danger-bg px-3 py-2 text-xs text-danger"
-          >
-            <span>
-              {isNetworkError(error)
-                ? localizedError(i18n, error)
-                : `${t("board.error")} ${localizedError(i18n, error)}`}
-            </span>
-            <Button
-              variant="secondary"
-              size="xs"
-              onClick={() => {
-                setPageError(null);
-                void boardQuery.refetch();
-              }}
-              className="motion-reduce:transition-none"
-            >
-              <RefreshCw className="size-3" aria-hidden="true" />
-              {t("common.retry")}
-            </Button>
-          </div>
-        ) : null}
-
-        {!loading && !error && snapshot && tabItems.length === 0 ? (
-          <div
-            data-hub-state="empty"
-            className="rounded-md border border-dashed border-default bg-panel p-6 text-center text-sm text-secondary"
-          >
-            {hasActiveFilter ? t("board.emptyFiltered") : t("board.empty")}
-          </div>
-        ) : null}
-
-        {snapshot ? (
-          <div className="flex flex-col gap-2">
-            <div className="flex items-center gap-2 text-xs text-muted">
-              <span className={cn("inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5", tabTone[activeTab])}>
-                {t(`board.tab.${activeTab}`)}
-              </span>
-              {activeTab === "cancelled" ? null : (
-                <span data-board-shown={tabItems.length} data-board-total={counts[activeTab]}>
-                  {t("board.pagination", {
-                    shown: i18n.formatNumber(tabItems.length),
-                    total: i18n.formatNumber(counts[activeTab]),
-                  })}
+            {error ? (
+              <div
+                role="alert"
+                data-hub-state={isNetworkError(error) ? "offline" : "error"}
+                className="mb-2 flex items-center justify-between gap-2 rounded-md border border-danger-border bg-danger-bg px-3 py-2 text-xs text-danger"
+              >
+                <span>
+                  {isNetworkError(error)
+                    ? localizedError(i18n, error)
+                    : `${t("board.error")} ${localizedError(i18n, error)}`}
                 </span>
-              )}
-              {boardQuery.isFetching ? <span role="status">{t("common.loading")}</span> : null}
-            </div>
-            <ul
-              role="list"
-              aria-label={t(`board.tab.${activeTab}`)}
-              className="grid gap-2"
-              data-board-list={activeTab}
-            >
-              {tabItems.map((item) => (
-                <BoardCard
-                  key={item.id}
-                  item={item}
-                  readOnlyProject={permissions.readOnlyProject}
-                  onSelect={() => onSelectTask(item.id)}
-                  onToggleGoal={() => handleToggleGoal(item.id, item.expanded)}
-                />
-              ))}
-            </ul>
-            {hasMore && nextCursor ? (
-              <div>
                 <Button
                   variant="secondary"
-                  size="sm"
-                  onClick={() => void handleLoadMore()}
-                  disabled={loadingMore}
+                  size="xs"
+                  onClick={() => {
+                    setPageError(null);
+                    void boardQuery.refetch();
+                  }}
                   className="motion-reduce:transition-none"
                 >
-                  {loadingMore ? t("board.loadingMore") : t("board.loadMore")}
+                  <RefreshCw className="size-3" aria-hidden="true" />
+                  {t("common.retry")}
                 </Button>
               </div>
             ) : null}
-          </div>
-        ) : null}
+
+            {!loading && !error && snapshot && tabItems.length === 0 ? (
+              <div
+                data-hub-state="empty"
+                className="rounded-md border border-dashed border-default bg-panel p-6 text-center text-sm text-secondary"
+              >
+                {hasActiveFilter ? t("board.emptyFiltered") : t("board.empty")}
+              </div>
+            ) : null}
+
+            {snapshot ? (
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center gap-2 text-xs text-muted">
+                  <span className={cn("inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5", tabTone[boardTab])}>
+                    {t(`board.tab.${boardTab}`)}
+                  </span>
+                  {boardTab === "cancelled" ? null : (
+                    <span data-board-shown={tabItems.length} data-board-total={counts[boardTab]}>
+                      {t("board.pagination", {
+                        shown: i18n.formatNumber(tabItems.length),
+                        total: i18n.formatNumber(counts[boardTab]),
+                      })}
+                    </span>
+                  )}
+                  {boardQuery.isFetching ? <span role="status">{t("common.loading")}</span> : null}
+                </div>
+                <ul
+                  role="list"
+                  aria-label={t(`board.tab.${boardTab}`)}
+                  className="grid gap-2"
+                  data-board-list={boardTab}
+                >
+                  {tabItems.map((item) => (
+                    <BoardCard
+                      key={item.id}
+                      item={item}
+                      attention={attentionByTaskId.get(item.id)}
+                      childAttention={attentionByTaskId}
+                      readOnlyProject={permissions.readOnlyProject}
+                      onSelect={() => onSelectTask(item.id)}
+                      onToggleGoal={() => handleToggleGoal(item.id, item.expanded)}
+                    />
+                  ))}
+                </ul>
+                {hasMore && nextCursor ? (
+                  <div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void handleLoadMore()}
+                      disabled={loadingMore}
+                      className="motion-reduce:transition-none"
+                    >
+                      {loadingMore ? t("board.loadingMore") : t("board.loadMore")}
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </>
+        )}
       </div>
 
       <TaskCreateDialog
@@ -447,22 +521,62 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
 
 interface BoardCardProps {
   item: BoardCardView;
+  attention?: NeedsAttentionItemView;
+  childAttention: Map<string, NeedsAttentionItemView>;
   readOnlyProject: boolean;
   onSelect: () => void;
   onToggleGoal: () => void;
 }
 
-function BoardCard({ item, readOnlyProject, onSelect, onToggleGoal }: BoardCardProps) {
+function attentionReasonText(
+  t: (key: HubMessageKey, params?: Record<string, string | number>) => string,
+  reasons: string[] | undefined,
+): string | undefined {
+  if (!reasons || reasons.length === 0) return undefined;
+  return reasons
+    .map((reason) => {
+      const key = ATTENTION_REASON_KEYS[reason];
+      return key ? t(key) : reason.replace(/_/g, " ");
+    })
+    .join(", ");
+}
+
+function attentionCountLabel(
+  i18n: ReturnType<typeof useHubI18n>,
+  count: number,
+): string {
+  if (count === 1) return i18n.t("board.attention.countOne", { count: i18n.formatNumber(count) });
+  if (i18n.locale === "cs" && count >= 2 && count <= 4) {
+    return i18n.t("board.attention.countFew", { count: i18n.formatNumber(count) });
+  }
+  return i18n.t("board.attention.countOther", { count: i18n.formatNumber(count) });
+}
+
+function BoardCard({
+  item,
+  attention,
+  childAttention,
+  readOnlyProject,
+  onSelect,
+  onToggleGoal,
+}: BoardCardProps) {
   const { t, formatNumber } = useHubI18n();
   const showChildren = item.is_goal && item.expanded && item.children.length > 0;
+  const projectedAttention = attention;
+  const needsAttention = item.needs_attention || Boolean(projectedAttention);
+  const attentionReason =
+    item.needs_attention_reason ??
+    projectedAttention?.detail ??
+    attentionReasonText(t, projectedAttention?.reasons);
   return (
     <li
       data-board-card={item.id}
       data-tab={item.tab}
       data-goal={item.is_goal ? "true" : "false"}
+      data-needs-attention={needsAttention || item.attention_child_count > 0 ? "true" : "false"}
       className={cn(
         "rounded-md border bg-panel shadow-[var(--atrium-shadow-panel)] motion-reduce:transition-none",
-        item.needs_attention || item.attention_child_count > 0
+        needsAttention || item.attention_child_count > 0
           ? "border-warning-border"
           : "border-subtle",
       )}
@@ -487,12 +601,14 @@ function BoardCard({ item, readOnlyProject, onSelect, onToggleGoal }: BoardCardP
             <Badge variant={item.priority >= 5 ? "warning" : "neutral"}>
               {t("board.priorityValue", { priority: item.priority })}
             </Badge>
-            {item.needs_attention ? (
+            {needsAttention ? (
               <Badge
                 variant="warning"
                 data-board-attention="true"
-                title={item.needs_attention_reason}
+                title={attentionReason}
+                className="gap-1"
               >
+                <AlertTriangle className="size-3" aria-hidden="true" />
                 {t("board.needsAttention")}
               </Badge>
             ) : null}
@@ -504,9 +620,9 @@ function BoardCard({ item, readOnlyProject, onSelect, onToggleGoal }: BoardCardP
               </Badge>
             ) : null}
           </span>
-          {item.needs_attention_reason ? (
-            <span className="mt-1 block text-xs text-warning">
-              {t("board.reason", { reason: item.needs_attention_reason })}
+          {attentionReason ? (
+            <span className="mt-1 block text-xs text-warning" data-board-attention-reason="true">
+              {t("board.reason", { reason: attentionReason })}
             </span>
           ) : null}
         </button>
@@ -557,7 +673,11 @@ function BoardCard({ item, readOnlyProject, onSelect, onToggleGoal }: BoardCardP
           className="space-y-1 border-t border-subtle bg-panel-raised p-2 pl-4"
         >
           {item.children.map((child) => (
-            <BoardChild key={child.id} child={child} />
+            <BoardChild
+              key={child.id}
+              child={child}
+              attention={childAttention.get(child.id)}
+            />
           ))}
         </ul>
       ) : null}
@@ -565,15 +685,27 @@ function BoardCard({ item, readOnlyProject, onSelect, onToggleGoal }: BoardCardP
   );
 }
 
-function BoardChild({ child }: { child: BoardChildView }) {
+function BoardChild({
+  child,
+  attention,
+}: {
+  child: BoardChildView;
+  attention?: NeedsAttentionItemView;
+}) {
   const { t } = useHubI18n();
+  const needsAttention = child.needs_attention || Boolean(attention);
+  const attentionReason =
+    child.needs_attention_reason ??
+    attention?.detail ??
+    attentionReasonText(t, attention?.reasons);
   return (
     <li
       data-board-child={child.id}
       data-child-status={child.status}
+      data-needs-attention={needsAttention ? "true" : "false"}
       className={cn(
         "flex flex-wrap items-center gap-1.5 rounded-sm border px-2 py-1 text-xs motion-reduce:transition-none",
-        child.needs_attention ? "border-warning-border bg-warning-bg/40" : "border-subtle bg-panel",
+        needsAttention ? "border-warning-border bg-warning-bg/40" : "border-subtle bg-panel",
       )}
     >
       <span className="min-w-0 flex-1 truncate text-primary">{child.title}</span>
@@ -581,18 +713,204 @@ function BoardChild({ child }: { child: BoardChildView }) {
       {child.priority !== 0 ? (
         <Badge variant="outline">{t("board.priorityValue", { priority: child.priority })}</Badge>
       ) : null}
-      {child.needs_attention ? (
-        <Badge variant="warning" data-board-attention="child" title={child.needs_attention_reason}>
+      {needsAttention ? (
+        <Badge variant="warning" data-board-attention="child" title={attentionReason} className="gap-1">
+          <AlertTriangle className="size-3" aria-hidden="true" />
           {t("board.needsAttention")}
         </Badge>
       ) : null}
-      {child.needs_attention_reason ? (
-        <span className="w-full text-warning">
-          {t("board.reason", { reason: child.needs_attention_reason })}
+      {attentionReason ? (
+        <span className="w-full text-warning" data-board-attention-reason="true">
+          {t("board.reason", { reason: attentionReason })}
         </span>
       ) : null}
     </li>
   );
+}
+
+function AttentionPanel({
+  query,
+  items,
+  count,
+  onSelectTask,
+  onRetry,
+}: {
+  query: {
+    isPending: boolean;
+    isError: boolean;
+    error: unknown;
+    isFetching: boolean;
+    data?: { items: NeedsAttentionItemView[]; count: number };
+  };
+  items: NeedsAttentionItemView[];
+  count: number;
+  onSelectTask: (taskId: string) => void;
+  onRetry: () => void;
+}) {
+  const i18n = useHubI18n();
+  const { t } = i18n;
+  const loading = query.isPending || (query.isFetching && !query.data);
+  const error = query.isError ? query.error : null;
+
+  return (
+    <div className="flex flex-col gap-2" data-board-attention-view="true">
+      {loading && !query.data ? (
+        <div
+          role="status"
+          data-hub-state="loading"
+          className="rounded-md border border-subtle bg-panel p-4 text-sm text-secondary"
+        >
+          {t("board.attention.loading")}
+        </div>
+      ) : null}
+
+      {error ? (
+        <div
+          role="alert"
+          data-hub-state={isNetworkError(error) ? "offline" : "error"}
+          className="flex items-center justify-between gap-2 rounded-md border border-danger-border bg-danger-bg px-3 py-2 text-xs text-danger"
+        >
+          <span>{`${t("board.attention.error")} ${localizedError(i18n, error)}`}</span>
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={onRetry}
+            className="motion-reduce:transition-none"
+          >
+            <RefreshCw className="size-3" aria-hidden="true" />
+            {t("common.retry")}
+          </Button>
+        </div>
+      ) : null}
+
+      {query.data && !error ? (
+        <>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+            <span className="inline-flex items-center gap-1 rounded-sm border border-warning-border px-1.5 py-0.5 text-warning">
+              <AlertTriangle className="size-3" aria-hidden="true" />
+              {attentionCountLabel(i18n, count)}
+            </span>
+            {query.data.items.length < count ? (
+              <span data-board-attention-truncated="true">
+                {t("board.attention.truncated", {
+                  shown: i18n.formatNumber(query.data.items.length),
+                  total: i18n.formatNumber(count),
+                })}
+              </span>
+            ) : null}
+            {query.isFetching ? <span role="status">{t("common.loading")}</span> : null}
+          </div>
+
+          {items.length === 0 ? (
+            <div
+              data-hub-state="empty"
+              className="rounded-md border border-dashed border-default bg-panel p-6 text-center text-sm text-secondary"
+            >
+              {t("board.attention.empty")}
+            </div>
+          ) : (
+            <ul
+              role="list"
+              aria-label={t("board.attention.listAria")}
+              data-board-attention-list="true"
+              data-board-attention-rendered={items.length}
+              className="grid gap-2"
+            >
+              {items.map((item) => (
+                <AttentionItem key={item.task_id} item={item} onSelect={() => onSelectTask(item.task_id)} />
+              ))}
+            </ul>
+          )}
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+function AttentionItem({
+  item,
+  onSelect,
+}: {
+  item: NeedsAttentionItemView;
+  onSelect: () => void;
+}) {
+  const { t } = useHubI18n();
+  const reasons = attentionReasonText(t, item.reasons);
+  const statusLabel = item.status ? statusText(t, item.status) : undefined;
+  const statusBadgeTone = item.status && item.status in statusTone
+    ? statusTone[item.status as TaskStatus]
+    : "warning";
+  return (
+    <li
+      data-board-attention-item={item.task_id}
+      data-attention-status={item.status ?? "unknown"}
+      className="rounded-md border border-warning-border bg-warning-bg/40 p-2 motion-reduce:transition-none"
+    >
+      <button
+        type="button"
+        onClick={onSelect}
+        aria-label={t("board.attention.itemAria", { title: item.title })}
+        className="flex w-full flex-col gap-1.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+      >
+        <span className="flex min-w-0 items-start gap-2">
+          <AlertTriangle
+            className="mt-0.5 size-4 shrink-0 text-warning"
+            aria-hidden="true"
+            data-board-attention-warning="true"
+          />
+          <span className="min-w-0 flex-1 truncate text-sm font-medium text-primary">
+            {item.title}
+          </span>
+          {item.status ? (
+            <Badge variant={statusBadgeTone} data-board-attention-status={item.status}>
+              {statusLabel}
+            </Badge>
+          ) : null}
+          <Badge variant="warning" data-board-attention-badge="true" className="gap-1">
+            <AlertTriangle className="size-3" aria-hidden="true" />
+            {t("board.needsAttention")}
+          </Badge>
+        </span>
+        <span className="flex flex-wrap items-center gap-1 text-xs text-warning">
+          {item.priority !== undefined ? (
+            <Badge variant="outline">{t("board.priorityValue", { priority: item.priority })}</Badge>
+          ) : null}
+          {reasons ? (
+            <span data-board-attention-reasons="true">
+              {t("board.attention.reasons", { reasons })}
+            </span>
+          ) : null}
+        </span>
+        {item.detail ? (
+          <span
+            className="block text-xs text-warning"
+            data-board-attention-detail="true"
+          >
+            {t("board.reason", { reason: item.detail })}
+          </span>
+        ) : null}
+      </button>
+    </li>
+  );
+}
+
+function statusText(
+  t: (key: HubMessageKey, params?: Record<string, string | number>) => string,
+  status: string,
+): string {
+  const known: TaskStatus[] = [
+    "backlog",
+    "ready",
+    "running",
+    "review",
+    "done",
+    "blocked",
+    "cancelled",
+  ];
+  if ((known as string[]).includes(status)) {
+    return t(`status.${status as TaskStatus}` as HubMessageKey);
+  }
+  return status.replace(/_/g, " ");
 }
 
 /** Small pure helper used by tests/callers for tab labels without i18n context. */

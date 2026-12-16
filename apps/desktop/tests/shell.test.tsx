@@ -20,7 +20,7 @@ describe("Atrium Desktop shell", () => {
     expect(root.dataset.atriumTheme).toBe("atrium-dark");
     expect(brandVar()).toBe(dark.tokens.brand.brand);
 
-    // App toolbar: brand mark, project switcher, command trigger, accent chip and theme.
+    // App toolbar: brand mark, project switcher, command trigger and notifications only.
     // Window chrome (minimize/maximize/close, drag) is native to the OS and not duplicated here.
     const banner = screen.getByRole("banner");
     expect(banner).not.toHaveAttribute("data-tauri-drag-region");
@@ -31,11 +31,16 @@ describe("Atrium Desktop shell", () => {
       screen.getByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open command palette" })).toBeInTheDocument();
-    const accent = screen.getByLabelText("Atrium Teal accent");
-    expect(accent).toHaveTextContent("Atrium Teal");
-    expect(accent.querySelector(".bg-brand")).not.toBeNull();
-    expect(screen.getByRole("button", { name: "Theme: Atrium Dark" })).toHaveClass("bg-panel-raised");
-    expect(screen.getByRole("button", { name: "Notifications, 2 unread" })).toBeInTheDocument();
+    const right = banner.querySelector('[data-slot="titlebar-right"]') as HTMLElement;
+    expect(within(right).getAllByRole("button")).toHaveLength(1);
+    expect(
+      within(right).getByRole("button", { name: "Notifications, 2 unread" }),
+    ).toBeInTheDocument();
+    expect(within(right).queryByLabelText("Atrium Teal accent")).not.toBeInTheDocument();
+    expect(within(right).queryByRole("button", { name: /^Theme:/ })).not.toBeInTheDocument();
+    expect(within(right).queryByRole("button", { name: "Settings" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Atrium Teal accent")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Theme:/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Minimize window" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Maximize window" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Close window" })).not.toBeInTheDocument();
@@ -154,17 +159,18 @@ describe("Atrium Desktop shell", () => {
     expect(screen.getByText("No active run")).toBeInTheDocument();
   });
 
-  it("switches all built-in themes from the theme menu, updating tokens and labels", async () => {
+  it("switches all built-in themes from the command palette, updating tokens and labels", async () => {
     const user = userEvent.setup();
     render(<App />);
     const root = document.documentElement;
     for (const theme of BUILT_IN_THEMES) {
-      await user.click(screen.getByRole("button", { name: /^Theme:/ }));
-      const items = await screen.findAllByRole("menuitemradio");
-      expect(items.length).toBeGreaterThanOrEqual(BUILT_IN_THEMES.length);
-      await user.click(
-        screen.getByRole("menuitemradio", { name: new RegExp(theme.name) }),
+      await user.keyboard("{Control>}k{/Control}");
+      await screen.findByRole("dialog");
+      await user.type(
+        screen.getByPlaceholderText("Type a command or search..."),
+        theme.name,
       );
+      await user.keyboard("{ArrowDown}{Enter}");
       await waitFor(() => {
         expect(root.dataset.atriumTheme).toBe(theme.id);
       });
@@ -172,9 +178,10 @@ describe("Atrium Desktop shell", () => {
       expect(root.style.getPropertyValue("--atrium-bg-window")).toBe(
         theme.tokens.surfaces["bg-window"],
       );
-      expect(
-        screen.getByRole("button", { name: `Theme: ${theme.name}` }),
-      ).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /^Theme:/ })).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      });
     }
   });
 
@@ -261,7 +268,8 @@ describe("Atrium Desktop shell", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
     expect(screen.getByRole("status")).toHaveTextContent("Theme set to Atrium Light");
-    expect(screen.getByRole("button", { name: "Theme: Atrium Light" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Theme:/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Notifications, 2 unread" })).toBeInTheDocument();
 
     await user.keyboard("{Control>}k{/Control}");
     await screen.findByRole("dialog");

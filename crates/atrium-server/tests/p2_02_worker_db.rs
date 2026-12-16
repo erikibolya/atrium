@@ -389,6 +389,60 @@ async fn create_queued_task(
     (task.id, queued.command.id)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn seed_knowledge_document(
+    pool: &PgPool,
+    project_id: Uuid,
+    account_id: Uuid,
+    scope: &str,
+    role_key: Option<&str>,
+    status: &str,
+    stable_key: Option<&str>,
+    title: &str,
+    body: &str,
+    archived: bool,
+    disabled: bool,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    let content_bytes = i32::try_from(body.len()).expect("content bytes");
+    let content_hash = format!("sha256:{}", "a".repeat(64));
+    let is_active = status == "active";
+    let approved_at = is_active.then(OffsetDateTime::now_utc);
+    let approved_by = is_active.then_some(account_id);
+    let archived_at = archived.then(OffsetDateTime::now_utc);
+    let disabled_at = disabled.then(OffsetDateTime::now_utc);
+    sqlx::query(
+        "INSERT INTO knowledge_documents ( \
+            id, project_id, stable_key, scope, role_key, status, origin, title, body, citations, \
+            content_bytes, content_hash, caps, version, created_by, approved_by, approved_at, \
+            revision, archived_at, disabled_at, created_at, updated_at \
+         ) VALUES ( \
+            $1, $2, $3, $4, $5, $6, 'proposal', $7, $8, '[]'::jsonb, \
+            $9, $10, '{}'::jsonb, 1, $11, $12, $13, \
+            1, $14, $15, now(), now() \
+         )",
+    )
+    .bind(id)
+    .bind(project_id)
+    .bind(stable_key)
+    .bind(scope)
+    .bind(role_key)
+    .bind(status)
+    .bind(title)
+    .bind(body)
+    .bind(content_bytes)
+    .bind(content_hash)
+    .bind(account_id)
+    .bind(approved_by)
+    .bind(approved_at)
+    .bind(archived_at)
+    .bind(disabled_at)
+    .execute(pool)
+    .await
+    .expect("insert knowledge document");
+    id
+}
+
 fn claim_body(worker_id: WorkerId, slots: u32, kinds: &[CommandKind]) -> Value {
     serde_json::to_value(ClaimRequest {
         worker_id,
@@ -1253,6 +1307,278 @@ async fn claim_respects_allowlist_capacity_loop_kinds_and_builds_run_merge_paylo
         Some("head222")
     );
     assert!(merge_envelope.validate().is_ok());
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn run_task_payload_embeds_active_project_and_role_knowledge_for_agent_and_reviewer() {
+    let Some(db) = migrated_test_db_or_skip("p202_claim_knowledge_prompt").await else {
+        return;
+    };
+    let app = TestApp::new(&db, None);
+    let account = seed_account(&app.pool, "knowledge-claim@example.test", "owner").await;
+    let project = seed_project(&app.pool, "knowledge-claim", account).await;
+    let other_project = seed_project(&app.pool, "knowledge-claim-other", account).await;
+    let token = seed_agent_token(&app.pool, account, &[project], ALL_WORKER_SCOPES, None).await;
+    let (worker_id, _) = register_worker(
+        &app,
+        &token.token,
+        &register_body("wk_knowledge_claim", "knowledge-worker", "abc", 1),
+    )
+    .await;
+    let service = QueueService::new(app.pool.clone());
+
+    let project_doc = seed_knowledge_document(
+        &app.pool,
+        project,
+        account,
+        "project",
+        None,
+        "active",
+        Some("project-guidelines"),
+        "Project Guidelines",
+        "ACTIVE_PROJECT_GUIDELINE_MARKER: run the full test suite.",
+        false,
+        false,
+    )
+    .await;
+    let programmer_doc = seed_knowledge_document(
+        &app.pool,
+        project,
+        account,
+        "role",
+        Some("programmer"),
+        "active",
+        Some("role-guidelines-programmer"),
+        "Programmer Role Guidelines",
+        "ACTIVE_PROGRAMMER_GUIDELINE_MARKER: keep changes small and tested.",
+        false,
+        false,
+    )
+    .await;
+    let reviewer_doc = seed_knowledge_document(
+        &app.pool,
+        project,
+        account,
+        "role",
+        Some("reviewer"),
+        "active",
+        Some("role-guidelines-reviewer"),
+        "Reviewer Role Guidelines",
+        "ACTIVE_REVIEWER_GUIDELINE_MARKER: reject unverified changes.",
+        false,
+        false,
+    )
+    .await;
+    let _unrelated_role_doc = seed_knowledge_document(
+        &app.pool,
+        project,
+        account,
+        "role",
+        Some("orchestrator"),
+        "active",
+        Some("role-guidelines-orchestrator"),
+        "Orchestrator Role Guidelines",
+        "UNRELATED_ROLE_MARKER: orchestrator-only guidance.",
+        false,
+        false,
+    )
+    .await;
+    let _proposed_project_doc = seed_knowledge_document(
+        &app.pool,
+        project,
+        account,
+        "project",
+        None,
+        "proposed",
+        None,
+        "Proposed Project Guidance",
+        "PROPOSED_PROJECT_MARKER: must never reach a prompt.",
+        false,
+        false,
+    )
+    .await;
+    let _proposed_role_doc = seed_knowledge_document(
+        &app.pool,
+        project,
+        account,
+        "role",
+        Some("programmer"),
+        "proposed",
+        None,
+        "Proposed Programmer Guidance",
+        "PROPOSED_ROLE_MARKER: must never reach a prompt.",
+        false,
+        false,
+    )
+    .await;
+    let _archived_doc = seed_knowledge_document(
+        &app.pool,
+        project,
+        account,
+        "project",
+        None,
+        "active",
+        None,
+        "Archived Guidance",
+        "ARCHIVED_ACTIVE_MARKER: archived guidance must be excluded.",
+        true,
+        false,
+    )
+    .await;
+    let _disabled_doc = seed_knowledge_document(
+        &app.pool,
+        project,
+        account,
+        "role",
+        Some("reviewer"),
+        "active",
+        None,
+        "Disabled Guidance",
+        "DISABLED_ACTIVE_MARKER: disabled guidance must be excluded.",
+        false,
+        true,
+    )
+    .await;
+    let _other_project_doc = seed_knowledge_document(
+        &app.pool,
+        other_project,
+        account,
+        "project",
+        None,
+        "active",
+        Some("project-guidelines"),
+        "Other Project Guidelines",
+        "OTHER_PROJECT_MARKER: must not cross project scope.",
+        false,
+        false,
+    )
+    .await;
+    let _other_project_role_doc = seed_knowledge_document(
+        &app.pool,
+        other_project,
+        account,
+        "role",
+        Some("reviewer"),
+        "active",
+        Some("role-guidelines-reviewer"),
+        "Other Project Reviewer Guidelines",
+        "OTHER_PROJECT_ROLE_MARKER: must not cross project scope.",
+        false,
+        false,
+    )
+    .await;
+
+    let (_task_id, _) = create_queued_task(
+        &service,
+        project,
+        account,
+        "Inject active knowledge",
+        "Agent and reviewer prompts must include active knowledge.",
+        0,
+    )
+    .await;
+    let envelope = claim_command(&app, &token.token, worker_id, &[CommandKind::RunTask])
+        .await
+        .expect("claimed run_task");
+    let CommandPayload::RunTask(payload) = envelope.payload else {
+        panic!("expected run_task payload");
+    };
+
+    let agent_prompt = &payload.agent_prompt.text;
+    assert!(agent_prompt.contains("=== KNOWLEDGE ==="));
+    assert!(agent_prompt.contains("ACTIVE_PROJECT_GUIDELINE_MARKER"));
+    assert!(agent_prompt.contains("Project Guidelines"));
+    assert!(agent_prompt.contains("ACTIVE_PROGRAMMER_GUIDELINE_MARKER"));
+    assert!(agent_prompt.contains("Programmer Role Guidelines"));
+    assert!(
+        agent_prompt.find("ACTIVE_PROGRAMMER_GUIDELINE_MARKER")
+            < agent_prompt.find("ACTIVE_PROJECT_GUIDELINE_MARKER"),
+        "knowledge ordering must remain deterministic (role before project)"
+    );
+    for absent in [
+        "ACTIVE_REVIEWER_GUIDELINE_MARKER",
+        "UNRELATED_ROLE_MARKER",
+        "PROPOSED_PROJECT_MARKER",
+        "PROPOSED_ROLE_MARKER",
+        "ARCHIVED_ACTIVE_MARKER",
+        "DISABLED_ACTIVE_MARKER",
+        "OTHER_PROJECT_MARKER",
+        "OTHER_PROJECT_ROLE_MARKER",
+    ] {
+        assert!(
+            !agent_prompt.contains(absent),
+            "agent prompt leaked {absent}"
+        );
+    }
+    let caps = atrium_core::prompt::PromptCaps::default();
+    assert!(
+        usize::try_from(payload.agent_prompt.bytes).expect("bytes") <= caps.total_bytes,
+        "agent prompt exceeded default caps"
+    );
+    assert_eq!(
+        usize::try_from(payload.agent_prompt.bytes).expect("bytes"),
+        agent_prompt.len()
+    );
+
+    let reviewer_template = &payload.reviewer_template;
+    let reviewer_prompt = &reviewer_template.prompt.text;
+    assert!(reviewer_prompt.contains("=== KNOWLEDGE ==="));
+    assert!(reviewer_prompt.contains("ACTIVE_PROJECT_GUIDELINE_MARKER"));
+    assert!(reviewer_prompt.contains("Project Guidelines"));
+    assert!(reviewer_prompt.contains("ACTIVE_REVIEWER_GUIDELINE_MARKER"));
+    assert!(reviewer_prompt.contains("Reviewer Role Guidelines"));
+    assert!(
+        reviewer_prompt.find("ACTIVE_REVIEWER_GUIDELINE_MARKER")
+            < reviewer_prompt.find("ACTIVE_PROJECT_GUIDELINE_MARKER"),
+        "knowledge ordering must remain deterministic (role before project)"
+    );
+    for absent in [
+        "ACTIVE_PROGRAMMER_GUIDELINE_MARKER",
+        "UNRELATED_ROLE_MARKER",
+        "PROPOSED_PROJECT_MARKER",
+        "PROPOSED_ROLE_MARKER",
+        "ARCHIVED_ACTIVE_MARKER",
+        "DISABLED_ACTIVE_MARKER",
+        "OTHER_PROJECT_MARKER",
+        "OTHER_PROJECT_ROLE_MARKER",
+    ] {
+        assert!(
+            !reviewer_prompt.contains(absent),
+            "reviewer prompt leaked {absent}"
+        );
+    }
+    assert!(
+        usize::try_from(reviewer_template.prompt.bytes).expect("bytes") <= caps.total_bytes,
+        "reviewer prompt exceeded default caps"
+    );
+    assert_eq!(
+        usize::try_from(reviewer_template.prompt.bytes).expect("bytes"),
+        reviewer_prompt.len()
+    );
+    assert!(!reviewer_template.truncated);
+    assert_eq!(reviewer_template.citations.len(), 2);
+    assert_eq!(reviewer_template.citations[0].marker, "[K1]");
+    assert_eq!(
+        reviewer_template.citations[0].document_id,
+        reviewer_doc.to_string()
+    );
+    assert_eq!(
+        reviewer_template.citations[0].scope,
+        atrium_contracts::worker::PromptCitationScope::Role
+    );
+    assert_eq!(reviewer_template.citations[1].marker, "[K2]");
+    assert_eq!(
+        reviewer_template.citations[1].document_id,
+        project_doc.to_string()
+    );
+    assert_eq!(
+        reviewer_template.citations[1].scope,
+        atrium_contracts::worker::PromptCitationScope::Project
+    );
+    assert_ne!(reviewer_doc, project_doc);
+    assert_ne!(programmer_doc, reviewer_doc);
 
     db.cleanup().await.expect("cleanup");
 }

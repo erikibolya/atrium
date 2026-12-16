@@ -148,6 +148,21 @@ export interface BoardSnapshotView {
   has_more: boolean;
 }
 
+export interface NeedsAttentionItemView {
+  task_id: string;
+  title: string;
+  kind?: string;
+  status?: string;
+  priority?: number;
+  reasons: string[];
+  detail?: string;
+}
+
+export interface NeedsAttentionResult {
+  items: NeedsAttentionItemView[];
+  count: number;
+}
+
 export interface BoardQueryParams {
   tab?: BoardTab;
   q?: string;
@@ -1438,6 +1453,8 @@ export interface HubApi {
   restoreProject(projectId: string, expectedRevision?: number): Promise<ProjectView>;
   deleteProject(projectId: string): Promise<DeleteProjectResponse | void>;
   getBoard(projectId: string, query: BoardQueryParams): Promise<BoardSnapshotView>;
+  /** Server project-scoped needs-attention projection shared by the board and status bar. */
+  getNeedsAttention(projectId: string): Promise<NeedsAttentionResult>;
   createTask(projectId: string, input: CreateTaskInput): Promise<TaskView>;
   getTask(taskId: string): Promise<TaskView>;
   updateTask(taskId: string, input: UpdateTaskInput): Promise<TaskView>;

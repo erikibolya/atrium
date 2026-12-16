@@ -21,10 +21,75 @@ import type {
   CaptureCapabilities,
   CaptureDisplaySource,
   CaptureMode,
+  CaptureProvider,
+  CaptureThumbnail,
   NormalizedRegion,
 } from "./types";
 
+/** Refresh cadence for live source thumbnail previews. */
+export const CAPTURE_THUMBNAIL_REFRESH_MS = 2000;
+/** Frontend defensive caps mirroring the Rust thumbnail limits. */
+export const MAX_CAPTURE_THUMBNAIL_WIDTH = 480;
+export const MAX_CAPTURE_THUMBNAIL_HEIGHT = 270;
+const MAX_CAPTURE_THUMBNAIL_DATA_URL_LENGTH = 1_200_000;
+
+interface SourceThumbnailState {
+  dataUrl: string | null;
+  error: boolean;
+  width?: number;
+  height?: number;
+  capturedAt?: string;
+}
+
+function isUsableThumbnail(value: unknown, sourceId: string): value is CaptureThumbnail {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<CaptureThumbnail>;
+  if (candidate.source_id !== sourceId) return false;
+  if (candidate.mime !== undefined && candidate.mime !== "image/png") return false;
+  if (typeof candidate.image_data_url !== "string") return false;
+  const dataUrl = candidate.image_data_url;
+  const marker = ";base64,";
+  const markerIndex = dataUrl.indexOf(marker);
+  if (
+    !dataUrl.startsWith("data:image/") ||
+    markerIndex <= "data:image/".length ||
+    markerIndex + marker.length >= dataUrl.length ||
+    dataUrl.length > MAX_CAPTURE_THUMBNAIL_DATA_URL_LENGTH
+  ) {
+    return false;
+  }
+  if (
+    candidate.width !== undefined &&
+    (typeof candidate.width !== "number" ||
+      !Number.isFinite(candidate.width) ||
+      candidate.width <= 0 ||
+      candidate.width > MAX_CAPTURE_THUMBNAIL_WIDTH)
+  ) {
+    return false;
+  }
+  if (
+    candidate.height !== undefined &&
+    (typeof candidate.height !== "number" ||
+      !Number.isFinite(candidate.height) ||
+      candidate.height <= 0 ||
+      candidate.height > MAX_CAPTURE_THUMBNAIL_HEIGHT)
+  ) {
+    return false;
+  }
+  if (
+    candidate.size_bytes !== undefined &&
+    (typeof candidate.size_bytes !== "number" ||
+      !Number.isFinite(candidate.size_bytes) ||
+      candidate.size_bytes < 0)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export interface CaptureSetupProps {
+  /** Capture provider used for bounded live source thumbnails. */
+  provider?: CaptureProvider;
   capabilities: CaptureCapabilities | null;
   capabilitiesLoading: boolean;
   capabilitiesError: unknown;
@@ -66,6 +131,7 @@ const CAPTURE_KEYS = {
 } as const;
 
 export function CaptureSetup({
+  provider,
   capabilities,
   capabilitiesLoading,
   capabilitiesError,
@@ -99,14 +165,114 @@ export function CaptureSetup({
   const dragRef = React.useRef<{ start: Point; end: Point } | null>(null);
   dragRef.current = drag;
 
+  const [thumbnails, setThumbnails] = React.useState<Record<string, SourceThumbnailState>>({});
+  const [pageVisible, setPageVisible] = React.useState<boolean>(() =>
+    typeof document === "undefined" ? true : !document.hidden,
+  );
+
+  React.useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    const handleVisibility = () => setPageVisible(!document.hidden);
+    handleVisibility();
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => document.removeEventListener("visibilitychange", handleVisibility);
+  }, []);
+
   const wantedKind: "screen" | "window" = mode === "window" ? "window" : "screen";
-  const modeSources = sources.filter((source) => source.kind === wantedKind);
+  const modeSources = React.useMemo(
+    () => sources.filter((source) => source.kind === wantedKind),
+    [sources, wantedKind],
+  );
   const selectedSource = modeSources.find((source) => source.id === selectedSourceId) ?? null;
   const screenshotsAvailable = capabilities
     ? capabilities.screenshots && (mode !== "region" || capabilities.regions) && (mode !== "window" || capabilities.windows)
     : false;
   const unavailable = Boolean(capabilities && !capabilities.screenshots);
   const isUnavailable = unavailable || (mode === "region" && capabilities !== null && !capabilities.regions);
+  const modeSourceIdsKey = React.useMemo(
+    () => modeSources.map((source) => source.id).join(","),
+    [modeSources],
+  );
+  const thumbnailsEnabled =
+    Boolean(provider) &&
+    typeof provider?.captureThumbnail === "function" &&
+    !isUnavailable &&
+    screenshotsAvailable &&
+    !capabilitiesLoading &&
+    !sourcesLoading &&
+    !sourcesError &&
+    modeSources.length > 0;
+
+  React.useEffect(() => {
+    if (!provider || !thumbnailsEnabled || !pageVisible) return undefined;
+    const activeProvider = provider;
+    const sourceIds = modeSources.map((source) => source.id);
+    if (sourceIds.length === 0) return undefined;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const markError = (sourceId: string) => {
+      setThumbnails((previous) => {
+        const existing = previous[sourceId];
+        return {
+          ...previous,
+          [sourceId]: {
+            ...(existing ?? { dataUrl: null, error: false }),
+            dataUrl: existing?.dataUrl ?? null,
+            error: true,
+          },
+        };
+      });
+    };
+
+    const poll = async () => {
+      if (disposed) return;
+      await Promise.all(
+        sourceIds.map(async (sourceId) => {
+          if (disposed) return;
+          try {
+            const thumbnail = await activeProvider.captureThumbnail({ source_id: sourceId });
+            if (disposed) return;
+            if (!isUsableThumbnail(thumbnail, sourceId)) {
+              markError(sourceId);
+              return;
+            }
+            setThumbnails((previous) => ({
+              ...previous,
+              [sourceId]: {
+                dataUrl: thumbnail.image_data_url,
+                width: thumbnail.width,
+                height: thumbnail.height,
+                capturedAt: thumbnail.captured_at,
+                error: false,
+              },
+            }));
+          } catch {
+            if (disposed) return;
+            markError(sourceId);
+          }
+        }),
+      );
+      if (!disposed) {
+        timer = setTimeout(() => {
+          void poll();
+        }, CAPTURE_THUMBNAIL_REFRESH_MS);
+      }
+    };
+
+    void poll();
+    return () => {
+      disposed = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+  }, [provider, thumbnailsEnabled, pageVisible, mode, modeSourceIdsKey]);
+
+  const previewFor = (source: CaptureDisplaySource): string | null =>
+    thumbnails[source.id]?.dataUrl ?? source.preview_data_url ?? null;
+  const selectedPreviewUrl = selectedSource ? previewFor(selectedSource) : null;
 
   const pickerPoint = (clientX: number, clientY: number): Point => {
     const rect = pickerRef.current?.getBoundingClientRect();
@@ -244,9 +410,18 @@ export function CaptureSetup({
                 {t("capture.sources.empty")}
               </p>
             ) : (
-              <ul role="list" aria-label={t("capture.sources.aria")} className="grid gap-1 sm:grid-cols-2">
+              <ul role="list" aria-label={t("capture.sources.aria")} className="grid gap-2 sm:grid-cols-2">
                 {modeSources.map((source) => {
                   const active = source.id === selectedSourceId;
+                  const thumbnail = thumbnails[source.id];
+                  const preview = previewFor(source);
+                  const thumbnailState = thumbnail?.dataUrl
+                    ? thumbnail.error
+                      ? "stale"
+                      : "live"
+                    : preview
+                      ? "static"
+                      : "fallback";
                   return (
                     <li key={source.id}>
                       <button
@@ -255,26 +430,59 @@ export function CaptureSetup({
                         data-source-id={source.id}
                         onClick={() => onSelectSource(source.id)}
                         className={cn(
-                          "flex w-full items-center gap-2 rounded-sm border px-2 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
+                          "flex w-full flex-col gap-1.5 rounded-sm border p-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
                           active
                             ? "border-brand bg-selected text-primary"
                             : "border-default bg-panel-raised text-secondary hover:bg-hover hover:text-primary",
                         )}
                       >
-                        {source.kind === "screen" ? (
-                          <Monitor className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
-                        ) : (
-                          <AppWindow className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
-                        )}
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate font-medium">{source.title}</span>
-                          <span className="block truncate font-mono text-[10px] text-muted">
-                            {source.bounds.width}×{source.bounds.height} @{source.scale_factor}
-                          </span>
+                        <span
+                          data-testid="capture-source-thumbnail"
+                          data-source-id={source.id}
+                          data-thumbnail-state={thumbnailState}
+                          className="relative block aspect-video w-full overflow-hidden rounded-sm border border-subtle bg-canvas"
+                        >
+                          {preview ? (
+                            <img
+                              data-testid="capture-source-thumbnail-image"
+                              data-source-id={source.id}
+                              src={preview}
+                              alt={t("capture.sources.thumbnailAlt", { title: source.title })}
+                              draggable={false}
+                              className="pointer-events-none absolute inset-0 h-full w-full select-none object-contain"
+                            />
+                          ) : (
+                            <span
+                              data-testid="capture-source-thumbnail-fallback"
+                              className="flex h-full w-full flex-col items-center justify-center gap-1 px-2 text-center text-[10px] text-muted"
+                            >
+                              {source.kind === "screen" ? (
+                                <Monitor className="size-4 text-brand" aria-hidden="true" />
+                              ) : (
+                                <AppWindow className="size-4 text-brand" aria-hidden="true" />
+                              )}
+                              <span className="max-w-full truncate">
+                                {t("capture.sources.thumbnailUnavailable")}
+                              </span>
+                            </span>
+                          )}
                         </span>
-                        {source.primary ? (
-                          <Badge variant="brand">{t("capture.sources.primary")}</Badge>
-                        ) : null}
+                        <span className="flex w-full min-w-0 items-center gap-2 px-0.5">
+                          {source.kind === "screen" ? (
+                            <Monitor className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
+                          ) : (
+                            <AppWindow className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
+                          )}
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate font-medium">{source.title}</span>
+                            <span className="block truncate font-mono text-[10px] text-muted">
+                              {source.bounds.width}×{source.bounds.height} @{source.scale_factor}
+                            </span>
+                          </span>
+                          {source.primary ? (
+                            <Badge variant="brand">{t("capture.sources.primary")}</Badge>
+                          ) : null}
+                        </span>
                       </button>
                     </li>
                   );
@@ -294,7 +502,7 @@ export function CaptureSetup({
                 ) : null}
               </div>
               <p className="mt-0.5 text-[11px] text-muted">
-                {selectedSource?.preview_data_url
+                {selectedPreviewUrl
                   ? t("capture.region.hint")
                   : t("capture.region.previewMissing")}
               </p>
@@ -310,10 +518,10 @@ export function CaptureSetup({
                 onPointerCancel={() => setDrag(null)}
                 className="relative mt-2 aspect-video w-full cursor-crosshair touch-none overflow-hidden rounded-sm border border-default bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
               >
-                {selectedSource?.preview_data_url ? (
+                {selectedPreviewUrl && selectedSource ? (
                   <img
                     data-testid="capture-region-preview"
-                    src={selectedSource.preview_data_url}
+                    src={selectedPreviewUrl}
                     alt={selectedSource.title}
                     draggable={false}
                     className="pointer-events-none absolute inset-0 h-full w-full select-none object-contain"

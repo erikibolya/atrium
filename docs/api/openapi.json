@@ -5862,7 +5862,7 @@
             "type": "boolean"
           },
           "key": {
-            "description": "Stable role key (`orchestrator`, `programmer`, `reviewer`, custom).",
+            "description": "Stable role key (`orchestrator`, `programmer`, `reviewer`, `qa`, custom).",
             "type": "string"
           },
           "name": {

@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { BUILT_IN_THEMES, getBuiltInTheme } from "@atrium/tokens";
 
 import { App } from "../src/app/App";
-import { createFakeRuntime } from "./helpers/fake-runtime";
+import { createFakeRuntime, createFakeSession } from "./helpers/fake-runtime";
 import type { ProxyRequest } from "../src/lib/runtime/types";
 
 const PROJECTS = [
@@ -15,6 +15,44 @@ const PROJECTS = [
 afterEach(() => {
   window.localStorage.clear();
 });
+
+const ARCHIVED_PROJECT = {
+  id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e12",
+  name: "Legacy Portal",
+  slug: "legacy",
+  status: "archived",
+};
+
+const LONG_PROJECTS = [
+  ...PROJECTS,
+  { id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e13", name: "Mobile Checkout", slug: "mobile-checkout", status: "active" },
+  { id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e14", name: "Warehouse Ops", slug: "warehouse", status: "active" },
+  { id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e15", name: "Docs Site", slug: "docs", status: "active" },
+  { id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e16", name: "Notifications", slug: "notify", status: "active" },
+  ARCHIVED_PROJECT,
+];
+
+function shellSession(options: {
+  role?: "manager" | "viewer";
+  globalRole?: "owner" | "member";
+  readOnly?: boolean;
+  scopes?: string[];
+}) {
+  const base = createFakeSession();
+  return {
+    ...base,
+    account: { ...base.account, global_role: options.globalRole ?? "owner" },
+    principal: {
+      ...base.principal,
+      read_only: options.readOnly ?? false,
+      ...(options.scopes ? { scopes: options.scopes } : {}),
+    },
+    available_projects: PROJECTS.map((project) => ({
+      ...project,
+      role: options.role ?? "manager",
+    })),
+  };
+}
 
 function apiForProjects(extra?: (request: ProxyRequest) => ReturnType<typeof ok> | undefined) {
   return (request: ProxyRequest) => {
@@ -141,8 +179,17 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     const brandMark = document.querySelector('[data-slot="brand-mark"]');
     expect(brandMark).toHaveClass("bg-brand", "text-on-brand");
     expect(screen.getByRole("button", { name: "Open command palette" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Theme: Atrium Dark" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    const right = banner.querySelector('[data-slot="titlebar-right"]') as HTMLElement;
+    expect(within(right).getAllByRole("button")).toHaveLength(1);
+    const bell = within(right).getByRole("button", { name: "Notifications" });
+    expect(bell).toHaveAttribute("aria-haspopup", "dialog");
+    expect(bell).toHaveAttribute("aria-expanded", "false");
+    expect(within(right).queryByRole("button", { name: /^Theme:/ })).not.toBeInTheDocument();
+    expect(within(right).queryByRole("button", { name: "Settings" })).not.toBeInTheDocument();
+    expect(within(right).queryByLabelText("Atrium Teal accent")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Theme:/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Settings" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Atrium Teal accent")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Minimize window" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Maximize window" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Close window" })).not.toBeInTheDocument();
@@ -177,6 +224,12 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     // Projects come from the server snapshot via the Rust proxy, not mock data.
     expect(await screen.findByRole("option", { name: "Checkout Revamp" })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "Billing Portal" })).toBeInTheDocument();
+    expect(
+      within(banner).getByRole("button", {
+        name: "Switch project (current: Checkout Revamp)",
+      }),
+    ).toBeInTheDocument();
+    expect(within(banner).queryByRole("button", { name: /^New project/ })).not.toBeInTheDocument();
     expect(
       fake.calls.api.some((request) => request.path.startsWith("/api/v1/projects?limit=200")),
     ).toBe(true);
@@ -242,7 +295,7 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
 
   it("opens the project settings dialog from the shell project menu", async () => {
     const user = userEvent.setup();
-    await renderAuthenticated({ apiHandler: apiForProjects() });
+    await renderAuthenticated({ apiHandler: apiForProjects(), credentialKind: "session" });
     await screen.findByRole("option", { name: "Checkout Revamp" });
     await user.click(
       await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
@@ -254,6 +307,239 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Project settings" })).not.toBeInTheDocument(),
     );
+  });
+
+  it("searches long project lists, marks the active project and shows live/archived status", async () => {
+    const user = userEvent.setup();
+    const listProjects = (request: ProxyRequest) => {
+      const url = new URL(request.path, "http://localhost");
+      if (request.method === "GET" && url.pathname === "/api/v1/projects") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            items: url.searchParams.get("status") === "archived" ? [] : LONG_PROJECTS,
+            next_cursor: null,
+            has_more: false,
+          }),
+        };
+      }
+      return undefined;
+    };
+    await renderAuthenticated(
+      { apiHandler: apiForProjects(listProjects), credentialKind: "session" },
+      { initialLabel: "brief" },
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
+    );
+
+    const search = await screen.findByRole("searchbox", { name: "Search projects" });
+    const activeItem = await screen.findByRole("menuitemradio", { name: "Checkout Revamp" });
+    expect(activeItem).toHaveAttribute("aria-checked", "true");
+    expect(activeItem).toHaveAttribute("data-active", "true");
+    expect(within(activeItem).getByText("Active")).toBeInTheDocument();
+    expect(within(activeItem).getByText("Live")).toBeInTheDocument();
+    const billingItem = screen.getByRole("menuitemradio", { name: "Billing Portal" });
+    expect(billingItem).toHaveAttribute("aria-checked", "false");
+    expect(billingItem).toHaveAttribute("data-active", "false");
+    expect(within(billingItem).queryByText("Active")).not.toBeInTheDocument();
+    expect(within(billingItem).getByText("Live")).toBeInTheDocument();
+    const archivedItem = screen.getByRole("menuitemradio", { name: "Legacy Portal" });
+    expect(archivedItem).toHaveAttribute("data-project-status", "archived");
+    expect(within(archivedItem).getByText("Archived")).toBeInTheDocument();
+
+    await user.type(search, "warehouse");
+    expect(screen.getByRole("menuitemradio", { name: "Warehouse Ops" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitemradio", { name: "Checkout Revamp" })).not.toBeInTheDocument();
+    await user.clear(search);
+    await user.type(search, "missing-project");
+    expect(await screen.findByText("No matching projects.")).toBeInTheDocument();
+
+    await user.clear(search);
+    await user.type(search, "billing");
+    await user.click(screen.getByRole("menuitemradio", { name: "Billing Portal" }));
+    expect(
+      await screen.findByRole("button", { name: "Switch project (current: Billing Portal)" }),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Switch project (current: Billing Portal)" }),
+    );
+    const nextActive = await screen.findByRole("menuitemradio", { name: "Billing Portal" });
+    expect(nextActive).toHaveAttribute("aria-checked", "true");
+    expect(nextActive).toHaveAttribute("data-active", "true");
+    expect(within(nextActive).getByText("Active")).toBeInTheDocument();
+  });
+
+  it("localizes the shared project switcher and create dialog into Czech", async () => {
+    const user = userEvent.setup();
+    const listProjects = (request: ProxyRequest) => {
+      const url = new URL(request.path, "http://localhost");
+      if (request.method === "GET" && url.pathname === "/api/v1/projects") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            items: url.searchParams.get("status") === "archived" ? [] : LONG_PROJECTS,
+            next_cursor: null,
+            has_more: false,
+          }),
+        };
+      }
+      return undefined;
+    };
+    await renderAuthenticated(
+      { apiHandler: apiForProjects(listProjects), credentialKind: "session" },
+      { initialLabel: "brief", locale: "cs" },
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Přepnout projekt (aktuální: Checkout Revamp)" }),
+    );
+    expect(await screen.findByRole("searchbox", { name: "Hledat projekty" })).toBeInTheDocument();
+    const activeItem = await screen.findByRole("menuitemradio", { name: "Checkout Revamp" });
+    expect(within(activeItem).getByText("Aktuální")).toBeInTheDocument();
+    expect(within(activeItem).getByText("Aktivní")).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("menuitemradio", { name: "Legacy Portal" })).getByText(
+        "Archivováno",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Nastavení projektu..." })).toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: "Nový projekt..." }));
+    const dialog = await screen.findByRole("dialog", { name: "Vytvořit projekt" });
+    expect(within(dialog).getByLabelText("Název projektu")).toBeInTheDocument();
+  });
+
+  it("hides the project filter for short lists", async () => {
+    const user = userEvent.setup();
+    await renderAuthenticated(
+      { apiHandler: apiForProjects(), credentialKind: "session" },
+      { initialLabel: "brief" },
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
+    );
+    expect(await screen.findByRole("menuitemradio", { name: "Checkout Revamp" })).toBeInTheDocument();
+    expect(screen.queryByRole("searchbox", { name: "Search projects" })).not.toBeInTheDocument();
+  });
+
+  it("gates project actions by shell permissions", async () => {
+    const user = userEvent.setup();
+    const first = await renderAuthenticated(
+      {
+        apiHandler: apiForProjects(),
+        credentialKind: "session",
+        session: shellSession({ role: "manager", globalRole: "owner" }),
+      },
+      { initialLabel: "brief" },
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
+    );
+    expect(await screen.findByRole("menuitem", { name: "Project settings..." })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "New project..." })).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="project-actions-separator"]')).not.toBeNull();
+    first.unmount();
+
+    const viewer = await renderAuthenticated(
+      {
+        apiHandler: apiForProjects(),
+        credentialKind: "session",
+        session: shellSession({ role: "viewer", globalRole: "member" }),
+      },
+      { initialLabel: "brief" },
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
+    );
+    expect(await screen.findByRole("menuitem", { name: "New project..." })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Project settings..." })).not.toBeInTheDocument();
+    viewer.unmount();
+
+    await renderAuthenticated(
+      {
+        apiHandler: apiForProjects(),
+        credentialKind: "session",
+        session: shellSession({ role: "manager", globalRole: "member", readOnly: true }),
+      },
+      { initialLabel: "brief" },
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
+    );
+    expect(await screen.findByRole("menuitemradio", { name: "Checkout Revamp" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Project settings..." })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "New project..." })).not.toBeInTheDocument();
+    expect(document.querySelector('[data-slot="project-actions-separator"]')).toBeNull();
+  });
+
+  it("creates a project from the shell project menu and selects it", async () => {
+    const user = userEvent.setup();
+    let createdBody: Record<string, unknown> | null = null;
+    const createdProject = {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20",
+      name: "New Ops",
+      slug: "new-ops",
+      status: "active",
+      description: "",
+      default_branch: "dev",
+      review_policy: "human_approval",
+      settings: {},
+      created_by: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02",
+      revision: 1,
+      created_at: "2026-12-16T10:00:00.000Z",
+      updated_at: "2026-12-16T10:00:00.000Z",
+    };
+    const createHandler = (request: ProxyRequest) => {
+      const url = new URL(request.path, "http://localhost");
+      if (request.method === "POST" && url.pathname === "/api/v1/projects") {
+        createdBody =
+          request.body && typeof request.body === "object"
+            ? (request.body as Record<string, unknown>)
+            : JSON.parse(String(request.body ?? "{}"));
+        return ok(createdProject);
+      }
+      if (request.method === "GET" && url.pathname === "/api/v1/projects") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            items:
+              url.searchParams.get("status") === "archived"
+                ? []
+                : createdBody
+                  ? [createdProject, ...PROJECTS]
+                  : PROJECTS,
+            next_cursor: null,
+            has_more: false,
+          }),
+        };
+      }
+      return undefined;
+    };
+    await renderAuthenticated(
+      { apiHandler: apiForProjects(createHandler), credentialKind: "session" },
+      { initialLabel: "brief" },
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "New project..." }));
+    const dialog = await screen.findByRole("dialog", { name: "Create project" });
+    const createButton = within(dialog).getByRole("button", { name: "Create project" });
+    expect(createButton).toBeDisabled();
+    await user.type(within(dialog).getByLabelText("Project name"), "New Ops");
+    await user.type(within(dialog).getByLabelText("Slug (optional)"), "new-ops");
+    await user.click(createButton);
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Create project" })).not.toBeInTheDocument(),
+    );
+    expect(createdBody).toMatchObject({
+      name: "New Ops",
+      slug: "new-ops",
+      default_branch: "dev",
+      review_policy: "human_approval",
+    });
+    expect(
+      await screen.findByRole("button", { name: "Switch project (current: New Ops)" }),
+    ).toBeInTheDocument();
   });
 
   it("keeps the Brief project context in sync with the shell project dropdown", async () => {
@@ -439,7 +725,10 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(document.documentElement.dataset.atriumTheme).toBe("atrium-dark");
 
     const light = getBuiltInTheme("atrium-light")!;
-    await user.click(screen.getByRole("button", { name: "Theme: Atrium Dark" }));
+    await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await user.click(within(settings).getByRole("button", { name: "Theme: Atrium Dark" }));
     await user.click(await screen.findByRole("menuitemradio", { name: /Atrium Light/ }));
     await waitFor(() => {
       expect(document.documentElement.dataset.atriumTheme).toBe("atrium-light");
@@ -455,7 +744,13 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
         theme_id: "atrium-light",
       });
     });
-    expect(screen.getByRole("button", { name: "Theme: Atrium Light" })).toBeInTheDocument();
+    expect(
+      within(settings).getByRole("button", { name: "Theme: Atrium Light" }),
+    ).toBeInTheDocument();
+    await user.click(within(settings).getByText("Close"));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+    });
 
     // Command palette switches built-in themes too.
     await user.keyboard("{Control>}k{/Control}");
@@ -474,7 +769,8 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
   it("opens Settings with tabs, updates language/notifications/autostart/profiles and closes with Esc", async () => {
     const user = userEvent.setup();
     const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
-    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveAttribute("data-slot", "settings-dialog");
     expect(within(dialog).getByRole("heading", { name: "Settings" })).toBeInTheDocument();
@@ -547,7 +843,14 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(document.title).toBe("Atrium");
     expect(screen.getByRole("navigation", { name: "Moduly pracovního prostoru" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Otevřít paletu příkazů" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Nastavení" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Nastavení" })).not.toBeInTheDocument();
+    expect(document.querySelector('[data-slot="theme-picker-trigger"]')).toBeNull();
+    expect(document.querySelector('[aria-label="Akcent Atrium Teal"]')).toBeNull();
+    const titlebarRight = document.querySelector('[data-slot="titlebar-right"]') as HTMLElement;
+    expect(within(titlebarRight).getAllByRole("button")).toHaveLength(1);
+    const bell = within(titlebarRight).getByRole("button", { name: "Oznámení" });
+    expect(bell).toHaveAttribute("aria-haspopup", "dialog");
+    expect(bell).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByRole("button", { name: "Rozbalit postranní panel" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Rozbalit postranní panel" }));
     expect(screen.getByRole("button", { name: "Sbalit postranní panel" })).toBeInTheDocument();
@@ -563,7 +866,10 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     });
     expect(within(status).getByText("0 nepřečtených")).toBeInTheDocument();
     expect(within(status).getByText("100 %")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Účet: Erik Bolya" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Účet: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Nastavení" }));
+    const dialog = await screen.findByRole("dialog", { name: "Nastavení" });
+    expect(within(dialog).getByRole("button", { name: "Motiv: Atrium Dark" })).toBeInTheDocument();
   });
 
   it("handles keyboard shortcuts, command palette, deep links and update checks", async () => {
@@ -652,10 +958,13 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(fake.state.activeProfileId).toBe("profile-b");
   });
 
-  it("exposes all built-in themes through the theme picker and shows accessible focus classes", async () => {
+  it("exposes all built-in themes through the Settings theme picker and shows accessible focus classes", async () => {
     const user = userEvent.setup();
     await renderAuthenticated({ apiHandler: apiForProjects() });
-    const trigger = screen.getByRole("button", { name: /^Theme:/ });
+    await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    const trigger = within(dialog).getByRole("button", { name: /^Theme:/ });
     expect(trigger.className).toContain("focus-visible:ring-focus-ring");
     await user.click(trigger);
     const items = await screen.findAllByRole("menuitemradio");

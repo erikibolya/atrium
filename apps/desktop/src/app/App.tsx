@@ -31,7 +31,6 @@ import {
   IconButton,
   StatusBar,
   StatusBarItem,
-  ThemePicker,
   ThemeProvider,
   TitleBar,
   ToastProvider,
@@ -270,37 +269,26 @@ function AtriumDesktopShell({ windowLabel }: { windowLabel: WindowLabel }) {
               </button>
             }
             right={
-              <>
+              <IconButton
+                label="Notifications, 2 unread"
+                variant="ghost"
+                size="md"
+                className="relative"
+                onClick={() =>
+                  toast({
+                    title: "Notifications",
+                    description:
+                      "2 unread: review ready, capture upload failed. Realtime notifications arrive in P6-02.",
+                    variant: "info",
+                  })
+                }
+              >
+                <Bell aria-hidden="true" />
                 <span
-                  aria-label="Atrium Teal accent"
-                  title="Atrium Teal accent"
-                  className="hidden h-7 items-center gap-1.5 rounded-sm border border-default bg-panel-raised px-2 text-xs text-secondary lg:inline-flex"
-                >
-                  <span aria-hidden="true" className="size-2.5 rounded-full bg-brand" />
-                  <span>Atrium Teal</span>
-                </span>
-                <IconButton
-                  label="Notifications, 2 unread"
-                  variant="ghost"
-                  size="md"
-                  className="relative"
-                  onClick={() =>
-                    toast({
-                      title: "Notifications",
-                      description:
-                        "2 unread: review ready, capture upload failed. Realtime notifications arrive in P6-02.",
-                      variant: "info",
-                    })
-                  }
-                >
-                  <Bell aria-hidden="true" />
-                  <span
-                    aria-hidden="true"
-                    className="absolute right-1 top-1 size-1.5 rounded-full bg-brand"
-                  />
-                </IconButton>
-                <ThemePicker />
-              </>
+                  aria-hidden="true"
+                  className="absolute right-1 top-1 size-1.5 rounded-full bg-brand"
+                />
+              </IconButton>
             }
           />
         }

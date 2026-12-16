@@ -105,6 +105,8 @@ class FakeAdapter implements NotificationsAdapter {
   listCalls = 0;
   markReadCalls: string[] = [];
   markAllCalls: Array<string | undefined> = [];
+  attentionValue: { items: NeedsAttentionItem[]; count: number } = { items: [], count: 0 };
+  failNeedsAttention = false;
 
   async listNotifications(): Promise<NotificationsSnapshot> {
     this.listCalls += 1;
@@ -120,7 +122,15 @@ class FakeAdapter implements NotificationsAdapter {
     if (this.failMarkAll) throw new AtriumApiError({ code: "rate_limited", message: "slow down", status: 429, retryable: true });
   }
   async needsAttention(): Promise<{ items: NeedsAttentionItem[]; count: number }> {
-    return { items: [], count: 0 };
+    if (this.failNeedsAttention) {
+      throw new AtriumApiError({
+        code: "dependency_unavailable",
+        message: "attention unavailable",
+        status: 503,
+        retryable: true,
+      });
+    }
+    return structuredClone(this.attentionValue);
   }
 }
 
@@ -223,6 +233,21 @@ describe("NotificationsStore", () => {
     expect(store.getState().needsAttentionCount).toBe(3);
     expect(store.getState().items).toHaveLength(2);
     expect(states.at(-1)).toBe(4);
+  });
+
+  it("loads needs attention on demand and clears stale attention counts on error", async () => {
+    const adapter = new FakeAdapter();
+    adapter.attentionValue = { items: [attentionItem()], count: 1 };
+    const store = new NotificationsStore(adapter);
+    await store.loadNeedsAttention(UUID);
+    expect(store.getState().needsAttentionCount).toBe(1);
+    expect(store.getState().needsAttentionItems).toHaveLength(1);
+
+    adapter.failNeedsAttention = true;
+    await store.loadNeedsAttention(UUID);
+    expect(store.getState().needsAttentionCount).toBe(0);
+    expect(store.getState().needsAttentionItems).toEqual([]);
+    expect(store.getState().errorCode).toBe("dependency_unavailable");
   });
 
   it("ingests live notifications idempotently, applies read/read_all events and clears", () => {
