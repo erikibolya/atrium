@@ -134,11 +134,10 @@ fn is_query_sensitive_key(key: &str) -> bool {
 }
 
 fn char_len_at(input: &str, index: usize) -> usize {
-    input[index..]
-        .chars()
-        .next()
-        .map(char::len_utf8)
-        .unwrap_or(1)
+    input
+        .get(index..)
+        .and_then(|rest| rest.chars().next())
+        .map_or(1, char::len_utf8)
 }
 
 fn is_word_char(byte: u8) -> bool {
@@ -231,7 +230,7 @@ fn redact_prefixed_tokens(input: &str) -> String {
         if boundary {
             if let Some((prefix, min_body)) = PREFIXED_TOKENS
                 .iter()
-                .find(|(prefix, _)| input[cursor..].starts_with(prefix))
+                .find(|(prefix, _)| bytes[cursor..].starts_with(prefix.as_bytes()))
             {
                 let mut end = cursor + prefix.len();
                 while end < bytes.len() && is_token_body(bytes[end]) {
@@ -269,7 +268,7 @@ fn redact_scheme_values(input: &str, schemes: &[&str]) -> String {
             for scheme in schemes {
                 let len = scheme.len();
                 if cursor + len <= bytes.len()
-                    && input[cursor..cursor + len].eq_ignore_ascii_case(scheme)
+                    && bytes[cursor..cursor + len].eq_ignore_ascii_case(scheme.as_bytes())
                 {
                     let after = cursor + len;
                     if after < bytes.len() && bytes[after].is_ascii_whitespace() {

@@ -979,6 +979,54 @@ fn draft_store_rejects_oversize_bad_media_unknown_fields_and_quota() {
 }
 
 #[test]
+fn redaction_handles_czech_utf8_text_without_panicking() {
+    for text in [
+        "Budeš řešit Design/Capture/Brief",
+        "Bahožel, tohle je český text",
+        "Příliš žluťoučký kůň úpěl ďábelské ódy",
+        "Během úprav se nic nerozbije",
+        "Obnovit všechny změny a pokračovat",
+    ] {
+        assert_eq!(redact_text(text), text);
+        let once = redact_text(text);
+        assert_eq!(redact_text(&once), once);
+    }
+
+    let mixed = "Budeš řešit Bearer topsecretvalue a Basic dXNlcjpwYXNz";
+    let redacted = redact_text(mixed);
+    assert!(!redacted.contains("topsecretvalue"));
+    assert!(!redacted.contains("dXNlcjpwYXNz"));
+    assert!(redacted.contains("Budeš"));
+    assert!(redacted.contains(REDACTED));
+}
+
+#[test]
+fn draft_store_saves_czech_text_without_panicking() {
+    let dir = temp_dir("drafts-czech");
+    let store = DraftStore::new(dir);
+    let draft_id = new_draft_id();
+    let png = tiny_png();
+    let mut draft = draft_value(&draft_id, &png);
+    draft["page_title"] = json!("Budeš měnit nastavení");
+    draft["summary"] = json!("Budeš řešit Design/Capture/Brief. Příliš žluťoučký kůň.");
+    draft["annotations"][0]["note"] = json!("Bahožel, tohle je česká poznámka.");
+
+    let summary = store.save_draft(draft).unwrap();
+    assert_eq!(summary.title, "Budeš měnit nastavení");
+
+    let loaded = store.load_draft(&draft_id).unwrap().unwrap();
+    assert_eq!(loaded["page_title"], json!("Budeš měnit nastavení"));
+    assert_eq!(
+        loaded["summary"],
+        json!("Budeš řešit Design/Capture/Brief. Příliš žluťoučký kůň.")
+    );
+    assert_eq!(
+        loaded["annotations"][0]["note"],
+        json!("Bahožel, tohle je česká poznámka.")
+    );
+}
+
+#[test]
 fn redaction_scrubs_tokens_headers_urls_and_json() {
     let text = "Authorization: Bearer abcdef123456\nCookie: atrium_session=supersecret\n\
         token=querysecret password=hunter2 atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz \
