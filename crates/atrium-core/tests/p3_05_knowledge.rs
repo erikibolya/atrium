@@ -107,12 +107,18 @@ fn curator_allowlist_is_exactly_four_stable_guidelines() {
     let project = curator_guideline("project-guidelines").expect("project guideline");
     assert_eq!(project.scope, KnowledgeScope::Project);
     assert_eq!(project.role_key, None);
-    for role in CANONICAL_ROLE_KEYS {
+    for guideline in CURATOR_GUIDELINES
+        .iter()
+        .filter(|guideline| guideline.role_key.is_some())
+    {
+        let role = guideline.role_key.expect("role guideline key");
+        assert!(CANONICAL_ROLE_KEYS.contains(&role));
         let key = format!("role-guidelines-{role}");
-        let guideline = curator_guideline(&key).expect("role guideline");
-        assert_eq!(guideline.scope, KnowledgeScope::Role);
-        assert_eq!(guideline.role_key, Some(role));
+        let found = curator_guideline(&key).expect("role guideline");
+        assert_eq!(found.scope, KnowledgeScope::Role);
+        assert_eq!(found.role_key, Some(role));
     }
+    assert!(CANONICAL_ROLE_KEYS.contains(&"qa"));
     assert!(!is_curator_stable_key("custom-guidelines"));
     assert!(!is_curator_stable_key("role-guidelines-tester"));
     assert!(validate_curator_target("custom-guidelines", KnowledgeScope::Project, None).is_err());

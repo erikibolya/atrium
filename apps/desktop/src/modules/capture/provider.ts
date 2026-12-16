@@ -10,6 +10,8 @@ import type {
   CaptureProvider,
   CaptureSnapshot,
   CaptureSnapshotRequest,
+  CaptureThumbnail,
+  CaptureThumbnailRequest,
   CaptureVideoResult,
   CaptureVideoStartRequest,
 } from "./types";
@@ -56,6 +58,9 @@ function unavailableProvider(reason: string): CaptureProvider {
     async captureSnapshot(_request: CaptureSnapshotRequest): Promise<CaptureSnapshot> {
       throw error();
     },
+    async captureThumbnail(_request: CaptureThumbnailRequest): Promise<CaptureThumbnail> {
+      throw error();
+    },
     async startVideo(_request: CaptureVideoStartRequest): Promise<void> {
       throw videoError();
     },
@@ -97,6 +102,13 @@ export function createTauriCaptureProvider(invoke: CaptureInvoke): CaptureProvid
           mode: request.mode,
           source_id: request.source_id ?? null,
           region: request.region ?? null,
+        },
+      });
+    },
+    captureThumbnail(request: CaptureThumbnailRequest) {
+      return call<CaptureThumbnail>("capture_thumbnail", {
+        request: {
+          source_id: request.source_id,
         },
       });
     },

@@ -427,7 +427,8 @@ describe("Notifications center, badge and tray state", () => {
     });
 
     // Enable notifications in Settings; replaying the same event must not duplicate.
-    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("tab", { name: "Notifications" }));
     await user.click(within(dialog).getByLabelText("Show desktop notifications"));

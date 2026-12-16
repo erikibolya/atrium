@@ -15,7 +15,8 @@
 //! Authorization is delegated to [`crate::authz::AccessPolicy`] only; handlers never contain
 //! ad-hoc role matrices. Project creation is allowed for every active authenticated account and
 //! adds the creator as a `manager`; the seeded system role definitions are `orchestrator`,
-//! `programmer` and `reviewer` (`is_system = true`).
+//! `programmer`, `reviewer` and `qa` (`is_system = true`), and new projects receive the
+//! default Development team roster (Aria orchestrator, two programmers, reviewer, QA).
 //!
 //! Project list visibility: global `owner`/`admin` see all projects; global `member` accounts see
 //! only projects with their membership row. Lists default to active projects and include
@@ -46,6 +47,7 @@ mod handlers_memberships;
 mod handlers_projects;
 mod handlers_roles;
 pub(crate) mod http;
+pub mod roster;
 mod store;
 
 use axum::Router;

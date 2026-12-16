@@ -405,6 +405,7 @@ async fn project_lifecycle_settings_archive_and_visibility() {
         vec![
             ("orchestrator".to_owned(), true),
             ("programmer".to_owned(), true),
+            ("qa".to_owned(), true),
             ("reviewer".to_owned(), true),
         ]
     );
@@ -1574,14 +1575,14 @@ async fn roles_and_agents_crud_protection_and_audit() {
     .await;
     assert_eq!(roles_list.status, StatusCode::OK);
     let role_items = roles_list.body["items"].as_array().unwrap();
-    assert_eq!(role_items.len(), 3);
+    assert_eq!(role_items.len(), 4);
     let seeded_keys: BTreeSet<&str> = role_items
         .iter()
         .map(|item| item["key"].as_str().unwrap())
         .collect();
     assert_eq!(
         seeded_keys,
-        BTreeSet::from(["orchestrator", "programmer", "reviewer"])
+        BTreeSet::from(["orchestrator", "programmer", "reviewer", "qa"])
     );
     assert!(role_items.iter().all(|item| item["is_system"] == true));
     let programmer_role = role_items
@@ -1691,8 +1692,8 @@ async fn roles_and_agents_crud_protection_and_audit() {
     assert_eq!(system_role_update.body["key"], "programmer");
     assert_eq!(system_role_update.body["is_system"], true);
 
-    // Agents: create with role_key, with role_id+config, validation and content-type checks.
-    let agents_empty = send(
+    // Agents: default roster is seeded, then create with role_key, role_id+config, validation.
+    let agents_default = send(
         &app,
         Method::GET,
         &format!("/api/v1/projects/{project_id}/agents"),
@@ -1700,8 +1701,18 @@ async fn roles_and_agents_crud_protection_and_audit() {
         None,
     )
     .await;
-    assert_eq!(agents_empty.status, StatusCode::OK);
-    assert_eq!(agents_empty.body["items"].as_array().unwrap().len(), 0);
+    assert_eq!(agents_default.status, StatusCode::OK);
+    let default_items = agents_default.body["items"].as_array().unwrap();
+    assert_eq!(default_items.len(), atrium_core::DEFAULT_ROSTER.len());
+    assert!(default_items.iter().any(|item| item["name"] == "Aria"));
+    let default_roles: BTreeSet<&str> = default_items
+        .iter()
+        .filter_map(|item| item["role_key"].as_str())
+        .collect();
+    assert_eq!(
+        default_roles,
+        BTreeSet::from(["orchestrator", "programmer", "reviewer", "qa"])
+    );
 
     let agent_by_key = send(
         &app,
@@ -1912,7 +1923,7 @@ async fn roles_and_agents_crud_protection_and_audit() {
     .await;
     assert_eq!(agents_list.status, StatusCode::OK);
     let agent_items = agents_list.body["items"].as_array().unwrap();
-    assert_eq!(agent_items.len(), 2);
+    assert_eq!(agent_items.len(), atrium_core::DEFAULT_ROSTER.len() + 2);
     let listed_agent1 = agent_items
         .iter()
         .find(|item| item["id"] == agent1_id)
@@ -2091,7 +2102,8 @@ async fn project_list_pagination_search_and_cursor_binding() {
     )
     .await;
     assert_eq!(role_page2.status, StatusCode::OK);
-    assert_eq!(role_page2.body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(role_page2.body["items"].as_array().unwrap().len(), 2);
+    assert_eq!(role_page2.body["has_more"], false);
 
     let second_account = create_account(&app, "second-list@example.test", "member", "active").await;
     assert_eq!(
