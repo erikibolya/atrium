@@ -99,7 +99,7 @@ retry guidance, repeated-failure gate, goals/split, budgets/boosts, knowledge ap
 audits, MCP read/tools, metrics; flaky/bug lessons covered by regression tests.
 
 Tasks:
-- [ ] **P3-01 Supervisor loop & fair-share pool**: project selection, capacity/wake signals,
+- [x] **P3-01 Supervisor loop & fair-share pool**: project selection, capacity/wake signals,
   plan publication ordering, pause/stop/queue-empty restart, deploy drain; race tests.
 - [x] **P3-02 Retry/block/review feedback**: retry guidance, feedback signatures, auto-return on
   progressing rejection, split goal creation, max attempts/blocked state.
@@ -110,13 +110,13 @@ Tasks:
 - [x] **P3-05 Knowledge store & auto-curator**: Proposed/Active lifecycle, citations, byte caps,
   project isolation tests, four stable guideline docs auto-curator with supersede/audit, proposal
   API/UI later.
-- [ ] **P3-06 Audits & remediation**: audit task kind, read-only reports, remediation task
+- [x] **P3-06 Audits & remediation**: audit task kind, read-only reports, remediation task
   generation, report evidence.
-- [ ] **P3-07 MCP server + tool surface**: auth (agent/PAT/owner), read tools + task/capture
+- [x] **P3-07 MCP server + tool surface**: auth (agent/PAT/owner), read tools + task/capture
   proposals/tools; contract tests.
-- [ ] **P3-08 Metrics & Ops read models**: runs/throughput/cost/failures projections, worker/
+- [x] **P3-08 Metrics & Ops read models**: runs/throughput/cost/failures projections, worker/
   queue health snapshots for Ops.
-- [ ] **P3-09 Checkout sync/self-update policy**: reviewed commits sync to `origin/dev`, platform
+- [x] **P3-09 Checkout sync/self-update policy**: reviewed commits sync to `origin/dev`, platform
   update from expected commit, renderer/dependency sync, stale-build reporting.
 
 ### P4 — Generic renderer, artifact store, Design Studio backend

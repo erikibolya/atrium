@@ -37,10 +37,21 @@ live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local
   `BudgetSpendCompletionHook`), P3-05 knowledge Proposed/Active lifecycle, human approval,
   four-document trusted curator, active-only prompt slice (`0006_knowledge.sql`). Event catalog
   and generated docs/api schemas updated additively; PAT `task:read` allowed on board reads.
-- **In progress:** P3 wave B — P3-01 supervisor loop, P3-06 audit tasks/remediation, P3-07
-  MCP tool surface, P3-08 metrics/Ops read models, P3-09 checkout sync/self-update.
-- **Next:** integrate wave B, update docs/CONTRACTS + generated schemas for wave B additions,
-  final full-workspace/CI verification, finalize P2-08/P3-09 live smoke blockers honestly.
+- **P3 wave B (verified locally + CI green `7678008`):** P3-01 deterministic supervisor loop
+  (fair-share plan publication, wake broker + polling fallback, pause/resume/drain, deploy
+  drain, `0009_supervisor.sql`), P3-06 read-only audit tasks + structured reports/remediation
+  (`0007_audit_tasks.sql`, worker audit report contract, completion hook), P3-07 hosted MCP
+  `/mcp` endpoint with 10 tools + strict schemas (`schemas/mcp-tools.json`, `0008_mcp.sql`),
+  P3-08 project metrics + Ops worker/queue read models, P3-09 checkout-sync outbox
+  (`0009`/`0010`) + stale-build/update job policy + signed manifest verifier/staging/sync worker
+  (`0010_updates.sql`, `deploy/wsl/P3-09-UPDATES.md`). Completion hook chain is
+  `AuditReportCompletionHook` → `UpdatesCompletionHook` → budget spend → P2-06 runs/review.
+  Event catalog and docs/api schemas regenerated; all workspace tests/clippy/fmt passed.
+- **In progress (wave C):** P4-01 artifact blob store, P4-02/03 renderer protocol +
+  static-html adapter, P4-06 Design Studio API, P5-02/07 visual capture API + intake,
+  P6-01/02 desktop shell/auth/realtime, P6-03 Hub UI + preferences sync.
+- **Next:** integrate wave C, then P4-07 preview/recovery, P5-03/P5-04 extension port,
+  P5-06 visual proof, P7 Ops backend/UI, final cleanup/smoke/SECURITY updates.
 
 ## 2026-12-15 — P0 foundation, P1 wave A, UI/Capture foundations
 
