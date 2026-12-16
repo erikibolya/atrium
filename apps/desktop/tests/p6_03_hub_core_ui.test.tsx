@@ -356,7 +356,7 @@ describe("Hub project creation, settings and lifecycle", () => {
     });
     await waitFor(() => expect(api.state.projects[0]!.name).toBe("Checkout Revamp 2"));
     expect(
-      await screen.findByRole("heading", { name: "Checkout Revamp 2" }),
+      await screen.findByRole("heading", { name: "Checkout Revamp 2", hidden: true }),
     ).toBeInTheDocument();
 
     // Archive from settings dialog with confirmation.

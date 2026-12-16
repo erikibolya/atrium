@@ -1,14 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HubModule } from "../src/modules/hub";
 import type {
   AccountPreferencesView,
   PreferencesCache,
+  ProjectView,
 } from "../src/modules/hub/types";
 import {
   AGENT_ID,
   PROJECT_ID,
+  TASK_ID,
   createFakeHubApi,
   makeAgent,
   makePreferences,
@@ -280,8 +282,126 @@ describe("Hub roster panel and merged header", () => {
     expect(screen.getByRole("heading", { name: "Checkout Revamp" })).toBeInTheDocument();
   });
 
+
+  it("maps active runs to agents by the run task role instead of roster order", async () => {
+    const reviewerRoleId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f95";
+    const api = createFakeHubApi({
+      state: {
+        session: managerSession(),
+        teams: [makeTeam()],
+        roles: [
+          makeRole(),
+          makeRole({
+            id: reviewerRoleId,
+            key: "reviewer",
+            name: "Reviewer",
+          }),
+        ],
+        agents: [
+          makeAgent({
+            id: SECOND_AGENT_ID,
+            role_id: reviewerRoleId,
+            role_key: "reviewer",
+            name: "Scribe",
+            desk_index: 0,
+          }),
+          makeAgent(),
+        ],
+        runs: [makeRun({ status: "running", task_id: TASK_ID })],
+      },
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    const roster = await screen.findByRole("complementary", { name: "Team roster" });
+    await waitFor(() =>
+      expect(roster.querySelector(`[data-roster-agent="${AGENT_ID}"]`)).not.toBeNull(),
+    );
+    const scribeRow = roster.querySelector(
+      `[data-roster-agent="${SECOND_AGENT_ID}"]`,
+    ) as HTMLElement;
+    const builderRow = roster.querySelector(`[data-roster-agent="${AGENT_ID}"]`) as HTMLElement;
+
+    await waitFor(() => expect(within(builderRow).getByText("Programmer")).toBeInTheDocument());
+    expect(within(scribeRow).getByText("Reviewer")).toBeInTheDocument();
+    expect(scribeRow).toHaveAttribute("data-agent-state", "active");
+    expect(builderRow).toHaveAttribute("data-agent-state", "busy");
+    expect(within(builderRow).getByText("Current run: Running")).toBeInTheDocument();
+    expect(
+      api.calls.some((call) => call.method === "getTask" && call.args[0] === TASK_ID),
+    ).toBe(true);
+  });
+
+  it("keeps roles and active runs in the final roster state when enrichment resolves first", async () => {
+    const api = rosterFixtureApi();
+    const listTeams = api.listTeams.bind(api);
+    const listAgents = api.listAgents.bind(api);
+    let releaseCore: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseCore = resolve;
+    });
+    api.listTeams = async (projectId) => {
+      await gate;
+      return listTeams(projectId);
+    };
+    api.listAgents = async (projectId) => {
+      await gate;
+      return listAgents(projectId);
+    };
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await waitFor(() => expect(api.calls.some((call) => call.method === "listRoles")).toBe(true));
+    expect(await screen.findByText("Loading roster…")).toBeInTheDocument();
+
+    await act(async () => {
+      releaseCore();
+    });
+    const roster = await screen.findByRole("complementary", { name: "Team roster" });
+    await waitFor(() =>
+      expect(roster.querySelector(`[data-roster-agent="${AGENT_ID}"]`)).not.toBeNull(),
+    );
+    const builderRow = roster.querySelector(`[data-roster-agent="${AGENT_ID}"]`) as HTMLElement;
+    expect(within(builderRow).getByText("Programmer")).toBeInTheDocument();
+    expect(within(builderRow).getByText("Current run: Running")).toBeInTheDocument();
+    expect(within(roster).getByText("1 active runs")).toBeInTheDocument();
+  });
+
+  it("shows a loading state while the projects query is still pending", async () => {
+    const api = rosterFixtureApi();
+    let resolveProjects: (projects: ProjectView[]) => void = () => undefined;
+    api.listProjects = () =>
+      new Promise<ProjectView[]>((resolve) => {
+        resolveProjects = resolve;
+      });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    expect(await screen.findByText("Loading Hub…")).toBeInTheDocument();
+    expect(screen.queryByRole("complementary", { name: "Team roster" })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveProjects(api.state.projects);
+    });
+    expect(await screen.findByRole("heading", { name: "Checkout Revamp" })).toBeInTheDocument();
+    expect(await screen.findByRole("complementary", { name: "Team roster" })).toBeInTheDocument();
+  });
+
+  it("hides roster admin links unless the principal can manage project settings", async () => {
+    const api = createFakeHubApi({
+      state: {
+        session: makeSession(),
+        teams: [makeTeam()],
+        roles: [makeRole()],
+        agents: [makeAgent()],
+      },
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    const roster = await screen.findByRole("complementary", { name: "Team roster" });
+    await waitFor(() => expect(within(roster).getByText("Builder")).toBeInTheDocument());
+    expect(within(roster).queryByRole("button", { name: "New team" })).not.toBeInTheDocument();
+    expect(within(roster).queryByRole("button", { name: "New agent" })).not.toBeInTheDocument();
+    expect(within(roster).queryByRole("button", { name: "Hire" })).not.toBeInTheDocument();
+    expect(within(roster).queryByRole("button", { name: "Boost" })).not.toBeInTheDocument();
+  });
+
   it("localizes the merged header and roster in Czech", async () => {
     const api = rosterFixtureApi();
+    api.state.preferences = makePreferences({ locale: "cs" });
     render(
       <HubModule
         api={api}

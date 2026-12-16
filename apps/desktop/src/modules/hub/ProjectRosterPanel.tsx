@@ -40,6 +40,8 @@ interface RosterData {
   agents: AgentRosterView[];
   roles: RoleView[];
   activeRuns: RunView[];
+  /** Task role key per active run, resolved from the run's task when available. */
+  runRoleKeys: Record<string, string>;
   loading: boolean;
   error: unknown;
 }
@@ -49,6 +51,7 @@ const EMPTY_ROSTER: RosterData = {
   agents: [],
   roles: [],
   activeRuns: [],
+  runRoleKeys: {},
   loading: true,
   error: null,
 };
@@ -79,14 +82,46 @@ export function ProjectRosterPanel({
   React.useEffect(() => {
     let cancelled = false;
     setData({ ...EMPTY_ROSTER, loading: true });
-    Promise.all([api.listTeams(project.id), api.listAgents(project.id)])
-      .then(([teams, agents]) => {
+    // Fetch the whole roster together so the final state always contains teams, agents,
+    // roles and active runs regardless of which request resolves first.
+    Promise.all([
+      api.listTeams(project.id),
+      api.listAgents(project.id),
+      api.listRoles(project.id).catch(() => [] as RoleView[]),
+      api
+        .listProjectRuns(project.id, {
+          status: ["starting", "running", "waiting_for_approval"],
+          limit: 50,
+        })
+        .catch(() => null),
+    ])
+      .then(async ([teams, agents, roles, runPage]) => {
+        const activeRuns = (runPage?.items ?? []).filter(isBusyRun);
+        const runRoleKeys: Record<string, string> = {};
+        if (activeRuns.length > 0) {
+          const taskIds = Array.from(new Set(activeRuns.map((run) => run.task_id)));
+          await Promise.all(
+            taskIds.map(async (taskId) => {
+              try {
+                const task = await api.getTask(taskId);
+                if (task.role_key) {
+                  for (const run of activeRuns) {
+                    if (run.task_id === taskId) runRoleKeys[run.id] = task.role_key;
+                  }
+                }
+              } catch {
+                // Role enrichment is best-effort; the run still counts at project level.
+              }
+            }),
+          );
+        }
         if (cancelled) return;
         setData({
           teams: Array.isArray(teams) ? teams : [],
           agents: Array.isArray(agents) ? agents : [],
-          roles: [],
-          activeRuns: [],
+          roles: Array.isArray(roles) ? roles : [],
+          activeRuns,
+          runRoleKeys,
           loading: false,
           error: null,
         });
@@ -94,48 +129,11 @@ export function ProjectRosterPanel({
       .catch((caught: unknown) => {
         if (cancelled) return;
         if (isUnavailableError(caught)) {
-          setData({
-            teams: [],
-            agents: [],
-            roles: [],
-            activeRuns: [],
-            loading: false,
-            error: null,
-          });
+          setData({ ...EMPTY_ROSTER, loading: false, error: null });
         } else {
-          setData({
-            teams: [],
-            agents: [],
-            roles: [],
-            activeRuns: [],
-            loading: false,
-            error: caught,
-          });
+          setData({ ...EMPTY_ROSTER, loading: false, error: caught });
         }
       });
-    // Roles and active runs enrich the roster ("when available") and never block it.
-    api
-      .listRoles(project.id)
-      .then((roles) => {
-        if (!cancelled) {
-          setData((previous) => ({ ...previous, roles: Array.isArray(roles) ? roles : [] }));
-        }
-      })
-      .catch(() => undefined);
-    api
-      .listProjectRuns(project.id, {
-        status: ["starting", "running", "waiting_for_approval"],
-        limit: 50,
-      })
-      .then((page) => {
-        if (!cancelled) {
-          setData((previous) => ({
-            ...previous,
-            activeRuns: (page?.items ?? []).filter(isBusyRun),
-          }));
-        }
-      })
-      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -146,21 +144,33 @@ export function ProjectRosterPanel({
   }, [project.id]);
 
   const archived = project.status === "archived";
-  const canOpenAdminLinks = permissions.authenticated && !archived && !permissions.readOnlyProject;
+  const canOpenAdminLinks = !archived && permissions.canManageSettings;
   const rolesByKey = React.useMemo(
     () => new Map(data.roles.map((role) => [role.key, role])),
     [data.roles],
   );
+  const rolesById = React.useMemo(
+    () => new Map(data.roles.map((role) => [role.id, role])),
+    [data.roles],
+  );
+  const roleKeyForAgent = React.useCallback(
+    (agent: AgentRosterView) =>
+      agent.role_key ?? (agent.role_id ? rolesById.get(agent.role_id)?.key : undefined),
+    [rolesById],
+  );
 
-  const busyRunsByAgent = React.useMemo(() => {
-    const map = new Map<string, RunView>();
-    const activeAgents = data.agents.filter((agent) => agent.status === "active");
-    data.activeRuns.forEach((run, index) => {
-      const agent = activeAgents[index];
-      if (agent) map.set(agent.id, run);
-    });
+  // Active runs carry a task; the task's role key links a run to the agents handling that role.
+  const busyRunsByRole = React.useMemo(() => {
+    const map = new Map<string, RunView[]>();
+    for (const run of data.activeRuns) {
+      const roleKey = data.runRoleKeys[run.id];
+      if (!roleKey) continue;
+      const runs = map.get(roleKey) ?? [];
+      runs.push(run);
+      map.set(roleKey, runs);
+    }
     return map;
-  }, [data.activeRuns, data.agents]);
+  }, [data.activeRuns, data.runRoleKeys]);
 
   const grouped = React.useMemo(() => {
     const knownTeamIds = new Set(data.teams.map((team) => team.id));
@@ -200,19 +210,27 @@ export function ProjectRosterPanel({
 
   const agentState = (
     agent: AgentRosterView,
-  ): { key: "active" | "disabled" | "busy"; label: string; run?: RunView } => {
+  ): { key: "active" | "disabled" | "busy"; label: string; run?: RunView; runCount?: number } => {
     if (agent.status === "disabled") {
       return { key: "disabled", label: t("agents.statusDisabled") };
     }
-    const run = busyRunsByAgent.get(agent.id);
-    if (run) return { key: "busy", label: t("hub.roster.busy"), run };
+    const roleKey = roleKeyForAgent(agent);
+    const runs = roleKey ? busyRunsByRole.get(roleKey) ?? [] : [];
+    if (runs.length > 0) {
+      return { key: "busy", label: t("hub.roster.busy"), run: runs[0], runCount: runs.length };
+    }
     return { key: "active", label: t("agents.statusActive") };
   };
 
   const renderAgent = (agent: AgentRosterView) => {
     const state = agentState(agent);
-    const role = agent.role_key ? rolesByKey.get(agent.role_key) : undefined;
-    const roleLabel = role?.name ?? agent.role_key ?? t("hub.roster.unknownRole");
+    const roleKey = roleKeyForAgent(agent);
+    const role = agent.role_key
+      ? rolesByKey.get(agent.role_key)
+      : agent.role_id
+        ? rolesById.get(agent.role_id)
+        : undefined;
+    const roleLabel = role?.name ?? roleKey ?? t("hub.roster.unknownRole");
     return (
       <li
         key={agent.id}
@@ -240,7 +258,7 @@ export function ProjectRosterPanel({
           </Badge>
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-secondary">
-          <span className="truncate" data-agent-role={agent.role_key ?? ""}>
+          <span className="truncate" data-agent-role={roleKey ?? ""}>
             {roleLabel}
           </span>
           {state.run ? (
@@ -248,6 +266,11 @@ export function ProjectRosterPanel({
               {t("hub.roster.currentRun", {
                 status: t(`status.${state.run.status}`),
               })}
+              {state.runCount && state.runCount > 1
+                ? ` · ${t("hub.roster.activeRuns", {
+                    count: i18n.formatNumber(state.runCount),
+                  })}`
+                : ""}
             </span>
           ) : null}
         </div>

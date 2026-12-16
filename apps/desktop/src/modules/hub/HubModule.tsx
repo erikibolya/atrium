@@ -383,7 +383,7 @@ function HubShell({
         className,
       )}
     >
-      {loading && !session ? (
+      {loading && !loadError ? (
         <div
           role="status"
           className="flex flex-1 items-center justify-center p-6 text-sm text-secondary"
