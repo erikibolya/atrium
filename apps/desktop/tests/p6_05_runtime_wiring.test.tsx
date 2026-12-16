@@ -67,10 +67,9 @@ describe("P6-05 runtime shell module wiring", () => {
     });
     expect(await screen.findByRole("tab", { name: "Board" })).toBeInTheDocument();
     expect(await screen.findByText("No tasks in this tab.")).toBeInTheDocument();
-    await waitFor(() => {
-      expect(screen.getByRole("option", { name: "Checkout Revamp" })).toBeInTheDocument();
-      expect(screen.getByRole("option", { name: "Billing Portal" })).toBeInTheDocument();
-    });
+    await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" });
+    expect(await screen.findByRole("heading", { name: "Checkout Revamp" })).toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "Team roster" })).toBeInTheDocument();
     expect(
       server.requestIds.some((entry) =>
         entry.startsWith(`GET /api/v1/projects/${RUNTIME_PROJECT_ID}/board`),

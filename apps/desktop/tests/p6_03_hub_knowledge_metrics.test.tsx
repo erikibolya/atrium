@@ -340,8 +340,9 @@ describe("Hub localization (EN/CS catalogs from day one)", () => {
     expect(screen.getByRole("tab", { name: /^Probíhá/ })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /^Selhalo/ })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /^Hotovo/ })).toBeInTheDocument();
-    expect(screen.getByLabelText("Přepnout projekt")).toBeInTheDocument();
-    expect(screen.getByText("Snímek synchronizován")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Otevřít v" })).toBeInTheDocument();
+    expect(screen.getByText("Živé aktualizace")).toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "Soupiska týmu" })).toBeInTheDocument();
     expect(document.documentElement.lang).toBe("cs");
   });
 });

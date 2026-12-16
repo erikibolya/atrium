@@ -214,10 +214,18 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
         task: makeTask(),
       },
     });
-    render(<HubModule api={api} preferencesCache={memoryCache()} />);
-    const switcher = await screen.findByLabelText("Switch project");
-    expect(switcher).toHaveValue(PROJECT_ID);
+    const view = render(
+      <HubModule
+        key="active"
+        api={api}
+        preferencesCache={memoryCache()}
+        selectedProjectId={PROJECT_ID}
+        onSelectProject={() => undefined}
+      />,
+    );
     await screen.findByText("Add receipt PDF export");
+    expect(screen.getByRole("heading", { name: "Checkout Revamp" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Switch project")).not.toBeInTheDocument();
 
     // Open task detail from board card.
     await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
@@ -225,11 +233,25 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     expect(within(detail).getByRole("heading", { name: "Add receipt PDF export" })).toBeInTheDocument();
     expect(api.calls.some((call) => call.method === "getTask" && call.args[0] === "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e44")).toBe(true);
 
-    // Switch to archived project: read-only banner, no archive button, no queue action.
-    await user.selectOptions(switcher, archived.id);
+    // Switch to archived project through the shell-controlled selection.
+    view.rerender(
+      <HubModule
+        key="archived"
+        api={api}
+        preferencesCache={memoryCache()}
+        selectedProjectId={archived.id}
+        onSelectProject={() => undefined}
+      />,
+    );
     expect(await screen.findByText("Archived project is read-only.")).toBeInTheDocument();
-    expect(screen.getByText("Archived")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Legacy Archive" })).toBeInTheDocument();
+    expect(screen.getAllByText("Archived").length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: "Archive project" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New team" })).not.toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "Team roster" })).toHaveAttribute(
+      "data-roster-readonly",
+      "true",
+    );
     await waitFor(() => expect(screen.getByText("Add receipt PDF export")).toBeInTheDocument());
     await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
     await screen.findByRole("region", { name: "Overview" });
