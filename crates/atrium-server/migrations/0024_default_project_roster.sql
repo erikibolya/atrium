@@ -248,3 +248,19 @@ DROP TRIGGER IF EXISTS projects_ensure_default_team ON projects;
 CREATE TRIGGER projects_ensure_default_team
     AFTER INSERT ON projects
     FOR EACH ROW EXECUTE FUNCTION ensure_project_default_team();
+
+-- Project hard deletes (fixtures/maintenance) cascade roles and agent_instances. Because
+-- agent_instances.role_id is ON DELETE RESTRICT, remove roster agents before roles cascade so
+-- the cascade does not depend on trigger firing order. Deleting a role directly still fails.
+CREATE OR REPLACE FUNCTION cleanup_project_roster_before_delete() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM agent_instances WHERE project_id = OLD.id;
+    RETURN OLD;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS projects_cleanup_roster_before_delete ON projects;
+CREATE TRIGGER projects_cleanup_roster_before_delete
+    BEFORE DELETE ON projects
+    FOR EACH ROW EXECUTE FUNCTION cleanup_project_roster_before_delete();

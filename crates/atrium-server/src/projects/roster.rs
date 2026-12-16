@@ -94,7 +94,7 @@ async fn role_id_for_key(
     conn: &mut PgConnection,
     project_id: Uuid,
     role_key: &str,
-) -> ApiResult<Uuid> {
+) -> ApiResult<Option<Uuid>> {
     let id: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM roles WHERE project_id = $1 AND key = $2 AND status = 'active' LIMIT 1",
     )
@@ -103,7 +103,7 @@ async fn role_id_for_key(
     .fetch_optional(&mut *conn)
     .await
     .map_err(|error| database_error_from(&error))?;
-    id.ok_or_else(ApiError::internal_error)
+    Ok(id)
 }
 
 /// Ensures the canonical roles and default roster exist for a project, idempotently.
@@ -140,7 +140,9 @@ pub async fn ensure_default_project_roster(
 
     if !bootstrapped && existing_agents == 0 {
         for agent in &DEFAULT_ROSTER {
-            let role_id = role_id_for_key(conn, project_id, agent.role_key).await?;
+            let Some(role_id) = role_id_for_key(conn, project_id, agent.role_key).await? else {
+                continue;
+            };
             sqlx::query(
                 "INSERT INTO agent_instances \
                  (id, project_id, role_id, role_key, team_id, name, status, desk_index, model, \

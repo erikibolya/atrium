@@ -405,6 +405,7 @@ async fn project_lifecycle_settings_archive_and_visibility() {
         vec![
             ("orchestrator".to_owned(), true),
             ("programmer".to_owned(), true),
+            ("qa".to_owned(), true),
             ("reviewer".to_owned(), true),
         ]
     );
@@ -2101,7 +2102,8 @@ async fn project_list_pagination_search_and_cursor_binding() {
     )
     .await;
     assert_eq!(role_page2.status, StatusCode::OK);
-    assert_eq!(role_page2.body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(role_page2.body["items"].as_array().unwrap().len(), 2);
+    assert_eq!(role_page2.body["has_more"], false);
 
     let second_account = create_account(&app, "second-list@example.test", "member", "active").await;
     assert_eq!(
