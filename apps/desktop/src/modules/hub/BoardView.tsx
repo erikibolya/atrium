@@ -160,8 +160,11 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
     queryKey: queryKeys.needsAttention(projectId),
     queryFn: () => api.getNeedsAttention(projectId),
   });
-  const attentionItems = attentionQuery.data?.items ?? [];
-  const attentionCount = attentionQuery.data?.count ?? 0;
+  const attentionItems = React.useMemo(
+    () => (attentionQuery.isError ? [] : (attentionQuery.data?.items ?? [])),
+    [attentionQuery.isError, attentionQuery.data],
+  );
+  const attentionCount = attentionQuery.isError ? 0 : (attentionQuery.data?.count ?? 0);
   const attentionByTaskId = React.useMemo(() => {
     const map = new Map<string, NeedsAttentionItemView>();
     for (const item of attentionItems) map.set(item.task_id, item);
@@ -304,10 +307,10 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
                   data-board-attention-count={attentionCount}
                   className="px-1.5 py-0 text-[10px]"
                 >
-                  {attentionQuery.data
-                    ? i18n.formatNumber(attentionCount)
-                    : attentionQuery.isError
-                      ? i18n.formatNumber(0)
+                  {attentionQuery.isError
+                    ? i18n.formatNumber(0)
+                    : attentionQuery.data
+                      ? i18n.formatNumber(attentionCount)
                       : "…"}
                 </Badge>
               </TabsTrigger>
@@ -780,7 +783,7 @@ function AttentionPanel({
         </div>
       ) : null}
 
-      {query.data ? (
+      {query.data && !error ? (
         <>
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
             <span className="inline-flex items-center gap-1 rounded-sm border border-warning-border px-1.5 py-0.5 text-warning">

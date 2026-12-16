@@ -403,19 +403,22 @@ export function RuntimeShell({
     },
     enabled: Boolean(profileId && selectedProjectId),
   });
-  const attentionCount = selectedProjectId ? (attentionQuery.data?.count ?? 0) : 0;
+  const attentionCount =
+    selectedProjectId && !attentionQuery.isError ? (attentionQuery.data?.count ?? 0) : 0;
 
   React.useEffect(() => {
     if (!selectedProjectId) {
       notificationsStore.clearNeedsAttention();
       return;
     }
-    if (attentionQuery.data) {
+    if (attentionQuery.isError) {
+      notificationsStore.clearNeedsAttention();
+    } else if (attentionQuery.data) {
       notificationsStore.setNeedsAttention(
         attentionQuery.data.items,
         attentionQuery.data.count,
       );
-    } else if (attentionQuery.isPending || attentionQuery.isError) {
+    } else if (attentionQuery.isPending) {
       notificationsStore.clearNeedsAttention();
     }
   }, [
