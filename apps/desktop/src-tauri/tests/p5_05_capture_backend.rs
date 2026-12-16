@@ -6,7 +6,11 @@ use std::sync::{Arc, Mutex};
 use atrium_desktop_lib::capture::error::{CaptureCommandError, CaptureResult};
 use atrium_desktop_lib::capture::geometry::RectF;
 use atrium_desktop_lib::capture::image::{
-    bgra_to_rgba, crop_bgra, encode_png_bgra, validate_dimensions,
+    bgra_to_rgba, crop_bgra, encode_png_bgra, encode_thumbnail_bgra, resize_bgra,
+    thumbnail_dimensions, validate_dimensions,
+};
+use atrium_desktop_lib::capture::limits::{
+    MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_HEIGHT, MAX_THUMBNAIL_WIDTH,
 };
 use atrium_desktop_lib::capture::media::CaptureSourceInfo;
 use atrium_desktop_lib::capture::media::SnapshotRequest;
@@ -63,6 +67,55 @@ fn image_helpers_convert_crop_and_encode_png_with_bounds() {
     );
     assert_eq!(
         encode_png_bgra(1, 1, &[1, 2, 3]).unwrap_err().code,
+        "capture_failed"
+    );
+}
+
+#[test]
+fn image_helpers_scale_bounded_thumbnails_and_reject_bad_buffers() {
+    assert_eq!(thumbnail_dimensions(1920, 1080).unwrap(), (480, 270));
+    assert_eq!(thumbnail_dimensions(1000, 500).unwrap(), (480, 240));
+    assert_eq!(thumbnail_dimensions(100, 50).unwrap(), (100, 50));
+    assert_eq!(
+        thumbnail_dimensions(0, 10).unwrap_err().code,
+        "invalid_capture"
+    );
+
+    let width = 1000u32;
+    let height = 500u32;
+    let mut bgra = vec![0u8; (width * height * 4) as usize];
+    // Mark the top-left pixel so nearest-neighbor scaling is observable.
+    bgra[0] = 11;
+    bgra[1] = 22;
+    bgra[2] = 33;
+    let (target_width, target_height, png) =
+        encode_thumbnail_bgra(width, height, &bgra).unwrap();
+    assert_eq!((target_width, target_height), (480, 240));
+    assert!(png.len() as u64 <= MAX_THUMBNAIL_BYTES);
+    let (decoded_width, decoded_height, pixels) = decode_png(&png);
+    assert_eq!((decoded_width, decoded_height), (480, 240));
+    assert_eq!(&pixels[0..4], &[33, 22, 11, 255]);
+
+    assert_eq!(
+        resize_bgra(width, height, &bgra[..16], target_width, target_height)
+            .unwrap_err()
+            .code,
+        "capture_failed"
+    );
+    assert_eq!(
+        resize_bgra(
+            width,
+            height,
+            &bgra,
+            MAX_THUMBNAIL_WIDTH + 1,
+            MAX_THUMBNAIL_HEIGHT
+        )
+        .unwrap_err()
+        .code,
+        "capture_too_large"
+    );
+    assert_eq!(
+        encode_thumbnail_bgra(2, 2, &[1, 2, 3]).unwrap_err().code,
         "capture_failed"
     );
 }
@@ -420,6 +473,55 @@ mod windows_backend {
         assert_eq!((width, height), (20, 10));
         // Relative crop starts at window pixel (10, 5).
         assert_eq!(&pixels[0..4], &[7, 5, 10, 255]);
+    }
+
+    #[test]
+    fn fake_driver_captures_bounded_thumbnails_for_screen_and_window() {
+        use atrium_desktop_lib::capture::media::ThumbnailRequest;
+
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let backend = WindowsCaptureBackend::with_driver(FakeDriver::new(Arc::clone(&state)));
+        let screen = backend
+            .capture_thumbnail(&ThumbnailRequest {
+                source_id: "screen:0".to_string(),
+            })
+            .unwrap();
+        assert_eq!(screen.source_id, "screen:0");
+        assert_eq!(screen.source_name, "Display 1");
+        assert_eq!(screen.kind, "screen");
+        assert!(screen.width > 0 && screen.width <= MAX_THUMBNAIL_WIDTH);
+        assert!(screen.height > 0 && screen.height <= MAX_THUMBNAIL_HEIGHT);
+        let (width, height, _) = decode_png(&screen.bytes);
+        assert_eq!((width, height), (screen.width, screen.height));
+        assert_eq!(
+            state.lock().unwrap().rects,
+            vec![PixelRect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 100
+            }]
+        );
+
+        let window = backend
+            .capture_thumbnail(&ThumbnailRequest {
+                source_id: "window:1a".to_string(),
+            })
+            .unwrap();
+        assert_eq!(window.source_id, "window:1a");
+        assert_eq!(window.kind, "window");
+        assert_eq!((window.width, window.height), (40, 20));
+        assert_eq!(state.lock().unwrap().windows, vec!["window:1a"]);
+
+        assert_eq!(
+            backend
+                .capture_thumbnail(&ThumbnailRequest {
+                    source_id: "window:missing".to_string(),
+                })
+                .unwrap_err()
+                .code,
+            "invalid_source"
+        );
     }
 
     #[test]

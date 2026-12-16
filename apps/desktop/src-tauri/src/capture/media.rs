@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use super::base64;
 use super::error::{CaptureCommandError, CaptureResult};
 use super::geometry::{self, RectF};
-use super::limits::{MAX_IMAGE_BYTES, MAX_VIDEO_BYTES};
+use super::limits::{
+    MAX_IMAGE_BYTES, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_HEIGHT, MAX_THUMBNAIL_WIDTH,
+    MAX_VIDEO_BYTES,
+};
 
 /// Validate a capture source identifier (`[A-Za-z0-9._:-]{1,64}`).
 pub fn validate_source_id(value: &str) -> CaptureResult<()> {
@@ -124,6 +127,116 @@ pub fn validate_snapshot_request(request: &SnapshotRequest) -> CaptureResult<()>
         })?;
     }
     Ok(())
+}
+
+/// Live thumbnail request for one specific screen/window source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThumbnailRequest {
+    pub source_id: String,
+}
+
+/// Validates a thumbnail request strictly.
+pub fn validate_thumbnail_request(request: &ThumbnailRequest) -> CaptureResult<()> {
+    validate_source_id(&request.source_id)
+}
+
+/// Raw bounded source thumbnail returned by a backend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapturedThumbnail {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub source_id: String,
+    pub source_name: String,
+    pub kind: String,
+}
+
+impl CapturedThumbnail {
+    /// Validates output bounds, PNG magic and source metadata.
+    pub fn validate(&self) -> CaptureResult<()> {
+        if self.mime != "image/png" {
+            return Err(CaptureCommandError::new(
+                "invalid_capture",
+                "Only PNG thumbnails are supported.",
+            ));
+        }
+        if self.width == 0 || self.height == 0 {
+            return Err(CaptureCommandError::new(
+                "invalid_capture",
+                "Thumbnail dimensions must be positive.",
+            ));
+        }
+        if self.width > MAX_THUMBNAIL_WIDTH || self.height > MAX_THUMBNAIL_HEIGHT {
+            return Err(CaptureCommandError::new(
+                "capture_too_large",
+                "Thumbnail dimensions exceed the allowed limit.",
+            ));
+        }
+        if self.bytes.is_empty() || self.bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
+            return Err(CaptureCommandError::new(
+                "payload_too_large",
+                "Thumbnail exceeds the 512 KiB cap.",
+            ));
+        }
+        if !self
+            .bytes
+            .starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
+        {
+            return Err(CaptureCommandError::new(
+                "invalid_capture",
+                "Thumbnail bytes are not a PNG image.",
+            ));
+        }
+        validate_source_id(&self.source_id)?;
+        if self.kind != "screen" && self.kind != "window" {
+            return Err(CaptureCommandError::new(
+                "invalid_capture",
+                "Thumbnail source kind is invalid.",
+            ));
+        }
+        if self.source_name.is_empty()
+            || self.source_name.chars().count() > 200
+            || self.source_name.chars().any(char::is_control)
+        {
+            return Err(CaptureCommandError::new(
+                "invalid_capture",
+                "Thumbnail source name is invalid.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Converts a validated thumbnail into the WebView view.
+    pub fn to_view(&self, captured_at: String) -> CaptureResult<CaptureThumbnailView> {
+        self.validate()?;
+        Ok(CaptureThumbnailView {
+            source_id: self.source_id.clone(),
+            source_name: self.source_name.clone(),
+            kind: self.kind.clone(),
+            mime: self.mime.clone(),
+            width: self.width,
+            height: self.height,
+            size_bytes: self.bytes.len() as u64,
+            image_data_url: data_url(&self.mime, &self.bytes),
+            captured_at,
+        })
+    }
+}
+
+/// WebView-facing live source thumbnail payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureThumbnailView {
+    pub source_id: String,
+    pub source_name: String,
+    pub kind: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub image_data_url: String,
+    pub captured_at: String,
 }
 
 /// Raw frozen screenshot returned by a backend.
@@ -403,6 +516,7 @@ pub trait CaptureBackend: Send + Sync {
     fn capabilities(&self) -> CaptureCapabilities;
     fn list_sources(&self) -> CaptureResult<Vec<CaptureSourceInfo>>;
     fn capture_snapshot(&self, request: &SnapshotRequest) -> CaptureResult<CapturedImage>;
+    fn capture_thumbnail(&self, request: &ThumbnailRequest) -> CaptureResult<CapturedThumbnail>;
 }
 
 /// Injectable bounded video backend.
@@ -438,6 +552,10 @@ impl CaptureBackend for SystemCaptureBackend {
     fn capture_snapshot(&self, request: &SnapshotRequest) -> CaptureResult<CapturedImage> {
         super::windows::capture_snapshot(request)
     }
+
+    fn capture_thumbnail(&self, request: &ThumbnailRequest) -> CaptureResult<CapturedThumbnail> {
+        super::windows::capture_thumbnail(request)
+    }
 }
 
 #[cfg(not(windows))]
@@ -471,6 +589,14 @@ impl CaptureBackend for SystemCaptureBackend {
 
     fn capture_snapshot(&self, request: &SnapshotRequest) -> CaptureResult<CapturedImage> {
         validate_snapshot_request(request)?;
+        Err(CaptureCommandError::new(
+            "capture_backend_unavailable",
+            "Screen capture is unavailable on this build.",
+        ))
+    }
+
+    fn capture_thumbnail(&self, request: &ThumbnailRequest) -> CaptureResult<CapturedThumbnail> {
+        validate_thumbnail_request(request)?;
         Err(CaptureCommandError::new(
             "capture_backend_unavailable",
             "Screen capture is unavailable on this build.",

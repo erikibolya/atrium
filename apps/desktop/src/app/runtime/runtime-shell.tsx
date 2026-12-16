@@ -1,14 +1,6 @@
 import * as React from "react";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
-import {
-  ChevronDown,
-  FolderGit2,
-  Layers,
-  Plus,
-  Search,
-  Settings,
-  X,
-} from "lucide-react";
+import { Layers, Plus, Search, Settings, X } from "lucide-react";
 import {
   ActivityRail,
   AppShell,
@@ -96,8 +88,10 @@ import {
   createHubBridgeTransport,
   createStudioBridgeTransport,
 } from "./module-clients";
+import { CreateProjectDialog } from "./create-project-dialog";
 import { ModuleErrorBoundary } from "./module-error-boundary";
 import { NotificationBell, NotificationCenter } from "./notification-center";
+import { ProjectSwitcher } from "./project-switcher";
 import { RuntimeHub } from "./runtime-hub";
 import { SettingsDialog } from "./settings-dialog";
 
@@ -407,6 +401,7 @@ export function RuntimeShell({
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [projectSettingsOpen, setProjectSettingsOpen] = React.useState(false);
+  const [createProjectOpen, setCreateProjectOpen] = React.useState(false);
   const [notificationsOpen, setNotificationsOpen] = React.useState(false);
   const [permissionState, setPermissionState] = React.useState("unavailable");
 
@@ -421,8 +416,7 @@ export function RuntimeShell({
   const projects = projectsQuery.data ?? [];
   const selectedProject =
     projects.find((project) => project.id === selectedProjectId) ?? null;
-  const projectLabel = selectedProject?.name ?? t("shell.project.none");
-  const projectSettingsPermissions = React.useMemo(() => {
+  const shellPermissions = React.useMemo(() => {
     const session = auth.session
       ? ({
           ...auth.session,
@@ -704,6 +698,36 @@ export function RuntimeShell({
     if (windowLabel !== "hub") openWindow("hub");
   };
 
+  const handleShellSelectProject = (projectId: string) => {
+    if (projectId === selectedProjectId) return;
+    setHubTaskId(null);
+    setSelectedProjectId(projectId);
+    const project = projects.find((item) => item.id === projectId);
+    if (project) {
+      toast({
+        title: t("shell.project.switched"),
+        description: t("shell.project.switchedBody", { project: project.name }),
+        variant: "success",
+      });
+    }
+  };
+
+  const handleProjectCreated = (created: ProjectView) => {
+    queryClient.setQueryData<ProjectView[]>(queryKeys.projects, (previous) => {
+      const list = Array.isArray(previous) ? previous : [];
+      return [created, ...list.filter((project) => project.id !== created.id)];
+    });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+    setHubTaskId(null);
+    setSelectedProjectId(created.id);
+    setCreateProjectOpen(false);
+    toast({
+      title: t("shell.project.created"),
+      description: created.name,
+      variant: "success",
+    });
+  };
+
   const handleStudioOpenTask = (taskId: string, projectId?: string) => {
     openHubTask(projectId ?? selectedProjectId ?? undefined, taskId);
   };
@@ -839,54 +863,15 @@ export function RuntimeShell({
                   aria-hidden="true"
                   className="mx-0.5 hidden h-4 w-px bg-subtle sm:inline-block"
                 />
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <button
-                      type="button"
-                      aria-label={t("shell.project.switch", { project: projectLabel })}
-                      className="inline-flex h-6 max-w-44 items-center gap-1 rounded-sm border border-subtle bg-panel px-1.5 text-xs text-secondary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
-                    >
-                      <FolderGit2 className="size-3 shrink-0 text-muted" aria-hidden="true" />
-                      <span className="truncate">{projectLabel}</span>
-                      <ChevronDown className="size-3 shrink-0 text-muted" aria-hidden="true" />
-                    </button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="start" className="w-56">
-                    <DropdownMenuLabel>{t("shell.project.label")}</DropdownMenuLabel>
-                    <DropdownMenuRadioGroup
-                      value={selectedProjectId ?? ""}
-                      onValueChange={(next) => {
-                        setHubTaskId(null);
-                        setSelectedProjectId(next);
-                        const project = projects.find((item) => item.id === next);
-                        if (project) {
-                          toast({
-                            title: t("shell.project.switched"),
-                            description: t("shell.project.switchedBody", { project: project.name }),
-                            variant: "success",
-                          });
-                        }
-                      }}
-                    >
-                      {projects.length === 0 ? (
-                        <DropdownMenuItem disabled>{t("shell.project.none")}</DropdownMenuItem>
-                      ) : (
-                        projects.map((project) => (
-                          <DropdownMenuRadioItem key={project.id} value={project.id}>
-                            {project.name}
-                          </DropdownMenuRadioItem>
-                        ))
-                      )}
-                    </DropdownMenuRadioGroup>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      disabled={!selectedProject}
-                      onSelect={() => setProjectSettingsOpen(true)}
-                    >
-                      {t("shell.project.settings")}
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
+                <ProjectSwitcher
+                  projects={projects}
+                  selectedProjectId={selectedProjectId}
+                  canManageProject={shellPermissions.canManageProject}
+                  canCreateProject={shellPermissions.canCreateProject}
+                  onSelectProject={handleShellSelectProject}
+                  onOpenProjectSettings={() => setProjectSettingsOpen(true)}
+                  onCreateProject={() => setCreateProjectOpen(true)}
+                />
               </>
             }
             center={
@@ -1258,6 +1243,13 @@ export function RuntimeShell({
         permissionState={permissionState}
       />
 
+      <CreateProjectDialog
+        api={hubApi}
+        open={createProjectOpen}
+        onOpenChange={setCreateProjectOpen}
+        onCreated={handleProjectCreated}
+      />
+
       {selectedProject && projectSettingsOpen ? (
         <HubI18nProvider locale={locale === "cs" ? "cs" : "en"}>
           <ProjectSettingsDialog
@@ -1265,7 +1257,7 @@ export function RuntimeShell({
             project={selectedProject}
             open={projectSettingsOpen}
             onOpenChange={setProjectSettingsOpen}
-            permissions={projectSettingsPermissions}
+            permissions={shellPermissions}
             onDeleted={() => {
               setProjectSettingsOpen(false);
               setHubTaskId(null);

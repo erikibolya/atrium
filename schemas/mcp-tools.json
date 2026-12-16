@@ -2546,7 +2546,7 @@
             "description": "Owning project id."
           },
           "role_key": {
-            "description": "Optional canonical role key filter (`programmer`, `reviewer`, `orchestrator`).",
+            "description": "Optional canonical role key filter (`programmer`, `reviewer`, `orchestrator`, `qa`).",
             "type": [
               "string",
               "null"

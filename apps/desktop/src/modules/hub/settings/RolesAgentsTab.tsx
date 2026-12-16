@@ -427,6 +427,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
       keys.add("programmer");
       keys.add("reviewer");
       keys.add("orchestrator");
+      keys.add("qa");
     }
     return [...keys].sort();
   }, [roles]);

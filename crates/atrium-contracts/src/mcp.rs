@@ -874,7 +874,7 @@ impl Validate for KnowledgeSearchInput {
             issues.push(ValidationIssue::body(
                 "/role_key",
                 "invalid_enum",
-                "Role key must be programmer, reviewer or orchestrator.",
+                "Role key must be programmer, reviewer, orchestrator or qa.",
             ));
         }
         if let Some(limit) = self.limit {
@@ -939,7 +939,7 @@ pub struct KnowledgeListInput {
     /// Optional scope filter (`project` or `role`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<KnowledgeScope>,
-    /// Optional canonical role key filter (`programmer`, `reviewer`, `orchestrator`).
+    /// Optional canonical role key filter (`programmer`, `reviewer`, `orchestrator`, `qa`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
     /// Optional exact stable key filter.
@@ -959,7 +959,7 @@ impl Validate for KnowledgeListInput {
             issues.push(ValidationIssue::body(
                 "/role_key",
                 "invalid_enum",
-                "Role key must be programmer, reviewer or orchestrator.",
+                "Role key must be programmer, reviewer, orchestrator or qa.",
             ));
         }
         if let Some(stable_key) = self.stable_key.as_deref()

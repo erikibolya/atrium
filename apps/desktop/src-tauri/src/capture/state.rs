@@ -12,8 +12,8 @@ use super::error::{CaptureCommandError, CaptureResult};
 use super::hotkey::{HotkeyManager, HotkeyRegistrar, HotkeyStatus, SystemHotkeyRegistrar};
 use super::media::{
     self, CaptureBackend, CaptureCapabilities, CaptureSnapshotView, CaptureSourceInfo,
-    CapturedVideo, SnapshotRequest, SystemCaptureBackend, UnavailableVideoBackend, VideoBackend,
-    VideoStartRequest, VideoStatusView,
+    CaptureThumbnailView, CapturedVideo, SnapshotRequest, SystemCaptureBackend, ThumbnailRequest,
+    UnavailableVideoBackend, VideoBackend, VideoStartRequest, VideoStatusView,
 };
 use super::{format_unix_ms_rfc3339, unix_ms_now};
 
@@ -109,6 +109,24 @@ impl CaptureState {
         let id = Uuid::new_v4().to_string();
         let captured_at = format_unix_ms_rfc3339(self.now_ms());
         image.to_view(id, captured_at)
+    }
+
+    /// Captures a bounded live thumbnail for a specific screen/window source.
+    pub fn capture_thumbnail(
+        &self,
+        request: &ThumbnailRequest,
+    ) -> CaptureResult<CaptureThumbnailView> {
+        media::validate_thumbnail_request(request)?;
+        let thumbnail = self.backend.capture_thumbnail(request)?;
+        thumbnail.validate()?;
+        if thumbnail.source_id != request.source_id {
+            return Err(CaptureCommandError::new(
+                "invalid_capture",
+                "Thumbnail source does not match the request.",
+            ));
+        }
+        let captured_at = format_unix_ms_rfc3339(self.now_ms());
+        thumbnail.to_view(captured_at)
     }
 
     /// Starts an explicit, consented, bounded recording session.

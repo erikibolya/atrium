@@ -84,7 +84,12 @@ async fn metrics_extended_role_breakdown_capacity_utilization_and_hiring_project
     .execute(&app.pool)
     .await
     .expect("insert running run");
-    // One active programmer agent; no reviewer agent.
+    // Replace the default roster with one active programmer agent; no reviewer agent.
+    sqlx::query("DELETE FROM agent_instances WHERE project_id = $1")
+        .bind(project)
+        .execute(&app.pool)
+        .await
+        .expect("clear default roster agents");
     sqlx::query(
         "INSERT INTO agent_instances (id, project_id, role_key, name, status, created_at, updated_at) \
          VALUES ($1, $2, 'programmer', 'Builder', 'active', \
@@ -247,6 +252,11 @@ async fn mcp_new_read_tools_and_legacy_aliases_work_with_pat_scopes() {
     .execute(&app.pool)
     .await
     .expect("insert run");
+    sqlx::query("DELETE FROM agent_instances WHERE project_id = $1")
+        .bind(project)
+        .execute(&app.pool)
+        .await
+        .expect("clear default roster agents");
     sqlx::query(
         "INSERT INTO agent_instances (id, project_id, role_key, name, status, created_at, updated_at) \
          VALUES ($1, $2, 'programmer', 'Builder MCP', 'active', \

@@ -74,7 +74,7 @@ run in Linux CI.
 
 | Area | Test locations |
 |---|---|
-| Core pure rules (`atrium-core`) | inline unit tests plus `tests/{model_and_state,goal,failure_and_attempts,review,fair_share,prompt}.rs`; P3 `tests/{p3_02_split,p3_03_board,p3_04_budget_boost,p3_05_knowledge}.rs` |
+| Core pure rules (`atrium-core`) | inline unit tests plus `tests/{model_and_state,goal,failure_and_attempts,review,fair_share,prompt,roles}.rs`; P3 `tests/{p3_02_split,p3_03_board,p3_04_budget_boost,p3_05_knowledge}.rs` |
 | Contracts (`atrium-contracts`) | inline unit tests plus `tests/{schema_export,events,errors_and_common,domain_alignment,worker_protocol,renderer_protocol,capture_schema,auth_and_resources}.rs`; P3 `tests/{p3_03_board,p3_04_budgets,p3_05_knowledge}.rs` and fixtures |
 | Auth/accounts/projects/tokens/audit (`atrium-server`) | `tests/p1_01_{config,http,migrations}.rs`, `p1_02_{db,http,unit}.rs`, `p1_03_{db,http,unit}.rs`, `p1_04_{authz,db,http}.rs`, `p1_05_{db,http,unit}.rs`, `p1_08_audit_{db,pure}.rs` |
 | Queue/runtime/worker protocol/runs API (`atrium-server`) | `tests/p2_01_{queue_db,events_completion_db,state_db,runtime_schema,unit}.rs`, `p2_02_worker_db.rs`, `p2_06_server_{lifecycle,review_http}.rs`, `p2_07_{pure,http,migration,tasks_loop_db,runs_artifacts_db,sse_db}.rs` |
@@ -83,6 +83,7 @@ run in Linux CI.
 | CLI (`atrium-cli`) | inline unit tests and `tests/` command/help/transport tests |
 | P3 wave B (`atrium-server`/`atrium-worker`) | `tests/p3_01_{pure,migration,db,http_worker}.rs`, `p3_06_{unit,migration,db,http}.rs`, `p3_07_{http,migration}.rs`, `p3_08_{pure,db,http}.rs`, `p3_09_{sync_db,update_db,stale_migration_db,http}.rs`, worker `p3_06_worker_audit.rs`, `p3_09_{sync,update}.rs` |
 | P4/P5/P6/P7 (`atrium-*` crates) | `atrium-renderer/tests/{p4_02_*,p4_03_*,p4_04_playwright_web,p4_05_blazor_static}.rs`; server `p4_01_*`, `p4_06_*`, `p4_07_*`, `p5_02_*`, `p5_06_worker_proof`, `p5_07_*`, `p6_03_*`, `p7_01_*`, `p7_02_*`, `p7_03_*`; worker `p4_02_*`, `p5_06_worker_*`, executor `p2_06_*`; core/contracts P4-P7 suites |
+| P9 parity/default roster (`atrium-server`) | `tests/p9_01_server_lifecycle.rs`, `p9_02_teams_schedule_http.rs`, `p9_03_autonomy_knowledge_http.rs`, `p9_04_metrics_mcp_http.rs`, `p9_05_project_runs_http.rs`, `p9_06_qa_roster.rs` (default roster bootstrap and idempotent backfill) |
 | P8 Brief/cutover (`atrium-*`/desktop/tools) | core/contracts `p8_01_brief`, server `p8_01_{migration,http}` and `p8_02_http`, desktop `p8_01_brief.test.tsx`; `scripts/legacy-import` tests; docs cutover/release/mobile |
 | Frontend / apps / tools | `packages/tokens` (50), `packages/annotations` (41), `packages/ui` (50), `apps/extension` (130), `apps/desktop` (264), `apps/ops` (71); `apps/desktop/src-tauri` cargo tests (79, separate workspace); `scripts/desktop-release` + `scripts/legacy-import` node tests (16); CI jobs `Design tokens package`, `Annotations package`, `Atrium Capture extension`, `Shared UI and desktop shell`, `Atrium Ops web UI`, `Rust workspace` |
 
