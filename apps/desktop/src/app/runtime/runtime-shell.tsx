@@ -27,11 +27,9 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
-  IconButton,
   Inspector,
   StatusBar,
   StatusBarItem,
-  ThemePicker,
   TitleBar,
   TooltipProvider,
   cn,
@@ -907,30 +905,11 @@ export function RuntimeShell({
               </button>
             }
             right={
-              <>
-                <span
-                  aria-label={t("shell.accent")}
-                  title={t("shell.accent")}
-                  className="hidden h-7 items-center gap-1.5 rounded-sm border border-default bg-panel-raised px-2 text-xs text-secondary lg:inline-flex"
-                >
-                  <span aria-hidden="true" className="size-2.5 rounded-full bg-brand" />
-                  <span>{t("shell.accentName")}</span>
-                </span>
-                <NotificationBell
-                  unreadCount={notificationsState.unreadCount}
-                  open={notificationsOpen}
-                  onToggle={() => setNotificationsOpen((open) => !open)}
-                />
-                <ThemePicker triggerLabel={t("settings.theme")} />
-                <IconButton
-                  label={t("shell.account.settings")}
-                  variant="ghost"
-                  size="md"
-                  onClick={() => setSettingsOpen(true)}
-                >
-                  <Settings aria-hidden="true" />
-                </IconButton>
-              </>
+              <NotificationBell
+                unreadCount={notificationsState.unreadCount}
+                open={notificationsOpen}
+                onToggle={() => setNotificationsOpen((open) => !open)}
+              />
             }
           />
         }

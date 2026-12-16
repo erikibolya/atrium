@@ -137,8 +137,17 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     const brandMark = document.querySelector('[data-slot="brand-mark"]');
     expect(brandMark).toHaveClass("bg-brand", "text-on-brand");
     expect(screen.getByRole("button", { name: "Open command palette" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Theme: Atrium Dark" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    const right = banner.querySelector('[data-slot="titlebar-right"]') as HTMLElement;
+    expect(within(right).getAllByRole("button")).toHaveLength(1);
+    const bell = within(right).getByRole("button", { name: "Notifications" });
+    expect(bell).toHaveAttribute("aria-haspopup", "dialog");
+    expect(bell).toHaveAttribute("aria-expanded", "false");
+    expect(within(right).queryByRole("button", { name: /^Theme:/ })).not.toBeInTheDocument();
+    expect(within(right).queryByRole("button", { name: "Settings" })).not.toBeInTheDocument();
+    expect(within(right).queryByLabelText("Atrium Teal accent")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Theme:/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Settings" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Atrium Teal accent")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Minimize window" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Maximize window" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Close window" })).not.toBeInTheDocument();
@@ -322,7 +331,10 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(document.documentElement.dataset.atriumTheme).toBe("atrium-dark");
 
     const light = getBuiltInTheme("atrium-light")!;
-    await user.click(screen.getByRole("button", { name: "Theme: Atrium Dark" }));
+    await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await user.click(within(settings).getByRole("button", { name: "Theme: Atrium Dark" }));
     await user.click(await screen.findByRole("menuitemradio", { name: /Atrium Light/ }));
     await waitFor(() => {
       expect(document.documentElement.dataset.atriumTheme).toBe("atrium-light");
@@ -338,7 +350,13 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
         theme_id: "atrium-light",
       });
     });
-    expect(screen.getByRole("button", { name: "Theme: Atrium Light" })).toBeInTheDocument();
+    expect(
+      within(settings).getByRole("button", { name: "Theme: Atrium Light" }),
+    ).toBeInTheDocument();
+    await user.click(within(settings).getByText("Close"));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+    });
 
     // Command palette switches built-in themes too.
     await user.keyboard("{Control>}k{/Control}");
@@ -357,7 +375,8 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
   it("opens Settings with tabs, updates language/notifications/autostart/profiles and closes with Esc", async () => {
     const user = userEvent.setup();
     const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
-    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveAttribute("data-slot", "settings-dialog");
     expect(within(dialog).getByRole("heading", { name: "Settings" })).toBeInTheDocument();
@@ -422,6 +441,7 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
   });
 
   it("renders the shell in Czech when locale is cs", async () => {
+    const user = userEvent.setup();
     await renderAuthenticated(
       { apiHandler: apiForProjects(), settings: { locale: "cs" } },
       { locale: "cs" },
@@ -429,7 +449,14 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(document.title).toBe("Atrium");
     expect(screen.getByRole("navigation", { name: "Moduly pracovního prostoru" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Otevřít paletu příkazů" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Nastavení" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Nastavení" })).not.toBeInTheDocument();
+    expect(document.querySelector('[data-slot="theme-picker-trigger"]')).toBeNull();
+    expect(document.querySelector('[aria-label="Akcent Atrium Teal"]')).toBeNull();
+    const titlebarRight = document.querySelector('[data-slot="titlebar-right"]') as HTMLElement;
+    expect(within(titlebarRight).getAllByRole("button")).toHaveLength(1);
+    const bell = within(titlebarRight).getByRole("button", { name: "Oznámení" });
+    expect(bell).toHaveAttribute("aria-haspopup", "dialog");
+    expect(bell).toHaveAttribute("aria-expanded", "false");
     expect(
       await screen.findByRole("button", { name: "Přepnout projekt (aktuální: Checkout Revamp)" }),
     ).toBeInTheDocument();
@@ -439,7 +466,10 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     });
     expect(within(status).getByText("0 nepřečtených")).toBeInTheDocument();
     expect(within(status).getByText("100 %")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Účet: Erik Bolya" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Účet: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Nastavení" }));
+    const dialog = await screen.findByRole("dialog", { name: "Nastavení" });
+    expect(within(dialog).getByRole("button", { name: "Motiv: Atrium Dark" })).toBeInTheDocument();
   });
 
   it("handles keyboard shortcuts, command palette, deep links and update checks", async () => {
@@ -499,10 +529,13 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(fake.state.activeProfileId).toBe("profile-b");
   });
 
-  it("exposes all built-in themes through the theme picker and shows accessible focus classes", async () => {
+  it("exposes all built-in themes through the Settings theme picker and shows accessible focus classes", async () => {
     const user = userEvent.setup();
     await renderAuthenticated({ apiHandler: apiForProjects() });
-    const trigger = screen.getByRole("button", { name: /^Theme:/ });
+    await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    const trigger = within(dialog).getByRole("button", { name: /^Theme:/ });
     expect(trigger.className).toContain("focus-visible:ring-focus-ring");
     await user.click(trigger);
     const items = await screen.findAllByRole("menuitemradio");
