@@ -162,7 +162,7 @@ async function renderAuthenticated(
 }
 
 describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
-  it("renders title bar, activity rail, inspector, status bar and server projects with token classes", async () => {
+  it("renders title bar, activity rail, status bar and server projects with token classes and no inspector", async () => {
     const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
 
     const shell = document.querySelector('[data-slot="app-shell"]') as HTMLElement;
@@ -197,12 +197,8 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     }
     expect(screen.getByRole("button", { name: "Account: Erik Bolya" })).toBeInTheDocument();
 
-    const inspector = document.querySelector('[data-slot="inspector"]') as HTMLElement;
-    expect(inspector).toHaveClass("w-72", "border-l", "bg-panel");
-    expect(within(inspector).getByText("Inspector")).toBeInTheDocument();
-    expect(within(inspector).getByText("Local server")).toBeInTheDocument();
-    expect(within(inspector).getByText("http://127.0.0.1:8080")).toBeInTheDocument();
-    expect(within(inspector).getByText("Personal access token")).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="inspector"]')).toBeNull();
+    expect(screen.queryByText("Toggle inspector")).not.toBeInTheDocument();
 
     const status = screen.getByRole("contentinfo", { name: "Status bar" });
     expect(within(status).getByText("No active run")).toBeInTheDocument();
@@ -755,6 +751,8 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     await user.keyboard("{Control>}k{/Control}");
     const palette = await screen.findByRole("dialog");
     expect(within(palette).getByPlaceholderText("Type a command or search...")).toBeInTheDocument();
+    expect(within(palette).queryByText("Toggle inspector")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-slot="inspector"]')).toBeNull();
     await user.type(within(palette).getByPlaceholderText("Type a command or search..."), "Design");
     await user.keyboard("{ArrowDown}{Enter}");
     await waitFor(() => {
