@@ -536,13 +536,17 @@ fn worker_required_scopes(method: &Method, path: &str) -> Option<&'static [&'sta
     if path == "/api/v1/worker/heartbeat" {
         return Some(&["worker:heartbeat"]);
     }
-    if path == "/api/v1/worker/claim" {
+    if path == "/api/v1/worker/claim" || path == "/api/v1/worker/commands/claim" {
         return Some(&["worker:claim"]);
     }
-    if path.starts_with("/api/v1/worker/leases/") && path.ends_with("/extend") {
+    if path.starts_with("/api/v1/worker/leases/")
+        && (path.ends_with("/extend") || path.ends_with("/heartbeat"))
+    {
         return Some(&["worker:lease"]);
     }
-    if path.starts_with("/api/v1/worker/commands/") && path.ends_with("/events") {
+    if path.starts_with("/api/v1/worker/commands/")
+        && (path.ends_with("/events") || path.ends_with("/event"))
+    {
         return Some(&["worker:events", "worker:event"]);
     }
     if path.starts_with("/api/v1/worker/commands/") && path.ends_with("/result") {
@@ -835,7 +839,15 @@ mod tests {
             None
         );
         assert_eq!(
+            worker_required_scopes(&Method::POST, "/api/v1/worker/commands/claim"),
+            Some(&["worker:claim"][..])
+        );
+        assert_eq!(
             worker_required_scopes(&Method::POST, "/api/v1/worker/leases/0193/extend"),
+            Some(&["worker:lease"][..])
+        );
+        assert_eq!(
+            worker_required_scopes(&Method::POST, "/api/v1/worker/leases/0193/heartbeat"),
             Some(&["worker:lease"][..])
         );
         assert_eq!(

@@ -377,8 +377,8 @@ retrievable later.
 
 ### 5.1 Configuration and repository mapping
 
-`worker.env.example` shows the deployment contract env keys (P2-02 owns the final loader/key
-names; update `worker.env.example`, `smoke.sh`, and this runbook together when P2-02 lands):
+`worker.env.example` shows the deployment contract env keys consumed by the P2-02 worker config
+loader (keep `worker.env.example`, `smoke.sh`, and this runbook synchronized):
 
 - Server URL (default loopback `http://127.0.0.1:8080`), worker name, token file path (0600),
   data/repo/worktree/tmp roots, toolchain PATH allowlist, OpenCode binary/config dir, capacity,

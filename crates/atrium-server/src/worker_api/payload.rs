@@ -1,0 +1,497 @@
+//! Server-side construction of worker command envelopes and payloads.
+//!
+//! `run_task` prompts and reviewer templates are rendered server-side through the pure
+//! `atrium_core::prompt` renderer (ADR-009) from task/project/feedback inputs. Project settings and
+//! repository URLs are redacted and bounded before they reach a worker. `merge_run` payloads carry
+//! only the project repository context, task branch, default branch target (never `main`/`master`)
+//! and expected base/head commits.
+
+use atrium_contracts::common::Metadata;
+use atrium_contracts::domain::{
+    FailureReason as WireFailureReason, MergePolicy as WireMergePolicy, TaskKind as WireTaskKind,
+};
+use atrium_contracts::ids::{CommandId, LeaseId, ProjectId, RunId, Sha256Hash, TaskId};
+use atrium_contracts::validation::Validate;
+use atrium_contracts::worker::{
+    CommandEnvelope, CommandPayload, KnowledgeCitation, MergeRunPayload, ProjectRepoContext,
+    PromptCitationScope, PromptPayload, ReviewerTemplate, RunTaskFeedback, RunTaskLimits,
+    RunTaskPayload, RunTaskProject, RunTaskTask, WORKER_PROTOCOL_VERSION, WorktreeSpec,
+    is_protected_branch,
+};
+use atrium_core::prompt::{
+    AgentPromptInput, PromptCaps, RenderedPrompt, ReviewerPromptInput, render_agent_prompt,
+    render_reviewer_prompt,
+};
+use atrium_core::redaction::RedactionConfig;
+use serde_json::{Value, json};
+use sqlx::{Row, types::Json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::api::http::timestamp_from_datetime;
+use crate::error::{ApiError, ApiResult, ErrorCode};
+use crate::queue::{
+    ClaimedCommand, CommandKind as QueueCommandKind, QueueService, parse_failure_reason,
+};
+use crate::worker_api::http::internal_error;
+
+/// Maximum serialized redacted project settings embedded in a command payload.
+const MAX_EMBEDDED_SETTINGS_BYTES: usize = 32 * 1024;
+
+struct ProjectContext {
+    name: String,
+    default_branch: String,
+    repository_url: Option<String>,
+    verify_command: Option<String>,
+    review_policy: WireMergePolicy,
+    settings: Metadata,
+}
+
+struct ReviewFeedback {
+    previous_feedback: Option<String>,
+    feedback_signature: Option<String>,
+}
+
+fn parse_review_policy(raw: &str) -> ApiResult<WireMergePolicy> {
+    match raw {
+        "human_approval" => Ok(WireMergePolicy::HumanApproval),
+        "full_autonomy" => Ok(WireMergePolicy::FullAutonomy),
+        _ => Err(internal_error(
+            "stored project review policy is malformed",
+            &"review_policy",
+        )),
+    }
+}
+
+fn redact_optional_url(value: Option<String>) -> Option<String> {
+    let redactor = RedactionConfig::default();
+    value
+        .map(|url| redactor.redact_text(url.trim()))
+        .filter(|url| !url.is_empty())
+}
+
+fn bounded_settings(value: &Value) -> Metadata {
+    let redacted = RedactionConfig::default().redact_json_value(value);
+    if let Value::Object(map) = redacted {
+        let serialized = serde_json::to_vec(&Value::Object(map.clone())).unwrap_or_default();
+        if serialized.len() <= MAX_EMBEDDED_SETTINGS_BYTES {
+            return map;
+        }
+        let mut truncated = Metadata::new();
+        truncated.insert("truncated".to_owned(), Value::Bool(true));
+        truncated.insert("bytes".to_owned(), Value::from(serialized.len() as u64));
+        return truncated;
+    }
+    Metadata::new()
+}
+
+async fn load_project_context(state: &AppState, project_id: Uuid) -> ApiResult<ProjectContext> {
+    let row = sqlx::query(
+        "SELECT name, default_branch, repository_url, verify_command, review_policy, settings \
+         FROM projects WHERE id = $1",
+    )
+    .bind(project_id)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(|error| internal_error("worker project lookup failed", &error))?
+    .ok_or_else(|| internal_error("worker command project is missing", &"project"))?;
+    let name: String = row
+        .try_get("name")
+        .map_err(|_| ApiError::internal_error())?;
+    let default_branch: String = row
+        .try_get("default_branch")
+        .map_err(|_| ApiError::internal_error())?;
+    let repository_url: Option<String> = row
+        .try_get("repository_url")
+        .map_err(|_| ApiError::internal_error())?;
+    let verify_command: Option<String> = row
+        .try_get("verify_command")
+        .map_err(|_| ApiError::internal_error())?;
+    let review_policy_raw: String = row
+        .try_get("review_policy")
+        .map_err(|_| ApiError::internal_error())?;
+    let settings: Json<Value> = row
+        .try_get("settings")
+        .map_err(|_| ApiError::internal_error())?;
+    Ok(ProjectContext {
+        name,
+        default_branch,
+        repository_url: redact_optional_url(repository_url),
+        verify_command: verify_command
+            .map(|command| command.trim().to_owned())
+            .filter(|command| !command.is_empty()),
+        review_policy: parse_review_policy(&review_policy_raw)?,
+        settings: bounded_settings(&settings.0),
+    })
+}
+
+async fn load_latest_review_feedback(state: &AppState, task_id: Uuid) -> ApiResult<ReviewFeedback> {
+    let row = sqlx::query(
+        "SELECT feedback, feedback_signature FROM review_decisions \
+         WHERE task_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(|error| internal_error("worker feedback lookup failed", &error))?;
+    let Some(row) = row else {
+        return Ok(ReviewFeedback {
+            previous_feedback: None,
+            feedback_signature: None,
+        });
+    };
+    let feedback: Option<String> = row
+        .try_get("feedback")
+        .map_err(|_| ApiError::internal_error())?;
+    let signature: Option<String> = row
+        .try_get("feedback_signature")
+        .map_err(|_| ApiError::internal_error())?;
+    Ok(ReviewFeedback {
+        previous_feedback: feedback
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty()),
+        feedback_signature: signature.filter(|value| !value.trim().is_empty()),
+    })
+}
+
+async fn load_previous_failure_reason(
+    state: &AppState,
+    task_id: Uuid,
+    current_run_id: Uuid,
+) -> ApiResult<Option<WireFailureReason>> {
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT failure_reason FROM runs \
+         WHERE task_id = $1 AND id <> $2 AND failure_reason IS NOT NULL \
+         ORDER BY attempt_number DESC, id DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(current_run_id)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(|error| internal_error("worker previous run lookup failed", &error))?;
+    Ok(raw
+        .as_deref()
+        .and_then(parse_failure_reason)
+        .map(WireFailureReason::from))
+}
+
+fn rendered_prompt_payload(rendered: &RenderedPrompt) -> ApiResult<PromptPayload> {
+    let sha256 = Sha256Hash::parse(&rendered.sha256_prefixed())
+        .map_err(|_| internal_error("rendered prompt hash is invalid", &"sha256"))?;
+    let bytes = u64::try_from(rendered.bytes)
+        .map_err(|_| internal_error("rendered prompt size overflowed", &"bytes"))?;
+    Ok(PromptPayload {
+        text: rendered.text.clone(),
+        sha256,
+        bytes,
+    })
+}
+
+fn wire_task_kind(kind: atrium_core::TaskKind) -> WireTaskKind {
+    WireTaskKind::from(kind)
+}
+
+fn reviewer_template(rendered: &RenderedPrompt) -> ApiResult<ReviewerTemplate> {
+    let citations = rendered
+        .citations
+        .iter()
+        .map(|citation| KnowledgeCitation {
+            marker: citation.marker.clone(),
+            document_id: citation.document_id.clone(),
+            scope: match citation.scope {
+                atrium_core::prompt::KnowledgeScope::Role => PromptCitationScope::Role,
+                atrium_core::prompt::KnowledgeScope::Project => PromptCitationScope::Project,
+            },
+            title: citation.title.clone(),
+        })
+        .collect();
+    Ok(ReviewerTemplate {
+        prompt: rendered_prompt_payload(rendered)?,
+        citations,
+        truncated: rendered.truncated,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+async fn build_run_task_payload(
+    state: &AppState,
+    service: &QueueService,
+    claimed: &ClaimedCommand,
+    project: ProjectContext,
+    run: &crate::queue::RunRecord,
+    now: OffsetDateTime,
+) -> ApiResult<RunTaskPayload> {
+    let command = &claimed.command;
+    let task = service
+        .get_task(command.task_id)
+        .await
+        .map_err(|error| internal_error("worker task lookup failed", &error))?
+        .ok_or_else(|| internal_error("worker command task is missing", &"task"))?;
+    let feedback = load_latest_review_feedback(state, task.id).await?;
+    let previous_failure = load_previous_failure_reason(state, task.id, run.id).await?;
+    let task_branch = task
+        .branch_name
+        .clone()
+        .filter(|branch| !branch.trim().is_empty())
+        .unwrap_or_else(|| format!("atrium/task-{}", task.id));
+    let acceptance_criteria = task.acceptance_criteria.clone().unwrap_or_default();
+    let previous_feedback = feedback.previous_feedback.clone();
+    let reviewer_head_commit = run.head_commit.clone();
+    let reviewer_base_commit = run.base_commit.clone();
+
+    let agent_input = AgentPromptInput {
+        project_name: project.name.clone(),
+        role_key: task.role_key.clone(),
+        default_branch: project.default_branch.clone(),
+        verify_command: project.verify_command.clone(),
+        task_title: task.title.clone(),
+        task_description: task.description.clone(),
+        acceptance_criteria: acceptance_criteria.clone(),
+        task_kind: task.kind,
+        priority: Some(task.priority),
+        attempt: run.attempt_number.max(1),
+        retry_guidance: task.retry_guidance.clone(),
+        previous_feedback: previous_feedback.clone(),
+        failure_reason: previous_failure.map(Into::into),
+        knowledge: Vec::new(),
+        evidence: Vec::new(),
+        visual_context: Vec::new(),
+    };
+    let caps = PromptCaps::default();
+    let rendered_agent = render_agent_prompt(&agent_input, &caps);
+
+    let reviewer_input = ReviewerPromptInput {
+        project_name: project.name.clone(),
+        reviewer_role_key: Some("reviewer".to_owned()),
+        default_branch: project.default_branch.clone(),
+        task_title: task.title.clone(),
+        task_description: task.description.clone(),
+        acceptance_criteria,
+        task_kind: task.kind,
+        attempt: run.attempt_number.max(1),
+        branch_name: Some(task_branch.clone()),
+        head_commit: reviewer_head_commit,
+        base_commit: reviewer_base_commit,
+        run_summary: None,
+        knowledge: Vec::new(),
+        evidence: Vec::new(),
+        visual_context: Vec::new(),
+    };
+    let rendered_reviewer = render_reviewer_prompt(&reviewer_input, &caps);
+
+    let worktree = WorktreeSpec {
+        worktree_key: format!(
+            "{}/task-{}/run-{}",
+            command.project_id, command.task_id, run.id
+        ),
+        branch: task_branch,
+        base_ref: project.default_branch.clone(),
+    };
+    let feedback_signature = feedback
+        .feedback_signature
+        .or_else(|| task.last_feedback_signature.clone());
+    let payload = RunTaskPayload {
+        task: RunTaskTask {
+            title: task.title.clone(),
+            description: task.description.clone(),
+            kind: wire_task_kind(task.kind),
+            priority: task.priority,
+            role_key: task.role_key.clone(),
+            acceptance_criteria: task.acceptance_criteria.clone(),
+            retry_guidance: task.retry_guidance.clone(),
+            run_attempt: run.attempt_number.max(1),
+            attempts_used: task.attempts_used,
+            max_attempts: task.max_attempts,
+        },
+        project: RunTaskProject {
+            name: project.name,
+            default_branch: project.default_branch,
+            repository_url: project.repository_url,
+            verify_command: project.verify_command,
+            review_policy: project.review_policy,
+            settings: project.settings,
+        },
+        worktree,
+        agent_prompt: rendered_prompt_payload(&rendered_agent)?,
+        reviewer_template: reviewer_template(&rendered_reviewer)?,
+        feedback: RunTaskFeedback {
+            previous_feedback,
+            failure_reason: previous_failure,
+            feedback_signature,
+            same_signature_streak: task.same_signature_streak,
+            needs_attention_reason: task.needs_attention_reason.clone(),
+        },
+        limits: RunTaskLimits::default(),
+    };
+    // Keep the timestamp parameter in the signature for future server-side timing fields.
+    let _ = now;
+    Ok(payload)
+}
+
+fn build_merge_run_payload(
+    service_task: Option<crate::queue::TaskRecord>,
+    project: ProjectContext,
+    run: &crate::queue::RunRecord,
+    now: OffsetDateTime,
+) -> ApiResult<MergeRunPayload> {
+    let _ = (service_task.as_ref(), now);
+    let task_branch = run
+        .branch_name
+        .clone()
+        .or_else(|| service_task.and_then(|task| task.branch_name))
+        .filter(|branch| !branch.trim().is_empty())
+        .unwrap_or_else(|| format!("atrium/task-{}", run.task_id));
+    if is_protected_branch(&project.default_branch) {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "Merge target branch is protected and cannot be merged automatically.",
+        ));
+    }
+    if task_branch == project.default_branch {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "Task branch must differ from the project default branch.",
+        ));
+    }
+    Ok(MergeRunPayload {
+        project: ProjectRepoContext {
+            project_name: project.name,
+            default_branch: project.default_branch.clone(),
+            repository_url: project.repository_url,
+        },
+        task_branch,
+        target_branch: project.default_branch,
+        expected_base_commit: run.base_commit.clone(),
+        expected_head_commit: run.head_commit.clone(),
+        run_attempt: run.attempt_number,
+    })
+}
+
+/// Builds the wire command envelope for a claimed queue command and validates it.
+///
+/// # Errors
+///
+/// Returns a typed API error when referenced project/task/run rows are missing or the generated
+/// envelope fails contract validation.
+pub(crate) async fn build_command_envelope(
+    state: &AppState,
+    service: &QueueService,
+    claimed: &ClaimedCommand,
+    now: OffsetDateTime,
+) -> ApiResult<CommandEnvelope> {
+    let command = &claimed.command;
+    let project = load_project_context(state, command.project_id).await?;
+    let run = if let Some(run) = &claimed.run {
+        run.clone()
+    } else {
+        let run_id = command
+            .run_id
+            .ok_or_else(|| internal_error("worker command is missing a run", &"run_id"))?;
+        service
+            .get_run(run_id)
+            .await
+            .map_err(|error| internal_error("worker run lookup failed", &error))?
+            .ok_or_else(|| internal_error("worker command run is missing", &"run"))?
+    };
+    let (kind, payload) = match command.kind {
+        QueueCommandKind::RunTask => {
+            let payload =
+                build_run_task_payload(state, service, claimed, project, &run, now).await?;
+            (
+                atrium_contracts::worker::CommandKind::RunTask,
+                CommandPayload::RunTask(payload),
+            )
+        }
+        QueueCommandKind::MergeRun => {
+            let task = service
+                .get_task(command.task_id)
+                .await
+                .map_err(|error| internal_error("worker merge task lookup failed", &error))?;
+            let payload = build_merge_run_payload(task, project, &run, now)?;
+            (
+                atrium_contracts::worker::CommandKind::MergeRun,
+                CommandPayload::MergeRun(payload),
+            )
+        }
+    };
+    let issued_at = timestamp_from_datetime(command.claimed_at.unwrap_or(now))?;
+    let expires_at = timestamp_from_datetime(claimed.lease_expires_at)?;
+    let envelope = CommandEnvelope {
+        protocol_version: WORKER_PROTOCOL_VERSION,
+        command_id: CommandId::from_uuid(command.id),
+        idempotency_key: command.idempotency_key.clone(),
+        attempt: claimed.attempt.max(1),
+        kind,
+        lease_id: LeaseId::from_uuid(claimed.lease_id),
+        lease_token: claimed.lease_token.clone(),
+        project_id: ProjectId::from_uuid(command.project_id),
+        task_id: Some(TaskId::from_uuid(command.task_id)),
+        run_id: command.run_id.or(Some(run.id)).map(RunId::from_uuid),
+        issued_at,
+        expires_at,
+        payload,
+    };
+    if let Err(issues) = envelope.validate() {
+        return Err(internal_error(
+            "generated worker command envelope failed validation",
+            &json!({ "issue_count": issues.len() }),
+        ));
+    }
+    Ok(envelope)
+}
+
+/// Builds the shared `worker.registered`/`worker.status_changed`/`worker.stale_build` payload.
+#[must_use]
+pub(crate) fn worker_event_payload(
+    worker_id: Uuid,
+    name: &str,
+    version: &str,
+    build_commit: &str,
+    status: &str,
+    stale_build: Option<bool>,
+) -> Value {
+    let mut payload = json!({
+        "worker_id": worker_id,
+        "name": name,
+        "version": version,
+        "build_commit": build_commit,
+        "status": status,
+    });
+    if let Some(stale_build) = stale_build
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("stale_build".to_owned(), Value::Bool(stale_build));
+    }
+    payload
+}
+
+/// Returns true when `build_commit` is stale relative to the configured expected commit.
+///
+/// A missing/empty/`unknown` build commit is treated as stale whenever an expected commit is
+/// configured. Short/full commit comparisons accept case-insensitive 7+ hex prefix matches.
+#[must_use]
+pub(crate) fn build_is_stale(build_commit: &str, expected_commit: Option<&str>) -> bool {
+    let Some(expected) = expected_commit
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    let actual = build_commit.trim();
+    if actual.is_empty() || actual.eq_ignore_ascii_case("unknown") {
+        return true;
+    }
+    let actual = actual.to_ascii_lowercase();
+    let expected = expected.to_ascii_lowercase();
+    if actual == expected {
+        return false;
+    }
+    if actual.len() >= 7 && expected.starts_with(&actual) {
+        return false;
+    }
+    if expected.len() >= 7 && actual.starts_with(&expected) {
+        return false;
+    }
+    true
+}

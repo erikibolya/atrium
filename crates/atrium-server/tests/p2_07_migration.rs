@@ -102,11 +102,12 @@ async fn artifacts_migration_applies_cleanly_with_constraints_and_indexes() {
     .fetch_all(pool)
     .await
     .expect("migrations");
-    assert_eq!(applied.len(), 3);
+    let embedded = migrations::embedded_versions();
+    assert_eq!(applied.len(), embedded.len());
+    assert!(embedded.starts_with(&[1, 2, 3]));
     assert_eq!(applied[2].0, 3);
     assert!(applied[2].1);
     assert_eq!(applied[2].2, "artifacts");
-    assert_eq!(migrations::embedded_versions(), vec![1, 2, 3]);
 
     db.run_migrations().await.expect("idempotent rerun");
     let applied_again: Vec<(i64, bool, String)> = sqlx::query_as(

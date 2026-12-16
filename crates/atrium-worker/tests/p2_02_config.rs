@@ -1,0 +1,436 @@
+//! P2-02 worker configuration/token-file validation tests (cross-platform plus Unix mode checks).
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use atrium_worker::config::{
+    CAPACITY_ENV, ConfigError, DATA_DIR_ENV, HEARTBEAT_INTERVAL_ENV, LEASE_TTL_ENV, LOG_FILTER_ENV,
+    OPENCODE_BIN_ENV, OPENCODE_CONFIG_DIR_ENV, POLL_INTERVAL_ENV, REPO_ROOT_ENV, RUNTIME_ENV,
+    SERVER_URL_ENV, TMP_ROOT_ENV, TOKEN_FILE_ENV, TOOLCHAIN_PATH_ENV, WORKER_KEY_FILE_NAME,
+    WORKER_NAME_ENV, WORKTREE_ROOT_ENV, WorkerConfig, WorkerRuntimeKind, build_commit,
+    token_mode_is_secure, validate_token_mode, worker_version,
+};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+const TEST_TOKEN: &str = "atr_agt_TEST_p202_config_token_0001";
+
+struct TempFixture {
+    root: PathBuf,
+    token_file: PathBuf,
+    data_dir: PathBuf,
+    repo_root: PathBuf,
+    worktree_root: PathBuf,
+    tmp_root: PathBuf,
+    toolchain_dir: PathBuf,
+}
+
+impl TempFixture {
+    fn new(label: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "atrium-p202-config-{label}-{}-{id}-{nanos}",
+            std::process::id()
+        ));
+        let toolchain_dir = root.join("toolchain");
+        let data_dir = root.join("data");
+        let repo_root = root.join("repos");
+        let worktree_root = root.join("worktrees");
+        let tmp_root = root.join("tmp");
+        for dir in [
+            &toolchain_dir,
+            &data_dir,
+            &repo_root,
+            &worktree_root,
+            &tmp_root,
+        ] {
+            fs::create_dir_all(dir).expect("create temp dir");
+        }
+        let token_file = root.join("worker.token");
+        fs::write(&token_file, format!("{TEST_TOKEN}\n")).expect("write token");
+        set_private_mode(&token_file);
+        let root = fs::canonicalize(&root).expect("canonical root");
+        Self {
+            root,
+            token_file,
+            data_dir,
+            repo_root,
+            worktree_root,
+            tmp_root,
+            toolchain_dir,
+        }
+    }
+
+    fn base_env(&self, server_url: &str) -> HashMap<String, String> {
+        HashMap::from([
+            (SERVER_URL_ENV.to_owned(), server_url.to_owned()),
+            (WORKER_NAME_ENV.to_owned(), "wsl-worker-test".to_owned()),
+            (
+                TOKEN_FILE_ENV.to_owned(),
+                self.token_file.to_string_lossy().into_owned(),
+            ),
+            (
+                DATA_DIR_ENV.to_owned(),
+                self.data_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                REPO_ROOT_ENV.to_owned(),
+                self.repo_root.to_string_lossy().into_owned(),
+            ),
+            (
+                WORKTREE_ROOT_ENV.to_owned(),
+                self.worktree_root.to_string_lossy().into_owned(),
+            ),
+            (
+                TMP_ROOT_ENV.to_owned(),
+                self.tmp_root.to_string_lossy().into_owned(),
+            ),
+            (
+                TOOLCHAIN_PATH_ENV.to_owned(),
+                self.toolchain_dir.to_string_lossy().into_owned(),
+            ),
+            (OPENCODE_BIN_ENV.to_owned(), "missing-opencode".to_owned()),
+            (
+                OPENCODE_CONFIG_DIR_ENV.to_owned(),
+                self.root
+                    .join("opencode-config")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            (RUNTIME_ENV.to_owned(), "fake".to_owned()),
+            (CAPACITY_ENV.to_owned(), "3".to_owned()),
+            (POLL_INTERVAL_ENV.to_owned(), "123".to_owned()),
+            (HEARTBEAT_INTERVAL_ENV.to_owned(), "456".to_owned()),
+            (LEASE_TTL_ENV.to_owned(), "789".to_owned()),
+            (LOG_FILTER_ENV.to_owned(), "atrium_worker=debug".to_owned()),
+        ])
+    }
+}
+
+impl Drop for TempFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(unix)]
+fn set_private_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_private_mode(_path: &Path) {}
+
+fn load(env: &HashMap<String, String>) -> Result<WorkerConfig, ConfigError> {
+    WorkerConfig::from_lookup(|name| env.get(name).cloned())
+}
+
+fn load_err(env: &HashMap<String, String>) -> ConfigError {
+    match load(env) {
+        Ok(_) => panic!("expected configuration error"),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn config_loads_documented_env_keys_and_persists_stable_worker_key() {
+    let fixture = TempFixture::new("load");
+    let env = fixture.base_env("http://127.0.0.1:8080/");
+    let config = load(&env).expect("valid config");
+    assert_eq!(config.server_url(), "http://127.0.0.1:8080");
+    assert_eq!(config.worker_name(), "wsl-worker-test");
+    assert_eq!(config.token().expose_secret(), TEST_TOKEN);
+    assert_eq!(config.data_dir(), fixture.data_dir.as_path());
+    assert_eq!(config.repo_root(), fixture.repo_root.as_path());
+    assert_eq!(config.worktree_root(), fixture.worktree_root.as_path());
+    assert_eq!(config.tmp_root(), fixture.tmp_root.as_path());
+    assert_eq!(
+        config.toolchain_path(),
+        std::slice::from_ref(&fixture.toolchain_dir)
+    );
+    assert_eq!(config.opencode_bin(), Path::new("missing-opencode"));
+    assert_eq!(
+        config.opencode_config_dir(),
+        Some(fixture.root.join("opencode-config").as_path())
+    );
+    assert_eq!(config.runtime(), WorkerRuntimeKind::Fake);
+    assert_eq!(config.capacity(), 3);
+    assert_eq!(
+        config.poll_interval(),
+        std::time::Duration::from_millis(123)
+    );
+    assert_eq!(
+        config.heartbeat_interval(),
+        std::time::Duration::from_millis(456)
+    );
+    assert_eq!(config.lease_ttl(), std::time::Duration::from_millis(789));
+    assert_eq!(config.log_filter(), "atrium_worker=debug");
+    let debug = format!("{config:?}");
+    assert!(!debug.contains(TEST_TOKEN));
+    assert!(debug.contains("[REDACTED]"));
+    assert_eq!(format!("{}", config.token()), "[REDACTED]");
+
+    let first_key = config.load_or_create_worker_key().expect("worker key");
+    assert!(first_key.starts_with("wk_"));
+    assert!(first_key.len() <= 128);
+    let key_path = fixture.data_dir.join(WORKER_KEY_FILE_NAME);
+    assert!(key_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&key_path)
+            .expect("key metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode & 0o077, 0);
+    }
+    let second = load(&env)
+        .expect("reload")
+        .load_or_create_worker_key()
+        .expect("stable key");
+    assert_eq!(first_key, second);
+    assert_eq!(
+        fs::read_to_string(&key_path).expect("key file").trim(),
+        first_key
+    );
+
+    // Defaults for roots under data dir and runtime/interval defaults.
+    let mut minimal = HashMap::new();
+    minimal.insert(
+        TOKEN_FILE_ENV.to_owned(),
+        fixture.token_file.to_string_lossy().into_owned(),
+    );
+    minimal.insert(
+        DATA_DIR_ENV.to_owned(),
+        fixture.data_dir.to_string_lossy().into_owned(),
+    );
+    minimal.insert(
+        TOOLCHAIN_PATH_ENV.to_owned(),
+        fixture.toolchain_dir.to_string_lossy().into_owned(),
+    );
+    let defaults = load(&minimal).expect("minimal config defaults");
+    assert_eq!(defaults.server_url(), "http://127.0.0.1:8080");
+    assert_eq!(defaults.worker_name(), "atrium-worker");
+    assert_eq!(defaults.repo_root(), fixture.data_dir.join("repos"));
+    assert_eq!(defaults.worktree_root(), fixture.data_dir.join("worktrees"));
+    assert_eq!(defaults.tmp_root(), fixture.data_dir.join("tmp"));
+    assert_eq!(defaults.runtime(), WorkerRuntimeKind::Opencode);
+    assert_eq!(defaults.capacity(), 1);
+    assert_eq!(
+        defaults.detected_opencode_version(),
+        "unknown",
+        "missing OpenCode binary reports unknown instead of a fabricated version"
+    );
+}
+
+#[test]
+fn config_validation_rejects_missing_and_invalid_values_without_echoing_inputs() {
+    let fixture = TempFixture::new("invalid");
+    let env = fixture.base_env("http://127.0.0.1:8080");
+
+    let mut no_token = env.clone();
+    no_token.remove(TOKEN_FILE_ENV);
+    assert_eq!(load_err(&no_token), ConfigError::Missing(TOKEN_FILE_ENV));
+
+    let mut no_data = env.clone();
+    no_data.remove(DATA_DIR_ENV);
+    assert_eq!(load_err(&no_data), ConfigError::Missing(DATA_DIR_ENV));
+
+    for url in [
+        "https://127.0.0.1:8080",
+        "http://user:TEST_secret@127.0.0.1:8080",
+        "http://127.0.0.1:8080?token=TEST_secret",
+        "not-a-url-TEST_secret",
+    ] {
+        let mut bad = env.clone();
+        bad.insert(SERVER_URL_ENV.to_owned(), url.to_owned());
+        let error = load(&bad).expect_err("invalid server URL");
+        assert!(!error.to_string().contains("TEST_secret"));
+    }
+
+    let mut scheme = env.clone();
+    scheme.insert(
+        SERVER_URL_ENV.to_owned(),
+        "https://127.0.0.1:8080".to_owned(),
+    );
+    assert_eq!(load_err(&scheme), ConfigError::UnsupportedServerScheme);
+
+    let mut relative = env.clone();
+    relative.insert(DATA_DIR_ENV.to_owned(), "relative/data".to_owned());
+    assert_eq!(load_err(&relative), ConfigError::InvalidPath(DATA_DIR_ENV));
+
+    let mut runtime = env.clone();
+    runtime.insert(RUNTIME_ENV.to_owned(), "bogus".to_owned());
+    assert_eq!(load_err(&runtime), ConfigError::InvalidRuntime);
+
+    for value in ["0", "1025", "not-a-number"] {
+        let mut capacity = env.clone();
+        capacity.insert(CAPACITY_ENV.to_owned(), value.to_owned());
+        assert_eq!(
+            load_err(&capacity),
+            ConfigError::InvalidNumber(CAPACITY_ENV)
+        );
+    }
+    let mut poll = env.clone();
+    poll.insert(POLL_INTERVAL_ENV.to_owned(), "0".to_owned());
+    assert_eq!(
+        load_err(&poll),
+        ConfigError::InvalidNumber(POLL_INTERVAL_ENV)
+    );
+
+    let mut empty_toolchain = env.clone();
+    empty_toolchain.insert(TOOLCHAIN_PATH_ENV.to_owned(), "bad\0path".to_owned());
+    assert_eq!(
+        load_err(&empty_toolchain),
+        ConfigError::InvalidPath(TOOLCHAIN_PATH_ENV)
+    );
+
+    let missing_token = fixture.root.join("missing.token");
+    let mut missing = env.clone();
+    missing.insert(
+        TOKEN_FILE_ENV.to_owned(),
+        missing_token.to_string_lossy().into_owned(),
+    );
+    assert_eq!(load_err(&missing), ConfigError::TokenFileUnreadable);
+}
+
+#[test]
+fn token_file_permissions_and_format_are_enforced_without_leaking_secrets() {
+    assert!(token_mode_is_secure(0o600));
+    assert!(token_mode_is_secure(0o400));
+    assert!(!token_mode_is_secure(0o640));
+    assert!(!token_mode_is_secure(0o644));
+    assert!(!token_mode_is_secure(0o660));
+    assert!(!token_mode_is_secure(0o604));
+    assert_eq!(validate_token_mode(0o600), Ok(()));
+    assert_eq!(validate_token_mode(0o400), Ok(()));
+    assert_eq!(
+        validate_token_mode(0o644),
+        Err(ConfigError::InsecureTokenPermissions)
+    );
+
+    let fixture = TempFixture::new("token");
+    let env = fixture.base_env("http://127.0.0.1:8080");
+
+    fs::write(&fixture.token_file, "  \n").expect("empty token");
+    set_private_mode(&fixture.token_file);
+    assert_eq!(load_err(&env), ConfigError::TokenFileEmpty);
+
+    fs::write(&fixture.token_file, "atr_pat_TEST_wrong_prefix_0001\n").expect("wrong prefix");
+    set_private_mode(&fixture.token_file);
+    assert_eq!(load_err(&env), ConfigError::InvalidTokenFormat);
+
+    fs::write(&fixture.token_file, format!("{TEST_TOKEN}\nsecond-line\n"))
+        .expect("multiline token");
+    set_private_mode(&fixture.token_file);
+    assert_eq!(load_err(&env), ConfigError::InvalidTokenFormat);
+
+    fs::write(&fixture.token_file, format!("{TEST_TOKEN}\n")).expect("valid token");
+    set_private_mode(&fixture.token_file);
+    assert!(load(&env).is_ok());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&fixture.token_file, fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let error = load(&env).expect_err("group/world readable token rejected");
+        assert_eq!(error, ConfigError::InsecureTokenPermissions);
+        let debug = format!("{error:?}");
+        let display = error.to_string();
+        assert!(!debug.contains(TEST_TOKEN));
+        assert!(!display.contains(TEST_TOKEN));
+        fs::set_permissions(&fixture.token_file, fs::Permissions::from_mode(0o400))
+            .expect("chmod 400");
+        assert!(load(&env).is_ok());
+
+        let link = fixture.root.join("worker-link.token");
+        std::os::unix::fs::symlink(&fixture.token_file, &link).expect("symlink");
+        let mut symlink_env = env.clone();
+        symlink_env.insert(
+            TOKEN_FILE_ENV.to_owned(),
+            link.to_string_lossy().into_owned(),
+        );
+        assert_eq!(load_err(&symlink_env), ConfigError::TokenFileSymlink);
+    }
+
+    let dir = fixture.root.join("token-dir");
+    fs::create_dir_all(&dir).expect("token dir");
+    let mut dir_env = env.clone();
+    dir_env.insert(
+        TOKEN_FILE_ENV.to_owned(),
+        dir.to_string_lossy().into_owned(),
+    );
+    assert_eq!(load_err(&dir_env), ConfigError::TokenFileNotRegular);
+}
+
+#[test]
+fn build_commit_reports_unknown_when_compile_time_metadata_is_absent() {
+    let commit = build_commit();
+    assert_ne!(commit, "");
+    assert_ne!(worker_version(), "");
+    let expected_compile_time = option_env!("ATRIUM_BUILD_COMMIT")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match expected_compile_time {
+        Some(commit) => assert_eq!(build_commit(), commit),
+        None => assert_eq!(build_commit(), "unknown"),
+    }
+}
+
+#[test]
+fn worker_binary_help_version_and_check_config_exit_codes() {
+    let binary = env!("CARGO_BIN_EXE_atrium-worker");
+    let help = Command::new(binary).arg("--help").output().expect("help");
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("atrium-worker"));
+    assert!(help_text.contains("ATRIUM_WORKER_TOKEN_FILE"));
+
+    let version = Command::new(binary)
+        .arg("--version")
+        .output()
+        .expect("version");
+    assert!(version.status.success());
+    let version_text = String::from_utf8_lossy(&version.stdout);
+    assert!(version_text.contains(worker_version()));
+    assert!(version_text.contains(&build_commit()));
+
+    let fixture = TempFixture::new("binary");
+    let missing_env = Command::new(binary)
+        .arg("--check-config")
+        .env_clear()
+        .output()
+        .expect("missing config");
+    assert_eq!(missing_env.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&missing_env.stderr);
+    assert!(stderr.contains("configuration error"));
+    assert!(!stderr.contains(TEST_TOKEN));
+
+    let mut command = Command::new(binary);
+    command.arg("--check-config");
+    for (key, value) in fixture.base_env("http://127.0.0.1:8080") {
+        command.env(key, value);
+    }
+    let checked = command.output().expect("check-config");
+    assert!(
+        checked.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&checked.stdout);
+    assert!(stdout.contains("configuration ok"));
+    assert!(!stdout.contains(TEST_TOKEN));
+    assert!(!String::from_utf8_lossy(&checked.stderr).contains(TEST_TOKEN));
+
+    let unknown = Command::new(binary).arg("--bogus").output().expect("bogus");
+    assert_eq!(unknown.status.code(), Some(2));
+}

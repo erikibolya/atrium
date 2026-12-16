@@ -20,6 +20,8 @@ pub const LOG_FILTER_ENV: &str = "RUST_LOG";
 pub const PUBLIC_URL_ENV: &str = "ATRIUM_PUBLIC_URL";
 /// Environment variable that explicitly permits insecure cookies for local development.
 pub const DEV_INSECURE_COOKIES_ENV: &str = "ATRIUM_DEV_INSECURE_COOKIES";
+/// Environment variable holding the expected worker build commit for stale-build reporting.
+pub const EXPECTED_COMMIT_ENV: &str = "ATRIUM_EXPECTED_COMMIT";
 
 /// Default bind address: loopback only unless configured otherwise.
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
@@ -37,6 +39,7 @@ pub struct ServerConfig {
     log_filter: String,
     public_url: Option<Url>,
     dev_insecure_cookies: bool,
+    expected_commit: Option<String>,
 }
 
 impl ServerConfig {
@@ -83,6 +86,8 @@ impl ServerConfig {
             Some(value) => parse_bool(DEV_INSECURE_COOKIES_ENV, &value)?,
             None => false,
         };
+        let expected_commit =
+            lookup_value(&lookup, EXPECTED_COMMIT_ENV).filter(|value| !value.is_empty());
 
         Ok(Self {
             database_url,
@@ -90,6 +95,7 @@ impl ServerConfig {
             log_filter,
             public_url,
             dev_insecure_cookies,
+            expected_commit,
         })
     }
 
@@ -131,6 +137,12 @@ impl ServerConfig {
         !self.dev_insecure_cookies
     }
 
+    /// Expected worker build commit used for stale-build reporting, when configured.
+    #[must_use]
+    pub fn expected_commit(&self) -> Option<&str> {
+        self.expected_commit.as_deref()
+    }
+
     /// Returns the database URL with any password redacted.
     #[must_use]
     pub fn redacted_database_url(&self) -> String {
@@ -147,6 +159,7 @@ impl fmt::Debug for ServerConfig {
             .field("log_filter", &self.log_filter)
             .field("public_url", &self.public_url)
             .field("dev_insecure_cookies", &self.dev_insecure_cookies)
+            .field("expected_commit", &self.expected_commit)
             .finish()
     }
 }

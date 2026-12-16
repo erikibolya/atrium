@@ -247,6 +247,8 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "created_by",
             "created_at",
             "updated_at",
+            // Added additively by forward migration 0004_worker_protocol.sql (P2-02).
+            "worker_id",
         ]),
     );
     tables.insert(
@@ -312,6 +314,8 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "registered_at",
             "updated_at",
             "revoked_at",
+            // Added additively by forward migration 0004_worker_protocol.sql (P2-02).
+            "stale_build",
         ]),
     );
     tables.insert(

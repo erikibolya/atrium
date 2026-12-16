@@ -1,0 +1,1674 @@
+//! Async worker runtime shell (P2-02): registration, heartbeat, claim loop, lease renewal, event
+//! batching, idempotent result submission, cancellation and graceful shutdown.
+//!
+//! The runtime is transport/execution agnostic through the [`CommandHandler`] trait: P2-06 plugs
+//! the real `run_task`/`merge_run` executor into [`WorkerRuntime::new`], while tests use scripted
+//! handlers. The default binary uses [`UnavailableExecutorHandler`] until P2-06 registers the
+//! executor; it reports an infrastructure failure instead of pretending work was done.
+//!
+//! # Cancellation and lease loss
+//!
+//! Every active command has a [`Cancellation`] token shared with its handler, lease-renewal task
+//! and event batcher. Lease loss (`409 lease_lost`), a server cancellation request, heartbeat token
+//! revocation/auth failure, protocol mismatch, heartbeat `revoked: true`, and graceful shutdown
+//! (SIGTERM/ctrl-c) all cancel the handler. Cancelled-by-runtime commands submit no result (the
+//! server reconciles the lease as infrastructure failure); normal handler completions flush their
+//! event batch and submit a retryable idempotent result.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fmt::Write as _;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use atrium_contracts::common::TokenUsage;
+use atrium_contracts::domain::ProtocolFailureClass;
+use atrium_contracts::ids::{CommandId, LeaseId, WorkerId};
+use atrium_contracts::time::Timestamp;
+use atrium_contracts::validation::Validate;
+use atrium_contracts::worker::{
+    ActiveLease, ClaimRequest, CommandEnvelope, CommandError, CommandKind, CommandResultPayload,
+    CommandResultRequest, CommandResultStatus, GitCapability, HeartbeatRequest, LeaseExtendRequest,
+    OpencodeCapability, RegisterRequest, RegisterResponse, SandboxMode, ToolchainInfo,
+    ToolchainPathClass, WORKER_PROTOCOL_VERSION, WorkerCapabilities, WorkerDesiredState,
+    WorkerEventBatchRequest, WorkerLoad, WorkerRunEvent, WorkerRunEventType, WorkerRuntimeStatus,
+};
+use atrium_core::redaction::RedactionConfig;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tracing::{debug, info, warn};
+
+use crate::client::WorkerClient;
+use crate::config::{ConfigError, WorkerConfig, build_commit, worker_version};
+use crate::exec::{CancelToken, CommandRunner, ExecPolicy};
+use crate::opencode::OpenCodeConfig;
+use crate::protocol::timestamp_now;
+use crate::worktree::{WorktreeConfig, WorktreeService};
+
+const EVENT_BATCH_SIZE: usize = 25;
+const EVENT_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_EVENT_RETRIES: usize = 5;
+const MAX_RESULT_RETRIES: usize = 5;
+const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+fn millis_u64(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Reason a command or the runtime was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandCancelReason {
+    /// Lease expired/was reassigned or lease renewal failed with `409 lease_lost`.
+    LeaseLost,
+    /// Server heartbeat requested cancellation of this command.
+    ServerRequested,
+    /// Worker token/worker registration was revoked or rejected.
+    Revocation,
+    /// Protocol version mismatch / fatal protocol error.
+    ProtocolUnsupported,
+    /// Graceful shutdown (SIGTERM/ctrl-c) or caller shutdown.
+    Shutdown,
+}
+
+/// Cooperative cancellation token with async waiting and an exec-compatible [`CancelToken`].
+#[derive(Clone)]
+pub struct Cancellation {
+    token: CancelToken,
+    sender: Arc<watch::Sender<bool>>,
+    reason: Arc<StdMutex<Option<CommandCancelReason>>>,
+}
+
+impl Default for Cancellation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Cancellation {
+    /// Creates a fresh, not-yet-cancelled token.
+    #[must_use]
+    pub fn new() -> Self {
+        let (sender, _receiver) = watch::channel(false);
+        Self {
+            token: CancelToken::new(),
+            sender: Arc::new(sender),
+            reason: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    /// Requests cancellation; idempotent. The first reason is preserved.
+    pub fn cancel(&self, reason: CommandCancelReason) {
+        if let Ok(mut slot) = self.reason.lock()
+            && slot.is_none()
+        {
+            *slot = Some(reason);
+        }
+        self.token.cancel();
+        let _ = self.sender.send_replace(true);
+    }
+
+    /// Returns true once cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    /// Returns the first cancellation reason, when cancelled.
+    #[must_use]
+    pub fn reason(&self) -> Option<CommandCancelReason> {
+        self.reason.lock().ok().and_then(|slot| *slot)
+    }
+
+    /// Waits until cancellation is requested.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut receiver = self.sender.subscribe();
+        while receiver.changed().await.is_ok() {
+            if *receiver.borrow() {
+                return;
+            }
+        }
+    }
+
+    /// Returns an execution-runner compatible cancellation token.
+    #[must_use]
+    pub fn exec_token(&self) -> CancelToken {
+        self.token.clone()
+    }
+}
+
+/// Shared services context available to command handlers (worktree/runner/OpenCode config).
+#[derive(Clone)]
+pub struct WorkerServices {
+    config: Arc<WorkerConfig>,
+    runner: CommandRunner,
+    worktree: WorktreeService,
+    opencode_config: OpenCodeConfig,
+}
+
+impl fmt::Debug for WorkerServices {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WorkerServices")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkerServices {
+    /// Builds contained runner/worktree/OpenCode service configuration from worker config.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Config`] when directories cannot be prepared or the execution policy
+    /// is invalid (for example no existing allowlisted toolchain directory).
+    pub fn build(config: Arc<WorkerConfig>) -> Result<Self, RuntimeError> {
+        config
+            .ensure_directories()
+            .map_err(|error| RuntimeError::Config(error.to_string()))?;
+        let allowed_roots = vec![
+            config.repo_root().to_path_buf(),
+            config.worktree_root().to_path_buf(),
+            config.tmp_root().to_path_buf(),
+        ];
+        let path_dirs: Vec<_> = config
+            .toolchain_path()
+            .iter()
+            .filter(|path| path.is_dir())
+            .cloned()
+            .collect();
+        if path_dirs.is_empty() {
+            return Err(RuntimeError::Config(
+                "no ATRIUM_WORKER_TOOLCHAIN_PATH directory exists".to_owned(),
+            ));
+        }
+        let policy = ExecPolicy::builder()
+            .allowed_roots(allowed_roots)
+            .path_dirs(path_dirs)
+            .run_root(config.tmp_root().to_path_buf())
+            .known_secret(config.token().expose_secret().to_owned())
+            .build()
+            .map_err(|error| {
+                RuntimeError::Config(format!("invalid execution policy: {}", safe_error(&error)))
+            })?;
+        let runner = CommandRunner::with_direct_sandbox(policy);
+        let worktree_config = WorktreeConfig::new(config.worktree_root(), config.repo_root());
+        let worktree = WorktreeService::new(worktree_config, runner.clone()).map_err(|error| {
+            RuntimeError::Config(format!(
+                "invalid worktree service config: {}",
+                safe_error(&error)
+            ))
+        })?;
+        let mut opencode_config = OpenCodeConfig::new(crate::opencode::DEFAULT_BASE_URL);
+        if let Some(process) = opencode_config.process.as_mut() {
+            process.program = config.opencode_bin().to_string_lossy().into_owned();
+        }
+        Ok(Self {
+            config,
+            runner,
+            worktree,
+            opencode_config,
+        })
+    }
+
+    /// Worker configuration.
+    #[must_use]
+    pub fn config(&self) -> &Arc<WorkerConfig> {
+        &self.config
+    }
+
+    /// Bounded command runner for git/verify/OpenCode process execution.
+    #[must_use]
+    pub const fn runner(&self) -> &CommandRunner {
+        &self.runner
+    }
+
+    /// Git worktree service.
+    #[must_use]
+    pub const fn worktree(&self) -> &WorktreeService {
+        &self.worktree
+    }
+
+    /// Base `OpenCode` adapter configuration (callers may clone and adjust per run).
+    #[must_use]
+    pub const fn opencode_config(&self) -> &OpenCodeConfig {
+        &self.opencode_config
+    }
+}
+
+/// Event sink handed to command handlers; assigns monotonic `worker_seq` values and redacts/bounds
+/// every payload before queueing it for the idempotent batch uploader.
+#[derive(Clone)]
+pub struct EventSink {
+    sender: mpsc::Sender<WorkerRunEvent>,
+    sequence: Arc<Mutex<u64>>,
+    redaction: RedactionConfig,
+}
+
+impl EventSink {
+    /// Emits one bounded/redacted run event.
+    pub async fn emit(&self, event_type: WorkerRunEventType, payload: Value) {
+        let payload = sanitize_event_payload(&self.redaction, &payload);
+        let mut sequence = self.sequence.lock().await;
+        let next = sequence.saturating_add(1);
+        *sequence = next;
+        let event = WorkerRunEvent {
+            worker_seq: next,
+            event_type,
+            occurred_at: timestamp_now(),
+            payload,
+        };
+        let _ = self.sender.send(event).await;
+    }
+
+    /// Emits a `run.log` event with a bounded/redacted message.
+    pub async fn emit_log(&self, level: &str, message: impl Into<String>) {
+        let message = message.into();
+        self.emit(
+            WorkerRunEventType::RunLog,
+            json!({ "level": level, "message": message }),
+        )
+        .await;
+    }
+
+    /// Emits a `run.phase_changed` event.
+    pub async fn emit_phase(&self, phase: impl Into<String>) {
+        self.emit(
+            WorkerRunEventType::RunPhaseChanged,
+            json!({ "phase": phase.into() }),
+        )
+        .await;
+    }
+
+    /// Emits a `run.progress` event with optional bounded message.
+    pub async fn emit_progress(&self, progress: f64, message: Option<&str>) {
+        let progress = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut payload = json!({ "progress": progress });
+        if let Some(message) = message
+            && let Some(object) = payload.as_object_mut()
+        {
+            object.insert("message".to_owned(), Value::String(message.to_owned()));
+        }
+        self.emit(WorkerRunEventType::RunProgress, payload).await;
+    }
+}
+
+/// Context passed to a [`CommandHandler`].
+#[derive(Clone)]
+pub struct CommandContext {
+    /// Full command envelope (contains the lease credential; never log it).
+    pub command: Arc<CommandEnvelope>,
+    /// Bound worker id.
+    pub worker_id: WorkerId,
+    /// Current lease expiry (updated best-effort by the renewal loop on the shared state).
+    pub lease_expires_at: Timestamp,
+    /// Event sink for streamed progress/evidence events.
+    pub events: EventSink,
+    /// Lease-loss/shutdown cancellation token.
+    pub cancellation: Cancellation,
+    /// Worktree/runner/OpenCode services context.
+    pub services: Arc<WorkerServices>,
+}
+
+impl CommandContext {
+    /// Returns the execution-runner compatible cancellation token.
+    #[must_use]
+    pub fn exec_cancel_token(&self) -> CancelToken {
+        self.cancellation.exec_token()
+    }
+}
+
+/// Outcome returned by a [`CommandHandler`] for one command.
+#[derive(Debug, Clone)]
+pub struct CommandExecutionResult {
+    /// Terminal status.
+    pub status: CommandResultStatus,
+    /// Kind-specific result payload.
+    pub result: Option<CommandResultPayload>,
+    /// Error object for failed/cancelled outcomes.
+    pub error: Option<CommandError>,
+    /// Token/cost usage.
+    pub usage: Option<TokenUsage>,
+    /// Artifact references.
+    pub artifacts: Vec<atrium_contracts::worker::WorkerArtifactRef>,
+}
+
+impl CommandExecutionResult {
+    /// Successful result with a typed payload.
+    #[must_use]
+    pub fn succeeded(result: CommandResultPayload) -> Self {
+        Self {
+            status: CommandResultStatus::Succeeded,
+            result: Some(result),
+            error: None,
+            usage: None,
+            artifacts: Vec::new(),
+        }
+    }
+
+    /// Failed result with a typed error.
+    #[must_use]
+    pub fn failed(error: CommandError) -> Self {
+        Self {
+            status: CommandResultStatus::Failed,
+            result: None,
+            error: Some(error),
+            usage: None,
+            artifacts: Vec::new(),
+        }
+    }
+
+    /// Cancelled result.
+    #[must_use]
+    pub fn cancelled(error: Option<CommandError>) -> Self {
+        Self {
+            status: CommandResultStatus::Cancelled,
+            result: None,
+            error,
+            usage: None,
+            artifacts: Vec::new(),
+        }
+    }
+}
+
+/// Boxed future returned by [`CommandHandler::handle`].
+pub type HandlerFuture<'a> = Pin<Box<dyn Future<Output = CommandExecutionResult> + Send + 'a>>;
+
+/// Pluggable command executor interface (P2-06 registers the real run/merge executor).
+pub trait CommandHandler: Send + Sync + 'static {
+    /// Executes one claimed command and returns its terminal result.
+    fn handle(&self, context: CommandContext) -> HandlerFuture<'_>;
+}
+
+/// Minimal shell handler used until P2-06 registers the real executor.
+///
+/// It never pretends a run succeeded; it emits start/phase events and returns an infrastructure
+/// failure (`executor_not_configured`) so the server can retry on the infrastructure budget.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnavailableExecutorHandler;
+
+impl CommandHandler for UnavailableExecutorHandler {
+    fn handle(&self, context: CommandContext) -> HandlerFuture<'_> {
+        Box::pin(async move {
+            context.events.emit_phase("executor_unavailable").await;
+            CommandExecutionResult::failed(CommandError::new(
+                "executor_not_configured",
+                ProtocolFailureClass::Infrastructure,
+                false,
+                "No command executor is registered on this worker.",
+            ))
+        })
+    }
+}
+
+/// Fatal runtime stop reasons propagated to the main loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FatalKind {
+    Auth,
+    ProtocolUnsupported,
+    Revoked,
+}
+
+/// Runtime errors with fixed, secret-free messages.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RuntimeError {
+    /// Configuration/token-file error.
+    #[error("{0}")]
+    Config(String),
+    /// Worker token/auth failure stopped the worker.
+    #[error("worker authentication failed: {0}")]
+    Auth(String),
+    /// Server rejected the worker protocol version (426).
+    #[error("worker protocol version is not supported by the server: {0}")]
+    ProtocolUnsupported(String),
+    /// Server revoked the worker registration.
+    #[error("worker registration was revoked")]
+    Revoked,
+    /// Transport/runtime setup failure.
+    #[error("worker runtime failed: {0}")]
+    Transport(String),
+}
+
+impl From<ConfigError> for RuntimeError {
+    fn from(value: ConfigError) -> Self {
+        Self::Config(value.to_string())
+    }
+}
+
+struct ActiveCommand {
+    lease_id: LeaseId,
+    lease_expires_at: Timestamp,
+    started_at: Timestamp,
+    progress: f64,
+    cancellation: Cancellation,
+}
+
+#[derive(Default)]
+struct SharedState {
+    active: StdMutex<HashMap<CommandId, ActiveCommand>>,
+    fatal: StdMutex<Option<FatalKind>>,
+}
+
+impl SharedState {
+    fn set_fatal(&self, kind: FatalKind) {
+        if let Ok(mut slot) = self.fatal.lock()
+            && slot.is_none()
+        {
+            *slot = Some(kind);
+        }
+    }
+
+    fn fatal(&self) -> Option<FatalKind> {
+        self.fatal.lock().ok().and_then(|slot| *slot)
+    }
+
+    fn active_snapshot(&self) -> Vec<(CommandId, ActiveLease)> {
+        let Ok(active) = self.active.lock() else {
+            return Vec::new();
+        };
+        active
+            .iter()
+            .map(|(command_id, lease)| {
+                (
+                    *command_id,
+                    ActiveLease {
+                        command_id: *command_id,
+                        lease_id: lease.lease_id,
+                        progress: lease.progress,
+                        started_at: lease.started_at,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn active_count(&self) -> usize {
+        self.active.lock().map_or(0, |active| active.len())
+    }
+
+    fn cancel_command(&self, command_id: CommandId, reason: CommandCancelReason) -> bool {
+        let cancellation = self.active.lock().ok().and_then(|active| {
+            active
+                .get(&command_id)
+                .map(|lease| lease.cancellation.clone())
+        });
+        if let Some(cancellation) = cancellation {
+            cancellation.cancel(reason);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_all(&self, reason: CommandCancelReason) {
+        let cancellations: Vec<Cancellation> = self.active.lock().map_or_else(
+            |_| Vec::new(),
+            |active| {
+                active
+                    .values()
+                    .map(|lease| lease.cancellation.clone())
+                    .collect()
+            },
+        );
+        for cancellation in cancellations {
+            cancellation.cancel(reason);
+        }
+    }
+
+    fn update_lease_expiry(&self, command_id: CommandId, expires_at: Timestamp) {
+        if let Ok(mut active) = self.active.lock()
+            && let Some(lease) = active.get_mut(&command_id)
+        {
+            lease.lease_expires_at = expires_at;
+        }
+    }
+
+    fn remove(&self, command_id: CommandId) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&command_id);
+        }
+    }
+}
+
+/// Worker runtime shell.
+pub struct WorkerRuntime {
+    config: Arc<WorkerConfig>,
+    client: WorkerClient,
+    services: Arc<WorkerServices>,
+    handler: Arc<dyn CommandHandler>,
+    capabilities: WorkerCapabilities,
+    capabilities_digest: String,
+}
+
+impl fmt::Debug for WorkerRuntime {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WorkerRuntime")
+            .field("config", &self.config)
+            .field("client", &self.client)
+            .field("capabilities", &self.capabilities)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkerRuntime {
+    /// Creates a runtime from validated configuration and a command handler.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the server URL/services setup is invalid.
+    pub fn new(
+        config: WorkerConfig,
+        handler: Arc<dyn CommandHandler>,
+    ) -> Result<Self, RuntimeError> {
+        let config = Arc::new(config);
+        let client = WorkerClient::new(&config).map_err(|error| {
+            RuntimeError::Config(format!("invalid worker server URL: {}", safe_error(&error)))
+        })?;
+        let services = Arc::new(WorkerServices::build(Arc::clone(&config))?);
+        let capabilities = detect_capabilities(&config);
+        let capabilities_digest = capabilities_digest(&capabilities);
+        Ok(Self {
+            config,
+            client,
+            services,
+            handler,
+            capabilities,
+            capabilities_digest,
+        })
+    }
+
+    /// Creates a runtime with an explicit client (tests using custom timeouts).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when services setup is invalid.
+    pub fn with_client(
+        config: WorkerConfig,
+        client: WorkerClient,
+        handler: Arc<dyn CommandHandler>,
+    ) -> Result<Self, RuntimeError> {
+        let config = Arc::new(config);
+        let services = Arc::new(WorkerServices::build(Arc::clone(&config))?);
+        let capabilities = detect_capabilities(&config);
+        let capabilities_digest = capabilities_digest(&capabilities);
+        Ok(Self {
+            config,
+            client,
+            services,
+            handler,
+            capabilities,
+            capabilities_digest,
+        })
+    }
+
+    /// Returns the detected/advertised capabilities.
+    #[must_use]
+    pub const fn capabilities(&self) -> &WorkerCapabilities {
+        &self.capabilities
+    }
+
+    /// Returns the capability digest reported in heartbeats.
+    #[must_use]
+    pub fn capabilities_digest(&self) -> &str {
+        &self.capabilities_digest
+    }
+
+    /// Runs the worker with OS shutdown signals (SIGTERM/ctrl-c).
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`RuntimeError`] when configuration/auth/protocol fails fatally.
+    pub async fn run(self) -> Result<(), RuntimeError> {
+        let shutdown = Cancellation::new();
+        let listener = spawn_signal_listener(shutdown.clone());
+        let result = self.run_with_shutdown(shutdown).await;
+        listener.abort();
+        result
+    }
+
+    /// Runs the worker until `shutdown` is cancelled by the caller (tests/embedding).
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`RuntimeError`] when configuration/auth/protocol fails fatally.
+    #[allow(clippy::too_many_lines)]
+    pub async fn run_with_shutdown(self, shutdown: Cancellation) -> Result<(), RuntimeError> {
+        let worker_key = self.config.load_or_create_worker_key()?;
+        let state = Arc::new(SharedState::default());
+        let registration = self.register_with_backoff(&worker_key, &shutdown).await?;
+        let worker_id = registration.worker_id;
+        let lease_ttl_ms = registration.lease_ttl_ms.max(1);
+        let heartbeat_interval = if registration.heartbeat_interval_ms > 0 {
+            Duration::from_millis(registration.heartbeat_interval_ms)
+        } else {
+            self.config.heartbeat_interval()
+        };
+        let heartbeat_interval = heartbeat_interval.max(Duration::from_millis(10));
+        let poll_interval = self.config.poll_interval().max(Duration::from_millis(5));
+        let mut claiming_allowed = matches!(registration.desired_state, WorkerDesiredState::Run);
+        let mut stale_build = registration.stale_build;
+        info!(
+            worker_id = %worker_id,
+            worker_key = %worker_key,
+            name = %self.config.worker_name(),
+            lease_ttl_ms,
+            stale_build,
+            "worker registered"
+        );
+        if stale_build {
+            warn!(
+                worker_id = %worker_id,
+                build_commit = %build_commit(),
+                "worker build is stale relative to the server expected commit"
+            );
+        }
+
+        let mut heartbeat_timer = tokio::time::interval(heartbeat_interval);
+        heartbeat_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_claim = tokio::time::Instant::now();
+        let mut claim_backoff = INITIAL_BACKOFF;
+        let mut active_tasks: JoinSet<()> = JoinSet::new();
+
+        loop {
+            if shutdown.is_cancelled() || state.fatal().is_some() {
+                break;
+            }
+            let active_count = state.active_count();
+            let claim_enabled = claiming_allowed
+                && shutdown.reason() != Some(CommandCancelReason::Shutdown)
+                && active_count < self.config.capacity() as usize;
+            if claim_enabled && tokio::time::Instant::now() >= next_claim {
+                match self
+                    .claim_once(
+                        worker_id,
+                        active_count,
+                        &mut active_tasks,
+                        &state,
+                        &shutdown,
+                        lease_ttl_ms,
+                    )
+                    .await
+                {
+                    ClaimLoopAction::Claimed => {
+                        next_claim = tokio::time::Instant::now();
+                        claim_backoff = INITIAL_BACKOFF;
+                        continue;
+                    }
+                    ClaimLoopAction::Empty => {
+                        claim_backoff = INITIAL_BACKOFF;
+                        next_claim = tokio::time::Instant::now() + poll_interval;
+                    }
+                    ClaimLoopAction::RetryAfter(delay) => {
+                        next_claim = tokio::time::Instant::now() + delay;
+                    }
+                    ClaimLoopAction::Stop => break,
+                }
+            }
+            let claim_enabled = claiming_allowed
+                && shutdown.reason() != Some(CommandCancelReason::Shutdown)
+                && state.active_count() < self.config.capacity() as usize;
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                joined = active_tasks.join_next(), if !active_tasks.is_empty() => {
+                    if let Some(Err(error)) = joined {
+                        warn!(error = %safe_error(&error), "worker command task joined with error");
+                    }
+                    next_claim = tokio::time::Instant::now();
+                }
+                _ = heartbeat_timer.tick() => {
+                    match self.heartbeat_once(worker_id, &state, &mut claiming_allowed, &mut stale_build, lease_ttl_ms, &shutdown).await {
+                        HeartbeatAction::Continue => {}
+                        HeartbeatAction::Stop => break,
+                    }
+                }
+                () = tokio::time::sleep_until(next_claim), if claim_enabled => {
+                    claim_backoff = claim_backoff.min(MAX_BACKOFF);
+                    let _ = claim_backoff;
+                }
+            }
+        }
+
+        state.cancel_all(CommandCancelReason::Shutdown);
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if active_tasks.is_empty() {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= drain_deadline {
+                warn!(
+                    remaining = active_tasks.len(),
+                    "worker shutdown grace period expired; aborting command tasks"
+                );
+                active_tasks.abort_all();
+                while active_tasks.join_next().await.is_some() {}
+                break;
+            }
+            let remaining = drain_deadline - now;
+            match tokio::time::timeout(remaining, active_tasks.join_next()).await {
+                Ok(Some(Err(error))) => {
+                    warn!(error = %safe_error(&error), "worker command task join error during shutdown");
+                }
+                Ok(Some(Ok(()))) | Err(_) => {}
+                Ok(None) => break,
+            }
+        }
+
+        if let Some(kind) = state.fatal() {
+            let detail = shutdown
+                .reason()
+                .map_or("fatal worker condition", |reason| match reason {
+                    CommandCancelReason::Revocation => "server rejected or revoked the worker",
+                    CommandCancelReason::ProtocolUnsupported => "protocol version mismatch",
+                    CommandCancelReason::Shutdown => "shutdown",
+                    CommandCancelReason::LeaseLost | CommandCancelReason::ServerRequested => {
+                        "cancelled"
+                    }
+                })
+                .to_owned();
+            return match kind {
+                FatalKind::Auth => Err(RuntimeError::Auth(detail)),
+                FatalKind::ProtocolUnsupported => Err(RuntimeError::ProtocolUnsupported(detail)),
+                FatalKind::Revoked => Err(RuntimeError::Revoked),
+            };
+        }
+        if shutdown.is_cancelled() && shutdown.reason() != Some(CommandCancelReason::Shutdown) {
+            match shutdown.reason() {
+                Some(CommandCancelReason::Revocation) => return Err(RuntimeError::Revoked),
+                Some(CommandCancelReason::ProtocolUnsupported) => {
+                    return Err(RuntimeError::ProtocolUnsupported(
+                        "protocol version mismatch".to_owned(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        info!(worker_id = %worker_id, "worker stopped");
+        Ok(())
+    }
+
+    async fn register_with_backoff(
+        &self,
+        worker_key: &str,
+        shutdown: &Cancellation,
+    ) -> Result<RegisterResponse, RuntimeError> {
+        let mut backoff = INITIAL_BACKOFF;
+        loop {
+            if shutdown.is_cancelled() {
+                return Err(RuntimeError::Transport(
+                    "shutdown before registration".to_owned(),
+                ));
+            }
+            let request = RegisterRequest {
+                protocol_version: WORKER_PROTOCOL_VERSION,
+                worker_id: None,
+                worker_key: Some(worker_key.to_owned()),
+                name: self.config.worker_name().to_owned(),
+                version: worker_version().to_owned(),
+                build_commit: build_commit(),
+                os: std::env::consts::OS.to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+                capabilities: self.capabilities.clone(),
+                capacity: atrium_contracts::worker::WorkerCapacity {
+                    slots: self.config.capacity(),
+                    labels: vec!["worker".to_owned()],
+                },
+            };
+            if let Err(issues) = request.validate() {
+                return Err(RuntimeError::Config(format!(
+                    "worker registration request failed validation ({} issues)",
+                    issues.len()
+                )));
+            }
+            match self.client.register(&request).await {
+                Ok(response) => {
+                    if response.protocol_version != WORKER_PROTOCOL_VERSION {
+                        return Err(RuntimeError::ProtocolUnsupported(
+                            "server accepted an unexpected protocol version".to_owned(),
+                        ));
+                    }
+                    return Ok(response);
+                }
+                Err(error) if error.is_protocol_unsupported() => {
+                    return Err(RuntimeError::ProtocolUnsupported(safe_error(&error)));
+                }
+                Err(error) if error.is_auth_failure() => {
+                    return Err(RuntimeError::Auth(safe_error(&error)));
+                }
+                Err(error) => {
+                    warn!(
+                        error = %safe_error(&error),
+                        backoff_ms = millis_u64(backoff),
+                        "worker registration failed; retrying"
+                    );
+                    let delay = error
+                        .retry_after_ms()
+                        .map_or(backoff, Duration::from_millis)
+                        .min(MAX_BACKOFF);
+                    if !sleep_or_cancel(delay, shutdown).await {
+                        return Err(RuntimeError::Transport(
+                            "shutdown during registration".to_owned(),
+                        ));
+                    }
+                    backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn claim_once(
+        &self,
+        worker_id: WorkerId,
+        active_count: usize,
+        active_tasks: &mut JoinSet<()>,
+        state: &Arc<SharedState>,
+        shutdown: &Cancellation,
+        lease_ttl_ms: u64,
+    ) -> ClaimLoopAction {
+        let capacity = self.config.capacity() as usize;
+        let available_slots = u32::try_from(capacity.saturating_sub(active_count))
+            .unwrap_or(1)
+            .max(1);
+        let request = ClaimRequest {
+            worker_id,
+            available_slots,
+            supported_kinds: CommandKind::P2_KINDS.to_vec(),
+            wait_ms: 0,
+        };
+        match self.client.claim(&request).await {
+            Ok(Some(response)) => {
+                let command = response.command;
+                if let Err(issues) = command.validate() {
+                    warn!(
+                        command_id = %command.command_id,
+                        issue_count = issues.len(),
+                        "server returned an invalid command envelope; refusing to execute"
+                    );
+                    return ClaimLoopAction::RetryAfter(self.config.poll_interval());
+                }
+                let cancellation = Cancellation::new();
+                let started_at = timestamp_now();
+                let lease_entry = ActiveCommand {
+                    lease_id: command.lease_id,
+                    lease_expires_at: command.expires_at,
+                    started_at,
+                    progress: 0.0,
+                    cancellation: cancellation.clone(),
+                };
+                if let Ok(mut active) = state.active.lock() {
+                    active.insert(command.command_id, lease_entry);
+                }
+                info!(
+                    worker_id = %worker_id,
+                    command_id = %command.command_id,
+                    kind = command.kind.as_str(),
+                    attempt = command.attempt,
+                    "worker claimed command"
+                );
+                let client = self.client.clone();
+                let services = Arc::clone(&self.services);
+                let handler = Arc::clone(&self.handler);
+                let state_for_task = Arc::clone(state);
+                let shutdown_for_task = shutdown.clone();
+                let lease_duration_ms = command
+                    .expires_at
+                    .unix_millis()
+                    .saturating_sub(command.issued_at.unix_millis())
+                    .max(1);
+                let _ = lease_ttl_ms;
+                active_tasks.spawn(async move {
+                    run_command_task(CommandTaskInputs {
+                        client,
+                        command,
+                        worker_id,
+                        services,
+                        handler,
+                        state: state_for_task,
+                        shutdown: shutdown_for_task,
+                        cancellation,
+                        lease_duration_ms: u64::try_from(lease_duration_ms).unwrap_or(120_000),
+                    })
+                    .await;
+                });
+                ClaimLoopAction::Claimed
+            }
+            Ok(None) => {
+                debug!(worker_id = %worker_id, "no queued command available");
+                ClaimLoopAction::Empty
+            }
+            Err(error) if error.is_auth_failure() => {
+                warn!(error = %safe_error(&error), "claim rejected by server auth");
+                state.set_fatal(FatalKind::Auth);
+                shutdown.cancel(CommandCancelReason::Revocation);
+                ClaimLoopAction::Stop
+            }
+            Err(error) if error.is_protocol_unsupported() => {
+                warn!(error = %safe_error(&error), "claim rejected by server protocol");
+                state.set_fatal(FatalKind::ProtocolUnsupported);
+                shutdown.cancel(CommandCancelReason::ProtocolUnsupported);
+                ClaimLoopAction::Stop
+            }
+            Err(error) if error.is_retryable() => {
+                let delay = error
+                    .retry_after_ms()
+                    .map_or_else(
+                        || {
+                            let current = state.active.lock().map_or(0, |active| active.len());
+                            let _ = current;
+                            Duration::from_millis(millis_u64(self.config.poll_interval()).max(50))
+                        },
+                        Duration::from_millis,
+                    )
+                    .min(MAX_BACKOFF);
+                warn!(error = %safe_error(&error), retry_ms = millis_u64(delay), "claim poll failed; backing off");
+                ClaimLoopAction::RetryAfter(delay)
+            }
+            Err(error) => {
+                warn!(error = %safe_error(&error), "claim request failed");
+                ClaimLoopAction::RetryAfter(self.config.poll_interval())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn heartbeat_once(
+        &self,
+        worker_id: WorkerId,
+        state: &Arc<SharedState>,
+        claiming_allowed: &mut bool,
+        stale_build: &mut bool,
+        lease_ttl_ms: u64,
+        shutdown: &Cancellation,
+    ) -> HeartbeatAction {
+        let snapshot = state.active_snapshot();
+        let used_slots = u32::try_from(snapshot.len()).unwrap_or(u32::MAX);
+        let active_leases: Vec<ActiveLease> =
+            snapshot.into_iter().map(|(_, lease)| lease).collect();
+        let status = if active_leases.is_empty() {
+            WorkerRuntimeStatus::Idle
+        } else {
+            WorkerRuntimeStatus::Busy
+        };
+        let request = HeartbeatRequest {
+            worker_id,
+            status,
+            active_leases,
+            load: WorkerLoad {
+                used_slots,
+                capacity_slots: self.config.capacity(),
+            },
+            version: worker_version().to_owned(),
+            build_commit: build_commit(),
+            capabilities_digest: self.capabilities_digest.clone(),
+            capabilities: None,
+        };
+        let _ = lease_ttl_ms;
+        match self.client.heartbeat(&request).await {
+            Ok(response) => {
+                if response.revoked {
+                    warn!(worker_id = %worker_id, "worker registration was revoked by server");
+                    state.set_fatal(FatalKind::Revoked);
+                    shutdown.cancel(CommandCancelReason::Revocation);
+                    return HeartbeatAction::Stop;
+                }
+                if response.stale_build && !*stale_build {
+                    warn!(worker_id = %worker_id, build_commit = %build_commit(), "server reports stale worker build");
+                }
+                *stale_build = response.stale_build;
+                let keep_claiming = matches!(response.desired_state, WorkerDesiredState::Run);
+                if keep_claiming != *claiming_allowed {
+                    info!(
+                        worker_id = %worker_id,
+                        desired_state = ?response.desired_state,
+                        "worker desired state changed"
+                    );
+                }
+                *claiming_allowed = keep_claiming;
+                for command_id in response.cancel_requested {
+                    if state.cancel_command(command_id, CommandCancelReason::ServerRequested) {
+                        info!(
+                            worker_id = %worker_id,
+                            command_id = %command_id,
+                            "server requested command cancellation"
+                        );
+                    }
+                }
+                HeartbeatAction::Continue
+            }
+            Err(error) if error.is_auth_failure() => {
+                warn!(error = %safe_error(&error), "heartbeat rejected by server auth");
+                state.set_fatal(FatalKind::Auth);
+                shutdown.cancel(CommandCancelReason::Revocation);
+                HeartbeatAction::Stop
+            }
+            Err(error) if error.is_protocol_unsupported() => {
+                warn!(error = %safe_error(&error), "heartbeat rejected by server protocol");
+                state.set_fatal(FatalKind::ProtocolUnsupported);
+                shutdown.cancel(CommandCancelReason::ProtocolUnsupported);
+                HeartbeatAction::Stop
+            }
+            Err(error) => {
+                warn!(error = %safe_error(&error), "heartbeat failed");
+                HeartbeatAction::Continue
+            }
+        }
+    }
+}
+
+enum ClaimLoopAction {
+    Claimed,
+    Empty,
+    RetryAfter(Duration),
+    Stop,
+}
+
+enum HeartbeatAction {
+    Continue,
+    Stop,
+}
+
+struct CommandTaskInputs {
+    client: WorkerClient,
+    command: CommandEnvelope,
+    worker_id: WorkerId,
+    services: Arc<WorkerServices>,
+    handler: Arc<dyn CommandHandler>,
+    state: Arc<SharedState>,
+    shutdown: Cancellation,
+    cancellation: Cancellation,
+    lease_duration_ms: u64,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_command_task(inputs: CommandTaskInputs) {
+    let CommandTaskInputs {
+        client,
+        command,
+        worker_id,
+        services,
+        handler,
+        state,
+        shutdown,
+        cancellation,
+        lease_duration_ms,
+    } = inputs;
+    let command_id = command.command_id;
+    let lease_id = command.lease_id;
+    let lease_token = command.lease_token.clone();
+    let started_at = timestamp_now();
+
+    let (event_tx, event_rx) = mpsc::channel::<WorkerRunEvent>(256);
+    let mut redaction = RedactionConfig::default();
+    redaction = redaction.with_known_secret(command.lease_token.clone());
+    redaction = redaction.with_known_secret(services.config.token().expose_secret().to_owned());
+    let events = EventSink {
+        sender: event_tx,
+        sequence: Arc::new(Mutex::new(0)),
+        redaction,
+    };
+    let mut batcher_handle = tokio::spawn(event_batcher_task(EventBatcherInputs {
+        client: client.clone(),
+        command_id,
+        worker_id,
+        lease_id,
+        lease_token: lease_token.clone(),
+        receiver: event_rx,
+        cancellation: cancellation.clone(),
+        state: Arc::clone(&state),
+        shutdown: shutdown.clone(),
+    }));
+    let renewal_handle = tokio::spawn(lease_renewal_task(LeaseRenewalInputs {
+        client: client.clone(),
+        command_id,
+        worker_id,
+        lease_id,
+        lease_token,
+        lease_duration_ms: lease_duration_ms.max(50),
+        lease_expires_at_ms: command.expires_at.unix_millis(),
+        state: Arc::clone(&state),
+        cancellation: cancellation.clone(),
+        shutdown: shutdown.clone(),
+    }));
+
+    let context = CommandContext {
+        command: Arc::new(command.clone()),
+        worker_id,
+        lease_expires_at: command.expires_at,
+        events: events.clone(),
+        cancellation: cancellation.clone(),
+        services: Arc::clone(&services),
+    };
+    drop(events);
+    let handler_result = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => None,
+        result = handler.handle(context) => Some(result),
+    };
+
+    if let Some(result) = handler_result {
+        if !cancellation.is_cancelled() {
+            let flush_ok = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => false,
+                joined = &mut batcher_handle => joined.is_ok(),
+            };
+            if flush_ok && !cancellation.is_cancelled() {
+                let finished_at = {
+                    let now = timestamp_now();
+                    if now.unix_millis() < started_at.unix_millis() {
+                        started_at
+                    } else {
+                        now
+                    }
+                };
+                let request =
+                    build_result_request(&command, worker_id, started_at, finished_at, result);
+                submit_result_with_retry(
+                    &client,
+                    command_id,
+                    &request,
+                    &cancellation,
+                    &state,
+                    &shutdown,
+                )
+                .await;
+            }
+        }
+    } else {
+        debug!(
+            command_id = %command_id,
+            reason = ?cancellation.reason(),
+            "command handler cancelled"
+        );
+    }
+
+    renewal_handle.abort();
+    if !batcher_handle.is_finished() {
+        batcher_handle.abort();
+    }
+    state.remove(command_id);
+}
+
+fn build_result_request(
+    command: &CommandEnvelope,
+    worker_id: WorkerId,
+    started_at: Timestamp,
+    finished_at: Timestamp,
+    result: CommandExecutionResult,
+) -> CommandResultRequest {
+    let mut request = CommandResultRequest {
+        worker_id,
+        lease_id: command.lease_id,
+        lease_token: command.lease_token.clone(),
+        idempotency_key: command.idempotency_key.clone(),
+        status: result.status,
+        started_at,
+        finished_at,
+        result: result.result,
+        usage: result.usage,
+        artifacts: result.artifacts,
+        error: result.error,
+    };
+    if request.validate().is_err() {
+        request.status = CommandResultStatus::Failed;
+        request.result = None;
+        request.usage = None;
+        request.artifacts = Vec::new();
+        request.error = Some(CommandError::new(
+            "invalid_handler_result",
+            ProtocolFailureClass::Infrastructure,
+            false,
+            "Command handler returned an invalid result payload.",
+        ));
+    }
+    request
+}
+
+async fn submit_result_with_retry(
+    client: &WorkerClient,
+    command_id: CommandId,
+    request: &CommandResultRequest,
+    cancellation: &Cancellation,
+    state: &Arc<SharedState>,
+    shutdown: &Cancellation,
+) {
+    let mut retries = 0usize;
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        if cancellation.is_cancelled() {
+            return;
+        }
+        match client.submit_result(command_id, request).await {
+            Ok(response) => {
+                info!(
+                    command_id = %command_id,
+                    status = ?response.status,
+                    "worker submitted command result"
+                );
+                return;
+            }
+            Err(error) if error.is_lease_lost() => {
+                warn!(command_id = %command_id, "result rejected: lease lost; abandoning command");
+                cancellation.cancel(CommandCancelReason::LeaseLost);
+                return;
+            }
+            Err(error) if error.is_auth_failure() => {
+                warn!(
+                    command_id = %command_id,
+                    error = %safe_error(&error),
+                    "result rejected by server auth"
+                );
+                state.set_fatal(FatalKind::Auth);
+                shutdown.cancel(CommandCancelReason::Revocation);
+                cancellation.cancel(CommandCancelReason::Revocation);
+                return;
+            }
+            Err(error) if error.is_protocol_unsupported() => {
+                warn!(
+                    command_id = %command_id,
+                    error = %safe_error(&error),
+                    "result rejected by server protocol"
+                );
+                state.set_fatal(FatalKind::ProtocolUnsupported);
+                shutdown.cancel(CommandCancelReason::ProtocolUnsupported);
+                cancellation.cancel(CommandCancelReason::ProtocolUnsupported);
+                return;
+            }
+            Err(error) if error.is_retryable() && retries < MAX_RESULT_RETRIES => {
+                retries += 1;
+                let delay = error
+                    .retry_after_ms()
+                    .map_or(backoff, Duration::from_millis)
+                    .min(MAX_BACKOFF);
+                warn!(
+                    command_id = %command_id,
+                    error = %safe_error(&error),
+                    retry = retries,
+                    retry_ms = millis_u64(delay),
+                    "result submission failed; retrying idempotently"
+                );
+                if !sleep_or_cancel(delay, cancellation).await {
+                    return;
+                }
+                backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+            }
+            Err(error) => {
+                warn!(
+                    command_id = %command_id,
+                    error = %safe_error(&error),
+                    "result submission failed permanently"
+                );
+                return;
+            }
+        }
+    }
+}
+
+struct LeaseRenewalInputs {
+    client: WorkerClient,
+    command_id: CommandId,
+    worker_id: WorkerId,
+    lease_id: LeaseId,
+    lease_token: String,
+    lease_duration_ms: u64,
+    lease_expires_at_ms: i64,
+    state: Arc<SharedState>,
+    cancellation: Cancellation,
+    shutdown: Cancellation,
+}
+
+async fn lease_renewal_task(inputs: LeaseRenewalInputs) {
+    let LeaseRenewalInputs {
+        client,
+        command_id,
+        worker_id,
+        lease_id,
+        lease_token,
+        lease_duration_ms,
+        mut lease_expires_at_ms,
+        state,
+        cancellation,
+        shutdown,
+    } = inputs;
+    let lease_duration_ms = lease_duration_ms.clamp(50, 3_600_000);
+    let interval = Duration::from_millis((lease_duration_ms / 2).max(25));
+    let mut renew_at = tokio::time::Instant::now() + interval;
+    loop {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return,
+            () = tokio::time::sleep_until(renew_at) => {}
+        }
+        if cancellation.is_cancelled() {
+            return;
+        }
+        let request = LeaseExtendRequest {
+            worker_id,
+            lease_token: lease_token.clone(),
+            extend_ms: lease_duration_ms,
+        };
+        match client.renew_lease(lease_id, &request).await {
+            Ok(response) => {
+                lease_expires_at_ms = response.expires_at.unix_millis();
+                state.update_lease_expiry(command_id, response.expires_at);
+                debug!(command_id = %command_id, "lease renewed");
+                renew_at = tokio::time::Instant::now() + interval;
+            }
+            Err(error) if error.is_lease_lost() => {
+                warn!(command_id = %command_id, "lease lost; cancelling command");
+                cancellation.cancel(CommandCancelReason::LeaseLost);
+                return;
+            }
+            Err(error) if error.is_auth_failure() => {
+                warn!(command_id = %command_id, error = %safe_error(&error), "lease renewal rejected by server auth");
+                state.set_fatal(FatalKind::Auth);
+                shutdown.cancel(CommandCancelReason::Revocation);
+                cancellation.cancel(CommandCancelReason::Revocation);
+                return;
+            }
+            Err(error) if error.is_protocol_unsupported() => {
+                warn!(command_id = %command_id, error = %safe_error(&error), "lease renewal rejected by protocol");
+                state.set_fatal(FatalKind::ProtocolUnsupported);
+                shutdown.cancel(CommandCancelReason::ProtocolUnsupported);
+                cancellation.cancel(CommandCancelReason::ProtocolUnsupported);
+                return;
+            }
+            Err(error) => {
+                warn!(command_id = %command_id, error = %safe_error(&error), "lease renewal failed; will retry before expiry");
+                let now_ms = timestamp_now().unix_millis();
+                if now_ms >= lease_expires_at_ms {
+                    cancellation.cancel(CommandCancelReason::LeaseLost);
+                    return;
+                }
+                let remaining_ms = u64::try_from(lease_expires_at_ms - now_ms).unwrap_or(1);
+                let delay = error
+                    .retry_after_ms()
+                    .map_or(Duration::from_millis(200), Duration::from_millis)
+                    .min(Duration::from_millis(remaining_ms.max(1)));
+                renew_at = tokio::time::Instant::now() + delay;
+            }
+        }
+    }
+}
+
+struct EventBatcherInputs {
+    client: WorkerClient,
+    command_id: CommandId,
+    worker_id: WorkerId,
+    lease_id: LeaseId,
+    lease_token: String,
+    receiver: mpsc::Receiver<WorkerRunEvent>,
+    cancellation: Cancellation,
+    state: Arc<SharedState>,
+    shutdown: Cancellation,
+}
+
+async fn event_batcher_task(inputs: EventBatcherInputs) {
+    let EventBatcherInputs {
+        client,
+        command_id,
+        worker_id,
+        lease_id,
+        lease_token,
+        mut receiver,
+        cancellation,
+        state,
+        shutdown,
+    } = inputs;
+    let mut batch: Vec<WorkerRunEvent> = Vec::with_capacity(EVENT_BATCH_SIZE);
+    let mut flush_at = tokio::time::Instant::now() + EVENT_FLUSH_INTERVAL;
+    loop {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return,
+            maybe_event = receiver.recv() => {
+                if let Some(event) = maybe_event {
+                    batch.push(event);
+                    if batch.len() >= EVENT_BATCH_SIZE {
+                        if !flush_event_batch(
+                            &client,
+                            command_id,
+                            worker_id,
+                            lease_id,
+                            &lease_token,
+                            &mut batch,
+                            &cancellation,
+                            &state,
+                            &shutdown,
+                        ).await {
+                            return;
+                        }
+                        flush_at = tokio::time::Instant::now() + EVENT_FLUSH_INTERVAL;
+                    }
+                } else {
+                    if !batch.is_empty() {
+                        let _ = flush_event_batch(
+                            &client,
+                            command_id,
+                            worker_id,
+                            lease_id,
+                            &lease_token,
+                            &mut batch,
+                            &cancellation,
+                            &state,
+                            &shutdown,
+                        ).await;
+                    }
+                    return;
+                }
+            },
+            () = tokio::time::sleep_until(flush_at) => {
+                if !batch.is_empty()
+                    && !flush_event_batch(
+                        &client,
+                        command_id,
+                        worker_id,
+                        lease_id,
+                        &lease_token,
+                        &mut batch,
+                        &cancellation,
+                        &state,
+                        &shutdown,
+                    ).await
+                {
+                    return;
+                }
+                flush_at = tokio::time::Instant::now() + EVENT_FLUSH_INTERVAL;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_event_batch(
+    client: &WorkerClient,
+    command_id: CommandId,
+    worker_id: WorkerId,
+    lease_id: LeaseId,
+    lease_token: &str,
+    batch: &mut Vec<WorkerRunEvent>,
+    cancellation: &Cancellation,
+    state: &Arc<SharedState>,
+    shutdown: &Cancellation,
+) -> bool {
+    if batch.is_empty() {
+        return true;
+    }
+    let events = std::mem::take(batch);
+    let request = WorkerEventBatchRequest {
+        worker_id,
+        lease_id,
+        lease_token: lease_token.to_owned(),
+        events,
+    };
+    let mut retries = 0usize;
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        if cancellation.is_cancelled() {
+            return false;
+        }
+        match client.append_events(command_id, &request).await {
+            Ok(ack) => {
+                debug!(
+                    command_id = %command_id,
+                    accepted_up_to = ack.accepted_up_to,
+                    "worker event batch acknowledged"
+                );
+                return true;
+            }
+            Err(error) if error.is_lease_lost() => {
+                warn!(command_id = %command_id, "event batch rejected: lease lost");
+                cancellation.cancel(CommandCancelReason::LeaseLost);
+                return false;
+            }
+            Err(error) if error.is_auth_failure() => {
+                warn!(command_id = %command_id, error = %safe_error(&error), "event batch rejected by server auth");
+                state.set_fatal(FatalKind::Auth);
+                shutdown.cancel(CommandCancelReason::Revocation);
+                cancellation.cancel(CommandCancelReason::Revocation);
+                return false;
+            }
+            Err(error) if error.is_protocol_unsupported() => {
+                warn!(command_id = %command_id, error = %safe_error(&error), "event batch rejected by protocol");
+                state.set_fatal(FatalKind::ProtocolUnsupported);
+                shutdown.cancel(CommandCancelReason::ProtocolUnsupported);
+                cancellation.cancel(CommandCancelReason::ProtocolUnsupported);
+                return false;
+            }
+            Err(error) if error.is_retryable() && retries < MAX_EVENT_RETRIES => {
+                retries += 1;
+                let delay = error
+                    .retry_after_ms()
+                    .map_or(backoff, Duration::from_millis)
+                    .min(MAX_BACKOFF);
+                warn!(
+                    command_id = %command_id,
+                    error = %safe_error(&error),
+                    retry = retries,
+                    "event batch upload failed; retrying idempotently"
+                );
+                if !sleep_or_cancel(delay, cancellation).await {
+                    return false;
+                }
+                backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+            }
+            Err(error) => {
+                warn!(command_id = %command_id, error = %safe_error(&error), "event batch upload failed permanently; dropping batch");
+                return true;
+            }
+        }
+    }
+}
+
+async fn sleep_or_cancel(duration: Duration, cancellation: &Cancellation) -> bool {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => false,
+        () = tokio::time::sleep(duration) => true,
+    }
+}
+
+fn sanitize_event_payload(redaction: &RedactionConfig, payload: &Value) -> Value {
+    const MAX_EVENT_PAYLOAD_BYTES: usize = 60 * 1024;
+    let redacted = redaction.redact_json_value(payload);
+    let object_value = if redacted.is_object() {
+        redacted
+    } else {
+        json!({ "value": redacted })
+    };
+    let serialized = serde_json::to_vec(&object_value).unwrap_or_default();
+    if serialized.len() <= MAX_EVENT_PAYLOAD_BYTES {
+        return object_value;
+    }
+    let original_bytes = u64::try_from(serialized.len()).unwrap_or(u64::MAX);
+    json!({
+        "truncated": true,
+        "original_bytes": original_bytes,
+        "type": "payload_truncated",
+    })
+}
+
+fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
+    let opencode_version = config.detected_opencode_version();
+    let git_version = config.detected_git_version();
+    let mut toolchains = Vec::new();
+    if let Some(version) = &git_version {
+        toolchains.push(ToolchainInfo {
+            name: "git".to_owned(),
+            version: version.clone(),
+            path_class: ToolchainPathClass::System,
+        });
+    }
+    if opencode_version != "unknown" {
+        toolchains.push(ToolchainInfo {
+            name: "opencode".to_owned(),
+            version: opencode_version.clone(),
+            path_class: ToolchainPathClass::System,
+        });
+    }
+    WorkerCapabilities {
+        command_kinds: CommandKind::P2_KINDS.to_vec(),
+        sandboxes: vec![SandboxMode::Process],
+        toolchains,
+        renderers: Vec::new(),
+        opencode: OpencodeCapability {
+            version: opencode_version,
+        },
+        git: git_version.map(|version| GitCapability {
+            version: Some(version),
+        }),
+        shell: Some(if cfg!(windows) { "cmd" } else { "sh" }.to_owned()),
+    }
+}
+
+fn capabilities_digest(capabilities: &WorkerCapabilities) -> String {
+    use sha2::Digest as _;
+    let bytes = serde_json::to_vec(capabilities).unwrap_or_default();
+    let digest = sha2::Sha256::digest(&bytes);
+    let mut output = String::with_capacity(7 + 64);
+    output.push_str("sha256:");
+    for byte in digest {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+fn safe_error(error: &impl fmt::Display) -> String {
+    RedactionConfig::default()
+        .with_max_chars(512)
+        .redact_text(&error.to_string())
+}
+
+fn spawn_signal_listener(shutdown: Cancellation) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+                info!("worker received shutdown signal");
+                shutdown.cancel(CommandCancelReason::Shutdown);
+                return;
+            }
+        }
+        let _ = tokio::signal::ctrl_c().await;
+        info!("worker received shutdown signal");
+        shutdown.cancel(CommandCancelReason::Shutdown);
+    })
+}

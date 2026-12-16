@@ -317,6 +317,51 @@
         ],
         "type": "object"
       },
+      "AgentRunStats": {
+        "additionalProperties": false,
+        "description": "Agent runtime statistics/session metadata reported by a run.",
+        "properties": {
+          "duration_ms": {
+            "description": "Agent duration in milliseconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "model": {
+            "description": "Model identifier when reported.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "description": "Agent session id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stats": {
+            "additionalProperties": true,
+            "default": {},
+            "description": "Additional bounded/redacted runtime stats.",
+            "type": "object"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/TokenUsage",
+            "default": {
+              "cost_micros": 0,
+              "input_tokens": 0,
+              "output_tokens": 0
+            },
+            "description": "Token/cost usage."
+          }
+        },
+        "type": "object"
+      },
       "AgentStatus": {
         "description": "Project-scoped agent-instance status.",
         "oneOf": [
@@ -1113,16 +1158,26 @@
         "type": "string"
       },
       "CommandKind": {
-        "description": "Command kind names registered by `docs/CONTRACTS.md` §6.2.",
+        "description": "Command kind names registered by `docs/CONTRACTS.md` §6.2 plus the P2 two-phase run/merge\ncommand kinds carried by the durable P2-01 queue.",
         "oneOf": [
           {
+            "const": "run_task",
+            "description": "Execute one task attempt (agent + verify + reviewer evidence).",
+            "type": "string"
+          },
+          {
+            "const": "merge_run",
+            "description": "Merge an approved run into the project default branch (`dev`, never `main`/force).",
+            "type": "string"
+          },
+          {
             "const": "opencode",
-            "description": "Run `OpenCode` in a prepared worktree.",
+            "description": "Run `OpenCode` in a prepared worktree (P1 legacy kind retained additively).",
             "type": "string"
           },
           {
             "const": "command",
-            "description": "Run one bounded argv command.",
+            "description": "Run one bounded argv command (P1 legacy kind retained additively).",
             "type": "string"
           },
           {
@@ -1193,24 +1248,32 @@
       "CommandPayload": {
         "anyOf": [
           {
+            "$ref": "#/components/schemas/RunTaskPayload",
+            "description": "Two-phase task execution payload."
+          },
+          {
+            "$ref": "#/components/schemas/MergeRunPayload",
+            "description": "Two-phase policy-approved merge payload."
+          },
+          {
             "$ref": "#/components/schemas/OpencodeCommandPayload",
-            "description": "`OpenCode` execution."
+            "description": "`OpenCode` execution (P1 legacy kind)."
           },
           {
             "$ref": "#/components/schemas/CommandCommandPayload",
-            "description": "Bounded argv command."
+            "description": "Bounded argv command (P1 legacy kind)."
           },
           {
             "$ref": "#/components/schemas/GitCommandPayload",
-            "description": "Git/worktree operation."
+            "description": "Git/worktree operation (P1 legacy kind)."
           },
           {
             "$ref": "#/components/schemas/DesignRenderCommandPayload",
-            "description": "Design/preview render."
+            "description": "Design/preview render (P1 kind)."
           },
           {
             "$ref": "#/components/schemas/WorkerUpdateCommandPayload",
-            "description": "Worker self-update."
+            "description": "Worker self-update (P1 kind)."
           }
         ],
         "description": "Kind-specific command payload encoded flat in the command envelope."
@@ -1267,16 +1330,24 @@
       "CommandResultPayload": {
         "anyOf": [
           {
+            "$ref": "#/components/schemas/RunTaskResult",
+            "description": "`run_task` result."
+          },
+          {
+            "$ref": "#/components/schemas/MergeRunResult",
+            "description": "`merge_run` result."
+          },
+          {
             "$ref": "#/components/schemas/OpencodeResult",
-            "description": "`OpenCode` result."
+            "description": "`OpenCode` result (P1 legacy kind)."
           },
           {
             "$ref": "#/components/schemas/CommandResult",
-            "description": "Command result."
+            "description": "Command result (P1 legacy kind)."
           },
           {
             "$ref": "#/components/schemas/GitResult",
-            "description": "Git result."
+            "description": "Git result (P1 legacy kind)."
           },
           {
             "$ref": "#/components/schemas/DesignRenderResult",
@@ -1416,6 +1487,25 @@
             "type": "string"
           }
         ]
+      },
+      "CommitSummary": {
+        "additionalProperties": false,
+        "description": "One commit summary reported in run evidence.",
+        "properties": {
+          "sha": {
+            "description": "Commit SHA.",
+            "type": "string"
+          },
+          "subject": {
+            "default": "",
+            "description": "Bounded commit subject/summary.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha"
+        ],
+        "type": "object"
       },
       "ComponentStatus": {
         "description": "Individual component readiness status.",
@@ -3130,9 +3220,23 @@
             },
             "type": "array"
           },
+          "claim_wait_max_ms": {
+            "default": 0,
+            "description": "Maximum claim poll wait hint used by server implementations.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "desired_state": {
             "$ref": "#/components/schemas/WorkerDesiredState",
-            "description": "Desired worker state."
+            "description": "Desired worker state (`run`, `pause`, `drain` or `update`)."
+          },
+          "heartbeat_interval_ms": {
+            "default": 0,
+            "description": "Recommended heartbeat interval.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "lease_ttl_ms": {
             "description": "Lease TTL.",
@@ -3145,6 +3249,11 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "revoked": {
+            "default": false,
+            "description": "True when the server has revoked the worker registration; the worker must stop.",
+            "type": "boolean"
           },
           "server_time": {
             "$ref": "#/components/schemas/Timestamp",
@@ -3376,6 +3485,35 @@
         ],
         "type": "object"
       },
+      "KnowledgeCitation": {
+        "additionalProperties": false,
+        "description": "One knowledge citation included in a server-rendered reviewer template.",
+        "properties": {
+          "document_id": {
+            "description": "Source document id.",
+            "type": "string"
+          },
+          "marker": {
+            "description": "Stable marker such as `[K1]`.",
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/PromptCitationScope",
+            "description": "Knowledge scope."
+          },
+          "title": {
+            "description": "Redacted, bounded document title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document_id",
+          "marker",
+          "scope",
+          "title"
+        ],
+        "type": "object"
+      },
       "LeaseExtendRequest": {
         "additionalProperties": false,
         "description": "`POST /api/v1/worker/leases/{lease_id}/extend` request body.",
@@ -3594,6 +3732,127 @@
             "type": "string"
           }
         ]
+      },
+      "MergeRunPayload": {
+        "additionalProperties": false,
+        "description": "Payload for `kind = merge_run`.",
+        "properties": {
+          "expected_base_commit": {
+            "description": "Expected base commit for the run/branch, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_head_commit": {
+            "description": "Expected task branch head commit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "$ref": "#/components/schemas/ProjectRepoContext",
+            "description": "Project repository context."
+          },
+          "run_attempt": {
+            "default": 0,
+            "description": "Run attempt number the merge belongs to.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target_branch": {
+            "description": "Target branch; must equal the project default branch and never `main`/`master`.",
+            "type": "string"
+          },
+          "task_branch": {
+            "description": "Task branch to merge (never the target branch).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "target_branch",
+          "task_branch"
+        ],
+        "type": "object"
+      },
+      "MergeRunResult": {
+        "additionalProperties": false,
+        "description": "Typed result payload for `kind = merge_run`.",
+        "properties": {
+          "conflict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GitConflictInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Conflict details when the merge conflicted and was aborted cleanly."
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CommandError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured failure object when available."
+          },
+          "failure_reason": {
+            "description": "Bounded failure reason when the merge did not succeed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "merge_commit": {
+            "description": "Merge commit SHA created or existing when already merged.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "merged": {
+            "default": false,
+            "description": "True when the merge succeeded (or was already merged).",
+            "type": "boolean"
+          },
+          "post_merge_status": {
+            "description": "Post-merge status summary (for example `target_unchanged`, `merged`, `cleaned`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_branch": {
+            "description": "Target branch that was (or was to be) merged into (normally `dev`).",
+            "type": "string"
+          },
+          "target_head": {
+            "description": "Target branch head after the merge attempt.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_branch": {
+            "description": "Task branch merged from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "target_branch"
+        ],
+        "type": "object"
       },
       "OpencodeCapability": {
         "additionalProperties": false,
@@ -4255,6 +4514,32 @@
         ],
         "type": "object"
       },
+      "ProjectRepoContext": {
+        "additionalProperties": false,
+        "description": "Project repository context carried inside a `merge_run` command payload.",
+        "properties": {
+          "default_branch": {
+            "description": "Configured default branch; the only allowed merge target (normally `dev`).",
+            "type": "string"
+          },
+          "project_name": {
+            "description": "Project display name.",
+            "type": "string"
+          },
+          "repository_url": {
+            "description": "Optional repository URL/identifier (credentials redacted).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "default_branch",
+          "project_name"
+        ],
+        "type": "object"
+      },
       "ProjectRole": {
         "description": "Project membership role.",
         "oneOf": [
@@ -4392,6 +4677,21 @@
           "updated_at"
         ],
         "type": "object"
+      },
+      "PromptCitationScope": {
+        "description": "Knowledge citation marker returned by the server-side prompt renderer.",
+        "oneOf": [
+          {
+            "const": "role",
+            "description": "Role-scoped active knowledge.",
+            "type": "string"
+          },
+          {
+            "const": "project",
+            "description": "Project-scoped active knowledge.",
+            "type": "string"
+          }
+        ]
       },
       "PromptPayload": {
         "additionalProperties": false,
@@ -5250,6 +5550,91 @@
           }
         ]
       },
+      "ReviewerOutcome": {
+        "additionalProperties": false,
+        "description": "Reviewer outcome evidence (verdict/findings/feedback or reviewer failure).",
+        "properties": {
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CommandError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Reviewer configuration/runtime failure when no usable verdict was produced."
+          },
+          "feedback": {
+            "description": "Bounded reviewer feedback text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "findings": {
+            "default": [],
+            "description": "Structured reviewer findings.",
+            "items": {
+              "$ref": "#/components/schemas/ReviewFinding"
+            },
+            "type": "array"
+          },
+          "session_id": {
+            "description": "Reviewer session id when available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "description": "Bounded reviewer summary.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewVerdict"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured reviewer verdict when produced."
+          }
+        },
+        "type": "object"
+      },
+      "ReviewerTemplate": {
+        "additionalProperties": false,
+        "description": "Server-rendered reviewer prompt template and active-knowledge citations.",
+        "properties": {
+          "citations": {
+            "default": [],
+            "description": "Active knowledge citations embedded in the template.",
+            "items": {
+              "$ref": "#/components/schemas/KnowledgeCitation"
+            },
+            "type": "array"
+          },
+          "prompt": {
+            "$ref": "#/components/schemas/PromptPayload",
+            "description": "Rendered reviewer prompt template (redacted and byte-capped)."
+          },
+          "truncated": {
+            "default": false,
+            "description": "True when the server renderer truncated the template to its caps.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "type": "object"
+      },
       "RoleId": {
         "description": "UUIDv7 string identifier (role id)",
         "format": "uuid",
@@ -5612,6 +5997,420 @@
             "type": "string"
           }
         ]
+      },
+      "RunTaskFailure": {
+        "additionalProperties": false,
+        "description": "Typed failure evidence summarized inside a `RunTaskResult`.",
+        "properties": {
+          "classification": {
+            "$ref": "#/components/schemas/ProtocolFailureClass",
+            "description": "Proposed failure classification (`infrastructure` or `task`), validated by core policy."
+          },
+          "diagnostics": {
+            "additionalProperties": true,
+            "default": {},
+            "description": "Bounded structured diagnostics.",
+            "type": "object"
+          },
+          "message": {
+            "description": "Short bounded/redacted diagnostic message.",
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/FailureReason",
+            "description": "Typed failure reason."
+          },
+          "retryable": {
+            "default": false,
+            "description": "Advisory retryability.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "classification",
+          "message",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "RunTaskFeedback": {
+        "additionalProperties": false,
+        "description": "Feedback/failure context carried into a `run_task` command.",
+        "properties": {
+          "failure_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FailureReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional typed failure reason from the previous attempt."
+          },
+          "feedback_signature": {
+            "description": "Latest canonical review feedback signature.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "needs_attention_reason": {
+            "description": "Why the task needs human attention, when blocked.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previous_feedback": {
+            "description": "Latest previous verify/reviewer feedback text (redacted/bounded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "same_signature_streak": {
+            "default": 0,
+            "description": "Consecutive repeats of the current feedback signature.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "RunTaskLimits": {
+        "additionalProperties": false,
+        "description": "Max caps/timeouts for one `run_task` execution.",
+        "properties": {
+          "agent_timeout_ms": {
+            "description": "Agent/OpenCode wall timeout in milliseconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_output_bytes": {
+            "description": "Maximum captured verify/output bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_reviewer_evidence_bytes": {
+            "description": "Maximum reviewer evidence section bytes inserted into the reviewer template.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reviewer_timeout_ms": {
+            "description": "Reviewer agent wall timeout in milliseconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verify_timeout_ms": {
+            "description": "Verify command wall timeout in milliseconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent_timeout_ms",
+          "max_output_bytes",
+          "max_reviewer_evidence_bytes",
+          "reviewer_timeout_ms",
+          "verify_timeout_ms"
+        ],
+        "type": "object"
+      },
+      "RunTaskPayload": {
+        "additionalProperties": false,
+        "description": "Payload for `kind = run_task`.",
+        "properties": {
+          "agent_prompt": {
+            "$ref": "#/components/schemas/PromptPayload",
+            "description": "Server-rendered agent prompt (redacted, byte-capped)."
+          },
+          "feedback": {
+            "$ref": "#/components/schemas/RunTaskFeedback",
+            "description": "Feedback/failure context for this attempt."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/RunTaskLimits",
+            "description": "Caps and wall timeouts for agent/verify/reviewer phases."
+          },
+          "project": {
+            "$ref": "#/components/schemas/RunTaskProject",
+            "description": "Project settings/default branch/verify/review policy."
+          },
+          "reviewer_template": {
+            "$ref": "#/components/schemas/ReviewerTemplate",
+            "description": "Server-rendered reviewer template/knowledge context."
+          },
+          "task": {
+            "$ref": "#/components/schemas/RunTaskTask",
+            "description": "Task fields and attempt metadata."
+          },
+          "worktree": {
+            "$ref": "#/components/schemas/WorktreeSpec",
+            "description": "Task branch/base/worktree naming context."
+          }
+        },
+        "required": [
+          "agent_prompt",
+          "feedback",
+          "limits",
+          "project",
+          "reviewer_template",
+          "task",
+          "worktree"
+        ],
+        "type": "object"
+      },
+      "RunTaskProject": {
+        "additionalProperties": false,
+        "description": "Project settings context carried inside a `run_task` command payload.",
+        "properties": {
+          "default_branch": {
+            "description": "Project default branch (`dev` unless configured).",
+            "type": "string"
+          },
+          "name": {
+            "description": "Project display name.",
+            "type": "string"
+          },
+          "repository_url": {
+            "description": "Optional repository URL/identifier (credentials redacted).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "review_policy": {
+            "$ref": "#/components/schemas/MergePolicy",
+            "description": "Project review/merge policy."
+          },
+          "settings": {
+            "additionalProperties": true,
+            "default": {},
+            "description": "Redacted/bounded project settings object.",
+            "type": "object"
+          },
+          "verify_command": {
+            "description": "Optional verify command run after the agent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "default_branch",
+          "name",
+          "review_policy"
+        ],
+        "type": "object"
+      },
+      "RunTaskResult": {
+        "additionalProperties": false,
+        "description": "Typed result payload for `kind = run_task`.",
+        "properties": {
+          "agent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentRunStats"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Agent session/stats/tokens/cost."
+          },
+          "artifacts": {
+            "default": [],
+            "description": "Artifact references declared by the run.",
+            "items": {
+              "$ref": "#/components/schemas/WorkerArtifactRef"
+            },
+            "type": "array"
+          },
+          "base_branch": {
+            "description": "Base/default branch name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_commit": {
+            "description": "Base commit SHA.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch_name": {
+            "description": "Task branch name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changed_files": {
+            "default": [],
+            "description": "Changed files reported by the run.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "commits": {
+            "default": [],
+            "description": "Commits created/contained on the task branch.",
+            "items": {
+              "$ref": "#/components/schemas/CommitSummary"
+            },
+            "type": "array"
+          },
+          "diff_stat": {
+            "description": "Bounded diff stat summary.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "diff_summary": {
+            "description": "Bounded diff summary text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dirty_tree": {
+            "default": false,
+            "description": "True when the worktree was dirty/unclean at result time.",
+            "type": "boolean"
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunTaskFailure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Failure summary when the run failed."
+          },
+          "head_commit": {
+            "description": "Head commit SHA produced by the run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewerOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Reviewer verdict/findings/feedback or reviewer failure."
+          },
+          "summary": {
+            "description": "Bounded natural-language run summary.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verify": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerifyEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Verify phase evidence."
+          }
+        },
+        "type": "object"
+      },
+      "RunTaskTask": {
+        "additionalProperties": false,
+        "description": "Task metadata carried inside a `run_task` command payload.",
+        "properties": {
+          "acceptance_criteria": {
+            "description": "Acceptance criteria text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attempts_used": {
+            "default": 0,
+            "description": "Agent attempts spent so far (including this run when claimed).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": {
+            "default": "",
+            "description": "Task description text (empty when absent).",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TaskKind",
+            "description": "Task kind."
+          },
+          "max_attempts": {
+            "default": 0,
+            "description": "Maximum normal agent attempts.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "priority": {
+            "description": "Priority (higher values are claimed first).",
+            "format": "int32",
+            "type": "integer"
+          },
+          "retry_guidance": {
+            "description": "Human retry guidance carried into this attempt.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role_key": {
+            "description": "Optional role key used for agent selection.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_attempt": {
+            "description": "One-based run attempt number for this task.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "description": "Task title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "priority",
+          "run_attempt",
+          "title"
+        ],
+        "type": "object"
       },
       "RunView": {
         "description": "Run read model.",
@@ -6561,6 +7360,50 @@
             "type": "string"
           }
         ]
+      },
+      "VerifyEvidence": {
+        "additionalProperties": false,
+        "description": "Verify command evidence reported by a run.",
+        "properties": {
+          "command": {
+            "description": "Verify command that was executed.",
+            "type": "string"
+          },
+          "duration_ms": {
+            "default": 0,
+            "description": "Wall duration in milliseconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exit_code": {
+            "description": "Process exit code when it ran.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output": {
+            "default": "",
+            "description": "Bounded, redacted output summary.",
+            "type": "string"
+          },
+          "output_truncated": {
+            "default": false,
+            "description": "True when the output was truncated to its cap.",
+            "type": "boolean"
+          },
+          "timed_out": {
+            "default": false,
+            "description": "True when the verify command exceeded its timeout.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
       },
       "VerifyResultView": {
         "description": "Verify step result summary.",
@@ -9673,6 +10516,40 @@
           }
         },
         "summary": "Claim one queued command (200) or none (204)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/commands/claim": {
+      "post": {
+        "operationId": "worker_commands_claim",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Claim one queued command (200 CommandEnvelope or 204 no command)",
         "tags": [
           "worker"
         ]

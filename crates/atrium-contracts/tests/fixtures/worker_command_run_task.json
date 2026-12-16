@@ -1,0 +1,68 @@
+{
+  "protocol_version": 1,
+  "command_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10",
+  "idempotency_key": "run_task:0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03:1",
+  "attempt": 1,
+  "kind": "run_task",
+  "lease_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e11",
+  "lease_token": "TEST_lease_token_fixture",
+  "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+  "task_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03",
+  "run_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e04",
+  "issued_at": "2026-12-15T12:34:56.789Z",
+  "expires_at": "2026-12-15T12:36:56.789Z",
+  "payload": {
+    "task": {
+      "title": "Fix checkout layout",
+      "description": "The footer overlaps the submit button.",
+      "kind": "implementation",
+      "priority": 2,
+      "role_key": "programmer",
+      "acceptance_criteria": "Verify passes and the layout no longer overlaps.",
+      "retry_guidance": "Keep the footer padding changes small.",
+      "run_attempt": 1,
+      "attempts_used": 1,
+      "max_attempts": 3
+    },
+    "project": {
+      "name": "Atrium",
+      "default_branch": "dev",
+      "repository_url": "file:///srv/atrium/repo.git",
+      "verify_command": "cargo test",
+      "review_policy": "human_approval",
+      "settings": {}
+    },
+    "worktree": {
+      "worktree_key": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00/task-0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03/run-0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e04",
+      "branch": "atrium/task-0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03",
+      "base_ref": "dev"
+    },
+    "agent_prompt": {
+      "text": "Do the task.",
+      "sha256": "sha256:c41d214df5a7fe54bd73a8a6e0bcb00ebbb1294150da17f325d66944241d4c17",
+      "bytes": 12
+    },
+    "reviewer_template": {
+      "prompt": {
+        "text": "Review the work.",
+        "sha256": "sha256:6c7eb2d76c20a76e578568efcd82b3e6a0b9ce10f1fd984cd0858122d02e3432",
+        "bytes": 16
+      },
+      "citations": [],
+      "truncated": false
+    },
+    "feedback": {
+      "previous_feedback": "Verify failed on checkout footer overlap.",
+      "failure_reason": "verify_failed",
+      "feedback_signature": "0123456789abcdef",
+      "same_signature_streak": 0
+    },
+    "limits": {
+      "agent_timeout_ms": 600000,
+      "verify_timeout_ms": 300000,
+      "reviewer_timeout_ms": 180000,
+      "max_output_bytes": 1048576,
+      "max_reviewer_evidence_bytes": 8192
+    }
+  }
+}

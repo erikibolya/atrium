@@ -26,7 +26,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{Metadata, TokenUsage};
-use crate::domain::ProtocolFailureClass;
+use crate::domain::{
+    FailureReason, MergePolicy, ProtocolFailureClass, ReviewFinding, ReviewVerdict, TaskKind,
+};
 use crate::errors::{ApiErrorEnvelope, ErrorCode};
 use crate::ids::{ArtifactId, CommandId, LeaseId, ProjectId, RunId, Sha256Hash, TaskId, WorkerId};
 use crate::renderer::{
@@ -35,7 +37,7 @@ use crate::renderer::{
 use crate::time::Timestamp;
 use crate::validation::{
     Validate, ValidationIssue, is_safe_relative_posix_path, is_valid_branch_name, push_bounds,
-    push_optional_text, push_required_text,
+    push_bounds_i64, push_optional_text, push_required_text,
 };
 
 /// Worker protocol major version.
@@ -99,15 +101,22 @@ pub enum WorkerDesiredState {
     Update,
 }
 
-/// Command kind names registered by `docs/CONTRACTS.md` §6.2.
+/// Command kind names registered by `docs/CONTRACTS.md` §6.2 plus the P2 two-phase run/merge
+/// command kinds carried by the durable P2-01 queue.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
 pub enum CommandKind {
-    /// Run `OpenCode` in a prepared worktree.
+    /// Execute one task attempt (agent + verify + reviewer evidence).
+    #[serde(rename = "run_task")]
+    RunTask,
+    /// Merge an approved run into the project default branch (`dev`, never `main`/force).
+    #[serde(rename = "merge_run")]
+    MergeRun,
+    /// Run `OpenCode` in a prepared worktree (P1 legacy kind retained additively).
     #[serde(rename = "opencode")]
     Opencode,
-    /// Run one bounded argv command.
+    /// Run one bounded argv command (P1 legacy kind retained additively).
     #[serde(rename = "command")]
     Command,
     /// Run one git/worktree operation (facts only; merge decisions stay server-side).
@@ -122,8 +131,10 @@ pub enum CommandKind {
 }
 
 impl CommandKind {
-    /// Every registered command kind.
+    /// Every registered command kind (P2 queue kinds first, then the additive P1 kinds).
     pub const ALL: &'static [Self] = &[
+        Self::RunTask,
+        Self::MergeRun,
         Self::Opencode,
         Self::Command,
         Self::Git,
@@ -131,10 +142,15 @@ impl CommandKind {
         Self::WorkerUpdate,
     ];
 
+    /// Command kinds supported by the P2 two-phase run executor and queue.
+    pub const P2_KINDS: &'static [Self] = &[Self::RunTask, Self::MergeRun];
+
     /// Returns the stable literal wire name (including dotted names).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::RunTask => "run_task",
+            Self::MergeRun => "merge_run",
             Self::Opencode => "opencode",
             Self::Command => "command",
             Self::Git => "git",
@@ -296,7 +312,9 @@ impl Validate for RegisterRequest {
         }
         push_required_text(&mut issues, "/name", &self.name, 120);
         push_required_text(&mut issues, "/version", &self.version, 64);
-        push_required_text(&mut issues, "/build_commit", &self.build_commit, 128);
+        // Build commit may be empty or `unknown` when the build has no commit metadata; never
+        // fabricate a hash. Stale-build reporting treats missing commit metadata as unknown.
+        push_optional_text(&mut issues, "/build_commit", Some(&self.build_commit), 128);
         push_required_text(&mut issues, "/os", &self.os, 64);
         push_required_text(&mut issues, "/arch", &self.arch, 64);
         push_optional_text(&mut issues, "/worker_key", self.worker_key.as_deref(), 128);
@@ -420,7 +438,7 @@ impl Validate for HeartbeatRequest {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
         push_required_text(&mut issues, "/version", &self.version, 64);
-        push_required_text(&mut issues, "/build_commit", &self.build_commit, 128);
+        push_optional_text(&mut issues, "/build_commit", Some(&self.build_commit), 128);
         push_required_text(
             &mut issues,
             "/capabilities_digest",
@@ -456,10 +474,16 @@ impl Validate for HeartbeatRequest {
 pub struct HeartbeatResponse {
     /// Server clock.
     pub server_time: Timestamp,
-    /// Desired worker state.
+    /// Desired worker state (`run`, `pause`, `drain` or `update`).
     pub desired_state: WorkerDesiredState,
     /// Lease TTL.
     pub lease_ttl_ms: u64,
+    /// Recommended heartbeat interval.
+    #[serde(default)]
+    pub heartbeat_interval_ms: u64,
+    /// Maximum claim poll wait hint used by server implementations.
+    #[serde(default)]
+    pub claim_wait_max_ms: u64,
     /// Commands the worker should cancel.
     #[serde(default)]
     pub cancel_requested: Vec<CommandId>,
@@ -468,6 +492,9 @@ pub struct HeartbeatResponse {
     /// True when the worker build/adapters are stale.
     #[serde(default)]
     pub stale_build: bool,
+    /// True when the server has revoked the worker registration; the worker must stop.
+    #[serde(default)]
+    pub revoked: bool,
 }
 
 /// `POST /api/v1/worker/claim` request body.
@@ -1021,19 +1048,501 @@ impl Validate for WorkerUpdateCommandPayload {
     }
 }
 
+/// Default agent/OpenCode wall timeout for a `run_task` command (10 minutes).
+pub const DEFAULT_AGENT_TIMEOUT_MS: u64 = 600_000;
+/// Default verify command timeout for a `run_task` command (5 minutes).
+pub const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 300_000;
+/// Default reviewer agent timeout for a `run_task` command (3 minutes).
+pub const DEFAULT_REVIEWER_TIMEOUT_MS: u64 = 180_000;
+/// Default bounded output cap for verify/agent evidence.
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 1_048_576;
+/// Default reviewer evidence section cap offered to the worker prompt renderer.
+pub const DEFAULT_MAX_REVIEWER_EVIDENCE_BYTES: u64 = 8_192;
+
+/// Task metadata carried inside a `run_task` command payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunTaskTask {
+    /// Task title.
+    pub title: String,
+    /// Task description text (empty when absent).
+    #[serde(default)]
+    pub description: String,
+    /// Task kind.
+    pub kind: TaskKind,
+    /// Priority (higher values are claimed first).
+    pub priority: i32,
+    /// Optional role key used for agent selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_key: Option<String>,
+    /// Acceptance criteria text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_criteria: Option<String>,
+    /// Human retry guidance carried into this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_guidance: Option<String>,
+    /// One-based run attempt number for this task.
+    pub run_attempt: u32,
+    /// Agent attempts spent so far (including this run when claimed).
+    #[serde(default)]
+    pub attempts_used: u32,
+    /// Maximum normal agent attempts.
+    #[serde(default)]
+    pub max_attempts: u32,
+}
+
+impl Validate for RunTaskTask {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_required_text(&mut issues, "/title", &self.title, 200);
+        push_optional_text(&mut issues, "/description", Some(&self.description), 16_000);
+        push_optional_text(&mut issues, "/role_key", self.role_key.as_deref(), 64);
+        push_optional_text(
+            &mut issues,
+            "/acceptance_criteria",
+            self.acceptance_criteria.as_deref(),
+            16_000,
+        );
+        push_optional_text(
+            &mut issues,
+            "/retry_guidance",
+            self.retry_guidance.as_deref(),
+            16_000,
+        );
+        push_bounds_i64(
+            &mut issues,
+            "/priority",
+            i64::from(self.priority),
+            -1_000_000,
+            1_000_000,
+        );
+        if self.run_attempt == 0 {
+            issues.push(ValidationIssue::body(
+                "/run_attempt",
+                "out_of_range",
+                "Run attempt starts at 1.",
+            ));
+        }
+        issues
+    }
+}
+
+/// Project settings context carried inside a `run_task` command payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunTaskProject {
+    /// Project display name.
+    pub name: String,
+    /// Project default branch (`dev` unless configured).
+    pub default_branch: String,
+    /// Optional repository URL/identifier (credentials redacted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
+    /// Optional verify command run after the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
+    /// Project review/merge policy.
+    pub review_policy: MergePolicy,
+    /// Redacted/bounded project settings object.
+    #[serde(default)]
+    pub settings: Metadata,
+}
+
+impl Validate for RunTaskProject {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_required_text(&mut issues, "/name", &self.name, 200);
+        if !is_valid_branch_name(&self.default_branch) || is_protected_branch(&self.default_branch)
+        {
+            issues.push(ValidationIssue::body(
+                "/default_branch",
+                "invalid_format",
+                "Default branch must be a valid non-protected branch name.",
+            ));
+        }
+        push_optional_text(
+            &mut issues,
+            "/repository_url",
+            self.repository_url.as_deref(),
+            2048,
+        );
+        push_optional_text(
+            &mut issues,
+            "/verify_command",
+            self.verify_command.as_deref(),
+            1024,
+        );
+        issues
+    }
+}
+
+/// Knowledge citation marker returned by the server-side prompt renderer.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCitationScope {
+    /// Role-scoped active knowledge.
+    Role,
+    /// Project-scoped active knowledge.
+    Project,
+}
+
+/// One knowledge citation included in a server-rendered reviewer template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeCitation {
+    /// Stable marker such as `[K1]`.
+    pub marker: String,
+    /// Source document id.
+    pub document_id: String,
+    /// Knowledge scope.
+    pub scope: PromptCitationScope,
+    /// Redacted, bounded document title.
+    pub title: String,
+}
+
+/// Server-rendered reviewer prompt template and active-knowledge citations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewerTemplate {
+    /// Rendered reviewer prompt template (redacted and byte-capped).
+    pub prompt: PromptPayload,
+    /// Active knowledge citations embedded in the template.
+    #[serde(default)]
+    pub citations: Vec<KnowledgeCitation>,
+    /// True when the server renderer truncated the template to its caps.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl Validate for ReviewerTemplate {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        for mut issue in self.prompt.validation_issues() {
+            issue.path = format!("/prompt{}", issue.path);
+            issues.push(issue);
+        }
+        for (index, citation) in self.citations.iter().enumerate() {
+            push_required_text(
+                &mut issues,
+                &format!("/citations/{index}/marker"),
+                &citation.marker,
+                32,
+            );
+            push_required_text(
+                &mut issues,
+                &format!("/citations/{index}/document_id"),
+                &citation.document_id,
+                256,
+            );
+            push_optional_text(
+                &mut issues,
+                &format!("/citations/{index}/title"),
+                Some(&citation.title),
+                256,
+            );
+        }
+        issues
+    }
+}
+
+/// Feedback/failure context carried into a `run_task` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunTaskFeedback {
+    /// Latest previous verify/reviewer feedback text (redacted/bounded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_feedback: Option<String>,
+    /// Optional typed failure reason from the previous attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<FailureReason>,
+    /// Latest canonical review feedback signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_signature: Option<String>,
+    /// Consecutive repeats of the current feedback signature.
+    #[serde(default)]
+    pub same_signature_streak: u32,
+    /// Why the task needs human attention, when blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_attention_reason: Option<String>,
+}
+
+impl Validate for RunTaskFeedback {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_optional_text(
+            &mut issues,
+            "/previous_feedback",
+            self.previous_feedback.as_deref(),
+            16_000,
+        );
+        push_optional_text(
+            &mut issues,
+            "/feedback_signature",
+            self.feedback_signature.as_deref(),
+            256,
+        );
+        push_optional_text(
+            &mut issues,
+            "/needs_attention_reason",
+            self.needs_attention_reason.as_deref(),
+            1_000,
+        );
+        issues
+    }
+}
+
+/// Max caps/timeouts for one `run_task` execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunTaskLimits {
+    /// Agent/OpenCode wall timeout in milliseconds.
+    pub agent_timeout_ms: u64,
+    /// Verify command wall timeout in milliseconds.
+    pub verify_timeout_ms: u64,
+    /// Reviewer agent wall timeout in milliseconds.
+    pub reviewer_timeout_ms: u64,
+    /// Maximum captured verify/output bytes.
+    pub max_output_bytes: u64,
+    /// Maximum reviewer evidence section bytes inserted into the reviewer template.
+    pub max_reviewer_evidence_bytes: u64,
+}
+
+impl Default for RunTaskLimits {
+    fn default() -> Self {
+        Self {
+            agent_timeout_ms: DEFAULT_AGENT_TIMEOUT_MS,
+            verify_timeout_ms: DEFAULT_VERIFY_TIMEOUT_MS,
+            reviewer_timeout_ms: DEFAULT_REVIEWER_TIMEOUT_MS,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            max_reviewer_evidence_bytes: DEFAULT_MAX_REVIEWER_EVIDENCE_BYTES,
+        }
+    }
+}
+
+impl Validate for RunTaskLimits {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_bounds(
+            &mut issues,
+            "/agent_timeout_ms",
+            self.agent_timeout_ms,
+            1,
+            3_600_000,
+        );
+        push_bounds(
+            &mut issues,
+            "/verify_timeout_ms",
+            self.verify_timeout_ms,
+            1,
+            3_600_000,
+        );
+        push_bounds(
+            &mut issues,
+            "/reviewer_timeout_ms",
+            self.reviewer_timeout_ms,
+            1,
+            3_600_000,
+        );
+        push_bounds(
+            &mut issues,
+            "/max_output_bytes",
+            self.max_output_bytes,
+            1,
+            64 * 1024 * 1024,
+        );
+        push_bounds(
+            &mut issues,
+            "/max_reviewer_evidence_bytes",
+            self.max_reviewer_evidence_bytes,
+            1,
+            1024 * 1024,
+        );
+        issues
+    }
+}
+
+/// Payload for `kind = run_task`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunTaskPayload {
+    /// Task fields and attempt metadata.
+    pub task: RunTaskTask,
+    /// Project settings/default branch/verify/review policy.
+    pub project: RunTaskProject,
+    /// Task branch/base/worktree naming context.
+    pub worktree: WorktreeSpec,
+    /// Server-rendered agent prompt (redacted, byte-capped).
+    pub agent_prompt: PromptPayload,
+    /// Server-rendered reviewer template/knowledge context.
+    pub reviewer_template: ReviewerTemplate,
+    /// Feedback/failure context for this attempt.
+    pub feedback: RunTaskFeedback,
+    /// Caps and wall timeouts for agent/verify/reviewer phases.
+    pub limits: RunTaskLimits,
+}
+
+impl Validate for RunTaskPayload {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        for mut issue in self.task.validation_issues() {
+            issue.path = format!("/task{}", issue.path);
+            issues.push(issue);
+        }
+        for mut issue in self.project.validation_issues() {
+            issue.path = format!("/project{}", issue.path);
+            issues.push(issue);
+        }
+        for mut issue in self.worktree.validation_issues() {
+            issue.path = format!("/worktree{}", issue.path);
+            issues.push(issue);
+        }
+        for mut issue in self.agent_prompt.validation_issues() {
+            issue.path = format!("/agent_prompt{}", issue.path);
+            issues.push(issue);
+        }
+        for mut issue in self.reviewer_template.validation_issues() {
+            issue.path = format!("/reviewer_template{}", issue.path);
+            issues.push(issue);
+        }
+        for mut issue in self.feedback.validation_issues() {
+            issue.path = format!("/feedback{}", issue.path);
+            issues.push(issue);
+        }
+        for mut issue in self.limits.validation_issues() {
+            issue.path = format!("/limits{}", issue.path);
+            issues.push(issue);
+        }
+        issues
+    }
+}
+
+/// Project repository context carried inside a `merge_run` command payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRepoContext {
+    /// Project display name.
+    pub project_name: String,
+    /// Configured default branch; the only allowed merge target (normally `dev`).
+    pub default_branch: String,
+    /// Optional repository URL/identifier (credentials redacted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
+}
+
+impl Validate for ProjectRepoContext {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_required_text(&mut issues, "/project_name", &self.project_name, 200);
+        if !is_valid_branch_name(&self.default_branch) || is_protected_branch(&self.default_branch)
+        {
+            issues.push(ValidationIssue::body(
+                "/default_branch",
+                "invalid_format",
+                "Default branch must be a valid non-protected branch name.",
+            ));
+        }
+        push_optional_text(
+            &mut issues,
+            "/repository_url",
+            self.repository_url.as_deref(),
+            2048,
+        );
+        issues
+    }
+}
+
+/// Payload for `kind = merge_run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeRunPayload {
+    /// Project repository context.
+    pub project: ProjectRepoContext,
+    /// Task branch to merge (never the target branch).
+    pub task_branch: String,
+    /// Target branch; must equal the project default branch and never `main`/`master`.
+    pub target_branch: String,
+    /// Expected base commit for the run/branch, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_base_commit: Option<String>,
+    /// Expected task branch head commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head_commit: Option<String>,
+    /// Run attempt number the merge belongs to.
+    #[serde(default)]
+    pub run_attempt: u32,
+}
+
+impl Validate for MergeRunPayload {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        for mut issue in self.project.validation_issues() {
+            issue.path = format!("/project{}", issue.path);
+            issues.push(issue);
+        }
+        if !is_valid_branch_name(&self.task_branch) || is_protected_branch(&self.task_branch) {
+            issues.push(ValidationIssue::body(
+                "/task_branch",
+                "invalid_format",
+                "Task branch must be a valid non-protected branch name.",
+            ));
+        }
+        if !is_valid_branch_name(&self.target_branch) || is_protected_branch(&self.target_branch) {
+            issues.push(ValidationIssue::body(
+                "/target_branch",
+                "invalid_format",
+                "Target branch must be a valid non-protected branch name.",
+            ));
+        }
+        if self.target_branch != self.project.default_branch {
+            issues.push(ValidationIssue::body(
+                "/target_branch",
+                "invalid_value",
+                "Target branch must equal the project default branch.",
+            ));
+        }
+        if self.task_branch == self.target_branch {
+            issues.push(ValidationIssue::body(
+                "/task_branch",
+                "invalid_value",
+                "Task branch must differ from the merge target.",
+            ));
+        }
+        push_optional_text(
+            &mut issues,
+            "/expected_base_commit",
+            self.expected_base_commit.as_deref(),
+            128,
+        );
+        push_optional_text(
+            &mut issues,
+            "/expected_head_commit",
+            self.expected_head_commit.as_deref(),
+            128,
+        );
+        issues
+    }
+}
+
 /// Kind-specific command payload encoded flat in the command envelope.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum CommandPayload {
-    /// `OpenCode` execution.
+    /// Two-phase task execution payload.
+    RunTask(RunTaskPayload),
+    /// Two-phase policy-approved merge payload.
+    MergeRun(MergeRunPayload),
+    /// `OpenCode` execution (P1 legacy kind).
     Opencode(OpencodeCommandPayload),
-    /// Bounded argv command.
+    /// Bounded argv command (P1 legacy kind).
     Command(CommandCommandPayload),
-    /// Git/worktree operation.
+    /// Git/worktree operation (P1 legacy kind).
     Git(GitCommandPayload),
-    /// Design/preview render.
+    /// Design/preview render (P1 kind).
     DesignRender(DesignRenderCommandPayload),
-    /// Worker self-update.
+    /// Worker self-update (P1 kind).
     WorkerUpdate(WorkerUpdateCommandPayload),
 }
 
@@ -1042,6 +1551,8 @@ impl CommandPayload {
     #[must_use]
     pub const fn kind(&self) -> CommandKind {
         match self {
+            Self::RunTask(_) => CommandKind::RunTask,
+            Self::MergeRun(_) => CommandKind::MergeRun,
             Self::Opencode(_) => CommandKind::Opencode,
             Self::Command(_) => CommandKind::Command,
             Self::Git(_) => CommandKind::Git,
@@ -1054,6 +1565,8 @@ impl CommandPayload {
     #[must_use]
     pub fn validation_issues(&self) -> Vec<ValidationIssue> {
         match self {
+            Self::RunTask(payload) => payload.validation_issues(),
+            Self::MergeRun(payload) => payload.validation_issues(),
             Self::Opencode(payload) => payload.validation_issues(),
             Self::Command(payload) => payload.validation_issues(),
             Self::Git(payload) => payload.validation_issues(),
@@ -1350,20 +1863,469 @@ pub struct WorkerUpdateResult {
     pub drained: bool,
 }
 
+/// One commit summary reported in run evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommitSummary {
+    /// Commit SHA.
+    pub sha: String,
+    /// Bounded commit subject/summary.
+    #[serde(default)]
+    pub subject: String,
+}
+
+impl Validate for CommitSummary {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_required_text(&mut issues, "/sha", &self.sha, 128);
+        push_optional_text(&mut issues, "/subject", Some(&self.subject), 2000);
+        issues
+    }
+}
+
+/// Verify command evidence reported by a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyEvidence {
+    /// Verify command that was executed.
+    pub command: String,
+    /// Process exit code when it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// True when the verify command exceeded its timeout.
+    #[serde(default)]
+    pub timed_out: bool,
+    /// Wall duration in milliseconds.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Bounded, redacted output summary.
+    #[serde(default)]
+    pub output: String,
+    /// True when the output was truncated to its cap.
+    #[serde(default)]
+    pub output_truncated: bool,
+}
+
+impl Validate for VerifyEvidence {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_required_text(&mut issues, "/command", &self.command, 4000);
+        push_optional_text(&mut issues, "/output", Some(&self.output), 16_384);
+        issues
+    }
+}
+
+/// Agent runtime statistics/session metadata reported by a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRunStats {
+    /// Agent session id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Model identifier when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Agent duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Token/cost usage.
+    #[serde(default)]
+    pub usage: TokenUsage,
+    /// Additional bounded/redacted runtime stats.
+    #[serde(default)]
+    pub stats: Metadata,
+}
+
+impl Validate for AgentRunStats {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_optional_text(&mut issues, "/session_id", self.session_id.as_deref(), 512);
+        push_optional_text(&mut issues, "/model", self.model.as_deref(), 256);
+        issues
+    }
+}
+
+/// Reviewer outcome evidence (verdict/findings/feedback or reviewer failure).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewerOutcome {
+    /// Structured reviewer verdict when produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<ReviewVerdict>,
+    /// Structured reviewer findings.
+    #[serde(default)]
+    pub findings: Vec<ReviewFinding>,
+    /// Bounded reviewer feedback text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+    /// Bounded reviewer summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Reviewer configuration/runtime failure when no usable verdict was produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<CommandError>,
+    /// Reviewer session id when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+impl Validate for ReviewerOutcome {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_optional_text(&mut issues, "/feedback", self.feedback.as_deref(), 16_000);
+        push_optional_text(&mut issues, "/summary", self.summary.as_deref(), 2000);
+        push_optional_text(&mut issues, "/session_id", self.session_id.as_deref(), 512);
+        if self.verdict.is_none() && self.failure.is_none() {
+            issues.push(ValidationIssue::body(
+                "/verdict",
+                "required",
+                "Reviewer outcome requires a verdict or a reviewer failure.",
+            ));
+        }
+        for (index, finding) in self.findings.iter().enumerate() {
+            push_optional_text(
+                &mut issues,
+                &format!("/findings/{index}/file"),
+                Some(&finding.file),
+                1024,
+            );
+            push_required_text(
+                &mut issues,
+                &format!("/findings/{index}/message"),
+                &finding.message,
+                4000,
+            );
+            if finding.line == Some(0) {
+                issues.push(ValidationIssue::body(
+                    format!("/findings/{index}/line"),
+                    "out_of_range",
+                    "Finding lines start at 1.",
+                ));
+            }
+        }
+        if let Some(failure) = &self.failure {
+            for mut issue in failure.validation_issues() {
+                issue.path = format!("/failure{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        issues
+    }
+}
+
+/// Typed failure evidence summarized inside a `RunTaskResult`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunTaskFailure {
+    /// Typed failure reason.
+    pub reason: FailureReason,
+    /// Proposed failure classification (`infrastructure` or `task`), validated by core policy.
+    pub classification: ProtocolFailureClass,
+    /// Short bounded/redacted diagnostic message.
+    pub message: String,
+    /// Bounded structured diagnostics.
+    #[serde(default)]
+    pub diagnostics: Metadata,
+    /// Advisory retryability.
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+impl Validate for RunTaskFailure {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_required_text(&mut issues, "/message", &self.message, 2000);
+        issues
+    }
+}
+
+/// Typed result payload for `kind = run_task`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunTaskResult {
+    /// Task branch name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    /// Base/default branch name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    /// Base commit SHA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    /// Head commit SHA produced by the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    /// Commits created/contained on the task branch.
+    #[serde(default)]
+    pub commits: Vec<CommitSummary>,
+    /// Changed files reported by the run.
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    /// Bounded diff stat summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
+    /// Bounded diff summary text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<String>,
+    /// Verify phase evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<VerifyEvidence>,
+    /// Agent session/stats/tokens/cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentRunStats>,
+    /// Reviewer verdict/findings/feedback or reviewer failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<ReviewerOutcome>,
+    /// Failure summary when the run failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<RunTaskFailure>,
+    /// True when the worktree was dirty/unclean at result time.
+    #[serde(default)]
+    pub dirty_tree: bool,
+    /// Bounded natural-language run summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Artifact references declared by the run.
+    #[serde(default)]
+    pub artifacts: Vec<WorkerArtifactRef>,
+}
+
+impl Validate for RunTaskResult {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if let Some(branch) = self.branch_name.as_deref()
+            && !is_valid_branch_name(branch)
+        {
+            issues.push(ValidationIssue::body(
+                "/branch_name",
+                "invalid_format",
+                "Must be a valid git branch name.",
+            ));
+        }
+        push_optional_text(
+            &mut issues,
+            "/base_branch",
+            self.base_branch.as_deref(),
+            255,
+        );
+        push_optional_text(
+            &mut issues,
+            "/base_commit",
+            self.base_commit.as_deref(),
+            128,
+        );
+        push_optional_text(
+            &mut issues,
+            "/head_commit",
+            self.head_commit.as_deref(),
+            128,
+        );
+        push_optional_text(&mut issues, "/diff_stat", self.diff_stat.as_deref(), 4000);
+        push_optional_text(
+            &mut issues,
+            "/diff_summary",
+            self.diff_summary.as_deref(),
+            8000,
+        );
+        push_optional_text(&mut issues, "/summary", self.summary.as_deref(), 4000);
+        if self.commits.len() > 1000 {
+            issues.push(ValidationIssue::body(
+                "/commits",
+                "too_long",
+                "At most 1000 commits may be reported.",
+            ));
+        }
+        for (index, commit) in self.commits.iter().enumerate() {
+            for mut issue in commit.validation_issues() {
+                issue.path = format!("/commits/{index}{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        if self.changed_files.len() > 1000 {
+            issues.push(ValidationIssue::body(
+                "/changed_files",
+                "too_long",
+                "At most 1000 changed files may be reported.",
+            ));
+        }
+        for (index, file) in self.changed_files.iter().enumerate() {
+            push_optional_text(
+                &mut issues,
+                &format!("/changed_files/{index}"),
+                Some(file),
+                1024,
+            );
+        }
+        if let Some(verify) = &self.verify {
+            for mut issue in verify.validation_issues() {
+                issue.path = format!("/verify{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        if let Some(agent) = &self.agent {
+            for mut issue in agent.validation_issues() {
+                issue.path = format!("/agent{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        if let Some(reviewer) = &self.reviewer {
+            for mut issue in reviewer.validation_issues() {
+                issue.path = format!("/reviewer{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        if let Some(failure) = &self.failure {
+            for mut issue in failure.validation_issues() {
+                issue.path = format!("/failure{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        for (index, artifact) in self.artifacts.iter().enumerate() {
+            for mut issue in artifact.validation_issues() {
+                issue.path = format!("/artifacts/{index}{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        issues
+    }
+}
+
+/// Typed result payload for `kind = merge_run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeRunResult {
+    /// Target branch that was (or was to be) merged into (normally `dev`).
+    pub target_branch: String,
+    /// Task branch merged from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_branch: Option<String>,
+    /// Merge commit SHA created or existing when already merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_commit: Option<String>,
+    /// Target branch head after the merge attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_head: Option<String>,
+    /// True when the merge succeeded (or was already merged).
+    #[serde(default)]
+    pub merged: bool,
+    /// Conflict details when the merge conflicted and was aborted cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<GitConflictInfo>,
+    /// Bounded failure reason when the merge did not succeed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    /// Structured failure object when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<CommandError>,
+    /// Post-merge status summary (for example `target_unchanged`, `merged`, `cleaned`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_merge_status: Option<String>,
+}
+
+impl Validate for MergeRunResult {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if !is_valid_branch_name(&self.target_branch) || is_protected_branch(&self.target_branch) {
+            issues.push(ValidationIssue::body(
+                "/target_branch",
+                "invalid_format",
+                "Target branch must be a valid non-protected branch name.",
+            ));
+        }
+        if let Some(branch) = self.task_branch.as_deref()
+            && !is_valid_branch_name(branch)
+        {
+            issues.push(ValidationIssue::body(
+                "/task_branch",
+                "invalid_format",
+                "Must be a valid git branch name.",
+            ));
+        }
+        push_optional_text(
+            &mut issues,
+            "/merge_commit",
+            self.merge_commit.as_deref(),
+            128,
+        );
+        push_optional_text(
+            &mut issues,
+            "/target_head",
+            self.target_head.as_deref(),
+            128,
+        );
+        push_optional_text(
+            &mut issues,
+            "/failure_reason",
+            self.failure_reason.as_deref(),
+            1000,
+        );
+        push_optional_text(
+            &mut issues,
+            "/post_merge_status",
+            self.post_merge_status.as_deref(),
+            128,
+        );
+        if self.merged && self.merge_commit.is_none() {
+            issues.push(ValidationIssue::body(
+                "/merge_commit",
+                "required",
+                "A successful merge result requires merge_commit.",
+            ));
+        }
+        if let Some(conflict) = &self.conflict
+            && conflict.paths.len() > 1000
+        {
+            issues.push(ValidationIssue::body(
+                "/conflict/paths",
+                "too_long",
+                "At most 1000 conflicting paths may be reported.",
+            ));
+        }
+        if let Some(failure) = &self.failure {
+            for mut issue in failure.validation_issues() {
+                issue.path = format!("/failure{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        issues
+    }
+}
+
 /// Kind-specific result payload encoded flat in the result request.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum CommandResultPayload {
-    /// `OpenCode` result.
+    /// `run_task` result.
+    RunTask(RunTaskResult),
+    /// `merge_run` result.
+    MergeRun(MergeRunResult),
+    /// `OpenCode` result (P1 legacy kind).
     Opencode(OpencodeResult),
-    /// Command result.
+    /// Command result (P1 legacy kind).
     Command(CommandResult),
-    /// Git result.
+    /// Git result (P1 legacy kind).
     Git(GitResult),
     /// Design render result.
     DesignRender(DesignRenderResult),
     /// Worker update result.
     WorkerUpdate(WorkerUpdateResult),
+}
+
+impl CommandResultPayload {
+    /// Validates the kind-specific result payload fields.
+    #[must_use]
+    pub fn validation_issues(&self) -> Vec<ValidationIssue> {
+        match self {
+            Self::RunTask(result) => result.validation_issues(),
+            Self::MergeRun(result) => result.validation_issues(),
+            Self::Opencode(_)
+            | Self::Command(_)
+            | Self::Git(_)
+            | Self::DesignRender(_)
+            | Self::WorkerUpdate(_) => Vec::new(),
+        }
+    }
 }
 
 /// Result submission status.
@@ -1489,6 +2451,12 @@ impl Validate for CommandResultRequest {
                 issues.push(issue);
             }
         }
+        if let Some(result) = &self.result {
+            for mut issue in result.validation_issues() {
+                issue.path = format!("/result{}", issue.path);
+                issues.push(issue);
+            }
+        }
         for (index, artifact) in self.artifacts.iter().enumerate() {
             for mut issue in artifact.validation_issues() {
                 issue.path = format!("/artifacts/{index}{}", issue.path);
@@ -1533,6 +2501,21 @@ pub enum WorkerRunEventType {
     /// Worker/run heartbeat.
     #[serde(rename = "run.heartbeat")]
     RunHeartbeat,
+}
+
+impl WorkerRunEventType {
+    /// Returns the stable dotted wire event type name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RunStarted => "run.started",
+            Self::RunProgress => "run.progress",
+            Self::RunLog => "run.log",
+            Self::RunArtifactDeclared => "run.artifact_declared",
+            Self::RunPhaseChanged => "run.phase_changed",
+            Self::RunHeartbeat => "run.heartbeat",
+        }
+    }
 }
 
 /// One streamed run event in a batch.
@@ -1674,6 +2657,13 @@ pub struct WorkerView {
 
 /// Cursor page of workers.
 pub type WorkerPage = crate::common::CursorPage<WorkerView>;
+
+/// Returns true when `branch` is `main` or `master` (including `refs/heads/` prefixes).
+#[must_use]
+pub fn is_protected_branch(branch: &str) -> bool {
+    let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    short.eq_ignore_ascii_case("main") || short.eq_ignore_ascii_case("master")
+}
 
 /// Helper converting a lease-lost condition into the shared error envelope.
 #[must_use]

@@ -140,7 +140,7 @@ fn worker_registration_fixture_and_validation() {
             .validate()
             .unwrap_err()
             .iter()
-            .any(|issue| issue.path == "/capabilities/command_kinds/5")
+            .any(|issue| issue.path == "/capabilities/command_kinds/7")
     );
 
     let mut zero_slots = request.clone();
@@ -218,9 +218,12 @@ fn heartbeat_claim_lease_and_worker_view_dtos() {
         server_time: ts(CREATED_AT),
         desired_state: WorkerDesiredState::Update,
         lease_ttl_ms: 120_000,
+        heartbeat_interval_ms: 15_000,
+        claim_wait_max_ms: 25_000,
         cancel_requested: vec![id(COMMAND_ID)],
         protocol_version: 1,
         stale_build: true,
+        revoked: false,
     };
     roundtrip(&response);
 
@@ -419,6 +422,240 @@ fn command_envelope_all_kinds_roundtrip_and_strictness() {
     };
     let issues = mismatch.validate().unwrap_err();
     assert!(issues.iter().any(|issue| issue.path == "/payload"));
+}
+
+#[test]
+fn run_task_and_merge_run_command_fixtures_roundtrip_strictly() {
+    let run_fixture: Value =
+        serde_json::from_str(include_str!("fixtures/worker_command_run_task.json")).unwrap();
+    let run_envelope: CommandEnvelope = serde_json::from_value(run_fixture.clone()).unwrap();
+    assert_eq!(run_envelope.kind, CommandKind::RunTask);
+    assert_eq!(run_envelope.kind.as_str(), "run_task");
+    assert!(matches!(run_envelope.payload, CommandPayload::RunTask(_)));
+    assert!(run_envelope.validate().is_ok());
+    assert_eq!(serde_json::to_value(&run_envelope).unwrap(), run_fixture);
+    roundtrip(&run_envelope);
+    let mut bad_target = run_fixture.clone();
+    bad_target["payload"]["project"]["default_branch"] = json!("main");
+    let parsed: CommandEnvelope = serde_json::from_value(bad_target).unwrap();
+    assert!(
+        parsed
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/payload/project/default_branch")
+    );
+
+    let merge_fixture: Value =
+        serde_json::from_str(include_str!("fixtures/worker_command_merge_run.json")).unwrap();
+    let merge_envelope: CommandEnvelope = serde_json::from_value(merge_fixture.clone()).unwrap();
+    assert_eq!(merge_envelope.kind, CommandKind::MergeRun);
+    assert_eq!(merge_envelope.kind.as_str(), "merge_run");
+    assert!(matches!(
+        merge_envelope.payload,
+        CommandPayload::MergeRun(_)
+    ));
+    assert!(merge_envelope.validate().is_ok());
+    assert_eq!(
+        serde_json::to_value(&merge_envelope).unwrap(),
+        merge_fixture
+    );
+    roundtrip(&merge_envelope);
+
+    let mut main_target = merge_fixture.clone();
+    main_target["payload"]["target_branch"] = json!("main");
+    let parsed: CommandEnvelope = serde_json::from_value(main_target).unwrap();
+    assert!(
+        parsed
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/payload/target_branch")
+    );
+    let mut mismatched_target = merge_fixture;
+    mismatched_target["payload"]["target_branch"] = json!("release");
+    let parsed: CommandEnvelope = serde_json::from_value(mismatched_target).unwrap();
+    assert!(
+        parsed
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/payload/target_branch")
+    );
+}
+
+#[test]
+fn run_task_and_merge_run_result_roundtrip_and_validation() {
+    use atrium_contracts::domain::{
+        FailureReason as WireFailureReason, ReviewFinding, ReviewFindingSeverity, ReviewVerdict,
+    };
+    let run_result = RunTaskResult {
+        branch_name: Some(format!("atrium/task-{TASK_ID}")),
+        base_branch: Some("dev".to_owned()),
+        base_commit: Some("0123456789abcdef".to_owned()),
+        head_commit: Some("abcdef0123456789".to_owned()),
+        commits: vec![CommitSummary {
+            sha: "abcdef0123456789".to_owned(),
+            subject: "Fix checkout layout".to_owned(),
+        }],
+        changed_files: vec!["src/footer.rs".to_owned()],
+        diff_stat: Some("1 file changed, 2 insertions(+)".to_owned()),
+        diff_summary: Some("Footer padding corrected.".to_owned()),
+        verify: Some(VerifyEvidence {
+            command: "cargo test".to_owned(),
+            exit_code: Some(0),
+            timed_out: false,
+            duration_ms: 1200,
+            output: "test result: ok".to_owned(),
+            output_truncated: false,
+        }),
+        agent: Some(AgentRunStats {
+            session_id: Some("session-fixture".to_owned()),
+            model: Some("fixture-model".to_owned()),
+            duration_ms: Some(1500),
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 50,
+                cost_micros: 2500,
+            },
+            stats: serde_json::Map::new(),
+        }),
+        reviewer: Some(ReviewerOutcome {
+            verdict: Some(ReviewVerdict::Approve),
+            findings: vec![ReviewFinding {
+                file: "src/footer.rs".to_owned(),
+                line: Some(10),
+                severity: ReviewFindingSeverity::Minor,
+                message: "Spacing looks fine.".to_owned(),
+            }],
+            feedback: Some("Looks good.".to_owned()),
+            summary: Some("Approved".to_owned()),
+            failure: None,
+            session_id: Some("review-session".to_owned()),
+        }),
+        failure: None,
+        dirty_tree: false,
+        summary: Some("Completed fixture task.".to_owned()),
+        artifacts: Vec::new(),
+    };
+    let request = sample_result_request(CommandResultPayload::RunTask(run_result));
+    assert!(request.validate().is_ok());
+    roundtrip(&request);
+
+    let failed_request = CommandResultRequest {
+        status: CommandResultStatus::Failed,
+        result: Some(CommandResultPayload::RunTask(RunTaskResult {
+            branch_name: Some(format!("atrium/task-{TASK_ID}")),
+            base_branch: Some("dev".to_owned()),
+            base_commit: None,
+            head_commit: None,
+            commits: Vec::new(),
+            changed_files: Vec::new(),
+            diff_stat: None,
+            diff_summary: None,
+            verify: None,
+            agent: None,
+            reviewer: Some(ReviewerOutcome {
+                verdict: None,
+                findings: Vec::new(),
+                feedback: None,
+                summary: None,
+                failure: Some(CommandError::new(
+                    "reviewer_config_failed",
+                    ProtocolFailureClass::Infrastructure,
+                    false,
+                    "Reviewer output was malformed.",
+                )),
+                session_id: None,
+            }),
+            failure: Some(RunTaskFailure {
+                reason: WireFailureReason::ReviewerConfigFailed,
+                classification: ProtocolFailureClass::Infrastructure,
+                message: "Reviewer output was malformed.".to_owned(),
+                diagnostics: serde_json::Map::new(),
+                retryable: false,
+            }),
+            dirty_tree: true,
+            summary: None,
+            artifacts: Vec::new(),
+        })),
+        error: Some(CommandError::new(
+            "reviewer_config_failed",
+            ProtocolFailureClass::Infrastructure,
+            false,
+            "Reviewer output was malformed.",
+        )),
+        ..request.clone()
+    };
+    assert!(failed_request.validate().is_ok());
+    roundtrip(&failed_request);
+
+    let mut empty_reviewer = failed_request;
+    if let Some(CommandResultPayload::RunTask(result)) = empty_reviewer.result.as_mut() {
+        result.reviewer = Some(ReviewerOutcome {
+            verdict: None,
+            findings: Vec::new(),
+            feedback: None,
+            summary: None,
+            failure: None,
+            session_id: None,
+        });
+    }
+    assert!(
+        empty_reviewer
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/result/reviewer/verdict")
+    );
+
+    let merge_result = MergeRunResult {
+        target_branch: "dev".to_owned(),
+        task_branch: Some(format!("atrium/task-{TASK_ID}")),
+        merge_commit: Some("fedcba9876543210".to_owned()),
+        target_head: Some("fedcba9876543210".to_owned()),
+        merged: true,
+        conflict: None,
+        failure_reason: None,
+        failure: None,
+        post_merge_status: Some("merged".to_owned()),
+    };
+    let merge_request = sample_result_request(CommandResultPayload::MergeRun(merge_result));
+    assert!(merge_request.validate().is_ok());
+    roundtrip(&merge_request);
+
+    let mut conflict_result = MergeRunResult {
+        target_branch: "dev".to_owned(),
+        task_branch: Some(format!("atrium/task-{TASK_ID}")),
+        merge_commit: None,
+        target_head: Some("1111111111111111".to_owned()),
+        merged: false,
+        conflict: Some(GitConflictInfo {
+            paths: vec!["src/footer.rs".to_owned()],
+            message: Some("Merge conflict; target left unchanged.".to_owned()),
+        }),
+        failure_reason: Some("worktree_conflict".to_owned()),
+        failure: Some(CommandError::new(
+            "worktree_conflict",
+            ProtocolFailureClass::Infrastructure,
+            false,
+            "Merge conflicted and was aborted.",
+        )),
+        post_merge_status: Some("target_unchanged".to_owned()),
+    };
+    let conflict_request =
+        sample_result_request(CommandResultPayload::MergeRun(conflict_result.clone()));
+    assert!(conflict_request.validate().is_ok());
+    roundtrip(&conflict_request);
+    conflict_result.merged = true;
+    let bad_merged = sample_result_request(CommandResultPayload::MergeRun(conflict_result));
+    assert!(
+        bad_merged
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/result/merge_commit")
+    );
 }
 
 #[test]

@@ -21,6 +21,7 @@ pub mod health;
 pub mod projects;
 pub mod queue;
 pub mod tokens;
+pub mod worker_api;
 
 use std::sync::Arc;
 
@@ -41,6 +42,7 @@ pub struct AppState {
     auth: Arc<auth::AuthState>,
     artifacts: Arc<artifacts::ArtifactStore>,
     sse_config: events_api::SseConfig,
+    worker_completion_hook: Arc<dyn queue::CommandCompletionHook>,
 }
 
 impl AppState {
@@ -77,6 +79,7 @@ impl AppState {
             auth,
             artifacts: Arc::new(artifacts::ArtifactStore::from_env()),
             sse_config: events_api::SseConfig::from_env(),
+            worker_completion_hook: Arc::new(queue::NoopCompletionHook),
         }
     }
 
@@ -123,6 +126,22 @@ impl AppState {
         self.sse_config = sse_config;
         self
     }
+
+    /// Returns the completion hook invoked transactionally when a worker result is first stored.
+    #[must_use]
+    pub fn worker_completion_hook(&self) -> &dyn queue::CommandCompletionHook {
+        self.worker_completion_hook.as_ref()
+    }
+
+    /// Installs the P2-06 run/review completion hook (tests may inject a stub hook).
+    #[must_use]
+    pub fn with_worker_completion_hook(
+        mut self,
+        hook: Arc<dyn queue::CommandCompletionHook>,
+    ) -> Self {
+        self.worker_completion_hook = hook;
+        self
+    }
 }
 
 /// Builds the complete HTTP router.
@@ -147,6 +166,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(tokens::router())
         .merge(api::router())
         .merge(events_api::router())
+        .merge(worker_api::router())
         .fallback(fallback_not_found)
         // P1-05 token policy enforcement: bearer PAT/agent-token restrictions are applied ahead
         // of every module router; session-authenticated requests pass through untouched.

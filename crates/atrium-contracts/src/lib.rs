@@ -137,14 +137,17 @@ pub use tokens::{
 };
 pub use validation::{Validate, ValidationIssue, ValidationLocation, sort_issues};
 pub use worker::{
-    ActiveLease, ClaimRequest, ClaimResponse, CommandBudget, CommandCommandPayload,
+    ActiveLease, AgentRunStats, ClaimRequest, ClaimResponse, CommandBudget, CommandCommandPayload,
     CommandEnvelope, CommandError, CommandKind, CommandPayload, CommandResult,
     CommandResultPayload, CommandResultRequest, CommandResultResponse, CommandResultStatus,
-    DesignRenderCommandPayload, DesignRenderResult, EvidenceKind, EvidenceRef, GitAction,
-    GitCommandPayload, GitConflictInfo, GitResult, HeartbeatRequest, HeartbeatResponse,
-    LeaseExtendRequest, LeaseExtendResponse, OpencodeCapability, OpencodeCommandPayload,
-    OpencodeInvocation, OpencodeResult, PromptPayload, RegisterRequest, RegisterResponse,
-    SandboxMode, ToolchainInfo, ToolchainPathClass, WORKER_PROTOCOL_VERSION, WorkerArtifactRef,
+    CommitSummary, DesignRenderCommandPayload, DesignRenderResult, EvidenceKind, EvidenceRef,
+    GitAction, GitCommandPayload, GitConflictInfo, GitResult, HeartbeatRequest, HeartbeatResponse,
+    KnowledgeCitation, LeaseExtendRequest, LeaseExtendResponse, MergeRunPayload, MergeRunResult,
+    OpencodeCapability, OpencodeCommandPayload, OpencodeInvocation, OpencodeResult,
+    ProjectRepoContext, PromptCitationScope, PromptPayload, RegisterRequest, RegisterResponse,
+    ReviewerOutcome, ReviewerTemplate, RunTaskFailure, RunTaskFeedback, RunTaskLimits,
+    RunTaskPayload, RunTaskProject, RunTaskResult, RunTaskTask, SandboxMode, ToolchainInfo,
+    ToolchainPathClass, VerifyEvidence, WORKER_PROTOCOL_VERSION, WorkerArtifactRef,
     WorkerCapabilities, WorkerCapacity, WorkerDesiredState, WorkerErrorEnvelope,
     WorkerEventBatchRequest, WorkerEventBatchResponse, WorkerLoad, WorkerRestartPolicy,
     WorkerRunEvent, WorkerRunEventType, WorkerRuntimeStatus, WorkerUpdateCommandPayload,

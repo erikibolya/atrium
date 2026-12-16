@@ -1,0 +1,735 @@
+//! Worker configuration loading, token-file security checks and stable local worker key state.
+//!
+//! Environment keys align with `deploy/wsl/worker.env.example`. The scoped agent token is read
+//! from `ATRIUM_WORKER_TOKEN_FILE`; on Unix the file must be a regular, non-symlink file with no
+//! group/other permission bits (`0600`/`0400`). Secrets are held in [`SecretToken`] whose
+//! `Debug`/`Display` output is always redacted and are never included in error messages.
+//!
+//! The stable local `worker_key` is persisted under `ATRIUM_WORKER_DATA_DIR`; loading or creating
+//! it is the only state written by configuration/runtime startup (under the configured data dir),
+//! never to host configuration files.
+
+use std::fmt;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use url::Url;
+
+/// Environment variable holding the server base URL.
+pub const SERVER_URL_ENV: &str = "ATRIUM_SERVER_URL";
+/// Environment variable holding the worker display name.
+pub const WORKER_NAME_ENV: &str = "ATRIUM_WORKER_NAME";
+/// Environment variable holding the agent token file path.
+pub const TOKEN_FILE_ENV: &str = "ATRIUM_WORKER_TOKEN_FILE";
+/// Environment variable holding the worker data directory.
+pub const DATA_DIR_ENV: &str = "ATRIUM_WORKER_DATA_DIR";
+/// Environment variable holding the base repository root.
+pub const REPO_ROOT_ENV: &str = "ATRIUM_WORKER_REPO_ROOT";
+/// Environment variable holding the worktree root.
+pub const WORKTREE_ROOT_ENV: &str = "ATRIUM_WORKER_WORKTREE_ROOT";
+/// Environment variable holding the temporary/run root.
+pub const TMP_ROOT_ENV: &str = "ATRIUM_WORKER_TMP_ROOT";
+/// Environment variable holding the allowlisted toolchain PATH.
+pub const TOOLCHAIN_PATH_ENV: &str = "ATRIUM_WORKER_TOOLCHAIN_PATH";
+/// Environment variable holding the `OpenCode` binary path.
+pub const OPENCODE_BIN_ENV: &str = "ATRIUM_WORKER_OPENCODE_BIN";
+/// Environment variable holding the owner-managed `OpenCode` config/auth directory.
+pub const OPENCODE_CONFIG_DIR_ENV: &str = "ATRIUM_WORKER_OPENCODE_CONFIG_DIR";
+/// Environment variable selecting the runtime (`opencode` or CI-only `fake`).
+pub const RUNTIME_ENV: &str = "ATRIUM_WORKER_RUNTIME";
+/// Environment variable holding the worker capacity in concurrent command slots.
+pub const CAPACITY_ENV: &str = "ATRIUM_WORKER_CAPACITY";
+/// Environment variable holding the claim poll interval in milliseconds.
+pub const POLL_INTERVAL_ENV: &str = "ATRIUM_WORKER_POLL_INTERVAL_MS";
+/// Environment variable holding the heartbeat interval in milliseconds.
+pub const HEARTBEAT_INTERVAL_ENV: &str = "ATRIUM_WORKER_HEARTBEAT_INTERVAL_MS";
+/// Environment variable holding the initial lease TTL in milliseconds.
+pub const LEASE_TTL_ENV: &str = "ATRIUM_WORKER_LEASE_TTL_MS";
+/// Environment variable holding the `tracing` log filter.
+pub const LOG_FILTER_ENV: &str = "RUST_LOG";
+
+/// Default server URL for local development.
+pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
+/// Default worker display name.
+pub const DEFAULT_WORKER_NAME: &str = "atrium-worker";
+/// Default capacity (one concurrent command).
+pub const DEFAULT_CAPACITY: u32 = 1;
+/// Default claim poll interval (2 seconds).
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
+/// Default heartbeat interval (10 seconds).
+pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 10_000;
+/// Default lease TTL hint (120 seconds).
+pub const DEFAULT_LEASE_TTL_MS: u64 = 120_000;
+/// Maximum supported worker capacity.
+pub const MAX_CAPACITY: u32 = 1024;
+/// Default log filter.
+pub const DEFAULT_LOG_FILTER: &str = "atrium_worker=info";
+/// File name of the stable local worker key under the data dir.
+pub const WORKER_KEY_FILE_NAME: &str = "worker_key";
+
+/// Agent token wrapper whose `Debug`/`Display` output never reveals the secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretToken(String);
+
+impl SecretToken {
+    /// Wraps a raw token value.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Returns the raw token for an explicit Authorization header.
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+
+    /// True when no token was loaded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("\"[REDACTED]\"")
+    }
+}
+
+impl fmt::Display for SecretToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
+/// Worker runtime selection configured by `ATRIUM_WORKER_RUNTIME`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerRuntimeKind {
+    /// Real owner-provided `OpenCode` runtime.
+    Opencode,
+    /// Deterministic fake runtime for CI/tests only.
+    Fake,
+}
+
+impl WorkerRuntimeKind {
+    /// Returns the stable configuration name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Opencode => "opencode",
+            Self::Fake => "fake",
+        }
+    }
+}
+
+/// Validated worker configuration.
+#[derive(Clone)]
+pub struct WorkerConfig {
+    server_url: String,
+    worker_name: String,
+    token_file: PathBuf,
+    token: SecretToken,
+    data_dir: PathBuf,
+    repo_root: PathBuf,
+    worktree_root: PathBuf,
+    tmp_root: PathBuf,
+    toolchain_path: Vec<PathBuf>,
+    opencode_bin: PathBuf,
+    opencode_config_dir: Option<PathBuf>,
+    runtime: WorkerRuntimeKind,
+    capacity: u32,
+    poll_interval: Duration,
+    heartbeat_interval: Duration,
+    lease_ttl: Duration,
+    log_filter: String,
+}
+
+impl fmt::Debug for WorkerConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WorkerConfig")
+            .field("server_url", &self.server_url)
+            .field("worker_name", &self.worker_name)
+            .field("token_file", &self.token_file)
+            .field("token", &"[REDACTED]")
+            .field("data_dir", &self.data_dir)
+            .field("repo_root", &self.repo_root)
+            .field("worktree_root", &self.worktree_root)
+            .field("tmp_root", &self.tmp_root)
+            .field("toolchain_path", &self.toolchain_path)
+            .field("opencode_bin", &self.opencode_bin)
+            .field("opencode_config_dir", &self.opencode_config_dir)
+            .field("runtime", &self.runtime)
+            .field("capacity", &self.capacity)
+            .field("poll_interval", &self.poll_interval)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("lease_ttl", &self.lease_ttl)
+            .field("log_filter", &self.log_filter)
+            .finish()
+    }
+}
+
+/// Configuration loading/validation errors with fixed, secret-free messages.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// A required environment variable is missing.
+    #[error("{0} is required")]
+    Missing(&'static str),
+    /// The server URL is not a valid `http://` URL without credentials/query/fragment.
+    #[error("ATRIUM_SERVER_URL must be a valid http:// URL without credentials")]
+    InvalidServerUrl,
+    /// Only plain loopback HTTP is supported by the P2 worker transport.
+    #[error("ATRIUM_SERVER_URL must use http:// in P2 (no TLS stack)")]
+    UnsupportedServerScheme,
+    /// A path setting is relative or malformed.
+    #[error("{0} must be an absolute path")]
+    InvalidPath(&'static str),
+    /// Token file does not exist or is not readable.
+    #[error("worker token file is missing or unreadable")]
+    TokenFileUnreadable,
+    /// Token file is not a regular file.
+    #[error("worker token file must be a regular file")]
+    TokenFileNotRegular,
+    /// Token file is a symlink.
+    #[error("worker token file must not be a symlink")]
+    TokenFileSymlink,
+    /// Token file is group/world accessible on Unix.
+    #[error("worker token file is group/world readable; require mode 0600 or 0400")]
+    InsecureTokenPermissions,
+    /// Token file is empty.
+    #[error("worker token file is empty")]
+    TokenFileEmpty,
+    /// Token value is malformed/multiline/not an agent token.
+    #[error("worker token file does not contain a single atr_agt_ agent token")]
+    InvalidTokenFormat,
+    /// Runtime setting is not recognized.
+    #[error("ATRIUM_WORKER_RUNTIME must be opencode or fake")]
+    InvalidRuntime,
+    /// An integer setting is out of range.
+    #[error("{0} has an invalid value")]
+    InvalidNumber(&'static str),
+    /// Local worker key state could not be loaded or created.
+    #[error("worker_key state under ATRIUM_WORKER_DATA_DIR is unavailable or malformed")]
+    WorkerKeyState,
+    /// Secure random generation for a new worker key failed.
+    #[error("failed to generate worker key")]
+    WorkerKeyGeneration,
+}
+
+/// Returns true when Unix permission bits contain no group/other access.
+#[must_use]
+pub const fn token_mode_is_secure(mode: u32) -> bool {
+    mode.trailing_zeros() >= 6
+}
+
+/// Returns the compile-time worker package version.
+#[must_use]
+pub fn worker_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Returns the compile-time worker build commit (`ATRIUM_BUILD_COMMIT`) or `unknown`.
+///
+/// No fake hash is ever invented; a build without commit metadata reports `unknown` and the
+/// server treats unknown builds as stale whenever an expected commit is configured.
+#[must_use]
+pub fn build_commit() -> String {
+    option_env!("ATRIUM_BUILD_COMMIT")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| "unknown".to_owned(), str::to_owned)
+}
+
+fn lookup_trimmed<F>(lookup: &F, name: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(name)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_absolute_path(value: &str, name: &'static str) -> Result<PathBuf, ConfigError> {
+    if value.contains('\0') || value.chars().any(char::is_control) {
+        return Err(ConfigError::InvalidPath(name));
+    }
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err(ConfigError::InvalidPath(name));
+    }
+    Ok(path)
+}
+
+fn parse_millis(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+    default_ms: u64,
+    max_ms: u64,
+) -> Result<Duration, ConfigError> {
+    let Some(raw) = lookup_trimmed(lookup, name) else {
+        return Ok(Duration::from_millis(default_ms));
+    };
+    let value = raw
+        .parse::<u64>()
+        .map_err(|_| ConfigError::InvalidNumber(name))?;
+    if value == 0 || value > max_ms {
+        return Err(ConfigError::InvalidNumber(name));
+    }
+    Ok(Duration::from_millis(value))
+}
+
+fn parse_server_url(raw: &str) -> Result<String, ConfigError> {
+    let parsed = Url::parse(raw).map_err(|_| ConfigError::InvalidServerUrl)?;
+    if parsed.scheme() != "http" {
+        return Err(ConfigError::UnsupportedServerScheme);
+    }
+    if parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(ConfigError::InvalidServerUrl);
+    }
+    Ok(raw.trim_end_matches('/').to_owned())
+}
+
+fn parse_toolchain_path(raw: &str) -> Result<Vec<PathBuf>, ConfigError> {
+    let mut paths = Vec::new();
+    for path in std::env::split_paths(raw) {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let text = path.to_string_lossy();
+        if text.contains('\0') || text.chars().any(char::is_control) {
+            return Err(ConfigError::InvalidPath(TOOLCHAIN_PATH_ENV));
+        }
+        paths.push(path);
+    }
+    if paths.is_empty() {
+        return Err(ConfigError::InvalidPath(TOOLCHAIN_PATH_ENV));
+    }
+    Ok(paths)
+}
+
+/// Loads and validates the token file, rejecting group/world-readable files on Unix.
+///
+/// # Errors
+///
+/// Returns a fixed, secret-free [`ConfigError`] when the file is missing, not a regular file, a
+/// symlink, insecure on Unix, empty or not a single `atr_agt_...` token.
+pub fn read_token_file(path: &Path) -> Result<SecretToken, ConfigError> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| ConfigError::TokenFileUnreadable)?;
+    if metadata.file_type().is_symlink() {
+        return Err(ConfigError::TokenFileSymlink);
+    }
+    if !metadata.is_file() {
+        return Err(ConfigError::TokenFileNotRegular);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = metadata.permissions().mode() & 0o777;
+        if !token_mode_is_secure(mode) {
+            return Err(ConfigError::InsecureTokenPermissions);
+        }
+    }
+    let content = fs::read_to_string(path).map_err(|_| ConfigError::TokenFileUnreadable)?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::TokenFileEmpty);
+    }
+    if trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains('\0')
+        || !trimmed.starts_with("atr_agt_")
+        || trimmed.len() > 512
+    {
+        return Err(ConfigError::InvalidTokenFormat);
+    }
+    Ok(SecretToken::new(trimmed))
+}
+
+/// Validates a token file mode with an injectable Unix mode value (cross-platform test seam).
+///
+/// Returns [`ConfigError::InsecureTokenPermissions`] when `unix_mode` has group/other bits.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::InsecureTokenPermissions`] for insecure mode bits.
+pub fn validate_token_mode(unix_mode: u32) -> Result<(), ConfigError> {
+    if token_mode_is_secure(unix_mode) {
+        Ok(())
+    } else {
+        Err(ConfigError::InsecureTokenPermissions)
+    }
+}
+
+impl WorkerConfig {
+    /// Loads and validates configuration from the process environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed, secret-free [`ConfigError`] when required settings are missing/invalid or
+    /// the token file fails permission/format checks.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Loads and validates configuration from a caller-provided lookup function and token file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed, secret-free [`ConfigError`] when settings are missing/invalid or the token
+    /// file fails permission/format checks.
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let server_raw = lookup_trimmed(&lookup, SERVER_URL_ENV)
+            .unwrap_or_else(|| DEFAULT_SERVER_URL.to_owned());
+        let server_url = parse_server_url(&server_raw)?;
+        let worker_name = lookup_trimmed(&lookup, WORKER_NAME_ENV)
+            .unwrap_or_else(|| DEFAULT_WORKER_NAME.to_owned());
+        if worker_name.chars().count() > 120 || worker_name.chars().any(char::is_control) {
+            return Err(ConfigError::InvalidPath(WORKER_NAME_ENV));
+        }
+        let token_file_raw =
+            lookup_trimmed(&lookup, TOKEN_FILE_ENV).ok_or(ConfigError::Missing(TOKEN_FILE_ENV))?;
+        let token_file = parse_absolute_path(&token_file_raw, TOKEN_FILE_ENV)?;
+        let token = read_token_file(&token_file)?;
+        let data_dir_raw =
+            lookup_trimmed(&lookup, DATA_DIR_ENV).ok_or(ConfigError::Missing(DATA_DIR_ENV))?;
+        let data_dir = parse_absolute_path(&data_dir_raw, DATA_DIR_ENV)?;
+        let repo_root = lookup_trimmed(&lookup, REPO_ROOT_ENV).map_or_else(
+            || Ok(data_dir.join("repos")),
+            |value| parse_absolute_path(&value, REPO_ROOT_ENV),
+        )?;
+        let worktree_root = lookup_trimmed(&lookup, WORKTREE_ROOT_ENV).map_or_else(
+            || Ok(data_dir.join("worktrees")),
+            |value| parse_absolute_path(&value, WORKTREE_ROOT_ENV),
+        )?;
+        let tmp_root = lookup_trimmed(&lookup, TMP_ROOT_ENV).map_or_else(
+            || Ok(data_dir.join("tmp")),
+            |value| parse_absolute_path(&value, TMP_ROOT_ENV),
+        )?;
+        let toolchain_raw = lookup_trimmed(&lookup, TOOLCHAIN_PATH_ENV)
+            .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_owned());
+        let toolchain_path = parse_toolchain_path(&toolchain_raw)?;
+        let opencode_bin_raw =
+            lookup_trimmed(&lookup, OPENCODE_BIN_ENV).unwrap_or_else(|| "opencode".to_owned());
+        if opencode_bin_raw.contains('\0')
+            || opencode_bin_raw.chars().any(char::is_control)
+            || opencode_bin_raw.len() > 1024
+        {
+            return Err(ConfigError::InvalidPath(OPENCODE_BIN_ENV));
+        }
+        let opencode_bin = PathBuf::from(opencode_bin_raw);
+        let opencode_config_dir = lookup_trimmed(&lookup, OPENCODE_CONFIG_DIR_ENV)
+            .map(|value| parse_absolute_path(&value, OPENCODE_CONFIG_DIR_ENV))
+            .transpose()?;
+        let runtime = match lookup_trimmed(&lookup, RUNTIME_ENV).as_deref() {
+            None | Some("opencode") => WorkerRuntimeKind::Opencode,
+            Some("fake") => WorkerRuntimeKind::Fake,
+            Some(_) => return Err(ConfigError::InvalidRuntime),
+        };
+        let capacity = match lookup_trimmed(&lookup, CAPACITY_ENV) {
+            None => DEFAULT_CAPACITY,
+            Some(value) => {
+                let parsed = value
+                    .parse::<u32>()
+                    .map_err(|_| ConfigError::InvalidNumber(CAPACITY_ENV))?;
+                if parsed == 0 || parsed > MAX_CAPACITY {
+                    return Err(ConfigError::InvalidNumber(CAPACITY_ENV));
+                }
+                parsed
+            }
+        };
+        let poll_interval = parse_millis(
+            &lookup,
+            POLL_INTERVAL_ENV,
+            DEFAULT_POLL_INTERVAL_MS,
+            3_600_000,
+        )?;
+        let heartbeat_interval = parse_millis(
+            &lookup,
+            HEARTBEAT_INTERVAL_ENV,
+            DEFAULT_HEARTBEAT_INTERVAL_MS,
+            3_600_000,
+        )?;
+        let lease_ttl = parse_millis(&lookup, LEASE_TTL_ENV, DEFAULT_LEASE_TTL_MS, 3_600_000)?;
+        let log_filter = lookup_trimmed(&lookup, LOG_FILTER_ENV)
+            .unwrap_or_else(|| DEFAULT_LOG_FILTER.to_owned());
+        Ok(Self {
+            server_url,
+            worker_name,
+            token_file,
+            token,
+            data_dir,
+            repo_root,
+            worktree_root,
+            tmp_root,
+            toolchain_path,
+            opencode_bin,
+            opencode_config_dir,
+            runtime,
+            capacity,
+            poll_interval,
+            heartbeat_interval,
+            lease_ttl,
+            log_filter,
+        })
+    }
+
+    /// Server base URL (`http://host:port`, no trailing slash).
+    #[must_use]
+    pub fn server_url(&self) -> &str {
+        &self.server_url
+    }
+
+    /// Worker display name.
+    #[must_use]
+    pub fn worker_name(&self) -> &str {
+        &self.worker_name
+    }
+
+    /// Token file path (contents are never exposed through Debug).
+    #[must_use]
+    pub fn token_file(&self) -> &Path {
+        &self.token_file
+    }
+
+    /// Scoped agent token secret.
+    #[must_use]
+    pub const fn token(&self) -> &SecretToken {
+        &self.token
+    }
+
+    /// Worker data directory.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Base repository root.
+    #[must_use]
+    pub fn repo_root(&self) -> &Path {
+        &self.repo_root
+    }
+
+    /// Task worktree root.
+    #[must_use]
+    pub fn worktree_root(&self) -> &Path {
+        &self.worktree_root
+    }
+
+    /// Temp/run root.
+    #[must_use]
+    pub fn tmp_root(&self) -> &Path {
+        &self.tmp_root
+    }
+
+    /// Allowlisted toolchain directories.
+    #[must_use]
+    pub fn toolchain_path(&self) -> &[PathBuf] {
+        &self.toolchain_path
+    }
+
+    /// Toolchain PATH string joined with the platform separator.
+    #[must_use]
+    pub fn toolchain_path_string(&self) -> String {
+        std::env::join_paths(&self.toolchain_path).map_or_else(
+            |_| String::new(),
+            |value| value.to_string_lossy().into_owned(),
+        )
+    }
+
+    /// Configured `OpenCode` binary path/name.
+    #[must_use]
+    pub fn opencode_bin(&self) -> &Path {
+        &self.opencode_bin
+    }
+
+    /// Optional owner-managed `OpenCode` config/auth directory.
+    #[must_use]
+    pub fn opencode_config_dir(&self) -> Option<&Path> {
+        self.opencode_config_dir.as_deref()
+    }
+
+    /// Selected runtime (`opencode` or fake).
+    #[must_use]
+    pub const fn runtime(&self) -> WorkerRuntimeKind {
+        self.runtime
+    }
+
+    /// Configured concurrency capacity.
+    #[must_use]
+    pub const fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    /// Configured claim poll interval.
+    #[must_use]
+    pub const fn poll_interval(&self) -> Duration {
+        self.poll_interval
+    }
+
+    /// Configured heartbeat interval hint.
+    #[must_use]
+    pub const fn heartbeat_interval(&self) -> Duration {
+        self.heartbeat_interval
+    }
+
+    /// Configured lease TTL hint.
+    #[must_use]
+    pub const fn lease_ttl(&self) -> Duration {
+        self.lease_ttl
+    }
+
+    /// Configured tracing filter directive.
+    #[must_use]
+    pub fn log_filter(&self) -> &str {
+        &self.log_filter
+    }
+
+    /// Detects the `OpenCode` version string or returns `unknown` (never fabricates a version).
+    #[must_use]
+    pub fn detected_opencode_version(&self) -> String {
+        probe_version(
+            &self.opencode_bin.to_string_lossy(),
+            &["--version"],
+            &self.toolchain_path_string(),
+        )
+        .unwrap_or_else(|| "unknown".to_owned())
+    }
+
+    /// Detects the git version when available in the allowlisted toolchain PATH.
+    #[must_use]
+    pub fn detected_git_version(&self) -> Option<String> {
+        probe_version("git", &["--version"], &self.toolchain_path_string())
+    }
+
+    /// Creates the configured writable roots (data/repo/worktree/tmp) if missing.
+    ///
+    /// Only writes inside the configured roots. On Unix newly-created data/tmp roots are `0700`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::WorkerKeyState`] when directory creation fails.
+    pub fn ensure_directories(&self) -> Result<(), ConfigError> {
+        for (path, private) in [
+            (&self.data_dir, true),
+            (&self.repo_root, false),
+            (&self.worktree_root, false),
+            (&self.tmp_root, true),
+        ] {
+            if !path.exists() {
+                fs::create_dir_all(path).map_err(|_| ConfigError::WorkerKeyState)?;
+                #[cfg(unix)]
+                if private {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                }
+                #[cfg(not(unix))]
+                let _ = private;
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads the stable local `worker_key` from the data dir or creates it atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::WorkerKeyState`] / [`ConfigError::WorkerKeyGeneration`] when the
+    /// key file or data directory cannot be read/created or contains invalid data.
+    pub fn load_or_create_worker_key(&self) -> Result<String, ConfigError> {
+        self.ensure_directories()?;
+        let path = self.data_dir.join(WORKER_KEY_FILE_NAME);
+        if path.exists() {
+            return read_worker_key(&path);
+        }
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| ConfigError::WorkerKeyGeneration)?;
+        let mut key = String::with_capacity(3 + 32);
+        key.push_str("wk_");
+        for byte in bytes {
+            let _ = write!(key, "{byte:02x}");
+        }
+        let temp_path = self
+            .data_dir
+            .join(format!("{WORKER_KEY_FILE_NAME}.tmp-{}", std::process::id()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp_path)?;
+            writeln!(file, "{key}")?;
+            file.sync_all()?;
+            fs::rename(&temp_path, &path)
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            if path.exists() {
+                return read_worker_key(&path);
+            }
+            let _ = error;
+            return Err(ConfigError::WorkerKeyState);
+        }
+        Ok(key)
+    }
+}
+
+fn read_worker_key(path: &Path) -> Result<String, ConfigError> {
+    let content = fs::read_to_string(path).map_err(|_| ConfigError::WorkerKeyState)?;
+    let key = content.trim();
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+    {
+        return Err(ConfigError::WorkerKeyState);
+    }
+    Ok(key.to_owned())
+}
+
+fn probe_version(program: &str, args: &[&str], path_env: &str) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .env_clear()
+        .env("PATH", path_env)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let combined = if output.stdout.is_empty() {
+        output.stderr
+    } else {
+        output.stdout
+    };
+    let text = String::from_utf8_lossy(&combined);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let token = line.split_whitespace().last().unwrap_or(line);
+    let version: String = token
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(64)
+        .collect();
+    (!version.is_empty()).then_some(version)
+}
+
+/// Formats the configured data-dir worker key path for diagnostics without reading the file.
+#[must_use]
+pub fn worker_key_path(config: &WorkerConfig) -> PathBuf {
+    config.data_dir().join(WORKER_KEY_FILE_NAME)
+}

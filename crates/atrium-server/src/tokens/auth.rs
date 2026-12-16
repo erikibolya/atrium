@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use atrium_contracts::auth::{AccountStatus, PrincipalKind};
-use atrium_contracts::ids::{AgentTokenId, PatId, ProjectId};
+use atrium_contracts::ids::{AgentTokenId, PatId, ProjectId, WorkerId};
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -328,6 +328,18 @@ impl DbBearerTokenAuthenticator {
                 "failed to update agent token last_used_at"
             );
         }
+        let bound_worker_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT worker_id FROM agent_tokens WHERE id = $1")
+                .bind(record.id)
+                .fetch_one(self.repository.pool())
+                .await
+                .map_err(|error| {
+                    tracing::error!(
+                        error = %redact_log_message(&error.to_string()),
+                        "agent token worker binding lookup failed"
+                    );
+                    ApiError::internal_error()
+                })?;
         self.rate_limiter.clear(token_key);
         let project_ids = record
             .project_ids
@@ -343,7 +355,7 @@ impl DbBearerTokenAuthenticator {
             false,
             None,
             Some(AgentTokenId::from_uuid(record.id)),
-            None,
+            bound_worker_id.map(WorkerId::from_uuid),
         ))
     }
 

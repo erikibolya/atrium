@@ -8,6 +8,8 @@
   "arch": "x86_64",
   "capabilities": {
     "command_kinds": [
+      "run_task",
+      "merge_run",
       "opencode",
       "command",
       "git",

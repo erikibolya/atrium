@@ -1,0 +1,26 @@
+{
+  "protocol_version": 1,
+  "command_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10",
+  "idempotency_key": "merge_run:0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e04",
+  "attempt": 1,
+  "kind": "merge_run",
+  "lease_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e11",
+  "lease_token": "TEST_lease_token_fixture",
+  "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+  "task_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03",
+  "run_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e04",
+  "issued_at": "2026-12-15T12:34:56.789Z",
+  "expires_at": "2026-12-15T12:36:56.789Z",
+  "payload": {
+    "project": {
+      "project_name": "Atrium",
+      "default_branch": "dev",
+      "repository_url": "file:///srv/atrium/repo.git"
+    },
+    "task_branch": "atrium/task-0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03",
+    "target_branch": "dev",
+    "expected_base_commit": "0123456789abcdef",
+    "expected_head_commit": "abcdef0123456789",
+    "run_attempt": 1
+  }
+}

@@ -72,14 +72,17 @@ they are part of the contracts baseline and should be reflected by server/worker
    known resources; PATs reject `worker:*` scopes and agent tokens accept only `worker:*` scopes.
 5. **CSRF/header names.** Constants follow CONTRACTS §3.1: cookie `atrium_session`, CSRF cookie
    `atrium_csrf`, header `X-CSRF-Token` (not the P1-02 note's `X-Atrium-CSRF`).
-6. **Worker command kinds.** `CommandKind` registers the five CONTRACTS §6.2 kinds:
-   `opencode`, `command`, `git`, `design.render`, `worker.update`. The P2-02 task note's
-   high-level `run_task`/`merge_run` names are not defined here; P2-02 must either extend the
-   registry additively (preferred: map executor phases onto the five kinds or add optional/new
-   kinds with orchestrator coordination) or record a contract edit. Command payloads deliberately
-   do not duplicate envelope fields (`task_id`/`run_id`) per CONTRACTS §6.2. Lease extension is
-   documented at `/leases/{lease_id}/extend` (CONTRACTS); the OpenAPI also lists P2-02's
-   `/leases/{lease_id}/heartbeat` alias using the same request/response DTOs.
+6. **Worker command kinds.** P2-02 extends `CommandKind` additively with the two-phase
+   `run_task` and `merge_run` kinds used by the durable P2-01 queue while retaining the five P1
+   CONTRACTS §6.2 kinds (`opencode`, `command`, `git`, `design.render`, `worker.update`).
+   `RunTaskPayload` carries task/project/branch/limits/feedback context plus server-rendered agent
+   prompt and reviewer template/knowledge citations; `MergeRunPayload` carries redacted repository
+   context, task branch, default-branch target (never `main`/`master`), expected base/head commits
+   and run attempt. `RunTaskResult` / `MergeRunResult` mirror the typed evidence/failure/conflict
+   fields. Command payloads deliberately do not duplicate envelope fields (`task_id`/`run_id`) per
+   CONTRACTS §6.2. Lease extension is documented at `/leases/{lease_id}/extend` (CONTRACTS); the
+   OpenAPI lists `/leases/{lease_id}/heartbeat` and `/commands/claim` (with `/claim` alias) using
+   the same request/response DTOs, and heartbeat responses add advisory intervals and `revoked`.
 7. **Optimistic concurrency.** Mutable resource views (`AccountView`, `ProjectView`, `RoleView`,
    `AgentInstanceView`, `TaskView`, `RunView`, `ProjectLoopView`, `DesignStudyView`) carry an
    integer `revision` per CONTRACTS §1.4; PATCH bodies accept optional `expected_revision` as an

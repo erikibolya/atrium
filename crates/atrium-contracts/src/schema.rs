@@ -84,14 +84,17 @@ use crate::tokens::{
 };
 use crate::validation::{ValidationIssue, ValidationLocation};
 use crate::worker::{
-    ActiveLease, AdapterVersionInfo, ClaimRequest, ClaimResponse, CommandBudget,
+    ActiveLease, AdapterVersionInfo, AgentRunStats, ClaimRequest, ClaimResponse, CommandBudget,
     CommandCommandPayload, CommandEnvelope, CommandError, CommandKind, CommandOutputRef,
     CommandPayload, CommandResult, CommandResultPayload, CommandResultRequest,
-    CommandResultResponse, DesignRenderCommandPayload, DesignRenderResult, EvidenceRef,
-    GitCommandPayload, GitConflictInfo, GitResult, HeartbeatRequest, HeartbeatResponse,
-    LeaseExtendRequest, LeaseExtendResponse, OpencodeCapability, OpencodeCommandPayload,
-    OpencodeInvocation, OpencodeResult, PromptPayload, RegisterRequest, RegisterResponse,
-    ToolchainInfo, WORKER_PROTOCOL_VERSION, WorkerArtifactRef, WorkerCapabilities, WorkerCapacity,
+    CommandResultResponse, CommitSummary, DesignRenderCommandPayload, DesignRenderResult,
+    EvidenceRef, GitCommandPayload, GitConflictInfo, GitResult, HeartbeatRequest,
+    HeartbeatResponse, KnowledgeCitation, LeaseExtendRequest, LeaseExtendResponse, MergeRunPayload,
+    MergeRunResult, OpencodeCapability, OpencodeCommandPayload, OpencodeInvocation, OpencodeResult,
+    ProjectRepoContext, PromptCitationScope, PromptPayload, RegisterRequest, RegisterResponse,
+    ReviewerOutcome, ReviewerTemplate, RunTaskFailure, RunTaskFeedback, RunTaskLimits,
+    RunTaskPayload, RunTaskProject, RunTaskResult, RunTaskTask, ToolchainInfo, VerifyEvidence,
+    WORKER_PROTOCOL_VERSION, WorkerArtifactRef, WorkerCapabilities, WorkerCapacity,
     WorkerEventBatchRequest, WorkerEventBatchResponse, WorkerLoad, WorkerPage, WorkerRunEvent,
     WorkerRunEventType, WorkerUpdateCommandPayload, WorkerUpdateResult, WorkerView, WorktreeSpec,
 };
@@ -475,6 +478,23 @@ fn register_event_payload_types(generator: &mut SchemaGenerator) {
 fn register_worker_nested(generator: &mut SchemaGenerator) {
     let _ = register_type::<CommandKind>(generator);
     let _ = register_type::<CommandPayload>(generator);
+    let _ = register_type::<RunTaskPayload>(generator);
+    let _ = register_type::<RunTaskTask>(generator);
+    let _ = register_type::<RunTaskProject>(generator);
+    let _ = register_type::<ReviewerTemplate>(generator);
+    let _ = register_type::<KnowledgeCitation>(generator);
+    let _ = register_type::<PromptCitationScope>(generator);
+    let _ = register_type::<RunTaskFeedback>(generator);
+    let _ = register_type::<RunTaskLimits>(generator);
+    let _ = register_type::<MergeRunPayload>(generator);
+    let _ = register_type::<ProjectRepoContext>(generator);
+    let _ = register_type::<RunTaskResult>(generator);
+    let _ = register_type::<CommitSummary>(generator);
+    let _ = register_type::<VerifyEvidence>(generator);
+    let _ = register_type::<AgentRunStats>(generator);
+    let _ = register_type::<ReviewerOutcome>(generator);
+    let _ = register_type::<RunTaskFailure>(generator);
+    let _ = register_type::<MergeRunResult>(generator);
     let _ = register_type::<OpencodeCommandPayload>(generator);
     let _ = register_type::<CommandCommandPayload>(generator);
     let _ = register_type::<GitCommandPayload>(generator);
@@ -1294,6 +1314,13 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "worker_claim",
         "worker",
         "Claim one queued command (200) or none (204)",
+        "200",
+    );
+    doc.add_post::<ClaimRequest, ClaimResponse>(
+        "/api/v1/worker/commands/claim",
+        "worker_commands_claim",
+        "worker",
+        "Claim one queued command (200 CommandEnvelope or 204 no command)",
         "200",
     );
     doc.add_post::<LeaseExtendRequest, LeaseExtendResponse>(

@@ -119,12 +119,17 @@ dependencies = [
 name = "atrium-worker"
 version = "0.1.0"
 dependencies = [
+ "atrium-contracts",
  "atrium-core",
  "base64",
+ "getrandom",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "url",
 ]
 
