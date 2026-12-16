@@ -253,9 +253,17 @@ describe("Notifications center, badge and tray state", () => {
     const status = screen.getByRole("contentinfo", { name: "Status bar" });
     expect(within(status).getByText("1 unread")).toBeInTheDocument();
     expect(within(status).getByText("1 need attention")).toBeInTheDocument();
-    const inspector = document.querySelector('[data-slot="inspector"]') as HTMLElement;
-    expect(within(inspector).getByText("1", { selector: '[data-slot="inspector-unread"]' })).toBeInTheDocument();
-    expect(within(inspector).getByText("1", { selector: '[data-slot="inspector-attention"]' })).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="inspector"]')).toBeNull();
+    expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Account: Erik Bolya" })).toBeInTheDocument();
+    await user.keyboard("{Control>}k{/Control}");
+    const palette = await screen.findByRole("dialog");
+    expect(within(palette).queryByText("Toggle inspector")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-slot="inspector"]')).toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
 
     await user.click(bell);
     const center = await screen.findByRole("dialog", { name: "Notifications" });
@@ -427,7 +435,8 @@ describe("Notifications center, badge and tray state", () => {
     });
 
     // Enable notifications in Settings; replaying the same event must not duplicate.
-    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("tab", { name: "Notifications" }));
     await user.click(within(dialog).getByLabelText("Show desktop notifications"));

@@ -450,7 +450,7 @@ async fn list_knowledge_inner(
     {
         return Err(invalid_query_value(
             "role_key",
-            "Role key must be programmer, reviewer or orchestrator.",
+            "Role key must be programmer, reviewer, orchestrator or qa.",
         ));
     }
     let stable_key = single_query_value(&params, "stable_key")?.map(str::to_owned);
@@ -774,7 +774,7 @@ async fn get_active_slice(
     {
         return Err(invalid_query_value(
             "role_key",
-            "Role key must be programmer, reviewer or orchestrator.",
+            "Role key must be programmer, reviewer, orchestrator or qa.",
         ));
     }
     let provider = ActiveKnowledgeProvider::new(state.pool().clone());

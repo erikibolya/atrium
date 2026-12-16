@@ -173,6 +173,7 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
               <option value="programmer">{t("knowledge.role.programmer")}</option>
               <option value="reviewer">{t("knowledge.role.reviewer")}</option>
               <option value="orchestrator">{t("knowledge.role.orchestrator")}</option>
+              <option value="qa">{t("knowledge.role.qa")}</option>
             </Select>
           </label>
           <div className="flex items-center gap-1.5">

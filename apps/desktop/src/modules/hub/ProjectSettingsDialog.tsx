@@ -31,6 +31,14 @@ import { TeamsTab } from "./settings/TeamsTab";
 import { WorkingHoursTab } from "./settings/WorkingHoursTab";
 import { HubApiError, type HubApi, type ProjectView } from "./types";
 
+export type ProjectSettingsTab =
+  | "general"
+  | "teams"
+  | "roles-agents"
+  | "budgets"
+  | "schedule"
+  | "members";
+
 export interface ProjectSettingsDialogProps {
   api: HubApi;
   project: ProjectView | null;
@@ -38,6 +46,8 @@ export interface ProjectSettingsDialogProps {
   onOpenChange: (open: boolean) => void;
   onDeleted?: (projectId: string) => void;
   permissions?: HubPermissions;
+  /** Tab selected when the dialog opens (roster admin links). */
+  initialTab?: ProjectSettingsTab;
 }
 
 interface SettingsNotice {
@@ -59,11 +69,13 @@ export function ProjectSettingsDialog({
   onOpenChange,
   onDeleted,
   permissions,
+  initialTab = "general",
 }: ProjectSettingsDialogProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
   const queryClient = useQueryClient();
   const [current, setCurrent] = React.useState<ProjectView | null>(project);
+  const [tab, setTab] = React.useState<ProjectSettingsTab>(initialTab);
   const [name, setName] = React.useState("");
   const [description, setDescription] = React.useState("");
   const [repositoryUrl, setRepositoryUrl] = React.useState("");
@@ -92,6 +104,10 @@ export function ProjectSettingsDialog({
   React.useEffect(() => {
     if (project) setCurrent(project);
   }, [project]);
+
+  React.useEffect(() => {
+    if (open) setTab(initialTab);
+  }, [open, initialTab, project?.id]);
 
   React.useEffect(() => {
     if (!project || !open) return;
@@ -259,7 +275,11 @@ export function ProjectSettingsDialog({
               </Badge>
             </div>
           ) : null}
-          <Tabs defaultValue="general" className="grid gap-3">
+          <Tabs
+            value={tab}
+            onValueChange={(value) => setTab(value as ProjectSettingsTab)}
+            className="grid gap-3"
+          >
             <TabsList
               aria-label={t("settings.tabs.aria")}
               className="h-auto flex-wrap justify-start"

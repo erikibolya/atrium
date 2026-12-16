@@ -116,6 +116,22 @@ export interface CaptureSnapshot {
   captured_at: string;
 }
 
+export interface CaptureThumbnailRequest {
+  source_id: string;
+}
+
+export interface CaptureThumbnail {
+  source_id: string;
+  source_name: string;
+  kind: "screen" | "window";
+  mime: "image/png";
+  width: number;
+  height: number;
+  size_bytes: number;
+  image_data_url: string;
+  captured_at: string;
+}
+
 export interface CaptureVideoStartRequest {
   source_id: string;
   /** Explicit user consent is mandatory before recording starts. */
@@ -142,6 +158,7 @@ export interface CaptureProvider {
   capabilities(): Promise<CaptureCapabilities>;
   listSources(): Promise<CaptureDisplaySource[]>;
   captureSnapshot(request: CaptureSnapshotRequest): Promise<CaptureSnapshot>;
+  captureThumbnail(request: CaptureThumbnailRequest): Promise<CaptureThumbnail>;
   startVideo(request: CaptureVideoStartRequest): Promise<void>;
   stopVideo(): Promise<CaptureVideoResult>;
   cancelVideo(): Promise<void>;

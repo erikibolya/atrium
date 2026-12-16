@@ -851,7 +851,7 @@ export function convertAgentAtrium(rawExport, options = {}) {
       if (!roleKey && typeof record.role_id === "string" && roleNames.has(record.role_id)) {
         roleKey = normalizeRoleName(roleNames.get(record.role_id));
       }
-      if (!["programmer", "reviewer", "orchestrator"].includes(roleKey)) {
+      if (!["programmer", "reviewer", "orchestrator", "qa"].includes(roleKey)) {
         knowledgeCounts.skipped += 1;
         ctx.addWarning("knowledge_role_scope_unsupported", { entity: "knowledge_document", legacy_id: record.id, path: `${path}/role_id` });
         return;

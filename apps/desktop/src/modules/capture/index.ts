@@ -4,7 +4,12 @@ export { captureRouteDescriptor } from "./route";
 export type { CaptureRouteDescriptor } from "./route";
 export { CaptureEditor } from "./CaptureEditor";
 export type { CaptureEditorProps } from "./CaptureEditor";
-export { CaptureSetup } from "./CaptureSetup";
+export {
+  CaptureSetup,
+  CAPTURE_THUMBNAIL_REFRESH_MS,
+  MAX_CAPTURE_THUMBNAIL_WIDTH,
+  MAX_CAPTURE_THUMBNAIL_HEIGHT,
+} from "./CaptureSetup";
 export type { CaptureSetupProps } from "./CaptureSetup";
 export { CaptureI18nProvider, useCaptureI18n } from "./i18n";
 export {

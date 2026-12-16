@@ -1,4 +1,4 @@
-//! Trusted server-internal Orchestrator auto-curator for the four allowlisted guideline documents.
+//! Trusted server-internal Orchestrator auto-curator for the allowlisted guideline documents.
 //!
 //! This service is intentionally not mounted on any HTTP, MCP or agent-token route. It can only be
 //! called in-process by trusted server code (for example the orchestrator/supervisor). Every write
@@ -8,11 +8,11 @@
 
 use atrium_core::knowledge::{
     CURATOR_GUIDELINES, KnowledgeCaps, KnowledgeDocumentDraft, KnowledgeError, curator_guideline,
-    validate_curator_draft, validate_curator_provenance,
+    default_guideline_draft, validate_curator_draft, validate_curator_provenance,
 };
 use serde_json::{Value, json};
 use sqlx::types::Json;
-use sqlx::{PgPool, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -30,7 +30,7 @@ const MAX_CURATOR_IDEMPOTENCY_KEY_CHARS: usize = 128;
 pub struct CuratorWriteInput {
     /// Owning project.
     pub project_id: Uuid,
-    /// Exact allowlisted stable guideline key (one of the four `CURATOR_GUIDELINES`).
+    /// Exact allowlisted stable guideline key (one of `CURATOR_GUIDELINES`).
     pub stable_key: String,
     /// Guideline title.
     pub title: String,
@@ -70,6 +70,41 @@ pub enum CuratorWriteOutcome {
         /// Existing active document record.
         document: KnowledgeDocumentRecord,
     },
+}
+
+/// Outcome of a trusted default-guideline bootstrap/backfill write.
+#[derive(Debug, Clone)]
+pub enum GuidelinesSeedOutcome {
+    /// The project had zero knowledge documents and received the allowlisted Active guidelines.
+    Seeded {
+        /// Newly created Active curated documents in allowlist order.
+        documents: Vec<KnowledgeDocumentRecord>,
+    },
+    /// The project already had knowledge documents; nothing was added or overwritten.
+    SkippedExisting {
+        /// Number of existing knowledge documents that caused the skip.
+        existing_count: i64,
+    },
+}
+
+impl GuidelinesSeedOutcome {
+    /// Returns the newly seeded documents (empty when skipped).
+    #[must_use]
+    pub fn documents(&self) -> &[KnowledgeDocumentRecord] {
+        match self {
+            Self::Seeded { documents } => documents,
+            Self::SkippedExisting { .. } => &[],
+        }
+    }
+
+    /// Returns a stable outcome label for tests/logging.
+    #[must_use]
+    pub const fn action(&self) -> &'static str {
+        match self {
+            Self::Seeded { .. } => "seeded",
+            Self::SkippedExisting { .. } => "skipped_existing",
+        }
+    }
 }
 
 impl CuratorWriteOutcome {
@@ -113,10 +148,33 @@ impl CuratorService {
         &self.pool
     }
 
-    /// Returns the four allowlisted guideline definitions.
+    /// Returns the allowlisted guideline definitions.
     #[must_use]
     pub const fn guidelines() -> &'static [atrium_core::knowledge::CuratorGuideline] {
         &CURATOR_GUIDELINES
+    }
+
+    /// Idempotently seeds the allowlisted Active guideline documents for a project that has no
+    /// knowledge documents yet.
+    ///
+    /// This is the trusted bootstrap/maintenance path: it writes through the same validated
+    /// curator provenance/history/event/audit semantics as [`Self::apply`], skips projects that
+    /// already have any knowledge document (never overwriting or duplicating user content), and
+    /// returns the created documents or the existing-document skip outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CuratorError::NotFound`] for a missing project, [`CuratorError::Archived`] for
+    /// an archived project, validation errors for malformed defaults, or storage/internal errors.
+    pub async fn ensure_default_guidelines(
+        &self,
+        project_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<GuidelinesSeedOutcome, CuratorError> {
+        let mut tx = self.pool.begin().await?;
+        let outcome = seed_default_guidelines_in_tx(&mut tx, project_id, now).await?;
+        tx.commit().await?;
+        Ok(outcome)
     }
 
     /// Applies one allowlisted guideline write with caps, secret scan, provenance, idempotency,
@@ -528,6 +586,171 @@ impl CuratorService {
             Ok(CuratorWriteOutcome::Created { document: record })
         }
     }
+}
+
+/// Trusted default-guideline seed helper usable inside an existing project-creation transaction.
+///
+/// Locks the project row, verifies it is active, and only writes when the project currently has
+/// zero knowledge documents. Each default is validated, inserted as an Active curated version
+/// with `orchestrator`/`auto_curator` provenance, immutable history, event and audit rows. No
+/// existing document is ever modified or duplicated.
+///
+/// # Errors
+///
+/// Returns the same typed curator errors as [`CuratorService::ensure_default_guidelines`].
+#[allow(clippy::too_many_lines)]
+pub async fn seed_default_guidelines_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<GuidelinesSeedOutcome, CuratorError> {
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 FOR UPDATE")
+            .bind(project_id)
+            .fetch_optional(tx.as_mut())
+            .await?;
+    match status.as_deref() {
+        Some("active") => {}
+        Some("archived") => return Err(CuratorError::Archived),
+        Some(_) => return Err(CuratorError::CorruptRow("project status")),
+        None => return Err(CuratorError::NotFound),
+    }
+
+    let existing_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM knowledge_documents WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_one(tx.as_mut())
+            .await?;
+    if existing_count > 0 {
+        return Ok(GuidelinesSeedOutcome::SkippedExisting { existing_count });
+    }
+
+    let actor = "orchestrator";
+    let source = "auto_curator";
+    validate_curator_provenance(actor, source)
+        .map_err(|error| CuratorError::Validation(vec![error]))?;
+    let provenance = json!({"actor": actor, "source": source});
+
+    let mut documents = Vec::with_capacity(CURATOR_GUIDELINES.len());
+    for guideline in CURATOR_GUIDELINES {
+        let draft = default_guideline_draft(guideline.stable_key)
+            .ok_or(CuratorError::Internal("missing default guideline draft"))?;
+        let validated = validate_curator_draft(&draft, &KnowledgeCaps::default())
+            .map_err(CuratorError::Validation)?;
+        let new_id = Uuid::now_v7();
+        let citations_json = serde_json::to_value(&validated.citations)
+            .map_err(|_| CuratorError::Internal("citation serialization"))?;
+        let content_bytes = i32::try_from(validated.content_bytes)
+            .map_err(|_| CuratorError::Internal("content byte count"))?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO knowledge_documents ( \
+                id, project_id, stable_key, scope, role_key, status, origin, title, summary, body, \
+                citations, content_bytes, content_hash, caps, version, supersedes_id, \
+                approved_by, approved_at, curation_provenance, curation_idempotency_key, \
+                revision, created_at, updated_at \
+             ) VALUES ( \
+                $1, $2, $3, $4, $5, 'active', 'curator', $6, $7, $8, $9, $10, $11, $12, 1, \
+                NULL, NULL, $13, $14, NULL, 1, $13, $13 \
+             ) RETURNING {DOCUMENT_COLUMNS}"
+        )))
+        .bind(new_id)
+        .bind(project_id)
+        .bind(guideline.stable_key)
+        .bind(guideline.scope.as_str())
+        .bind(guideline.role_key)
+        .bind(&validated.title)
+        .bind(validated.summary.as_deref())
+        .bind(&validated.body)
+        .bind(Json(citations_json))
+        .bind(content_bytes)
+        .bind(&validated.content_hash)
+        .bind(Json(caps_metadata()))
+        .bind(now)
+        .bind(Json(provenance.clone()))
+        .fetch_one(tx.as_mut())
+        .await?;
+        let record = map_document_row(&row)?;
+
+        insert_history(
+            tx,
+            HistoryInsert {
+                document_id: new_id,
+                project_id,
+                action: "curated",
+                status_after: "active",
+                version: 1,
+                actor_type: "system",
+                actor_id: actor.to_owned(),
+                actor_account_id: None,
+                provenance: provenance.clone(),
+                supersedes_id: None,
+                superseded_by: None,
+                note: None,
+                now,
+            },
+        )
+        .await
+        .map_err(CuratorError::from)?;
+
+        append_knowledge_event(
+            tx,
+            "knowledge.curated",
+            project_id,
+            QueueActor::System,
+            json!({
+                "document_id": new_id,
+                "scope": guideline.scope.as_str(),
+                "key": guideline.stable_key,
+                "role_key": guideline.role_key,
+                "version": 1,
+                "supersedes_id": null,
+                "actor": actor,
+                "source": source,
+                "origin": "curator",
+            }),
+            new_id,
+            record.revision,
+            now,
+        )
+        .await
+        .map_err(map_service_to_curator)?;
+
+        record_curator_audit(
+            tx,
+            "knowledge.curated",
+            AuditOutcome::Success,
+            &CuratorWriteInput {
+                project_id,
+                stable_key: guideline.stable_key.to_owned(),
+                title: validated.title.clone(),
+                summary: validated.summary.clone(),
+                body: validated.body.clone(),
+                citations: validated.citations.clone(),
+                actor: actor.to_owned(),
+                source: source.to_owned(),
+                idempotency_key: None,
+                now,
+            },
+            "knowledge_document",
+            new_id,
+            json!({
+                "document_id": new_id,
+                "scope": guideline.scope.as_str(),
+                "stable_key": guideline.stable_key,
+                "role_key": guideline.role_key,
+                "version": 1,
+                "supersedes_id": null,
+                "actor": actor,
+                "source": source,
+                "origin": "curator",
+            }),
+        )
+        .await?;
+
+        documents.push(record);
+    }
+
+    Ok(GuidelinesSeedOutcome::Seeded { documents })
 }
 
 fn map_service_to_curator(error: crate::knowledge::model::KnowledgeServiceError) -> CuratorError {

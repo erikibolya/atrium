@@ -109,7 +109,7 @@ session cookies or CSRF secrets.**
   navigation on click, and tray badge sync (unread + needs-attention counts, cleared on logout).
 - UI: bell + notification center (rendered text/classes/geometry, plain-text server content,
   mark read/all, loading/empty/error+retry), status bar connection state (`idle/connecting/live/
-  reconnecting/offline/revoked/error`), unread/needs-attention counts, runtime inspector.
+  reconnecting/offline/revoked/error`), unread/needs-attention counts.
   OS notifications go through Rust `notification_show` which normalizes/bounds and rejects
   token-like secret markers before the notification plugin.
 
@@ -185,7 +185,7 @@ apps/desktop/
       window.ts                  # window label parsing + WINDOW_META
       runtime/
         runtime-app.tsx          # QueryClient/Settings/I18n/Tooltip/Theme/Auth providers
-        runtime-shell.tsx        # auth-gated shell: title bar, rail, inspector, status bar,
+        runtime-shell.tsx        # auth-gated shell: title bar, rail, status bar,
                                  # streams, notification delivery, tray sync, settings, palette
         runtime-hub.tsx          # server project snapshot (P6-03 replaces/extends Hub)
         runtime-placeholder.tsx  # localized Design/Capture/Brief/Ops placeholders

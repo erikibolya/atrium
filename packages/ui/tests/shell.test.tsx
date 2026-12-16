@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { LayoutDashboard, PenTool, Settings } from "lucide-react";
 import {
@@ -82,6 +82,10 @@ describe("AppShell and shell regions", () => {
 });
 
 describe("ActivityRail", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
   const items = [
     { id: "hub", label: "Hub", icon: <LayoutDashboard />, shortcut: "Ctrl 1" },
     { id: "design", label: "Design", icon: <PenTool />, badge: "2" },
@@ -113,6 +117,77 @@ describe("ActivityRail", () => {
     const tooltip = await screen.findByRole("tooltip");
     expect(tooltip).toHaveTextContent("Hub");
     expect(tooltip).toHaveTextContent("Ctrl 1");
+  });
+
+  it("expands and collapses with persisted state, visible labels and sibling detach actions", async () => {
+    const user = userEvent.setup();
+    const onDetach = vi.fn();
+    const detachItems = items.map((item) =>
+      item.id === "design"
+        ? { ...item, detachLabel: "Detach Design to a new window" }
+        : item,
+    );
+    const view = render(
+      <ActivityRail
+        items={detachItems}
+        activeId="hub"
+        onSelect={vi.fn()}
+        onDetach={onDetach}
+      />,
+    );
+    const nav = screen.getByRole("navigation", { name: "Workspace modules" });
+    const expand = screen.getByRole("button", { name: "Expand activity rail" });
+    expect(expand).toHaveAttribute("aria-expanded", "false");
+    const controls = expand.getAttribute("aria-controls");
+    expect(controls).toBeTruthy();
+    expect(document.getElementById(controls!)).toBeInTheDocument();
+    expect(nav).toHaveClass("w-11");
+    expect(within(nav).queryByText("Design")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Detach Design to a new window" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(expand);
+    expect(nav).toHaveClass("w-44");
+    expect(nav).not.toHaveClass("w-11");
+    const collapse = screen.getByRole("button", { name: "Collapse activity rail" });
+    expect(collapse).toHaveAttribute("aria-expanded", "true");
+    expect(collapse).toHaveAttribute("aria-controls", controls);
+    expect(within(nav).getByText("Design")).toBeInTheDocument();
+    const designButton = within(nav).getByRole("button", { name: "Design" });
+    expect(designButton).toHaveTextContent("Design");
+    const detach = screen.getByRole("button", { name: "Detach Design to a new window" });
+    expect(designButton.contains(detach)).toBe(false);
+    await user.click(detach);
+    expect(onDetach).toHaveBeenCalledTimes(1);
+    expect(onDetach).toHaveBeenCalledWith("design");
+    expect(window.localStorage.getItem("atrium.activity-rail.expanded")).toBe("true");
+
+    view.unmount();
+    render(
+      <ActivityRail
+        items={detachItems}
+        activeId="hub"
+        onSelect={vi.fn()}
+        onDetach={onDetach}
+      />,
+    );
+    const navAfterRemount = screen.getByRole("navigation", { name: "Workspace modules" });
+    expect(navAfterRemount).toHaveClass("w-44");
+    expect(screen.getByRole("button", { name: "Collapse activity rail" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(within(navAfterRemount).getByText("Design")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Collapse activity rail" }));
+    expect(navAfterRemount).toHaveClass("w-11");
+    expect(within(navAfterRemount).queryByText("Design")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Expand activity rail" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(window.localStorage.getItem("atrium.activity-rail.expanded")).toBe("false");
   });
 });
 

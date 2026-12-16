@@ -2,6 +2,12 @@
 
 /// Maximum screenshot media bytes (25 MiB).
 pub const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+/// Maximum live source thumbnail width in pixels.
+pub const MAX_THUMBNAIL_WIDTH: u32 = 480;
+/// Maximum live source thumbnail height in pixels.
+pub const MAX_THUMBNAIL_HEIGHT: u32 = 270;
+/// Maximum encoded live source thumbnail PNG bytes (512 KiB).
+pub const MAX_THUMBNAIL_BYTES: u64 = 512 * 1024;
 /// Maximum video media bytes (500 MiB).
 pub const MAX_VIDEO_BYTES: u64 = 500 * 1024 * 1024;
 /// Maximum trace JSON bytes (5 MiB).

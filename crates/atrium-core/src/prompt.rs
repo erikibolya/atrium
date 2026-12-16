@@ -63,6 +63,8 @@ pub const SECTION_VISUAL_EVIDENCE: &str = "=== VISUAL EVIDENCE ===";
 pub const SECTION_EVIDENCE: &str = "=== EVIDENCE ===";
 /// Section marker for the reviewer structured verdict contract.
 pub const SECTION_VERDICT_CONTRACT: &str = "=== VERDICT CONTRACT ===";
+/// Section marker for the canonical role prompt template.
+pub const SECTION_ROLE_TEMPLATE: &str = "=== ROLE TEMPLATE ===";
 
 /// Default maximum UTF-8 bytes of one rendered prompt.
 pub const DEFAULT_TOTAL_BYTES: usize = 16 * 1024;
@@ -432,6 +434,34 @@ impl RenderedPrompt {
     }
 }
 
+/// Returns the deterministic prompt template for a canonical role key.
+#[must_use]
+pub fn role_prompt_template(role_key: &str) -> Option<&'static str> {
+    crate::roles::role_prompt_template(role_key)
+}
+
+/// Renders a standalone framed prompt containing one canonical role template.
+///
+/// Returns `None` for unknown/custom role keys.
+#[must_use]
+pub fn render_role_prompt_template(role_key: &str, caps: &PromptCaps) -> Option<RenderedPrompt> {
+    let role = crate::roles::role_definition(role_key)?;
+    let sections = vec![
+        render_policy_section(PromptPolicyRole::Agent),
+        format!(
+            "{SECTION_ROLE_TEMPLATE}\nrole: {}\nname: {}\n{}",
+            role.key, role.name, role.prompt_template
+        ),
+    ];
+    Some(finalize_prompt(
+        &sections,
+        Vec::new(),
+        false,
+        caps,
+        &RedactionConfig::default(),
+    ))
+}
+
 /// Renders the agent/builder task prompt with default redaction patterns and `caps`.
 #[must_use]
 pub fn render_agent_prompt(input: &AgentPromptInput, caps: &PromptCaps) -> RenderedPrompt {
@@ -463,6 +493,17 @@ pub fn render_agent_prompt_with_redaction(
         ],
         redaction,
     ));
+
+    if let Some(role) = input
+        .role_key
+        .as_deref()
+        .and_then(crate::roles::role_definition)
+    {
+        sections.push(format!(
+            "{SECTION_ROLE_TEMPLATE}\nrole: {}\nname: {}\n{}",
+            role.key, role.name, role.prompt_template
+        ));
+    }
 
     let title = bounded_field(&input.task_title, TITLE_BYTES, redaction, "(untitled task)");
     let mut task_lines = vec![
@@ -620,6 +661,17 @@ pub fn render_reviewer_prompt_with_redaction(
         ],
         redaction,
     ));
+
+    if let Some(role) = input
+        .reviewer_role_key
+        .as_deref()
+        .and_then(crate::roles::role_definition)
+    {
+        sections.push(format!(
+            "{SECTION_ROLE_TEMPLATE}\nrole: {}\nname: {}\n{}",
+            role.key, role.name, role.prompt_template
+        ));
+    }
 
     let mut task_lines = vec![
         SECTION_TASK.to_owned(),

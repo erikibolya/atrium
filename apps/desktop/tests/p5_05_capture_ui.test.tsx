@@ -130,6 +130,7 @@ describe("P5-05 Capture window setup, status and provider states", () => {
         return [];
       },
       captureSnapshot: base.captureSnapshot,
+      captureThumbnail: base.captureThumbnail,
       startVideo: base.startVideo,
       stopVideo: base.stopVideo,
       cancelVideo: base.cancelVideo,

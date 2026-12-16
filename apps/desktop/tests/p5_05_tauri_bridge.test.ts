@@ -103,6 +103,19 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       if (command === "capture_snapshot") {
         return { id: "snap", mode: "region", image_data_url: "data:image/png;base64,AA==" };
       }
+      if (command === "capture_thumbnail") {
+        return {
+          source_id: "screen-1",
+          source_name: "Display 1",
+          kind: "screen",
+          mime: "image/png",
+          width: 320,
+          height: 180,
+          size_bytes: 8,
+          image_data_url: "data:image/png;base64,AA==",
+          captured_at: "2026-12-16T10:00:00.000Z",
+        };
+      }
       if (command === "capture_video_start") {
         return { recording: true, started_at_ms: 1, max_duration_ms: 120000 };
       }
@@ -119,6 +132,9 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       source_id: "screen-1",
       region: { x: 0.1, y: 0.2, width: 0.3, height: 0.4 },
     });
+    const thumbnail = await provider.captureThumbnail({ source_id: "screen-1" });
+    expect(thumbnail.source_id).toBe("screen-1");
+    expect(thumbnail.image_data_url).toMatch(/^data:image\/png;base64,/);
     await provider.cancelVideo();
     const startRequest = {
       source_id: "screen-1",
@@ -139,6 +155,9 @@ describe("P5-05 Tauri capture bridge mapping", () => {
         source_id: "screen-1",
         region: { x: 0.1, y: 0.2, width: 0.3, height: 0.4 },
       },
+    });
+    expect(find("capture_thumbnail")?.args).toEqual({
+      request: { source_id: "screen-1" },
     });
     expect(find("capture_video_cancel")?.args).toBeUndefined();
     expect(find("capture_video_start")?.args).toEqual({
@@ -171,6 +190,9 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     const failingProvider = createTauriCaptureProvider(failing.invoke);
     await expect(
       failingProvider.captureSnapshot({ mode: "screen", source_id: "screen-1" }),
+    ).rejects.toMatchObject({ code: "capture_backend_unavailable", retryable: false });
+    await expect(
+      failingProvider.captureThumbnail({ source_id: "screen-1" }),
     ).rejects.toMatchObject({ code: "capture_backend_unavailable", retryable: false });
   });
 
@@ -392,6 +414,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       getProfileId: () => "profile-1",
     });
     expect(typeof defaults.provider.capabilities).toBe("function");
+    expect(typeof defaults.provider.captureThumbnail).toBe("function");
     expect(typeof defaults.api.uploadCapture).toBe("function");
     expect(typeof defaults.storage.list).toBe("function");
     const runtime = makeRuntime();

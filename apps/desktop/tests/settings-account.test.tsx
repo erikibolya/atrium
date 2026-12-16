@@ -82,7 +82,8 @@ async function openAccountTab(options: Parameters<typeof createFakeRuntime>[0] =
   });
   render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
   await screen.findByRole("navigation", { name: "Workspace modules" });
-  await user.click(screen.getByRole("button", { name: "Settings" }));
+  await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
   const dialog = await screen.findByRole("dialog");
   await user.click(within(dialog).getByRole("tab", { name: "Account" }));
   return { user, fake, dialog, base };

@@ -36,24 +36,6 @@ use crate::projects::store;
 
 const DEFAULT_BRANCH: &str = "dev";
 
-const DEFAULT_PROJECT_ROLES: [(&str, &str, &str); 3] = [
-    (
-        "orchestrator",
-        "Orchestrator",
-        "Coordinates tasks and reviews.",
-    ),
-    (
-        "programmer",
-        "Programmer",
-        "Implements tasks in a task worktree.",
-    ),
-    (
-        "reviewer",
-        "Reviewer",
-        "Reviews verified changes before merge.",
-    ),
-];
-
 fn status_str(status: ProjectStatus) -> &'static str {
     match status {
         ProjectStatus::Active => "active",
@@ -177,22 +159,15 @@ async fn create_project(
     .await
     .map_err(|error| database_error(&error))?;
 
-    for (key, name, description) in DEFAULT_PROJECT_ROLES {
-        sqlx::query(
-            "INSERT INTO roles (id, project_id, key, name, description, system, status, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, true, 'active', $6, $6)",
-        )
-        .bind(Uuid::now_v7())
-        .bind(project_id)
-        .bind(key)
-        .bind(name)
-        .bind(description)
-        .bind(now)
-        .execute(tx.as_mut())
+    crate::projects::roster::ensure_default_project_roster(tx.as_mut(), project_id, now).await?;
+    crate::knowledge::seed_default_guidelines_in_tx(&mut tx, project_id, now)
         .await
-        .map_err(|error| database_error(&error))?;
-    }
+        .map_err(|error| match error {
+            crate::knowledge::CuratorError::Database(error) => database_error(&error),
+            _ => ApiError::internal_error(),
+        })?;
 
+    let roster_metadata = crate::projects::roster::default_roster_metadata();
     let audit = AuditRecord::new(actor.audit_actor(), AuditAction::ProjectCreated)
         .with_project_id(project_id)
         .with_target_ref("project", project_id)
@@ -200,7 +175,9 @@ async fn create_project(
             "slug": project.slug,
             "default_branch": project.default_branch,
             "review_policy": project.review_policy.as_str(),
-            "seeded_roles": ["orchestrator", "programmer", "reviewer"],
+            "seeded_roles": atrium_core::roles::CANONICAL_ROLE_KEYS,
+            "default_roster": roster_metadata,
+            "seeded_guidelines": atrium_core::knowledge::CURATOR_STABLE_KEYS,
         }));
     record_audit_in_tx(&mut tx, &context, audit).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;

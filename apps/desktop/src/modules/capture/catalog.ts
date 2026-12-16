@@ -41,6 +41,8 @@ const en = {
   "capture.sources.error": "Capture sources could not be loaded.",
   "capture.sources.retry": "Retry sources",
   "capture.sources.primary": "Primary",
+  "capture.sources.thumbnailAlt": "Live preview of {title}",
+  "capture.sources.thumbnailUnavailable": "Preview unavailable",
   "capture.sources.unavailable": "Screen capture is unavailable on this build.",
   "capture.sources.unavailableBody":
     "No native capture backend is connected. Local drafts and offline export still work.",
@@ -273,6 +275,8 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.sources.error": "Zdroje zachytávání se nepodařilo načíst.",
   "capture.sources.retry": "Zkusit znovu",
   "capture.sources.primary": "Hlavní",
+  "capture.sources.thumbnailAlt": "Živý náhled: {title}",
+  "capture.sources.thumbnailUnavailable": "Náhled není dostupný",
   "capture.sources.unavailable": "Zachytávání obrazovky není v této sestavě dostupné.",
   "capture.sources.unavailableBody":
     "Není připojen žádný nativní backend zachytávání. Lokální koncepty a offline export fungují dál.",

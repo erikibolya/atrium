@@ -2,6 +2,7 @@ import * as React from "react";
 import {
   Bell,
   ChevronDown,
+  ExternalLink,
   FolderGit2,
   Layers,
   Plus,
@@ -30,7 +31,6 @@ import {
   IconButton,
   StatusBar,
   StatusBarItem,
-  ThemePicker,
   ThemeProvider,
   TitleBar,
   ToastProvider,
@@ -123,6 +123,14 @@ function AtriumDesktopShell({ windowLabel }: { windowLabel: WindowLabel }) {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setCommandOpen(true);
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && ["1", "2", "3", "4"].includes(event.key)) {
+        const nextModule = ["hub", "design", "capture", "brief"][Number(event.key) - 1];
+        if (nextModule) {
+          event.preventDefault();
+          setActiveModule(moduleForLabel(nextModule).id);
+        }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -182,6 +190,9 @@ function AtriumDesktopShell({ windowLabel }: { windowLabel: WindowLabel }) {
       icon: <Icon aria-hidden="true" />,
       shortcut: module.shortcut,
       badge: module.id === "capture" ? 1 : undefined,
+      ...(module.windowLabel
+        ? { detachLabel: `Detach ${module.label} to a new window` }
+        : {}),
     };
   });
 
@@ -258,37 +269,26 @@ function AtriumDesktopShell({ windowLabel }: { windowLabel: WindowLabel }) {
               </button>
             }
             right={
-              <>
+              <IconButton
+                label="Notifications, 2 unread"
+                variant="ghost"
+                size="md"
+                className="relative"
+                onClick={() =>
+                  toast({
+                    title: "Notifications",
+                    description:
+                      "2 unread: review ready, capture upload failed. Realtime notifications arrive in P6-02.",
+                    variant: "info",
+                  })
+                }
+              >
+                <Bell aria-hidden="true" />
                 <span
-                  aria-label="Atrium Teal accent"
-                  title="Atrium Teal accent"
-                  className="hidden h-7 items-center gap-1.5 rounded-sm border border-default bg-panel-raised px-2 text-xs text-secondary lg:inline-flex"
-                >
-                  <span aria-hidden="true" className="size-2.5 rounded-full bg-brand" />
-                  <span>Atrium Teal</span>
-                </span>
-                <IconButton
-                  label="Notifications, 2 unread"
-                  variant="ghost"
-                  size="md"
-                  className="relative"
-                  onClick={() =>
-                    toast({
-                      title: "Notifications",
-                      description:
-                        "2 unread: review ready, capture upload failed. Realtime notifications arrive in P6-02.",
-                      variant: "info",
-                    })
-                  }
-                >
-                  <Bell aria-hidden="true" />
-                  <span
-                    aria-hidden="true"
-                    className="absolute right-1 top-1 size-1.5 rounded-full bg-brand"
-                  />
-                </IconButton>
-                <ThemePicker />
-              </>
+                  aria-hidden="true"
+                  className="absolute right-1 top-1 size-1.5 rounded-full bg-brand"
+                />
+              </IconButton>
             }
           />
         }
@@ -297,6 +297,17 @@ function AtriumDesktopShell({ windowLabel }: { windowLabel: WindowLabel }) {
             items={railItems}
             activeId={activeModule}
             onSelect={handleSelectModule}
+            onDetach={(id) => {
+              const module = moduleForLabel(id);
+              if (!module.windowLabel) return;
+              toast({
+                title: `Detach ${module.label} to a new window`,
+                description: `Module windows open natively in the Tauri runtime (${module.windowLabel}).`,
+                variant: "default",
+              });
+            }}
+            expandLabel="Expand activity rail"
+            collapseLabel="Collapse activity rail"
             footer={
               <button
                 type="button"
@@ -395,6 +406,25 @@ function AtriumDesktopShell({ windowLabel }: { windowLabel: WindowLabel }) {
                 </CommandPaletteItem>
               );
             })}
+          </CommandPaletteGroup>
+          <CommandPaletteSeparator />
+          <CommandPaletteGroup heading="Open in new window">
+            {MODULES.filter((module) => module.windowLabel !== null).map((module, index) => (
+              <CommandPaletteItem
+                key={`detach-${module.id}`}
+                value={`detach new window open in new window ${index}`}
+                icon={<ExternalLink aria-hidden="true" />}
+                onSelect={() => {
+                  toast({
+                    title: `Detach ${module.label} to a new window`,
+                    description: `Module windows open natively in the Tauri runtime (${module.windowLabel}).`,
+                    variant: "default",
+                  });
+                }}
+              >
+                {`Detach ${module.productName} to a new window`}
+              </CommandPaletteItem>
+            ))}
           </CommandPaletteGroup>
           <CommandPaletteSeparator />
           <CommandPaletteGroup heading="Actions">

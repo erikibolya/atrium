@@ -1,8 +1,7 @@
 import * as React from "react";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import {
-  ChevronDown,
-  FolderGit2,
+  ExternalLink,
   Layers,
   Plus,
   Search,
@@ -27,11 +26,8 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
-  IconButton,
-  Inspector,
   StatusBar,
   StatusBarItem,
-  ThemePicker,
   TitleBar,
   TooltipProvider,
   cn,
@@ -90,7 +86,7 @@ import {
 } from "../../modules/studio";
 import { MODULES, moduleForLabel, moduleForWindowLabel } from "../modules";
 import type { ModuleId } from "../mock-data";
-import { WINDOW_META, type WindowLabel } from "../window";
+import type { WindowLabel } from "../window";
 import {
   briefConnectionState,
   captureConnectionState,
@@ -98,8 +94,10 @@ import {
   createHubBridgeTransport,
   createStudioBridgeTransport,
 } from "./module-clients";
+import { CreateProjectDialog } from "./create-project-dialog";
 import { ModuleErrorBoundary } from "./module-error-boundary";
 import { NotificationBell, NotificationCenter } from "./notification-center";
+import { ProjectSwitcher } from "./project-switcher";
 import { RuntimeHub } from "./runtime-hub";
 import { SettingsDialog } from "./settings-dialog";
 
@@ -401,19 +399,51 @@ export function RuntimeShell({
   const selectedProjectRef = React.useRef<string | null>(selectedProjectId);
   selectedProjectRef.current = selectedProjectId;
   const notificationsFetchedProjectRef = React.useRef<string | null>(null);
+  const profile = auth.profile ?? undefined;
+  const profileId = profile?.id;
+  const attentionQuery = useQuery({
+    queryKey: queryKeys.needsAttention(selectedProjectId ?? undefined),
+    queryFn: async () => {
+      if (!selectedProjectId) return { items: [], count: 0 };
+      return hubApi.getNeedsAttention(selectedProjectId);
+    },
+    enabled: Boolean(profileId && selectedProjectId),
+  });
+  const attentionCount =
+    selectedProjectId && !attentionQuery.isError ? (attentionQuery.data?.count ?? 0) : 0;
+
+  React.useEffect(() => {
+    if (!selectedProjectId) {
+      notificationsStore.clearNeedsAttention();
+      return;
+    }
+    if (attentionQuery.isError) {
+      notificationsStore.clearNeedsAttention();
+    } else if (attentionQuery.data) {
+      notificationsStore.setNeedsAttention(
+        attentionQuery.data.items,
+        attentionQuery.data.count,
+      );
+    } else if (attentionQuery.isPending) {
+      notificationsStore.clearNeedsAttention();
+    }
+  }, [
+    notificationsStore,
+    selectedProjectId,
+    attentionQuery.data,
+    attentionQuery.isPending,
+    attentionQuery.isError,
+  ]);
   const [hubTaskId, setHubTaskId] = React.useState<string | null>(null);
   const [activeModule, setActiveModule] = React.useState<ModuleId>(
     () => moduleForWindowLabel(windowLabel).id,
   );
-  const [inspectorOpen, setInspectorOpen] = React.useState(true);
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [projectSettingsOpen, setProjectSettingsOpen] = React.useState(false);
+  const [createProjectOpen, setCreateProjectOpen] = React.useState(false);
   const [notificationsOpen, setNotificationsOpen] = React.useState(false);
   const [permissionState, setPermissionState] = React.useState("unavailable");
-
-  const profile = auth.profile ?? undefined;
-  const profileId = profile?.id;
 
   // Shared project list (active + archived) with HubModule/RuntimeHub.
   const projectsQuery = useQuery({
@@ -423,8 +453,7 @@ export function RuntimeShell({
   const projects = projectsQuery.data ?? [];
   const selectedProject =
     projects.find((project) => project.id === selectedProjectId) ?? null;
-  const projectLabel = selectedProject?.name ?? t("shell.project.none");
-  const projectSettingsPermissions = React.useMemo(() => {
+  const shellPermissions = React.useMemo(() => {
     const session = auth.session
       ? ({
           ...auth.session,
@@ -461,8 +490,8 @@ export function RuntimeShell({
   }, [projects, projectsQuery.isPending, selectedProjectId]);
 
   React.useEffect(() => {
-    document.title = windowLabel === "hub" ? "Atrium" : WINDOW_META[windowLabel].productName;
-  }, [windowLabel]);
+    document.title = activeModule === "hub" ? "Atrium" : moduleForLabel(activeModule).productName;
+  }, [activeModule]);
 
   React.useEffect(() => {
     let active = true;
@@ -515,11 +544,25 @@ export function RuntimeShell({
               }
             : snapshot;
           notificationsStore.applySnapshot(applied);
+          if (!staleAttentionScope) {
+            queryClient.setQueryData(queryKeys.needsAttention(currentProject ?? undefined), {
+              items: applied.needs_attention_items,
+              count: applied.needs_attention_count,
+            });
+          }
           delivery.markSnapshotLoaded(applied.items.map((item) => item.id));
         },
       },
       onEvent: (event) => {
         if (isNotificationEvent(event)) {
+          if (
+            typeof event.payload.needs_attention_count === "number" &&
+            Number.isFinite(event.payload.needs_attention_count)
+          ) {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.needsAttention(selectedProjectRef.current ?? undefined),
+            });
+          }
           const hasInlineNotification =
             event.payload.notification !== null &&
             typeof event.payload.notification === "object";
@@ -550,14 +593,7 @@ export function RuntimeShell({
       if (accountClientRef.current === client) accountClientRef.current = null;
       setAccountConnection("idle");
     };
-  }, [apiClient, delivery, notificationsStore, profileId, queryBridge, runtime.native]);
-
-  // Refresh the project-scoped needs-attention projection when selection changes without
-  // restarting the account SSE stream or discarding live notifications.
-  React.useEffect(() => {
-    if (!profileId || !selectedProjectId) return;
-    void notificationsStore.loadNeedsAttention(selectedProjectId);
-  }, [notificationsStore, profileId, selectedProjectId]);
+  }, [apiClient, delivery, notificationsStore, profileId, queryBridge, queryClient, runtime.native]);
 
   // Project stream when a project is selected; snapshot is the board snapshot with stream seq.
   React.useEffect(() => {
@@ -639,6 +675,7 @@ export function RuntimeShell({
         void runtime.native.windowOpen(action.window).catch(() => undefined);
         return;
       }
+      setActiveModule(moduleForWindowLabel(action.window).id);
       if (action.project_id) setSelectedProjectId(action.project_id);
       setHubTaskId(action.task_id ?? null);
       toastRef.current({
@@ -667,16 +704,6 @@ export function RuntimeShell({
     };
   }, [runtime.native, windowLabel]);
 
-  const openWindow = (label: WindowLabel) => {
-    if (label === windowLabel) return;
-    void runtime.native.windowOpen(label).catch(() => {
-      toast({
-        title: t("settings.saveFailed"),
-        variant: "danger",
-      });
-    });
-  };
-
   const handleSelectModule = (id: string) => {
     const module = moduleForLabel(id);
     if (module.id === "ops") {
@@ -691,19 +718,54 @@ export function RuntimeShell({
       });
       return;
     }
-    if (module.windowLabel) {
-      if (module.windowLabel === windowLabel) {
-        setActiveModule(module.id);
-      } else {
-        openWindow(module.windowLabel);
-      }
-    }
+    setActiveModule(module.id);
+  };
+
+  const handleDetachModule = (id: string) => {
+    const module = moduleForLabel(id);
+    if (!module.windowLabel) return;
+    void runtime.native.windowOpen(module.windowLabel).catch(() => {
+      toast({
+        title: t("settings.saveFailed"),
+        variant: "danger",
+      });
+    });
   };
 
   const openHubTask = (projectId: string | undefined, taskId: string | undefined) => {
     if (projectId) setSelectedProjectId(projectId);
     if (taskId) setHubTaskId(taskId);
-    if (windowLabel !== "hub") openWindow("hub");
+    setActiveModule("hub");
+  };
+
+  const handleShellSelectProject = (projectId: string) => {
+    if (projectId === selectedProjectId) return;
+    setHubTaskId(null);
+    setSelectedProjectId(projectId);
+    const project = projects.find((item) => item.id === projectId);
+    if (project) {
+      toast({
+        title: t("shell.project.switched"),
+        description: t("shell.project.switchedBody", { project: project.name }),
+        variant: "success",
+      });
+    }
+  };
+
+  const handleProjectCreated = (created: ProjectView) => {
+    queryClient.setQueryData<ProjectView[]>(queryKeys.projects, (previous) => {
+      const list = Array.isArray(previous) ? previous : [];
+      return [created, ...list.filter((project) => project.id !== created.id)];
+    });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+    setHubTaskId(null);
+    setSelectedProjectId(created.id);
+    setCreateProjectOpen(false);
+    toast({
+      title: t("shell.project.created"),
+      description: created.name,
+      variant: "success",
+    });
   };
 
   const handleStudioOpenTask = (taskId: string, projectId?: string) => {
@@ -721,7 +783,7 @@ export function RuntimeShell({
     if (context?.projectId) setSelectedProjectId(context.projectId);
     if (context?.taskId) setHubTaskId(context.taskId);
     if (module === "hub") {
-      if (windowLabel !== "hub") openWindow("hub");
+      setActiveModule("hub");
       return;
     }
     if (module === "ops") {
@@ -767,11 +829,15 @@ export function RuntimeShell({
 
   const railItems = MODULES.map((module) => {
     const Icon = module.icon;
+    const label = t(`shell.modules.${module.id}`);
     return {
       id: module.id,
-      label: t(`shell.modules.${module.id}`),
+      label,
       icon: <Icon aria-hidden="true" />,
       shortcut: module.shortcut,
+      ...(module.windowLabel
+        ? { detachLabel: t("shell.rail.detach", { module: label }) }
+        : {}),
     };
   });
 
@@ -841,54 +907,15 @@ export function RuntimeShell({
                   aria-hidden="true"
                   className="mx-0.5 hidden h-4 w-px bg-subtle sm:inline-block"
                 />
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <button
-                      type="button"
-                      aria-label={t("shell.project.switch", { project: projectLabel })}
-                      className="inline-flex h-6 max-w-44 items-center gap-1 rounded-sm border border-subtle bg-panel px-1.5 text-xs text-secondary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
-                    >
-                      <FolderGit2 className="size-3 shrink-0 text-muted" aria-hidden="true" />
-                      <span className="truncate">{projectLabel}</span>
-                      <ChevronDown className="size-3 shrink-0 text-muted" aria-hidden="true" />
-                    </button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="start" className="w-56">
-                    <DropdownMenuLabel>{t("shell.project.label")}</DropdownMenuLabel>
-                    <DropdownMenuRadioGroup
-                      value={selectedProjectId ?? ""}
-                      onValueChange={(next) => {
-                        setHubTaskId(null);
-                        setSelectedProjectId(next);
-                        const project = projects.find((item) => item.id === next);
-                        if (project) {
-                          toast({
-                            title: t("shell.project.switched"),
-                            description: t("shell.project.switchedBody", { project: project.name }),
-                            variant: "success",
-                          });
-                        }
-                      }}
-                    >
-                      {projects.length === 0 ? (
-                        <DropdownMenuItem disabled>{t("shell.project.none")}</DropdownMenuItem>
-                      ) : (
-                        projects.map((project) => (
-                          <DropdownMenuRadioItem key={project.id} value={project.id}>
-                            {project.name}
-                          </DropdownMenuRadioItem>
-                        ))
-                      )}
-                    </DropdownMenuRadioGroup>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      disabled={!selectedProject}
-                      onSelect={() => setProjectSettingsOpen(true)}
-                    >
-                      {t("shell.project.settings")}
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
+                <ProjectSwitcher
+                  projects={projects}
+                  selectedProjectId={selectedProjectId}
+                  canManageProject={shellPermissions.canManageProject}
+                  canCreateProject={shellPermissions.canCreateProject}
+                  onSelectProject={handleShellSelectProject}
+                  onOpenProjectSettings={() => setProjectSettingsOpen(true)}
+                  onCreateProject={() => setCreateProjectOpen(true)}
+                />
               </>
             }
             center={
@@ -907,30 +934,11 @@ export function RuntimeShell({
               </button>
             }
             right={
-              <>
-                <span
-                  aria-label={t("shell.accent")}
-                  title={t("shell.accent")}
-                  className="hidden h-7 items-center gap-1.5 rounded-sm border border-default bg-panel-raised px-2 text-xs text-secondary lg:inline-flex"
-                >
-                  <span aria-hidden="true" className="size-2.5 rounded-full bg-brand" />
-                  <span>{t("shell.accentName")}</span>
-                </span>
-                <NotificationBell
-                  unreadCount={notificationsState.unreadCount}
-                  open={notificationsOpen}
-                  onToggle={() => setNotificationsOpen((open) => !open)}
-                />
-                <ThemePicker triggerLabel={t("settings.theme")} />
-                <IconButton
-                  label={t("shell.account.settings")}
-                  variant="ghost"
-                  size="md"
-                  onClick={() => setSettingsOpen(true)}
-                >
-                  <Settings aria-hidden="true" />
-                </IconButton>
-              </>
+              <NotificationBell
+                unreadCount={notificationsState.unreadCount}
+                open={notificationsOpen}
+                onToggle={() => setNotificationsOpen((open) => !open)}
+              />
             }
           />
         }
@@ -939,7 +947,10 @@ export function RuntimeShell({
             items={railItems}
             activeId={activeModule}
             onSelect={handleSelectModule}
+            onDetach={handleDetachModule}
             ariaLabel={t("shell.modules")}
+            expandLabel={t("shell.rail.expand")}
+            collapseLabel={t("shell.rail.collapse")}
             footer={
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -1003,55 +1014,6 @@ export function RuntimeShell({
             }
           />
         }
-        inspector={
-          inspectorOpen ? (
-            <Inspector
-              title={t("shell.inspector.title")}
-              icon={<Settings aria-hidden="true" />}
-              footer={
-                <span className="text-[10px] text-muted">
-                  {t("shell.account.keyring")}
-                </span>
-              }
-            >
-              <section aria-label={t("shell.inspector.account")} className="border-b border-subtle p-2.5">
-                <h3 className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted">
-                  {t("shell.inspector.account")}
-                </h3>
-                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-                  <dt className="text-muted">{t("shell.inspector.profile")}</dt>
-                  <dd className="truncate text-right text-primary">{profile?.name ?? "—"}</dd>
-                  <dt className="text-muted">{t("shell.inspector.server")}</dt>
-                  <dd className="truncate text-right font-mono text-[10px] text-secondary">
-                    {profile?.server_url ?? "—"}
-                  </dd>
-                  <dt className="text-muted">{t("shell.inspector.connection")}</dt>
-                  <dd className="text-right text-primary">{t(connectionKey(connection))}</dd>
-                  <dt className="text-muted">{t("shell.account.profile")}</dt>
-                  <dd className="text-right text-secondary">
-                    {auth.credentialKind === "pat"
-                      ? t("shell.account.principalPat")
-                      : t("shell.account.principalSession")}
-                  </dd>
-                  <dt className="text-muted">{t("shell.inspector.locale")}</dt>
-                  <dd className="text-right uppercase text-secondary">{locale}</dd>
-                </dl>
-              </section>
-              <section aria-label={t("shell.inspector.unread")} className="p-2.5">
-                <dl className="grid grid-cols-[1fr_auto] gap-y-1.5 text-xs">
-                  <dt className="text-muted">{t("shell.inspector.unread")}</dt>
-                  <dd className="font-mono text-primary" data-slot="inspector-unread">
-                    {formatNumber(notificationsState.unreadCount)}
-                  </dd>
-                  <dt className="text-muted">{t("shell.inspector.attention")}</dt>
-                  <dd className="font-mono text-primary" data-slot="inspector-attention">
-                    {formatNumber(notificationsState.needsAttentionCount)}
-                  </dd>
-                </dl>
-              </section>
-            </Inspector>
-          ) : undefined
-        }
         statusBar={
           <StatusBar
             label={t("shell.status.label")}
@@ -1084,12 +1046,15 @@ export function RuntimeShell({
                   })}
                 </StatusBarItem>
                 <StatusBarItem
-                  tone={notificationsState.needsAttentionCount > 0 ? "warning" : "neutral"}
-                  dot={notificationsState.needsAttentionCount > 0}
+                  tone={attentionCount > 0 ? "warning" : "neutral"}
+                  dot={attentionCount > 0}
                   data-slot="status-attention"
+                  title={t("shell.status.attentionTitle", {
+                    count: formatNumber(attentionCount),
+                  })}
                 >
                   {t("shell.status.attention", {
-                    count: formatNumber(notificationsState.needsAttentionCount),
+                    count: formatNumber(attentionCount),
                   })}
                 </StatusBarItem>
                 <StatusBarItem className="hidden md:inline-flex">
@@ -1112,7 +1077,6 @@ export function RuntimeShell({
               setHubTaskId(null);
               setSelectedProjectId(projectId);
             }}
-            onOpenWindow={openWindow}
             initialTaskId={hubTaskId}
             locale={locale}
             onOpenModule={handleHubOpenModule}
@@ -1144,7 +1108,7 @@ export function RuntimeShell({
               locale={locale}
               now={runtime.now}
               onOpenTask={handleCaptureOpenTask}
-              onOpenHub={() => openWindow("hub")}
+              onOpenHub={() => setActiveModule("hub")}
               connectionSlot={
                 <PairingConnection
                   locale={locale}
@@ -1171,7 +1135,7 @@ export function RuntimeShell({
               locale={locale}
               version="0.1.0"
               connectionSlot={moduleConnectionSlot}
-              onBackToHub={() => openWindow("hub")}
+              onBackToHub={() => setActiveModule("hub")}
               api={briefApi}
               onOpenTask={(taskId) => openHubTask(selectedProjectId ?? undefined, taskId)}
               className="min-h-0 flex-1"
@@ -1222,19 +1186,25 @@ export function RuntimeShell({
             })}
           </CommandPaletteGroup>
           <CommandPaletteSeparator />
+          <CommandPaletteGroup heading={t("shell.command.newWindow")}>
+            {MODULES.filter((module) => module.windowLabel !== null).map((module, index) => (
+              <CommandPaletteItem
+                key={`detach-${module.id}`}
+                value={`${t("shell.command.detachKeywords")} ${t("shell.command.newWindow")} ${index}`}
+                icon={<ExternalLink aria-hidden="true" />}
+                onSelect={() => handleDetachModule(module.id)}
+              >
+                {t("shell.rail.detach", { module: module.productName })}
+              </CommandPaletteItem>
+            ))}
+          </CommandPaletteGroup>
+          <CommandPaletteSeparator />
           <CommandPaletteGroup heading={t("shell.command.actions")}>
             <CommandPaletteItem
               icon={<Settings aria-hidden="true" />}
               onSelect={() => setSettingsOpen(true)}
             >
               {t("shell.command.openSettings")}
-            </CommandPaletteItem>
-            <CommandPaletteItem
-              icon={<Layers aria-hidden="true" />}
-              shortcut="Ctrl I"
-              onSelect={() => setInspectorOpen((open) => !open)}
-            >
-              {t("shell.command.toggleInspector")}
             </CommandPaletteItem>
             <CommandPaletteItem
               icon={<Plus aria-hidden="true" />}
@@ -1279,6 +1249,13 @@ export function RuntimeShell({
         permissionState={permissionState}
       />
 
+      <CreateProjectDialog
+        api={hubApi}
+        open={createProjectOpen}
+        onOpenChange={setCreateProjectOpen}
+        onCreated={handleProjectCreated}
+      />
+
       {selectedProject && projectSettingsOpen ? (
         <HubI18nProvider locale={locale === "cs" ? "cs" : "en"}>
           <ProjectSettingsDialog
@@ -1286,7 +1263,7 @@ export function RuntimeShell({
             project={selectedProject}
             open={projectSettingsOpen}
             onOpenChange={setProjectSettingsOpen}
-            permissions={projectSettingsPermissions}
+            permissions={shellPermissions}
             onDeleted={() => {
               setProjectSettingsOpen(false);
               setHubTaskId(null);
