@@ -250,7 +250,7 @@ pub async fn run_adapter_protocol(
                 "Renderer adapter exceeded the wall-clock timeout.",
             )));
         }
-        if exit_status.is_some() && stdout_closed {
+        if exit_status.is_some() && stdout_closed && stderr_done {
             break finish_without_terminal(
                 terminal,
                 exit_status,
