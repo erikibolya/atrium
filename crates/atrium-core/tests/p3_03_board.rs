@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use atrium_core::board::{
     BoardQuery, BoardSnapshotMeta, BoardTab, BoardTabCounts, BoardTask, MAX_BOARD_SEARCH_CHARS,
-    normalize_search_query, paginate_cards, paginate_children, project_board,
+    normalize_search_query, paginate_cards, paginate_children, project_board, task_needs_attention,
 };
 use atrium_core::{ParentGoalStatusRule, ProjectId, TaskId, TaskKind, TaskStatus};
 use uuid::Uuid;
@@ -96,6 +96,23 @@ fn assert_counts_invariant(projection: &atrium_core::board::BoardProjection, que
             );
         }
     }
+}
+
+#[test]
+fn terminal_tasks_never_need_attention() {
+    assert!(!task_needs_attention(
+        TaskStatus::Done,
+        Some("attempts_exhausted")
+    ));
+    assert!(!task_needs_attention(
+        TaskStatus::Cancelled,
+        Some("blocked reason")
+    ));
+    assert!(task_needs_attention(TaskStatus::Blocked, None));
+    assert!(task_needs_attention(
+        TaskStatus::Ready,
+        Some("attempts_exhausted")
+    ));
 }
 
 #[test]

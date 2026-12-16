@@ -402,8 +402,14 @@ pub struct BoardChildPage {
 }
 
 /// Returns true when a task needs human attention.
+///
+/// Terminal tasks (`done`, `cancelled`) never need attention; stale reasons or historical
+/// attempt/signature counters on finished work must not resurface as active attention items.
 #[must_use]
 pub fn task_needs_attention(status: TaskStatus, reason: Option<&str>) -> bool {
+    if matches!(status, TaskStatus::Done | TaskStatus::Cancelled) {
+        return false;
+    }
     status == TaskStatus::Blocked || reason.is_some_and(|value| !value.trim().is_empty())
 }
 

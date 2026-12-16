@@ -2672,7 +2672,8 @@ pub async fn load_needs_attention(
         .await
         .map_err(|error| database_error(&error))?;
     let task_sql = format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 ORDER BY priority DESC, created_at ASC, id ASC"
+        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
+         ORDER BY priority DESC, created_at ASC, id ASC"
     );
     let task_rows = sqlx::query(sqlx::AssertSqlSafe(task_sql))
         .bind(project_id)
@@ -2729,6 +2730,11 @@ pub async fn load_needs_attention(
     let mut counts: BTreeMap<NeedsAttentionReason, u32> = BTreeMap::new();
     let redaction = RedactionConfig::default();
     for task in &tasks {
+        // Finished work is immutable history and must never surface as an active
+        // needs-attention item, even when its attempt or feedback counters are at their limits.
+        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            continue;
+        }
         let mut reasons = Vec::new();
         let mut detail_parts = Vec::new();
         if task.status == TaskStatus::Blocked {
