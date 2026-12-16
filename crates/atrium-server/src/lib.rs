@@ -26,6 +26,7 @@ pub mod health;
 pub mod knowledge;
 pub mod mcp;
 pub mod metrics;
+pub mod preferences;
 pub mod projects;
 pub mod queue;
 pub mod review;
@@ -192,6 +193,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(mcp::router())
         .merge(design::router())
         .merge(visual::router())
+        .merge(preferences::router())
         .fallback(fallback_not_found)
         // P1-05 token policy enforcement: bearer PAT/agent-token restrictions are applied ahead
         // of every module router; session-authenticated requests pass through untouched.
