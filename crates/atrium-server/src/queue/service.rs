@@ -767,6 +767,7 @@ impl QueueService {
                 "SELECT id FROM worker_commands \
                  WHERE status IN ('claimed', 'running') \
                    AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1 \
+                   AND kind <> 'design.render' \
                  ORDER BY lease_expires_at ASC, id ASC \
                  LIMIT $2 FOR UPDATE SKIP LOCKED",
             )

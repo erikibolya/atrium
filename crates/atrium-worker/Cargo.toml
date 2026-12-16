@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 atrium-contracts = { path = "../atrium-contracts" }
 atrium-core = { path = "../atrium-core" }
+atrium-renderer = { path = "../atrium-renderer" }
 base64 = "0.22"
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -29,3 +30,8 @@ tokio = { version = "1", features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+
+[[test]]
+name = "p4_02_worker_fake_adapter"
+path = "tests/p4_02_worker_fake_adapter.rs"
+harness = false

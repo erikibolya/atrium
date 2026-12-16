@@ -1,37 +1,373 @@
-//! Atrium Desktop Tauri v2 shell (P6-01 foundation).
+//! Atrium Desktop Tauri v2 shell (P6-01 + P6-02 transport).
 //!
 //! Separate Cargo workspace (`[workspace]` in `Cargo.toml`) so the root
 //! `cargo test --workspace` never requires WebView/GTK libraries.
+//!
+//! Modules:
+//! - `security`: URL/path/theme validation shared by all commands.
+//! - `auth`: non-secret profiles + OS keyring credential backend.
+//! - `settings`: non-secret settings/window bounds JSON store.
+//! - `api`: authenticated REST proxy (token stays in Rust/keyring).
+//! - `events`: authenticated SSE proxy forwarding chunks to the WebView parser.
+//! - `windows` / `tray` / `notifications` / `updater` / `deeplink`: native shell surface.
 
-mod tray;
+pub mod api;
+pub mod auth;
+pub mod commands;
+pub mod deeplink;
+pub mod events;
+pub mod notifications;
+pub mod security;
+pub mod settings;
+pub mod tray;
+pub mod updater;
+pub mod windows;
 
-use tauri::Manager;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::api::ApiClient;
+use crate::auth::{CredentialBackend, KeyringBackend};
+use crate::deeplink::DeepLinkAction;
+use crate::events::StreamRegistry;
+use crate::security::NativeTheme;
+use crate::settings::{Settings, SettingsError, SettingsStore, WindowBounds};
+use crate::windows::WindowLabel;
+
+/// Application-managed state shared by all Tauri commands.
+pub struct BackendState {
+    settings: Mutex<Settings>,
+    store: SettingsStore,
+    credentials: Arc<dyn CredentialBackend>,
+    api: ApiClient,
+    streams: Arc<StreamRegistry>,
+    exit_requested: AtomicBool,
+}
+
+impl BackendState {
+    /// Loads settings from `config_dir` and prepares clients/credential backend.
+    #[must_use]
+    pub fn new(config_dir: PathBuf, credentials: Arc<dyn CredentialBackend>) -> Self {
+        let store = SettingsStore::new(config_dir);
+        let settings = store.load();
+        Self {
+            settings: Mutex::new(settings),
+            store,
+            credentials,
+            api: ApiClient::new(),
+            streams: Arc::new(StreamRegistry::new()),
+            exit_requested: AtomicBool::new(false),
+        }
+    }
+
+    /// Snapshot of the current non-secret settings.
+    #[must_use]
+    pub fn settings(&self) -> Settings {
+        self.settings
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Applies a mutation to a copy of settings, validates/saves atomically and commits on success.
+    pub fn update_settings<F>(&self, update: F) -> Result<Settings, (&'static str, &'static str)>
+    where
+        F: FnOnce(&mut Settings) -> Result<(), SettingsError>,
+    {
+        let mut guard = self
+            .settings
+            .lock()
+            .map_err(|_| ("settings_unavailable", "Settings are unavailable."))?;
+        let mut next = guard.clone();
+        update(&mut next).map_err(|error| (error.code, error.message))?;
+        next.validate().map_err(|error| (error.code, error.message))?;
+        self.store
+            .save(&next)
+            .map_err(|error| (error.code, error.message))?;
+        *guard = next.clone();
+        Ok(next)
+    }
+
+    /// Credential backend (OS keyring in production).
+    #[must_use]
+    pub fn credentials(&self) -> &Arc<dyn CredentialBackend> {
+        &self.credentials
+    }
+
+    /// Shared API client.
+    #[must_use]
+    pub fn api(&self) -> &ApiClient {
+        &self.api
+    }
+
+    /// Active SSE stream registry.
+    #[must_use]
+    pub fn streams(&self) -> &Arc<StreamRegistry> {
+        &self.streams
+    }
+
+    /// Remembered bounds for a window label.
+    #[must_use]
+    pub fn bounds_for(&self, label: WindowLabel) -> Option<WindowBounds> {
+        self.settings()
+            .window_bounds
+            .get(label.as_str())
+            .copied()
+    }
+
+    /// Persists sanitized bounds for a window label (best effort).
+    pub fn save_bounds(&self, label: WindowLabel, bounds: WindowBounds) {
+        let sanitized = windows::sanitize_bounds(bounds, windows::window_spec(label));
+        let _ = self.update_settings(|settings| {
+            settings
+                .window_bounds
+                .insert(label.as_str().to_owned(), sanitized);
+            Ok(())
+        });
+    }
+
+    /// Native theme derived from persisted settings (fallback Atrium Dark).
+    #[must_use]
+    pub fn native_theme(&self) -> NativeTheme {
+        let settings = self.settings();
+        let appearance = security::ThemeAppearance::parse(&settings.theme_appearance)
+            .unwrap_or(security::ThemeAppearance::Dark);
+        let background =
+            security::parse_hex_color(&settings.theme_background).unwrap_or((0x0f, 0x11, 0x15));
+        NativeTheme {
+            appearance,
+            background,
+        }
+    }
+
+    /// Marks an explicit user/updater exit so close handlers and `ExitRequested` allow quitting.
+    pub fn request_exit(&self) {
+        self.exit_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns true once an explicit exit was requested.
+    #[must_use]
+    pub fn is_exit_requested(&self) -> bool {
+        self.exit_requested.load(Ordering::SeqCst)
+    }
+}
+
+/// Opens or focuses a window using remembered bounds and the active native theme.
+pub fn open_window(app: &AppHandle, label: WindowLabel) {
+    if let Some(state) = app.try_state::<BackendState>() {
+        windows::show_or_create(app, label, state.bounds_for(label), state.native_theme());
+    } else {
+        windows::show_or_create(app, label, None, NativeTheme::default());
+    }
+}
+
+/// Opens the target window for a validated deep link and notifies the UI (ids only, no tokens).
+pub fn handle_deep_link(app: &AppHandle, action: DeepLinkAction) {
+    open_window(app, action.window);
+    emit_to_ui(app, "atrium://deep-link", action);
+}
+
+fn emit_to_ui<T: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
+    let _ = app.emit(event, payload);
+}
+
+/// Revokes local credentials/streams after a 401 and notifies every window to clear caches.
+pub fn handle_revocation(app: &AppHandle, state: &BackendState, profile_id: &str) {
+    let _ = state.credentials().delete(profile_id);
+    state.streams().cancel_profile(profile_id);
+    emit_to_ui(
+        app,
+        "atrium://auth-revoked",
+        serde_json::json!({ "profile_id": profile_id }),
+    );
+}
 
 /// Builds and runs the Atrium Desktop application.
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(action) = deeplink::deep_link_from_args(argv.iter().skip(1)) {
+                handle_deep_link(app, action);
+            } else {
+                open_window(app, WindowLabel::Hub);
+            }
+        }))
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            commands::settings_get,
+            commands::settings_update,
+            commands::profiles_list,
+            commands::profile_save,
+            commands::profile_remove,
+            commands::profile_set_active,
+            commands::server_test,
+            commands::auth_status,
+            commands::auth_login_pat,
+            commands::auth_login_password,
+            commands::auth_logout,
+            commands::api_request,
+            commands::window_set_theme,
+            commands::window_open,
+            commands::window_control,
+            commands::deep_link_open,
+            commands::external_open,
+            events::events_open,
+            events::events_close,
+            events::events_close_all,
+            notifications::notification_permission,
+            notifications::notification_show,
+            notifications::tray_set_badge,
+            updater::updater_status,
+        ])
         .setup(|app| {
+            let config_dir = app.path().app_config_dir().unwrap_or_else(|_| {
+                std::env::temp_dir().join("dev.erikibolya.atrium")
+            });
+            let _ = std::fs::create_dir_all(&config_dir);
+            let state = BackendState::new(config_dir, Arc::new(KeyringBackend));
+            let startup_theme = state.native_theme();
+            app.manage(state);
+            app.manage(notifications::TrayBadgeState::default());
             tray::setup_tray(app)?;
-            // The hub window is declared in `tauri.conf.json`. Show/focus it once the
-            // tray exists; theme-to-native-window background sync before show is a
-            // P6-01 integration follow-up (see apps/desktop/README.md).
+            // Apply the cached theme before showing the Hub window (no white flash).
+            windows::apply_native_theme_all(app.handle(), startup_theme);
             if let Some(hub) = app.get_webview_window("hub") {
                 let _ = hub.show();
                 let _ = hub.set_focus();
+            }
+            if let Some(action) = deeplink::deep_link_from_args(std::env::args().skip(1)) {
+                handle_deep_link(app.handle(), action);
             }
             Ok(())
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "hub" {
-                    // Hide the primary window to the tray instead of exiting.
-                    // Explicit Quit from the tray menu exits the process; the
-                    // EXITING flag / updater relaunch handling lands with P6-07.
+                let app = window.app_handle();
+                let exiting = app
+                    .try_state::<BackendState>()
+                    .is_some_and(|state| state.is_exit_requested());
+                if !exiting {
+                    // Remember bounds before hiding to tray (non-secret settings only).
+                    if let Some(label) = WindowLabel::parse(window.label()) {
+                        if let Some(webview_window) = app.get_webview_window(window.label()) {
+                            if let Some(bounds) = windows::current_bounds(&webview_window) {
+                                if let Some(state) = app.try_state::<BackendState>() {
+                                    state.save_bounds(label, bounds);
+                                }
+                            }
+                        }
+                    }
                     let _ = window.hide();
                     api.prevent_close();
                 }
             }
-        })
-        .run(tauri::generate_context!())
-        .expect("error while running Atrium Desktop");
+        });
+
+    let app = builder
+        .build(tauri::generate_context!())
+        .expect("error while building Atrium Desktop");
+
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            let exiting = app_handle
+                .try_state::<BackendState>()
+                .is_some_and(|state| state.is_exit_requested());
+            if !exiting {
+                // Closing/hiding windows keeps the tray resident; explicit Quit/update sets the
+                // EXITING flag and lets the process terminate.
+                api.prevent_exit();
+            }
+        }
+        tauri::RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<BackendState>() {
+                state.streams().cancel_all();
+            }
+        }
+        _ => {}
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::MemoryCredentialBackend;
+    use crate::settings::NotificationPreferences;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "atrium-backend-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn backend_state_persists_settings_bounds_and_exit_flag() {
+        let dir = temp_dir("state");
+        let state = BackendState::new(dir.clone(), Arc::new(MemoryCredentialBackend::new()));
+        assert_eq!(state.settings().locale, "en");
+        assert!(!state.is_exit_requested());
+        state.request_exit();
+        assert!(state.is_exit_requested());
+
+        state.save_bounds(
+            WindowLabel::Hub,
+            WindowBounds {
+                x: 10,
+                y: 20,
+                width: 1400,
+                height: 900,
+            },
+        );
+        let reloaded = BackendState::new(dir.clone(), Arc::new(MemoryCredentialBackend::new()));
+        assert_eq!(reloaded.bounds_for(WindowLabel::Hub).unwrap().width, 1400);
+
+        reloaded
+            .update_settings(|settings| {
+                settings.locale = "cs".to_owned();
+                settings.notifications = NotificationPreferences {
+                    enabled: true,
+                    ..NotificationPreferences::default()
+                };
+                Ok(())
+            })
+            .unwrap();
+        let raw = std::fs::read_to_string(dir.join(settings::SETTINGS_FILE)).unwrap();
+        assert!(raw.contains("\"locale\": \"cs\""));
+        assert!(!raw.contains("atr_pat_"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn backend_state_updates_reject_invalid_settings_without_persisting() {
+        let dir = temp_dir("invalid");
+        let state = BackendState::new(dir.clone(), Arc::new(MemoryCredentialBackend::new()));
+        let result = state.update_settings(|settings| {
+            settings.locale = "de".to_owned();
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(state.settings().locale, "en");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_theme_defaults_to_atrium_dark() {
+        let dir = temp_dir("theme");
+        let state = BackendState::new(dir.clone(), Arc::new(MemoryCredentialBackend::new()));
+        let theme = state.native_theme();
+        assert_eq!(theme.appearance, security::ThemeAppearance::Dark);
+        assert_eq!(theme.background, (0x0f, 0x11, 0x15));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -1,0 +1,371 @@
+import { describe, expect, it } from "vitest";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { BUILT_IN_THEMES, getBuiltInTheme } from "@atrium/tokens";
+
+import { App } from "../src/app/App";
+import { createFakeRuntime } from "./helpers/fake-runtime";
+import type { ProxyRequest } from "../src/lib/runtime/types";
+
+const PROJECTS = [
+  { id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10", name: "Checkout Revamp", slug: "checkout", status: "active" },
+  { id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e11", name: "Billing Portal", slug: "billing", status: "active" },
+];
+
+function apiForProjects(extra?: (request: ProxyRequest) => ReturnType<typeof ok> | undefined) {
+  return (request: ProxyRequest) => {
+    const custom = extra?.(request);
+    if (custom) return custom;
+    if (request.method === "GET" && request.path === "/api/v1/projects") {
+      return { status: 200, body: JSON.stringify({ items: PROJECTS, next_cursor: null, has_more: false }) };
+    }
+    if (request.method === "GET" && request.path.startsWith("/api/v1/projects/") && request.path.endsWith("/board")) {
+      return {
+        status: 200,
+        body: JSON.stringify({ project_id: PROJECTS[0]!.id, revision: 1, as_of_seq: 0 }),
+        stream_seq: 0,
+      };
+    }
+    return {
+      status: 404,
+      body: JSON.stringify({ error: { code: "not_found", message: "Not found.", request_id: "r", retryable: false } }),
+    };
+  };
+}
+
+function ok(body: unknown, streamSeq?: number) {
+  return {
+    status: 200,
+    body: JSON.stringify(body),
+    ...(streamSeq !== undefined ? { stream_seq: streamSeq } : {}),
+  };
+}
+
+async function renderAuthenticated(
+  options: Parameters<typeof createFakeRuntime>[0] = {},
+  appProps: { initialLabel?: "hub" | "studio" | "capture" | "brief"; locale?: "en" | "cs" } = {},
+) {
+  const fake = createFakeRuntime({ initialAuth: "authenticated", ...options });
+  const result = render(
+    <App
+      runtime={fake.runtime}
+      initialSettings={fake.state.settings}
+      initialLabel={appProps.initialLabel}
+      locale={appProps.locale}
+    />,
+  );
+  await screen.findByRole("navigation", { name: /Workspace modules|Moduly pracovního prostoru/ });
+  return { fake, ...result };
+}
+
+describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
+  it("renders title bar, activity rail, inspector, status bar and server projects with token classes", async () => {
+    const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
+
+    const shell = document.querySelector('[data-slot="app-shell"]') as HTMLElement;
+    expect(shell).toHaveClass("bg-window", "text-primary", "relative");
+    const banner = screen.getByRole("banner");
+    expect(banner).toHaveAttribute("data-tauri-drag-region");
+    expect(within(banner).getByText("Atrium")).toHaveClass("text-primary", "font-semibold");
+    const brandMark = document.querySelector('[data-slot="brand-mark"]');
+    expect(brandMark).toHaveClass("bg-brand", "text-on-brand");
+    expect(screen.getByRole("button", { name: "Open command palette" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Theme: Atrium Dark" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Minimize window" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Maximize window" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Close window" })).toBeInTheDocument();
+
+    const rail = screen.getByRole("navigation", { name: "Workspace modules" });
+    expect(within(rail).getByRole("button", { name: "Hub" })).toHaveAttribute("aria-current", "page");
+    for (const label of ["Design", "Capture", "Brief", "Ops"]) {
+      expect(within(rail).getByRole("button", { name: label })).toBeInTheDocument();
+    }
+    expect(screen.getByRole("button", { name: "Account: Erik Bolya" })).toBeInTheDocument();
+
+    const inspector = document.querySelector('[data-slot="inspector"]') as HTMLElement;
+    expect(inspector).toHaveClass("w-72", "border-l", "bg-panel");
+    expect(within(inspector).getByText("Inspector")).toBeInTheDocument();
+    expect(within(inspector).getByText("Local server")).toBeInTheDocument();
+    expect(within(inspector).getByText("http://127.0.0.1:8080")).toBeInTheDocument();
+    expect(within(inspector).getByText("Personal access token")).toBeInTheDocument();
+
+    const status = screen.getByRole("contentinfo", { name: "Status bar" });
+    expect(within(status).getByText("No active run")).toBeInTheDocument();
+    expect(within(status).getByText("v0.1.0")).toBeInTheDocument();
+    expect(within(status).getByText("100%")).toBeInTheDocument();
+    expect(within(status).getByText("0 unread")).toBeInTheDocument();
+    expect(within(status).getByText("0 need attention")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(within(status).getByText("Live updates")).toBeInTheDocument();
+    });
+    expect(
+      status.querySelector('[data-connection-state="live"]'),
+    ).not.toBeNull();
+
+    // Projects come from the server snapshot via the Rust proxy, not mock data.
+    expect(await screen.findByRole("button", { name: /Checkout Revamp/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Billing Portal/ })).toBeInTheDocument();
+    expect(fake.calls.api.some((request) => request.path === "/api/v1/projects")).toBe(true);
+    expect(fake.calls.eventsOpen.some((request) => request.path === "/api/v1/me/events")).toBe(true);
+  });
+
+  it("shows loading, empty and error states for the Hub project snapshot", async () => {
+    const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
+    expect(await screen.findByText("Checkout Revamp")).toBeInTheDocument();
+    fake.calls.api.length = 0;
+    // Selecting a project opens its project stream and requests the board snapshot.
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /Checkout Revamp/ }));
+    await waitFor(() => {
+      expect(
+        fake.calls.eventsOpen.some((request) =>
+          request.path.includes("/api/v1/projects/") && request.path.endsWith("/events"),
+        ),
+      ).toBe(true);
+    });
+    expect(
+      fake.calls.api.some((request) => request.path.endsWith(`/${PROJECTS[0]!.id}/board`)),
+    ).toBe(true);
+  });
+
+  it("opens/focuses other windows from the activity rail and handles window controls", async () => {
+    const user = userEvent.setup();
+    const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
+    const rail = screen.getByRole("navigation", { name: "Workspace modules" });
+    await user.click(within(rail).getByRole("button", { name: "Design" }));
+    expect(fake.calls.windowOpen).toContain("studio");
+    await user.click(within(rail).getByRole("button", { name: "Capture" }));
+    expect(fake.calls.windowOpen).toContain("capture");
+    await user.click(within(rail).getByRole("button", { name: "Brief" }));
+    expect(fake.calls.windowOpen).toContain("brief");
+    await user.click(within(rail).getByRole("button", { name: "Ops" }));
+    expect(fake.calls.externalOpen).toEqual(["http://127.0.0.1:8080/ops"]);
+    expect(screen.getByRole("status")).toHaveTextContent("Atrium Ops");
+
+    await user.click(screen.getByRole("button", { name: "Minimize window" }));
+    await user.click(screen.getByRole("button", { name: "Maximize window" }));
+    await user.click(screen.getByRole("button", { name: "Close window" }));
+    expect(fake.calls.windowControl).toEqual([
+      { action: "minimize", label: "hub" },
+      { action: "maximize", label: "hub" },
+      { action: "close", label: "hub" },
+    ]);
+  });
+
+  it("starts on the routed window label and returns to Hub via windowOpen", async () => {
+    const user = userEvent.setup();
+    const { fake } = await renderAuthenticated(
+      { apiHandler: apiForProjects() },
+      { initialLabel: "studio" },
+    );
+    expect(document.title).toBe("Atrium Design");
+    expect(screen.getByRole("heading", { name: "Atrium Design" })).toBeInTheDocument();
+    expect(screen.getByText("window: studio")).toBeInTheDocument();
+    const rail = screen.getByRole("navigation", { name: "Workspace modules" });
+    expect(within(rail).getByRole("button", { name: "Design" })).toHaveAttribute("aria-current", "page");
+    await user.click(screen.getByRole("button", { name: "Back to Hub" }));
+    expect(fake.calls.windowOpen).toContain("hub");
+  });
+
+  it("switches themes, persists the preference and pushes validated colours to native windows", async () => {
+    const user = userEvent.setup();
+    const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
+    const dark = getBuiltInTheme("atrium-dark")!;
+    await waitFor(() => {
+      expect(
+        fake.calls.windowTheme.some(
+          (request) =>
+            request.appearance === "dark" &&
+            request.background === dark.tokens.surfaces["bg-window"],
+        ),
+      ).toBe(true);
+    });
+    expect(document.documentElement.dataset.atriumTheme).toBe("atrium-dark");
+
+    const light = getBuiltInTheme("atrium-light")!;
+    await user.click(screen.getByRole("button", { name: "Theme: Atrium Dark" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: /Atrium Light/ }));
+    await waitFor(() => {
+      expect(document.documentElement.dataset.atriumTheme).toBe("atrium-light");
+    });
+    expect(document.documentElement.style.getPropertyValue("--atrium-brand")).toBe(
+      light.tokens.brand.brand,
+    );
+    expect(fake.calls.settingsUpdates).toContainEqual({ theme_preference: "atrium-light" });
+    await waitFor(() => {
+      expect(fake.calls.windowTheme.at(-1)).toMatchObject({
+        appearance: "light",
+        background: light.tokens.surfaces["bg-window"],
+        theme_id: "atrium-light",
+      });
+    });
+    expect(screen.getByRole("button", { name: "Theme: Atrium Light" })).toBeInTheDocument();
+
+    // Command palette switches built-in themes too.
+    await user.keyboard("{Control>}k{/Control}");
+    expect(await screen.findByRole("dialog")).toHaveAttribute("data-slot", "command-palette");
+    await user.type(screen.getByPlaceholderText("Type a command or search..."), "Brand");
+    await user.keyboard("{ArrowDown}{Enter}");
+    const brand = getBuiltInTheme("atrium-brand")!;
+    await waitFor(() => {
+      expect(document.documentElement.dataset.atriumTheme).toBe("atrium-brand");
+    });
+    expect(document.documentElement.style.getPropertyValue("--atrium-brand")).toBe(
+      brand.tokens.brand.brand,
+    );
+  });
+
+  it("opens Settings with tabs, updates language/notifications/autostart/profiles and closes with Esc", async () => {
+    const user = userEvent.setup();
+    const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveAttribute("data-slot", "settings-dialog");
+    expect(within(dialog).getByRole("heading", { name: "Settings" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("tab", { name: "General" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(within(dialog).getByText(/non-secret settings/)).toBeInTheDocument();
+
+    // Autostart toggle (default off).
+    const autostart = within(dialog).getByLabelText("Start Atrium when I sign in");
+    expect(autostart).not.toBeChecked();
+    await user.click(autostart);
+    await waitFor(() => {
+      expect(fake.calls.settingsUpdates).toContainEqual({ autostart: true });
+    });
+
+    // Notifications tab: opt-in is off by default; enabling persists prefs and shows permission.
+    await user.click(within(dialog).getByRole("tab", { name: "Notifications" }));
+    expect(within(dialog).getByText("OS permission: granted")).toBeInTheDocument();
+    const optIn = within(dialog).getByLabelText("Show desktop notifications");
+    expect(optIn).not.toBeChecked();
+    await user.click(optIn);
+    await waitFor(() => {
+      const last = fake.calls.settingsUpdates.at(-1);
+      expect(last?.notifications?.enabled).toBe(true);
+    });
+    await user.click(within(dialog).getByLabelText("Do not disturb"));
+    await waitFor(() => {
+      const last = fake.calls.settingsUpdates.at(-1);
+      expect(last?.notifications?.do_not_disturb).toBe(true);
+    });
+    await user.click(within(dialog).getByLabelText("Quiet hours"));
+    await waitFor(() => {
+      expect(within(dialog).getByLabelText("Start (HH:MM)")).toBeInTheDocument();
+    });
+
+    // Profiles tab: list existing profile and add a new one.
+    await user.click(within(dialog).getByRole("tab", { name: "Profiles" }));
+    expect(within(dialog).getByText("Credential backend: os_keyring")).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText("Profile name"), "Work");
+    await user.type(within(dialog).getByLabelText("Server URL"), "https://work.example.test");
+    await user.click(within(dialog).getByRole("button", { name: "Save profile" }));
+    await waitFor(() => {
+      expect(fake.state.profiles.some((profile) => profile.name === "Work")).toBe(true);
+    });
+
+    // Language switch persists and re-renders the UI in Czech (layout tolerates Czech labels).
+    await user.click(within(dialog).getByRole("tab", { name: "Profiles" }));
+    await user.click(within(dialog).getByRole("tab", { name: "General" }));
+    const language = within(dialog).getByLabelText("Language");
+    await user.selectOptions(language, "cs");
+    await waitFor(() => {
+      expect(within(dialog).getByRole("heading", { name: "Nastavení" })).toBeInTheDocument();
+    });
+    expect(fake.calls.settingsUpdates).toContainEqual({ locale: "cs" });
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+  });
+
+  it("renders the shell in Czech when locale is cs", async () => {
+    await renderAuthenticated(
+      { apiHandler: apiForProjects(), settings: { locale: "cs" } },
+      { locale: "cs" },
+    );
+    expect(document.title).toBe("Atrium");
+    expect(screen.getByRole("navigation", { name: "Moduly pracovního prostoru" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Otevřít paletu příkazů" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Nastavení" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Přepnout projekt (aktuální: Žádný projekt)" }),
+    ).toBeInTheDocument();
+    const status = screen.getByRole("contentinfo", { name: "Stavový řádek" });
+    expect(within(status).getByText("Živé aktualizace")).toBeInTheDocument();
+    expect(within(status).getByText("0 nepřečtených")).toBeInTheDocument();
+    expect(within(status).getByText("100 %")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Účet: Erik Bolya" })).toBeInTheDocument();
+  });
+
+  it("handles keyboard shortcuts, command palette, deep links and update checks", async () => {
+    const user = userEvent.setup();
+    const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
+    await user.keyboard("{Control>}k{/Control}");
+    const palette = await screen.findByRole("dialog");
+    expect(within(palette).getByPlaceholderText("Type a command or search...")).toBeInTheDocument();
+    await user.type(within(palette).getByPlaceholderText("Type a command or search..."), "Design");
+    await user.keyboard("{ArrowDown}{Enter}");
+    await waitFor(() => {
+      expect(fake.calls.windowOpen).toContain("studio");
+    });
+
+    // Direct deep-link event navigates and surfaces a bounded toast (ids only).
+    fake.emit("atrium://deep-link", {
+      window: "hub",
+      task_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01",
+    });
+    const statusText = () =>
+      screen
+        .getAllByRole("status")
+        .map((node) => node.textContent ?? "")
+        .join(" ");
+    await waitFor(() => {
+      expect(statusText()).toContain("Opened from link");
+    });
+    expect(statusText()).toContain("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01");
+
+    // Malicious deep-link payloads are ignored (no navigation, no crash, no token handling).
+    const beforeMalicious = fake.calls.windowOpen.length;
+    fake.emit("atrium://deep-link", { window: "javascript:alert(1)", task_id: "../../etc" });
+    fake.emit("atrium://check-updates", null);
+    expect(fake.calls.windowOpen.length).toBe(beforeMalicious);
+    await waitFor(() => {
+      expect(statusText()).toContain("Check for updates");
+    });
+    expect(statusText()).toContain("updater_not_configured");
+  });
+
+  it("switches profiles from the account menu and shows profile switching", async () => {
+    const user = userEvent.setup();
+    const { fake } = await renderAuthenticated({
+      apiHandler: apiForProjects(),
+      profiles: [
+        { id: "profile-a", name: "Alpha", server_url: "http://127.0.0.1:8080" },
+        { id: "profile-b", name: "Beta", server_url: "https://beta.example.test" },
+      ],
+      activeProfileId: "profile-a",
+    });
+    await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+    const menu = await screen.findByRole("menu");
+    await user.click(within(menu).getByRole("menuitemradio", { name: "Beta" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Account: Erik Bolya" })).toBeInTheDocument();
+    });
+    expect(fake.state.activeProfileId).toBe("profile-b");
+  });
+
+  it("exposes all built-in themes through the theme picker and shows accessible focus classes", async () => {
+    const user = userEvent.setup();
+    await renderAuthenticated({ apiHandler: apiForProjects() });
+    const trigger = screen.getByRole("button", { name: /^Theme:/ });
+    expect(trigger.className).toContain("focus-visible:ring-focus-ring");
+    await user.click(trigger);
+    const items = await screen.findAllByRole("menuitemradio");
+    expect(items.length).toBeGreaterThanOrEqual(BUILT_IN_THEMES.length + 1);
+  });
+});

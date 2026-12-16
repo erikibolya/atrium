@@ -1,10 +1,24 @@
-//! Server module placeholder for P4/P5 `design` (owned by its task).
+//! Atrium Design Studio server domain (P4-06): human-only studies, briefs, rounds, variants,
+//! render job orchestration via `design.render`, immutable decisions, comments and implementation
+//! handoff.
+//!
+//! Routes live under `/api/v1/projects/{project_id}/design/...` so the shared P1-05 token policy
+//! maps read routes to `design:read`, decision/handoff routes to `design:decide` and other
+//! mutations to `design:write`. Design artifacts use the single shared artifact store by
+//! id/hash only; design branches/study tasks never auto-merge and no design action enqueues a
+//! merge command.
+
+pub(crate) mod artifacts;
+mod handlers;
+pub(crate) mod model;
+pub(crate) mod service;
+pub(crate) mod worker;
 
 use axum::Router;
 
 use crate::AppState;
 
-/// Placeholder router; replaced by the owning task.
+/// Returns the Design Studio router merged by [`crate::build_router`].
 pub fn router() -> Router<AppState> {
-    Router::new()
+    handlers::router()
 }

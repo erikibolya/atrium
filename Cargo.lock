@@ -87,6 +87,15 @@ dependencies = [
 [[package]]
 name = "atrium-renderer"
 version = "0.1.0"
+dependencies = [
+ "atrium-contracts",
+ "atrium-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "atrium-server"
@@ -121,6 +130,7 @@ version = "0.1.0"
 dependencies = [
  "atrium-contracts",
  "atrium-core",
+ "atrium-renderer",
  "base64",
  "getrandom",
  "serde",

@@ -1,0 +1,260 @@
+/**
+ * Shared desktop runtime contract between the React WebView and the Rust Tauri core.
+ *
+ * Wire DTOs keep the contracts' snake_case field names (docs/CONTRACTS.md §1.3). Credentials,
+ * tokens and session cookies never appear in any type in this module.
+ */
+
+import { DEFAULT_THEME_ID, getBuiltInTheme } from "@atrium/tokens";
+import type { WindowLabel } from "../../app/window";
+
+const defaultTheme = getBuiltInTheme(DEFAULT_THEME_ID)!;
+
+export type LocaleSetting = "en" | "cs";
+export type ThemeAppearance = "dark" | "light" | "high-contrast";
+
+export interface Profile {
+  id: string;
+  name: string;
+  server_url: string;
+}
+
+export interface ProfileInput {
+  id?: string;
+  name: string;
+  server_url: string;
+}
+
+export interface WindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface NotificationPreferences {
+  enabled: boolean;
+  muted: boolean;
+  do_not_disturb: boolean;
+  quiet_hours_enabled: boolean;
+  quiet_hours_start: string;
+  quiet_hours_end: string;
+}
+
+export interface DesktopSettings {
+  version: number;
+  active_profile_id: string | null;
+  profiles: Profile[];
+  theme_preference: string;
+  theme_appearance: string;
+  theme_background: string;
+  locale: LocaleSetting;
+  window_bounds: Record<string, WindowBounds>;
+  notifications: NotificationPreferences;
+  autostart: boolean;
+}
+
+export interface SettingsPatch {
+  locale?: LocaleSetting;
+  theme_preference?: string;
+  theme_appearance?: ThemeAppearance;
+  theme_background?: string;
+  notifications?: NotificationPreferences;
+  autostart?: boolean;
+}
+
+export interface ApiErrorPayload {
+  code: string;
+  message: string;
+  status?: number | null;
+  retryable?: boolean;
+  request_id?: string | null;
+}
+
+export interface ProxyRequest {
+  method: string;
+  path: string;
+  body?: unknown;
+}
+
+export interface ApiResponse {
+  status: number;
+  body: string;
+  content_type?: string | null;
+  etag?: string | null;
+  stream_seq?: number | null;
+  request_id?: string | null;
+  retry_after_ms?: number | null;
+}
+
+export interface SseOpenRequest {
+  stream_id: string;
+  profile_id: string;
+  path: string;
+  last_event_id?: number | null;
+}
+
+export type SseStreamMessage =
+  | { kind: "opened"; status: number }
+  | { kind: "chunk"; data: string }
+  | { kind: "closed"; status: number }
+  | { kind: "error"; error: ApiErrorPayload };
+
+export interface AccountView {
+  id: string;
+  email: string;
+  display_name: string;
+  global_role: string;
+  status: string;
+  revision?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface PrincipalView {
+  kind: "session" | "pat" | "agent_token" | string;
+  account_id?: string | null;
+  global_role?: string | null;
+  scopes?: string[];
+  project_ids?: string[];
+  read_only?: boolean;
+  token_id?: string | null;
+}
+
+export interface ProjectAccessView {
+  id: string;
+  name: string;
+  slug: string;
+  status: string;
+  role?: string | null;
+}
+
+export interface AuthSessionView {
+  account: AccountView;
+  principal: PrincipalView;
+  csrf_token?: string | null;
+  available_projects?: ProjectAccessView[];
+  session_id?: string | null;
+  expires_at?: string | null;
+  server_time?: string;
+}
+
+export type AuthLifecycleStatus =
+  | "unconfigured"
+  | "signed_out"
+  | "authenticated"
+  | "offline"
+  | "keyring_unavailable";
+
+export interface AuthStatusView {
+  profile?: Profile;
+  status: AuthLifecycleStatus;
+  session?: AuthSessionView;
+  credential_kind?: "pat" | "session";
+  error?: ApiErrorPayload;
+  keyring: string;
+}
+
+export interface ProfilesView {
+  profiles: Profile[];
+  active_profile_id: string | null;
+  keyring: string;
+}
+
+export interface ConnectionTest {
+  ok: boolean;
+  status: number;
+  server_url: string;
+}
+
+export interface NativeThemeRequest {
+  appearance: ThemeAppearance;
+  background: string;
+  theme_id?: string;
+}
+
+export interface UpdaterStatus {
+  configured: boolean;
+  channel: string;
+  current_version: string;
+  status: string;
+}
+
+export interface DeepLinkAction {
+  window: WindowLabel;
+  task_id?: string;
+  run_id?: string;
+  round_id?: string;
+  project_id?: string;
+}
+
+export type WindowControlAction = "minimize" | "maximize" | "close";
+
+/** Narrow native IPC bridge implemented by Tauri (production) and fakes (tests). */
+export interface NativeBridge {
+  settingsGet(): Promise<DesktopSettings>;
+  settingsUpdate(patch: SettingsPatch): Promise<DesktopSettings>;
+  profilesList(): Promise<ProfilesView>;
+  profileSave(input: ProfileInput): Promise<ProfilesView>;
+  profileRemove(profileId: string): Promise<ProfilesView>;
+  profileSetActive(profileId: string): Promise<ProfilesView>;
+  serverTest(serverUrl: string): Promise<ConnectionTest>;
+  authStatus(profileId?: string): Promise<AuthStatusView>;
+  authLoginPat(profileId: string, token: string): Promise<AuthStatusView>;
+  authLoginPassword(profileId: string, email: string, password: string): Promise<AuthStatusView>;
+  authLogout(profileId: string | undefined, revoke: boolean): Promise<AuthStatusView>;
+  apiRequest(profileId: string | undefined, request: ProxyRequest): Promise<ApiResponse>;
+  eventsOpen(request: SseOpenRequest, onMessage: (message: SseStreamMessage) => void): Promise<() => void>;
+  eventsCloseAll(): Promise<number>;
+  windowSetTheme(request: NativeThemeRequest): Promise<void>;
+  windowOpen(label: WindowLabel): Promise<void>;
+  windowControl(action: WindowControlAction, label: WindowLabel): Promise<void>;
+  deepLinkOpen(raw: string): Promise<DeepLinkAction>;
+  externalOpen(url: string): Promise<void>;
+  notificationPermission(): Promise<"granted" | "denied" | "prompt" | "unavailable">;
+  notificationShow(request: { title: string; body: string }): Promise<{ title: string; body: string }>;
+  traySetBadge(
+    unread: number,
+    needsAttention: number,
+  ): Promise<{ unread: number; needs_attention: number }>;
+  updaterStatus(): Promise<UpdaterStatus>;
+  onEvent<T>(event: string, handler: (payload: T) => void): Promise<() => void>;
+}
+
+/** Desktop runtime supplied to the React app. Preview mode keeps the offline mock shell. */
+export interface DesktopRuntime {
+  mode: "tauri" | "test";
+  native: NativeBridge;
+  now?: () => Date;
+}
+
+export const SETTINGS_EVENTS = {
+  authChanged: "atrium://auth-changed",
+  authRevoked: "atrium://auth-revoked",
+  profilesChanged: "atrium://profiles-changed",
+  settingsChanged: "atrium://settings-changed",
+  deepLink: "atrium://deep-link",
+  checkUpdates: "atrium://check-updates",
+} as const;
+
+export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
+  enabled: false,
+  muted: false,
+  do_not_disturb: false,
+  quiet_hours_enabled: false,
+  quiet_hours_start: "22:00",
+  quiet_hours_end: "07:00",
+};
+
+export const DEFAULT_SETTINGS: DesktopSettings = {
+  version: 1,
+  active_profile_id: null,
+  profiles: [],
+  theme_preference: "atrium-dark",
+  theme_appearance: "dark",
+  theme_background: defaultTheme.tokens.surfaces["bg-window"],
+  locale: "en",
+  window_bounds: {},
+  notifications: { ...DEFAULT_NOTIFICATION_PREFERENCES },
+  autostart: false,
+};

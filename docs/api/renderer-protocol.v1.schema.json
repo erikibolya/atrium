@@ -587,8 +587,11 @@
           ]
         },
         "screenshot_path": {
-          "description": "Relative POSIX path of the representative screenshot.",
-          "type": "string"
+          "description": "Relative POSIX path of the representative screenshot, when the adapter captures one.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "viewport": {
           "$ref": "#/$defs/Viewport",
@@ -607,7 +610,6 @@
         "id",
         "name",
         "preview_path",
-        "screenshot_path",
         "viewport"
       ],
       "type": "object"

@@ -4,6 +4,10 @@ import {
   CONFIG_STORAGE_KEY,
   DEFAULT_CONFIG,
   DEFAULT_SERVER_URL,
+  FORBIDDEN_EXTENSION_SCOPES,
+  MAX_CACHED_PROJECTS,
+  REQUIRED_CAPTURE_SCOPE,
+  RECOMMENDED_SCOPES,
   configForDisplay,
   disconnectConfig,
   hasOriginPermission,
@@ -15,12 +19,14 @@ import {
   requestOriginPermission,
   saveConfig,
   setConnectionState,
+  setSelectedProject,
   validatePat,
+  validatePatProfile,
   type PermissionsLike,
 } from "../src/lib/config.ts";
 import { createMemoryStorage } from "../src/lib/storage.ts";
-import { redactSecrets, redactToken, redactUrl } from "../src/lib/redaction.ts";
-import { BASE_TIME, OTHER_PAT, VALID_PAT } from "./helpers.ts";
+import { REDACTED, redactSecrets, redactToken, redactUrl } from "../src/lib/redaction.ts";
+import { BASE_TIME, IDS, OTHER_PAT, VALID_PAT, VALID_SCOPES, validAuthMe } from "./helpers.ts";
 
 test("server URLs normalize to origin + optional path without trailing slash", () => {
   assert.equal(normalizeServerUrl("https://atrium.test/"), "https://atrium.test");
@@ -57,9 +63,38 @@ test("validatePat accepts only scoped atr_pat_ tokens with 43 URL-safe chars", (
   assert.equal(maskToken(""), "");
 });
 
+test("validatePatProfile enforces a least-privilege non-admin PAT with capture:write", () => {
+  assert.doesNotThrow(() =>
+    validatePatProfile({ kind: "pat", read_only: false, scopes: VALID_SCOPES }),
+  );
+  assert.doesNotThrow(() =>
+    validatePatProfile({ kind: "pat", read_only: false, scopes: ["capture:*", "project:read"] }),
+  );
+  assert.equal(FORBIDDEN_EXTENSION_SCOPES.includes("ops:admin"), true);
+  assert.equal(RECOMMENDED_SCOPES.includes(REQUIRED_CAPTURE_SCOPE), true);
+  const rejects = (profile: Parameters<typeof validatePatProfile>[0], code: string) => {
+    assert.throws(
+      () => validatePatProfile(profile),
+      (error: unknown) =>
+        error instanceof Error && (error as { code?: string }).code === code,
+    );
+  };
+  rejects({ kind: "session", read_only: false, scopes: VALID_SCOPES }, "not_pat");
+  rejects({ kind: "agent", read_only: false, scopes: ["worker:claim"] }, "not_pat");
+  rejects({ kind: "pat", read_only: true, scopes: VALID_SCOPES }, "read_only_token");
+  rejects({ kind: "pat", read_only: false, scopes: [] }, "unscoped_token");
+  rejects({ kind: "pat", read_only: false, scopes: ["capture:write", "ops:admin"] }, "admin_token");
+  rejects({ kind: "pat", read_only: false, scopes: ["capture:write", "token:manage"] }, "admin_token");
+  rejects({ kind: "pat", read_only: false, scopes: ["capture:write", "audit:read"] }, "admin_token");
+  rejects({ kind: "pat", read_only: false, scopes: ["project:read", "task:read"] }, "missing_capture_scope");
+  // The PAT profile fixture matches the accepted shape.
+  const me = validAuthMe();
+  assert.doesNotThrow(() => validatePatProfile(me.principal));
+});
+
 test("saveConfig, loadConfig, setConnectionState and disconnectConfig persist the connection state", async () => {
   const storage = createMemoryStorage();
-  assert.deepEqual(await loadConfig(storage), { ...DEFAULT_CONFIG, server_url: DEFAULT_SERVER_URL });
+  assert.deepEqual(await loadConfig(storage), { ...DEFAULT_CONFIG, profile: null, projects: [] });
 
   const saved = await saveConfig(
     { server_url: "https://atrium.test/", token: VALID_PAT, connected: false },
@@ -72,17 +107,42 @@ test("saveConfig, loadConfig, setConnectionState and disconnectConfig persist th
     connected: false,
     connected_at: null,
     project_id: null,
+    profile: null,
+    projects: [],
   });
   assert.deepEqual(await loadConfig(storage), saved);
 
+  const profile = {
+    account_id: IDS.user,
+    display_name: "Erik Example",
+    email: "erik@atrium.test",
+    scopes: VALID_SCOPES,
+    read_only: false,
+  };
+  const projects = [
+    { id: IDS.project, name: "Atrium", slug: "atrium", role: "member", status: "active" },
+  ];
   const connected = await setConnectionState(
-    { connected: true, connected_at: BASE_TIME, project_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00" },
+    {
+      connected: true,
+      connected_at: BASE_TIME,
+      profile,
+      projects,
+    },
     storage,
   );
   assert.equal(connected.connected, true);
   assert.equal(connected.connected_at, BASE_TIME);
-  assert.equal(connected.project_id, "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00");
+  assert.equal(connected.project_id, IDS.project);
+  assert.deepEqual(connected.profile, profile);
+  assert.deepEqual(connected.projects, projects);
   assert.equal((await loadConfig(storage)).token, VALID_PAT);
+
+  const selected = await setSelectedProject(IDS.project, storage);
+  assert.equal(selected.project_id, IDS.project);
+  await assert.rejects(() => setSelectedProject("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e99", storage), /not available/i);
+  const cleared = await setSelectedProject(null, storage);
+  assert.equal(cleared.project_id, null);
 
   const disconnected = await disconnectConfig(storage);
   assert.deepEqual(disconnected, {
@@ -92,6 +152,8 @@ test("saveConfig, loadConfig, setConnectionState and disconnectConfig persist th
     connected: false,
     connected_at: null,
     project_id: null,
+    profile: null,
+    projects: [],
   });
   assert.equal((await loadConfig(storage)).token, "");
   // reconnecting requires a token again
@@ -122,13 +184,20 @@ test("saveConfig validates URL and PAT and never leaks the token in display data
     has_token: true,
     connected_at: saved.connected_at,
     project_id: null,
+    profile: null,
+    projects: [],
   });
   assert.equal(JSON.stringify(display).includes(OTHER_PAT), false);
   const stored = await storage.get(CONFIG_STORAGE_KEY);
   assert.ok(JSON.stringify(stored).includes(OTHER_PAT));
+  // Token is stored only under the local config key (never a second/sync copy).
+  const keys = Object.keys(await storage.get(null));
+  assert.deepEqual(keys, [CONFIG_STORAGE_KEY]);
+  await disconnectConfig(storage);
+  assert.equal(JSON.stringify(await storage.get(null)).includes(OTHER_PAT), false);
 });
 
-test("loadConfig repairs corrupt or partially invalid stored config", async () => {
+test("loadConfig repairs corrupt or partially invalid stored config and bounds cached projects", async () => {
   const storage = createMemoryStorage({
     [CONFIG_STORAGE_KEY]: {
       server_url: "javascript:alert(1)",
@@ -146,11 +215,45 @@ test("loadConfig repairs corrupt or partially invalid stored config", async () =
   assert.equal(config.project_id, null);
   // Connected requires a valid token.
   await storage.set({
-    [CONFIG_STORAGE_KEY]: { server_url: "https://atrium.test/", token: VALID_PAT, connected: true },
+    [CONFIG_STORAGE_KEY]: {
+      server_url: "https://atrium.test/",
+      token: VALID_PAT,
+      connected: true,
+      profile: { display_name: "  Erik  ", email: "erik@atrium.test", scopes: VALID_SCOPES, read_only: false },
+      projects: [
+        { id: IDS.project, name: "Atrium", role: "member" },
+        { id: IDS.project, name: "duplicate" },
+        { id: "bad", name: 123, role: 7 },
+      ],
+      project_id: IDS.task,
+    },
   });
   const config2 = await loadConfig(storage);
   assert.equal(config2.connected, true);
   assert.equal(config2.server_url, "https://atrium.test");
+  assert.equal(config2.projects.length, 2);
+  assert.equal(config2.projects[0]!.name, "Atrium");
+  assert.equal(config2.projects[1]!.name, "bad");
+  assert.equal(config2.projects[1]!.role, null);
+  // project_id not in cached projects is repaired to null.
+  assert.equal(config2.project_id, null);
+  assert.equal(config2.profile?.display_name, "Erik");
+
+  const many = Array.from({ length: MAX_CACHED_PROJECTS + 10 }, (_, i) => ({
+    id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d${String(i).padStart(4, "0")}`,
+    name: `Project ${i}`,
+    role: "member",
+  }));
+  await storage.set({
+    [CONFIG_STORAGE_KEY]: {
+      server_url: "https://atrium.test",
+      token: VALID_PAT,
+      connected: true,
+      projects: many,
+    },
+  });
+  const bounded = await loadConfig(storage);
+  assert.equal(bounded.projects.length, MAX_CACHED_PROJECTS);
 });
 
 test("permission helpers query only the server origin", async () => {
@@ -181,8 +284,11 @@ test("permission helpers query only the server origin", async () => {
 test("redaction strips secrets, token patterns and URL query values", () => {
   assert.equal(redactToken(VALID_PAT), "atr_pat_…");
   assert.equal(redactToken(`atr_agt_${"x".repeat(43)}`), "atr_agt_…");
-  assert.equal(redactSecrets(`failed with ${VALID_PAT}`, [VALID_PAT]), "failed with [redacted]");
-  assert.equal(redactSecrets("got atr_pat_abc123 + atr_agt_xyz"), "got atr_pat_[redacted] + atr_agt_[redacted]");
+  assert.equal(redactSecrets(`failed with ${VALID_PAT}`, [VALID_PAT]), "failed with [REDACTED]");
+  assert.equal(
+    redactSecrets("got atr_pat_abc123 + atr_agt_xyz"),
+    `got ${REDACTED} + ${REDACTED}`,
+  );
   assert.equal(
     redactUrl("https://user:pass@atrium.test/cb?token=secret#frag"),
     "https://atrium.test/cb?token=redacted",

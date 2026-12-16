@@ -2,30 +2,43 @@
  * Atrium Capture overlay editor (extension-origin iframe over the frozen page).
  * Draws the captured screenshot plus normalized schema-v1 annotations on a canvas using the
  * shared @atrium/annotations render plan; notes are edited in the side panel, never burned in.
- *
- * P5 extension points: video timeline/trace tools plug into the same annotation model
- * (`Annotation.time`, timecode helpers, annotationVisibleAt) and background draft persistence.
  */
 import {
   MAX_FREEHAND_POINTS,
   PIN_RADIUS_NORMALIZED,
   annotationBounds,
   buildRenderPlan,
-  computeFitLayout,
   dragRect,
   hitTestAnnotations,
   normalizedRectToNatural,
   simplifyPolyline,
   translateAnnotation,
-  viewportToNormalized,
   type Annotation,
   type CaptureDraft,
   type Point,
   type RenderOp,
   type ShapeType,
 } from "@atrium/annotations";
-import { DEFAULT_STROKE_WIDTH, createAnnotationForDraft, type DrawShapeInput } from "../lib/annotation-bridge.ts";
+import {
+  DEFAULT_STROKE_WIDTH,
+  createAnnotationForDraft,
+  type DrawShapeInput,
+} from "../lib/annotation-bridge.ts";
+import { getLanguage, loadLanguage, t, type MessageKey } from "../lib/i18n.ts";
 import { MSG, type MessageResponse, type RuntimeMessage } from "../lib/messages.ts";
+import {
+  MAX_OVERLAY_ZOOM,
+  MIN_OVERLAY_ZOOM,
+  baseFitLayout,
+  clampPan,
+  panBy,
+  resetViewTransform,
+  viewLayout,
+  viewportPointToNormalized,
+  zoomAtPoint,
+  zoomByStep,
+  type ViewTransform,
+} from "../lib/overlay-transform.ts";
 import { pngDataUrlToBlob } from "../lib/png.ts";
 
 type ToolName = "select" | ShapeType;
@@ -33,6 +46,7 @@ type ColorToken = "yellow" | "orange" | "red" | "pink" | "purple" | "blue" | "te
 type DrawTool = Exclude<ToolName, "select" | "pin">;
 
 const THEME_STORAGE_KEY = "atrium:theme";
+const LANGUAGE_STORAGE_KEY = "atrium:lang";
 const MAX_HISTORY = 50;
 const SELECT_TOLERANCE = 0.012;
 const MIN_RECT_SIZE = 0.002;
@@ -49,12 +63,12 @@ const TOOL_KEYS: Record<string, ToolName> = {
   n: "pin",
 };
 
-const SHAPE_LABELS: Record<ShapeType, string> = {
-  rectangle: "rectangle",
-  ellipse: "ellipse",
-  arrow: "arrow",
-  freehand: "freehand stroke",
-  pin: "pin",
+const SHAPE_LABEL_KEYS: Record<ShapeType, MessageKey> = {
+  rectangle: "overlay.shape.rectangle",
+  ellipse: "overlay.shape.ellipse",
+  arrow: "overlay.shape.arrow",
+  freehand: "overlay.shape.freehand",
+  pin: "overlay.shape.pin",
 };
 
 interface DrawGesture {
@@ -74,7 +88,13 @@ interface MoveGesture {
   moved: boolean;
 }
 
-type Gesture = DrawGesture | MoveGesture;
+interface PanGesture {
+  kind: "pan";
+  startClient: Point;
+  originalView: ViewTransform;
+}
+
+type Gesture = DrawGesture | MoveGesture | PanGesture;
 
 interface ThemeColors {
   pinLabel: string;
@@ -94,6 +114,8 @@ interface OverlayState {
   redoStack: Annotation[][];
   gesture: Gesture | null;
   bitmap: ImageBitmap | null;
+  view: ViewTransform;
+  spaceDown: boolean;
 }
 
 const state: OverlayState = {
@@ -107,6 +129,8 @@ const state: OverlayState = {
   redoStack: [],
   gesture: null,
   bitmap: null,
+  view: resetViewTransform(),
+  spaceDown: false,
 };
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -120,7 +144,11 @@ const statusEl = byId<HTMLParagraphElement>("overlay-status");
 const undoButton = byId<HTMLButtonElement>("overlay-undo");
 const redoButton = byId<HTMLButtonElement>("overlay-redo");
 const deleteButton = byId<HTMLButtonElement>("overlay-delete");
+const clearButton = byId<HTMLButtonElement>("overlay-clear");
 const closeButton = byId<HTMLButtonElement>("overlay-close");
+const zoomInButton = byId<HTMLButtonElement>("overlay-zoom-in");
+const zoomOutButton = byId<HTMLButtonElement>("overlay-zoom-out");
+const zoomResetButton = byId<HTMLButtonElement>("overlay-zoom-reset");
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Unexpected error.";
@@ -163,6 +191,26 @@ function draftIdFromHash(): string | null {
   return id && id.trim() ? id.trim() : null;
 }
 
+// ------------------------------------------------------------------ i18n
+
+function applyStaticTranslations(): void {
+  const language = getLanguage();
+  document.documentElement.lang = language;
+  document.title = t("overlay.title");
+  document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((element) => {
+    const key = element.dataset.i18n as MessageKey | undefined;
+    if (key) element.textContent = t(key);
+  });
+  document.querySelectorAll<HTMLElement>("[data-i18n-title]").forEach((element) => {
+    const key = element.dataset.i18nTitle as MessageKey | undefined;
+    if (key) element.title = t(key);
+  });
+  document.querySelectorAll<HTMLElement>("[data-i18n-aria-label]").forEach((element) => {
+    const key = element.dataset.i18nAriaLabel as MessageKey | undefined;
+    if (key) element.setAttribute("aria-label", t(key));
+  });
+}
+
 // ------------------------------------------------------------------ geometry / layout
 
 function containerSize(): { width: number; height: number } {
@@ -173,22 +221,42 @@ function containerSize(): { width: number; height: number } {
   };
 }
 
+function mediaSize(draft: CaptureDraft): { width: number; height: number } {
+  return { width: draft.media.width, height: draft.media.height };
+}
+
+function baseLayout(draft: CaptureDraft) {
+  return baseFitLayout(mediaSize(draft), containerSize());
+}
+
 function fitLayout(draft: CaptureDraft) {
-  return computeFitLayout(
-    { width: draft.media.width, height: draft.media.height },
-    containerSize(),
-    "contain",
-  );
+  return viewLayout(baseLayout(draft), state.view);
 }
 
 function toNormalized(event: PointerEvent): Point {
   const draft = state.draft;
   if (!draft) return { x: 0, y: 0 };
   const rect = canvas.getBoundingClientRect();
-  return viewportToNormalized(
+  return viewportPointToNormalized(
+    mediaSize(draft),
+    containerSize(),
+    state.view,
     { x: event.clientX - rect.left, y: event.clientY - rect.top },
-    fitLayout(draft),
   );
+}
+
+function resetView(draft?: CaptureDraft | null): void {
+  state.view = resetViewTransform();
+  if (draft) {
+    state.view = clampPan(baseLayout(draft), containerSize(), state.view);
+  }
+}
+
+function applyZoom(direction: 1 | -1): void {
+  const draft = state.draft;
+  if (!draft) return;
+  state.view = zoomByStep(mediaSize(draft), containerSize(), state.view, direction);
+  render();
 }
 
 // ------------------------------------------------------------------ rendering
@@ -387,7 +455,7 @@ async function persistAnnotations(annotations: Annotation[]): Promise<void> {
     annotations,
   });
   if (!response.ok) {
-    showStatus(`Could not save annotations: ${response.error.message}`, "error");
+    showStatus(t("overlay.savedError", { message: response.error.message }), "error");
     return;
   }
   state.draft = response.draft;
@@ -434,6 +502,13 @@ function deleteSelected(): void {
   commitAnnotations(next, true);
 }
 
+function clearAll(): void {
+  if (state.annotations.length === 0) return;
+  state.selectedId = null;
+  commitAnnotations([], true);
+  showStatus(t("overlay.cleared"));
+}
+
 // ------------------------------------------------------------------ pointer + keyboard
 
 function setTool(tool: ToolName): void {
@@ -447,13 +522,26 @@ function cancelGesture(): void {
   const gesture = state.gesture;
   if (!gesture) return;
   if (gesture.kind === "move") state.annotations = gesture.previous;
+  if (gesture.kind === "pan") state.view = gesture.originalView;
   state.gesture = null;
   render();
   updateToolbar();
 }
 
 function onPointerDown(event: PointerEvent): void {
-  if (event.button !== 0 || !state.draft) return;
+  if (!state.draft) return;
+  const wantsPan = event.button === 1 || state.spaceDown;
+  if (wantsPan) {
+    event.preventDefault();
+    state.gesture = {
+      kind: "pan",
+      startClient: { x: event.clientX, y: event.clientY },
+      originalView: state.view,
+    };
+    canvas.setPointerCapture(event.pointerId);
+    return;
+  }
+  if (event.button !== 0) return;
   const point = toNormalized(event);
   if (state.tool === "select") {
     const hit = hitTestAnnotations(state.annotations, point, SELECT_TOLERANCE);
@@ -481,6 +569,7 @@ function onPointerDown(event: PointerEvent): void {
         { color: currentColor() },
       );
       state.selectedId = annotation.id;
+      showStatus(t("overlay.addedShape", { shape: t(SHAPE_LABEL_KEYS.pin) }));
       commitAnnotations([...state.annotations, annotation], true);
     } catch (error) {
       showStatus(errorMessage(error), "error");
@@ -502,7 +591,15 @@ function onPointerDown(event: PointerEvent): void {
 
 function onPointerMove(event: PointerEvent): void {
   const gesture = state.gesture;
-  if (!gesture || !state.draft) return;
+  const draft = state.draft;
+  if (!gesture || !draft) return;
+  if (gesture.kind === "pan") {
+    const dx = event.clientX - gesture.startClient.x;
+    const dy = event.clientY - gesture.startClient.y;
+    state.view = panBy(mediaSize(draft), containerSize(), gesture.originalView, dx, dy);
+    render();
+    return;
+  }
   const point = toNormalized(event);
   if (gesture.kind === "move") {
     const dx = point.x - gesture.start.x;
@@ -536,6 +633,11 @@ function finishPointer(event: PointerEvent, cancelled: boolean): void {
     if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
   } catch {
     // capture may already be released
+  }
+  if (gesture.kind === "pan") {
+    if (cancelled) state.view = gesture.originalView;
+    render();
+    return;
   }
   const draft = state.draft;
   if (!draft) {
@@ -589,7 +691,7 @@ function finishPointer(event: PointerEvent, cancelled: boolean): void {
     }
     const annotation = createAnnotationForDraft(draft, shape, { color: currentColor() });
     state.selectedId = annotation.id;
-    showStatus(`Added ${SHAPE_LABELS[annotation.type]}.`);
+    showStatus(t("overlay.addedShape", { shape: t(SHAPE_LABEL_KEYS[annotation.type]) }));
     commitAnnotations([...state.annotations, annotation], true);
   } catch (error) {
     showStatus(errorMessage(error), "error");
@@ -601,6 +703,11 @@ function finishPointer(event: PointerEvent, cancelled: boolean): void {
 function onKeyDown(event: KeyboardEvent): void {
   if (event.altKey) return;
   const key = event.key.toLowerCase();
+  if (key === " " || event.code === "Space") {
+    if (!event.repeat) state.spaceDown = true;
+    if (state.draft) event.preventDefault();
+    return;
+  }
   if (event.ctrlKey || event.metaKey) {
     if (key === "z") {
       event.preventDefault();
@@ -627,7 +734,24 @@ function onKeyDown(event: KeyboardEvent): void {
   }
   if (key === "delete" || key === "backspace") {
     event.preventDefault();
-    deleteSelected();
+    if (event.shiftKey) clearAll();
+    else deleteSelected();
+    return;
+  }
+  if (key === "+" || key === "=") {
+    event.preventDefault();
+    applyZoom(1);
+    return;
+  }
+  if (key === "-") {
+    event.preventDefault();
+    applyZoom(-1);
+    return;
+  }
+  if (key === "0") {
+    event.preventDefault();
+    resetView(state.draft);
+    render();
     return;
   }
   const tool = TOOL_KEYS[key];
@@ -637,10 +761,14 @@ function onKeyDown(event: KeyboardEvent): void {
   }
 }
 
+function onKeyUp(event: KeyboardEvent): void {
+  if (event.key === " " || event.code === "Space") state.spaceDown = false;
+}
+
 async function closeOverlay(): Promise<void> {
   const draft = state.draft;
   if (!draft) {
-    showStatus("No draft is loaded.", "error");
+    showStatus(t("overlay.noDraft"), "error");
     return;
   }
   const response = await send<{ closed: boolean }>({
@@ -651,7 +779,7 @@ async function closeOverlay(): Promise<void> {
     showStatus(response.error.message, "error");
     return;
   }
-  showStatus("Closing overlay…");
+  showStatus(t("overlay.closing"));
 }
 
 // ------------------------------------------------------------------ toolbar wiring
@@ -671,8 +799,13 @@ function updateToolbar(): void {
   redoButton.disabled = state.redoStack.length === 0;
   deleteButton.disabled =
     !state.selectedId || !state.annotations.some((item) => item.id === state.selectedId);
-  canvas.classList.toggle("is-select", state.tool === "select");
-  canvas.classList.toggle("is-draw", state.tool !== "select");
+  clearButton.disabled = state.annotations.length === 0;
+  const zoom = state.view.zoom;
+  zoomInButton.setAttribute("aria-disabled", zoom >= MAX_OVERLAY_ZOOM ? "true" : "false");
+  zoomOutButton.setAttribute("aria-disabled", zoom <= MIN_OVERLAY_ZOOM ? "true" : "false");
+  canvas.classList.toggle("is-select", state.tool === "select" && !state.spaceDown);
+  canvas.classList.toggle("is-draw", state.tool !== "select" || state.spaceDown);
+  canvas.classList.toggle("is-pan", state.spaceDown);
 }
 
 function bindUi(): void {
@@ -695,20 +828,48 @@ function bindUi(): void {
   undoButton.addEventListener("click", undo);
   redoButton.addEventListener("click", redo);
   deleteButton.addEventListener("click", deleteSelected);
+  clearButton.addEventListener("click", clearAll);
   closeButton.addEventListener("click", () => {
     void closeOverlay();
+  });
+  zoomInButton.addEventListener("click", () => applyZoom(1));
+  zoomOutButton.addEventListener("click", () => applyZoom(-1));
+  zoomResetButton.addEventListener("click", () => {
+    resetView(state.draft);
+    render();
   });
   canvas.addEventListener("pointerdown", onPointerDown);
   canvas.addEventListener("pointermove", onPointerMove);
   canvas.addEventListener("pointerup", (event) => finishPointer(event, false));
   canvas.addEventListener("pointercancel", (event) => finishPointer(event, true));
+  canvas.addEventListener(
+    "wheel",
+    (event) => {
+      const draft = state.draft;
+      if (!draft) return;
+      event.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const anchor = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+      state.view = zoomAtPoint(mediaSize(draft), containerSize(), state.view, anchor, factor);
+      render();
+    },
+    { passive: false },
+  );
   window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("keyup", onKeyUp);
   window.addEventListener("resize", () => {
     resizeCanvas();
+    if (state.draft) state.view = clampPan(baseLayout(state.draft), containerSize(), state.view);
     render();
   });
   window.addEventListener("storage", (event) => {
     if (event.key === THEME_STORAGE_KEY) render();
+    if (event.key === LANGUAGE_STORAGE_KEY) {
+      loadLanguage();
+      applyStaticTranslations();
+      updateToolbar();
+    }
   });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
@@ -724,26 +885,29 @@ async function loadBitmap(dataUrl: string): Promise<void> {
     state.bitmap = await createImageBitmap(blob);
   } catch {
     state.bitmap = null;
-    showStatus("Screenshot preview failed to load; annotations still use the media bounds.", "error");
+    showStatus(t("overlay.previewFailed"), "error");
   }
 }
 
 async function boot(): Promise<void> {
+  loadLanguage();
+  applyStaticTranslations();
   bindUi();
   updateToolbar();
   const draftId = draftIdFromHash();
   if (!draftId) {
-    showStatus("Missing draft id in overlay URL.", "error");
+    showStatus(t("overlay.missingDraft"), "error");
     return;
   }
   const response = await send<{ draft: CaptureDraft }>({ type: MSG.draftGet, draftId });
   if (!response.ok) {
-    showStatus(response.error.message, "error");
+    showStatus(response.error.message || t("overlay.statusDraftUnavailable"), "error");
     return;
   }
   state.draftId = draftId;
   state.draft = response.draft;
   state.annotations = response.draft.annotations;
+  resetView(state.draft);
   await loadBitmap(response.draft.image_data_url);
   resizeCanvas();
   updateToolbar();

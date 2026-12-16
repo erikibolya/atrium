@@ -1,0 +1,19 @@
+@import url("https://evil.example/font.css");
+@font-face {
+  font-family: Evil;
+  src: url("https://evil.example/evil.woff2");
+}
+/* url(https://evil.example/comment) should not survive */
+body {
+  color: #0f172a;
+  background-image: url(https://evil.example/bg.png);
+  width: expression(alert(1));
+  behavior: url(x.htc);
+  -moz-binding: url(x.xml);
+}
+.title {
+  color: #14b8a6;
+}
+@media (max-width: 600px) {
+  .title { font-size: 1.25rem; }
+}

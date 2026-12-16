@@ -5,6 +5,7 @@ import {
   DRAFTS_STORAGE_KEY,
   MAX_LOCAL_DRAFTS,
   activeDraft,
+  clearAllDrafts,
   deleteDraft,
   emptyDraftStore,
   getDraft,
@@ -144,4 +145,10 @@ test("storage adapters persist drafts, active selection and deletions under atri
   assert.equal((await persistDraftStore(emptyDraftStore(), storage)).drafts.length, 0);
   assert.equal((await loadDraftStore(storage)).active_draft_id, null);
   assert.equal(BASE_TIME.length, 24);
+
+  await saveDraft(draftWithId(IDS.draft), {}, storage);
+  const cleared = await clearAllDrafts(storage);
+  assert.equal(cleared.drafts.length, 0);
+  assert.equal(cleared.active_draft_id, null);
+  assert.equal((await loadDraftStore(storage)).drafts.length, 0);
 });

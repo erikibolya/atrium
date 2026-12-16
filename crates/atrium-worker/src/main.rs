@@ -7,8 +7,11 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use atrium_contracts::worker::CommandKind;
 use atrium_worker::config::{WorkerConfig, build_commit, worker_version};
 use atrium_worker::executor::AtriumExecutor;
+use atrium_worker::renderer::RendererDispatchHandler;
+use atrium_worker::renderer::upload::UnconfiguredRenderArtifactUploader;
 use atrium_worker::runtime::WorkerRuntime;
 
 const HELP: &str = "\
@@ -77,8 +80,31 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let runtime = match WorkerRuntime::new(config, Arc::new(AtriumExecutor::real())) {
-        Ok(runtime) => runtime,
+    let executor: Arc<dyn atrium_worker::runtime::CommandHandler> =
+        Arc::new(AtriumExecutor::real());
+    let renderer_handler = match RendererDispatchHandler::from_worker_config(
+        &config,
+        executor,
+        Arc::new(UnconfiguredRenderArtifactUploader),
+    ) {
+        Ok(handler) => handler,
+        Err(error) => {
+            eprintln!("atrium-worker: renderer configuration error: {error}");
+            return ExitCode::from(3);
+        }
+    };
+    let command_kinds = vec![
+        CommandKind::RunTask,
+        CommandKind::MergeRun,
+        CommandKind::DesignRender,
+    ];
+    let renderers = renderer_handler.registrations();
+    let sandbox_modes = renderer_handler.sandbox_modes();
+    let runtime = match WorkerRuntime::new(config, Arc::new(renderer_handler)) {
+        Ok(runtime) => runtime
+            .with_command_kinds(command_kinds)
+            .with_renderers(renderers)
+            .with_sandbox_modes(sandbox_modes),
         Err(error) => {
             eprintln!("atrium-worker: startup error: {error}");
             return ExitCode::from(3);

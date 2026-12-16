@@ -1,0 +1,2951 @@
+//! Design Studio transactional services: studies, brief edits, human decisions, render job
+//! orchestration, comments and implementation handoff.
+
+use std::collections::BTreeSet;
+
+use atrium_contracts::common::{CursorPage, Metadata};
+use atrium_contracts::design::{
+    CreateDesignCommentRequest, CreateDesignDecisionRequest, CreateDesignHandoffRequest,
+    CreateDesignHandoffResponse, CreateDesignStudyRequest, DesignCommentView, DesignDecisionKind,
+    DesignDecisionPage, DesignDecisionResponse, DesignHandoffEventPayload,
+    DesignHandoffReferenceView, DesignRenderJobEventPayload, DesignRenderJobPage,
+    DesignRenderJobView, DesignRoundView, DesignStudyDetailView, DesignStudyPage,
+    DesignVariantPage, RequestDesignRenderRequest, RequestDesignRenderResponse,
+    UpdateDesignBriefRequest,
+};
+use atrium_contracts::design::{DesignRenderJobId, DesignRoundId};
+use atrium_contracts::events::DesignDecisionEventPayload;
+use atrium_contracts::ids::{
+    AccountId, ArtifactId, CommandId, DesignDecisionId, DesignStudyId, DesignVariantId, TaskId,
+};
+use atrium_contracts::renderer::{RenderLimits, RendererAdapter};
+use atrium_contracts::validation::{Validate, ValidationIssue};
+use atrium_contracts::worker::DesignRenderCommandPayload;
+use atrium_core::TaskKind;
+use atrium_core::design::{
+    DesignDecisionAction, DesignDecisionActor, DesignRenderJobState, DesignStudyState,
+    HandoffReferenceInput, ImplementationHandoffInput, MAX_FEEDBACK_CHARS,
+    MAX_RENDER_INFRA_ATTEMPTS, MAX_RENDER_TASK_ATTEMPTS, authorize_design_decision, can_edit_brief,
+    can_request_render, can_retry_render_job, evaluate_decision, plan_implementation_handoff,
+    sanitize_design_text, validate_brief_input, validate_comment_body, validate_decision_feedback,
+};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::types::Json;
+use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::api::access::{Actor, map_queue_error, record_audit_in_tx};
+use crate::api::http::{
+    CursorPosition, body_validation_failed, check_expected_revision, conflict_error,
+    database_error, datetime_from_micros, datetime_micros, decode_cursor, encode_cursor,
+    forbidden_error, insufficient_scope_error, internal_error, revision_conflict_error,
+};
+use crate::audit::AuditRecord;
+use crate::auth::{Principal, RequestContext};
+use crate::design::artifacts::load_project_artifact;
+use crate::design::model::{
+    COMMENT_SELECT, DECISION_SELECT, HandoffRecord, JOB_SELECT, ROUND_SELECT, STUDY_SELECT,
+    StudyRecord, VARIANT_SELECT, VariantRecord, comment_view, decision_view, handoff_view,
+    job_view, map_comment_row, map_decision_row, map_job_row, map_round_row, map_study_row,
+    map_variant_row, round_view, study_view, variant_view,
+};
+use crate::error::{ApiError, ApiResult, ErrorCode};
+use crate::queue::{
+    CreateTaskInput, NewEvent, QueueActor, append_event_in_tx, create_task_in_tx, load_task_in_tx,
+};
+use crate::tokens::principal_has_scope;
+
+/// Server-side render limits caps (aligned with CONTRACTS §7.1 and `RenderLimits::default`).
+pub(crate) const SERVER_RENDER_CAPS: RenderLimits = RenderLimits {
+    wall_timeout_ms: 180_000,
+    cpu_seconds: 120,
+    memory_bytes: 2_147_483_648,
+    address_space_bytes: 6_442_450_944,
+    max_artifacts: 200,
+    max_artifact_bytes: 26_214_400,
+    max_total_artifact_bytes: 134_217_728,
+    max_output_bytes: 1_048_576,
+};
+
+/// Outcome of recording a human decision.
+pub(crate) struct DecisionSubmitOutcome {
+    pub response: DesignDecisionResponse,
+    pub study_revision: u64,
+}
+
+/// Outcome of creating/updating a study or comment.
+pub(crate) struct StudyOutcome {
+    pub study: DesignStudyDetailView,
+    pub revision: u64,
+}
+
+/// Converts a pure design rule error into the API error envelope.
+pub(crate) fn design_rule_error(error: atrium_core::design::DesignRuleError) -> ApiError {
+    use atrium_core::design::DesignRuleError as Rule;
+    match error {
+        Rule::Validation(issues) => {
+            let issues = issues
+                .into_iter()
+                .map(|issue| ValidationIssue::body(issue.path, issue.code, issue.message))
+                .collect();
+            body_validation_failed(issues)
+        }
+        Rule::RevisionFeedbackRequired => body_validation_failed(vec![ValidationIssue::body(
+            "/feedback",
+            "required",
+            "Revision requests require feedback.",
+        )]),
+        Rule::BriefRequired => body_validation_failed(vec![ValidationIssue::body(
+            "/brief",
+            "required",
+            "A non-empty brief is required.",
+        )]),
+        Rule::NonHumanActor | Rule::MissingHumanAccount | Rule::RoleDenied => forbidden_error(),
+        Rule::ReadOnlyCredential | Rule::MissingDecideScope => {
+            insufficient_scope_error("Token lacks permission for design decisions.")
+        }
+        Rule::InvalidStudyTransition
+        | Rule::InvalidRoundTransition
+        | Rule::InvalidVariantTransition
+        | Rule::InvalidRenderJobTransition
+        | Rule::BriefNotApproved
+        | Rule::NoReadyVariant
+        | Rule::VariantNotReady
+        | Rule::SelectedVariantMismatch
+        | Rule::StudyNotApproved
+        | Rule::VariantNotApproved
+        | Rule::RenderLimitExceeded(_)
+        | Rule::RenderNotRetryable => conflict_error(error_message(&error)),
+    }
+}
+
+fn error_message(error: &atrium_core::design::DesignRuleError) -> &'static str {
+    use atrium_core::design::DesignRuleError as Rule;
+    match error {
+        Rule::InvalidStudyTransition => "Study state does not allow this action.",
+        Rule::InvalidRoundTransition => "Round state does not allow this action.",
+        Rule::InvalidVariantTransition => "Variant state does not allow this action.",
+        Rule::InvalidRenderJobTransition => "Render job state does not allow this action.",
+        Rule::BriefNotApproved => "The brief must be approved before rendering.",
+        Rule::NoReadyVariant => "No ready variants are available.",
+        Rule::VariantNotReady => "Variant is not ready for a decision.",
+        Rule::SelectedVariantMismatch => "Variant does not match the approved selection.",
+        Rule::StudyNotApproved => "Study is not approved for handoff.",
+        Rule::VariantNotApproved => "Variant is not approved for handoff.",
+        Rule::RenderLimitExceeded(_) => "Render job limit exceeded.",
+        Rule::RenderNotRetryable => "Render job cannot be retried.",
+        _ => "Design action conflicts with the current state.",
+    }
+}
+
+fn legacy_status_label(state: DesignStudyState) -> &'static str {
+    state.legacy_status()
+}
+
+fn bounded_validation_issues(error: Vec<ValidationIssue>) -> ApiError {
+    body_validation_failed(error)
+}
+
+fn check_project_not_archived(status: &str) -> ApiResult<()> {
+    if status == "archived" {
+        Err(crate::api::http::archived_error())
+    } else {
+        Ok(())
+    }
+}
+
+async fn lock_project_status(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+) -> ApiResult<String> {
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 FOR SHARE")
+            .bind(project_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?;
+    status.ok_or_else(ApiError::not_found)
+}
+
+async fn load_study_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    study_id: Uuid,
+    for_update: bool,
+) -> ApiResult<Option<StudyRecord>> {
+    let suffix = if for_update { " FOR UPDATE" } else { "" };
+    let sql = format!(
+        "SELECT {STUDY_SELECT} FROM design_studies \
+         WHERE id = $1 AND project_id = $2{suffix}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(study_id)
+        .bind(project_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    row.as_ref().map(map_study_row).transpose()
+}
+
+pub(crate) async fn load_study(
+    pool: &PgPool,
+    project_id: Uuid,
+    study_id: Uuid,
+) -> ApiResult<Option<StudyRecord>> {
+    let sql =
+        format!("SELECT {STUDY_SELECT} FROM design_studies WHERE id = $1 AND project_id = $2");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(study_id)
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| database_error(&error))?;
+    row.as_ref().map(map_study_row).transpose()
+}
+
+async fn latest_round_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    study_id: Uuid,
+    for_update: bool,
+) -> ApiResult<Option<crate::design::model::RoundRecord>> {
+    let suffix = if for_update { " FOR UPDATE" } else { "" };
+    let sql = format!(
+        "SELECT {ROUND_SELECT} FROM design_rounds WHERE study_id = $1 \
+         ORDER BY round_number DESC, id DESC LIMIT 1{suffix}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(study_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    row.as_ref().map(map_round_row).transpose()
+}
+
+async fn load_variant_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    study_id: Uuid,
+    variant_id: Uuid,
+    for_update: bool,
+) -> ApiResult<Option<VariantRecord>> {
+    let suffix = if for_update { " FOR UPDATE" } else { "" };
+    let sql = format!(
+        "SELECT {VARIANT_SELECT} FROM design_variants \
+         WHERE id = $1 AND study_id = $2{suffix}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(variant_id)
+        .bind(study_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    row.as_ref().map(map_variant_row).transpose()
+}
+
+async fn load_job_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    study_id: Uuid,
+    job_id: Uuid,
+    for_update: bool,
+) -> ApiResult<Option<crate::design::model::RenderJobRecord>> {
+    let suffix = if for_update { " FOR UPDATE" } else { "" };
+    let sql = format!(
+        "SELECT {JOB_SELECT} FROM design_render_jobs \
+         WHERE id = $1 AND study_id = $2 AND project_id = $3{suffix}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(job_id)
+        .bind(study_id)
+        .bind(project_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    row.as_ref().map(map_job_row).transpose()
+}
+
+async fn load_decision_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    study_id: Uuid,
+    decision_id: Uuid,
+) -> ApiResult<Option<crate::design::model::DecisionRecord>> {
+    let sql =
+        format!("SELECT {DECISION_SELECT} FROM design_decisions WHERE id = $1 AND study_id = $2");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(decision_id)
+        .bind(study_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    row.as_ref().map(map_decision_row).transpose()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn audit(
+    tx: &mut Transaction<'_, Postgres>,
+    context: &RequestContext,
+    actor: &Actor<'_>,
+    action: &str,
+    project_id: Uuid,
+    target_type: &str,
+    target_id: Uuid,
+    metadata: Value,
+) -> ApiResult<()> {
+    let record = AuditRecord::custom(actor.audit_actor(), action)
+        .with_project_id(project_id)
+        .with_target_ref(target_type, target_id)
+        .with_metadata(metadata);
+    record_audit_in_tx(tx, context, record).await
+}
+
+async fn append_study_event(
+    tx: &mut Transaction<'_, Postgres>,
+    event_type: &str,
+    study: &StudyRecord,
+    actor: &Actor<'_>,
+    payload: Value,
+    now: OffsetDateTime,
+) -> ApiResult<()> {
+    let event = NewEvent::new(
+        event_type,
+        Some(study.project_id),
+        actor.queue_actor(),
+        payload,
+        now,
+    )
+    .with_links(Some(study.task_id), None, None)
+    .with_resource("design_study", study.id.to_string(), Some(study.revision));
+    append_event_in_tx(tx, &event)
+        .await
+        .map(|_| ())
+        .map_err(map_queue_error)
+}
+
+/// Creates a Design Studio study plus its backing `DesignStudy` Backlog task and round 1.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn create_study(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    project_id: Uuid,
+    request: &CreateDesignStudyRequest,
+) -> ApiResult<StudyOutcome> {
+    request.validate().map_err(bounded_validation_issues)?;
+    let title_raw = request.title.trim();
+    let mut issues = validate_brief_input(title_raw, request.brief.as_deref(), false);
+    if issues.is_empty() {
+        // Re-run through contract validation style issue shape.
+    } else {
+        let issues = issues
+            .drain(..)
+            .map(|issue| ValidationIssue::body(issue.path, issue.code, issue.message))
+            .collect();
+        return Err(body_validation_failed(issues));
+    }
+    let title = sanitize_design_text(title_raw, 200);
+    let brief = request
+        .brief
+        .as_deref()
+        .map(|text| sanitize_design_text(text, 16_000));
+    let now = state.auth().now();
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let project_status = lock_project_status(&mut tx, project_id).await?;
+    check_project_not_archived(&project_status)?;
+    let task = create_task_in_tx(
+        &mut tx,
+        &CreateTaskInput {
+            project_id,
+            parent_id: None,
+            title: title.clone(),
+            description: brief.clone(),
+            kind: TaskKind::DesignStudy,
+            priority: 0,
+            role_key: None,
+            acceptance_criteria: None,
+            retry_guidance: None,
+            actor: QueueActor::User(actor.account_id),
+            now,
+        },
+    )
+    .await
+    .map_err(map_queue_error)?;
+    let study_id = Uuid::now_v7();
+    let round_id = Uuid::now_v7();
+    let insert_study = format!(
+        "INSERT INTO design_studies \
+         (id, project_id, task_id, title, brief, status, state, created_by, revision, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 'draft', 'draft', $6, 1, $7, $7) \
+         RETURNING {STUDY_SELECT}"
+    );
+    let study_row = sqlx::query(sqlx::AssertSqlSafe(insert_study))
+        .bind(study_id)
+        .bind(project_id)
+        .bind(task.id)
+        .bind(&title)
+        .bind(brief.as_deref())
+        .bind(actor.account_id)
+        .bind(now)
+        .fetch_one(tx.as_mut())
+        .await;
+    let study_row = match study_row {
+        Ok(row) => row,
+        Err(error) if is_unique(&error) => {
+            return Err(conflict_error(
+                "A design study already exists for this task.",
+            ));
+        }
+        Err(error) => return Err(database_error(&error)),
+    };
+    let _study = map_study_row(&study_row)?;
+    let insert_round = format!(
+        "INSERT INTO design_rounds \
+         (id, study_id, round_number, brief_snapshot, adapter, adapter_config, state, created_by, created_at, updated_at) \
+         VALUES ($1, $2, 1, $3, 'static-html', '{{}}'::jsonb, 'draft', $4, $5, $5) \
+         RETURNING {ROUND_SELECT}"
+    );
+    let _round_row = sqlx::query(sqlx::AssertSqlSafe(insert_round))
+        .bind(round_id)
+        .bind(study_id)
+        .bind(brief.as_deref().unwrap_or_default())
+        .bind(actor.account_id)
+        .bind(now)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    let study = load_study_in_tx(&mut tx, project_id, study_id, false)
+        .await?
+        .ok_or_else(ApiError::internal_error)?;
+    append_study_event(
+        &mut tx,
+        "design.study_created",
+        &study,
+        actor,
+        json!({
+            "study_id": study.id,
+            "task_id": study.task_id,
+            "status": legacy_status_label(study.state),
+            "state": study.state.as_str(),
+        }),
+        now,
+    )
+    .await?;
+    audit(
+        &mut tx,
+        context,
+        actor,
+        "design.study.created",
+        project_id,
+        "design_study",
+        study.id,
+        json!({
+            "study_id": study.id,
+            "task_id": study.task_id,
+            "status": legacy_status_label(study.state),
+            "state": study.state.as_str(),
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    let view = study_view(&study)?;
+    let revision = study.revision;
+    Ok(StudyOutcome {
+        study: view,
+        revision,
+    })
+}
+
+fn is_unique(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+/// Lists studies in a project with cursor pagination, optional status filter and `q` search.
+pub(crate) async fn list_studies(
+    state: &AppState,
+    project_id: Uuid,
+    limit: u32,
+    status: Option<String>,
+    q: Option<String>,
+    cursor: Option<String>,
+) -> ApiResult<DesignStudyPage> {
+    if limit == 0 || limit > 200 {
+        return Err(body_validation_failed(vec![ValidationIssue::query(
+            "/limit",
+            "out_of_range",
+            "Must be between 1 and 200.",
+        )]));
+    }
+    let scope = format!(
+        "design_studies:v1:project={project_id}:status={}:q={}",
+        status.as_deref().unwrap_or(""),
+        q.as_deref().map_or("", str::trim)
+    );
+    let position = cursor
+        .as_deref()
+        .map(|raw| decode_cursor(raw, &scope))
+        .transpose()?;
+    let mut builder = QueryBuilder::<Postgres>::new("SELECT ");
+    builder.push(STUDY_SELECT);
+    builder
+        .push(" FROM design_studies WHERE project_id = ")
+        .push_bind(project_id);
+    if let Some(status) = status.as_deref() {
+        builder.push(" AND status = ").push_bind(status);
+    }
+    if let Some(q) = q.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+        builder
+            .push(" AND title ILIKE ")
+            .push_bind(format!("%{}%", crate::api::http::escape_like_pattern(q)))
+            .push(" ESCAPE '\\'");
+    }
+    if let Some(position) = position {
+        let ts = datetime_from_micros(position.key)?;
+        builder
+            .push(" AND (created_at, id) < (")
+            .push_bind(ts)
+            .push(", ")
+            .push_bind(position.id)
+            .push(")");
+    }
+    builder
+        .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+        .push_bind(i64::from(limit) + 1);
+    let rows = builder
+        .build()
+        .fetch_all(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?;
+    let has_more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut records: Vec<StudyRecord> = rows
+        .iter()
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        .map(map_study_row)
+        .collect::<ApiResult<_>>()?;
+    let next_cursor = if has_more {
+        records
+            .last()
+            .map(|record| {
+                encode_cursor(
+                    &scope,
+                    CursorPosition {
+                        key: datetime_micros(record.created_at)?,
+                        id: record.id,
+                    },
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let mut items = Vec::with_capacity(records.len());
+    for record in &records {
+        items.push(study_view(record)?);
+    }
+    records.clear();
+    Ok(CursorPage::new(items, next_cursor))
+}
+
+/// Loads one study view.
+pub(crate) async fn get_study(
+    state: &AppState,
+    project_id: Uuid,
+    study_id: Uuid,
+) -> ApiResult<StudyOutcome> {
+    let study = load_study(state.pool(), project_id, study_id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let revision = study.revision;
+    Ok(StudyOutcome {
+        study: study_view(&study)?,
+        revision,
+    })
+}
+
+/// Updates title/brief, resetting the workflow to draft (requires re-approval).
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn update_brief(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    project_id: Uuid,
+    study_id: Uuid,
+    request: &UpdateDesignBriefRequest,
+    if_match: Option<u64>,
+) -> ApiResult<StudyOutcome> {
+    request.validate().map_err(bounded_validation_issues)?;
+    let now = state.auth().now();
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let project_status = lock_project_status(&mut tx, project_id).await?;
+    check_project_not_archived(&project_status)?;
+    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    check_expected_revision(request.expected_revision, if_match, study.revision)?;
+    if let Some(title) = request.title.as_deref()
+        && title.trim().is_empty()
+    {
+        return Err(body_validation_failed(vec![ValidationIssue::body(
+            "/title",
+            "required",
+            "Must not be empty.",
+        )]));
+    }
+    let new_state = if can_edit_brief(study.state) {
+        atrium_core::design::apply_brief_edit(study.state).map_err(design_rule_error)?
+    } else {
+        return Err(conflict_error(
+            "Study brief cannot be edited in its current state.",
+        ));
+    };
+    let title = request.title.as_deref().map_or_else(
+        || study.title.clone(),
+        |value| sanitize_design_text(value.trim(), 200),
+    );
+    let brief = match &request.brief {
+        Some(Some(text)) => Some(sanitize_design_text(text, 16_000)),
+        Some(None) => None,
+        None => study.brief.clone(),
+    };
+    let clear_approval = study.brief_approved_by.is_some();
+    let status = legacy_status_label(new_state);
+    let update_sql = format!(
+        "UPDATE design_studies SET title = $1, brief = $2, state = $3, status = $4, \
+         brief_approved_by = CASE WHEN $5 THEN NULL ELSE brief_approved_by END, \
+         brief_approved_at = CASE WHEN $5 THEN NULL ELSE brief_approved_at END, \
+         revision = revision + 1, updated_at = $6 \
+         WHERE id = $7 AND project_id = $8 AND revision = $9 \
+         RETURNING {STUDY_SELECT}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(update_sql))
+        .bind(&title)
+        .bind(brief.as_deref())
+        .bind(new_state.as_str())
+        .bind(status)
+        .bind(clear_approval)
+        .bind(now)
+        .bind(study_id)
+        .bind(project_id)
+        .bind(i64::try_from(study.revision).unwrap_or(i64::MAX))
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?
+        .ok_or_else(|| revision_conflict_error(study.revision))?;
+    let updated = map_study_row(&row)?;
+    if let Some(round) = latest_round_in_tx(&mut tx, study_id, false).await?
+        && round.state != atrium_core::design::DesignRoundState::Superseded
+        && matches!(
+            round.state,
+            atrium_core::design::DesignRoundState::Draft
+                | atrium_core::design::DesignRoundState::BriefReady
+        )
+    {
+        sqlx::query(
+            "UPDATE design_rounds SET brief_snapshot = $1, state = 'draft', updated_at = $2 \
+             WHERE id = $3 AND study_id = $4",
+        )
+        .bind(brief.as_deref().unwrap_or_default())
+        .bind(now)
+        .bind(round.id)
+        .bind(study_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    }
+    append_study_event(
+        &mut tx,
+        "design.study_updated",
+        &updated,
+        actor,
+        json!({
+            "study_id": updated.id,
+            "task_id": updated.task_id,
+            "status": legacy_status_label(updated.state),
+            "state": updated.state.as_str(),
+            "revision": updated.revision,
+        }),
+        now,
+    )
+    .await?;
+    audit(
+        &mut tx,
+        context,
+        actor,
+        "design.study.updated",
+        project_id,
+        "design_study",
+        study_id,
+        json!({
+            "study_id": study_id,
+            "state": updated.state.as_str(),
+            "revision": updated.revision,
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    let revision = updated.revision;
+    Ok(StudyOutcome {
+        study: study_view(&updated)?,
+        revision,
+    })
+}
+
+/// Lists rounds for a study.
+pub(crate) async fn list_rounds(
+    state: &AppState,
+    project_id: Uuid,
+    study_id: Uuid,
+) -> ApiResult<Vec<DesignRoundView>> {
+    load_study(state.pool(), project_id, study_id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let sql = format!(
+        "SELECT {ROUND_SELECT} FROM design_rounds WHERE study_id = $1 \
+         ORDER BY round_number ASC, id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(study_id)
+        .fetch_all(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?;
+    rows.iter()
+        .map(map_round_row)
+        .map(|res| res.and_then(|round| round_view(&round)))
+        .collect()
+}
+
+/// Lists variants for a study (cursor paginated, ordered by round/position/created).
+pub(crate) async fn list_variants(
+    state: &AppState,
+    project_id: Uuid,
+    study_id: Uuid,
+    limit: u32,
+    cursor: Option<String>,
+) -> ApiResult<DesignVariantPage> {
+    if limit == 0 || limit > 200 {
+        return Err(body_validation_failed(vec![ValidationIssue::query(
+            "/limit",
+            "out_of_range",
+            "Must be between 1 and 200.",
+        )]));
+    }
+    load_study(state.pool(), project_id, study_id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let scope = format!("design_variants:v1:project={project_id}:study={study_id}");
+    let position = cursor
+        .as_deref()
+        .map(|raw| decode_cursor(raw, &scope))
+        .transpose()?;
+    let mut builder = QueryBuilder::<Postgres>::new("SELECT ");
+    builder.push(VARIANT_SELECT);
+    builder
+        .push(" FROM design_variants WHERE study_id = ")
+        .push_bind(study_id);
+    if let Some(position) = position {
+        let ts = datetime_from_micros(position.key)?;
+        builder
+            .push(" AND (created_at, id) < (")
+            .push_bind(ts)
+            .push(", ")
+            .push_bind(position.id)
+            .push(")");
+    }
+    builder
+        .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+        .push_bind(i64::from(limit) + 1);
+    let rows = builder
+        .build()
+        .fetch_all(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?;
+    let has_more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+    let records: Vec<VariantRecord> = rows
+        .iter()
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        .map(map_variant_row)
+        .collect::<ApiResult<_>>()?;
+    let next_cursor = if has_more {
+        records
+            .last()
+            .map(|record| {
+                encode_cursor(
+                    &scope,
+                    CursorPosition {
+                        key: datetime_micros(record.created_at)?,
+                        id: record.id,
+                    },
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let mut items = Vec::with_capacity(records.len());
+    for record in &records {
+        items.push(variant_view(record)?);
+    }
+    Ok(CursorPage::new(items, next_cursor))
+}
+
+/// Lists immutable decisions for a study.
+pub(crate) async fn list_decisions(
+    state: &AppState,
+    project_id: Uuid,
+    study_id: Uuid,
+    limit: u32,
+    cursor: Option<String>,
+) -> ApiResult<DesignDecisionPage> {
+    if limit == 0 || limit > 200 {
+        return Err(body_validation_failed(vec![ValidationIssue::query(
+            "/limit",
+            "out_of_range",
+            "Must be between 1 and 200.",
+        )]));
+    }
+    load_study(state.pool(), project_id, study_id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let scope = format!("design_decisions:v1:project={project_id}:study={study_id}");
+    let position = cursor
+        .as_deref()
+        .map(|raw| decode_cursor(raw, &scope))
+        .transpose()?;
+    let mut builder = QueryBuilder::<Postgres>::new("SELECT ");
+    builder.push(DECISION_SELECT);
+    builder
+        .push(" FROM design_decisions WHERE study_id = ")
+        .push_bind(study_id);
+    if let Some(position) = position {
+        let ts = datetime_from_micros(position.key)?;
+        builder
+            .push(" AND (created_at, id) < (")
+            .push_bind(ts)
+            .push(", ")
+            .push_bind(position.id)
+            .push(")");
+    }
+    builder
+        .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+        .push_bind(i64::from(limit) + 1);
+    let rows = builder
+        .build()
+        .fetch_all(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?;
+    let has_more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+    let records: Vec<crate::design::model::DecisionRecord> = rows
+        .iter()
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        .map(map_decision_row)
+        .collect::<ApiResult<_>>()?;
+    let next_cursor = if has_more {
+        records
+            .last()
+            .map(|record| {
+                encode_cursor(
+                    &scope,
+                    CursorPosition {
+                        key: datetime_micros(record.created_at)?,
+                        id: record.id,
+                    },
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let mut items = Vec::with_capacity(records.len());
+    for record in &records {
+        items.push(decision_view(record)?);
+    }
+    Ok(CursorPage::new(items, next_cursor))
+}
+
+fn action_from_contract(kind: DesignDecisionKind) -> DesignDecisionAction {
+    match kind {
+        DesignDecisionKind::ApproveBrief => DesignDecisionAction::ApproveBrief,
+        DesignDecisionKind::ApproveVariant => DesignDecisionAction::ApproveVariant,
+        DesignDecisionKind::RejectVariant => DesignDecisionAction::RejectVariant,
+        DesignDecisionKind::RequestRevision => DesignDecisionAction::RequestRevision,
+    }
+}
+
+/// Records one human-only design decision transactionally and applies study/variant state.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) async fn record_decision(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    decision_actor: &DesignDecisionActor,
+    project_id: Uuid,
+    study_id: Uuid,
+    request: &CreateDesignDecisionRequest,
+    if_match: Option<u64>,
+    path_variant_id: Option<Uuid>,
+) -> ApiResult<DecisionSubmitOutcome> {
+    request.validate().map_err(bounded_validation_issues)?;
+    authorize_design_decision(decision_actor).map_err(design_rule_error)?;
+    let action = action_from_contract(request.decision);
+    let variant_id = path_variant_id.or_else(|| request.variant_id.map(DesignVariantId::as_uuid));
+    validate_decision_feedback(
+        request.feedback.as_deref(),
+        action == DesignDecisionAction::RequestRevision,
+    )
+    .map_err(design_rule_error)?;
+    let now = state.auth().now();
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let project_status = lock_project_status(&mut tx, project_id).await?;
+    check_project_not_archived(&project_status)?;
+    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    check_expected_revision(request.expected_revision, if_match, study.revision)?;
+
+    let variant = match variant_id {
+        Some(id) => Some(
+            load_variant_in_tx(&mut tx, study_id, id, true)
+                .await?
+                .ok_or_else(ApiError::not_found)?,
+        ),
+        None => None,
+    };
+    if matches!(
+        action,
+        DesignDecisionAction::ApproveVariant | DesignDecisionAction::RejectVariant
+    ) && variant.is_none()
+    {
+        return Err(body_validation_failed(vec![ValidationIssue::body(
+            "/variant_id",
+            "required",
+            "Variant decisions require variant_id.",
+        )]));
+    }
+    if action == DesignDecisionAction::ApproveBrief {
+        if let Some(brief) = study.brief.as_deref() {
+            if brief.trim().is_empty() {
+                return Err(design_rule_error(
+                    atrium_core::design::DesignRuleError::BriefRequired,
+                ));
+            }
+        } else {
+            return Err(design_rule_error(
+                atrium_core::design::DesignRuleError::BriefRequired,
+            ));
+        }
+    }
+    let other_ready: usize = if let Some(variant) = &variant {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM design_variants \
+             WHERE study_id = $1 AND round_id = $2 AND state = 'ready' AND id <> $3",
+        )
+        .bind(study_id)
+        .bind(variant.round_id)
+        .bind(variant.id)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        usize::try_from(count).unwrap_or(0)
+    } else {
+        0
+    };
+    let feedback_clean = request
+        .feedback
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| sanitize_design_text(text, MAX_FEEDBACK_CHARS));
+    let outcome = evaluate_decision(
+        study.state,
+        variant.as_ref().map(|record| record.state),
+        action,
+        other_ready,
+        feedback_clean.as_deref(),
+    )
+    .map_err(design_rule_error)?;
+
+    let round_id = variant
+        .as_ref()
+        .map(|record| record.round_id)
+        .or(study.active_round_id);
+    let decision_id = Uuid::now_v7();
+    let mut snapshot = Map::new();
+    snapshot.insert("policy".to_owned(), json!("human_only_v1"));
+    snapshot.insert("human_only".to_owned(), json!(true));
+    snapshot.insert("credential".to_owned(), json!(decision_actor.kind.as_str()));
+    snapshot.insert("decision".to_owned(), json!(action.as_str()));
+    snapshot.insert("verdict".to_owned(), json!(action.verdict()));
+    snapshot.insert("account_id".to_owned(), json!(actor.account_id.to_string()));
+    if let Some(token_id) = actor.principal.token_id {
+        snapshot.insert("token_id".to_owned(), json!(token_id.as_uuid().to_string()));
+    }
+    if decision_actor.kind == atrium_core::design::DesignActorKind::HumanPat {
+        snapshot.insert("scope".to_owned(), json!("design:decide"));
+    }
+
+    let insert_decision = format!(
+        "INSERT INTO design_decisions \
+         (id, project_id, study_id, round_id, variant_id, decision, verdict, actor_kind, \
+          actor_account_id, actor_token_id, feedback, policy_snapshot, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'user', $8, $9, $10, $11, $12) \
+         RETURNING {DECISION_SELECT}"
+    );
+    let decision_row = sqlx::query(sqlx::AssertSqlSafe(insert_decision))
+        .bind(decision_id)
+        .bind(project_id)
+        .bind(study_id)
+        .bind(round_id)
+        .bind(variant_id)
+        .bind(action.as_str())
+        .bind(action.verdict())
+        .bind(actor.account_id)
+        .bind(
+            actor
+                .principal
+                .token_id
+                .map(atrium_contracts::ids::PatId::as_uuid),
+        )
+        .bind(feedback_clean.as_deref())
+        .bind(Json(Value::Object(snapshot)))
+        .bind(now)
+        .fetch_one(tx.as_mut())
+        .await;
+    let decision_row = match decision_row {
+        Ok(row) => row,
+        Err(error) if is_unique(&error) => {
+            return Err(conflict_error(
+                "Decision conflicts with an existing decision.",
+            ));
+        }
+        Err(error) => return Err(database_error(&error)),
+    };
+    let decision_record = map_decision_row(&decision_row)?;
+
+    let mut new_round_id: Option<Uuid> = None;
+    let mut brief_rejected = false;
+    match action {
+        DesignDecisionAction::ApproveBrief => {
+            let brief = study.brief.clone().unwrap_or_default();
+            let sql = format!(
+                "UPDATE design_studies SET state = 'brief_approved', status = 'brief_ready', \
+                 brief_approved_by = $1, brief_approved_at = $2, revision = revision + 1, \
+                 updated_at = $2 WHERE id = $3 AND project_id = $4 AND revision = $5 \
+                 RETURNING {STUDY_SELECT}"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(actor.account_id)
+                .bind(now)
+                .bind(study_id)
+                .bind(project_id)
+                .bind(i64::try_from(study.revision).unwrap_or(i64::MAX))
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|error| database_error(&error))?
+                .ok_or_else(|| revision_conflict_error(study.revision))?;
+            if let Some(round) = latest_round_in_tx(&mut tx, study_id, true).await? {
+                let round_state = match round.state {
+                    atrium_core::design::DesignRoundState::Draft
+                    | atrium_core::design::DesignRoundState::BriefReady
+                    | atrium_core::design::DesignRoundState::Failed => "brief_ready",
+                    other => other.as_str(),
+                };
+                sqlx::query(
+                    "UPDATE design_rounds SET brief_snapshot = $1, state = $2, updated_at = $3 \
+                     WHERE id = $4 AND study_id = $5",
+                )
+                .bind(&brief)
+                .bind(round_state)
+                .bind(now)
+                .bind(round.id)
+                .bind(study_id)
+                .execute(tx.as_mut())
+                .await
+                .map_err(|error| database_error(&error))?;
+            }
+        }
+        DesignDecisionAction::ApproveVariant => {
+            let variant = variant.as_ref().ok_or_else(ApiError::internal_error)?;
+            let sql = format!(
+                "UPDATE design_studies SET state = 'approved', status = 'approved', \
+                 selected_variant_id = $1, revision = revision + 1, updated_at = $2 \
+                 WHERE id = $3 AND project_id = $4 AND revision = $5 \
+                 RETURNING {STUDY_SELECT}"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(variant.id)
+                .bind(now)
+                .bind(study_id)
+                .bind(project_id)
+                .bind(i64::try_from(study.revision).unwrap_or(i64::MAX))
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|error| database_error(&error))?
+                .ok_or_else(|| revision_conflict_error(study.revision))?;
+            sqlx::query(
+                "UPDATE design_variants SET state = 'approved', status = 'approved', \
+                 revision = revision + 1, updated_at = $1 \
+                 WHERE id = $2 AND study_id = $3",
+            )
+            .bind(now)
+            .bind(variant.id)
+            .bind(study_id)
+            .execute(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?;
+            sqlx::query(
+                "UPDATE design_variants SET state = 'superseded', status = 'rejected', \
+                 revision = revision + 1, updated_at = $1 \
+                 WHERE study_id = $2 AND state = 'ready' AND id <> $3",
+            )
+            .bind(now)
+            .bind(study_id)
+            .bind(variant.id)
+            .execute(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?;
+        }
+        DesignDecisionAction::RejectVariant => {
+            let variant = variant.as_ref().ok_or_else(ApiError::internal_error)?;
+            let next_state = outcome.study_state;
+            let sql = format!(
+                "UPDATE design_studies SET state = $1, status = $2, revision = revision + 1, \
+                 updated_at = $3 WHERE id = $4 AND project_id = $5 AND revision = $6 \
+                 RETURNING {STUDY_SELECT}"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(next_state.as_str())
+                .bind(legacy_status_label(next_state))
+                .bind(now)
+                .bind(study_id)
+                .bind(project_id)
+                .bind(i64::try_from(study.revision).unwrap_or(i64::MAX))
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|error| database_error(&error))?
+                .ok_or_else(|| revision_conflict_error(study.revision))?;
+            sqlx::query(
+                "UPDATE design_variants SET state = 'rejected', status = 'rejected', \
+                 revision = revision + 1, updated_at = $1 WHERE id = $2 AND study_id = $3",
+            )
+            .bind(now)
+            .bind(variant.id)
+            .bind(study_id)
+            .execute(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?;
+        }
+        DesignDecisionAction::RequestRevision => {
+            if outcome.creates_next_round {
+                let previous_round = latest_round_in_tx(&mut tx, study_id, true).await?;
+                let next_number = previous_round
+                    .as_ref()
+                    .map_or(1, |round| round.round_number.saturating_add(1));
+                if let Some(previous) = &previous_round {
+                    sqlx::query(
+                        "UPDATE design_rounds SET state = 'superseded', updated_at = $1 \
+                         WHERE id = $2 AND study_id = $3 AND state <> 'superseded'",
+                    )
+                    .bind(now)
+                    .bind(previous.id)
+                    .bind(study_id)
+                    .execute(tx.as_mut())
+                    .await
+                    .map_err(|error| database_error(&error))?;
+                }
+                sqlx::query(
+                    "UPDATE design_variants SET state = 'superseded', status = 'rejected', \
+                     revision = revision + 1, updated_at = $1 \
+                     WHERE study_id = $2 AND state IN ('pending', 'ready')",
+                )
+                .bind(now)
+                .bind(study_id)
+                .execute(tx.as_mut())
+                .await
+                .map_err(|error| database_error(&error))?;
+                let brief = study.brief.clone().unwrap_or_default();
+                let adapter = previous_round.as_ref().map_or_else(
+                    || json!("static-html"),
+                    |round| {
+                        serde_json::to_value(round.adapter).unwrap_or_else(|_| json!("static-html"))
+                    },
+                );
+                let adapter_name = match adapter.as_str() {
+                    Some(value) => value.to_owned(),
+                    None => "static-html".to_owned(),
+                };
+                let adapter_config = previous_round.as_ref().map_or_else(
+                    || json!({}),
+                    |round| Value::Object(round.adapter_config.clone()),
+                );
+                let source_ref = previous_round
+                    .as_ref()
+                    .and_then(|round| round.source_ref.clone());
+                let source_commit = previous_round
+                    .as_ref()
+                    .and_then(|round| round.source_commit.clone());
+                let round_state = if study.brief_approved_by.is_some() && !brief.trim().is_empty() {
+                    "brief_ready"
+                } else {
+                    "draft"
+                };
+                new_round_id = Some(Uuid::now_v7());
+                let insert_round = format!(
+                    "INSERT INTO design_rounds \
+                     (id, study_id, round_number, previous_round_id, brief_snapshot, adapter, \
+                      adapter_config, source_ref, source_commit, state, created_by, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) \
+                     RETURNING {ROUND_SELECT}"
+                );
+                sqlx::query(sqlx::AssertSqlSafe(insert_round))
+                    .bind(new_round_id)
+                    .bind(study_id)
+                    .bind(i32::try_from(next_number).unwrap_or(i32::MAX))
+                    .bind(previous_round.as_ref().map(|round| round.id))
+                    .bind(&brief)
+                    .bind(adapter_name)
+                    .bind(Json(adapter_config))
+                    .bind(source_ref.as_deref())
+                    .bind(source_commit.as_deref())
+                    .bind(round_state)
+                    .bind(actor.account_id)
+                    .bind(now)
+                    .fetch_one(tx.as_mut())
+                    .await
+                    .map_err(|error| database_error(&error))?;
+                let sql = format!(
+                    "UPDATE design_studies SET state = 'revision_requested', \
+                     status = 'brief_ready', selected_variant_id = NULL, \
+                     revision = revision + 1, updated_at = $1 \
+                     WHERE id = $2 AND project_id = $3 AND revision = $4 \
+                     RETURNING {STUDY_SELECT}"
+                );
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(now)
+                    .bind(study_id)
+                    .bind(project_id)
+                    .bind(i64::try_from(study.revision).unwrap_or(i64::MAX))
+                    .fetch_optional(tx.as_mut())
+                    .await
+                    .map_err(|error| database_error(&error))?
+                    .ok_or_else(|| revision_conflict_error(study.revision))?;
+            } else {
+                brief_rejected = true;
+                let sql = format!(
+                    "UPDATE design_studies SET state = 'draft', status = 'draft', \
+                     brief_approved_by = NULL, brief_approved_at = NULL, \
+                     revision = revision + 1, updated_at = $1 \
+                     WHERE id = $2 AND project_id = $3 AND revision = $4 \
+                     RETURNING {STUDY_SELECT}"
+                );
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(now)
+                    .bind(study_id)
+                    .bind(project_id)
+                    .bind(i64::try_from(study.revision).unwrap_or(i64::MAX))
+                    .fetch_optional(tx.as_mut())
+                    .await
+                    .map_err(|error| database_error(&error))?
+                    .ok_or_else(|| revision_conflict_error(study.revision))?;
+            }
+        }
+    }
+    let updated_study = load_study_in_tx(&mut tx, project_id, study_id, false)
+        .await?
+        .ok_or_else(ApiError::internal_error)?;
+    let updated_variant = match variant_id {
+        Some(id) => load_variant_in_tx(&mut tx, study_id, id, false).await?,
+        None => None,
+    };
+
+    let decision_payload = serde_json::to_value(DesignDecisionEventPayload {
+        decision_id: DesignDecisionId::from_uuid(decision_record.id),
+        study_id: DesignStudyId::from_uuid(study_id),
+        variant_id: variant_id.map(DesignVariantId::from_uuid),
+        decision: request.decision,
+        implementation_task_id: None,
+    })
+    .map_err(|error| internal_error("decision event encoding failed", &error))?;
+    let decision_event = NewEvent::new(
+        "design.decision_recorded",
+        Some(project_id),
+        actor.queue_actor(),
+        decision_payload,
+        now,
+    )
+    .with_links(Some(updated_study.task_id), None, None)
+    .with_resource("design_decision", decision_record.id.to_string(), None);
+    append_event_in_tx(&mut tx, &decision_event)
+        .await
+        .map_err(map_queue_error)?;
+
+    let (event_type, audit_action, mut payload) = match action {
+        DesignDecisionAction::ApproveBrief => (
+            "design.brief_approved",
+            "design.brief.approved",
+            json!({
+                "decision_id": decision_id,
+                "study_id": study_id,
+                "round_id": round_id,
+                "state": updated_study.state.as_str(),
+                "revision": updated_study.revision,
+            }),
+        ),
+        DesignDecisionAction::ApproveVariant => (
+            "design.variant_decided",
+            "design.variant.approved",
+            json!({
+                "decision_id": decision_id,
+                "study_id": study_id,
+                "variant_id": variant_id,
+                "decision": "approve_variant",
+                "state": updated_study.state.as_str(),
+                "revision": updated_study.revision,
+            }),
+        ),
+        DesignDecisionAction::RejectVariant => (
+            "design.variant_decided",
+            "design.variant.rejected",
+            json!({
+                "decision_id": decision_id,
+                "study_id": study_id,
+                "variant_id": variant_id,
+                "decision": "reject_variant",
+                "state": updated_study.state.as_str(),
+                "revision": updated_study.revision,
+            }),
+        ),
+        DesignDecisionAction::RequestRevision => {
+            if brief_rejected {
+                (
+                    "design.brief_rejected",
+                    "design.brief.rejected",
+                    json!({
+                        "decision_id": decision_id,
+                        "study_id": study_id,
+                        "state": updated_study.state.as_str(),
+                        "revision": updated_study.revision,
+                    }),
+                )
+            } else {
+                (
+                    "design.revision_requested",
+                    "design.revision.requested",
+                    json!({
+                        "decision_id": decision_id,
+                        "study_id": study_id,
+                        "previous_round_id": round_id,
+                        "round_id": new_round_id,
+                        "state": updated_study.state.as_str(),
+                        "revision": updated_study.revision,
+                    }),
+                )
+            }
+        }
+    };
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("decision".to_owned(), json!(action.as_str()));
+    }
+    let specific_event = NewEvent::new(
+        event_type,
+        Some(project_id),
+        actor.queue_actor(),
+        payload.clone(),
+        now,
+    )
+    .with_links(Some(updated_study.task_id), None, None)
+    .with_resource(
+        if variant_id.is_some() {
+            "design_variant"
+        } else {
+            "design_study"
+        },
+        variant_id.unwrap_or(study_id).to_string(),
+        Some(updated_study.revision),
+    );
+    append_event_in_tx(&mut tx, &specific_event)
+        .await
+        .map_err(map_queue_error)?;
+    audit(
+        &mut tx,
+        context,
+        actor,
+        audit_action,
+        project_id,
+        "design_decision",
+        decision_id,
+        json!({
+            "decision_id": decision_id,
+            "study_id": study_id,
+            "round_id": round_id,
+            "variant_id": variant_id,
+            "decision": action.as_str(),
+            "state": updated_study.state.as_str(),
+            "revision": updated_study.revision,
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+
+    let variant_view = updated_variant.as_ref().map(variant_view).transpose()?;
+    let study_detail = study_view(&updated_study)?;
+    let decision_detail = decision_view(&decision_record)?;
+    let revision = updated_study.revision;
+    Ok(DecisionSubmitOutcome {
+        response: DesignDecisionResponse {
+            decision: decision_detail,
+            study: study_detail,
+            variant: variant_view,
+            implementation_task_id: None,
+        },
+        study_revision: revision,
+    })
+}
+
+fn render_limits_within_caps(limits: &RenderLimits) -> Vec<ValidationIssue> {
+    let mut issues = Vec::new();
+    let checks = [
+        (
+            "/limits/wall_timeout_ms",
+            limits.wall_timeout_ms,
+            SERVER_RENDER_CAPS.wall_timeout_ms,
+        ),
+        (
+            "/limits/cpu_seconds",
+            limits.cpu_seconds,
+            SERVER_RENDER_CAPS.cpu_seconds,
+        ),
+        (
+            "/limits/memory_bytes",
+            limits.memory_bytes,
+            SERVER_RENDER_CAPS.memory_bytes,
+        ),
+        (
+            "/limits/address_space_bytes",
+            limits.address_space_bytes,
+            SERVER_RENDER_CAPS.address_space_bytes,
+        ),
+        (
+            "/limits/max_artifacts",
+            limits.max_artifacts,
+            SERVER_RENDER_CAPS.max_artifacts,
+        ),
+        (
+            "/limits/max_artifact_bytes",
+            limits.max_artifact_bytes,
+            SERVER_RENDER_CAPS.max_artifact_bytes,
+        ),
+        (
+            "/limits/max_total_artifact_bytes",
+            limits.max_total_artifact_bytes,
+            SERVER_RENDER_CAPS.max_total_artifact_bytes,
+        ),
+        (
+            "/limits/max_output_bytes",
+            limits.max_output_bytes,
+            SERVER_RENDER_CAPS.max_output_bytes,
+        ),
+    ];
+    for (path, value, cap) in checks {
+        if value > cap {
+            issues.push(ValidationIssue::body(
+                path,
+                "out_of_range",
+                format!("Must not exceed server cap {cap}."),
+            ));
+        }
+    }
+    issues
+}
+
+fn build_render_payload(
+    adapter: RendererAdapter,
+    adapter_config: &Metadata,
+    source_commit: Option<&str>,
+    source_ref: Option<&str>,
+    variants: &[atrium_contracts::renderer::RenderVariantRequest],
+    limits: &RenderLimits,
+    output_prefix: &str,
+) -> ApiResult<DesignRenderCommandPayload> {
+    let payload = DesignRenderCommandPayload {
+        adapter,
+        source_commit: source_commit.map(str::to_owned),
+        source_ref: source_ref.map(str::to_owned),
+        adapter_config: adapter_config.clone(),
+        variants: variants.to_vec(),
+        limits: limits.clone(),
+        output_prefix: output_prefix.to_owned(),
+    };
+    if let Err(issues) = payload.validate() {
+        return Err(body_validation_failed(issues));
+    }
+    let serialized = serde_json::to_vec(
+        &serde_json::to_value(&payload).map_err(|_| ApiError::internal_error())?,
+    )
+    .map_err(|_| ApiError::internal_error())?;
+    if serialized.len() > 65_536 {
+        return Err(body_validation_failed(vec![ValidationIssue::body(
+            "",
+            "too_long",
+            "Render command payload exceeds 64 KiB.",
+        )]));
+    }
+    Ok(payload)
+}
+
+fn render_plan_hash(payload: &DesignRenderCommandPayload) -> ApiResult<String> {
+    let value = serde_json::to_value(payload)
+        .map_err(|error| internal_error("render plan encoding failed", &error))?;
+    let bytes = serde_json::to_vec(&value)
+        .map_err(|error| internal_error("render plan encoding failed", &error))?;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+async fn enqueue_design_render_command_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    task_id: Uuid,
+    idempotency_key: &str,
+    payload: &DesignRenderCommandPayload,
+    now: OffsetDateTime,
+) -> ApiResult<Uuid> {
+    let command_id = Uuid::now_v7();
+    let payload_value = serde_json::to_value(payload)
+        .map_err(|error| internal_error("render payload encoding failed", &error))?;
+    let insert = "INSERT INTO worker_commands \
+         (id, project_id, task_id, run_id, kind, status, idempotency_key, payload, priority, created_at, updated_at) \
+         VALUES ($1, $2, $3, NULL, 'design.render', 'queued', $4, $5, 0, $6, $6)";
+    let result = sqlx::query(insert)
+        .bind(command_id)
+        .bind(project_id)
+        .bind(task_id)
+        .bind(idempotency_key)
+        .bind(Json(payload_value))
+        .bind(now)
+        .execute(tx.as_mut())
+        .await;
+    match result {
+        Ok(_) => Ok(command_id),
+        Err(error) if is_unique(&error) => Err(conflict_error(
+            "Render command already exists for this attempt.",
+        )),
+        Err(error) => Err(database_error(&error)),
+    }
+}
+
+async fn load_job_by_key_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    idempotency_key: &str,
+    for_update: bool,
+) -> ApiResult<Option<crate::design::model::RenderJobRecord>> {
+    let suffix = if for_update { " FOR UPDATE" } else { "" };
+    let sql = format!(
+        "SELECT {JOB_SELECT} FROM design_render_jobs \
+         WHERE idempotency_key = $1 AND project_id = $2{suffix}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(idempotency_key)
+        .bind(project_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    row.as_ref().map(map_job_row).transpose()
+}
+
+async fn active_job_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    study_id: Uuid,
+) -> ApiResult<Option<crate::design::model::RenderJobRecord>> {
+    let sql = format!(
+        "SELECT {JOB_SELECT} FROM design_render_jobs \
+         WHERE study_id = $1 AND state IN ('queued', 'running') \
+         ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(study_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    row.as_ref().map(map_job_row).transpose()
+}
+
+async fn requeue_failed_job_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    study: &StudyRecord,
+    job: &crate::design::model::RenderJobRecord,
+    actor: &Actor<'_>,
+    now: OffsetDateTime,
+) -> ApiResult<(crate::design::model::RenderJobRecord, Uuid)> {
+    can_retry_render_job(
+        job.state,
+        job.failure_class,
+        job.retryable,
+        job.infrastructure_attempts,
+        MAX_RENDER_INFRA_ATTEMPTS,
+        job.task_attempts,
+        MAX_RENDER_TASK_ATTEMPTS,
+    )
+    .map_err(design_rule_error)?;
+    let payload = build_render_payload(
+        job.adapter,
+        &job.adapter_config,
+        job.source_commit.as_deref(),
+        job.source_ref.as_deref(),
+        &job.variants,
+        &job.limits,
+        &job.output_prefix,
+    )?;
+    let next_attempt = job.attempt.saturating_add(1);
+    let command_key = format!("design.render:{}:attempt:{next_attempt}", job.id);
+    let command_id = enqueue_design_render_command_in_tx(
+        tx,
+        job.project_id,
+        job.task_id,
+        &command_key,
+        &payload,
+        now,
+    )
+    .await?;
+    let update_job_sql = format!(
+        "UPDATE design_render_jobs SET state = 'queued', command_id = $1, attempt = $2, \
+         failure_class = NULL, failure_code = NULL, failure_message = NULL, retryable = false, \
+         started_at = NULL, finished_at = NULL, updated_at = $3 \
+         WHERE id = $4 AND state = 'failed' \
+         RETURNING {JOB_SELECT}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(update_job_sql))
+        .bind(command_id)
+        .bind(i32::try_from(next_attempt).unwrap_or(i32::MAX))
+        .bind(now)
+        .bind(job.id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?
+        .ok_or_else(|| conflict_error("Render job state changed concurrently."))?;
+    let updated_job = map_job_row(&row)?;
+    sqlx::query(
+        "UPDATE design_rounds SET state = 'render_requested', updated_at = $1 \
+         WHERE id = $2 AND study_id = $3",
+    )
+    .bind(now)
+    .bind(job.round_id)
+    .bind(study.id)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let study_row = sqlx::query(
+        "UPDATE design_studies SET state = 'rendering', status = 'rendering', \
+         revision = revision + 1, updated_at = $1 \
+         WHERE id = $2 AND project_id = $3 RETURNING id",
+    )
+    .bind(now)
+    .bind(study.id)
+    .bind(study.project_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?
+    .ok_or_else(ApiError::internal_error)?;
+    let _ = study_row;
+    let payload_event = serde_json::to_value(DesignRenderJobEventPayload {
+        job_id: DesignRenderJobId::from_uuid(updated_job.id),
+        study_id: DesignStudyId::from_uuid(study.id),
+        round_id: DesignRoundId::from_uuid(job.round_id),
+        command_id: Some(CommandId::from_uuid(command_id)),
+        state: atrium_contracts::design::DesignRenderJobState::Queued,
+        failure_code: None,
+        failure_class: None,
+    })
+    .map_err(|error| internal_error("render event encoding failed", &error))?;
+    let event = NewEvent::new(
+        "design.round_render_requested",
+        Some(study.project_id),
+        actor.queue_actor(),
+        payload_event,
+        now,
+    )
+    .with_links(Some(study.task_id), None, None)
+    .with_resource("design_render_job", job.id.to_string(), None);
+    append_event_in_tx(tx, &event)
+        .await
+        .map_err(map_queue_error)?;
+    Ok((updated_job, command_id))
+}
+
+/// Requests a design render (idempotent per plan/idempotency key; one active job per study).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) async fn request_render(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    project_id: Uuid,
+    study_id: Uuid,
+    request: &RequestDesignRenderRequest,
+    idempotency_key: Option<&str>,
+    if_match: Option<u64>,
+) -> ApiResult<RequestDesignRenderResponse> {
+    request.validate().map_err(bounded_validation_issues)?;
+    let limits = request
+        .limits
+        .clone()
+        .unwrap_or_else(|| SERVER_RENDER_CAPS.clone());
+    if let Some(limits_override) = &request.limits {
+        let _ = limits_override;
+    }
+    let limit_issues = render_limits_within_caps(&limits);
+    if !limit_issues.is_empty() {
+        return Err(body_validation_failed(limit_issues));
+    }
+    if let Some(key) = idempotency_key
+        && (key.trim().is_empty() || key.len() > 300)
+    {
+        return Err(body_validation_failed(vec![ValidationIssue::header(
+            "/Idempotency-Key",
+            "too_long",
+            "Idempotency-Key must be 1..=300 characters.",
+        )]));
+    }
+    let now = state.auth().now();
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let project_status = lock_project_status(&mut tx, project_id).await?;
+    check_project_not_archived(&project_status)?;
+    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let latest_round = latest_round_in_tx(&mut tx, study_id, true).await?;
+    let output_prefix = match request.output_prefix.as_deref() {
+        Some(prefix) => prefix.trim().to_owned(),
+        None => match &study.active_round_id {
+            Some(round_id) => format!("design/{study_id}/{round_id}"),
+            None => format!("design/{study_id}"),
+        },
+    };
+    let payload = build_render_payload(
+        request.adapter,
+        &request.adapter_config,
+        request.source_commit.as_deref(),
+        request.source_ref.as_deref(),
+        &request.variants,
+        &limits,
+        &output_prefix,
+    )?;
+    let plan_hash = render_plan_hash(&payload)?;
+    let key = idempotency_key.map(str::trim).map_or_else(
+        || format!("design.render:{study_id}:{plan_hash}"),
+        str::to_owned,
+    );
+
+    if let Some(existing) = load_job_by_key_in_tx(&mut tx, project_id, &key, true).await? {
+        if existing.study_id != study_id || existing.plan_hash != plan_hash {
+            return Err(ApiError::new(
+                ErrorCode::IdempotencyConflict,
+                "Idempotency key was reused with a different render plan.",
+            ));
+        }
+        if existing.state == DesignRenderJobState::Failed {
+            let (requeued, _command_id) =
+                requeue_failed_job_in_tx(&mut tx, &study, &existing, actor, now).await?;
+            let updated_study = load_study_in_tx(&mut tx, project_id, study_id, false)
+                .await?
+                .ok_or_else(ApiError::internal_error)?;
+            audit(
+                &mut tx,
+                context,
+                actor,
+                "design.render.retried",
+                project_id,
+                "design_render_job",
+                requeued.id,
+                json!({
+                    "job_id": requeued.id,
+                    "study_id": study_id,
+                    "round_id": requeued.round_id,
+                    "state": requeued.state.as_str(),
+                }),
+            )
+            .await?;
+            tx.commit().await.map_err(|error| database_error(&error))?;
+            return Ok(RequestDesignRenderResponse {
+                job: job_view(&requeued)?,
+                study: study_view(&updated_study)?,
+                replayed: false,
+            });
+        }
+        let view = job_view(&existing)?;
+        let study_view = study_view(&study)?;
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        return Ok(RequestDesignRenderResponse {
+            job: view,
+            study: study_view,
+            replayed: true,
+        });
+    }
+
+    check_expected_revision(request.expected_revision, if_match, study.revision)?;
+    if let Some(active) = active_job_in_tx(&mut tx, study_id).await? {
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        return Ok(RequestDesignRenderResponse {
+            job: job_view(&active)?,
+            study: study_view(&study)?,
+            replayed: true,
+        });
+    }
+    can_request_render(
+        study.state,
+        study.brief.as_deref(),
+        study.brief_approved_by.is_some() && study.brief_approved_at.is_some(),
+        0,
+        request.variants.len(),
+    )
+    .map_err(design_rule_error)?;
+    let round = latest_round
+        .as_ref()
+        .ok_or_else(|| conflict_error("Study has no active round."))?;
+    if matches!(
+        round.state,
+        atrium_core::design::DesignRoundState::Ready
+            | atrium_core::design::DesignRoundState::Superseded
+    ) {
+        return Err(conflict_error(
+            "Round cannot be rendered in its current state.",
+        ));
+    }
+    let job_id = Uuid::now_v7();
+    let request_id = Uuid::now_v7();
+    let variants_json = serde_json::to_value(&payload.variants)
+        .map_err(|error| internal_error("render variants encoding failed", &error))?;
+    let limits_json = serde_json::to_value(&payload.limits)
+        .map_err(|error| internal_error("render limits encoding failed", &error))?;
+    let insert_job = format!(
+        "INSERT INTO design_render_jobs \
+         (id, project_id, study_id, round_id, task_id, idempotency_key, plan_hash, request_id, \
+          study_revision, adapter, adapter_config, source_commit, source_ref, variants, limits, \
+          output_prefix, state, attempt, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+                 'queued', 0, $17, $18, $18) \
+         RETURNING {JOB_SELECT}"
+    );
+    let job_row = sqlx::query(sqlx::AssertSqlSafe(insert_job))
+        .bind(job_id)
+        .bind(project_id)
+        .bind(study_id)
+        .bind(round.id)
+        .bind(study.task_id)
+        .bind(&key)
+        .bind(&plan_hash)
+        .bind(request_id)
+        .bind(i64::try_from(study.revision).unwrap_or(i64::MAX))
+        .bind(match request.adapter {
+            RendererAdapter::StaticHtml => "static-html",
+            RendererAdapter::PlaywrightWeb => "playwright-web",
+            RendererAdapter::BlazorStatic => "blazor-static",
+        })
+        .bind(Json(Value::Object(payload.adapter_config.clone())))
+        .bind(payload.source_commit.as_deref())
+        .bind(payload.source_ref.as_deref())
+        .bind(Json(variants_json))
+        .bind(Json(limits_json))
+        .bind(&output_prefix)
+        .bind(actor.account_id)
+        .bind(now)
+        .fetch_one(tx.as_mut())
+        .await;
+    let job_row = match job_row {
+        Ok(row) => row,
+        Err(error) if is_unique(&error) => {
+            return Err(ApiError::new(
+                ErrorCode::IdempotencyConflict,
+                "Render job or command already exists.",
+            ));
+        }
+        Err(error) => return Err(database_error(&error)),
+    };
+    let _job = map_job_row(&job_row)?;
+    let command_key = format!("design.render:{job_id}:attempt:1");
+    let command_id = enqueue_design_render_command_in_tx(
+        &mut tx,
+        project_id,
+        study.task_id,
+        &command_key,
+        &payload,
+        now,
+    )
+    .await?;
+    sqlx::query("UPDATE design_render_jobs SET command_id = $1 WHERE id = $2")
+        .bind(command_id)
+        .bind(job_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    sqlx::query(
+        "UPDATE design_rounds SET adapter = $1, adapter_config = $2, source_commit = $3, \
+         source_ref = $4, brief_snapshot = $5, state = 'render_requested', updated_at = $6 \
+         WHERE id = $7 AND study_id = $8",
+    )
+    .bind(match request.adapter {
+        RendererAdapter::StaticHtml => "static-html",
+        RendererAdapter::PlaywrightWeb => "playwright-web",
+        RendererAdapter::BlazorStatic => "blazor-static",
+    })
+    .bind(Json(Value::Object(payload.adapter_config.clone())))
+    .bind(payload.source_commit.as_deref())
+    .bind(payload.source_ref.as_deref())
+    .bind(study.brief.as_deref().unwrap_or_default())
+    .bind(now)
+    .bind(round.id)
+    .bind(study_id)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let study_row = sqlx::query(
+        "UPDATE design_studies SET state = 'rendering', status = 'rendering', \
+         revision = revision + 1, updated_at = $1 \
+         WHERE id = $2 AND project_id = $3 AND revision = $4 \
+         RETURNING id",
+    )
+    .bind(now)
+    .bind(study_id)
+    .bind(project_id)
+    .bind(i64::try_from(study.revision).unwrap_or(i64::MAX))
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?
+    .ok_or_else(|| revision_conflict_error(study.revision))?;
+    let _ = study_row;
+    let updated_job = load_job_in_tx(&mut tx, project_id, study_id, job_id, false)
+        .await?
+        .ok_or_else(ApiError::internal_error)?;
+    let updated_study = load_study_in_tx(&mut tx, project_id, study_id, false)
+        .await?
+        .ok_or_else(ApiError::internal_error)?;
+    let event_payload = serde_json::to_value(DesignRenderJobEventPayload {
+        job_id: DesignRenderJobId::from_uuid(job_id),
+        study_id: DesignStudyId::from_uuid(study_id),
+        round_id: DesignRoundId::from_uuid(round.id),
+        command_id: Some(CommandId::from_uuid(command_id)),
+        state: atrium_contracts::design::DesignRenderJobState::Queued,
+        failure_code: None,
+        failure_class: None,
+    })
+    .map_err(|error| internal_error("render event encoding failed", &error))?;
+    let event = NewEvent::new(
+        "design.round_render_requested",
+        Some(project_id),
+        actor.queue_actor(),
+        event_payload,
+        now,
+    )
+    .with_links(Some(study.task_id), None, None)
+    .with_resource("design_render_job", job_id.to_string(), None);
+    append_event_in_tx(&mut tx, &event)
+        .await
+        .map_err(map_queue_error)?;
+    audit(
+        &mut tx,
+        context,
+        actor,
+        "design.render.requested",
+        project_id,
+        "design_render_job",
+        job_id,
+        json!({
+            "job_id": job_id,
+            "study_id": study_id,
+            "round_id": round.id,
+            "command_id": command_id,
+            "adapter": match request.adapter {
+                RendererAdapter::StaticHtml => "static-html",
+                RendererAdapter::PlaywrightWeb => "playwright-web",
+                RendererAdapter::BlazorStatic => "blazor-static",
+            },
+            "variant_count": payload.variants.len(),
+            "state": "queued",
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    Ok(RequestDesignRenderResponse {
+        job: job_view(&updated_job)?,
+        study: study_view(&updated_study)?,
+        replayed: false,
+    })
+}
+
+/// Retries a failed retryable render job by enqueueing a new `design.render` command attempt.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn retry_render(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    project_id: Uuid,
+    study_id: Uuid,
+    job_id: Uuid,
+    expected_revision: Option<u64>,
+    if_match: Option<u64>,
+) -> ApiResult<RequestDesignRenderResponse> {
+    let now = state.auth().now();
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let project_status = lock_project_status(&mut tx, project_id).await?;
+    check_project_not_archived(&project_status)?;
+    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    check_expected_revision(expected_revision, if_match, study.revision)?;
+    let job = load_job_in_tx(&mut tx, project_id, study_id, job_id, true)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let (requeued, _command_id) =
+        requeue_failed_job_in_tx(&mut tx, &study, &job, actor, now).await?;
+    let updated_study = load_study_in_tx(&mut tx, project_id, study_id, false)
+        .await?
+        .ok_or_else(ApiError::internal_error)?;
+    audit(
+        &mut tx,
+        context,
+        actor,
+        "design.render.retried",
+        project_id,
+        "design_render_job",
+        job_id,
+        json!({
+            "job_id": job_id,
+            "study_id": study_id,
+            "round_id": job.round_id,
+            "state": requeued.state.as_str(),
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    Ok(RequestDesignRenderResponse {
+        job: job_view(&requeued)?,
+        study: study_view(&updated_study)?,
+        replayed: false,
+    })
+}
+
+/// Lists render jobs for a study (cursor paginated).
+pub(crate) async fn list_render_jobs(
+    state: &AppState,
+    project_id: Uuid,
+    study_id: Uuid,
+    limit: u32,
+    cursor: Option<String>,
+) -> ApiResult<DesignRenderJobPage> {
+    if limit == 0 || limit > 200 {
+        return Err(body_validation_failed(vec![ValidationIssue::query(
+            "/limit",
+            "out_of_range",
+            "Must be between 1 and 200.",
+        )]));
+    }
+    load_study(state.pool(), project_id, study_id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let scope = format!("design_render_jobs:v1:project={project_id}:study={study_id}");
+    let position = cursor
+        .as_deref()
+        .map(|raw| decode_cursor(raw, &scope))
+        .transpose()?;
+    let mut builder = QueryBuilder::<Postgres>::new("SELECT ");
+    builder.push(JOB_SELECT);
+    builder
+        .push(" FROM design_render_jobs WHERE project_id = ")
+        .push_bind(project_id)
+        .push(" AND study_id = ")
+        .push_bind(study_id);
+    if let Some(position) = position {
+        let ts = datetime_from_micros(position.key)?;
+        builder
+            .push(" AND (created_at, id) < (")
+            .push_bind(ts)
+            .push(", ")
+            .push_bind(position.id)
+            .push(")");
+    }
+    builder
+        .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+        .push_bind(i64::from(limit) + 1);
+    let rows = builder
+        .build()
+        .fetch_all(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?;
+    let has_more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+    let records: Vec<crate::design::model::RenderJobRecord> = rows
+        .iter()
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        .map(map_job_row)
+        .collect::<ApiResult<_>>()?;
+    let next_cursor = if has_more {
+        records
+            .last()
+            .map(|record| {
+                encode_cursor(
+                    &scope,
+                    CursorPosition {
+                        key: datetime_micros(record.created_at)?,
+                        id: record.id,
+                    },
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let mut items = Vec::with_capacity(records.len());
+    for record in &records {
+        items.push(job_view(record)?);
+    }
+    Ok(CursorPage::new(items, next_cursor))
+}
+
+/// Loads one render job in a study.
+pub(crate) async fn get_render_job(
+    state: &AppState,
+    project_id: Uuid,
+    study_id: Uuid,
+    job_id: Uuid,
+) -> ApiResult<DesignRenderJobView> {
+    let mut conn = state
+        .pool()
+        .acquire()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let sql = format!(
+        "SELECT {JOB_SELECT} FROM design_render_jobs \
+         WHERE id = $1 AND study_id = $2 AND project_id = $3"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(job_id)
+        .bind(study_id)
+        .bind(project_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?
+        .ok_or_else(ApiError::not_found)?;
+    let record = map_job_row(&row)?;
+    job_view(&record)
+}
+
+/// Creates a redacted/bounded design comment.
+pub(crate) async fn create_comment(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    project_id: Uuid,
+    study_id: Uuid,
+    request: &CreateDesignCommentRequest,
+) -> ApiResult<DesignCommentView> {
+    request.validate().map_err(bounded_validation_issues)?;
+    validate_comment_body(&request.body).map_err(design_rule_error)?;
+    let now = state.auth().now();
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let project_status = lock_project_status(&mut tx, project_id).await?;
+    check_project_not_archived(&project_status)?;
+    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    if let Some(round_id) = request.round_id {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM design_rounds WHERE id = $1 AND study_id = $2)",
+        )
+        .bind(round_id.as_uuid())
+        .bind(study_id)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        if !exists {
+            return Err(ApiError::not_found());
+        }
+    }
+    if let Some(variant_id) = request.variant_id {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM design_variants WHERE id = $1 AND study_id = $2)",
+        )
+        .bind(variant_id.as_uuid())
+        .bind(study_id)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        if !exists {
+            return Err(ApiError::not_found());
+        }
+    }
+    let body = sanitize_design_text(request.body.trim(), 4000);
+    let comment_id = Uuid::now_v7();
+    let insert = format!(
+        "INSERT INTO design_comments \
+         (id, study_id, round_id, variant_id, author_account_id, body, resolved, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, false, $7, $7) \
+         RETURNING {COMMENT_SELECT}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(insert))
+        .bind(comment_id)
+        .bind(study_id)
+        .bind(request.round_id.map(DesignRoundId::as_uuid))
+        .bind(request.variant_id.map(DesignVariantId::as_uuid))
+        .bind(actor.account_id)
+        .bind(&body)
+        .bind(now)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    let record = map_comment_row(&row)?;
+    let event = NewEvent::new(
+        "design.comment_created",
+        Some(project_id),
+        actor.queue_actor(),
+        json!({
+            "comment_id": comment_id,
+            "study_id": study_id,
+            "round_id": request.round_id.map(|id| id.to_string()),
+            "variant_id": request.variant_id.map(|id| id.to_string()),
+            "resolved": false,
+        }),
+        now,
+    )
+    .with_links(Some(study.task_id), None, None)
+    .with_resource("design_comment", comment_id.to_string(), None);
+    append_event_in_tx(&mut tx, &event)
+        .await
+        .map_err(map_queue_error)?;
+    audit(
+        &mut tx,
+        context,
+        actor,
+        "design.comment.created",
+        project_id,
+        "design_comment",
+        comment_id,
+        json!({
+            "comment_id": comment_id,
+            "study_id": study_id,
+            "round_id": request.round_id.map(|id| id.to_string()),
+            "variant_id": request.variant_id.map(|id| id.to_string()),
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    comment_view(&record)
+}
+
+/// Lists comments for a study.
+pub(crate) async fn list_comments(
+    state: &AppState,
+    project_id: Uuid,
+    study_id: Uuid,
+    limit: u32,
+    cursor: Option<String>,
+) -> ApiResult<CursorPage<DesignCommentView>> {
+    if limit == 0 || limit > 200 {
+        return Err(body_validation_failed(vec![ValidationIssue::query(
+            "/limit",
+            "out_of_range",
+            "Must be between 1 and 200.",
+        )]));
+    }
+    load_study(state.pool(), project_id, study_id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let scope = format!("design_comments:v1:project={project_id}:study={study_id}");
+    let position = cursor
+        .as_deref()
+        .map(|raw| decode_cursor(raw, &scope))
+        .transpose()?;
+    let mut builder = QueryBuilder::<Postgres>::new("SELECT ");
+    builder.push(COMMENT_SELECT);
+    builder
+        .push(" FROM design_comments WHERE study_id = ")
+        .push_bind(study_id);
+    if let Some(position) = position {
+        let ts = datetime_from_micros(position.key)?;
+        builder
+            .push(" AND (created_at, id) < (")
+            .push_bind(ts)
+            .push(", ")
+            .push_bind(position.id)
+            .push(")");
+    }
+    builder
+        .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+        .push_bind(i64::from(limit) + 1);
+    let rows = builder
+        .build()
+        .fetch_all(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?;
+    let has_more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+    let records: Vec<crate::design::model::CommentRecord> = rows
+        .iter()
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        .map(map_comment_row)
+        .collect::<ApiResult<_>>()?;
+    let next_cursor = if has_more {
+        records
+            .last()
+            .map(|record| {
+                encode_cursor(
+                    &scope,
+                    CursorPosition {
+                        key: datetime_micros(record.created_at)?,
+                        id: record.id,
+                    },
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let mut items = Vec::with_capacity(records.len());
+    for record in &records {
+        items.push(comment_view(record)?);
+    }
+    Ok(CursorPage::new(items, next_cursor))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn request_hash(value: &Value) -> ApiResult<String> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| internal_error("handoff request encoding failed", &error))?;
+    Ok(sha256_hex(&bytes))
+}
+
+async fn load_handoff_by_key_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    idempotency_key: &str,
+    for_update: bool,
+) -> ApiResult<Option<HandoffRecord>> {
+    let suffix = if for_update { " FOR UPDATE" } else { "" };
+    let sql = format!(
+        "SELECT id, project_id, study_id, variant_id, decision_id, implementation_task_id, \
+         idempotency_key, request_hash, pending_rebuild, created_by, created_at \
+         FROM design_handoffs WHERE idempotency_key = $1 AND project_id = $2{suffix}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(idempotency_key)
+        .bind(project_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
+    let mut record = HandoffRecord {
+        id,
+        project_id: row
+            .try_get("project_id")
+            .map_err(|_| ApiError::internal_error())?,
+        study_id: row
+            .try_get("study_id")
+            .map_err(|_| ApiError::internal_error())?,
+        variant_id: row
+            .try_get("variant_id")
+            .map_err(|_| ApiError::internal_error())?,
+        decision_id: row
+            .try_get("decision_id")
+            .map_err(|_| ApiError::internal_error())?,
+        implementation_task_id: row
+            .try_get("implementation_task_id")
+            .map_err(|_| ApiError::internal_error())?,
+        idempotency_key: row
+            .try_get("idempotency_key")
+            .map_err(|_| ApiError::internal_error())?,
+        request_hash: row
+            .try_get("request_hash")
+            .map_err(|_| ApiError::internal_error())?,
+        pending_rebuild: row
+            .try_get("pending_rebuild")
+            .map_err(|_| ApiError::internal_error())?,
+        created_by: row
+            .try_get("created_by")
+            .map_err(|_| ApiError::internal_error())?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|_| ApiError::internal_error())?,
+        references: Vec::new(),
+    };
+    record.references = load_handoff_references_in_tx(tx, id).await?;
+    Ok(Some(record))
+}
+
+async fn load_handoff_references_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    handoff_id: Uuid,
+) -> ApiResult<Vec<DesignHandoffReferenceView>> {
+    let rows = sqlx::query(
+        "SELECT r.role, r.artifact_id, a.sha256, a.mime, a.size_bytes, a.kind \
+         FROM design_handoff_references r \
+         JOIN artifacts a ON a.id = r.artifact_id AND a.deleted_at IS NULL \
+         WHERE r.handoff_id = $1 ORDER BY r.ordinal ASC, r.role ASC, r.artifact_id ASC",
+    )
+    .bind(handoff_id)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let mut references = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let size_raw: i64 = row
+            .try_get("size_bytes")
+            .map_err(|_| ApiError::internal_error())?;
+        references.push(DesignHandoffReferenceView {
+            role: row
+                .try_get("role")
+                .map_err(|_| ApiError::internal_error())?,
+            artifact_id: ArtifactId::from_uuid(
+                row.try_get("artifact_id")
+                    .map_err(|_| ApiError::internal_error())?,
+            ),
+            sha256: row
+                .try_get("sha256")
+                .map_err(|_| ApiError::internal_error())?,
+            mime: row
+                .try_get("mime")
+                .map_err(|_| ApiError::internal_error())?,
+            size_bytes: u64::try_from(size_raw).map_err(|_| ApiError::internal_error())?,
+            kind: row
+                .try_get("kind")
+                .map_err(|_| ApiError::internal_error())?,
+        });
+    }
+    Ok(references)
+}
+
+async fn load_handoff_by_study_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    study_id: Uuid,
+) -> ApiResult<Option<HandoffRecord>> {
+    let row = sqlx::query(
+        "SELECT id, project_id, study_id, variant_id, decision_id, implementation_task_id, \
+         idempotency_key, request_hash, pending_rebuild, created_by, created_at \
+         FROM design_handoffs WHERE project_id = $1 AND study_id = $2 \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(study_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
+    let mut record = HandoffRecord {
+        id,
+        project_id: row
+            .try_get("project_id")
+            .map_err(|_| ApiError::internal_error())?,
+        study_id: row
+            .try_get("study_id")
+            .map_err(|_| ApiError::internal_error())?,
+        variant_id: row
+            .try_get("variant_id")
+            .map_err(|_| ApiError::internal_error())?,
+        decision_id: row
+            .try_get("decision_id")
+            .map_err(|_| ApiError::internal_error())?,
+        implementation_task_id: row
+            .try_get("implementation_task_id")
+            .map_err(|_| ApiError::internal_error())?,
+        idempotency_key: row
+            .try_get("idempotency_key")
+            .map_err(|_| ApiError::internal_error())?,
+        request_hash: row
+            .try_get("request_hash")
+            .map_err(|_| ApiError::internal_error())?,
+        pending_rebuild: row
+            .try_get("pending_rebuild")
+            .map_err(|_| ApiError::internal_error())?,
+        created_by: row
+            .try_get("created_by")
+            .map_err(|_| ApiError::internal_error())?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|_| ApiError::internal_error())?,
+        references: Vec::new(),
+    };
+    record.references = load_handoff_references_in_tx(tx, id).await?;
+    Ok(Some(record))
+}
+
+fn handoff_task_view(
+    task: &crate::queue::TaskRecord,
+) -> ApiResult<atrium_contracts::tasks::TaskView> {
+    use crate::api::http::timestamp_from_datetime;
+    Ok(atrium_contracts::tasks::TaskView {
+        id: TaskId::from_uuid(task.id),
+        project_id: atrium_contracts::ids::ProjectId::from_uuid(task.project_id),
+        parent_id: task.parent_id.map(TaskId::from_uuid),
+        title: task.title.clone(),
+        description: (!task.description.is_empty()).then(|| task.description.clone()),
+        kind: atrium_contracts::domain::TaskKind::from(task.kind),
+        status: atrium_contracts::domain::TaskStatus::from(task.status),
+        priority: task.priority,
+        role_key: task.role_key.clone(),
+        acceptance_criteria: task.acceptance_criteria.clone(),
+        retry_guidance: task.retry_guidance.clone(),
+        attempts_used: task.attempts_used,
+        max_attempts: task.max_attempts,
+        infrastructure_attempts: task.infra_attempts,
+        last_feedback_signature: task.last_feedback_signature.clone(),
+        same_signature_streak: task.same_signature_streak,
+        needs_attention_reason: task.needs_attention_reason.clone(),
+        branch_name: task.branch_name.clone(),
+        created_by: task.created_by.map(AccountId::from_uuid),
+        updated_by: task.updated_by.map(AccountId::from_uuid),
+        revision: task.revision,
+        created_at: timestamp_from_datetime(task.created_at)?,
+        updated_at: timestamp_from_datetime(task.updated_at)?,
+    })
+}
+
+async fn handoff_response_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    record: &HandoffRecord,
+    replayed: bool,
+) -> ApiResult<CreateDesignHandoffResponse> {
+    let task = load_task_in_tx(tx, record.implementation_task_id)
+        .await
+        .map_err(map_queue_error)?
+        .ok_or_else(ApiError::internal_error)?;
+    Ok(CreateDesignHandoffResponse {
+        handoff: handoff_view(record)?,
+        implementation_task: handoff_task_view(&task)?,
+        replayed,
+    })
+}
+
+/// Creates an Implementation Backlog task handoff from an approved variant (idempotent).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) async fn create_handoff(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    decision_actor: &DesignDecisionActor,
+    project_id: Uuid,
+    study_id: Uuid,
+    request: &CreateDesignHandoffRequest,
+    idempotency_key: Option<&str>,
+    if_match: Option<u64>,
+) -> ApiResult<CreateDesignHandoffResponse> {
+    request.validate().map_err(bounded_validation_issues)?;
+    authorize_design_decision(decision_actor).map_err(design_rule_error)?;
+    if let Some(key) = idempotency_key
+        && (key.trim().is_empty() || key.len() > 300)
+    {
+        return Err(body_validation_failed(vec![ValidationIssue::header(
+            "/Idempotency-Key",
+            "too_long",
+            "Idempotency-Key must be 1..=300 characters.",
+        )]));
+    }
+    let now = state.auth().now();
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let project_status = lock_project_status(&mut tx, project_id).await?;
+    check_project_not_archived(&project_status)?;
+    let study = load_study_in_tx(&mut tx, project_id, study_id, true)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    check_expected_revision(request.expected_revision, if_match, study.revision)?;
+    let variant_id = request
+        .variant_id
+        .map(DesignVariantId::as_uuid)
+        .or(study.selected_variant_id)
+        .ok_or_else(|| conflict_error("No approved variant is selected."))?;
+    let variant = load_variant_in_tx(&mut tx, study_id, variant_id, true)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let decision = if let Some(id) = request.decision_id {
+        let record = load_decision_in_tx(&mut tx, study_id, id.as_uuid())
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+        if record.decision != "approve_variant" || record.variant_id != Some(variant_id) {
+            return Err(conflict_error(
+                "Decision is not an approval of this variant.",
+            ));
+        }
+        record
+    } else {
+        let sql = format!(
+            "SELECT {DECISION_SELECT} FROM design_decisions \
+             WHERE study_id = $1 AND variant_id = $2 AND decision = 'approve_variant' \
+             ORDER BY created_at DESC, id DESC LIMIT 1"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(study_id)
+            .bind(variant_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?
+            .ok_or_else(|| conflict_error("Approved variant decision not found."))?;
+        map_decision_row(&row)?
+    };
+
+    // Gather variant artifact references from structured metadata plus explicit id columns.
+    let mut references_input: Vec<HandoffReferenceInput> = Vec::new();
+    let mut artifact_records =
+        std::collections::BTreeMap::<Uuid, crate::design::artifacts::ArtifactRecord>::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut ordered_artifact_ids: Vec<(String, Uuid)> = Vec::new();
+    if let Some(Value::Array(items)) = variant.metadata.get("artifacts") {
+        for item in items {
+            let Some(id_str) = item.get("artifact_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(id) = Uuid::parse_str(id_str) else {
+                continue;
+            };
+            let role = item
+                .get("role")
+                .and_then(Value::as_str)
+                .filter(|role| matches!(*role, "manifest" | "preview" | "screenshot" | "asset"))
+                .unwrap_or("asset")
+                .to_owned();
+            if seen_ids.insert(id) {
+                ordered_artifact_ids.push((role, id));
+            }
+        }
+    }
+    for (role, maybe_id) in [
+        ("manifest", variant.manifest_artifact_id),
+        ("preview", variant.preview_artifact_id),
+        ("screenshot", variant.screenshot_artifact_id),
+    ] {
+        if let Some(id) = maybe_id
+            && seen_ids.insert(id)
+        {
+            ordered_artifact_ids.push((role.to_owned(), id));
+        }
+    }
+    for (role, id) in &ordered_artifact_ids {
+        if let Some(record) = load_project_artifact(&mut tx, project_id, *id).await? {
+            references_input.push(HandoffReferenceInput {
+                role: role.clone(),
+                artifact_id: record.id.to_string(),
+                sha256: Some(record.sha256.clone()),
+                kind: record.kind.clone(),
+                missing: false,
+            });
+            artifact_records.insert(record.id, record);
+        } else {
+            references_input.push(HandoffReferenceInput {
+                role: role.clone(),
+                artifact_id: id.to_string(),
+                sha256: None,
+                kind: None,
+                missing: true,
+            });
+        }
+    }
+    let viewport_summary = format!(
+        "{}x{}@{}",
+        variant.viewport.width, variant.viewport.height, variant.viewport.device_scale_factor
+    );
+    let plan = plan_implementation_handoff(&ImplementationHandoffInput {
+        study_title: study.title.clone(),
+        study_brief: study.brief.clone(),
+        study_state: study.state,
+        study_brief_approved: study.brief_approved_by.is_some(),
+        selected_variant_id: study.selected_variant_id.map(|id| id.to_string()),
+        variant_id: variant_id.to_string(),
+        variant_state: variant.state,
+        variant_name: variant.name.clone(),
+        viewport_summary: Some(viewport_summary),
+        route: variant.route.clone(),
+        theme: variant.theme.clone(),
+        references: references_input.clone(),
+    })
+    .map_err(design_rule_error)?;
+
+    let request_fingerprint = request_hash(&json!({
+        "project_id": project_id,
+        "study_id": study_id,
+        "variant_id": variant_id,
+        "decision_id": decision.id,
+        "title": request.title,
+        "description": request.description,
+        "acceptance_criteria": request.acceptance_criteria,
+    }))?;
+    let key = idempotency_key.map(str::trim).map_or_else(
+        || format!("design.handoff:{}:{}", study_id, decision.id),
+        str::to_owned,
+    );
+
+    if let Some(existing) = load_handoff_by_key_in_tx(&mut tx, project_id, &key, true).await? {
+        if existing.request_hash != request_fingerprint {
+            return Err(ApiError::new(
+                ErrorCode::IdempotencyConflict,
+                "Idempotency key was reused with a different handoff request.",
+            ));
+        }
+        let response = handoff_response_in_tx(&mut tx, &existing, true).await?;
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        return Ok(response);
+    }
+    if let Some(existing) = load_handoff_by_study_in_tx(&mut tx, project_id, study_id).await? {
+        if existing.decision_id != decision.id || existing.variant_id != variant_id {
+            return Err(conflict_error(
+                "Study already has an implementation handoff.",
+            ));
+        }
+        if existing.request_hash != request_fingerprint {
+            return Err(conflict_error(
+                "Study already has an implementation handoff.",
+            ));
+        }
+        let response = handoff_response_in_tx(&mut tx, &existing, true).await?;
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        return Ok(response);
+    }
+
+    let title = request
+        .title
+        .as_deref()
+        .map(|value| sanitize_design_text(value.trim(), 200))
+        .unwrap_or(plan.title);
+    let description = request
+        .description
+        .as_deref()
+        .map(|value| sanitize_design_text(value, 16_000))
+        .unwrap_or(plan.description);
+    let acceptance = request
+        .acceptance_criteria
+        .as_deref()
+        .map(|value| sanitize_design_text(value, 16_000))
+        .unwrap_or(plan.acceptance_criteria);
+    let task = create_task_in_tx(
+        &mut tx,
+        &CreateTaskInput {
+            project_id,
+            parent_id: None,
+            title,
+            description: Some(description),
+            kind: plan.task_kind,
+            priority: 0,
+            role_key: None,
+            acceptance_criteria: Some(acceptance),
+            retry_guidance: None,
+            actor: QueueActor::User(actor.account_id),
+            now,
+        },
+    )
+    .await
+    .map_err(map_queue_error)?;
+    let handoff_id = Uuid::now_v7();
+    let reference_summary: Vec<Value> = references_input
+        .iter()
+        .map(|reference| {
+            json!({
+                "role": reference.role,
+                "artifact_id": reference.artifact_id,
+                "sha256": reference.sha256,
+                "kind": reference.kind,
+                "missing": reference.missing,
+            })
+        })
+        .collect();
+    let selected_snapshot = json!({
+        "study_title": study.title,
+        "study_brief": study.brief,
+        "variant_id": variant_id,
+        "variant_name": variant.name,
+        "viewport": {
+            "width": variant.viewport.width,
+            "height": variant.viewport.height,
+            "device_scale_factor": variant.viewport.device_scale_factor,
+        },
+        "route": variant.route,
+        "theme": variant.theme,
+        "renderer_adapter": variant.renderer_adapter,
+        "renderer_version": variant.renderer_version,
+        "decision_id": decision.id,
+        "references": reference_summary,
+        "pending_rebuild": plan.pending_rebuild,
+        "never_automerge_design": true,
+    });
+    let insert_handoff = "INSERT INTO design_handoffs \
+         (id, project_id, study_id, variant_id, decision_id, implementation_task_id, \
+          idempotency_key, request_hash, pending_rebuild, selected_snapshot, created_by, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
+    let insert_result = sqlx::query(insert_handoff)
+        .bind(handoff_id)
+        .bind(project_id)
+        .bind(study_id)
+        .bind(variant_id)
+        .bind(decision.id)
+        .bind(task.id)
+        .bind(&key)
+        .bind(&request_fingerprint)
+        .bind(plan.pending_rebuild)
+        .bind(Json(selected_snapshot))
+        .bind(actor.account_id)
+        .bind(now)
+        .execute(tx.as_mut())
+        .await;
+    if let Err(error) = insert_result {
+        if is_unique(&error) {
+            return Err(conflict_error(
+                "An implementation handoff already exists for this approved variant.",
+            ));
+        }
+        return Err(database_error(&error));
+    }
+    let mut ordinal = 0_i32;
+    for reference in &references_input {
+        if reference.missing {
+            ordinal = ordinal.saturating_add(1);
+            continue;
+        }
+        let Ok(artifact_id) = Uuid::parse_str(&reference.artifact_id) else {
+            continue;
+        };
+        sqlx::query(
+            "INSERT INTO design_handoff_references (handoff_id, artifact_id, role, ordinal) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        )
+        .bind(handoff_id)
+        .bind(artifact_id)
+        .bind(&reference.role)
+        .bind(ordinal)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        ordinal = ordinal.saturating_add(1);
+    }
+    let _ = artifact_records;
+    let event_payload = serde_json::to_value(DesignHandoffEventPayload {
+        handoff_id: atrium_contracts::design::DesignHandoffId::from_uuid(handoff_id),
+        study_id: DesignStudyId::from_uuid(study_id),
+        variant_id: DesignVariantId::from_uuid(variant_id),
+        decision_id: DesignDecisionId::from_uuid(decision.id),
+        implementation_task_id: TaskId::from_uuid(task.id),
+        pending_rebuild: plan.pending_rebuild,
+    })
+    .map_err(|error| internal_error("handoff event encoding failed", &error))?;
+    let event = NewEvent::new(
+        "design.handoff_created",
+        Some(project_id),
+        actor.queue_actor(),
+        event_payload,
+        now,
+    )
+    .with_links(Some(task.id), None, None)
+    .with_resource("design_handoff", handoff_id.to_string(), None);
+    append_event_in_tx(&mut tx, &event)
+        .await
+        .map_err(map_queue_error)?;
+    audit(
+        &mut tx,
+        context,
+        actor,
+        "design.handoff.created",
+        project_id,
+        "design_handoff",
+        handoff_id,
+        json!({
+            "handoff_id": handoff_id,
+            "study_id": study_id,
+            "variant_id": variant_id,
+            "decision_id": decision.id,
+            "implementation_task_id": task.id,
+            "pending_rebuild": plan.pending_rebuild,
+            "task_kind": plan.task_kind.as_str(),
+            "enqueue_merge": false,
+        }),
+    )
+    .await?;
+    let record = load_handoff_by_key_in_tx(&mut tx, project_id, &key, false)
+        .await?
+        .ok_or_else(ApiError::internal_error)?;
+    let response = handoff_response_in_tx(&mut tx, &record, false).await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    Ok(response)
+}
+
+/// Loads the latest handoff for a study.
+pub(crate) async fn get_handoff(
+    state: &AppState,
+    project_id: Uuid,
+    study_id: Uuid,
+) -> ApiResult<CreateDesignHandoffResponse> {
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    load_study_in_tx(&mut tx, project_id, study_id, false)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let record = load_handoff_by_study_in_tx(&mut tx, project_id, study_id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let response = handoff_response_in_tx(&mut tx, &record, false).await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    Ok(response)
+}
+
+/// Builds the pure human decision actor facts for a handler principal.
+pub(crate) fn decision_actor_for(
+    principal: &Principal,
+    account_id: Uuid,
+    project_role_allows_decide: bool,
+) -> DesignDecisionActor {
+    match principal.kind {
+        atrium_contracts::auth::PrincipalKind::Session => {
+            DesignDecisionActor::session(account_id, project_role_allows_decide)
+        }
+        atrium_contracts::auth::PrincipalKind::Pat => DesignDecisionActor::pat(
+            account_id,
+            principal.read_only,
+            principal_has_scope(principal, "design:decide"),
+            project_role_allows_decide,
+        ),
+        atrium_contracts::auth::PrincipalKind::AgentToken => {
+            DesignDecisionActor::non_human(atrium_core::design::DesignActorKind::Agent)
+        }
+    }
+}

@@ -1,0 +1,879 @@
+//! Rust-side authenticated HTTP proxy for Atrium Desktop.
+//!
+//! Decision (P6-01): REST and SSE traffic flows through Rust commands using credentials loaded
+//! from the OS keyring. The WebView only sees server JSON and typed errors, never bearer tokens,
+//! session cookies or CSRF secrets; CSP `connect-src` stays `'self' ipc: http://ipc.localhost`
+//! with no remote origins. Every request path is validated against the configured profile origin
+//! (`security::resolve_api_url`), so the WebView cannot turn the proxy into an SSRF primitive.
+//! Tokens are never logged, never placed in URLs and never included in error payloads.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::{Client, Method};
+use serde::{Deserialize, Serialize};
+
+use crate::auth::{
+    validate_pat_input, CredentialError, StoredCredential,
+};
+use crate::security::{resolve_api_url, ValidationError};
+
+/// Maximum response body forwarded to the WebView (bytes).
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Default request timeout (REST proxy).
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// User agent sent by the desktop proxy.
+pub const USER_AGENT: &str = "AtriumDesktop/0.1.0";
+
+/// Typed, value-free error returned by proxy commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorPayload {
+    /// Stable machine code (`invalid_path`, `network_error`, `invalid_token`, ...).
+    pub code: String,
+    /// Short generic message; never contains credentials or raw URLs with secrets.
+    pub message: String,
+    /// Upstream HTTP status when available.
+    #[serde(default)]
+    pub status: Option<u16>,
+    /// Advisory retry hint.
+    #[serde(default)]
+    pub retryable: bool,
+    /// Server request id for correlation.
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+impl ApiErrorPayload {
+    /// Creates a new error payload.
+    #[must_use]
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            status: None,
+            retryable: false,
+            request_id: None,
+        }
+    }
+
+    /// Adds an upstream HTTP status.
+    #[must_use]
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    /// Adds a retry hint.
+    #[must_use]
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+}
+
+impl fmt::Display for ApiErrorPayload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ApiErrorPayload {}
+
+impl From<ValidationError> for ApiErrorPayload {
+    fn from(error: ValidationError) -> Self {
+        Self::new(error.code, error.message)
+    }
+}
+
+impl From<CredentialError> for ApiErrorPayload {
+    fn from(error: CredentialError) -> Self {
+        Self::new(error.code, error.message)
+    }
+}
+
+/// WebView-facing request descriptor. Arbitrary headers are not accepted.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyRequest {
+    /// HTTP method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`).
+    pub method: String,
+    /// Absolute path + optional query on the configured server.
+    pub path: String,
+    /// Optional JSON request body.
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
+}
+
+/// Response forwarded to the WebView.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Raw body text (JSON or text).
+    pub body: String,
+    /// Response content type.
+    #[serde(default)]
+    pub content_type: Option<String>,
+    /// Strong/weak ETag header when present.
+    #[serde(default)]
+    pub etag: Option<String>,
+    /// Authoritative stream sequence header `X-Atrium-Stream-Seq` when present.
+    #[serde(default)]
+    pub stream_seq: Option<u64>,
+    /// Server request id header (`X-Request-Id`) when present.
+    #[serde(default)]
+    pub request_id: Option<String>,
+    /// Retry-After milliseconds/seconds hint when present.
+    #[serde(default)]
+    pub retry_after_ms: Option<u64>,
+}
+
+/// Shared HTTP client pair (REST + streaming) used by the proxy.
+#[derive(Clone)]
+pub struct ApiClient {
+    http: Client,
+    stream_http: Client,
+}
+
+impl ApiClient {
+    /// Builds clients with bounded connect timeouts and no secret-bearing defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        let http = Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        let stream_http = Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self { http, stream_http }
+    }
+
+    /// REST client.
+    #[must_use]
+    pub fn http(&self) -> &Client {
+        &self.http
+    }
+
+    /// Streaming client (no total timeout; SSE tails indefinitely).
+    #[must_use]
+    pub fn stream_http(&self) -> &Client {
+        &self.stream_http
+    }
+}
+
+impl Default for ApiClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Parses the method allowlist.
+pub fn parse_method(raw: &str) -> Result<Method, ApiErrorPayload> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "GET" => Ok(Method::GET),
+        "POST" => Ok(Method::POST),
+        "PUT" => Ok(Method::PUT),
+        "PATCH" => Ok(Method::PATCH),
+        "DELETE" => Ok(Method::DELETE),
+        "HEAD" => Ok(Method::HEAD),
+        _ => Err(ApiErrorPayload::new(
+            "invalid_method",
+            "HTTP method is not allowed.",
+        )),
+    }
+}
+
+/// Builds authentication headers for a credential. Tokens never go into URLs.
+pub fn auth_headers(
+    credential: &StoredCredential,
+    method: &Method,
+) -> Result<BTreeMap<&'static str, String>, ApiErrorPayload> {
+    credential.validate()?;
+    let mut headers = BTreeMap::new();
+    match credential {
+        StoredCredential::Pat { token } => {
+            headers.insert("authorization", format!("Bearer {token}"));
+        }
+        StoredCredential::Session {
+            session_cookie,
+            csrf_token,
+        } => {
+            headers.insert(
+                "cookie",
+                format!("atrium_session={session_cookie}; atrium_csrf={csrf_token}"),
+            );
+            if matches!(
+                *method,
+                Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+            ) {
+                headers.insert("x-csrf-token", csrf_token.clone());
+            }
+        }
+    }
+    Ok(headers)
+}
+
+/// Extracts the first cookie value by name from `Set-Cookie` header strings.
+#[must_use]
+pub fn extract_cookie(set_cookies: &[String], name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    for raw in set_cookies {
+        let first = raw.split(';').next().unwrap_or_default().trim();
+        if let Some(value) = first.strip_prefix(&prefix) {
+            let value = value.trim();
+            if !value.is_empty()
+                && !value.chars().any(|ch| ch.is_control() || ch == ';' || ch == ',')
+            {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_message(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(200)
+        .collect();
+    out = out.trim().to_owned();
+    if out.is_empty() {
+        "Request failed.".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Parses the contract error envelope, falling back to the HTTP status.
+#[must_use]
+pub fn error_from_response(status: u16, body: &str, request_id: Option<&str>) -> ApiErrorPayload {
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let error = parsed.as_ref().and_then(|value| value.get("error"));
+    let code = error
+        .and_then(|value| value.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .map(|value| {
+            value
+                .chars()
+                .filter(|ch| ch.is_ascii_lowercase() || *ch == '_')
+                .take(64)
+                .collect::<String>()
+        })
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| match status {
+            400 => "malformed_request".to_owned(),
+            401 => "session_expired".to_owned(),
+            403 => "forbidden".to_owned(),
+            404 => "not_found".to_owned(),
+            409 => "conflict".to_owned(),
+            413 => "payload_too_large".to_owned(),
+            415 => "unsupported_media_type".to_owned(),
+            429 => "rate_limited".to_owned(),
+            500..=599 => "internal_error".to_owned(),
+            _ => "request_failed".to_owned(),
+        });
+    let message = error
+        .and_then(|value| value.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .map(sanitize_message)
+        .unwrap_or_else(|| "Request failed.".to_owned());
+    let retryable = error
+        .and_then(|value| value.get("retryable"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(matches!(status, 429 | 502 | 503 | 504));
+    let request_id = error
+        .and_then(|value| value.get("request_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| request_id.map(str::to_owned));
+    let mut payload = ApiErrorPayload::new(code, message)
+        .with_status(status)
+        .with_retryable(retryable);
+    payload.request_id = request_id;
+    payload
+}
+
+fn map_reqwest_error(error: &reqwest::Error) -> ApiErrorPayload {
+    if error.is_timeout() {
+        ApiErrorPayload::new("timeout", "The Atrium server did not respond in time.").with_retryable(true)
+    } else if error.is_connect() {
+        ApiErrorPayload::new(
+            "network_error",
+            "Could not connect to the Atrium server.",
+        )
+        .with_retryable(true)
+    } else {
+        ApiErrorPayload::new("network_error", "The server request failed.").with_retryable(true)
+    }
+}
+
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|seconds| seconds.saturating_mul(1000))
+}
+
+/// Executes a validated proxy request and returns the upstream response (including 4xx/5xx bodies
+/// for typed UI errors). Network/path validation failures are returned as `Err`.
+pub async fn execute_http(
+    client: &Client,
+    base_url: &str,
+    credential: Option<&StoredCredential>,
+    request: &ProxyRequest,
+) -> Result<ApiResponse, ApiErrorPayload> {
+    let method = parse_method(&request.method)?;
+    let url = resolve_api_url(base_url, &request.path)?;
+    let mut builder = client.request(method.clone(), url).header(ACCEPT, "application/json");
+    if let Some(credential) = credential {
+        for (name, value) in auth_headers(credential, &method)? {
+            builder = builder.header(name, value);
+        }
+    }
+    if let Some(body) = request.body.as_ref() {
+        builder = builder
+            .header(CONTENT_TYPE, "application/json")
+            .json(body);
+    }
+    let response = builder.send().await.map_err(|error| map_reqwest_error(&error))?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let etag = headers
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let stream_seq = headers
+        .get("x-atrium-stream-seq")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let request_id = headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let retry_after_ms = parse_retry_after_ms(&headers);
+    if let Some(length) = headers
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        if length > MAX_RESPONSE_BYTES {
+            return Err(ApiErrorPayload::new(
+                "payload_too_large",
+                "The server response exceeded the desktop size limit.",
+            )
+            .with_status(413));
+        }
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| map_reqwest_error(&error))?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(ApiErrorPayload::new(
+            "payload_too_large",
+            "The server response exceeded the desktop size limit.",
+        )
+        .with_status(413));
+    }
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(ApiResponse {
+        status,
+        body,
+        content_type,
+        etag,
+        stream_seq,
+        request_id,
+        retry_after_ms,
+    })
+}
+
+/// Checks server liveness (`GET /health/live`).
+pub async fn check_health(
+    client: &Client,
+    base_url: &str,
+) -> Result<ApiResponse, ApiErrorPayload> {
+    execute_http(
+        client,
+        base_url,
+        None,
+        &ProxyRequest {
+            method: "GET".to_owned(),
+            path: "/health/live".to_owned(),
+            body: None,
+        },
+    )
+    .await
+}
+
+/// Fetches `/api/v1/auth/me` with the supplied credential.
+pub async fn fetch_me(
+    client: &Client,
+    base_url: &str,
+    credential: &StoredCredential,
+) -> Result<ApiResponse, ApiErrorPayload> {
+    execute_http(
+        client,
+        base_url,
+        Some(credential),
+        &ProxyRequest {
+            method: "GET".to_owned(),
+            path: "/api/v1/auth/me".to_owned(),
+            body: None,
+        },
+    )
+    .await
+}
+
+/// Validates a PAT against `/api/v1/auth/me` before storing it in the keyring.
+pub async fn login_with_pat(
+    client: &Client,
+    base_url: &str,
+    raw_token: &str,
+) -> Result<(StoredCredential, String), ApiErrorPayload> {
+    let token = validate_pat_input(raw_token)?;
+    let credential = StoredCredential::Pat { token };
+    let response = fetch_me(client, base_url, &credential).await?;
+    if response.status == 200 {
+        Ok((credential, response.body))
+    } else {
+        Err(error_from_response(
+            response.status,
+            &response.body,
+            response.request_id.as_deref(),
+        ))
+    }
+}
+
+fn validate_login_fields(email: &str, password: &str) -> Result<(String, String), ApiErrorPayload> {
+    let email = email.trim();
+    if email.is_empty()
+        || email.len() > 254
+        || !email.contains('@')
+        || email.chars().any(char::is_control)
+    {
+        return Err(ApiErrorPayload::new(
+            "invalid_credentials",
+            "Enter a valid email address and password.",
+        ));
+    }
+    if password.is_empty() || password.len() > 1024 || password.contains('\0') {
+        return Err(ApiErrorPayload::new(
+            "invalid_credentials",
+            "Enter a valid email address and password.",
+        ));
+    }
+    Ok((email.to_owned(), password.to_owned()))
+}
+
+/// Signs in with email + password against `/api/v1/auth/login`, capturing session cookies.
+///
+/// The Rust proxy performs the cookie/CSRF exchange; the WebView never sees session cookies.
+pub async fn login_with_password(
+    client: &Client,
+    base_url: &str,
+    email: &str,
+    password: &str,
+) -> Result<(StoredCredential, String), ApiErrorPayload> {
+    let (email, password) = validate_login_fields(email, password)?;
+    let url = resolve_api_url(base_url, "/api/v1/auth/login")?;
+    let response = client
+        .post(url)
+        .header(ACCEPT, "application/json")
+        .json(&serde_json::json!({ "email": email, "password": password }))
+        .send()
+        .await
+        .map_err(|error| map_reqwest_error(&error))?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = response
+        .text()
+        .await
+        .map_err(|error| map_reqwest_error(&error))?;
+    if status != 200 {
+        return Err(error_from_response(status, &body, None));
+    }
+    let set_cookies: Vec<String> = headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_owned))
+        .collect();
+    let Some(session_cookie) = extract_cookie(&set_cookies, "atrium_session") else {
+        return Err(ApiErrorPayload::new(
+            "invalid_server_response",
+            "The server did not return a session cookie.",
+        ));
+    };
+    let Some(csrf_token) = extract_cookie(&set_cookies, "atrium_csrf") else {
+        return Err(ApiErrorPayload::new(
+            "invalid_server_response",
+            "The server did not return a CSRF cookie.",
+        ));
+    };
+    let credential = StoredCredential::Session {
+        session_cookie,
+        csrf_token,
+    };
+    credential.validate()?;
+    Ok((credential, body))
+}
+
+/// Best-effort server-side session logout.
+pub async fn logout_session(client: &Client, base_url: &str, credential: &StoredCredential) -> bool {
+    let Ok(response) = execute_http(
+        client,
+        base_url,
+        Some(credential),
+        &ProxyRequest {
+            method: "POST".to_owned(),
+            path: "/api/v1/auth/logout".to_owned(),
+            body: Some(serde_json::json!({})),
+        },
+    )
+    .await
+    else {
+        return false;
+    };
+    response.status == 200
+}
+
+/// Best-effort server-side PAT revocation using the PAT's own token id.
+pub async fn revoke_pat(client: &Client, base_url: &str, token: &str) -> bool {
+    let credential = StoredCredential::Pat {
+        token: token.to_owned(),
+    };
+    let Ok(me) = fetch_me(client, base_url, &credential).await else {
+        return false;
+    };
+    if me.status != 200 {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&me.body) else {
+        return false;
+    };
+    let Some(token_id) = value
+        .pointer("/principal/token_id")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    let Ok(parsed) = uuid::Uuid::parse_str(token_id) else {
+        return false;
+    };
+    let path = format!("/api/v1/me/tokens/{}", parsed.hyphenated());
+    let Ok(response) = execute_http(
+        client,
+        base_url,
+        Some(&credential),
+        &ProxyRequest {
+            method: "DELETE".to_owned(),
+            path,
+            body: None,
+        },
+    )
+    .await
+    else {
+        return false;
+    };
+    matches!(response.status, 200 | 202 | 204 | 404)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    #[derive(Debug, Clone)]
+    struct CapturedRequest {
+        head: String,
+        body: String,
+    }
+
+    fn spawn_one_shot_server(
+        status_line: &'static str,
+        headers: Vec<(&'static str, &'static str)>,
+        body: &'static str,
+    ) -> (String, Arc<Mutex<Option<CapturedRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let captured = Arc::new(Mutex::new(None));
+        let captured_clone = Arc::clone(&captured);
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            buffer.extend_from_slice(&chunk[..read]);
+                            if let Some(position) =
+                                buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                            {
+                                header_end = Some(position + 4);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let header_end = header_end.unwrap_or(buffer.len());
+                let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while buffer.len() < header_end + content_length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let body_bytes = &buffer[header_end..(header_end + content_length).min(buffer.len())];
+                let request_body = String::from_utf8_lossy(body_bytes).into_owned();
+                if let Ok(mut guard) = captured_clone.lock() {
+                    *guard = Some(CapturedRequest {
+                        head,
+                        body: request_body,
+                    });
+                }
+                let mut response = format!("HTTP/1.1 {status_line}\r\n");
+                for (name, value) in headers {
+                    response.push_str(&format!("{name}: {value}\r\n"));
+                }
+                response.push_str(&format!("content-length: {}\r\n", body.len()));
+                response.push_str("connection: close\r\n\r\n");
+                response.push_str(body);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    #[test]
+    fn auth_headers_never_put_tokens_in_urls() {
+        let pat = StoredCredential::Pat {
+            token: "atr_pat_TEST_0123456789abcdef".to_owned(),
+        };
+        let headers = auth_headers(&pat, &Method::GET).unwrap();
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer atr_pat_TEST_0123456789abcdef")
+        );
+        assert!(!headers.contains_key("x-csrf-token"));
+
+        let session = StoredCredential::Session {
+            session_cookie: "sess".to_owned(),
+            csrf_token: "csrf".to_owned(),
+        };
+        let get_headers = auth_headers(&session, &Method::GET).unwrap();
+        assert_eq!(
+            get_headers.get("cookie").map(String::as_str),
+            Some("atrium_session=sess; atrium_csrf=csrf")
+        );
+        assert!(!get_headers.contains_key("x-csrf-token"));
+        let post_headers = auth_headers(&session, &Method::POST).unwrap();
+        assert_eq!(
+            post_headers.get("x-csrf-token").map(String::as_str),
+            Some("csrf")
+        );
+    }
+
+    #[test]
+    fn methods_are_allowlisted() {
+        assert_eq!(parse_method("get").unwrap(), Method::GET);
+        assert_eq!(parse_method("PATCH").unwrap(), Method::PATCH);
+        assert!(parse_method("TRACE").is_err());
+        assert!(parse_method("CONNECT").is_err());
+        assert!(parse_method("").is_err());
+    }
+
+    #[test]
+    fn set_cookie_extraction_is_strict() {
+        let cookies = vec![
+            "atrium_session=abc123; HttpOnly; Secure; SameSite=Lax; Path=/".to_owned(),
+            "atrium_csrf=csrf456; Secure; SameSite=Lax; Path=/".to_owned(),
+            "other=value".to_owned(),
+        ];
+        assert_eq!(
+            extract_cookie(&cookies, "atrium_session").as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            extract_cookie(&cookies, "atrium_csrf").as_deref(),
+            Some("csrf456")
+        );
+        assert_eq!(extract_cookie(&cookies, "missing"), None);
+        assert_eq!(
+            extract_cookie(&["atrium_session=bad,value; Path=/".to_owned()], "atrium_session"),
+            None
+        );
+        assert_eq!(
+            extract_cookie(&["atrium_session=bad\nvalue; Path=/".to_owned()], "atrium_session"),
+            None
+        );
+    }
+
+    #[test]
+    fn error_envelope_is_parsed_without_echoing_unknown_bodies() {
+        let payload = error_from_response(
+            403,
+            r#"{"error":{"code":"csrf_failed","message":"CSRF token mismatch.","request_id":"req-1","retryable":false}}"#,
+            None,
+        );
+        assert_eq!(payload.code, "csrf_failed");
+        assert_eq!(payload.message, "CSRF token mismatch.");
+        assert_eq!(payload.status, Some(403));
+        assert_eq!(payload.request_id.as_deref(), Some("req-1"));
+        assert!(!payload.retryable);
+
+        let fallback = error_from_response(503, "<html>bad gateway</html>", Some("req-2"));
+        assert_eq!(fallback.code, "internal_error");
+        assert!(fallback.retryable);
+        assert_eq!(fallback.request_id.as_deref(), Some("req-2"));
+        assert!(!fallback.message.contains("html"));
+    }
+
+    #[tokio::test]
+    async fn pat_login_uses_bearer_header_and_validates_against_auth_me() {
+        let (base, captured) = spawn_one_shot_server(
+            "200 OK",
+            vec![("content-type", "application/json")],
+            r#"{"account":{"id":"acc"},"principal":{"kind":"pat"},"available_projects":[]}"#,
+        );
+        let client = ApiClient::new();
+        let token = "atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz";
+        let (credential, body) = login_with_pat(client.http(), &base, token).await.unwrap();
+        assert!(matches!(credential, StoredCredential::Pat { .. }));
+        assert!(body.contains("\"account\""));
+        let captured = captured.lock().unwrap().clone().expect("request captured");
+        let head_lower = captured.head.to_ascii_lowercase();
+        assert!(head_lower.starts_with("get /api/v1/auth/me http/1.1"));
+        assert!(head_lower.contains(&format!("authorization: bearer {}", token.to_ascii_lowercase())));
+        assert!(!captured.head.contains("?token"));
+    }
+
+    #[tokio::test]
+    async fn pat_login_rejects_invalid_token_and_agent_tokens() {
+        let (base, _captured) = spawn_one_shot_server(
+            "401 Unauthorized",
+            vec![("content-type", "application/json")],
+            r#"{"error":{"code":"invalid_token","message":"Token is invalid.","request_id":"req-1","retryable":false}}"#,
+        );
+        let client = ApiClient::new();
+        let error = login_with_pat(client.http(), &base, "atr_pat_TEST_0123456789abcdef")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_token");
+        assert_eq!(error.status, Some(401));
+        let error = login_with_pat(
+            client.http(),
+            &base,
+            "atr_agt_TEST_0123456789abcdef",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_token_format");
+    }
+
+    #[tokio::test]
+    async fn password_login_captures_session_cookies_from_set_cookie() {
+        let (base, captured) = spawn_one_shot_server(
+            "200 OK",
+            vec![
+                ("content-type", "application/json"),
+                (
+                    "set-cookie",
+                    "atrium_session=sess-secret; HttpOnly; Secure; SameSite=Lax; Path=/",
+                ),
+                (
+                    "set-cookie",
+                    "atrium_csrf=csrf-secret; Secure; SameSite=Lax; Path=/",
+                ),
+            ],
+            r#"{"account":{"id":"acc"},"principal":{"kind":"session"},"csrf_token":"csrf-secret","available_projects":[]}"#,
+        );
+        let client = ApiClient::new();
+        let (credential, body) = login_with_password(
+            client.http(),
+            &base,
+            "owner@example.test",
+            "correct horse battery staple",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            credential,
+            StoredCredential::Session {
+                session_cookie: "sess-secret".to_owned(),
+                csrf_token: "csrf-secret".to_owned(),
+            }
+        );
+        assert!(body.contains("\"csrf_token\""));
+        let captured = captured.lock().unwrap().clone().expect("request captured");
+        assert!(captured.head.to_ascii_lowercase().starts_with("post /api/v1/auth/login"));
+        assert!(captured.body.contains("owner@example.test"));
+    }
+
+    #[tokio::test]
+    async fn proxy_request_rejects_traversal_and_worker_paths_before_network() {
+        let client = ApiClient::new();
+        let error = execute_http(
+            client.http(),
+            "https://atrium.example.test",
+            None,
+            &ProxyRequest {
+                method: "GET".to_owned(),
+                path: "/api/v1/worker/claim".to_owned(),
+                body: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_path");
+    }
+
+    #[tokio::test]
+    async fn session_logout_sends_csrf_header_and_json_body() {
+        let (base, captured) = spawn_one_shot_server(
+            "200 OK",
+            vec![("content-type", "application/json")],
+            r#"{"logged_out":true}"#,
+        );
+        let client = ApiClient::new();
+        let session = StoredCredential::Session {
+            session_cookie: "sess".to_owned(),
+            csrf_token: "csrf".to_owned(),
+        };
+        assert!(logout_session(client.http(), &base, &session).await);
+        let captured = captured.lock().unwrap().clone().expect("request captured");
+        let head_lower = captured.head.to_ascii_lowercase();
+        assert!(head_lower.starts_with("post /api/v1/auth/logout"));
+        assert!(head_lower.contains("x-csrf-token: csrf"));
+        assert!(head_lower.contains("cookie: atrium_session=sess; atrium_csrf=csrf"));
+        assert_eq!(captured.body.trim(), "{}");
+    }
+}

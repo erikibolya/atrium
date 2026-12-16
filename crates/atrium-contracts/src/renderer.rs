@@ -31,6 +31,18 @@ pub const MIN_VIEWPORT_DIMENSION: u32 = 240;
 pub const MAX_VIEWPORT_DIMENSION: u32 = 7680;
 /// Maximum accepted device scale factor.
 pub const MAX_DEVICE_SCALE_FACTOR: f64 = 8.0;
+/// Deterministic source snapshot directory name inside the renderer workspace/current directory.
+pub const RENDERER_WORKSPACE_SOURCE_DIR: &str = "source";
+/// Default relative output directory used by the worker bridge when building render requests.
+pub const DEFAULT_RENDER_OUTPUT_DIR: &str = "out";
+/// Sanitizer policy version (additive v1).
+pub const RENDERER_SANITIZER_POLICY_VERSION: u32 = 1;
+/// Exact restrictive preview CSP baseline from `docs/SECURITY.md` §4.5 (shared with P4-07).
+pub const RENDER_PREVIEW_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'self'; font-src 'self'; script-src 'none'; connect-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
+/// Minimum virtual address space accepted for adapter sandboxes (1 GiB; .NET/GC lesson).
+pub const MIN_RENDER_ADDRESS_SPACE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Minimum per-UID `RLIMIT_NPROC` when a sandbox plan sets one (no low NPROC regression).
+pub const MIN_RENDER_RLIMIT_NPROC: u64 = 4096;
 
 /// First-party renderer adapter name.
 #[derive(
@@ -470,8 +482,9 @@ pub struct RenderVariantManifest {
     pub route: Option<String>,
     /// Relative POSIX path of the preview HTML.
     pub preview_path: String,
-    /// Relative POSIX path of the representative screenshot.
-    pub screenshot_path: String,
+    /// Relative POSIX path of the representative screenshot, when the adapter captures one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<String>,
     /// All relative paths belonging to this variant.
     #[serde(default)]
     pub artifact_paths: Vec<String>,
@@ -632,7 +645,9 @@ fn validate_manifest_variants(
                 "Must be a relative POSIX path under the output directory.",
             ));
         }
-        if !is_safe_relative_posix_path(&variant.screenshot_path, false) {
+        if let Some(screenshot_path) = variant.screenshot_path.as_deref()
+            && !is_safe_relative_posix_path(screenshot_path, false)
+        {
             issues.push(ValidationIssue::body(
                 format!("/variants/{index}/screenshot_path"),
                 "invalid_path",
@@ -724,6 +739,11 @@ fn validate_manifest_artifacts(
             "Total artifact bytes exceed max_total_artifact_bytes.",
         ));
     }
+    if request.action == RenderAction::Validate {
+        // `validate` produces no output files; paths are planned/checked by the core rules and
+        // output-tree emptiness is enforced by the orchestrator.
+        return;
+    }
     for (index, variant) in manifest.variants.iter().enumerate() {
         let in_variant_paths = |path: &str| variant.artifact_paths.iter().any(|p| p == path);
         if !in_variant_paths(&variant.preview_path) {
@@ -733,7 +753,9 @@ fn validate_manifest_artifacts(
                 "Preview path must be declared in artifact_paths.",
             ));
         }
-        if !in_variant_paths(&variant.screenshot_path) {
+        if let Some(screenshot_path) = variant.screenshot_path.as_deref()
+            && !in_variant_paths(screenshot_path)
+        {
             issues.push(ValidationIssue::body(
                 format!("/variants/{index}/screenshot_path"),
                 "invalid_value",
@@ -936,4 +958,924 @@ pub fn validate_renderer_error(error: &RendererError) -> Result<(), RendererErro
         ));
     }
     Ok(())
+}
+
+/// Renderer sandbox mode advertised by a worker or requested in a sandbox plan.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RendererSandboxMode {
+    /// Linux/WSL bubblewrap namespaces, mounts and limits.
+    Bubblewrap,
+    /// Docker container sandbox (non-root, network none, read-only).
+    Docker,
+    /// Dev/Windows fallback process containment, explicitly not a security boundary.
+    Process,
+}
+
+impl RendererSandboxMode {
+    /// Stable `snake_case` name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bubblewrap => "bubblewrap",
+            Self::Docker => "docker",
+            Self::Process => "process",
+        }
+    }
+
+    /// True only for modes that provide a real filesystem/network security boundary.
+    #[must_use]
+    pub const fn is_security_boundary_capable(self) -> bool {
+        matches!(self, Self::Bubblewrap | Self::Docker)
+    }
+}
+
+/// Network policy for a renderer sandbox plan. Host/external egress is never representable.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderNetworkPolicy {
+    /// No network interfaces beyond the namespace baseline.
+    Disabled,
+    /// Isolated loopback inside the sandbox network namespace only (no host/external egress).
+    IsolatedLoopback,
+}
+
+/// Access mode for one sandbox mount.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderMountAccess {
+    /// Read-only mount.
+    ReadOnly,
+    /// Writable mount (fresh output directory, isolated temp/home/cache scratch only).
+    ReadWrite,
+}
+
+/// Logical kind of sandbox mount (host home/ssh/docker socket kinds are deliberately absent).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderMountKind {
+    /// Sanitized read-only source snapshot.
+    Source,
+    /// Fresh writable output directory.
+    Output,
+    /// Read-only project-local toolchain.
+    Toolchain,
+    /// Project-local dependency cache (read-only or isolated scratch).
+    Cache,
+    /// Isolated temporary directory.
+    Temp,
+    /// Isolated per-run HOME directory.
+    Home,
+    /// Minimal read-only system runtime directories.
+    System,
+}
+
+/// One declarative sandbox mount.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RendererSandboxMount {
+    /// Logical mount kind.
+    pub kind: RenderMountKind,
+    /// Logical source label (never a host secret path; plans use validated paths internally).
+    pub source: String,
+    /// Absolute target path inside the sandbox namespace.
+    pub target: String,
+    /// Mount access mode.
+    pub access: RenderMountAccess,
+}
+
+impl Validate for RendererSandboxMount {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_required_text(&mut issues, "/source", &self.source, 512);
+        push_required_text(&mut issues, "/target", &self.target, 512);
+        if !self.target.starts_with('/')
+            || self.target.contains("..")
+            || self.target.contains('\0')
+            || self.target.ends_with('/')
+        {
+            issues.push(ValidationIssue::body(
+                "/target",
+                "invalid_format",
+                "Mount target must be a clean absolute POSIX path.",
+            ));
+        }
+        match self.kind {
+            RenderMountKind::Source | RenderMountKind::Toolchain | RenderMountKind::System => {
+                if self.access != RenderMountAccess::ReadOnly {
+                    issues.push(ValidationIssue::body(
+                        "/access",
+                        "invalid_value",
+                        "Source/toolchain/system mounts must be read-only.",
+                    ));
+                }
+            }
+            RenderMountKind::Output => {
+                if self.access != RenderMountAccess::ReadWrite {
+                    issues.push(ValidationIssue::body(
+                        "/access",
+                        "invalid_value",
+                        "The fresh output mount must be writable.",
+                    ));
+                }
+            }
+            RenderMountKind::Cache | RenderMountKind::Temp | RenderMountKind::Home => {}
+        }
+        issues
+    }
+}
+
+/// Sandbox resource limits enforced below the protocol-level artifact limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RendererSandboxLimits {
+    /// Wall-clock timeout in milliseconds.
+    pub wall_timeout_ms: u64,
+    /// CPU time limit in seconds.
+    pub cpu_seconds: u64,
+    /// Memory limit in bytes.
+    pub memory_bytes: u64,
+    /// Virtual address-space limit in bytes (adequate for .NET/GC).
+    pub address_space_bytes: u64,
+    /// Maximum size of one written file in bytes.
+    pub max_file_bytes: u64,
+    /// Maximum open file descriptors.
+    pub max_open_files: u32,
+    /// Maximum processes/threads in the sandbox cgroup.
+    pub max_processes: u32,
+    /// Optional per-UID `RLIMIT_NPROC`; when present must be >= 4096 (never low).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rlimit_nproc: Option<u64>,
+}
+
+impl Default for RendererSandboxLimits {
+    fn default() -> Self {
+        Self {
+            wall_timeout_ms: 180_000,
+            cpu_seconds: 120,
+            memory_bytes: 2_147_483_648,
+            address_space_bytes: 6_442_450_944,
+            max_file_bytes: 26_214_400,
+            max_open_files: 256,
+            max_processes: 128,
+            rlimit_nproc: None,
+        }
+    }
+}
+
+impl Validate for RendererSandboxLimits {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        for (path, value) in [
+            ("/wall_timeout_ms", self.wall_timeout_ms),
+            ("/cpu_seconds", self.cpu_seconds),
+            ("/memory_bytes", self.memory_bytes),
+            ("/address_space_bytes", self.address_space_bytes),
+            ("/max_file_bytes", self.max_file_bytes),
+        ] {
+            if value == 0 {
+                issues.push(ValidationIssue::body(
+                    path,
+                    "out_of_range",
+                    "Must be greater than 0.",
+                ));
+            }
+        }
+        if self.address_space_bytes < MIN_RENDER_ADDRESS_SPACE_BYTES
+            || self.address_space_bytes < self.memory_bytes
+        {
+            issues.push(ValidationIssue::body(
+                "/address_space_bytes",
+                "out_of_range",
+                "Must be at least 1 GiB and at least memory_bytes for toolchain GC/threads.",
+            ));
+        }
+        push_bounds(
+            &mut issues,
+            "/max_open_files",
+            u64::from(self.max_open_files),
+            16,
+            65_536,
+        );
+        push_bounds(
+            &mut issues,
+            "/max_processes",
+            u64::from(self.max_processes),
+            1,
+            65_536,
+        );
+        if let Some(nproc) = self.rlimit_nproc
+            && nproc < MIN_RENDER_RLIMIT_NPROC
+        {
+            issues.push(ValidationIssue::body(
+                "/rlimit_nproc",
+                "out_of_range",
+                "Do not set a low per-UID RLIMIT_NPROC with bubblewrap user namespaces.",
+            ));
+        }
+        issues
+    }
+}
+
+/// Declarative renderer sandbox plan with security invariants validated by [`Validate`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RendererSandboxPlan {
+    /// Sandbox mode.
+    pub mode: RendererSandboxMode,
+    /// True only when the plan is a real filesystem/network security boundary.
+    pub security_boundary: bool,
+    /// True only for dev/Windows process fallback plans.
+    pub dev_only: bool,
+    /// Network policy (host/external egress is never allowed).
+    pub network: RenderNetworkPolicy,
+    /// True when loopback is isolated inside the sandbox network namespace.
+    pub loopback_isolated: bool,
+    /// True when the sanitized source snapshot is mounted read-only.
+    pub source_read_only: bool,
+    /// True when a fresh writable output directory is provided.
+    pub output_writable: bool,
+    /// Must be false: host HOME is never exposed.
+    pub host_home_exposed: bool,
+    /// Must be false: Docker socket is never exposed.
+    pub docker_socket_exposed: bool,
+    /// Must be false: SSH agent is never exposed.
+    pub ssh_agent_exposed: bool,
+    /// Complete allowlisted environment keys passed to the adapter.
+    #[serde(default)]
+    pub env_keys: Vec<String>,
+    /// Declarative mounts (source read-only + fresh output writable + isolated temp/home).
+    #[serde(default)]
+    pub mounts: Vec<RendererSandboxMount>,
+    /// Sandbox resource limits.
+    pub limits: RendererSandboxLimits,
+    /// Protocol-level artifact/output limits.
+    pub render_limits: RenderLimits,
+}
+
+impl Validate for RendererSandboxPlan {
+    #[allow(clippy::too_many_lines)]
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if self.mode.is_security_boundary_capable() {
+            if !self.security_boundary {
+                issues.push(ValidationIssue::body(
+                    "/security_boundary",
+                    "invalid_value",
+                    "Bubblewrap/Docker plans must be security boundaries.",
+                ));
+            }
+        } else {
+            if !self.dev_only {
+                issues.push(ValidationIssue::body(
+                    "/dev_only",
+                    "invalid_value",
+                    "Process mode must be labelled dev-only.",
+                ));
+            }
+            if self.security_boundary {
+                issues.push(ValidationIssue::body(
+                    "/security_boundary",
+                    "invalid_value",
+                    "Process mode is not a security boundary.",
+                ));
+            }
+        }
+        if !self.loopback_isolated {
+            issues.push(ValidationIssue::body(
+                "/loopback_isolated",
+                "invalid_value",
+                "Loopback must be isolated inside the sandbox namespace.",
+            ));
+        }
+        if !self.source_read_only {
+            issues.push(ValidationIssue::body(
+                "/source_read_only",
+                "invalid_value",
+                "Source snapshot must be mounted read-only.",
+            ));
+        }
+        if !self.output_writable {
+            issues.push(ValidationIssue::body(
+                "/output_writable",
+                "invalid_value",
+                "Fresh output directory must be writable.",
+            ));
+        }
+        for (path, exposed, message) in [
+            (
+                "/host_home_exposed",
+                self.host_home_exposed,
+                "Host HOME must not be exposed.",
+            ),
+            (
+                "/docker_socket_exposed",
+                self.docker_socket_exposed,
+                "Docker socket must not be exposed.",
+            ),
+            (
+                "/ssh_agent_exposed",
+                self.ssh_agent_exposed,
+                "SSH agent must not be exposed.",
+            ),
+        ] {
+            if exposed {
+                issues.push(ValidationIssue::body(path, "invalid_value", message));
+            }
+        }
+        for (index, key) in self.env_keys.iter().enumerate() {
+            if key.is_empty() || key.len() > 128 {
+                issues.push(ValidationIssue::body(
+                    format!("/env_keys/{index}"),
+                    "invalid_format",
+                    "Environment key must be 1..=128 characters.",
+                ));
+            } else if atrium_core::renderer::is_forbidden_adapter_env_key(key) {
+                issues.push(ValidationIssue::body(
+                    format!("/env_keys/{index}"),
+                    "invalid_value",
+                    "Host secret/credential environment variables must not be exposed.",
+                ));
+            }
+        }
+        let has_source = self
+            .mounts
+            .iter()
+            .any(|mount| mount.kind == RenderMountKind::Source);
+        let has_output = self
+            .mounts
+            .iter()
+            .any(|mount| mount.kind == RenderMountKind::Output);
+        if !self.mounts.is_empty() && (!has_source || !has_output) {
+            issues.push(ValidationIssue::body(
+                "/mounts",
+                "required",
+                "Sandbox mounts must include a read-only source and writable output.",
+            ));
+        }
+        for (index, mount) in self.mounts.iter().enumerate() {
+            for mut issue in mount.validation_issues() {
+                issue.path = format!("/mounts/{index}{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        for mut issue in self.limits.validation_issues() {
+            issue.path = format!("/limits{}", issue.path);
+            issues.push(issue);
+        }
+        for mut issue in self.render_limits.validation_issues() {
+            issue.path = format!("/render_limits{}", issue.path);
+            issues.push(issue);
+        }
+        if self.limits.wall_timeout_ms != self.render_limits.wall_timeout_ms {
+            issues.push(ValidationIssue::body(
+                "/limits/wall_timeout_ms",
+                "conflict",
+                "Sandbox and protocol wall timeouts must match.",
+            ));
+        }
+        issues
+    }
+}
+
+/// First-party adapter package manifest/descriptor used for registration and version reporting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RendererAdapterPackage {
+    /// Adapter name.
+    pub name: RendererAdapter,
+    /// Adapter semver.
+    pub version: String,
+    /// Supported protocol major version.
+    pub protocol_version: u32,
+    /// Supported actions (`validate` and/or `render`).
+    pub actions: Vec<RenderAction>,
+    /// Package-relative POSIX executable path/name (never a host absolute path).
+    pub executable: String,
+}
+
+impl Validate for RendererAdapterPackage {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if atrium_core::renderer::SemVer::parse(&self.version).is_none() {
+            issues.push(ValidationIssue::body(
+                "/version",
+                "invalid_format",
+                "Adapter version must be a semantic version.",
+            ));
+        }
+        if self.protocol_version != RENDERER_PROTOCOL_VERSION {
+            issues.push(ValidationIssue::body(
+                "/protocol_version",
+                "invalid_enum",
+                "Unsupported renderer protocol version.",
+            ));
+        }
+        if self.actions.is_empty() {
+            issues.push(ValidationIssue::body(
+                "/actions",
+                "required",
+                "At least one action is required.",
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, action) in self.actions.iter().enumerate() {
+            let tag = match action {
+                RenderAction::Validate => "validate",
+                RenderAction::Render => "render",
+            };
+            if !seen.insert(tag) {
+                issues.push(ValidationIssue::body(
+                    format!("/actions/{index}"),
+                    "duplicate",
+                    "Actions must be unique.",
+                ));
+            }
+        }
+        if !is_safe_relative_posix_path(&self.executable, false) {
+            issues.push(ValidationIssue::body(
+                "/executable",
+                "invalid_format",
+                "Executable must be a relative POSIX path.",
+            ));
+        }
+        issues
+    }
+}
+
+/// Allowlist sanitizer policy for preview HTML/CSS/SVG artifacts (shared with P4-07).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RendererSanitizerPolicy {
+    /// Policy version (currently 1).
+    pub policy_version: u32,
+    /// Strip `<script>` elements and script-like content.
+    pub strip_scripts: bool,
+    /// Strip inline `on*` event handler attributes.
+    pub strip_event_handlers: bool,
+    /// Strip `javascript:` and non-local URI schemes.
+    pub strip_javascript_urls: bool,
+    /// Strip `data:` URLs.
+    pub strip_data_urls: bool,
+    /// Strip iframes/objects/embeds/forms/meta refresh.
+    pub strip_active_containers: bool,
+    /// Strip external resource URLs (http(s), protocol-relative and absolute paths).
+    pub strip_external_urls: bool,
+    /// Strip CSS `@import`.
+    pub strip_css_imports: bool,
+    /// Strip CSS `url()` references.
+    pub strip_css_urls: bool,
+    /// Strip CSS `expression()`/`behavior`/bindings and external fonts.
+    pub strip_css_expression_behavior: bool,
+    /// Strip SVG scripts/foreignObject/external refs/event attributes.
+    pub strip_svg_active_content: bool,
+    /// Maximum accepted input bytes per artifact.
+    pub max_input_bytes: u64,
+    /// Maximum accepted sanitized output bytes per artifact.
+    pub max_output_bytes: u64,
+    /// Exact CSP policy metadata for sanitized previews.
+    pub csp: String,
+}
+
+impl Default for RendererSanitizerPolicy {
+    fn default() -> Self {
+        Self {
+            policy_version: RENDERER_SANITIZER_POLICY_VERSION,
+            strip_scripts: true,
+            strip_event_handlers: true,
+            strip_javascript_urls: true,
+            strip_data_urls: true,
+            strip_active_containers: true,
+            strip_external_urls: true,
+            strip_css_imports: true,
+            strip_css_urls: true,
+            strip_css_expression_behavior: true,
+            strip_svg_active_content: true,
+            max_input_bytes: 16 * 1024 * 1024,
+            max_output_bytes: 16 * 1024 * 1024,
+            csp: RENDER_PREVIEW_CSP.to_owned(),
+        }
+    }
+}
+
+impl Validate for RendererSanitizerPolicy {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if self.policy_version != RENDERER_SANITIZER_POLICY_VERSION {
+            issues.push(ValidationIssue::body(
+                "/policy_version",
+                "invalid_enum",
+                "Unsupported sanitizer policy version.",
+            ));
+        }
+        for (path, enabled) in [
+            ("/strip_scripts", self.strip_scripts),
+            ("/strip_event_handlers", self.strip_event_handlers),
+            ("/strip_javascript_urls", self.strip_javascript_urls),
+            ("/strip_data_urls", self.strip_data_urls),
+            ("/strip_active_containers", self.strip_active_containers),
+            ("/strip_external_urls", self.strip_external_urls),
+            ("/strip_css_imports", self.strip_css_imports),
+            ("/strip_css_urls", self.strip_css_urls),
+            (
+                "/strip_css_expression_behavior",
+                self.strip_css_expression_behavior,
+            ),
+            ("/strip_svg_active_content", self.strip_svg_active_content),
+        ] {
+            if !enabled {
+                issues.push(ValidationIssue::body(
+                    path,
+                    "invalid_value",
+                    "Required sanitization guard must remain enabled.",
+                ));
+            }
+        }
+        if self.max_input_bytes == 0 || self.max_input_bytes > 256 * 1024 * 1024 {
+            issues.push(ValidationIssue::body(
+                "/max_input_bytes",
+                "out_of_range",
+                "Must be between 1 and 268435456 bytes.",
+            ));
+        }
+        if self.max_output_bytes == 0 || self.max_output_bytes > self.max_input_bytes {
+            issues.push(ValidationIssue::body(
+                "/max_output_bytes",
+                "out_of_range",
+                "Must be greater than 0 and not exceed max_input_bytes.",
+            ));
+        }
+        if self.csp != RENDER_PREVIEW_CSP {
+            issues.push(ValidationIssue::body(
+                "/csp",
+                "invalid_value",
+                "Sanitized previews must carry the restrictive preview CSP baseline.",
+            ));
+        }
+        issues
+    }
+}
+
+/// Per-artifact sanitization report recorded in manifest metadata/warnings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RendererSanitizationReport {
+    /// Relative POSIX artifact path.
+    pub path: String,
+    /// Artifact kind.
+    pub kind: RenderArtifactKind,
+    /// Hash before sanitization.
+    pub input_sha256: Sha256Hash,
+    /// Size before sanitization.
+    pub input_size_bytes: u64,
+    /// Hash after sanitization.
+    pub output_sha256: Sha256Hash,
+    /// Size after sanitization.
+    pub output_size_bytes: u64,
+    /// Deterministic sanitizer warnings (bounded).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// True when sanitization changed the artifact bytes.
+    pub changed: bool,
+    /// Sanitizer policy version applied.
+    pub policy_version: u32,
+}
+
+impl Validate for RendererSanitizationReport {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if !is_safe_relative_posix_path(&self.path, false) {
+            issues.push(ValidationIssue::body(
+                "/path",
+                "invalid_format",
+                "Must be a relative POSIX path.",
+            ));
+        }
+        if self.policy_version != RENDERER_SANITIZER_POLICY_VERSION {
+            issues.push(ValidationIssue::body(
+                "/policy_version",
+                "invalid_enum",
+                "Unsupported sanitizer policy version.",
+            ));
+        }
+        if self.changed
+            && self.input_sha256 == self.output_sha256
+            && self.input_size_bytes == self.output_size_bytes
+        {
+            issues.push(ValidationIssue::body(
+                "/changed",
+                "invalid_value",
+                "A changed report must differ in hash or size.",
+            ));
+        }
+        if self.warnings.len() > 100 {
+            issues.push(ValidationIssue::body(
+                "/warnings",
+                "too_many",
+                "At most 100 warnings may be recorded.",
+            ));
+        }
+        issues
+    }
+}
+
+/// Preview CSP metadata shared by orchestrator and preview serving (P4-07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RendererPreviewCsp {
+    /// Exact CSP header value.
+    pub policy: String,
+    /// True when previews must be rendered in a sandboxed iframe.
+    pub sandboxed_iframe: bool,
+    /// Must be false: no scripts execute in previews.
+    pub allow_scripts: bool,
+    /// Must be false: opaque sandbox/origin isolation.
+    pub allow_same_origin: bool,
+}
+
+impl Default for RendererPreviewCsp {
+    fn default() -> Self {
+        Self {
+            policy: RENDER_PREVIEW_CSP.to_owned(),
+            sandboxed_iframe: true,
+            allow_scripts: false,
+            allow_same_origin: false,
+        }
+    }
+}
+
+impl Validate for RendererPreviewCsp {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if self.policy != RENDER_PREVIEW_CSP {
+            issues.push(ValidationIssue::body(
+                "/policy",
+                "invalid_value",
+                "CSP must equal the restrictive preview baseline.",
+            ));
+        }
+        if !self.sandboxed_iframe {
+            issues.push(ValidationIssue::body(
+                "/sandboxed_iframe",
+                "invalid_value",
+                "Previews must be sandboxed.",
+            ));
+        }
+        if self.allow_scripts {
+            issues.push(ValidationIssue::body(
+                "/allow_scripts",
+                "invalid_value",
+                "Scripts are never allowed in previews.",
+            ));
+        }
+        if self.allow_same_origin {
+            issues.push(ValidationIssue::body(
+                "/allow_same_origin",
+                "invalid_value",
+                "Previews must not share the app origin.",
+            ));
+        }
+        issues
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_only_manifest_omits_screenshot_path() {
+        let mut manifest: RenderManifest =
+            serde_json::from_str(include_str!("../tests/fixtures/render_manifest.json")).unwrap();
+        manifest.variants[0].screenshot_path = None;
+        manifest.variants[0]
+            .artifact_paths
+            .retain(|path| path != "artifacts/desktop.png");
+        manifest
+            .artifacts
+            .retain(|artifact| artifact.path != "artifacts/desktop.png");
+        let value = serde_json::to_value(&manifest).unwrap();
+        assert!(value["variants"][0].get("screenshot_path").is_none());
+        let request: RenderRequest =
+            serde_json::from_str(include_str!("../tests/fixtures/render_request.json")).unwrap();
+        assert!(manifest.validate_against(&request).is_ok());
+    }
+
+    #[test]
+    fn sandbox_plan_dto_validates_security_invariants() {
+        let limits = RendererSandboxLimits::default();
+        let mut plan = RendererSandboxPlan {
+            mode: RendererSandboxMode::Bubblewrap,
+            security_boundary: true,
+            dev_only: false,
+            network: RenderNetworkPolicy::IsolatedLoopback,
+            loopback_isolated: true,
+            source_read_only: true,
+            output_writable: true,
+            host_home_exposed: false,
+            docker_socket_exposed: false,
+            ssh_agent_exposed: false,
+            env_keys: vec![
+                "PATH".to_owned(),
+                "HOME".to_owned(),
+                "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH".to_owned(),
+            ],
+            mounts: vec![
+                RendererSandboxMount {
+                    kind: RenderMountKind::Source,
+                    source: "snapshot".to_owned(),
+                    target: "/work/source".to_owned(),
+                    access: RenderMountAccess::ReadOnly,
+                },
+                RendererSandboxMount {
+                    kind: RenderMountKind::Output,
+                    source: "output".to_owned(),
+                    target: "/work/out".to_owned(),
+                    access: RenderMountAccess::ReadWrite,
+                },
+            ],
+            limits: limits.clone(),
+            render_limits: RenderLimits::default(),
+        };
+        assert!(plan.validate().is_ok());
+        plan.mode = RendererSandboxMode::Process;
+        assert!(plan.validate().is_err());
+        plan.security_boundary = false;
+        plan.dev_only = true;
+        assert!(plan.validate().is_ok());
+        plan.dev_only = false;
+        assert!(plan.validate().is_err());
+        plan.dev_only = true;
+        plan.env_keys.push("DATABASE_URL".to_owned());
+        assert!(plan.validate().is_err());
+        plan.env_keys.pop();
+        plan.mounts[0].access = RenderMountAccess::ReadWrite;
+        assert!(plan.validate().is_err());
+        let mut bad_limits = limits;
+        bad_limits.rlimit_nproc = Some(128);
+        bad_limits.address_space_bytes = 1024;
+        let issues = bad_limits.validate().unwrap_err();
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.path == "/address_space_bytes")
+        );
+        assert!(issues.iter().any(|issue| issue.path == "/rlimit_nproc"));
+    }
+
+    #[test]
+    fn adapter_package_and_sanitizer_policy_validate() {
+        let package = RendererAdapterPackage {
+            name: RendererAdapter::StaticHtml,
+            version: "0.1.0".to_owned(),
+            protocol_version: 1,
+            actions: vec![RenderAction::Validate, RenderAction::Render],
+            executable: "bin/static-html".to_owned(),
+        };
+        assert!(package.validate().is_ok());
+        let mut bad_package = package;
+        bad_package.version = "latest".to_owned();
+        bad_package.executable = "../escape".to_owned();
+        bad_package.actions.clear();
+        let issues = bad_package.validate().unwrap_err();
+        assert!(issues.iter().any(|issue| issue.path == "/version"));
+        assert!(issues.iter().any(|issue| issue.path == "/executable"));
+        assert!(issues.iter().any(|issue| issue.path == "/actions"));
+
+        let policy = RendererSanitizerPolicy::default();
+        assert!(policy.validate().is_ok());
+        let mut weak = policy.clone();
+        weak.strip_scripts = false;
+        weak.csp = "default-src *".to_owned();
+        let issues = weak.validate().unwrap_err();
+        assert!(issues.iter().any(|issue| issue.path == "/strip_scripts"));
+        assert!(issues.iter().any(|issue| issue.path == "/csp"));
+
+        let csp = RendererPreviewCsp::default();
+        assert!(csp.validate().is_ok());
+        assert_eq!(csp.policy, RENDER_PREVIEW_CSP);
+        let mut bad_csp = csp;
+        bad_csp.allow_scripts = true;
+        bad_csp.allow_same_origin = true;
+        bad_csp.sandboxed_iframe = false;
+        assert!(bad_csp.validate().is_err());
+
+        let report = RendererSanitizationReport {
+            path: "variants/desktop/index.html".to_owned(),
+            kind: RenderArtifactKind::PreviewHtml,
+            input_sha256: Sha256Hash::parse(
+                "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            )
+            .unwrap(),
+            input_size_bytes: 10,
+            output_sha256: Sha256Hash::parse(
+                "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            )
+            .unwrap(),
+            output_size_bytes: 8,
+            warnings: vec!["removed <script> element".to_owned()],
+            changed: true,
+            policy_version: RENDERER_SANITIZER_POLICY_VERSION,
+        };
+        assert!(report.validate().is_ok());
+    }
+
+    #[test]
+    fn additive_renderer_dtos_json_roundtrip_and_strictness() {
+        let plan = RendererSandboxPlan {
+            mode: RendererSandboxMode::Docker,
+            security_boundary: true,
+            dev_only: false,
+            network: RenderNetworkPolicy::Disabled,
+            loopback_isolated: true,
+            source_read_only: true,
+            output_writable: true,
+            host_home_exposed: false,
+            docker_socket_exposed: false,
+            ssh_agent_exposed: false,
+            env_keys: vec![
+                "PATH".to_owned(),
+                "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH".to_owned(),
+            ],
+            mounts: vec![
+                RendererSandboxMount {
+                    kind: RenderMountKind::Source,
+                    source: "snapshot".to_owned(),
+                    target: "/work/source".to_owned(),
+                    access: RenderMountAccess::ReadOnly,
+                },
+                RendererSandboxMount {
+                    kind: RenderMountKind::Output,
+                    source: "output".to_owned(),
+                    target: "/work/out".to_owned(),
+                    access: RenderMountAccess::ReadWrite,
+                },
+            ],
+            limits: RendererSandboxLimits::default(),
+            render_limits: RenderLimits::default(),
+        };
+        assert!(plan.validate().is_ok());
+        let value = serde_json::to_value(&plan).unwrap();
+        let parsed: RendererSandboxPlan = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(parsed, plan);
+        assert_eq!(value["limits"]["rlimit_nproc"], serde_json::Value::Null);
+        let mut extra = value;
+        extra["unknown"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<RendererSandboxPlan>(extra).is_err());
+
+        let policy = RendererSanitizerPolicy::default();
+        assert!(policy.validate().is_ok());
+        let parsed: RendererSanitizerPolicy =
+            serde_json::from_value(serde_json::to_value(&policy).unwrap()).unwrap();
+        assert_eq!(parsed, policy);
+        let csp = RendererPreviewCsp::default();
+        let parsed: RendererPreviewCsp =
+            serde_json::from_value(serde_json::to_value(&csp).unwrap()).unwrap();
+        assert_eq!(parsed, csp);
+
+        let package = RendererAdapterPackage {
+            name: RendererAdapter::StaticHtml,
+            version: "0.1.0".to_owned(),
+            protocol_version: 1,
+            actions: vec![RenderAction::Validate, RenderAction::Render],
+            executable: "bin/static-html".to_owned(),
+        };
+        let parsed: RendererAdapterPackage =
+            serde_json::from_value(serde_json::to_value(&package).unwrap()).unwrap();
+        assert_eq!(parsed, package);
+
+        let report = RendererSanitizationReport {
+            path: "variants/desktop/index.html".to_owned(),
+            kind: RenderArtifactKind::PreviewHtml,
+            input_sha256: Sha256Hash::parse(
+                "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            )
+            .unwrap(),
+            input_size_bytes: 10,
+            output_sha256: Sha256Hash::parse(
+                "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            )
+            .unwrap(),
+            output_size_bytes: 8,
+            warnings: vec!["removed <script> element".to_owned()],
+            changed: true,
+            policy_version: RENDERER_SANITIZER_POLICY_VERSION,
+        };
+        let parsed: RendererSanitizationReport =
+            serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+        assert_eq!(parsed, report);
+        // New DTOs remain additively present within protocol v1.
+        assert_eq!(RENDERER_PROTOCOL_VERSION, 1);
+        assert_eq!(MANIFEST_VERSION, 1);
+    }
 }

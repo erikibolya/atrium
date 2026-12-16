@@ -4,6 +4,7 @@
  * worker context except in the Authorization header.
  */
 import type { Viewport } from "@atrium/annotations";
+import { MSG } from "./lib/messages.ts";
 import { createRouter, type RouterDeps, type RouterTab } from "./lib/router.ts";
 import { defaultLocalStorage, defaultSessionStorage } from "./lib/storage.ts";
 
@@ -60,10 +61,18 @@ async function sendToTab(tabId: number, message: unknown): Promise<void> {
   await chromeApi().tabs.sendMessage(tabId, message);
 }
 
+let extensionVersion = "0.1.0";
+try {
+  extensionVersion = chromeApi().runtime.getManifest().version;
+} catch {
+  // manifest unavailable in a bare test harness
+}
+
 const deps: RouterDeps = {
   storage: defaultLocalStorage(),
   sessionStorage: defaultSessionStorage(),
   fetchImpl: (input, init) => globalThis.fetch(input, init),
+  version: extensionVersion,
   getActiveTab,
   captureVisibleTab,
   readViewport,
@@ -72,6 +81,30 @@ const deps: RouterDeps = {
 };
 
 const router = createRouter(deps);
+
+let queueTimer: ReturnType<typeof setTimeout> | undefined;
+
+function scheduleQueueFlush(nextRetryAt: number | null): void {
+  if (queueTimer !== undefined) clearTimeout(queueTimer);
+  queueTimer = undefined;
+  if (typeof nextRetryAt !== "number" || !Number.isFinite(nextRetryAt)) return;
+  const delay = Math.max(1_000, Math.min(nextRetryAt - Date.now(), 60_000));
+  queueTimer = setTimeout(() => {
+    void flushQueue(false);
+  }, delay);
+}
+
+/** Best-effort background flush of due offline queue items; failures stay queued/backed off. */
+async function flushQueue(retryAll: boolean): Promise<void> {
+  try {
+    const response = await router.handleMessage({ type: MSG.apiProcessQueue, retryAll });
+    if (response.ok && typeof response.next_retry_at === "number") {
+      scheduleQueueFlush(response.next_retry_at);
+    }
+  } catch {
+    // Queue flush is best effort; the side panel can retry explicitly.
+  }
+}
 
 chromeApi().runtime.onMessage.addListener((message, _sender, sendResponse) => {
   router
@@ -98,6 +131,11 @@ function configureSidePanel(): void {
   }
 }
 
+function onBoot(): void {
+  configureSidePanel();
+  void flushQueue(false);
+}
+
 configureSidePanel();
-chromeApi().runtime.onInstalled.addListener(configureSidePanel);
-chromeApi().runtime.onStartup.addListener(configureSidePanel);
+chromeApi().runtime.onInstalled.addListener(onBoot);
+chromeApi().runtime.onStartup.addListener(onBoot);

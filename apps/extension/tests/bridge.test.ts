@@ -8,11 +8,14 @@ import {
   DEFAULT_STROKE_WIDTH,
   NotFoundError,
   addAnnotationToDraft,
+  clearDraftAnnotations,
   createAnnotationForDraft,
   createDraftFromCapture,
   draftToSubmissionPayload,
+  draftToUploadMetadata,
   removeAnnotationFromDraft,
   replaceDraftAnnotations,
+  setDraftDestination,
   setDraftSummary,
   updateAnnotationNote,
 } from "../src/lib/annotation-bridge.ts";
@@ -21,6 +24,7 @@ import {
   BASE_DATE,
   BASE_TIME,
   IDS,
+  OTHER_PAT,
   VALID_PAT,
   makeDraft,
   makePngBytes,
@@ -255,20 +259,87 @@ test("draft mutation helpers validate, persist timestamps and enforce notes/limi
   );
 });
 
-test("draftToSubmissionPayload omits local-only image data and keeps annotation notes", () => {
-  const draft = makeDraft({ summary: "Fix overlap" });
-  const rect = createAnnotationForDraft(draft, { type: "rectangle", start: { x: 0.1, y: 0.2 }, end: { x: 0.4, y: 0.45 } }, { color: COLOR });
-  const noted = updateAnnotationNote(addAnnotationToDraft(draft, rect), rect.id, "This button");
-  const payload = draftToSubmissionPayload(noted);
-  assert.equal(payload.draft_id, IDS.draft);
-  assert.equal(payload.kind, "screenshot");
-  assert.equal(payload.source, "extension");
-  assert.equal(payload.summary, "Fix overlap");
-  assert.equal(payload.annotations.length, 1);
-  assert.equal(payload.annotations[0]!.note, "This button");
-  assert.deepEqual(payload.media, noted.media);
-  assert.equal("image_data_url" in payload, false);
-  assert.equal("upload_state" in payload, false);
-  assert.equal(JSON.stringify(payload).includes("data:image/png"), false);
+test("draftToUploadMetadata emits P5-02 metadata, omits local-only data and redacts secrets", () => {
+  const draft = makeDraft({
+    summary: `Fix overlap with password=hunter2 and ${VALID_PAT}`,
+    page_title: `Checkout ${OTHER_PAT}`,
+    url: `https://user:pass@example.test/checkout?token=abc123&tab=1`,
+  });
+  const rect = createAnnotationForDraft(
+    draft,
+    { type: "rectangle", start: { x: 0.1, y: 0.2 }, end: { x: 0.4, y: 0.45 } },
+    { color: COLOR },
+  );
+  const noted = updateAnnotationNote(
+    addAnnotationToDraft(draft, rect),
+    rect.id,
+    `This button contains ${VALID_PAT} and Authorization: Bearer abcdef123456`,
+  );
+  const payload = draftToSubmissionPayload(noted, { task_id: IDS.task });
+  const metadata = draftToUploadMetadata(noted, { task_id: IDS.task });
+  assert.deepEqual(payload, metadata);
+  assert.equal(metadata.schema_version, 1);
+  assert.equal(metadata.kind, "screenshot");
+  assert.equal(metadata.source, "extension");
+  assert.equal(metadata.task_id, IDS.task);
+  assert.equal(metadata.source_client, "extension");
+  assert.equal(metadata.summary?.includes("hunter2"), false);
+  assert.equal(metadata.summary?.includes(VALID_PAT), false);
+  assert.equal(metadata.summary?.includes("[REDACTED]"), true);
+  assert.equal(metadata.page_title?.includes(OTHER_PAT), false);
+  assert.equal(metadata.url?.includes("pass@"), false);
+  assert.equal(metadata.url?.includes("abc123"), false);
+  assert.equal(metadata.url?.includes("tab=1"), true);
+  assert.equal(metadata.annotations.length, 1);
+  assert.equal(metadata.annotations[0]!.note?.includes(VALID_PAT), false);
+  assert.equal(metadata.annotations[0]!.note?.includes("abcdef123456"), false);
+  assert.equal(metadata.annotations[0]!.note?.includes("[REDACTED]"), true);
+  assert.equal("note" in metadata.annotations[0]!, true);
+  assert.deepEqual(metadata.media, { width: 1440, height: 900 });
+  assert.deepEqual(metadata.viewport, noted.viewport);
+  assert.equal("draft_id" in metadata, false);
+  assert.equal("image_data_url" in metadata, false);
+  assert.equal("upload_state" in metadata, false);
+  assert.equal("project_id" in metadata, false);
+  assert.equal("created_at" in metadata, false);
+  assert.equal(JSON.stringify(metadata).includes("data:image/png"), false);
+  assert.equal(JSON.stringify(metadata).includes(VALID_PAT), false);
+  assert.equal(JSON.stringify(metadata).includes(OTHER_PAT), false);
+  // Optional fields are omitted when blank/absent to satisfy strict server DTOs.
+  const blank = draftToUploadMetadata(makeDraft({ url: "", page_title: "", summary: "" }));
+  assert.equal("url" in blank, false);
+  assert.equal("page_title" in blank, false);
+  assert.equal("summary" in blank, false);
+  assert.equal("task_id" in blank, false);
+  assert.throws(() => draftToUploadMetadata(noted, { task_id: "not-a-uuid" }));
   assert.equal(VALID_PAT.length, 51);
+});
+
+test("clearDraftAnnotations and setDraftDestination update drafts safely", () => {
+  const draft = makeDraft();
+  const rect = createAnnotationForDraft(
+    draft,
+    { type: "pin", point: { x: 0.5, y: 0.5 } },
+    { color: COLOR },
+  );
+  const withAnnotation = addAnnotationToDraft(draft, rect);
+  const cleared = clearDraftAnnotations(withAnnotation, "2026-12-15T12:40:00.000Z");
+  assert.deepEqual(cleared.annotations, []);
+  assert.equal(cleared.updated_at, "2026-12-15T12:40:00.000Z");
+  assert.equal(withAnnotation.annotations.length, 1);
+
+  const destined = setDraftDestination(
+    draft,
+    { project_id: IDS.project, task_id: IDS.task },
+    "2026-12-15T12:41:00.000Z",
+  );
+  assert.equal(destined.project_id, IDS.project);
+  assert.equal(destined.task_id, IDS.task);
+  assert.equal(destined.updated_at, "2026-12-15T12:41:00.000Z");
+  assert.equal(draft.project_id, null);
+  assert.throws(() => setDraftDestination(draft, { project_id: "bad" }), CaptureValidationError);
+  assert.throws(() => setDraftDestination(draft, { task_id: "bad" }), CaptureValidationError);
+  const clearedDest = setDraftDestination(destined, { project_id: null, task_id: null });
+  assert.equal(clearedDest.project_id, null);
+  assert.equal(clearedDest.task_id, null);
 });

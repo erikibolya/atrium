@@ -1,6 +1,9 @@
 import * as React from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./app/App";
+import { createTauriRuntime, isTauriRuntime } from "./lib/runtime/tauri";
+import type { DesktopRuntime, DesktopSettings } from "./lib/runtime/types";
+import { bootstrapThemeBeforePaint } from "./lib/theme/native";
 import "./styles.css";
 
 class RootErrorBoundary extends React.Component<
@@ -33,15 +36,35 @@ class RootErrorBoundary extends React.Component<
   }
 }
 
-const container = document.getElementById("root");
-if (!container) {
-  throw new Error("Atrium root element was not found in index.html.");
+async function bootstrap() {
+  let runtime: DesktopRuntime | undefined;
+  let initialSettings: DesktopSettings | undefined;
+  if (isTauriRuntime()) {
+    runtime = createTauriRuntime();
+    try {
+      initialSettings = await runtime.native.settingsGet();
+    } catch {
+      initialSettings = undefined;
+    }
+  }
+  // Apply the cached theme before React paints to avoid a light/dark flash. Only non-secret
+  // theme preference/colors are read from the Rust settings store (never credentials).
+  try {
+    bootstrapThemeBeforePaint(initialSettings ?? null);
+  } catch {
+    // Ignore bootstrap theme failures; ThemeProvider will apply the resolved theme.
+  }
+  const container = document.getElementById("root");
+  if (!container) {
+    throw new Error("Atrium root element was not found in index.html.");
+  }
+  createRoot(container).render(
+    <React.StrictMode>
+      <RootErrorBoundary>
+        <App runtime={runtime} initialSettings={initialSettings} />
+      </RootErrorBoundary>
+    </React.StrictMode>,
+  );
 }
 
-createRoot(container).render(
-  <React.StrictMode>
-    <RootErrorBoundary>
-      <App />
-    </RootErrorBoundary>
-  </React.StrictMode>,
-);
+void bootstrap();

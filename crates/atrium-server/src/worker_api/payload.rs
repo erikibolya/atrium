@@ -401,6 +401,39 @@ pub(crate) async fn build_command_envelope(
     Ok(envelope)
 }
 
+/// Builds the wire command envelope for a claimed `design.render` command (P4-06 seam).
+///
+/// # Errors
+///
+/// Returns a typed API error when timestamps cannot be encoded or the envelope fails validation.
+pub(crate) fn build_design_render_envelope(
+    claimed: &crate::design::worker::ClaimedDesignRender,
+) -> ApiResult<CommandEnvelope> {
+    use atrium_contracts::worker::CommandKind as WireCommandKind;
+    let envelope = CommandEnvelope {
+        protocol_version: WORKER_PROTOCOL_VERSION,
+        command_id: atrium_contracts::ids::CommandId::from_uuid(claimed.command_id),
+        idempotency_key: claimed.idempotency_key.clone(),
+        attempt: claimed.attempt.max(1),
+        kind: WireCommandKind::DesignRender,
+        lease_id: atrium_contracts::ids::LeaseId::from_uuid(claimed.lease_id),
+        lease_token: claimed.lease_token.clone(),
+        project_id: ProjectId::from_uuid(claimed.project_id),
+        task_id: Some(TaskId::from_uuid(claimed.task_id)),
+        run_id: None,
+        issued_at: timestamp_from_datetime(claimed.issued_at)?,
+        expires_at: timestamp_from_datetime(claimed.lease_expires_at)?,
+        payload: CommandPayload::DesignRender(claimed.payload.clone()),
+    };
+    if let Err(issues) = envelope.validate() {
+        return Err(internal_error(
+            "generated design.render command envelope failed validation",
+            &json!({ "issue_count": issues.len() }),
+        ));
+    }
+    Ok(envelope)
+}
+
 /// Builds the shared `worker.registered`/`worker.status_changed`/`worker.stale_build` payload.
 #[must_use]
 pub(crate) fn worker_event_payload(

@@ -50,6 +50,44 @@ export function validViewport(overrides: Partial<Viewport> = {}): Viewport {
   };
 }
 
+export const VALID_SCOPES = [
+  "project:read",
+  "task:read",
+  "task:write",
+  "events:read",
+  "artifact:read",
+  "capture:write",
+];
+
+export function validAuthMe(overrides: Record<string, unknown> = {}) {
+  return {
+    account: {
+      id: IDS.user,
+      email: "erik@atrium.test",
+      display_name: "Erik Example",
+      global_role: "owner",
+      status: "active",
+      revision: 1,
+      created_at: BASE_TIME,
+      updated_at: BASE_TIME,
+    },
+    principal: {
+      kind: "pat",
+      account_id: IDS.user,
+      global_role: "owner",
+      scopes: VALID_SCOPES,
+      project_ids: [IDS.project],
+      read_only: false,
+      token_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e70",
+    },
+    available_projects: [
+      { id: IDS.project, name: "Atrium", slug: "atrium", status: "active", role: "member" },
+    ],
+    server_time: BASE_TIME,
+    ...overrides,
+  };
+}
+
 export function makeDraft(overrides: Partial<CaptureDraft> = {}): CaptureDraft {
   return {
     schema_version: 1,

@@ -47,6 +47,10 @@ import { ModulePlaceholder } from "./module-placeholder";
 import { MODULES, moduleForLabel, moduleForWindowLabel } from "./modules";
 import { MOCK_PROJECTS, MOCK_TASKS, type ModuleId } from "./mock-data";
 import { resolveWindowLabel, type WindowLabel } from "./window";
+import { RuntimeApp } from "./runtime/runtime-app";
+import { isTauriRuntime, createTauriRuntime } from "../lib/runtime/tauri";
+import type { DesktopRuntime, DesktopSettings } from "../lib/runtime/types";
+import type { Locale } from "../lib/i18n";
 
 type ProjectName = (typeof MOCK_PROJECTS)[number];
 
@@ -56,14 +60,38 @@ const windowControlClass =
 export interface AppProps {
   /** Override the window label instead of reading the URL (used by tests/storybook). */
   initialLabel?: WindowLabel;
+  /**
+   * Explicit desktop runtime (Tauri bridge or test fake). When omitted, the real Tauri runtime
+   * is used inside a Tauri WebView; plain browser/jsdom renders the offline preview shell.
+   */
+  runtime?: DesktopRuntime;
+  /** Override initial locale (tests/storybook); runtime normally persists locale in settings. */
+  locale?: Locale;
+  /** Cached settings loaded before React starts (Tauri bootstrap) to avoid theme flicker. */
+  initialSettings?: DesktopSettings;
 }
 
-export function App({ initialLabel }: AppProps = {}) {
+export function App({ initialLabel, runtime, locale, initialSettings }: AppProps = {}) {
   const windowLabel =
     initialLabel ??
     (typeof window !== "undefined"
       ? resolveWindowLabel(window.location.search, window.location.hash)
       : "hub");
+  const resolvedRuntime = React.useMemo(
+    () => runtime ?? (isTauriRuntime() ? createTauriRuntime() : null),
+    [runtime],
+  );
+
+  if (resolvedRuntime) {
+    return (
+      <RuntimeApp
+        windowLabel={windowLabel}
+        runtime={resolvedRuntime}
+        locale={locale}
+        initialSettings={initialSettings}
+      />
+    );
+  }
 
   return (
     <ThemeProvider defaultTheme="atrium-dark">

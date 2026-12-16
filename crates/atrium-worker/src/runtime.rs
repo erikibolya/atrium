@@ -26,6 +26,7 @@ use std::time::Duration;
 use atrium_contracts::common::TokenUsage;
 use atrium_contracts::domain::ProtocolFailureClass;
 use atrium_contracts::ids::{CommandId, LeaseId, WorkerId};
+use atrium_contracts::renderer::RendererRegistration;
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{
@@ -641,6 +642,35 @@ impl WorkerRuntime {
         &self.capabilities_digest
     }
 
+    /// Overrides the advertised/claimed command kinds (for example adding `design.render` when
+    /// the renderer handler is wired) and recomputes the capability digest.
+    #[must_use]
+    pub fn with_command_kinds(mut self, kinds: Vec<CommandKind>) -> Self {
+        if !kinds.is_empty() {
+            self.capabilities.command_kinds = kinds;
+            self.capabilities_digest = capabilities_digest(&self.capabilities);
+        }
+        self
+    }
+
+    /// Sets the renderer adapter registrations reported in worker capabilities.
+    #[must_use]
+    pub fn with_renderers(mut self, renderers: Vec<RendererRegistration>) -> Self {
+        self.capabilities.renderers = renderers;
+        self.capabilities_digest = capabilities_digest(&self.capabilities);
+        self
+    }
+
+    /// Sets the sandbox modes reported in worker capabilities.
+    #[must_use]
+    pub fn with_sandbox_modes(mut self, sandboxes: Vec<SandboxMode>) -> Self {
+        if !sandboxes.is_empty() {
+            self.capabilities.sandboxes = sandboxes;
+            self.capabilities_digest = capabilities_digest(&self.capabilities);
+        }
+        self
+    }
+
     /// Runs the worker with OS shutdown signals (SIGTERM/ctrl-c).
     ///
     /// # Errors
@@ -902,7 +932,7 @@ impl WorkerRuntime {
         let request = ClaimRequest {
             worker_id,
             available_slots,
-            supported_kinds: CommandKind::P2_KINDS.to_vec(),
+            supported_kinds: self.capabilities.command_kinds.clone(),
             wait_ms: 0,
         };
         match self.client.claim(&request).await {

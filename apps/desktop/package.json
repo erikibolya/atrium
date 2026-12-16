@@ -24,6 +24,7 @@
   "dependencies": {
     "@atrium/tokens": "file:../../packages/tokens",
     "@atrium/ui": "file:../../packages/ui",
+    "@tanstack/react-query": "5.108.7",
     "@tauri-apps/api": "2.13.0",
     "lucide-react": "1.92.0",
     "react": "19.3.1",

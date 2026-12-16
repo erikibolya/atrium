@@ -18,13 +18,22 @@ import {
   BASE_DATE,
   BASE_TIME,
   IDS,
+  OTHER_PAT,
   VALID_PAT,
   call,
   expectOk,
   makePngDataUrl,
   makePngBytes,
+  validAuthMe,
   validViewport,
 } from "./helpers.ts";
+import { loadConfig } from "../src/lib/config.ts";
+import {
+  QUEUE_STORAGE_KEY,
+  loadQueueStore,
+  loadReceiptStore,
+  parseOfflineBundle,
+} from "../src/lib/offline.ts";
 
 type FetchCall = { url: string; init: RequestInit };
 
@@ -67,11 +76,13 @@ function createHarness(options: { fetchImpl?: typeof fetch } = {}) {
   let captureError: Error | null = null;
   let viewportFails = false;
   let fetchImpl: typeof fetch | undefined = options.fetchImpl;
+  let nowDate = BASE_DATE;
 
   const deps: RouterDeps = {
     storage,
     sessionStorage,
-    now: () => BASE_DATE,
+    now: () => nowDate,
+    version: "0.1.0",
     fetchImpl: (input, init) => (fetchImpl ?? globalThis.fetch)(input, init),
     getActiveTab: async () => activeTab,
     captureVisibleTab: async (windowId) => {
@@ -117,6 +128,9 @@ function createHarness(options: { fetchImpl?: typeof fetch } = {}) {
     },
     setFetch(impl: typeof fetch) {
       fetchImpl = impl;
+    },
+    setNow(date: Date) {
+      nowDate = date;
     },
   };
 }
@@ -423,10 +437,13 @@ test("overlay reopen injects the host for an existing draft and validates the ac
   if (!missing.ok) assert.equal(missing.error.code, "not_found");
 });
 
-test("api.testConnection relays health + projects through the background client", async () => {
+test("api.testConnection relays health + auth/me + projects through the background client", async () => {
   const harness = createHarness();
   const { impl, calls } = mockFetch((url) => {
     if (url.endsWith("/health/live")) return jsonResponse({ status: "ok", server_time: BASE_TIME });
+    if (url.endsWith("/api/v1/auth/me")) {
+      return jsonResponse(validAuthMe({ available_projects: [] }));
+    }
     if (url.endsWith("/api/v1/projects?limit=50")) {
       return jsonResponse({ items: [{ id: IDS.project, name: "Atrium" }], has_more: false });
     }
@@ -435,18 +452,29 @@ test("api.testConnection relays health + projects through the background client"
   harness.setFetch(impl);
 
   const response = expectOk(
-    await call<{ result: { ok: true; server_time: string | null; projects: Array<{ id: string }> } }>(
-      harness.router,
-      { type: MSG.apiTestConnection, server_url: "https://atrium.test/", token: VALID_PAT },
-    ),
+    await call<{
+      result: {
+        ok: true;
+        server_time: string | null;
+        projects: Array<{ id: string }>;
+        profile: { display_name: string | null; scopes: string[] };
+      };
+    }>(harness.router, {
+      type: MSG.apiTestConnection,
+      server_url: "https://atrium.test/",
+      token: VALID_PAT,
+    }),
   );
   assert.equal(response.result.ok, true);
   assert.equal(response.result.server_time, BASE_TIME);
-  assert.deepEqual(response.result.projects, [{ id: IDS.project, name: "Atrium" }]);
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1]!.url, "https://atrium.test/api/v1/projects?limit=50");
+  assert.deepEqual(response.result.projects, [{ id: IDS.project, name: "Atrium", role: null }]);
+  assert.equal(response.result.profile.display_name, "Erik Example");
+  assert.ok(response.result.profile.scopes.includes("capture:write"));
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1]!.url, "https://atrium.test/api/v1/auth/me");
+  assert.equal(calls[2]!.url, "https://atrium.test/api/v1/projects?limit=50");
   assert.equal(
-    (calls[1]!.init.headers as Record<string, string>).Authorization,
+    (calls[2]!.init.headers as Record<string, string>).Authorization,
     `Bearer ${VALID_PAT}`,
   );
 
@@ -466,6 +494,82 @@ test("api.testConnection relays health + projects through the background client"
   assert.equal(badUrl.ok, false);
   if (!badUrl.ok) assert.equal(badUrl.error.code, "validation_failed");
   assert.equal(calls.length, before);
+});
+
+test("api.testConnection with saved config persists profile/projects and rejects admin/read-only PATs", async () => {
+  // Admin-scoped PAT is rejected and the non-compliant saved token is cleared.
+  const adminHarness = createHarness();
+  await saveConfig(
+    { server_url: "https://atrium.test", token: VALID_PAT, connected: false },
+    adminHarness.storage,
+  );
+  adminHarness.setFetch(
+    mockFetch((url) => {
+      if (url.endsWith("/health/live")) return jsonResponse({ status: "ok", server_time: BASE_TIME });
+      if (url.endsWith("/api/v1/auth/me")) {
+        return jsonResponse(
+          validAuthMe({
+            principal: {
+              ...validAuthMe().principal,
+              scopes: ["capture:write", "ops:admin"],
+            },
+          }),
+        );
+      }
+      return jsonResponse({ items: [] });
+    }).impl,
+  );
+  const admin = await call(adminHarness.router, { type: MSG.apiTestConnection });
+  assert.equal(admin.ok, false);
+  if (!admin.ok) assert.equal(admin.error.code, "admin_token");
+  assert.equal((await loadConfig(adminHarness.storage)).token, "");
+  assert.equal((await loadConfig(adminHarness.storage)).connected, false);
+
+  // Read-only PAT rejected.
+  const roHarness = createHarness();
+  await saveConfig(
+    { server_url: "https://atrium.test", token: VALID_PAT, connected: false },
+    roHarness.storage,
+  );
+  roHarness.setFetch(
+    mockFetch((url) => {
+      if (url.endsWith("/health/live")) return jsonResponse({ status: "ok" });
+      if (url.endsWith("/api/v1/auth/me")) {
+        return jsonResponse(
+          validAuthMe({
+            principal: { ...validAuthMe().principal, read_only: true },
+          }),
+        );
+      }
+      return jsonResponse({ items: [] });
+    }).impl,
+  );
+  const readOnly = await call(roHarness.router, { type: MSG.apiTestConnection });
+  assert.equal(readOnly.ok, false);
+  if (!readOnly.ok) assert.equal(readOnly.error.code, "read_only_token");
+  assert.equal((await loadConfig(roHarness.storage)).token, "");
+
+  // Valid saved PAT promotes config to connected with bounded projects/roles.
+  const harness = createHarness();
+  await saveConfig(
+    { server_url: "https://atrium.test/", token: VALID_PAT, connected: false },
+    harness.storage,
+  );
+  harness.setFetch(
+    mockFetch((url) => {
+      if (url.endsWith("/health/live")) return jsonResponse({ status: "ok", server_time: BASE_TIME });
+      if (url.endsWith("/api/v1/auth/me")) return jsonResponse(validAuthMe());
+      return jsonResponse({ items: [{ id: IDS.project, name: "Atrium", slug: "atrium" }] });
+    }).impl,
+  );
+  const ok = await call(harness.router, { type: MSG.apiTestConnection });
+  assert.equal(ok.ok, true);
+  const stored = await loadConfig(harness.storage);
+  assert.equal(stored.connected, true);
+  assert.equal(stored.project_id, IDS.project);
+  assert.equal(stored.projects[0]!.role, "member");
+  assert.equal(stored.profile?.email, "erik@atrium.test");
+  assert.equal(JSON.stringify(ok).includes(VALID_PAT), false);
 });
 
 test("api.testConnection maps API errors without leaking the PAT", async () => {
@@ -495,7 +599,7 @@ test("api.testConnection maps API errors without leaking the PAT", async () => {
     assert.equal(response.error.code, "invalid_token");
     assert.equal(response.error.status, 401);
     assert.equal(response.error.message.includes(VALID_PAT), false);
-    assert.match(response.error.message, /\[redacted\]/);
+    assert.match(response.error.message, /\[REDACTED\]/);
   }
 });
 
@@ -526,16 +630,29 @@ test("api.submitCapture uploads the draft, removes it on success and records fai
   );
 
   const { impl, calls } = mockFetch(() =>
-    jsonResponse({ capture_id: IDS.capture, round_id: IDS.round }, 201),
+    jsonResponse(
+      {
+        capture: { id: IDS.capture, kind: "screenshot" },
+        round: { id: IDS.round, round_number: 1 },
+        uploaded_parts: [],
+      },
+      201,
+    ),
   );
   harness.setFetch(impl);
   const response = expectOk(
-    await call<{ result: Record<string, unknown>; draft_id: string }>(harness.router, {
+    await call<{
+      result: { capture_id: string; round_id: string | null };
+      draft_id: string;
+      receipt: { capture_id: string; round_id: string | null };
+    }>(harness.router, {
       type: MSG.apiSubmitCapture,
       draftId: draft.draft_id,
     }),
   );
-  assert.deepEqual(response.result, { capture_id: IDS.capture, round_id: IDS.round });
+  assert.equal(response.result.capture_id, IDS.capture);
+  assert.equal(response.result.round_id, IDS.round);
+  assert.equal(response.receipt.capture_id, IDS.capture);
   assert.equal(response.draft_id, draft.draft_id);
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.url, `https://atrium.test/api/v1/projects/${IDS.project}/captures`);
@@ -544,14 +661,21 @@ test("api.submitCapture uploads the draft, removes it on success and records fai
   assert.equal(headers.Authorization, `Bearer ${VALID_PAT}`);
   assert.ok(isUuidV7(headers["Idempotency-Key"]));
   const form = calls[0]!.init.body as FormData;
-  const capture = JSON.parse(form.get("capture") as string);
-  assert.equal(capture.draft_id, draft.draft_id);
-  assert.equal(capture.annotations.length, 1);
-  assert.equal(capture.annotations[0].number, 1);
-  assert.equal("image_data_url" in capture, false);
-  assert.equal(JSON.stringify(capture).includes(VALID_PAT), false);
-  assert.ok(form.get("image") instanceof Blob);
+  const metadata = JSON.parse(form.get("metadata") as string);
+  assert.equal(metadata.schema_version, 1);
+  assert.equal(metadata.kind, "screenshot");
+  assert.equal(metadata.source, "extension");
+  assert.equal(metadata.annotations.length, 1);
+  assert.equal(metadata.annotations[0].number, 1);
+  assert.equal("draft_id" in metadata, false);
+  assert.equal("image_data_url" in metadata, false);
+  assert.equal(JSON.stringify(metadata).includes(VALID_PAT), false);
+  assert.ok(form.get("media") instanceof Blob);
   assert.equal((await loadDraftStore(harness.storage)).drafts.length, 0);
+  assert.equal((await loadQueueStore(harness.storage)).items.length, 0);
+  const receipts = await loadReceiptStore(harness.storage);
+  assert.equal(receipts.receipts.length, 1);
+  assert.equal(receipts.receipts[0]!.capture_id, IDS.capture);
   assert.equal((await harness.sessionStorage.get(ACTIVE_SESSION_KEY))[ACTIVE_SESSION_KEY], undefined);
   assert.deepEqual(harness.calls.tabMessages.at(-1), {
     tabId: 7,
@@ -624,12 +748,480 @@ test("api.submitCapture records a failed draft with a redacted error and enforce
     assert.equal(failed.error.code, "validation_failed");
     assert.equal(failed.error.status, 422);
     assert.equal(failed.error.message.includes(VALID_PAT), false);
-    assert.match(failed.error.message, /\[redacted\]/);
+    assert.match(failed.error.message, /\[REDACTED\]/);
   }
   const store = await loadDraftStore(harness.storage);
   assert.equal(store.drafts.length, 1);
   assert.equal(store.drafts[0]!.upload_state, "failed");
-  assert.match(store.drafts[0]!.last_error ?? "", /\[redacted\]/);
+  assert.match(store.drafts[0]!.last_error ?? "", /\[REDACTED\]/);
   assert.equal((store.drafts[0]!.last_error ?? "").includes(VALID_PAT), false);
   assert.ok((await harness.sessionStorage.get(ACTIVE_SESSION_KEY))[ACTIVE_SESSION_KEY]);
+  const queue = await loadQueueStore(harness.storage);
+  assert.equal(queue.items.length, 1);
+  assert.equal(queue.items[0]!.status, "failed");
+  assert.equal(queue.items[0]!.attempts, 1);
 });
+
+test("offline submit queues with backoff, redacts notes before upload and retries with the same idempotency key", async () => {
+  const harness = createHarness();
+  await saveConfig(
+    {
+      server_url: "https://atrium.test",
+      token: VALID_PAT,
+      connected: true,
+      connected_at: BASE_TIME,
+      project_id: IDS.project,
+      profile: {
+        account_id: IDS.user,
+        display_name: "Erik",
+        email: "erik@atrium.test",
+        scopes: ["capture:write", "task:write"],
+        read_only: false,
+      },
+      projects: [{ id: IDS.project, name: "Atrium", role: "member" }],
+    },
+    harness.storage,
+  );
+  const { draft } = await captureOnce(harness);
+  const annotation = createAnnotationForDraft(
+    draft,
+    { type: "pin", point: { x: 0.5, y: 0.5 } },
+    { color: "#f43f5e" },
+  );
+  expectOk(
+    await call(harness.router, {
+      type: MSG.draftSetAnnotations,
+      draftId: draft.draft_id,
+      annotations: [annotation],
+    }),
+  );
+  expectOk(
+    await call(harness.router, {
+      type: MSG.draftUpdateNote,
+      draftId: draft.draft_id,
+      annotationId: annotation.id,
+      note: `secret ${VALID_PAT} and password=hunter2`,
+    }),
+  );
+
+  // Server unreachable -> queued with retry_wait and no upload failure state on the draft.
+  const offline = await call(harness.router, {
+    type: MSG.apiSubmitCapture,
+    draftId: draft.draft_id,
+  });
+  assert.equal(offline.ok, false);
+  if (!offline.ok) {
+    assert.equal(offline.error.code, "network_error");
+    assert.equal(offline.error.message.includes(VALID_PAT), false);
+  }
+  let queue = await loadQueueStore(harness.storage);
+  assert.equal(queue.items.length, 1);
+  const queued = queue.items[0]!;
+  assert.equal(queued.status, "retry_wait");
+  assert.equal(queued.attempts, 1);
+  assert.equal(isUuidV7(queued.idempotency_key), true);
+  assert.equal(queued.next_retry_at, BASE_DATE.getTime() + 2_000);
+  assert.equal(queued.project_id, IDS.project);
+  assert.equal(queued.account_id, IDS.user);
+  assert.equal(queued.server_origin, "https://atrium.test");
+  assert.equal(queued.last_error?.includes(VALID_PAT), false);
+  const storedDraft = (await loadDraftStore(harness.storage)).drafts[0]!;
+  assert.equal(storedDraft.upload_state, "local");
+  assert.equal(storedDraft.last_error, undefined);
+
+  // Not due yet -> automatic flush skips the item.
+  const notDue = expectOk(
+    await call<{ processed: number; remaining: number }>(harness.router, {
+      type: MSG.apiProcessQueue,
+    }),
+  );
+  assert.equal(notDue.processed, 0);
+  assert.equal(notDue.remaining, 1);
+
+  // After backoff elapses the queue retries and uploads the redacted metadata.
+  harness.setNow(new Date(BASE_DATE.getTime() + 3_000));
+  const { impl, calls } = mockFetch((url, init) => {
+    assert.equal(url, `https://atrium.test/api/v1/projects/${IDS.project}/captures`);
+    assert.equal((init.headers as Record<string, string>)["Idempotency-Key"], queued.idempotency_key);
+    return jsonResponse(
+      { capture: { id: IDS.capture }, round: { id: IDS.round }, uploaded_parts: [] },
+      201,
+    );
+  });
+  harness.setFetch(impl);
+  const flushed = expectOk(
+    await call<{ processed: number; sent: string[]; remaining: number }>(harness.router, {
+      type: MSG.apiProcessQueue,
+    }),
+  );
+  assert.equal(flushed.processed, 1);
+  assert.deepEqual(flushed.sent, [draft.draft_id]);
+  assert.equal(flushed.remaining, 0);
+  assert.equal(calls.length, 1);
+  const form = calls[0]!.init.body as FormData;
+  const metadata = JSON.parse(form.get("metadata") as string);
+  assert.equal(metadata.annotations[0].note.includes(VALID_PAT), false);
+  assert.equal(metadata.annotations[0].note.includes("hunter2"), false);
+  assert.match(metadata.annotations[0].note, /\[REDACTED\]/);
+  assert.equal(calls[0]!.url.includes(VALID_PAT), false);
+  assert.equal(String(form.get("metadata")).includes(VALID_PAT), false);
+  assert.equal((calls[0]!.init.headers as Record<string, string>).Authorization, `Bearer ${VALID_PAT}`);
+  queue = await loadQueueStore(harness.storage);
+  assert.equal(queue.items.length, 0);
+  assert.equal((await loadDraftStore(harness.storage)).drafts.length, 0);
+  const receipts = await loadReceiptStore(harness.storage);
+  assert.equal(receipts.receipts.length, 1);
+  assert.equal(receipts.receipts[0]!.capture_id, IDS.capture);
+});
+
+test("rate-limited failures honor Retry-After and manual retry resets the queue item", async () => {
+  const harness = createHarness();
+  await saveConfig(
+    {
+      server_url: "https://atrium.test",
+      token: VALID_PAT,
+      connected: true,
+      connected_at: BASE_TIME,
+      project_id: IDS.project,
+    },
+    harness.storage,
+  );
+  const { draft } = await captureOnce(harness);
+  harness.setFetch(
+    mockFetch(() =>
+      jsonResponse(
+        {
+          error: {
+            code: "rate_limited",
+            message: "slow down",
+            request_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e99",
+            retryable: true,
+            details: { retry_after_ms: 30_000 },
+          },
+        },
+        429,
+      ),
+    ).impl,
+  );
+  const limited = await call(harness.router, { type: MSG.apiSubmitCapture, draftId: draft.draft_id });
+  assert.equal(limited.ok, false);
+  if (!limited.ok) assert.equal(limited.error.code, "rate_limited");
+  const queue = await loadQueueStore(harness.storage);
+  assert.equal(queue.items[0]!.status, "retry_wait");
+  assert.equal(queue.items[0]!.next_retry_at, BASE_DATE.getTime() + 30_000);
+  const key = queue.items[0]!.idempotency_key;
+
+  // Manual retryAll resets the waiting item immediately and preserves the idempotency key.
+  const retry = mockFetch(() =>
+    jsonResponse({ capture: { id: IDS.capture }, round: { id: IDS.round } }, 201),
+  );
+  harness.setFetch(retry.impl);
+  const processed = expectOk(
+    await call<{ processed: number; sent: string[] }>(harness.router, {
+      type: MSG.apiProcessQueue,
+      retryAll: true,
+    }),
+  );
+  assert.deepEqual(processed.sent, [draft.draft_id]);
+  assert.equal(
+    (retry.calls[0]!.init.headers as Record<string, string>)["Idempotency-Key"],
+    key,
+  );
+});
+
+test("queue items bound to another server/account are never uploaded into the current connection", async () => {
+  const harness = createHarness();
+  await saveConfig(
+    {
+      server_url: "https://atrium.test",
+      token: VALID_PAT,
+      connected: true,
+      connected_at: BASE_TIME,
+      project_id: IDS.project,
+      profile: {
+        account_id: IDS.user,
+        display_name: "Erik",
+        email: "erik@atrium.test",
+        scopes: ["capture:write"],
+        read_only: false,
+      },
+      projects: [{ id: IDS.project, name: "Atrium", role: "member" }],
+    },
+    harness.storage,
+  );
+  const { draft } = await captureOnce(harness);
+  harness.setFetch(async () => {
+    throw new TypeError("offline");
+  });
+  await call(harness.router, { type: MSG.apiSubmitCapture, draftId: draft.draft_id });
+  const raw = await harness.storage.get(QUEUE_STORAGE_KEY);
+  await harness.storage.set({
+    [QUEUE_STORAGE_KEY]: {
+      schema_version: 1,
+      items: [
+        {
+          ...(raw[QUEUE_STORAGE_KEY] as { items: Array<Record<string, unknown>> }).items[0],
+          server_origin: "https://other.atrium.test",
+          account_id: OTHER_PAT,
+        },
+      ],
+    },
+  });
+  const { impl, calls } = mockFetch(() => jsonResponse({}));
+  harness.setFetch(impl);
+  const result = expectOk(
+    await call<{ processed: number; sent: string[]; remaining: number }>(harness.router, {
+      type: MSG.apiProcessQueue,
+      retryAll: true,
+    }),
+  );
+  assert.equal(result.processed, 0);
+  assert.equal(result.sent.length, 0);
+  assert.equal(result.remaining, 1);
+  assert.equal(calls.length, 0);
+  assert.equal((await loadDraftStore(harness.storage)).drafts.length, 1);
+});
+
+test("draft list, active selection, destination updates, clear all and offline export/import", async () => {
+  const harness = createHarness();
+  await saveConfig(
+    {
+      server_url: "https://atrium.test",
+      token: VALID_PAT,
+      connected: true,
+      connected_at: BASE_TIME,
+      project_id: IDS.project,
+      projects: [{ id: IDS.project, name: "Atrium", role: "member" }],
+    },
+    harness.storage,
+  );
+  const first = (await captureOnce(harness)).draft;
+  harness.setNow(new Date(BASE_DATE.getTime() + 1_000));
+  const second = (await captureOnce(harness)).draft;
+  assert.notEqual(first.draft_id, second.draft_id);
+
+  const selected = expectOk(
+    await call<{ store: { active_draft_id: string } }>(harness.router, {
+      type: MSG.draftSetActive,
+      draftId: first.draft_id,
+    }),
+  );
+  assert.equal(selected.store.active_draft_id, first.draft_id);
+
+  const badProject = await call(harness.router, {
+    type: MSG.draftSetDestination,
+    draftId: first.draft_id,
+    projectId: IDS.task,
+  });
+  assert.equal(badProject.ok, false);
+  if (!badProject.ok) assert.equal(badProject.error.code, "validation_failed");
+  const badTask = await call(harness.router, {
+    type: MSG.draftSetDestination,
+    draftId: first.draft_id,
+    taskId: "nope",
+  });
+  assert.equal(badTask.ok, false);
+  if (!badTask.ok) assert.equal(badTask.error.code, "validation_failed");
+  const destined = expectOk(
+    await call<{ draft: CaptureDraft }>(harness.router, {
+      type: MSG.draftSetDestination,
+      draftId: first.draft_id,
+      projectId: IDS.project,
+      taskId: IDS.task,
+    }),
+  );
+  assert.equal(destined.draft.task_id, IDS.task);
+  assert.equal(destined.draft.project_id, IDS.project);
+
+  const annotation = createAnnotationForDraft(
+    first,
+    { type: "pin", point: { x: 0.5, y: 0.5 } },
+    { color: "#f43f5e" },
+  );
+  expectOk(
+    await call(harness.router, {
+      type: MSG.draftSetAnnotations,
+      draftId: first.draft_id,
+      annotations: [annotation],
+    }),
+  );
+  expectOk(
+    await call(harness.router, {
+      type: MSG.draftUpdateNote,
+      draftId: first.draft_id,
+      annotationId: annotation.id,
+      note: `contains ${VALID_PAT} and Bearer abcdef123456`,
+    }),
+  );
+  expectOk(
+    await call(harness.router, {
+      type: MSG.draftSetSummary,
+      draftId: first.draft_id,
+      summary: "Summary with password=hunter2",
+    }),
+  );
+
+  const exported = expectOk(
+    await call<{ filename: string; json: string; count: number }>(harness.router, {
+      type: MSG.draftExportBundle,
+    }),
+  );
+  assert.equal(exported.count, 2);
+  assert.match(exported.filename, /^atrium-capture-offline-\d{8}T\d{6}Z\.json$/);
+  assert.equal(exported.json.includes(VALID_PAT), false);
+  assert.equal(exported.json.includes("hunter2"), false);
+  assert.equal(exported.json.includes("abcdef123456"), false);
+  assert.equal(exported.json.includes('"token"'), false);
+  assert.equal(exported.json.includes('"token":'), false);
+  assert.equal(exported.json.includes('"server_url"'), false);
+  assert.equal(exported.json.includes('"password":'), false);
+  assert.equal(exported.json.includes("password=[REDACTED]"), true);
+  const bundle = parseOfflineBundle(exported.json);
+  assert.equal(bundle.kind, "atrium.capture.offline_bundle");
+  assert.equal(bundle.drafts.length, 2);
+  assert.deepEqual(Object.keys(bundle.files).sort(), ["AI-PROMPT.md", "annotations.json", "review.md"]);
+  assert.ok(bundle.files["review.md"].includes("# Atrium Capture review"));
+  assert.ok(bundle.files["AI-PROMPT.md"].includes("<<<ATRIUM_VISUAL_EVIDENCE"));
+  assert.equal(bundle.files["review.md"].includes(VALID_PAT), false);
+  const annotationsFile = JSON.parse(bundle.files["annotations.json"]);
+  assert.equal(annotationsFile.schema_version, 1);
+  assert.equal(annotationsFile.captures.length, 2);
+  assert.equal(bundle.drafts.some((draft) => draft.draft_id === first.draft_id), true);
+
+  const fresh = createHarness();
+  const imported = expectOk(
+    await call<{ store: { drafts: CaptureDraft[] }; imported_count: number }>(fresh.router, {
+      type: MSG.draftImportBundle,
+      json: exported.json,
+    }),
+  );
+  assert.equal(imported.imported_count, 2);
+  assert.equal(imported.store.drafts.length, 2);
+  const importedFirst = imported.store.drafts.find((draft) => draft.draft_id === first.draft_id)!;
+  assert.equal(importedFirst.annotations[0]!.note?.includes("[REDACTED]"), true);
+  assert.equal(importedFirst.annotations[0]!.note?.includes(VALID_PAT), false);
+  assert.equal(importedFirst.upload_state, "local");
+  assert.equal((await loadConfig(fresh.storage)).token, "");
+  const badImport = await call(fresh.router, { type: MSG.draftImportBundle, json: '{"token":"x"}' });
+  assert.equal(badImport.ok, false);
+  if (!badImport.ok) assert.equal(badImport.error.code, "invalid_bundle");
+
+  const cleared = expectOk(
+    await call<{ store: { drafts: CaptureDraft[]; active_draft_id: string | null } }>(harness.router, {
+      type: MSG.draftClearAll,
+    }),
+  );
+  assert.equal(cleared.store.drafts.length, 0);
+  assert.equal(cleared.store.active_draft_id, null);
+});
+
+test("task intake messages call P5-02/P5-07 endpoints and map 404 task lists to typed tasks_unavailable", async () => {
+  const harness = createHarness();
+  await saveConfig(
+    {
+      server_url: "https://atrium.test",
+      token: VALID_PAT,
+      connected: true,
+      connected_at: BASE_TIME,
+      project_id: IDS.project,
+      profile: {
+        account_id: IDS.user,
+        display_name: "Erik",
+        email: "erik@atrium.test",
+        scopes: ["capture:write", "task:write"],
+        read_only: false,
+      },
+      projects: [{ id: IDS.project, name: "Atrium", role: "member" }],
+    },
+    harness.storage,
+  );
+  const { draft } = await captureOnce(harness);
+  const { impl, calls } = mockFetch((url) => {
+    if (url.endsWith(`/api/v1/projects/${IDS.project}/captures`)) {
+      return jsonResponse(
+        { capture: { id: IDS.capture }, round: { id: IDS.round }, uploaded_parts: [] },
+        201,
+      );
+    }
+    if (url.endsWith(`/api/v1/captures/${IDS.capture}/task`)) {
+      return jsonResponse({
+        task: { id: IDS.task, title: "Fix overlap" },
+        round: { id: IDS.round },
+        link: { kind: "created_task" },
+      });
+    }
+    if (url.endsWith(`/api/v1/captures/${IDS.capture}/attach`)) {
+      return jsonResponse({ round: { id: IDS.round } });
+    }
+    return jsonResponse({ error: { code: "not_found", message: "missing" } }, 404);
+  });
+  harness.setFetch(impl);
+
+  const unavailable = await call(harness.router, { type: MSG.apiListTasks });
+  assert.equal(unavailable.ok, false);
+  if (!unavailable.ok) {
+    assert.equal(unavailable.error.code, "tasks_unavailable");
+    assert.equal(unavailable.error.status, 404);
+  }
+
+  const uploaded = expectOk(
+    await call<{ result: { capture_id: string } }>(harness.router, {
+      type: MSG.apiSubmitCapture,
+      draftId: draft.draft_id,
+      taskId: null,
+    }),
+  );
+  assert.equal(uploaded.result.capture_id, IDS.capture);
+  const created = expectOk(
+    await call<{ result: { task_id: string; task_title: string } }>(harness.router, {
+      type: MSG.apiCreateTaskFromCapture,
+      captureId: IDS.capture,
+      title: "Fix overlap",
+      description: `See ${VALID_PAT}`,
+    }),
+  );
+  assert.equal(created.result.task_id, IDS.task);
+  const createCall = calls.find((entry) => entry.url.endsWith(`/captures/${IDS.capture}/task`))!;
+  assert.equal((createCall.init.headers as Record<string, string>).Authorization, `Bearer ${VALID_PAT}`);
+  assert.equal((createCall.init.body as string).includes(VALID_PAT), false);
+  assert.match(createCall.init.body as string, /\[REDACTED\]/);
+  const receipts = await loadReceiptStore(harness.storage);
+  assert.equal(receipts.receipts[0]!.task_id, IDS.task);
+  assert.equal(receipts.receipts[0]!.task_title, "Fix overlap");
+
+  const attached = await call(harness.router, {
+    type: MSG.apiAttachCapture,
+    captureId: IDS.capture,
+    taskId: IDS.task,
+    taskTitle: "Fix overlap",
+  });
+  assert.equal(attached.ok, true);
+
+  harness.setFetch(
+    mockFetch(() =>
+      jsonResponse({ items: [{ id: IDS.task, title: "Fix overlap", status: "backlog" }] }),
+    ).impl,
+  );
+  const listed = expectOk(
+    await call<{ tasks: Array<{ id: string; title: string }> }>(harness.router, {
+      type: MSG.apiListTasks,
+    }),
+  );
+  assert.deepEqual(listed.tasks, [{ id: IDS.task, title: "Fix overlap", status: "backlog" }]);
+
+  const badCapture = await call(harness.router, {
+    type: MSG.apiCreateTaskFromCapture,
+    captureId: "nope",
+    title: "x",
+  });
+  assert.equal(badCapture.ok, false);
+  if (!badCapture.ok) assert.equal(badCapture.error.code, "validation_failed");
+  const emptyTitle = await call(harness.router, {
+    type: MSG.apiCreateTaskFromCapture,
+    captureId: IDS.capture,
+    title: "   ",
+  });
+  assert.equal(emptyTitle.ok, false);
+  if (!emptyTitle.ok) assert.equal(emptyTitle.error.code, "validation_failed");
+});
+

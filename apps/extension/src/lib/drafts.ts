@@ -157,3 +157,10 @@ export async function setActiveDraft(
     storage,
   );
 }
+
+/** Remove every local draft (used by Settings "clear local drafts" after confirmation). */
+export async function clearAllDrafts(
+  storage: StorageAreaLike = defaultLocalStorage(),
+): Promise<DraftStore> {
+  return persistDraftStore(emptyDraftStore(), storage);
+}

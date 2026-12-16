@@ -1,25 +1,55 @@
-//! System tray placeholder for Atrium Desktop.
+//! System tray for Atrium Desktop.
 //!
-//! Menu: Open Hub, Capture, Check for updates (P6-07 wiring), Quit Atrium.
-//! Left-click toggles/focuses the Hub window. Dynamic Studio/Capture/Brief
-//! window creation is a P6-01 integration follow-up (see apps/desktop/README.md).
+//! Menu: Needs attention badge, Open Hub/Design/Capture/Brief, Check for updates, Quit Atrium.
+//! Left-click toggles/focuses the Hub window. Closing any window hides it to the tray unless the
+//! explicit exit flag is set (`BackendState::request_exit`), which Quit and updater relaunches
+//! use. Window creation is delegated to `windows::ensure_window` with remembered bounds and the
+//! native theme applied before show.
 
-use tauri::{
-    menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    App, AppHandle, Manager,
-};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{App, AppHandle, Manager, Wry};
 
-/// Registers the Atrium tray icon and its placeholder menu.
+use crate::notifications::{tray_attention_label, tray_tooltip, TrayBadge};
+use crate::windows::WindowLabel;
+
+/// Managed tray menu handles updated by P6-02 badge updates.
+pub struct TrayHandles {
+    /// "Needs attention (N)" menu item.
+    pub attention: MenuItem<Wry>,
+}
+
+/// Registers the Atrium tray icon and its menu.
 pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
+    let attention = MenuItem::with_id(
+        app,
+        "needs-attention",
+        tray_attention_label(0),
+        true,
+        None::<&str>,
+    )?;
     let open_hub = MenuItem::with_id(app, "open-hub", "Open Hub", true, None::<&str>)?;
-    let open_capture = MenuItem::with_id(app, "open-capture", "Capture", true, None::<&str>)?;
+    let open_design = MenuItem::with_id(app, "open-studio", "Open Design", true, None::<&str>)?;
+    let open_capture = MenuItem::with_id(app, "open-capture", "Open Capture", true, None::<&str>)?;
+    let open_brief = MenuItem::with_id(app, "open-brief", "Open Brief", true, None::<&str>)?;
     let check_updates =
         MenuItem::with_id(app, "check-updates", "Check for updates", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Atrium", true, None::<&str>)?;
+    let separator_a = PredefinedMenuItem::separator(app)?;
+    let separator_b = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(
         app,
-        &[&open_hub, &open_capture, &check_updates, &quit],
+        &[
+            &attention,
+            &separator_a,
+            &open_hub,
+            &open_design,
+            &open_capture,
+            &open_brief,
+            &separator_b,
+            &check_updates,
+            &quit,
+        ],
     )?;
 
     let mut builder = TrayIconBuilder::with_id("atrium-tray")
@@ -27,13 +57,22 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "open-hub" => focus_window(app, "hub"),
-            "open-capture" => focus_window(app, "capture"),
+            "needs-attention" | "open-hub" => open_window(app, WindowLabel::Hub),
+            "open-studio" => open_window(app, WindowLabel::Studio),
+            "open-capture" => open_window(app, WindowLabel::Capture),
+            "open-brief" => open_window(app, WindowLabel::Brief),
             "check-updates" => {
-                // Updater channels/signing are planned in P6-07; focus Hub until then.
-                focus_window(app, "hub");
+                open_window(app, WindowLabel::Hub);
+                // P6-07 wires the updater plugin/channel endpoint; this event asks the Hub
+                // window to show the update check status surface.
+                let _ = tauri::Emitter::emit(app, "atrium://check-updates", ());
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                if let Some(state) = app.try_state::<crate::BackendState>() {
+                    state.request_exit();
+                }
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -51,14 +90,12 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
         builder = builder.icon(icon);
     }
     builder.build(app)?;
+    app.manage(TrayHandles { attention });
     Ok(())
 }
 
-fn focus_window(app: &AppHandle, label: &str) {
-    if let Some(window) = app.get_webview_window(label) {
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+fn open_window(app: &AppHandle, label: WindowLabel) {
+    crate::open_window(app, label);
 }
 
 fn focus_or_toggle_hub(app: &AppHandle) {
@@ -68,8 +105,42 @@ fn focus_or_toggle_hub(app: &AppHandle) {
         if visible && focused {
             let _ = window.hide();
         } else {
+            let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
         }
+    } else {
+        crate::open_window(app, WindowLabel::Hub);
+    }
+}
+
+/// Updates the tray tooltip and needs-attention menu label from shared snapshot counts.
+pub fn update_tray_badge(app: &AppHandle, badge: TrayBadge) {
+    if let Some(tray) = app.tray_by_id("atrium-tray") {
+        let _ = tray.set_tooltip(Some(tray_tooltip(badge)));
+    }
+    if let Some(handles) = app.try_state::<TrayHandles>() {
+        let _ = handles.attention.set_text(tray_attention_label(badge.needs_attention));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_tooltip_and_attention_label_reflect_counts() {
+        let zero = TrayBadge {
+            unread: 0,
+            needs_attention: 0,
+        };
+        assert_eq!(tray_tooltip(zero), "Atrium");
+        assert_eq!(tray_attention_label(0), "Needs attention (0)");
+        let active = TrayBadge {
+            unread: 5,
+            needs_attention: 2,
+        };
+        assert_eq!(tray_tooltip(active), "Atrium — 5 unread · 2 needing attention");
+        assert_eq!(tray_attention_label(2), "Needs attention (2)");
     }
 }

@@ -10,6 +10,7 @@ import {
   assertValidDraft,
   clampPoint,
   dragRect,
+  isUuidV7,
   newUuidV7,
   nextPinNumber,
   validateAnnotation,
@@ -21,6 +22,8 @@ import {
   type ValidationIssue,
   type Viewport,
 } from "@atrium/annotations";
+import type { CaptureUploadMetadata } from "./api.ts";
+import { redactDraftForUpload } from "./redaction.ts";
 
 /** Default stroke_width fraction of min(media.width, media.height) (~3px on a 900px-tall page). */
 export const DEFAULT_STROKE_WIDTH = 0.003;
@@ -264,34 +267,81 @@ export function removeAnnotationFromDraft(
   });
 }
 
-/**
- * Provisional capture submission payload for the P5-02 visual API (multipart fields: `capture`
- * JSON + `image` PNG blob). Final route/schema is owned by P5-02; keep this in sync with
- * `schemas/openapi.json` once published. The local `image_data_url` is never included here.
- */
-export interface CaptureSubmission {
-  draft_id: string;
-  kind: "screenshot";
-  source: "extension";
-  url: string;
-  page_title: string;
-  viewport: Viewport;
-  media: DraftMedia;
-  annotations: Annotation[];
-  summary: string;
+/** Clear all annotations atomically (overlay clear button uses undo history client-side). */
+export function clearDraftAnnotations(
+  draft: CaptureDraft,
+  now?: Date | string,
+): CaptureDraft {
+  return replaceDraftAnnotations(draft, [], now);
 }
 
-export function draftToSubmissionPayload(draft: CaptureDraft): CaptureSubmission {
+/** Update the optional project/task destination persisted on a draft. */
+export function setDraftDestination(
+  draft: CaptureDraft,
+  destination: { project_id?: string | null; task_id?: string | null },
+  now?: Date | string,
+): CaptureDraft {
   const validDraft = assertValidDraft(draft);
-  return {
-    draft_id: validDraft.draft_id,
-    kind: validDraft.kind,
-    source: validDraft.source,
-    url: validDraft.url,
-    page_title: validDraft.page_title,
+  const next: CaptureDraft = { ...validDraft, updated_at: nowInfo(now).iso };
+  if (destination.project_id !== undefined) {
+    if (destination.project_id !== null && !isUuidV7(destination.project_id)) {
+      throw invalidIssue("/project_id", "invalid_format", "project_id must be a UUIDv7 or null.");
+    }
+    next.project_id = destination.project_id;
+  }
+  if (destination.task_id !== undefined) {
+    if (destination.task_id !== null && !isUuidV7(destination.task_id)) {
+      throw invalidIssue("/task_id", "invalid_format", "task_id must be a UUIDv7 or null.");
+    }
+    next.task_id = destination.task_id;
+  }
+  return assertValidDraft(next);
+}
+
+export interface UploadMetadataOptions {
+  /** Overrides the draft task link (must be UUIDv7 or null). */
+  task_id?: string | null;
+  /** Defaults to "intake" via server default when omitted. */
+  round_kind?: "intake" | "revision";
+  source_client?: string;
+}
+
+/**
+ * Build the strict P5-02 `CaptureUploadMetadata` multipart `metadata` JSON part for a screenshot
+ * draft. Text fields and notes are deterministic-redacted before upload (core P5-08/P5-03 gate).
+ * Local-only fields (`draft_id`, `image_data_url`, `upload_state`, `project_id`, timestamps) and
+ * server-generated media artifact metadata are never included.
+ */
+export function draftToUploadMetadata(
+  draft: CaptureDraft,
+  options: UploadMetadataOptions = {},
+): CaptureUploadMetadata {
+  const validDraft = assertValidDraft(redactDraftForUpload(draft));
+  const taskId = options.task_id !== undefined ? options.task_id : validDraft.task_id;
+  if (taskId !== null && taskId !== undefined && !isUuidV7(taskId)) {
+    throw invalidIssue("/task_id", "invalid_format", "task_id must be a UUIDv7 or null.");
+  }
+  const metadata: CaptureUploadMetadata = {
+    schema_version: 1,
+    kind: "screenshot",
+    source: "extension",
     viewport: { ...validDraft.viewport },
-    media: { ...validDraft.media },
+    media: { width: validDraft.media.width, height: validDraft.media.height },
     annotations: validDraft.annotations,
-    summary: validDraft.summary,
   };
+  if (validDraft.url !== "") metadata.url = validDraft.url;
+  if (validDraft.page_title !== "") metadata.page_title = validDraft.page_title;
+  if (validDraft.summary !== "") metadata.summary = validDraft.summary;
+  if (taskId) metadata.task_id = taskId;
+  if (options.round_kind) metadata.round_kind = options.round_kind;
+  metadata.source_client = options.source_client ?? "extension";
+  return metadata;
+}
+
+/** Backwards-compatible alias; returns the P5-02 metadata shape (never local-only fields). */
+export function draftToSubmissionPayload(
+  draft: CaptureDraft,
+  options: UploadMetadataOptions = {},
+): CaptureUploadMetadata {
+  return draftToUploadMetadata(draft, options);
 }

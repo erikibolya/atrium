@@ -58,8 +58,17 @@ test("source manifest is MV3 Atrium Capture with minimal least-privilege permiss
     assert.equal(manifest.icons[size], `icons/${size}.png`);
     assert.equal(manifest.action.default_icon[size], `icons/${size}.png`);
   }
-  assert.match(manifest.content_security_policy.extension_pages, /script-src 'self'/);
-  assert.equal(/unsafe-inline|unsafe-eval/.test(manifest.content_security_policy.extension_pages), false);
+  const csp = manifest.content_security_policy.extension_pages;
+  assert.match(csp, /script-src 'self'/);
+  assert.match(csp, /object-src 'self'/);
+  assert.match(csp, /base-uri 'none'/);
+  assert.match(csp, /frame-src 'self'/);
+  assert.equal(/unsafe-inline|unsafe-eval|unsafe-hashes|wasm-unsafe-eval/.test(csp), false);
+  assert.equal(/https?:\/\//.test(csp), false);
+  // Recording/video/debugger permissions stay deferred to P5-04 with privacy review.
+  for (const deferred of ["tabCapture", "offscreen", "debugger"]) {
+    assert.equal(manifest.permissions.includes(deferred), false);
+  }
 });
 
 test("build stamps package version into dist manifest and ships every referenced file", () => {
@@ -132,6 +141,18 @@ test("dist includes bundled entries, theme tokens, icons and no source maps in p
   const backgroundBundle = readFileSync(path.join(distDir, "background.js"), "utf8");
   assert.ok(backgroundBundle.includes("openPanelOnActionClick"));
   assert.ok(backgroundBundle.includes("/api/v1/projects"));
+  assert.ok(backgroundBundle.includes("/api/v1/auth/me"));
+  assert.ok(backgroundBundle.includes("metadata"));
+  // No framework runtime in injected pages / extension bundles.
+  for (const frameworkMarker of ["react.production", "ReactDOM", "__REACT_DEVTOOLS", "vue.runtime"]) {
+    assert.equal(backgroundBundle.includes(frameworkMarker), false);
+    assert.equal(hostBundle.includes(frameworkMarker), false);
+  }
+  for (const htmlFile of ["sidepanel.html", "overlay.html"]) {
+    const html = readFileSync(path.join(distDir, htmlFile), "utf8");
+    assert.equal(/\beval\s*\(/.test(html), false);
+    assert.equal(/<script[^>]+src=["']https?:/i.test(html), false);
+  }
 });
 
 function walkFiles(dir: string): string[] {

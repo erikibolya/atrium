@@ -125,7 +125,13 @@ function validateManifest(m) {
   if (typeof csp !== "string" || !csp.includes("script-src 'self'")) {
     fail("extension_pages CSP must restrict script-src to 'self'");
   }
-  if (/unsafe-inline|unsafe-eval/.test(csp)) fail("extension_pages CSP must not allow unsafe-*");
+  if (/unsafe-inline|unsafe-eval|unsafe-hashes|\bwasm-unsafe-eval\b/.test(csp)) {
+    fail("extension_pages CSP must not allow unsafe-*");
+  }
+  if (!csp.includes("object-src 'self'") || !csp.includes("base-uri 'none'") || !csp.includes("frame-src 'self'")) {
+    fail("extension_pages CSP must declare object-src 'self', base-uri 'none' and frame-src 'self'");
+  }
+  if (/https?:\/\//i.test(csp)) fail("extension_pages CSP must not allow remote code origins");
   if (m.background?.service_worker !== "background.js" || m.background?.type !== "module") {
     fail("background service worker must be background.js (module)");
   }

@@ -35,6 +35,14 @@ body {
   cursor: crosshair;
 }
 
+.overlay-canvas.is-pan {
+  cursor: grab;
+}
+
+.overlay-canvas.is-pan:active {
+  cursor: grabbing;
+}
+
 .overlay-rail {
   position: fixed;
   left: var(--atrium-space-3);

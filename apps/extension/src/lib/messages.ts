@@ -18,9 +18,19 @@ export const MSG = {
   draftSetAnnotations: "atrium.draft.setAnnotations",
   draftUpdateNote: "atrium.draft.updateNote",
   draftSetSummary: "atrium.draft.setSummary",
+  draftSetActive: "atrium.draft.setActive",
+  draftSetDestination: "atrium.draft.setDestination",
+  draftClearAll: "atrium.draft.clearAll",
+  draftExportBundle: "atrium.draft.exportBundle",
+  draftImportBundle: "atrium.draft.importBundle",
+  receiptList: "atrium.receipt.list",
   /** API operations executed in the background service worker (Bearer never in pages) */
   apiTestConnection: "atrium.api.testConnection",
   apiSubmitCapture: "atrium.api.submitCapture",
+  apiProcessQueue: "atrium.api.processQueue",
+  apiListTasks: "atrium.api.listTasks",
+  apiCreateTaskFromCapture: "atrium.api.createTaskFromCapture",
+  apiAttachCapture: "atrium.api.attachCapture",
 } as const;
 
 export interface RuntimeMessage {

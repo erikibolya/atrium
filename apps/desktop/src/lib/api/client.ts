@@ -1,0 +1,334 @@
+/**
+ * Typed Atrium REST client over the Rust proxy transport.
+ *
+ * The client never receives or stores tokens: every request goes through
+ * `NativeBridge.apiRequest` (auth transport decision P6-01). Non-2xx responses become typed
+ * `AtriumApiError`s parsed from the contract error envelope. Tokens are never put in URLs.
+ */
+
+import type {
+  NativeBridge,
+  ProxyRequest,
+  ApiResponse,
+} from "../runtime/types";
+import {
+  AtriumApiError,
+  parseErrorEnvelope,
+  toApiErrorPayload,
+  toAtriumApiError,
+} from "./errors";
+import type {
+  NeedsAttentionResponse,
+  NotificationsPageResponse,
+  NotificationsSnapshot,
+} from "../notifications/types";
+import {
+  EMPTY_NOTIFICATIONS_SNAPSHOT,
+  normalizeNotificationsSnapshot,
+  normalizeNotification,
+} from "../notifications/types";
+
+export type QueryValue = string | number | boolean | null | undefined;
+
+/** Builds a validated query string (no credentials should ever be passed here). */
+export function buildQuery(params: Record<string, QueryValue | QueryValue[]>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null) continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item === undefined || item === null) continue;
+        search.append(key, String(item));
+      }
+    } else {
+      search.append(key, String(value));
+    }
+  }
+  const query = search.toString();
+  return query ? `?${query}` : "";
+}
+
+export interface ApiTransport {
+  request(profileId: string | undefined, request: ProxyRequest): Promise<ApiResponse>;
+}
+
+/** Wraps the native bridge as an API transport with typed errors. */
+export function createBridgeTransport(
+  native: Pick<NativeBridge, "apiRequest">,
+): ApiTransport {
+  return {
+    async request(profileId, request) {
+      try {
+        return await native.apiRequest(profileId, request);
+      } catch (error) {
+        throw toAtriumApiError(error);
+      }
+    },
+  };
+}
+
+export interface ApiResult<T> {
+  data: T;
+  status: number;
+  streamSeq: number | null;
+  etag: string | null;
+  requestId: string | null;
+}
+
+export interface ProjectView {
+  id: string;
+  name: string;
+  slug?: string;
+  status?: string;
+  role?: string | null;
+  archived_at?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ProjectListResponse {
+  items: ProjectView[];
+  next_cursor?: string | null;
+  has_more?: boolean;
+}
+
+export interface BoardSnapshot {
+  project_id?: string;
+  revision?: number;
+  as_of_seq?: number;
+  [key: string]: unknown;
+}
+
+export interface NotificationWireResponse {
+  items?: unknown;
+  unread_count?: unknown;
+  next_cursor?: unknown;
+  has_more?: unknown;
+}
+
+export class AtriumApiClient {
+  private readonly transport: ApiTransport;
+  private readonly profileId: () => string | undefined;
+
+  constructor(transport: ApiTransport, profileId: () => string | undefined = () => undefined) {
+    this.transport = transport;
+    this.profileId = profileId;
+  }
+
+  /** Raw proxy request returning a typed error for non-2xx responses. */
+  async request<T = unknown>(
+    method: string,
+    path: string,
+    options: { body?: unknown; expectEmpty?: boolean } = {},
+  ): Promise<ApiResult<T>> {
+    let response: ApiResponse;
+    try {
+      response = await this.transport.request(this.profileId(), {
+        method,
+        path,
+        ...(options.body === undefined ? {} : { body: options.body }),
+      });
+    } catch (error) {
+      throw toAtriumApiError(error);
+    }
+    if (response.status < 200 || response.status >= 300) {
+      throw new AtriumApiError(
+        parseErrorEnvelope(response.body, response.status, response.request_id),
+      );
+    }
+    let data: T;
+    if (response.status === 204 || response.body.trim() === "") {
+      data = undefined as T;
+    } else {
+      try {
+        data = JSON.parse(response.body) as T;
+      } catch {
+        if (options.expectEmpty) {
+          data = undefined as T;
+        } else {
+          throw new AtriumApiError({
+            code: "invalid_server_response",
+            message: "The server returned an unexpected response.",
+            status: response.status,
+            retryable: false,
+            request_id: response.request_id ?? null,
+          });
+        }
+      }
+    }
+    return {
+      data,
+      status: response.status,
+      streamSeq: typeof response.stream_seq === "number" ? response.stream_seq : null,
+      etag: response.etag ?? null,
+      requestId: response.request_id ?? null,
+    };
+  }
+
+  /** Raw request returning response headers + unparsed body (snapshot recovery). */
+  async raw(
+    method: string,
+    path: string,
+    body?: unknown,
+  ): Promise<ApiResponse> {
+    let response: ApiResponse;
+    try {
+      response = await this.transport.request(this.profileId(), {
+        method,
+        path,
+        ...(body === undefined ? {} : { body }),
+      });
+    } catch (error) {
+      throw toAtriumApiError(error);
+    }
+    if (response.status < 200 || response.status >= 300) {
+      throw new AtriumApiError(
+        parseErrorEnvelope(response.body, response.status, response.request_id),
+      );
+    }
+    return response;
+  }
+
+  health(): Promise<ApiResult<{ status: string }>> {
+    return this.request("GET", "/health/live");
+  }
+
+  listProjects(params: { limit?: number; cursor?: string } = {}): Promise<ApiResult<ProjectListResponse>> {
+    const query = buildQuery({ limit: params.limit, cursor: params.cursor });
+    return this.request<ProjectListResponse>("GET", `/api/v1/projects${query}`);
+  }
+
+  getProject(projectId: string): Promise<ApiResult<ProjectView>> {
+    return this.request("GET", `/api/v1/projects/${encodeURIComponent(projectId)}`);
+  }
+
+  getBoard(projectId: string): Promise<ApiResult<BoardSnapshot>> {
+    const result = this.request<BoardSnapshot>(
+      "GET",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/board`,
+    );
+    return result;
+  }
+
+  listProjectsSnapshot(): Promise<{ items: ProjectView[]; streamSeq: number | null }> {
+    return this.listProjects().then((result) => ({
+      items: Array.isArray(result.data?.items) ? result.data.items : [],
+      streamSeq: result.streamSeq,
+    }));
+  }
+
+  getTask(taskId: string): Promise<ApiResult<unknown>> {
+    return this.request("GET", `/api/v1/tasks/${encodeURIComponent(taskId)}`);
+  }
+
+  listTaskChildren(taskId: string): Promise<ApiResult<unknown>> {
+    return this.request("GET", `/api/v1/tasks/${encodeURIComponent(taskId)}/children`);
+  }
+
+  listTaskRuns(taskId: string): Promise<ApiResult<unknown>> {
+    return this.request("GET", `/api/v1/tasks/${encodeURIComponent(taskId)}/runs`);
+  }
+
+  updateTask(taskId: string, patch: Record<string, unknown>): Promise<ApiResult<unknown>> {
+    return this.request("PATCH", `/api/v1/tasks/${encodeURIComponent(taskId)}`, { body: patch });
+  }
+
+  queueTask(taskId: string, body: Record<string, unknown> = {}): Promise<ApiResult<unknown>> {
+    return this.request("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/queue`, { body });
+  }
+
+  cancelTask(taskId: string, body: Record<string, unknown> = {}): Promise<ApiResult<unknown>> {
+    return this.request("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { body });
+  }
+
+  getRun(runId: string): Promise<ApiResult<unknown>> {
+    return this.request("GET", `/api/v1/runs/${encodeURIComponent(runId)}`);
+  }
+
+  getRunEvidence(runId: string): Promise<ApiResult<unknown>> {
+    return this.request("GET", `/api/v1/runs/${encodeURIComponent(runId)}/evidence`);
+  }
+
+  listRunEvents(runId: string, params: { limit?: number; cursor?: string } = {}): Promise<ApiResult<unknown>> {
+    const query = buildQuery({ limit: params.limit, cursor: params.cursor });
+    return this.request("GET", `/api/v1/runs/${encodeURIComponent(runId)}/events${query}`);
+  }
+
+  cancelRun(runId: string, body: Record<string, unknown> = {}): Promise<ApiResult<unknown>> {
+    return this.request("POST", `/api/v1/runs/${encodeURIComponent(runId)}/cancel`, { body });
+  }
+
+  submitReview(runId: string, body: Record<string, unknown>): Promise<ApiResult<unknown>> {
+    return this.request("POST", `/api/v1/runs/${encodeURIComponent(runId)}/review`, { body });
+  }
+
+  /** Provisional P5-07 notifications endpoints (adapter normalizes tolerant shapes). */
+  async listNotificationsSnapshot(projectId?: string): Promise<{
+    snapshot: NotificationsSnapshot;
+    streamSeq: number | null;
+  }> {
+    const query = buildQuery({ project_id: projectId });
+    let notifications: ApiResult<NotificationWireResponse>;
+    try {
+      notifications = await this.request<NotificationWireResponse>(
+        "GET",
+        `/api/v1/notifications${query}`,
+      );
+    } catch (error) {
+      if (error instanceof AtriumApiError && error.status === 404) {
+        return {
+          snapshot: { ...EMPTY_NOTIFICATIONS_SNAPSHOT },
+          streamSeq: null,
+        };
+      }
+      throw error;
+    }
+    let needsAttention: NeedsAttentionResponse | undefined;
+    try {
+      needsAttention = (
+        await this.request<NeedsAttentionResponse>(
+          "GET",
+          `/api/v1/needs-attention${buildQuery({ project_id: projectId })}`,
+        )
+      ).data;
+    } catch (error) {
+      if (!(error instanceof AtriumApiError) || error.status !== 404) throw error;
+      needsAttention = undefined;
+    }
+    return {
+      snapshot: normalizeNotificationsSnapshot(notifications.data, needsAttention),
+      streamSeq: notifications.streamSeq,
+    };
+  }
+
+  async markNotificationRead(notificationId: string): Promise<ReturnType<typeof normalizeNotification>> {
+    const result = await this.request<unknown>(
+      "POST",
+      `/api/v1/notifications/${encodeURIComponent(notificationId)}/read`,
+      { body: {} },
+    );
+    return normalizeNotification(result.data) ?? null;
+  }
+
+  async markAllNotificationsRead(projectId?: string): Promise<void> {
+    await this.request("POST", `/api/v1/notifications/read-all${buildQuery({ project_id: projectId })}`, {
+      body: {},
+    });
+  }
+
+  notificationsSnapshotFromResponse(
+    notifications: NotificationWireResponse,
+    needsAttention?: NeedsAttentionResponse,
+  ): NotificationsSnapshot {
+    return normalizeNotificationsSnapshot(notifications, needsAttention);
+  }
+}
+
+/** Creates an API client bound to the native bridge and optional active-profile getter. */
+export function createApiClient(
+  native: Pick<NativeBridge, "apiRequest">,
+  profileId: () => string | undefined = () => undefined,
+): AtriumApiClient {
+  return new AtriumApiClient(createBridgeTransport(native), profileId);
+}
+
+export { AtriumApiError, toApiErrorPayload };
