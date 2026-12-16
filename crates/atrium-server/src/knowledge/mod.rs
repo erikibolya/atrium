@@ -19,7 +19,9 @@
 //!
 //! The trusted Orchestrator auto-curator is exposed only as the in-process [`CuratorService`];
 //! it is deliberately not wired into any HTTP, MCP or agent-token route and can maintain only the
-//! four allowlisted stable guideline keys. General proposal requests reject those reserved keys.
+//! allowlisted stable guideline keys. General proposal requests reject those reserved keys. New
+//! projects and empty-document backfills are seeded through the same validated curator
+//! provenance/history/audit path via [`CuratorService::ensure_default_guidelines`].
 //!
 //! # Integration surfaces
 //!
@@ -41,7 +43,10 @@ use axum::Router;
 
 use crate::AppState;
 
-pub use curator::{CuratorService, CuratorWriteInput, CuratorWriteOutcome};
+pub use curator::{
+    CuratorService, CuratorWriteInput, CuratorWriteOutcome, GuidelinesSeedOutcome,
+    seed_default_guidelines_in_tx,
+};
 pub use model::{
     CuratorError, KnowledgeDocumentRecord, KnowledgeHistoryRecord, KnowledgeServiceError,
 };
