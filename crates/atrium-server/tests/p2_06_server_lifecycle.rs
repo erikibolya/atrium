@@ -241,6 +241,7 @@ fn approve_result(branch: &str, verify_command: &str) -> RunTaskResult {
         dirty_tree: false,
         summary: Some("Completed feature".to_owned()),
         artifacts: vec![sample_artifact()],
+        audit_report: None,
     }
 }
 
@@ -268,6 +269,7 @@ fn verify_failure_result(verify_command: &str, output: &str) -> RunTaskResult {
         dirty_tree: false,
         summary: None,
         artifacts: Vec::new(),
+        audit_report: None,
     }
 }
 

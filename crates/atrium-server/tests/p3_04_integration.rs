@@ -85,6 +85,7 @@ fn approve_result(task_id: Uuid, agent_usage: Option<TokenUsage>) -> RunTaskResu
         dirty_tree: false,
         summary: Some("Completed task".to_owned()),
         artifacts: Vec::new(),
+        audit_report: None,
     }
 }
 

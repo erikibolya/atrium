@@ -32,6 +32,7 @@ use schemars::generate::{SchemaGenerator, SchemaSettings};
 use serde_json::{Map, Value, json};
 
 use crate::artifacts::ArtifactView;
+use crate::audit_tasks::{AuditRemediationCreatedPayload, AuditReportCreatedPayload};
 use crate::auth::{
     AcceptedResponse, AccountPage, AccountView, AuthSessionView, ChangePasswordRequest,
     CreateAccountRequest, ForgotPasswordRequest, InviteAcceptRequest, InviteAcceptResponse,
@@ -56,10 +57,11 @@ use crate::events::{
     BudgetUpdatedPayload, CaptureEventPayload, DesignDecisionEventPayload, DesignStudyEventPayload,
     DesignVariantReadyPayload, EVENT_CATALOG, EventEnvelope, EventResource,
     KnowledgeActivatedPayload, KnowledgeProposedPayload, KnowledgeSupersededPayload,
-    LoopUpdatedPayload, MembershipEventPayload, ProjectEventPayload, RawEventEnvelope,
-    ReviewDecisionPayload, RoundCreatedPayload, RunCreatedPayload, RunEventPayload,
-    RunStatusChangedPayload, StreamResetPayload, StreamResetReason, TaskCreatedPayload,
-    TaskStatusChangedPayload, TaskUpdatedPayload, TokenEventPayload, WorkerEventPayload,
+    LoopUpdatedPayload, MembershipEventPayload, OpsEventPayload, ProjectEventPayload,
+    RawEventEnvelope, ReviewDecisionPayload, RoundCreatedPayload, RunCreatedPayload,
+    RunEventPayload, RunStatusChangedPayload, StreamResetPayload, StreamResetReason,
+    TaskCreatedPayload, TaskStatusChangedPayload, TaskUpdatedPayload, TokenEventPayload,
+    WorkerEventPayload,
 };
 use crate::feedback::{
     TaskFeedbackUpdatedEventPayload, TaskSplitEventPayload, TaskUnblockedEventPayload,
@@ -486,6 +488,9 @@ fn register_event_payload_types(generator: &mut SchemaGenerator) {
     let _ = register_type::<TaskUnblockedEventPayload>(generator);
     let _ = register_type::<TaskSplitEventPayload>(generator);
     let _ = register_type::<AuditCreatedPayload>(generator);
+    let _ = register_type::<AuditReportCreatedPayload>(generator);
+    let _ = register_type::<AuditRemediationCreatedPayload>(generator);
+    let _ = register_type::<OpsEventPayload>(generator);
     let _ = register_type::<EventResource>(generator);
     let _ = register_type::<EventEnvelope<serde_json::Value>>(generator);
 }

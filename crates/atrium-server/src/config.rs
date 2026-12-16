@@ -22,11 +22,31 @@ pub const PUBLIC_URL_ENV: &str = "ATRIUM_PUBLIC_URL";
 pub const DEV_INSECURE_COOKIES_ENV: &str = "ATRIUM_DEV_INSECURE_COOKIES";
 /// Environment variable holding the expected worker build commit for stale-build reporting.
 pub const EXPECTED_COMMIT_ENV: &str = "ATRIUM_EXPECTED_COMMIT";
+/// Environment variable switching the deterministic supervisor path on/off (default on).
+pub const SUPERVISOR_ENABLED_ENV: &str = "ATRIUM_SUPERVISOR_ENABLED";
+/// Environment variable configuring the supervisor tick interval in milliseconds.
+pub const SUPERVISOR_TICK_INTERVAL_MS_ENV: &str = "ATRIUM_SUPERVISOR_TICK_INTERVAL_MS";
+/// Environment variable configuring the supervisor wake fallback poll interval in milliseconds.
+pub const SUPERVISOR_WAKE_FALLBACK_MS_ENV: &str = "ATRIUM_SUPERVISOR_WAKE_FALLBACK_MS";
+/// Environment variable configuring the bounded deploy-wide drain timeout in milliseconds.
+pub const DEPLOY_DRAIN_TIMEOUT_MS_ENV: &str = "ATRIUM_DEPLOY_DRAIN_TIMEOUT_MS";
+/// Environment variable configuring the base per-project supervisor capacity before boosts.
+pub const SUPERVISOR_BASE_PROJECT_SLOTS_ENV: &str = "ATRIUM_SUPERVISOR_BASE_PROJECT_SLOTS";
+/// Environment variable configuring the worker heartbeat staleness threshold in milliseconds.
+pub const WORKER_OFFLINE_AFTER_MS_ENV: &str = "ATRIUM_WORKER_OFFLINE_AFTER_MS";
 
 /// Default bind address: loopback only unless configured otherwise.
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 /// Default tracing filter when `RUST_LOG` is not set.
 pub const DEFAULT_LOG_FILTER: &str = "atrium_server=info";
+/// Default supervisor tick interval in milliseconds (1 second).
+pub const DEFAULT_SUPERVISOR_TICK_INTERVAL_MS: u64 = 1_000;
+/// Default supervisor wake fallback poll interval in milliseconds (5 seconds).
+pub const DEFAULT_SUPERVISOR_WAKE_FALLBACK_MS: u64 = 5_000;
+/// Default bounded deploy drain timeout in milliseconds (60 seconds).
+pub const DEFAULT_DEPLOY_DRAIN_TIMEOUT_MS: u32 = 60_000;
+/// Default worker heartbeat staleness threshold in milliseconds (5 minutes).
+pub const DEFAULT_WORKER_OFFLINE_AFTER_MS: u64 = 300_000;
 
 /// Validated server configuration.
 ///
@@ -40,6 +60,12 @@ pub struct ServerConfig {
     public_url: Option<Url>,
     dev_insecure_cookies: bool,
     expected_commit: Option<String>,
+    supervisor_enabled: bool,
+    supervisor_tick_interval_ms: u64,
+    supervisor_wake_fallback_ms: u64,
+    deploy_drain_timeout_ms: u32,
+    supervisor_base_project_slots: Option<u32>,
+    worker_offline_after_ms: u64,
 }
 
 impl ServerConfig {
@@ -88,6 +114,45 @@ impl ServerConfig {
         };
         let expected_commit =
             lookup_value(&lookup, EXPECTED_COMMIT_ENV).filter(|value| !value.is_empty());
+        let supervisor_enabled = match lookup_value(&lookup, SUPERVISOR_ENABLED_ENV) {
+            Some(value) => parse_bool(SUPERVISOR_ENABLED_ENV, &value)?,
+            None => true,
+        };
+        let supervisor_tick_interval_ms = parse_positive_u64(
+            SUPERVISOR_TICK_INTERVAL_MS_ENV,
+            lookup_value(&lookup, SUPERVISOR_TICK_INTERVAL_MS_ENV).as_deref(),
+            DEFAULT_SUPERVISOR_TICK_INTERVAL_MS,
+        )?;
+        let supervisor_wake_fallback_ms = parse_positive_u64(
+            SUPERVISOR_WAKE_FALLBACK_MS_ENV,
+            lookup_value(&lookup, SUPERVISOR_WAKE_FALLBACK_MS_ENV).as_deref(),
+            DEFAULT_SUPERVISOR_WAKE_FALLBACK_MS,
+        )?;
+        let deploy_drain_timeout_ms = parse_bounded_u32(
+            DEPLOY_DRAIN_TIMEOUT_MS_ENV,
+            lookup_value(&lookup, DEPLOY_DRAIN_TIMEOUT_MS_ENV).as_deref(),
+            DEFAULT_DEPLOY_DRAIN_TIMEOUT_MS,
+            86_400_000,
+        )?;
+        let supervisor_base_project_slots =
+            match lookup_value(&lookup, SUPERVISOR_BASE_PROJECT_SLOTS_ENV) {
+                Some(value) => {
+                    let parsed = value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|parsed| *parsed > 0)
+                        .ok_or(ConfigError::InvalidPositiveInteger(
+                            SUPERVISOR_BASE_PROJECT_SLOTS_ENV,
+                        ))?;
+                    Some(parsed)
+                }
+                None => None,
+            };
+        let worker_offline_after_ms = parse_positive_u64(
+            WORKER_OFFLINE_AFTER_MS_ENV,
+            lookup_value(&lookup, WORKER_OFFLINE_AFTER_MS_ENV).as_deref(),
+            DEFAULT_WORKER_OFFLINE_AFTER_MS,
+        )?;
 
         Ok(Self {
             database_url,
@@ -96,6 +161,12 @@ impl ServerConfig {
             public_url,
             dev_insecure_cookies,
             expected_commit,
+            supervisor_enabled,
+            supervisor_tick_interval_ms,
+            supervisor_wake_fallback_ms,
+            deploy_drain_timeout_ms,
+            supervisor_base_project_slots,
+            worker_offline_after_ms,
         })
     }
 
@@ -143,6 +214,42 @@ impl ServerConfig {
         self.expected_commit.as_deref()
     }
 
+    /// True when the deterministic supervisor path is enabled (default on).
+    #[must_use]
+    pub const fn supervisor_enabled(&self) -> bool {
+        self.supervisor_enabled
+    }
+
+    /// Supervisor tick interval in milliseconds while active work exists.
+    #[must_use]
+    pub const fn supervisor_tick_interval_ms(&self) -> u64 {
+        self.supervisor_tick_interval_ms
+    }
+
+    /// Durable periodic wake fallback interval in milliseconds.
+    #[must_use]
+    pub const fn supervisor_wake_fallback_ms(&self) -> u64 {
+        self.supervisor_wake_fallback_ms
+    }
+
+    /// Bounded deploy-wide drain timeout in milliseconds.
+    #[must_use]
+    pub const fn deploy_drain_timeout_ms(&self) -> u32 {
+        self.deploy_drain_timeout_ms
+    }
+
+    /// Optional base per-project supervisor capacity before temporary boosts.
+    #[must_use]
+    pub const fn supervisor_base_project_slots(&self) -> Option<u32> {
+        self.supervisor_base_project_slots
+    }
+
+    /// Worker heartbeat staleness threshold in milliseconds.
+    #[must_use]
+    pub const fn worker_offline_after_ms(&self) -> u64 {
+        self.worker_offline_after_ms
+    }
+
     /// Returns the database URL with any password redacted.
     #[must_use]
     pub fn redacted_database_url(&self) -> String {
@@ -160,6 +267,21 @@ impl fmt::Debug for ServerConfig {
             .field("public_url", &self.public_url)
             .field("dev_insecure_cookies", &self.dev_insecure_cookies)
             .field("expected_commit", &self.expected_commit)
+            .field("supervisor_enabled", &self.supervisor_enabled)
+            .field(
+                "supervisor_tick_interval_ms",
+                &self.supervisor_tick_interval_ms,
+            )
+            .field(
+                "supervisor_wake_fallback_ms",
+                &self.supervisor_wake_fallback_ms,
+            )
+            .field("deploy_drain_timeout_ms", &self.deploy_drain_timeout_ms)
+            .field(
+                "supervisor_base_project_slots",
+                &self.supervisor_base_project_slots,
+            )
+            .field("worker_offline_after_ms", &self.worker_offline_after_ms)
             .finish()
     }
 }
@@ -184,6 +306,12 @@ pub enum ConfigError {
     /// A boolean environment variable has an unsupported value.
     #[error("{0} must be one of 0, 1, true or false")]
     InvalidBoolean(&'static str),
+    /// A numeric environment variable is not a positive integer.
+    #[error("{0} must be a positive integer")]
+    InvalidPositiveInteger(&'static str),
+    /// A numeric environment variable is outside its accepted range.
+    #[error("{0} is out of range")]
+    OutOfRange(&'static str),
 }
 
 /// Redacts the password component of a PostgreSQL URL for safe logging.
@@ -248,5 +376,43 @@ fn parse_bool(name: &'static str, value: &str) -> Result<bool, ConfigError> {
         "1" | "true" => Ok(true),
         "0" | "false" => Ok(false),
         _ => Err(ConfigError::InvalidBoolean(name)),
+    }
+}
+
+fn parse_positive_u64(
+    name: &'static str,
+    raw: Option<&str>,
+    default: u64,
+) -> Result<u64, ConfigError> {
+    match raw {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|parsed| *parsed > 0)
+            .ok_or(ConfigError::InvalidPositiveInteger(name)),
+    }
+}
+
+fn parse_bounded_u32(
+    name: &'static str,
+    raw: Option<&str>,
+    default: u32,
+    max: u32,
+) -> Result<u32, ConfigError> {
+    match raw {
+        None => Ok(default),
+        Some(value) => {
+            let parsed = value
+                .parse::<u32>()
+                .map_err(|_| ConfigError::InvalidPositiveInteger(name))?;
+            if parsed == 0 {
+                return Err(ConfigError::InvalidPositiveInteger(name));
+            }
+            if parsed > max {
+                return Err(ConfigError::OutOfRange(name));
+            }
+            Ok(parsed)
+        }
     }
 }

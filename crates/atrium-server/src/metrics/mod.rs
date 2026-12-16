@@ -1,10 +1,206 @@
-//! Server module placeholder for P3 `metrics` (owned by its P3 task).
+//! Read-only metrics and Ops health snapshot endpoints (P3-08).
+//!
+//! Routes:
+//! - `GET /api/v1/projects/{project_id}/metrics` — project-scoped run/throughput/cost/failure/
+//!   review/task/loop read model in one repeatable-read, read-only PostgreSQL snapshot.
+//! - `GET /api/v1/ops/metrics` — global run/throughput/cost/failure aggregates plus worker/queue
+//!   health summaries and per-project loop/queue summaries (owner/admin or PAT `ops:read`/`ops:admin`).
+//! - `GET /api/v1/ops/workers` — global worker health snapshot with safe fields only.
+//! - `GET /api/v1/ops/queue` — global queue/lease/task health snapshot plus per-project summaries.
+//!
+//! Project metrics accepts project members/global admins with any read membership role through
+//! the shared [`crate::authz::AccessPolicy`] (`Capability::RunRead`), PAT scopes `project:read` or
+//! `run:read` with the token project allowlist enforced (read-only PATs allowed), and rejects
+//! agent tokens. Non-members receive `404 not_found`; archived projects stay readable.
+//!
+//! Ops endpoints require a global owner/admin session or a PAT owned by a global owner/admin with
+//! `ops:read` or `ops:admin` (read-only PATs allowed on these GET-only routes). Non-admin sessions
+//! and non-admin PATs receive `403 forbidden`; agent tokens are rejected with
+//! `403 insufficient_scope`. No reads mutate domain state or emit events/audit rows.
+//!
+//! Query filters (`from`, `to`, `bucket`) are strict: unknown query params return
+//! `400 malformed_request`; invalid timestamp/bucket/range values return `422 validation_failed`
+//! with query-location issues. Responses carry `server_time`, `as_of` and `as_of_seq`.
 
+pub mod pure;
+pub mod service;
+
+use atrium_contracts::metrics::{MetricsBucket, MetricsQuery};
+use atrium_contracts::time::Timestamp;
+use atrium_contracts::validation::{Validate, ValidationIssue};
 use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::http::Uri;
+use axum::response::Response;
+use axum::routing::get;
 
 use crate::AppState;
+use crate::api::access::{authorize_project_conn, require_actor};
+use crate::api::http::{
+    database_error, forbidden_error, insufficient_scope_error, json_ok, parse_path_uuid,
+    parse_query_pairs, query_validation_failed, reject_unknown_query, single_query_value,
+    unknown_query_param,
+};
+use crate::auth::Principal;
+use crate::authz::{AccessPolicy, Capability, GlobalCapability};
+use crate::error::ApiResult;
+use crate::tokens::principal_has_any_scope;
 
-/// Placeholder router; replaced by the owning P3 task.
+pub use service::MetricsService;
+
+/// PAT scopes accepted for read-only project metrics access.
+pub const PROJECT_METRICS_READ_SCOPES: &[&str] = &["project:read", "run:read"];
+/// PAT scopes accepted for read-only Ops endpoints.
+pub const OPS_METRICS_READ_SCOPES: &[&str] = &["ops:read", "ops:admin"];
+
+const METRICS_QUERY_PARAMS: &[&str] = &["from", "to", "bucket"];
+
+/// Returns the metrics router merged by [`crate::build_router`].
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/projects/{project_id}/metrics",
+            get(get_project_metrics),
+        )
+        .route("/api/v1/ops/metrics", get(get_ops_metrics))
+        .route("/api/v1/ops/workers", get(get_ops_workers))
+        .route("/api/v1/ops/queue", get(get_ops_queue))
+        .layer(axum::middleware::from_fn(
+            crate::auth::request_context_middleware,
+        ))
+}
+
+fn metrics_service_for(state: &AppState) -> MetricsService {
+    MetricsService::new(state.pool().clone()).with_expected_commit(state.config().expected_commit())
+}
+
+async fn get_project_metrics(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project_id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    service::set_repeatable_read_read_only(&mut tx).await?;
+    authorize_project_conn(
+        tx.as_mut(),
+        &actor,
+        project_id,
+        Capability::RunRead,
+        PROJECT_METRICS_READ_SCOPES,
+    )
+    .await?;
+    let query = parse_metrics_query(request.uri())?;
+    let now = state.auth().now();
+    let view = metrics_service_for(&state)
+        .load_project_metrics_in_tx(&mut tx, project_id, &query, now)
+        .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    json_ok(&view, None)
+}
+
+async fn get_ops_metrics(
+    State(state): State<AppState>,
+    principal: Principal,
+    request: Request,
+) -> ApiResult<Response> {
+    require_ops_reader(&principal)?;
+    let query = parse_metrics_query(request.uri())?;
+    let now = state.auth().now();
+    let view = metrics_service_for(&state)
+        .load_ops_metrics(&query, now)
+        .await?;
+    json_ok(&view, None)
+}
+
+async fn get_ops_workers(
+    State(state): State<AppState>,
+    principal: Principal,
+    request: Request,
+) -> ApiResult<Response> {
+    require_ops_reader(&principal)?;
+    reject_all_query_params(request.uri())?;
+    let now = state.auth().now();
+    let view = metrics_service_for(&state).load_ops_workers(now).await?;
+    json_ok(&view, None)
+}
+
+async fn get_ops_queue(
+    State(state): State<AppState>,
+    principal: Principal,
+    request: Request,
+) -> ApiResult<Response> {
+    require_ops_reader(&principal)?;
+    reject_all_query_params(request.uri())?;
+    let now = state.auth().now();
+    let view = metrics_service_for(&state).load_ops_queue(now).await?;
+    json_ok(&view, None)
+}
+
+fn require_ops_reader(principal: &Principal) -> ApiResult<()> {
+    let actor = require_actor(principal)?;
+    if !AccessPolicy::allows_global(actor.global_role, GlobalCapability::ViewWorkers) {
+        return Err(forbidden_error());
+    }
+    if principal.kind == atrium_contracts::auth::PrincipalKind::Pat
+        && !principal_has_any_scope(principal, OPS_METRICS_READ_SCOPES)
+    {
+        return Err(insufficient_scope_error(
+            "Token lacks the required ops:read scope.",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_metrics_query(uri: &Uri) -> ApiResult<MetricsQuery> {
+    let params = parse_query_pairs(uri);
+    reject_unknown_query(&params, METRICS_QUERY_PARAMS)?;
+    let from = single_query_value(&params, "from")?
+        .map(|raw| parse_timestamp_query(raw, "from"))
+        .transpose()?;
+    let to = single_query_value(&params, "to")?
+        .map(|raw| parse_timestamp_query(raw, "to"))
+        .transpose()?;
+    let bucket = single_query_value(&params, "bucket")?
+        .map(parse_bucket_query)
+        .transpose()?;
+    let query = MetricsQuery { from, to, bucket };
+    query.validate().map_err(query_validation_failed)?;
+    Ok(query)
+}
+
+fn reject_all_query_params(uri: &Uri) -> ApiResult<()> {
+    let params = parse_query_pairs(uri);
+    if let Some(name) = params.keys().next() {
+        return Err(unknown_query_param(name));
+    }
+    Ok(())
+}
+
+fn parse_timestamp_query(raw: &str, name: &str) -> ApiResult<Timestamp> {
+    Timestamp::parse(raw.trim()).map_err(|_| {
+        query_validation_failed(vec![ValidationIssue::query(
+            format!("/{name}"),
+            "invalid_format",
+            "Must be a UTC RFC 3339 timestamp with millisecond precision (YYYY-MM-DDTHH:MM:SS.sssZ).",
+        )])
+    })
+}
+
+fn parse_bucket_query(raw: &str) -> ApiResult<MetricsBucket> {
+    match raw.trim() {
+        "hour" => Ok(MetricsBucket::Hour),
+        "day" => Ok(MetricsBucket::Day),
+        _ => Err(query_validation_failed(vec![ValidationIssue::query(
+            "/bucket",
+            "invalid_enum",
+            "Must be one of: hour, day.",
+        )])),
+    }
 }

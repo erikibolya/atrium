@@ -537,6 +537,7 @@ fn run_task_and_merge_run_result_roundtrip_and_validation() {
         dirty_tree: false,
         summary: Some("Completed fixture task.".to_owned()),
         artifacts: Vec::new(),
+        audit_report: None,
     };
     let request = sample_result_request(CommandResultPayload::RunTask(run_result));
     assert!(request.validate().is_ok());
@@ -578,6 +579,7 @@ fn run_task_and_merge_run_result_roundtrip_and_validation() {
             dirty_tree: true,
             summary: None,
             artifacts: Vec::new(),
+            audit_report: None,
         })),
         error: Some(CommandError::new(
             "reviewer_config_failed",

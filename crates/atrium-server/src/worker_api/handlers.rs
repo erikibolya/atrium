@@ -120,8 +120,12 @@ fn runtime_status(status: WorkerRuntimeStatus) -> WorkerStatus {
     }
 }
 
-fn desired_state_for(status: WorkerStatus, revoked: bool) -> WorkerDesiredState {
-    if revoked {
+fn desired_state_for(
+    status: WorkerStatus,
+    revoked: bool,
+    deploy_draining: bool,
+) -> WorkerDesiredState {
+    if revoked || deploy_draining {
         return WorkerDesiredState::Drain;
     }
     match status {
@@ -555,9 +559,13 @@ pub(crate) async fn register(
         )
         .await?;
     }
+    let deploy_draining = crate::supervisor::deploy_draining_in_tx(&mut tx)
+        .await
+        .map_err(|error| internal_error("worker deploy drain lookup failed", &error))?;
     tx.commit()
         .await
         .map_err(|error| internal_error("worker registration commit failed", &error))?;
+    crate::supervisor::wake(crate::supervisor::WakeReason::WorkerCapacity);
 
     let response = RegisterResponse {
         worker_id: atrium_contracts::ids::WorkerId::from_uuid(worker.id),
@@ -566,7 +574,7 @@ pub(crate) async fn register(
         heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
         lease_ttl_ms: lease_ttl_ms(),
         claim_wait_max_ms: DEFAULT_CLAIM_WAIT_MAX_MS,
-        desired_state: desired_state_for(worker.status, false),
+        desired_state: desired_state_for(worker.status, false, deploy_draining),
         stale_build: worker.stale_build,
     };
     Ok(json_response(StatusCode::OK, &response))
@@ -758,13 +766,17 @@ pub(crate) async fn heartbeat(
             cancel_requested.push(lease.command_id);
         }
     }
+    let deploy_draining = crate::supervisor::deploy_draining_in_tx(&mut tx)
+        .await
+        .map_err(|error| internal_error("worker deploy drain lookup failed", &error))?;
     tx.commit()
         .await
         .map_err(|error| internal_error("worker heartbeat commit failed", &error))?;
+    crate::supervisor::wake(crate::supervisor::WakeReason::WorkerCapacity);
 
     let response = HeartbeatResponse {
         server_time: timestamp_from_datetime(now)?,
-        desired_state: desired_state_for(updated.status, false),
+        desired_state: desired_state_for(updated.status, false, deploy_draining),
         lease_ttl_ms: lease_ttl_ms(),
         heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
         claim_wait_max_ms: DEFAULT_CLAIM_WAIT_MAX_MS,
@@ -799,6 +811,12 @@ pub(crate) async fn claim(
     ensure_bound_worker(bound_worker, body.worker_id)?;
     let worker_id = bound_worker.as_uuid();
     ensure_worker_not_revoked(&state, worker_id).await?;
+    let deploy_draining = crate::supervisor::deploy_drain_active(state.pool())
+        .await
+        .map_err(|error| internal_error("worker deploy drain lookup failed", &error))?;
+    if deploy_draining {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let worker = load_worker(&state, worker_id).await?;
     let advertised = advertised_command_kinds(&worker.capabilities);
     let mut supported_kinds = Vec::new();
@@ -847,6 +865,7 @@ pub(crate) async fn claim(
             return Err(mapped);
         }
     };
+    crate::supervisor::wake(crate::supervisor::WakeReason::WorkerCapacity);
     match build_command_envelope(&state, &service, &claimed, now).await {
         Ok(envelope) => {
             let response = ClaimResponse { command: envelope };
@@ -1065,6 +1084,7 @@ pub(crate) async fn command_result(
         )
         .await
         .map_err(worker_error_response)?;
+    crate::supervisor::wake(crate::supervisor::WakeReason::CommandCompleted);
     let response = CommandResultResponse {
         command_id: CommandId::from_uuid(outcome.command_id),
         status: result_status_wire(outcome.status),

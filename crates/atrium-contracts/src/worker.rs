@@ -2085,12 +2085,16 @@ pub struct RunTaskResult {
     /// Bounded natural-language run summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Structured read-only audit report returned for `TaskKind::Audit` runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_report: Option<crate::audit_tasks::AuditReportPayload>,
     /// Artifact references declared by the run.
     #[serde(default)]
     pub artifacts: Vec<WorkerArtifactRef>,
 }
 
 impl Validate for RunTaskResult {
+    #[allow(clippy::too_many_lines)]
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
         if let Some(branch) = self.branch_name.as_deref()
@@ -2171,6 +2175,12 @@ impl Validate for RunTaskResult {
         if let Some(reviewer) = &self.reviewer {
             for mut issue in reviewer.validation_issues() {
                 issue.path = format!("/reviewer{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        if let Some(audit_report) = &self.audit_report {
+            for mut issue in audit_report.validation_issues() {
+                issue.path = format!("/audit_report{}", issue.path);
                 issues.push(issue);
             }
         }

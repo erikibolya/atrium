@@ -33,7 +33,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::capture::{CaptureKind, CaptureSource, RoundKind};
-use crate::common::ActorRef;
+use crate::common::{ActorRef, Metadata};
 use crate::design::{DesignDecisionKind, DesignStudyStatus};
 use crate::domain::{RunStatus, TaskKind, TaskStatus};
 use crate::errors::ApiErrorBody;
@@ -364,6 +364,72 @@ pub enum KnownEventType {
     /// Audit event recorded summary (redacted).
     #[serde(rename = "audit.created")]
     AuditCreated,
+    /// Structured audit report created.
+    #[serde(rename = "audit.report_created")]
+    AuditReportCreated,
+    /// Remediation tasks generated from an audit report.
+    #[serde(rename = "audit.remediation_created")]
+    AuditRemediationCreated,
+    /// Supervisor published an immutable scheduling plan.
+    #[serde(rename = "supervisor.plan_published")]
+    SupervisorPlanPublished,
+    /// Supervisor queue started.
+    #[serde(rename = "supervisor.queue_started")]
+    SupervisorQueueStarted,
+    /// Supervisor queue stopped (empty).
+    #[serde(rename = "supervisor.queue_stopped")]
+    SupervisorQueueStopped,
+    /// Supervisor cancelled a queued command (budget wait).
+    #[serde(rename = "supervisor.command_cancelled")]
+    SupervisorCommandCancelled,
+    /// Project loop drained to zero active leases.
+    #[serde(rename = "supervisor.project_drained")]
+    SupervisorProjectDrained,
+    /// Deploy-wide drain started.
+    #[serde(rename = "supervisor.deploy_drain_started")]
+    SupervisorDeployDrainStarted,
+    /// Deploy-wide drain completed.
+    #[serde(rename = "supervisor.deploy_drain_drained")]
+    SupervisorDeployDrainDrained,
+    /// Deploy-wide drain timed out.
+    #[serde(rename = "supervisor.deploy_drain_timed_out")]
+    SupervisorDeployDrainTimedOut,
+    /// Deploy-wide drain resumed.
+    #[serde(rename = "supervisor.deploy_drain_resumed")]
+    SupervisorDeployDrainResumed,
+    /// Worker update requested.
+    #[serde(rename = "worker.update_requested")]
+    WorkerUpdateRequested,
+    /// Worker update verified.
+    #[serde(rename = "worker.update_verified")]
+    WorkerUpdateVerified,
+    /// Worker update draining active work.
+    #[serde(rename = "worker.update_draining")]
+    WorkerUpdateDraining,
+    /// Worker update installed.
+    #[serde(rename = "worker.update_installed")]
+    WorkerUpdateInstalled,
+    /// Worker restarted on the new build.
+    #[serde(rename = "worker.update_restarted")]
+    WorkerUpdateRestarted,
+    /// Worker update failed.
+    #[serde(rename = "worker.update_failed")]
+    WorkerUpdateFailed,
+    /// Checkout sync job requested.
+    #[serde(rename = "checkout.sync_requested")]
+    CheckoutSyncRequested,
+    /// Checkout sync completed.
+    #[serde(rename = "checkout.sync_completed")]
+    CheckoutSyncCompleted,
+    /// Checkout sync skipped (no remote).
+    #[serde(rename = "checkout.sync_skipped")]
+    CheckoutSyncSkipped,
+    /// Checkout sync failed.
+    #[serde(rename = "checkout.sync_failed")]
+    CheckoutSyncFailed,
+    /// Checkout sync retry scheduled.
+    #[serde(rename = "checkout.sync_retry_scheduled")]
+    CheckoutSyncRetryScheduled,
 }
 
 impl KnownEventType {
@@ -415,6 +481,28 @@ impl KnownEventType {
         Self::BudgetBoostExpired,
         Self::BudgetSpendRecorded,
         Self::AuditCreated,
+        Self::AuditReportCreated,
+        Self::AuditRemediationCreated,
+        Self::SupervisorPlanPublished,
+        Self::SupervisorQueueStarted,
+        Self::SupervisorQueueStopped,
+        Self::SupervisorCommandCancelled,
+        Self::SupervisorProjectDrained,
+        Self::SupervisorDeployDrainStarted,
+        Self::SupervisorDeployDrainDrained,
+        Self::SupervisorDeployDrainTimedOut,
+        Self::SupervisorDeployDrainResumed,
+        Self::WorkerUpdateRequested,
+        Self::WorkerUpdateVerified,
+        Self::WorkerUpdateDraining,
+        Self::WorkerUpdateInstalled,
+        Self::WorkerUpdateRestarted,
+        Self::WorkerUpdateFailed,
+        Self::CheckoutSyncRequested,
+        Self::CheckoutSyncCompleted,
+        Self::CheckoutSyncSkipped,
+        Self::CheckoutSyncFailed,
+        Self::CheckoutSyncRetryScheduled,
     ];
 
     /// Returns the stable dotted lowercase wire name.
@@ -467,6 +555,28 @@ impl KnownEventType {
             Self::BudgetBoostExpired => "budget.boost_expired",
             Self::BudgetSpendRecorded => "budget.spend_recorded",
             Self::AuditCreated => "audit.created",
+            Self::AuditReportCreated => "audit.report_created",
+            Self::AuditRemediationCreated => "audit.remediation_created",
+            Self::SupervisorPlanPublished => "supervisor.plan_published",
+            Self::SupervisorQueueStarted => "supervisor.queue_started",
+            Self::SupervisorQueueStopped => "supervisor.queue_stopped",
+            Self::SupervisorCommandCancelled => "supervisor.command_cancelled",
+            Self::SupervisorProjectDrained => "supervisor.project_drained",
+            Self::SupervisorDeployDrainStarted => "supervisor.deploy_drain_started",
+            Self::SupervisorDeployDrainDrained => "supervisor.deploy_drain_drained",
+            Self::SupervisorDeployDrainTimedOut => "supervisor.deploy_drain_timed_out",
+            Self::SupervisorDeployDrainResumed => "supervisor.deploy_drain_resumed",
+            Self::WorkerUpdateRequested => "worker.update_requested",
+            Self::WorkerUpdateVerified => "worker.update_verified",
+            Self::WorkerUpdateDraining => "worker.update_draining",
+            Self::WorkerUpdateInstalled => "worker.update_installed",
+            Self::WorkerUpdateRestarted => "worker.update_restarted",
+            Self::WorkerUpdateFailed => "worker.update_failed",
+            Self::CheckoutSyncRequested => "checkout.sync_requested",
+            Self::CheckoutSyncCompleted => "checkout.sync_completed",
+            Self::CheckoutSyncSkipped => "checkout.sync_skipped",
+            Self::CheckoutSyncFailed => "checkout.sync_failed",
+            Self::CheckoutSyncRetryScheduled => "checkout.sync_retry_scheduled",
         }
     }
 
@@ -1146,6 +1256,17 @@ pub struct AuditCreatedPayload {
     pub outcome: crate::ops::AuditOutcome,
 }
 
+/// Generic bounded/redacted payload for additive supervisor/update/checkout events.
+///
+/// Individual event families carry their own documented bounded fields; this schema keeps the
+/// event catalog complete without tightening additive payloads into breaking shapes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OpsEventPayload {
+    /// Redacted, bounded event fields.
+    #[serde(flatten)]
+    pub fields: Metadata,
+}
+
 /// Event catalog entry mapping a known type to its version and payload schema name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EventCatalogEntry {
@@ -1388,6 +1509,116 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         event_type: KnownEventType::AuditCreated,
         version: 1,
         payload_schema: "AuditCreatedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::AuditReportCreated,
+        version: 1,
+        payload_schema: "AuditReportCreatedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::AuditRemediationCreated,
+        version: 1,
+        payload_schema: "AuditRemediationCreatedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::SupervisorPlanPublished,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::SupervisorQueueStarted,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::SupervisorQueueStopped,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::SupervisorCommandCancelled,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::SupervisorProjectDrained,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::SupervisorDeployDrainStarted,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::SupervisorDeployDrainDrained,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::SupervisorDeployDrainTimedOut,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::SupervisorDeployDrainResumed,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::WorkerUpdateRequested,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::WorkerUpdateVerified,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::WorkerUpdateDraining,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::WorkerUpdateInstalled,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::WorkerUpdateRestarted,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::WorkerUpdateFailed,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::CheckoutSyncRequested,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::CheckoutSyncCompleted,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::CheckoutSyncSkipped,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::CheckoutSyncFailed,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::CheckoutSyncRetryScheduled,
+        version: 1,
+        payload_schema: "OpsEventPayload",
     },
 ];
 

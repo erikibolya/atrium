@@ -1575,6 +1575,7 @@ async fn lease_ownership_events_dedupe_and_idempotent_results() {
         dirty_tree: false,
         summary: Some("Completed task".to_owned()),
         artifacts: Vec::new(),
+        audit_report: None,
     };
     let result_request = CommandResultRequest {
         worker_id,

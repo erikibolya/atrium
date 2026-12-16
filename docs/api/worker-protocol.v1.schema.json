@@ -184,6 +184,136 @@
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
       "type": "string"
     },
+    "AuditFinding": {
+      "additionalProperties": false,
+      "description": "One structured audit finding.",
+      "properties": {
+        "description": {
+          "description": "Finding description.",
+          "type": "string"
+        },
+        "evidence_refs": {
+          "default": [],
+          "description": "Relative evidence references (paths, artifact refs, identifiers).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "finding_key": {
+          "description": "Stable deterministic lowercase kebab-case key unique within the report.",
+          "type": "string"
+        },
+        "recommended_remediation": {
+          "description": "Recommended remediation for this finding.",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/AuditFindingSeverity",
+          "description": "Severity from the allowlist."
+        },
+        "title": {
+          "description": "Optional short title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "description",
+        "finding_key",
+        "recommended_remediation",
+        "severity"
+      ],
+      "type": "object"
+    },
+    "AuditFindingSeverity": {
+      "description": "Severity allowlist for audit findings.",
+      "oneOf": [
+        {
+          "const": "critical",
+          "description": "Critical security, data-loss or safety issue.",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "description": "High-impact issue requiring prompt remediation.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "Medium-impact issue.",
+          "type": "string"
+        },
+        {
+          "const": "low",
+          "description": "Low-impact issue.",
+          "type": "string"
+        },
+        {
+          "const": "info",
+          "description": "Informational note.",
+          "type": "string"
+        }
+      ]
+    },
+    "AuditReportPayload": {
+      "additionalProperties": false,
+      "description": "Strict structured audit report payload produced by an audit run and persisted by the server.",
+      "properties": {
+        "findings": {
+          "default": [],
+          "description": "Structured findings (zero findings is valid for a clean audit).",
+          "items": {
+            "$ref": "#/$defs/AuditFinding"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "description": "Report schema version (must be 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope": {
+          "$ref": "#/$defs/AuditScope",
+          "description": "Audit scope description and relative paths."
+        },
+        "summary": {
+          "description": "Non-empty plain-text audit summary.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "scope",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "AuditScope": {
+      "additionalProperties": false,
+      "description": "Report scope: what was audited and which relative paths were inspected.",
+      "properties": {
+        "description": {
+          "description": "Human-readable scope description.",
+          "type": "string"
+        },
+        "paths": {
+          "default": [],
+          "description": "Relative paths covered by the audit (safe relative references only).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "description"
+      ],
+      "type": "object"
+    },
     "ClaimRequest": {
       "additionalProperties": false,
       "description": "`POST /api/v1/worker/claim` request body.",
@@ -2791,6 +2921,17 @@
             "$ref": "#/$defs/WorkerArtifactRef"
           },
           "type": "array"
+        },
+        "audit_report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuditReportPayload"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Structured read-only audit report returned for `TaskKind::Audit` runs."
         },
         "base_branch": {
           "description": "Base/default branch name.",

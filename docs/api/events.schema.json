@@ -160,6 +160,90 @@
         }
       ]
     },
+    "AuditRemediationCreatedPayload": {
+      "description": "Event payload for `audit.remediation_created`.",
+      "properties": {
+        "created_count": {
+          "description": "Number of links/events created by this request.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "finding_keys": {
+          "description": "Finding keys newly linked by this request.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "remediation_task_ids": {
+          "description": "Generated remediation task ids.",
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "report_id": {
+          "$ref": "#/$defs/AuditReportId",
+          "description": "Source report id."
+        }
+      },
+      "required": [
+        "created_count",
+        "finding_keys",
+        "remediation_task_ids",
+        "report_id"
+      ],
+      "type": "object"
+    },
+    "AuditReportCreatedPayload": {
+      "description": "Event payload for `audit.report_created`.",
+      "properties": {
+        "content_bytes": {
+          "description": "Serialized report byte size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "findings_count": {
+          "description": "Number of findings.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "redacted": {
+          "description": "True when redaction changed any field.",
+          "type": "boolean"
+        },
+        "report_id": {
+          "$ref": "#/$defs/AuditReportId",
+          "description": "Report id."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "description": "Run id."
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Audit task id."
+        }
+      },
+      "required": [
+        "content_bytes",
+        "findings_count",
+        "redacted",
+        "report_id",
+        "run_id",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "AuditReportId": {
+      "description": "UUIDv7 string identifier (audit report id).",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
     "BoostId": {
       "description": "UUIDv7 string identifier (temporary boost id)",
       "format": "uuid",
@@ -938,7 +1022,29 @@
         "budget.boost_revoked",
         "budget.boost_expired",
         "budget.spend_recorded",
-        "audit.created"
+        "audit.created",
+        "audit.report_created",
+        "audit.remediation_created",
+        "supervisor.plan_published",
+        "supervisor.queue_started",
+        "supervisor.queue_stopped",
+        "supervisor.command_cancelled",
+        "supervisor.project_drained",
+        "supervisor.deploy_drain_started",
+        "supervisor.deploy_drain_drained",
+        "supervisor.deploy_drain_timed_out",
+        "supervisor.deploy_drain_resumed",
+        "worker.update_requested",
+        "worker.update_verified",
+        "worker.update_draining",
+        "worker.update_installed",
+        "worker.update_restarted",
+        "worker.update_failed",
+        "checkout.sync_requested",
+        "checkout.sync_completed",
+        "checkout.sync_skipped",
+        "checkout.sync_failed",
+        "checkout.sync_retry_scheduled"
       ],
       "maxLength": 128,
       "minLength": 1,
@@ -990,7 +1096,29 @@
         "budget.boost_revoked",
         "budget.boost_expired",
         "budget.spend_recorded",
-        "audit.created"
+        "audit.created",
+        "audit.report_created",
+        "audit.remediation_created",
+        "supervisor.plan_published",
+        "supervisor.queue_started",
+        "supervisor.queue_stopped",
+        "supervisor.command_cancelled",
+        "supervisor.project_drained",
+        "supervisor.deploy_drain_started",
+        "supervisor.deploy_drain_drained",
+        "supervisor.deploy_drain_timed_out",
+        "supervisor.deploy_drain_resumed",
+        "worker.update_requested",
+        "worker.update_verified",
+        "worker.update_draining",
+        "worker.update_installed",
+        "worker.update_restarted",
+        "worker.update_failed",
+        "checkout.sync_requested",
+        "checkout.sync_completed",
+        "checkout.sync_skipped",
+        "checkout.sync_failed",
+        "checkout.sync_retry_scheduled"
       ]
     },
     "FailureClass": {
@@ -1278,6 +1406,11 @@
         "account_id",
         "role"
       ],
+      "type": "object"
+    },
+    "OpsEventPayload": {
+      "additionalProperties": true,
+      "description": "Generic bounded/redacted payload for additive supervisor/update/checkout events.\n\nIndividual event families carry their own documented bounded fields; this schema keeps the\nevent catalog complete without tightening additive payloads into breaking shapes.",
       "type": "object"
     },
     "ProjectEventPayload": {
@@ -2568,6 +2701,138 @@
       "payload_ref": "#/$defs/AuditCreatedPayload",
       "payload_schema": "AuditCreatedPayload",
       "type": "audit.created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/AuditReportCreatedPayload",
+      "payload_schema": "AuditReportCreatedPayload",
+      "type": "audit.report_created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/AuditRemediationCreatedPayload",
+      "payload_schema": "AuditRemediationCreatedPayload",
+      "type": "audit.remediation_created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.plan_published",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.queue_started",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.queue_stopped",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.command_cancelled",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.project_drained",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.deploy_drain_started",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.deploy_drain_drained",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.deploy_drain_timed_out",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.deploy_drain_resumed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_requested",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_verified",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_draining",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_installed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_restarted",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "worker.update_failed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "checkout.sync_requested",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "checkout.sync_completed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "checkout.sync_skipped",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "checkout.sync_failed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "checkout.sync_retry_scheduled",
       "version": 1
     }
   ]

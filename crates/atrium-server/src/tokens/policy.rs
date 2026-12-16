@@ -162,6 +162,12 @@ async fn enforce_pat(
         .await;
         return Err(insufficient_scope("Worker routes require an agent token."));
     }
+    if path == "/mcp" {
+        // P3-07: the MCP endpoint is POST-only JSON-RPC, so HTTP-method-based read-only rejection
+        // would block read tools. The MCP handler enforces bearer-PAT-only auth, tool scopes,
+        // read-only write rejection and project allowlists per tool call.
+        return Ok(PolicyDecision::default());
+    }
 
     // Compatibility shim for pre-P1-05 fake/legacy PAT principals that carry no token metadata
     // (no token id and no scopes). Real database-backed PATs always have a token id and at least
@@ -276,6 +282,7 @@ async fn enforce_pat(
     Ok(PolicyDecision::default())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn enforce_pat_project_route(
     state: &AppState,
     principal: &Principal,
@@ -361,8 +368,19 @@ async fn enforce_pat_project_route(
     // the handler's documented scope set).
     let board_read =
         matches!(*method, Method::GET | Method::HEAD) && segments.as_slice() == ["board"];
+    // P3-08: project metrics read endpoints accept either `project:read` or `run:read` tokens
+    // (mirroring the metrics handler's documented scope set).
+    let metrics_read =
+        matches!(*method, Method::GET | Method::HEAD) && segments.as_slice() == ["metrics"];
+    // P3-06: audit report reads accept `project:read`, `task:read` or `run:read` tokens.
+    let audit_reports_read =
+        matches!(*method, Method::GET | Method::HEAD) && segments.as_slice() == ["audit-reports"];
     let scope_ok = if board_read {
         principal_has_any_scope(principal, &["project:read", "task:read"])
+    } else if metrics_read {
+        principal_has_any_scope(principal, &["project:read", "run:read"])
+    } else if audit_reports_read {
+        principal_has_any_scope(principal, &["project:read", "task:read", "run:read"])
     } else {
         principal_has_scope(principal, required_scope)
     };

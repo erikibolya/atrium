@@ -38,10 +38,13 @@
 //!
 //! `Implementation`, `VisualTask` and `DesignStudy` use the normal agent + commit + verify +
 //! reviewer flow (policy/merge decisions stay server-side). `Audit` uses a safe read-only path:
-//! the agent runs in the prepared worktree, but the worker never commits, verifies or reviews and
-//! fails with a task-attributable dirty-tree error if the worktree changed. Audit report artifact
-//! handling is deferred (the bounded agent summary is returned as run evidence).
+//! the agent runs in the prepared worktree with the deterministic structured report contract, the
+//! worker never commits, verifies, reviews or merges, requires the worktree/base repository to
+//! remain unchanged, and returns a validated, redacted, bounded `audit_report` in the result.
+//! Malformed/empty audit reports fail with `audit_report_invalid` (configuration classification,
+//! never a fake success); worktree mutation fails with a task-attributable dirty-tree error.
 
+mod audit;
 mod git_facts;
 mod merge_run;
 mod review;

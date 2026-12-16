@@ -28,7 +28,7 @@ use crate::api::http::{
 use crate::auth::Principal;
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult};
-use crate::queue::{ProjectLoopRecord, ProjectLoopState, QueueService, SetProjectLoopStateRequest};
+use crate::queue::{ProjectLoopRecord, ProjectLoopState, QueueService};
 
 /// Returns the loop router merged by [`crate::api::router`].
 pub(crate) fn router() -> Router<AppState> {
@@ -166,19 +166,18 @@ async fn set_loop_state(
     {
         return Err(revision_conflict_error(current.revision));
     }
-    let updated = crate::queue::tx::set_project_loop_state_in_tx(
+    let updated = crate::supervisor::set_project_loop_state_in_tx(
         &mut tx,
-        &SetProjectLoopStateRequest {
-            project_id,
-            state: target,
-            expected_revision: expected,
-            actor_account_id: Some(actor.account_id),
-            now,
-        },
+        project_id,
+        target,
+        expected,
+        Some(actor.account_id),
+        now,
     )
     .await
-    .map_err(map_queue_error)?;
+    .map_err(ApiError::from)?;
     tx.commit().await.map_err(|error| database_error(&error))?;
+    crate::supervisor::wake(crate::supervisor::WakeReason::LoopChanged);
     let counts = load_loop_counts(state, project_id).await?;
     json_ok(&loop_view(&updated, counts)?, Some(updated.revision))
 }

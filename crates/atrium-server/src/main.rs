@@ -20,12 +20,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = listener.local_addr()?;
     tracing::info!(%address, "atrium-server listening");
 
+    let supervisor_enabled = config.supervisor_enabled();
     let state = AppState::new(pool, config);
-    let recovery_task = atrium_server::api::recovery::spawn_recovery_loop(state.clone());
+    let background_task = if supervisor_enabled {
+        atrium_server::supervisor::spawn_supervisor_loop(state.clone())
+    } else {
+        atrium_server::api::recovery::spawn_recovery_loop(state.clone())
+    };
     let serve_result = axum::serve(listener, build_router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await;
-    if let Some(handle) = recovery_task {
+    if let Some(handle) = background_task {
         handle.abort();
     }
     serve_result?;

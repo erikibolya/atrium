@@ -1,0 +1,1537 @@
+//! P3-01 layer 3 real-Postgres tests: plan atomicity/versioning/idempotency, concurrent ticks,
+//! publish-vs-claim race, wake during tick, pause/resume/drain filtering, queue-empty stop/restart,
+//! budget wait/boost gate integration, deploy drain state/wait/idempotency and redaction.
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::too_many_arguments,
+    clippy::unreadable_literal
+)]
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::time::Duration as StdDuration;
+
+use atrium_contracts::budgets::BoostKind as WireBoostKind;
+use atrium_core::TaskKind;
+use atrium_core::budget::BudgetLimit;
+use atrium_server::budgets::{
+    BoostService, BudgetActor, BudgetLimitService, GrantBoostInput, NewSpendEntry,
+    ReplaceBudgetLimitsInput, append_spend_entry_in_tx,
+};
+use atrium_server::queue::{
+    CancelTaskRequest, ClaimContext, ClaimedCommand, CommandCompletionStatus, CommandKind,
+    CompleteCommandRequest, NoopCompletionHook, ProjectLoopState, QueueActor, QueueService,
+    QueueTaskRequest,
+};
+use atrium_server::supervisor::planner::{PlannerInput, PlannerProject, PlannerTask};
+use atrium_server::supervisor::{
+    PlanDecision, SupervisorQueueState, SupervisorService, WakeReason, compute_plan,
+    supervisor_wake_generation, wait_for_supervisor_wake, wake_supervisor,
+};
+use serde_json::json;
+use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use support::db::migrated_test_db_or_skip;
+
+const BASE_UNIX: i64 = 1_800_000_000;
+
+fn fixed(seconds: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(BASE_UNIX + seconds).expect("fixed time")
+}
+
+async fn seed_account_project(pool: &PgPool, slug: &str) -> (Uuid, Uuid) {
+    let account = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts (id, email, display_name) VALUES ($1, $2, 'P301 User')")
+        .bind(account)
+        .bind(format!("{slug}@example.test"))
+        .execute(pool)
+        .await
+        .expect("account");
+    let project = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO projects (id, name, slug, default_branch, created_by) \
+         VALUES ($1, $2, $3, 'dev', $4)",
+    )
+    .bind(project)
+    .bind(format!("Project {slug}"))
+    .bind(slug)
+    .bind(account)
+    .execute(pool)
+    .await
+    .expect("project");
+    (account, project)
+}
+
+async fn seed_ready_task(
+    pool: &PgPool,
+    project: Uuid,
+    title: &str,
+    priority: i32,
+    created_seconds: i64,
+) -> Uuid {
+    let task = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tasks (id, project_id, title, kind, status, priority, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'implementation', 'ready', $4, $5, $5)",
+    )
+    .bind(task)
+    .bind(project)
+    .bind(title)
+    .bind(priority)
+    .bind(fixed(created_seconds))
+    .execute(pool)
+    .await
+    .expect("ready task");
+    task
+}
+
+async fn seed_worker(pool: &PgPool, key: &str, slots: i32, heartbeat_seconds: i64) -> Uuid {
+    let worker = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO workers (id, worker_key, name, version, platform, status, capacity_slots, \
+         last_heartbeat_at) \
+         VALUES ($1, $2, 'P301 Worker', '0.1.0', 'linux', 'idle', $3, $4)",
+    )
+    .bind(worker)
+    .bind(key)
+    .bind(slots)
+    .bind(fixed(heartbeat_seconds))
+    .execute(pool)
+    .await
+    .expect("worker");
+    worker
+}
+
+fn claim_context(worker: Uuid, project: Uuid, now: OffsetDateTime) -> ClaimContext {
+    ClaimContext {
+        worker_id: worker,
+        allowed_project_ids: vec![project],
+        supported_kinds: vec![CommandKind::RunTask],
+        available_slots: 1,
+        now,
+    }
+}
+
+async fn complete_noop(service: &QueueService, claimed: &ClaimedCommand, now: OffsetDateTime) {
+    let request = CompleteCommandRequest {
+        command_id: claimed.command.id,
+        worker_id: claimed.command.worker_id.expect("worker"),
+        lease_id: claimed.lease_id,
+        lease_token: claimed.lease_token.clone(),
+        idempotency_key: Some(claimed.command.idempotency_key.clone()),
+        status: CommandCompletionStatus::Succeeded,
+        result: Some(json!({"branch_name": "atrium/test", "head_commit": "abc123"})),
+        error: None,
+        usage: None,
+        artifacts: Vec::new(),
+        started_at: claimed.command.started_at.or(Some(now)),
+        finished_at: Some(now),
+        now,
+    };
+    service
+        .complete_command(&request, &NoopCompletionHook)
+        .await
+        .expect("complete command");
+}
+
+#[tokio::test]
+async fn tick_publishes_versioned_plan_and_reuses_preexisting_commands() {
+    let Some(db) =
+        migrated_test_db_or_skip("tick_publishes_versioned_plan_and_reuses_preexisting_commands")
+            .await
+    else {
+        return;
+    };
+    let pool = db.pool();
+    let (account, project_a) = seed_account_project(pool, "p301-plan-a").await;
+    let (_account_b, project_b) = seed_account_project(pool, "p301-plan-b").await;
+    seed_worker(pool, "p301-plan-worker", 2, 0).await;
+    let a1 = seed_ready_task(pool, project_a, "A1", 5, 1).await;
+    let a2 = seed_ready_task(pool, project_a, "A2", 4, 2).await;
+    let b1 = seed_ready_task(pool, project_b, "B1", 5, 1).await;
+
+    // P2 hook/path already enqueued A1 before the supervisor tick.
+    let queue = QueueService::new(pool.clone());
+    let queued = queue
+        .queue_task(&QueueTaskRequest {
+            task_id: a1,
+            expected_revision: None,
+            payload: Some(json!({})),
+            priority: None,
+            actor: QueueActor::User(account),
+            now: fixed(0),
+        })
+        .await
+        .expect("pre-queue A1");
+
+    let service = SupervisorService::new(pool.clone());
+    let now = fixed(1);
+    let first = service.tick(now).await.expect("tick");
+    assert!(first.published);
+    let plan = first.plan.expect("plan");
+    assert_eq!(plan.sequence, 1);
+    assert_eq!(plan.version, 1);
+    assert_eq!(plan.queue_state, SupervisorQueueState::Running);
+    assert_eq!(plan.capacity, 2);
+    assert_eq!(plan.entries.len(), 3);
+    assert_eq!(plan.scheduled_count(), 2);
+    let a1_entry = plan
+        .entries
+        .iter()
+        .find(|entry| entry.task_id == a1)
+        .expect("A1 entry");
+    assert_eq!(a1_entry.decision, PlanDecision::Scheduled);
+    assert_eq!(a1_entry.command_id, Some(queued.command.id));
+    assert_eq!(a1_entry.reason, "existing_command");
+    let scheduled_ids: Vec<Uuid> = plan
+        .entries
+        .iter()
+        .filter(|entry| entry.decision == PlanDecision::Scheduled)
+        .map(|entry| entry.task_id)
+        .collect();
+    assert!(scheduled_ids.contains(&a1));
+    assert_eq!(scheduled_ids.len(), 2);
+    let new_task = if scheduled_ids.contains(&a2) { a2 } else { b1 };
+    let a1_commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task'",
+    )
+    .bind(a1)
+    .fetch_one(pool)
+    .await
+    .expect("a1 commands");
+    assert_eq!(a1_commands, 1, "existing command reused, no duplicate");
+    let new_commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task' AND status = 'queued'",
+    )
+    .bind(new_task)
+    .fetch_one(pool)
+    .await
+    .expect("new command");
+    assert_eq!(new_commands, 1);
+    let total_active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE status IN ('queued','claimed','running')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("active commands");
+    assert_eq!(total_active, 2, "no over-allocation beyond pool capacity");
+    // Plan order is written onto command priorities so claim order matches the plan.
+    let ordered_commands: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM worker_commands WHERE status = 'queued' ORDER BY priority DESC, created_at ASC, id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("ordered commands");
+    let plan_commands: Vec<Uuid> = plan
+        .entries
+        .iter()
+        .filter(|entry| entry.decision == PlanDecision::Scheduled)
+        .filter_map(|entry| entry.command_id)
+        .collect();
+    assert_eq!(ordered_commands, plan_commands);
+
+    // Published rows/events/audit persisted in the same transaction.
+    let plans: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_plans")
+        .fetch_one(pool)
+        .await
+        .expect("plans");
+    assert_eq!(plans, 1);
+    let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_plan_entries")
+        .fetch_one(pool)
+        .await
+        .expect("entries");
+    assert_eq!(entries, 3);
+    let plan_events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE type = 'supervisor.plan_published'")
+            .fetch_one(pool)
+            .await
+            .expect("plan events");
+    assert_eq!(plan_events, 1);
+    let plan_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'supervisor.plan_published'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("plan audits");
+    assert_eq!(plan_audits, 1);
+    let rotation_after = plan.rotation_after;
+    let state = service.state_snapshot().await.expect("state");
+    assert_eq!(state.plan_sequence, 1);
+    assert_eq!(state.rotation_offset, rotation_after);
+    assert_eq!(state.queue_state, SupervisorQueueState::Running);
+
+    // Re-tick with the same workload is idempotent: no new plan version, no new commands/events.
+    let second = service.tick(fixed(2)).await.expect("second tick");
+    assert!(!second.published);
+    assert_eq!(second.enqueued_command_ids.len(), 0);
+    assert_eq!(second.plan.as_ref().map(|plan| plan.sequence), Some(1));
+    let plans_after: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_plans")
+        .fetch_one(pool)
+        .await
+        .expect("plans after");
+    assert_eq!(plans_after, 1);
+    let plan_events_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE type = 'supervisor.plan_published'")
+            .fetch_one(pool)
+            .await
+            .expect("plan events after");
+    assert_eq!(plan_events_after, 1);
+    let commands_after: i64 = sqlx::query_scalar("SELECT count(*) FROM worker_commands")
+        .fetch_one(pool)
+        .await
+        .expect("commands after");
+    assert_eq!(commands_after, 2);
+
+    drop(service);
+    drop(queue);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn concurrent_ticks_publish_once_and_enqueue_no_duplicates() {
+    let Some(db) =
+        migrated_test_db_or_skip("concurrent_ticks_publish_once_and_enqueue_no_duplicates").await
+    else {
+        return;
+    };
+    let pool = db.pool();
+    let (_account, project) = seed_account_project(pool, "p301-concurrent").await;
+    seed_worker(pool, "p301-concurrent-worker", 1, 0).await;
+    let _t1 = seed_ready_task(pool, project, "T1", 5, 1).await;
+    let _t2 = seed_ready_task(pool, project, "T2", 4, 2).await;
+    let _t3 = seed_ready_task(pool, project, "T3", 3, 3).await;
+
+    let service = SupervisorService::new(pool.clone());
+    let now = fixed(0);
+    let handles: Vec<_> = (0..3)
+        .map(|_| {
+            let service = service.clone();
+            tokio::spawn(async move { service.tick(now).await })
+        })
+        .collect();
+    let mut outcomes = Vec::new();
+    for handle in handles {
+        outcomes.push(handle.await.expect("join").expect("tick"));
+    }
+    let published = outcomes.iter().filter(|outcome| outcome.published).count();
+    assert_eq!(
+        published, 1,
+        "exactly one concurrent tick publishes the plan"
+    );
+    let plans: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_plans")
+        .fetch_one(pool)
+        .await
+        .expect("plans");
+    assert_eq!(plans, 1);
+    let commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE kind = 'run_task' \
+         AND status IN ('queued','claimed','running')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("commands");
+    assert_eq!(commands, 1, "no duplicate enqueue under concurrent ticks");
+    let enqueue_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'queue.run_task_enqueued'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("enqueue audits");
+    assert_eq!(enqueue_audits, 1);
+    let per_task_dupes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ( \
+            SELECT task_id FROM worker_commands WHERE kind = 'run_task' \
+            AND status IN ('queued','claimed','running') GROUP BY task_id HAVING count(*) > 1 \
+         ) dupes",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("dupes");
+    assert_eq!(per_task_dupes, 0);
+
+    drop(service);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn publish_vs_claim_race_keeps_plan_order_and_single_active_run() {
+    let Some(db) =
+        migrated_test_db_or_skip("publish_vs_claim_race_keeps_plan_order_and_single_active_run")
+            .await
+    else {
+        return;
+    };
+    let pool = db.pool();
+    let (_account, project) = seed_account_project(pool, "p301-race").await;
+    let worker = seed_worker(pool, "p301-race-worker", 1, 0).await;
+    let t1 = seed_ready_task(pool, project, "T1", 5, 1).await;
+    let t2 = seed_ready_task(pool, project, "T2", 1, 2).await;
+    let service = SupervisorService::new(pool.clone());
+    let queue = QueueService::new(pool.clone());
+    let plan = service.tick(fixed(0)).await.expect("initial plan");
+    assert!(plan.published);
+    let first_plan = plan.plan.expect("plan");
+    let first_planned = first_plan
+        .entries
+        .iter()
+        .find(|entry| entry.decision == PlanDecision::Scheduled)
+        .expect("scheduled entry")
+        .task_id;
+    assert_eq!(first_planned, t1);
+    let first_command = first_plan
+        .entries
+        .iter()
+        .find(|entry| entry.task_id == t1)
+        .and_then(|entry| entry.command_id)
+        .expect("first command");
+
+    // Concurrent re-tick and worker claim race on the already published plan.
+    let tick_service = service.clone();
+    let tick_now = fixed(1);
+    let claim_worker = worker;
+    let claim_now = fixed(1);
+    let (tick_result, claim_result) = tokio::join!(
+        async move { tick_service.tick(tick_now).await },
+        async move {
+            let queue = QueueService::new(pool.clone());
+            queue
+                .claim_next(&ClaimContext {
+                    worker_id: claim_worker,
+                    allowed_project_ids: vec![project],
+                    supported_kinds: vec![CommandKind::RunTask],
+                    available_slots: 1,
+                    now: claim_now,
+                })
+                .await
+        }
+    );
+    let tick_result = tick_result.expect("tick race");
+    let claimed = claim_result.expect("claim race");
+    let claimed = if let Some(claimed) = claimed {
+        Some(claimed)
+    } else {
+        Some(
+            queue
+                .claim_next(&ClaimContext {
+                    worker_id: worker,
+                    allowed_project_ids: vec![project],
+                    supported_kinds: vec![CommandKind::RunTask],
+                    available_slots: 1,
+                    now: fixed(2),
+                })
+                .await
+                .expect("second claim")
+                .expect("plan command claimed"),
+        )
+    }
+    .expect("claimed command");
+    assert_eq!(
+        claimed.command.id, first_command,
+        "worker claims the published plan's first command"
+    );
+    assert_eq!(claimed.command.task_id, t1);
+    let _ = tick_result;
+    let active_runtime_dup: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ( \
+            SELECT task_id FROM worker_commands WHERE kind = 'run_task' \
+            AND status IN ('queued','claimed','running') GROUP BY task_id HAVING count(*) > 1 \
+         ) dupes",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("active dupes");
+    assert_eq!(active_runtime_dup, 0);
+    let active_runs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE status IN ('claimed','running')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("active leases");
+    assert_eq!(active_runs, 1, "worker capacity is never over-allocated");
+    let task_state: (String, i32) =
+        sqlx::query_as("SELECT status, attempts_used FROM tasks WHERE id = $1")
+            .bind(t1)
+            .fetch_one(pool)
+            .await
+            .expect("task state");
+    assert_eq!(task_state, ("running".to_owned(), 1));
+    // Second task remains ready and not claimed while capacity is full.
+    let second_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1")
+        .bind(t2)
+        .fetch_one(pool)
+        .await
+        .expect("task2 status");
+    assert_eq!(second_status, "ready");
+    // Plan remains valid JSON-like structure with ordered entries and serialized fields.
+    let latest = service.latest_plan().await.expect("latest").expect("plan");
+    assert!(latest.entries.iter().all(|entry| entry.position < 2));
+    let positions: Vec<u32> = latest.entries.iter().map(|entry| entry.position).collect();
+    assert_eq!(positions, vec![0, 1]);
+
+    drop(service);
+    drop(queue);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn queue_empty_stop_wake_restart_preserves_rotation_and_restart_state() {
+    let Some(db) = migrated_test_db_or_skip(
+        "queue_empty_stop_wake_restart_preserves_rotation_and_restart_state",
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = db.pool();
+    let (_account, project_a) = seed_account_project(pool, "p301-stop-a").await;
+    let (_account_b, project_b) = seed_account_project(pool, "p301-stop-b").await;
+    seed_worker(pool, "p301-stop-worker", 1, 0).await;
+    let a1 = seed_ready_task(pool, project_a, "A1", 0, 1).await;
+    let b1 = seed_ready_task(pool, project_b, "B1", 0, 1).await;
+    let service = SupervisorService::new(pool.clone());
+    let first = service.tick(fixed(0)).await.expect("first tick");
+    assert!(first.published);
+    let first_plan = first.plan.expect("plan");
+    assert_eq!(first_plan.rotation_before, 0);
+    assert_eq!(first_plan.rotation_after, 1);
+    assert_eq!(first_plan.plan_queue_scheduled(), vec![a1]);
+
+    // Cancel both tasks so the durable queue is empty (no Ready, no active commands/runs).
+    let queue = QueueService::new(pool.clone());
+    for task_id in [a1, b1] {
+        queue
+            .cancel_task(&CancelTaskRequest {
+                task_id,
+                expected_revision: None,
+                reason: Some("test cancel".to_owned()),
+                actor: QueueActor::System,
+                now: fixed(1),
+            })
+            .await
+            .expect("cancel task");
+    }
+    let stopped = service.tick(fixed(1)).await.expect("stopped tick");
+    assert!(stopped.published);
+    assert_eq!(stopped.queue_state, SupervisorQueueState::Stopped);
+    let stopped_plan = stopped.plan.expect("stopped plan");
+    assert_eq!(stopped_plan.queue_state, SupervisorQueueState::Stopped);
+    assert_eq!(stopped_plan.entries.len(), 0);
+    assert_eq!(stopped_plan.rotation_before, 1);
+    assert_eq!(stopped_plan.rotation_after, 1);
+    let stopped_events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE type = 'supervisor.queue_stopped'")
+            .fetch_one(pool)
+            .await
+            .expect("stopped event");
+    assert_eq!(stopped_events, 1);
+    let loop_state: String =
+        sqlx::query_scalar("SELECT state FROM project_loops WHERE project_id = $1")
+            .bind(project_a)
+            .fetch_one(pool)
+            .await
+            .expect("loop state");
+    assert_eq!(
+        loop_state, "active",
+        "queue-empty stop never pauses projects"
+    );
+    let done_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tasks WHERE project_id = ANY($1) AND status = 'done'",
+    )
+    .bind(vec![project_a, project_b])
+    .fetch_one(pool)
+    .await
+    .expect("done count");
+    assert_eq!(done_count, 0, "queue-empty stop never marks tasks done");
+    // Idle tick is a no-op publication-wise.
+    let idle = service.tick(fixed(2)).await.expect("idle tick");
+    assert!(!idle.published);
+    assert_eq!(idle.queue_state, SupervisorQueueState::Stopped);
+
+    // Wake during tick: generation captured before tick remains changed and wakes immediately.
+    let observed = supervisor_wake_generation();
+    seed_ready_task(pool, project_a, "A2", 0, 2).await;
+    seed_ready_task(pool, project_b, "B2", 0, 2).await;
+    wake_supervisor(WakeReason::TaskReady);
+    assert!(wait_for_supervisor_wake(observed, StdDuration::from_millis(10)).await);
+    let a2: Uuid = sqlx::query_scalar("SELECT id FROM tasks WHERE title = 'A2'")
+        .fetch_one(pool)
+        .await
+        .expect("A2");
+    let b2: Uuid = sqlx::query_scalar("SELECT id FROM tasks WHERE title = 'B2'")
+        .fetch_one(pool)
+        .await
+        .expect("B2");
+
+    // Simulate a server restart: a new service instance reads all state from Postgres.
+    let restarted = SupervisorService::new(pool.clone());
+    let resumed = restarted.tick(fixed(3)).await.expect("resumed tick");
+    assert!(resumed.published);
+    assert_eq!(resumed.queue_state, SupervisorQueueState::Running);
+    let resumed_plan = resumed.plan.expect("resumed plan");
+    assert_eq!(resumed_plan.sequence, 3);
+    assert_eq!(resumed_plan.rotation_before, 1);
+    assert_eq!(resumed_plan.rotation_after, 0);
+    let scheduled: Vec<Uuid> = resumed_plan
+        .entries
+        .iter()
+        .filter(|entry| entry.decision == PlanDecision::Scheduled)
+        .map(|entry| entry.task_id)
+        .collect();
+    assert_eq!(
+        scheduled,
+        vec![b2],
+        "persisted rotation serves project B first after restart"
+    );
+    assert!(!resumed_plan.plan_queue_has(a2));
+    let started_events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE type = 'supervisor.queue_started'")
+            .fetch_one(pool)
+            .await
+            .expect("started events");
+    assert_eq!(
+        started_events, 2,
+        "initial activation and wake restart each emit one queue_started transition"
+    );
+    let persisted = restarted
+        .state_snapshot()
+        .await
+        .expect("state after restart");
+    assert_eq!(persisted.plan_sequence, 3);
+    assert_eq!(persisted.rotation_offset, 0);
+    assert_eq!(persisted.queue_state, SupervisorQueueState::Running);
+
+    drop(queue);
+    drop(service);
+    drop(restarted);
+    db.cleanup().await.expect("cleanup");
+}
+
+trait PlanTestExt {
+    fn plan_queue_scheduled(&self) -> Vec<Uuid>;
+    fn plan_queue_has(&self, task_id: Uuid) -> bool;
+}
+
+impl PlanTestExt for atrium_server::supervisor::PlanSnapshot {
+    fn plan_queue_scheduled(&self) -> Vec<Uuid> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.decision == PlanDecision::Scheduled)
+            .map(|entry| entry.task_id)
+            .collect()
+    }
+
+    fn plan_queue_has(&self, task_id: Uuid) -> bool {
+        self.plan_queue_scheduled().contains(&task_id)
+    }
+}
+
+#[tokio::test]
+async fn project_pause_resume_and_drain_filter_claims_and_emit_drain_once() {
+    let Some(db) = migrated_test_db_or_skip(
+        "project_pause_resume_and_drain_filter_claims_and_emit_drain_once",
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = db.pool();
+    let (account, project) = seed_account_project(pool, "p301-loop").await;
+    let worker = seed_worker(pool, "p301-loop-worker", 2, 0).await;
+    let task1 = seed_ready_task(pool, project, "L1", 5, 1).await;
+    let task2 = seed_ready_task(pool, project, "L2", 4, 2).await;
+    let task3 = seed_ready_task(pool, project, "L3", 3, 3).await;
+    let service = SupervisorService::new(pool.clone());
+    let queue = QueueService::new(pool.clone());
+
+    let first = service.tick(fixed(0)).await.expect("tick");
+    assert!(first.published);
+    let claimed1 = queue
+        .claim_next(&claim_context(worker, project, fixed(0)))
+        .await
+        .expect("claim")
+        .expect("claimed");
+    assert_eq!(claimed1.command.task_id, task1);
+    let claimed2 = queue
+        .claim_next(&ClaimContext {
+            available_slots: 2,
+            ..claim_context(worker, project, fixed(0))
+        })
+        .await
+        .expect("claim2")
+        .expect("claimed2");
+    assert_eq!(claimed2.command.task_id, task2);
+
+    // Pause stops new claims; active runs stay active.
+    let paused = service
+        .set_project_loop_state(
+            project,
+            ProjectLoopState::Paused,
+            None,
+            Some(account),
+            fixed(1),
+        )
+        .await
+        .expect("pause");
+    assert_eq!(paused.state, ProjectLoopState::Paused);
+    let paused_tick = service.tick(fixed(1)).await.expect("paused tick");
+    let paused_plan = paused_tick.plan.expect("paused plan");
+    assert!(
+        paused_plan.entries.iter().all(|entry| {
+            entry.task_id != task3 || entry.decision == PlanDecision::ProjectPaused
+        })
+    );
+    let paused_claim = queue
+        .claim_next(&claim_context(worker, project, fixed(1)))
+        .await
+        .expect("claim paused");
+    assert!(paused_claim.is_none(), "paused loop blocks new claims");
+    let active_commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE status IN ('claimed','running')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("active");
+    assert_eq!(active_commands, 2, "active runs continue while paused");
+
+    // Resume restarts scheduling and wakes the supervisor.
+    let resumed = service
+        .set_project_loop_state(
+            project,
+            ProjectLoopState::Active,
+            None,
+            Some(account),
+            fixed(2),
+        )
+        .await
+        .expect("resume");
+    assert_eq!(resumed.state, ProjectLoopState::Active);
+    let resumed_tick = service.tick(fixed(2)).await.expect("resumed tick");
+    assert_eq!(resumed_tick.queue_state, SupervisorQueueState::Running);
+    let resumed_plan = resumed_tick.plan.expect("resumed plan");
+    assert!(
+        resumed_plan.entries.iter().all(|entry| {
+            entry.task_id != task3 || entry.decision != PlanDecision::ProjectPaused
+        })
+    );
+    assert!(
+        resumed_plan
+            .entries
+            .iter()
+            .all(|entry| entry.decision != PlanDecision::Scheduled || entry.task_id != task3)
+    );
+
+    // Complete the two active commands, then drain the project with a new active lease.
+    complete_noop(&queue, &claimed1, fixed(3)).await;
+    complete_noop(&queue, &claimed2, fixed(4)).await;
+    // Reset project loop events: drain with zero active leases completes immediately once.
+    let drained = service
+        .set_project_loop_state(
+            project,
+            ProjectLoopState::Draining,
+            None,
+            Some(account),
+            fixed(5),
+        )
+        .await
+        .expect("drain");
+    assert_eq!(drained.state, ProjectLoopState::Draining);
+    let drain_claim = queue
+        .claim_next(&claim_context(worker, project, fixed(5)))
+        .await
+        .expect("claim draining");
+    assert!(drain_claim.is_none(), "draining loop blocks new claims");
+    let drained_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE project_id = $1 AND type = 'supervisor.project_drained'",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .expect("drained events");
+    assert_eq!(drained_events, 1);
+    let drain_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE project_id = $1 AND action = 'supervisor.project_drained'",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .expect("drain audits");
+    assert_eq!(drain_audits, 1);
+    let tick_again = service.tick(fixed(6)).await.expect("drain tick");
+    let _ = tick_again;
+    let evaluate_again = service
+        .evaluate_project_drain(project, fixed(6))
+        .await
+        .expect("evaluate drain");
+    assert!(evaluate_again.is_none(), "drain completion is one-shot");
+    let drained_events_after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE project_id = $1 AND type = 'supervisor.project_drained'",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .expect("drained events after");
+    assert_eq!(drained_events_after, 1);
+
+    // Resume again and confirm scheduling works after drain.
+    service
+        .set_project_loop_state(
+            project,
+            ProjectLoopState::Active,
+            None,
+            Some(account),
+            fixed(7),
+        )
+        .await
+        .expect("resume after drain");
+    let tick_after_resume = service.tick(fixed(7)).await.expect("tick resume");
+    assert_eq!(tick_after_resume.queue_state, SupervisorQueueState::Running);
+    let _ = task3;
+
+    drop(service);
+    drop(queue);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn drain_waits_for_active_leases_and_completes_when_lease_finishes() {
+    let Some(db) =
+        migrated_test_db_or_skip("drain_waits_for_active_leases_and_completes_when_lease_finishes")
+            .await
+    else {
+        return;
+    };
+    let pool = db.pool();
+    let (account, project) = seed_account_project(pool, "p301-drain-wait").await;
+    let worker = seed_worker(pool, "p301-drain-wait-worker", 2, 0).await;
+    let task1 = seed_ready_task(pool, project, "D1", 5, 1).await;
+    let task2 = seed_ready_task(pool, project, "D2", 4, 2).await;
+    let service = SupervisorService::new(pool.clone());
+    let queue = QueueService::new(pool.clone());
+    let _ = service.tick(fixed(0)).await.expect("tick");
+    let claimed1 = queue
+        .claim_next(&claim_context(worker, project, fixed(0)))
+        .await
+        .expect("claim1")
+        .expect("claimed1");
+    let claimed2 = queue
+        .claim_next(&ClaimContext {
+            available_slots: 2,
+            ..claim_context(worker, project, fixed(0))
+        })
+        .await
+        .expect("claim2")
+        .expect("claimed2");
+
+    let draining = service
+        .set_project_loop_state(
+            project,
+            ProjectLoopState::Draining,
+            None,
+            Some(account),
+            fixed(1),
+        )
+        .await
+        .expect("drain");
+    assert_eq!(draining.state, ProjectLoopState::Draining);
+    let events_while_active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE project_id = $1 AND type = 'supervisor.project_drained'",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .expect("events while active");
+    assert_eq!(events_while_active, 0, "drain waits for active leases");
+    let wait = service
+        .evaluate_project_drain(project, fixed(2))
+        .await
+        .expect("evaluate");
+    assert!(wait.is_none());
+    complete_noop(&queue, &claimed1, fixed(2)).await;
+    let partial = service
+        .evaluate_project_drain(project, fixed(3))
+        .await
+        .expect("partial");
+    assert!(partial.is_none(), "one active lease still blocks drain");
+    complete_noop(&queue, &claimed2, fixed(4)).await;
+    let completed = service
+        .evaluate_project_drain(project, fixed(4))
+        .await
+        .expect("completed")
+        .expect("drained");
+    assert_eq!(completed.project_id, project);
+    assert_eq!(completed.revision, draining.revision);
+    let events_after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE project_id = $1 AND type = 'supervisor.project_drained'",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .expect("events after");
+    assert_eq!(events_after, 1);
+    let _ = (task1, task2);
+
+    drop(service);
+    drop(queue);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn budget_wait_keeps_task_ready_cancels_queued_command_and_clears_on_raise() {
+    let Some(db) = migrated_test_db_or_skip(
+        "budget_wait_keeps_task_ready_cancels_queued_command_and_clears_on_raise",
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = db.pool();
+    let (account, project) = seed_account_project(pool, "p301-budget").await;
+    seed_worker(pool, "p301-budget-worker", 1, 0).await;
+    let task = seed_ready_task(pool, project, "B1", 0, 1).await;
+    let queue = QueueService::new(pool.clone());
+    let queued = queue
+        .queue_task(&QueueTaskRequest {
+            task_id: task,
+            expected_revision: None,
+            payload: Some(json!({})),
+            priority: None,
+            actor: QueueActor::User(account),
+            now: fixed(0),
+        })
+        .await
+        .expect("prequeue");
+    let limits = BudgetLimitService::new(pool.clone());
+    limits
+        .replace_limits(
+            project,
+            &ReplaceBudgetLimitsInput {
+                project_limit: BudgetLimit::new(Some(0), None),
+                daily_limit: BudgetLimit::UNLIMITED,
+                task_limits: Vec::new(),
+                expected_revision: None,
+                if_match: None,
+            },
+            fixed(0),
+            None,
+            &BudgetActor::system(),
+        )
+        .await
+        .expect("limits");
+    let mut tx = pool.begin().await.expect("tx");
+    append_spend_entry_in_tx(
+        &mut tx,
+        &NewSpendEntry {
+            project_id: project,
+            task_id: task,
+            run_id: None,
+            attempt: None,
+            source: "test_adjustment".to_owned(),
+            idempotency_key: format!("p301-spend-{task}"),
+            cost_micros: 10,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_known: true,
+            tokens_known: true,
+            occurred_at: fixed(0),
+            created_at: fixed(0),
+        },
+    )
+    .await
+    .expect("spend");
+    tx.commit().await.expect("commit spend");
+
+    let service = SupervisorService::new(pool.clone());
+    let waited = service.tick(fixed(1)).await.expect("wait tick");
+    assert!(waited.published);
+    let plan = waited.plan.expect("plan");
+    let entry = plan
+        .entries
+        .iter()
+        .find(|entry| entry.task_id == task)
+        .expect("task entry");
+    assert_eq!(entry.decision, PlanDecision::BudgetWait);
+    assert!(entry.reason.starts_with("budget_wait:"));
+    assert!(entry.command_id.is_none());
+    let task_state: (String, i32) =
+        sqlx::query_as("SELECT status, attempts_used FROM tasks WHERE id = $1")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .expect("task state");
+    assert_eq!(
+        task_state,
+        ("ready".to_owned(), 0),
+        "budget wait consumes no attempt and stays Ready"
+    );
+    let queued_now: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task' \
+         AND status IN ('queued','claimed','running')",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .expect("queued now");
+    assert_eq!(queued_now, 0, "queued command cancelled for budget wait");
+    let command_status: String =
+        sqlx::query_scalar("SELECT status FROM worker_commands WHERE id = $1")
+            .bind(queued.command.id)
+            .fetch_one(pool)
+            .await
+            .expect("command status");
+    assert_eq!(command_status, "cancelled");
+    let wait_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE project_id = $1 AND type = 'budget.wait_started'",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .expect("wait events");
+    assert_eq!(wait_events, 1);
+    let cancel_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE project_id = $1 AND action = 'supervisor.command_cancelled'",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .expect("cancel audits");
+    assert_eq!(cancel_audits, 1);
+    // Re-tick does not duplicate wait/cancel events or publish a new version.
+    let again = service.tick(fixed(2)).await.expect("wait again");
+    assert!(!again.published);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM events WHERE project_id = $1 AND type = 'budget.wait_started'",
+        )
+        .bind(project)
+        .fetch_one(pool)
+        .await
+        .expect("wait events after"),
+        1
+    );
+
+    // Raising the project budget clears the wait and schedules the task in the same gate tx.
+    limits
+        .replace_limits(
+            project,
+            &ReplaceBudgetLimitsInput {
+                project_limit: BudgetLimit::new(Some(1_000), None),
+                daily_limit: BudgetLimit::UNLIMITED,
+                task_limits: Vec::new(),
+                expected_revision: None,
+                if_match: None,
+            },
+            fixed(3),
+            None,
+            &BudgetActor::system(),
+        )
+        .await
+        .expect("raise limits");
+    let cleared = service.tick(fixed(3)).await.expect("cleared tick");
+    assert!(cleared.published);
+    let cleared_plan = cleared.plan.expect("cleared plan");
+    let cleared_entry = cleared_plan
+        .entries
+        .iter()
+        .find(|entry| entry.task_id == task)
+        .expect("cleared entry");
+    assert_eq!(cleared_entry.decision, PlanDecision::Scheduled);
+    assert!(cleared_entry.command_id.is_some());
+    let cleared_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE project_id = $1 AND type = 'budget.wait_cleared'",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .expect("cleared events");
+    assert_eq!(cleared_events, 1);
+    let attempts: i32 = sqlx::query_scalar("SELECT attempts_used FROM tasks WHERE id = $1")
+        .bind(task)
+        .fetch_one(pool)
+        .await
+        .expect("attempts");
+    assert_eq!(attempts, 0);
+    let queued_after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task' \
+         AND status = 'queued'",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .expect("queued after");
+    assert_eq!(queued_after, 1);
+
+    // Task-level cap blocks for attention through the same gate.
+    let task2 = seed_ready_task(pool, project, "B2", 0, 4).await;
+    limits
+        .replace_limits(
+            project,
+            &ReplaceBudgetLimitsInput {
+                project_limit: BudgetLimit::UNLIMITED,
+                daily_limit: BudgetLimit::UNLIMITED,
+                task_limits: vec![atrium_server::budgets::TaskBudgetLimitRecord {
+                    task_id: task2,
+                    limit: BudgetLimit::new(Some(0), None),
+                }],
+                expected_revision: None,
+                if_match: None,
+            },
+            fixed(4),
+            None,
+            &BudgetActor::system(),
+        )
+        .await
+        .expect("task cap");
+    let mut tx = pool.begin().await.expect("tx2");
+    append_spend_entry_in_tx(
+        &mut tx,
+        &NewSpendEntry {
+            project_id: project,
+            task_id: task2,
+            run_id: None,
+            attempt: None,
+            source: "test_adjustment".to_owned(),
+            idempotency_key: format!("p301-spend-{task2}"),
+            cost_micros: 5,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_known: true,
+            tokens_known: true,
+            occurred_at: fixed(4),
+            created_at: fixed(4),
+        },
+    )
+    .await
+    .expect("spend2");
+    tx.commit().await.expect("commit spend2");
+    // Queue it through the P2 path, then let the supervisor gate it to Blocked.
+    let _ = queue
+        .queue_task(&QueueTaskRequest {
+            task_id: task2,
+            expected_revision: None,
+            payload: Some(json!({})),
+            priority: None,
+            actor: QueueActor::User(account),
+            now: fixed(4),
+        })
+        .await;
+    let blocked = service.tick(fixed(5)).await.expect("block tick");
+    let blocked_plan = blocked.plan.expect("blocked plan");
+    let blocked_entry = blocked_plan
+        .entries
+        .iter()
+        .find(|entry| entry.task_id == task2)
+        .expect("blocked entry");
+    assert_eq!(blocked_entry.decision, PlanDecision::BudgetBlocked);
+    assert!(blocked_entry.reason.starts_with("budget_blocked:"));
+    let blocked_state: (String, Option<String>) =
+        sqlx::query_as("SELECT status, needs_attention_reason FROM tasks WHERE id = $1")
+            .bind(task2)
+            .fetch_one(pool)
+            .await
+            .expect("blocked state");
+    assert_eq!(blocked_state.0, "blocked");
+    assert_eq!(blocked_state.1.as_deref(), Some("budget_exhausted"));
+
+    drop(service);
+    drop(queue);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn boost_feeds_fair_share_capacity_and_expiry_releases_it() {
+    let Some(db) =
+        migrated_test_db_or_skip("boost_feeds_fair_share_capacity_and_expiry_releases_it").await
+    else {
+        return;
+    };
+    let pool = db.pool();
+    let (account, project_a) = seed_account_project(pool, "p301-boost-a").await;
+    let (_account_b, project_b) = seed_account_project(pool, "p301-boost-b").await;
+    seed_worker(pool, "p301-boost-worker", 3, 0).await;
+    sqlx::query(
+        "UPDATE projects SET settings = '{\"supervisor_base_slots\": 1}'::jsonb WHERE id = ANY($1)",
+    )
+    .bind(vec![project_a, project_b])
+    .execute(pool)
+    .await
+    .expect("base slots settings");
+    let _a1 = seed_ready_task(pool, project_a, "BA1", 5, 1).await;
+    let _a2 = seed_ready_task(pool, project_a, "BA2", 4, 2).await;
+    let _b1 = seed_ready_task(pool, project_b, "BB1", 5, 1).await;
+    let _b2 = seed_ready_task(pool, project_b, "BB2", 4, 2).await;
+    let boosts = BoostService::new(pool.clone());
+    let grant = GrantBoostInput {
+        project_id: project_a,
+        kind: WireBoostKind::CapacitySlots,
+        slots: 2,
+        starts_at: fixed(0),
+        expires_at: fixed(0) + Duration::seconds(60),
+        reason: Some("Capacity crunch".to_owned()),
+        created_by: Some(account),
+        now: fixed(0),
+        actor: BudgetActor::user(account, None, None),
+    };
+    let boost = boosts.grant_boost(&grant).await.expect("grant boost");
+    let service = SupervisorService::new(pool.clone());
+    let boosted = service.tick(fixed(0)).await.expect("boosted tick");
+    assert!(boosted.published);
+    let plan = boosted.plan.expect("plan");
+    let a_entries: Vec<_> = plan
+        .entries
+        .iter()
+        .filter(|entry| entry.project_id == project_a)
+        .collect();
+    let b_entries: Vec<_> = plan
+        .entries
+        .iter()
+        .filter(|entry| entry.project_id == project_b)
+        .collect();
+    assert_eq!(
+        a_entries
+            .iter()
+            .filter(|entry| entry.decision == PlanDecision::Scheduled)
+            .count(),
+        2
+    );
+    assert_eq!(
+        b_entries
+            .iter()
+            .filter(|entry| entry.decision == PlanDecision::Scheduled)
+            .count(),
+        1
+    );
+    assert_eq!(a_entries[0].boost_slots, 2);
+    assert_eq!(a_entries[0].boost_active_count, 1);
+    assert_eq!(a_entries[0].project_cap, 3);
+    assert_eq!(b_entries[0].boost_slots, 0);
+    assert_eq!(b_entries[0].project_cap, 1);
+
+    let after_expiry = service.tick(fixed(120)).await.expect("expiry tick");
+    assert!(after_expiry.published);
+    let expired_plan = after_expiry.plan.expect("expired plan");
+    let expired_a = expired_plan
+        .entries
+        .iter()
+        .find(|entry| entry.project_id == project_a)
+        .expect("project a entry");
+    assert_eq!(expired_a.boost_slots, 0);
+    assert_eq!(expired_a.project_cap, 1);
+    let released: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT released_at FROM temporary_boosts WHERE id = $1")
+            .bind(boost.id)
+            .fetch_one(pool)
+            .await
+            .expect("released boost");
+    assert!(released.is_some());
+    let expiry_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE project_id = $1 AND type = 'budget.boost_expired'",
+    )
+    .bind(project_a)
+    .fetch_one(pool)
+    .await
+    .expect("expiry events");
+    assert_eq!(expiry_events, 1);
+
+    drop(service);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn deploy_drain_stops_scheduling_reports_bounded_wait_and_resumes_idempotently() {
+    let Some(db) = migrated_test_db_or_skip(
+        "deploy_drain_stops_scheduling_reports_bounded_wait_and_resumes_idempotently",
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = db.pool();
+    let (account, project) = seed_account_project(pool, "p301-deploy").await;
+    let worker = seed_worker(pool, "p301-deploy-worker", 2, 0).await;
+    let task1 = seed_ready_task(pool, project, "DD1", 5, 1).await;
+    let service = SupervisorService::new(pool.clone());
+    let queue = QueueService::new(pool.clone());
+    let _ = service.tick(fixed(0)).await.expect("tick");
+    let claimed = queue
+        .claim_next(&claim_context(worker, project, fixed(0)))
+        .await
+        .expect("claim")
+        .expect("claimed");
+    let secret = "atr_pat_TEST_p301_deploy_secret_value";
+    let status = service
+        .start_deploy_drain(
+            fixed(1),
+            Some(60_000),
+            Some(&format!("deploy for token={secret}")),
+            Some(account),
+        )
+        .await
+        .expect("start drain");
+    let task2 = seed_ready_task(pool, project, "DD2", 4, 2).await;
+    assert!(status.active);
+    assert!(!status.drained);
+    assert_eq!(status.active_leases, 1);
+    assert_eq!(status.revision, 2);
+    let reason = status.reason.clone().expect("reason");
+    assert!(!reason.contains(secret), "deploy reason must be redacted");
+    assert!(reason.contains("[REDACTED]"));
+    // Idempotent start emits no duplicate start event/revision bump.
+    let second_start = service
+        .start_deploy_drain(fixed(1), Some(60_000), Some("again"), Some(account))
+        .await
+        .expect("start again");
+    assert_eq!(second_start.revision, status.revision);
+    let started_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE type = 'supervisor.deploy_drain_started'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("started events");
+    assert_eq!(started_events, 1);
+
+    // Tick while deploy draining does not enqueue new work (task2 stays without command).
+    let draining_tick = service.tick(fixed(2)).await.expect("drain tick");
+    assert!(draining_tick.deploy_drain.active);
+    let draining_plan = draining_tick.plan.expect("plan");
+    assert!(draining_plan.entries.iter().all(|entry| {
+        entry.decision == PlanDecision::DeployDraining || entry.decision == PlanDecision::NoCapacity
+    }));
+    let task2_queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task' \
+         AND status IN ('queued','claimed','running')",
+    )
+    .bind(task2)
+    .fetch_one(pool)
+    .await
+    .expect("task2 queued");
+    assert_eq!(task2_queued, 0);
+
+    // Bounded wait: active lease blocks drain until completion; timeout is reported once.
+    let before_completion = service
+        .evaluate_deploy_drain(fixed(3))
+        .await
+        .expect("evaluate");
+    assert!(!before_completion.drained);
+    complete_noop(&queue, &claimed, fixed(3)).await;
+    let drained = service
+        .evaluate_deploy_drain(fixed(4))
+        .await
+        .expect("drained");
+    assert!(drained.active);
+    assert!(drained.drained);
+    assert_eq!(drained.active_leases, 0);
+    let drained_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE type = 'supervisor.deploy_drain_drained'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("drained events");
+    assert_eq!(drained_events, 1);
+    let drained_again = service
+        .evaluate_deploy_drain(fixed(5))
+        .await
+        .expect("drained again");
+    assert!(drained_again.drained);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM events WHERE type = 'supervisor.deploy_drain_drained'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("drained events again"),
+        1
+    );
+
+    // Resume is idempotent and restores scheduling/claiming.
+    let resumed = service
+        .resume_deploy_drain(fixed(6), Some(account))
+        .await
+        .expect("resume");
+    assert!(!resumed.active);
+    assert_eq!(resumed.revision, 3);
+    let resumed_again = service
+        .resume_deploy_drain(fixed(6), Some(account))
+        .await
+        .expect("resume again");
+    assert_eq!(resumed_again.revision, resumed.revision);
+    let resumed_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE type = 'supervisor.deploy_drain_resumed'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("resumed events");
+    assert_eq!(resumed_events, 1);
+    let after_resume = service.tick(fixed(7)).await.expect("tick resumed");
+    assert_eq!(after_resume.queue_state, SupervisorQueueState::Running);
+    let claimed_after = queue
+        .claim_next(&claim_context(worker, project, fixed(7)))
+        .await
+        .expect("claim after resume")
+        .expect("resumed deploy drain allows claims again");
+
+    // Timeout path: an active lease past the bounded timeout reports timed_out once.
+    let timed = service
+        .start_deploy_drain(fixed(100), Some(1_000), None, Some(account))
+        .await
+        .expect("start timeout drain");
+    assert!(!timed.timed_out);
+    assert_eq!(timed.active_leases, 1);
+    let timeout_status = service
+        .evaluate_deploy_drain(fixed(103))
+        .await
+        .expect("timeout eval");
+    assert!(timeout_status.timed_out);
+    assert!(!timeout_status.drained);
+    let timeout_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE type = 'supervisor.deploy_drain_timed_out'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("timeout events");
+    assert_eq!(timeout_events, 1);
+    let timeout_again = service
+        .evaluate_deploy_drain(fixed(104))
+        .await
+        .expect("timeout again");
+    assert!(timeout_again.timed_out);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM events WHERE type = 'supervisor.deploy_drain_timed_out'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("timeout events again"),
+        1
+    );
+    complete_noop(&queue, &claimed_after, fixed(105)).await;
+    let drained_after_timeout = service
+        .evaluate_deploy_drain(fixed(105))
+        .await
+        .expect("drained after timeout");
+    assert!(drained_after_timeout.drained);
+    let _ = service.resume_deploy_drain(fixed(106), Some(account)).await;
+    let _ = (task1, task2);
+
+    // No fixture secret or task title ever appears in events/audit payloads.
+    let event_text: Vec<String> = sqlx::query_scalar("SELECT payload::text FROM events")
+        .fetch_all(pool)
+        .await
+        .expect("event payloads");
+    let audit_text: Vec<String> = sqlx::query_scalar("SELECT metadata::text FROM audit_events")
+        .fetch_all(pool)
+        .await
+        .expect("audit metadata");
+    for text in event_text.into_iter().chain(audit_text) {
+        assert!(
+            !text.contains(secret),
+            "secret leaked into audit/event: {text}"
+        );
+        assert!(!text.contains("DD1"), "task title leaked into audit/event");
+        assert!(!text.contains("DD2"), "task title leaked into audit/event");
+    }
+
+    drop(service);
+    drop(queue);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn archived_projects_excluded_and_pure_planner_matches_db_plan_order() {
+    let Some(db) = migrated_test_db_or_skip(
+        "archived_projects_excluded_and_pure_planner_matches_db_plan_order",
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = db.pool();
+    let (account, active_project) = seed_account_project(pool, "p301-active").await;
+    let (_archived_account, archived_project) = seed_account_project(pool, "p301-archived").await;
+    sqlx::query("UPDATE projects SET status = 'archived', archived_at = now() WHERE id = $1")
+        .bind(archived_project)
+        .execute(pool)
+        .await
+        .expect("archive");
+    seed_worker(pool, "p301-active-worker", 1, 0).await;
+    let active_task = seed_ready_task(
+        pool,
+        active_project,
+        "Secret title atr_pat_TEST_title",
+        5,
+        1,
+    )
+    .await;
+    let archived_task = seed_ready_task(pool, archived_project, "Archived task", 9, 1).await;
+    let service = SupervisorService::new(pool.clone());
+    let outcome = service.tick(fixed(0)).await.expect("tick");
+    let plan = outcome.plan.expect("plan");
+    assert_eq!(plan.entries.len(), 1);
+    assert_eq!(plan.entries[0].project_id, active_project);
+    assert_eq!(plan.entries[0].task_id, active_task);
+    let archived_commands: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM worker_commands WHERE task_id = $1")
+            .bind(archived_task)
+            .fetch_one(pool)
+            .await
+            .expect("archived commands");
+    assert_eq!(
+        archived_commands, 0,
+        "archived project tasks never scheduled"
+    );
+    let archived_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1")
+        .bind(archived_task)
+        .fetch_one(pool)
+        .await
+        .expect("archived task status");
+    assert_eq!(archived_status, "ready");
+    let events_text: Vec<String> =
+        sqlx::query_scalar("SELECT payload::text FROM events WHERE type LIKE 'supervisor.%'")
+            .fetch_all(pool)
+            .await
+            .expect("supervisor events");
+    for text in &events_text {
+        assert!(!text.contains("atr_pat_TEST_title"));
+        assert!(!text.contains("Secret title"));
+    }
+
+    // The pure planner produces the same ordered task ids for the same snapshot.
+    let pure = compute_plan(&PlannerInput {
+        now_unix_millis: BASE_UNIX * 1_000,
+        pool_capacity: 1,
+        rotation_offset: 0,
+        deploy_draining: false,
+        projects: vec![PlannerProject {
+            project_id: active_project,
+            loop_state: ProjectLoopState::Active,
+            base_capacity: 1,
+            boosts: Vec::new(),
+        }],
+        tasks: vec![PlannerTask {
+            task_id: active_task,
+            project_id: active_project,
+            priority: 5,
+            created_at: fixed(1),
+            kind: TaskKind::Implementation,
+            existing_command_id: None,
+            exclusion: None,
+            exclusion_reason: None,
+        }],
+        in_flight_by_project: BTreeMap::new(),
+    });
+    assert_eq!(
+        pure.entries
+            .iter()
+            .map(|entry| entry.task_id)
+            .collect::<Vec<_>>(),
+        vec![active_task]
+    );
+    let _ = account;
+
+    drop(service);
+    db.cleanup().await.expect("cleanup");
+}

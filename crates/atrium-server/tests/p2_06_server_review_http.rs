@@ -99,6 +99,7 @@ fn approve_result(branch: &str) -> RunTaskResult {
         dirty_tree: false,
         summary: Some("Completed task".to_owned()),
         artifacts: Vec::new(),
+        audit_report: None,
     }
 }
 
@@ -864,7 +865,7 @@ async fn human_review_approve_enqueues_merge_and_conflict_rules() {
         project,
         run_id,
         &format!("atrium/task-{task_id}"),
-        "merge777",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     )
     .await;
     assert_eq!(
@@ -885,7 +886,7 @@ async fn human_review_approve_enqueues_merge_and_conflict_rules() {
         final_run
             .get::<Option<String>, _>("merge_commit")
             .as_deref(),
-        Some("merge777")
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     );
     let after_merge = send_json(
         &app,
@@ -1116,7 +1117,7 @@ async fn design_study_and_visual_task_never_automerge_human_policy_behaviour() {
         project,
         visual_run,
         &format!("atrium/task-{visual_task}"),
-        "merge888",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     )
     .await;
     assert_eq!(
@@ -1137,7 +1138,7 @@ async fn design_study_and_visual_task_never_automerge_human_policy_behaviour() {
         visual_final_run
             .get::<Option<String>, _>("merge_commit")
             .as_deref(),
-        Some("merge888")
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     );
     db.cleanup().await.expect("cleanup");
 }

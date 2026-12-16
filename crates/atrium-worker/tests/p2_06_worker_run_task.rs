@@ -1365,7 +1365,7 @@ async fn audit_task_is_read_only_and_skips_commit_verify_reviewer() {
     let repo = env.init_repo(PROJECT_ID);
     let base = env.head_of(&repo, "dev");
     let fake = Arc::new(FakeRuntime::with_scripts(vec![FakeScript::success(
-        "Audit report: no issues found.",
+        r#"{"schema_version":1,"summary":"Audit report: no issues found.","scope":{"description":"Full repository read-only audit","paths":["src/"]},"findings":[]}"#,
     )]));
     let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
     let services = env.services();
@@ -1409,8 +1409,10 @@ async fn audit_task_is_read_only_and_skips_commit_verify_reviewer() {
     let env2 = TestEnv::new("audit-modified");
     let _repo2 = env2.init_repo(PROJECT_ID);
     let fake2 = Arc::new(FakeRuntime::new(
-        FakeScript::success("Audit done but edited files.")
-            .with_file_edit("src/lib.rs", "modified\n"),
+        FakeScript::success(
+            r#"{"schema_version":1,"summary":"Audit done but edited files.","scope":{"description":"Full repository read-only audit","paths":["src/"]},"findings":[]}"#,
+        )
+        .with_file_edit("src/lib.rs", "modified\n"),
     ));
     let runtime2: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake2) as Arc<dyn OpenCodeRuntime>;
     let services2 = env2.services();

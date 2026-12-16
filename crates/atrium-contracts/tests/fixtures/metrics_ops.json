@@ -1,0 +1,238 @@
+{
+  "server_time": "2026-12-15T12:35:56.789Z",
+  "as_of": "2026-12-15T12:35:56.789Z",
+  "as_of_seq": 99,
+  "window": {
+    "from": "2026-12-15T10:00:00.000Z",
+    "to": "2026-12-15T13:00:00.000Z",
+    "bucket": "hour"
+  },
+  "runs": {
+    "total_runs": 4,
+    "tasks_with_runs": 3,
+    "by_status": {
+      "starting": 0,
+      "running": 1,
+      "waiting_for_approval": 0,
+      "succeeded": 1,
+      "failed": 2,
+      "cancelled": 0,
+      "total": 4
+    },
+    "active_runs": 1,
+    "retry_runs": 1,
+    "max_attempt_number": 2,
+    "verify": {
+      "passed": 1,
+      "failed": 1,
+      "not_run": 2,
+      "total": 4
+    },
+    "durations": {
+      "started_runs": 3,
+      "finished_runs": 3,
+      "timed_runs": 2,
+      "total_ms": 7000,
+      "average_ms": 3500,
+      "max_ms": 5000
+    },
+    "completed_runs": 3,
+    "merged_runs": 1
+  },
+  "throughput": [
+    {
+      "bucket_start": "2026-12-15T10:00:00.000Z",
+      "bucket_end": "2026-12-15T11:00:00.000Z",
+      "runs_started": 1,
+      "runs_finished": 0,
+      "runs_succeeded": 0,
+      "runs_failed": 0,
+      "runs_cancelled": 0
+    },
+    {
+      "bucket_start": "2026-12-15T11:00:00.000Z",
+      "bucket_end": "2026-12-15T12:00:00.000Z",
+      "runs_started": 1,
+      "runs_finished": 2,
+      "runs_succeeded": 1,
+      "runs_failed": 1,
+      "runs_cancelled": 0
+    },
+    {
+      "bucket_start": "2026-12-15T12:00:00.000Z",
+      "bucket_end": "2026-12-15T13:00:00.000Z",
+      "runs_started": 1,
+      "runs_finished": 1,
+      "runs_succeeded": 0,
+      "runs_failed": 1,
+      "runs_cancelled": 0
+    }
+  ],
+  "tasks": {
+    "total_tasks": 6,
+    "by_status": {
+      "backlog": 1,
+      "ready": 1,
+      "running": 1,
+      "review": 0,
+      "done": 1,
+      "blocked": 2,
+      "cancelled": 0,
+      "total": 6
+    },
+    "blocked_tasks": 2,
+    "needs_attention_tasks": 3,
+    "repeated_failure_tasks": 1,
+    "tasks_with_feedback_signature": 1,
+    "tasks_with_agent_attempts": 2,
+    "tasks_with_infra_attempts": 1,
+    "agent_attempts_total": 3,
+    "infra_attempts_total": 2
+  },
+  "failures": {
+    "classified_failures": 2,
+    "infrastructure": 1,
+    "task_attributable": 1,
+    "review_rejection": 0,
+    "configuration": 0,
+    "non_infrastructure": 1,
+    "by_reason": [
+      {
+        "reason": "timeout",
+        "count": 1
+      },
+      {
+        "reason": "verify_failed",
+        "count": 1
+      }
+    ]
+  },
+  "reviews": {
+    "total_decisions": 3,
+    "approve": 1,
+    "reject": 1,
+    "request_changes": 1,
+    "reviewer_agent": 2,
+    "human": 1,
+    "system": 0,
+    "with_feedback_signature": 2,
+    "distinct_feedback_signatures": 2
+  },
+  "cost": {
+    "entries": 3,
+    "cost_micros": 375000,
+    "tokens_in": 1200,
+    "tokens_out": 300,
+    "total_tokens": 1500,
+    "known_cost_entries": 2,
+    "unknown_cost_entries": 1,
+    "known_token_entries": 2,
+    "unknown_token_entries": 1,
+    "by_bucket": [
+      {
+        "bucket_start": "2026-12-15T10:00:00.000Z",
+        "bucket_end": "2026-12-15T11:00:00.000Z",
+        "entries": 1,
+        "cost_micros": 125000,
+        "tokens_in": 400,
+        "tokens_out": 100,
+        "total_tokens": 500,
+        "known_cost_entries": 1,
+        "unknown_cost_entries": 0,
+        "known_token_entries": 1,
+        "unknown_token_entries": 0
+      },
+      {
+        "bucket_start": "2026-12-15T11:00:00.000Z",
+        "bucket_end": "2026-12-15T12:00:00.000Z",
+        "entries": 1,
+        "cost_micros": 250000,
+        "tokens_in": 800,
+        "tokens_out": 200,
+        "total_tokens": 1000,
+        "known_cost_entries": 1,
+        "unknown_cost_entries": 0,
+        "known_token_entries": 1,
+        "unknown_token_entries": 0
+      },
+      {
+        "bucket_start": "2026-12-15T12:00:00.000Z",
+        "bucket_end": "2026-12-15T13:00:00.000Z",
+        "entries": 1,
+        "cost_micros": 0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "total_tokens": 0,
+        "known_cost_entries": 0,
+        "unknown_cost_entries": 1,
+        "known_token_entries": 0,
+        "unknown_token_entries": 1
+      }
+    ]
+  },
+  "workers": {
+    "registered": 4,
+    "online": 1,
+    "idle": 1,
+    "busy": 0,
+    "offline": 1,
+    "revoked": 1,
+    "degraded": 1,
+    "draining": 0,
+    "updating": 0,
+    "stale_build": 1,
+    "total_capacity_slots": 6,
+    "used_slots": 2,
+    "active_leases": 2
+  },
+  "queue": {
+    "commands": {
+      "queued": 1,
+      "claimed": 1,
+      "running": 1,
+      "completed": 1,
+      "failed": 1,
+      "cancelled": 0,
+      "total": 5
+    },
+    "tasks": {
+      "backlog": 1,
+      "ready": 1,
+      "running": 1,
+      "review": 0,
+      "done": 1,
+      "blocked": 2,
+      "cancelled": 0,
+      "total": 6
+    },
+    "active_leases": 2,
+    "expired_leases": 1,
+    "pending_recovery": 1,
+    "oldest_queued_age_ms": 60000,
+    "oldest_queued_at": "2026-12-15T12:34:56.789Z",
+    "oldest_queued_command_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10",
+    "stuck_runs": 1,
+    "loops": {
+      "active": 1,
+      "paused": 1,
+      "draining": 1,
+      "total": 3
+    }
+  },
+  "projects": [
+    {
+      "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+      "project_name": "Atrium",
+      "project_status": "active",
+      "loop_state": "active",
+      "loop_revision": 3,
+      "ready_tasks": 1,
+      "running_tasks": 1,
+      "blocked_tasks": 2,
+      "needs_attention_tasks": 3,
+      "queued_commands": 1,
+      "active_commands": 2,
+      "active_runs": 1
+    }
+  ]
+}

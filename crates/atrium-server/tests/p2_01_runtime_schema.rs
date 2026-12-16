@@ -412,7 +412,7 @@ async fn runtime_schema_columns_constraints_indexes_and_triggers_exist() {
     assert_db_error(
         sqlx::query(
             "INSERT INTO worker_commands (id, project_id, task_id, kind, idempotency_key) \
-             VALUES ($1, $2, $3, 'opencode', 'bad-kind')",
+             VALUES ($1, $2, $3, 'not-a-kind', 'bad-kind')",
         )
         .bind(new_id())
         .bind(project)

@@ -180,6 +180,7 @@ fn success_result() -> CommandExecutionResult {
             dirty_tree: false,
             summary: Some("Test task completed".to_owned()),
             artifacts: Vec::new(),
+            audit_report: None,
         }));
     execution.usage = Some(TokenUsage {
         input_tokens: 3,

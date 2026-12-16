@@ -1,0 +1,1218 @@
+//! Read-only PostgreSQL metrics and Ops snapshot service (P3-08).
+//!
+//! Every public loader opens one repeatable-read, read-only transaction so all counters and
+//! series in a response describe the same database snapshot. Callers that need authorization in
+//! the same snapshot (the HTTP handlers) call the `*_in_tx` variants after setting the transaction
+//! mode and authorizing the principal. `now` is always passed explicitly by the caller; no wall
+//! clock is read here.
+//!
+//! Window semantics:
+//! - run counters/statuses/failures/verify/durations/retries count runs whose `created_at` is in
+//!   `[from, to)`;
+//! - throughput buckets count run starts (`started_at`) and finishes (`finished_at`) in
+//!   `[from, to)`, including runs created before the window;
+//! - review decision counts use `review_decisions.created_at` in `[from, to)`;
+//! - costs/tokens use P3-04 `spend_ledger.occurred_at` in `[from, to)` (integer `cost_micros`,
+//!   missing-cost rows counted separately, never float `runs.cost_usd`);
+//! - task, task-attempt, loop, worker and queue counters are current snapshot values at `now`.
+//!
+//! No query scans the raw `events` table: only the latest stream sequence (`MAX(seq)`) is read
+//! using its index. No writes, events or audit rows are produced by these loaders.
+
+use std::collections::BTreeMap;
+
+use atrium_contracts::ids::{CommandId, ProjectId, WorkerId};
+use atrium_contracts::metrics::{
+    CommandStatusCountsView, CostMetricsView, FailureMetricsView, LoopStateCountsView,
+    MetricsBucket, MetricsQuery, OpsMetricsView, OpsQueueView, OpsWorkersView,
+    ProjectLoopSummaryView, ProjectMetricsView, ProjectQueueSummaryView, QueueHealthView,
+    ReviewMetricsView, RunDurationMetricsView, RunMetricsView, RunStatusCountsView,
+    TaskMetricsView, TaskStatusCountsView, ThroughputBucketView, VerifyMetricsView,
+    WorkerHealthSummaryView, WorkerHealthView,
+};
+use atrium_contracts::ops::ProjectLoopState as WireProjectLoopState;
+use atrium_contracts::projects::ProjectStatus;
+use atrium_contracts::time::Timestamp;
+use atrium_core::redaction::{RedactionConfig, bound_text};
+use atrium_core::{RunStatus, TaskStatus};
+use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::api::http::{
+    database_error, datetime_from_timestamp, query_validation_failed, timestamp_from_datetime,
+};
+use crate::error::{ApiError, ApiResult};
+use crate::metrics::pure::{
+    BucketBounds, CostBucketRow, ResolvedMetricsWindow, ThroughputFinishedRow,
+    ThroughputStartedRow, WorkerHealthFact, add_u64, average_u64, clock_millis,
+    effective_worker_status, finalize_cost_metrics, finalize_throughput_buckets,
+    resolve_metrics_window, summarize_failures, summarize_worker_health,
+};
+use crate::queue::{
+    CommandStatus, DEFAULT_WORKER_OFFLINE_AFTER, ProjectLoopState as QueueLoopState, WorkerStatus,
+    parse_failure_class, parse_failure_reason, parse_run_status, parse_task_status,
+};
+
+const RUN_AGGREGATE_SQL: &str = "SELECT \
+    COUNT(*)::bigint AS total_runs, \
+    COUNT(DISTINCT r.task_id)::bigint AS tasks_with_runs, \
+    COALESCE(MAX(r.attempt_number), 0)::bigint AS max_attempt_number, \
+    COUNT(*) FILTER (WHERE r.attempt_number > 1)::bigint AS retry_runs, \
+    COUNT(*) FILTER (WHERE r.started_at IS NOT NULL)::bigint AS started_runs, \
+    COUNT(*) FILTER (WHERE r.finished_at IS NOT NULL)::bigint AS finished_runs, \
+    COUNT(*) FILTER ( \
+        WHERE r.started_at IS NOT NULL AND r.finished_at IS NOT NULL \
+          AND r.finished_at >= r.started_at \
+    )::bigint AS timed_runs, \
+    LEAST(COALESCE(SUM(ROUND(EXTRACT(EPOCH FROM (r.finished_at - r.started_at)) * 1000)) \
+        FILTER (WHERE r.started_at IS NOT NULL AND r.finished_at IS NOT NULL \
+            AND r.finished_at >= r.started_at), 0), 9223372036854775807)::bigint AS total_duration_ms, \
+    LEAST(COALESCE(MAX(ROUND(EXTRACT(EPOCH FROM (r.finished_at - r.started_at)) * 1000)) \
+        FILTER (WHERE r.started_at IS NOT NULL AND r.finished_at IS NOT NULL \
+            AND r.finished_at >= r.started_at), 0), 9223372036854775807)::bigint AS max_duration_ms, \
+    COUNT(*) FILTER (WHERE r.verify_exit_code = 0)::bigint AS verify_passed, \
+    COUNT(*) FILTER (WHERE r.verify_exit_code IS NOT NULL AND r.verify_exit_code <> 0)::bigint \
+        AS verify_failed, \
+    COUNT(*) FILTER (WHERE r.verify_exit_code IS NULL)::bigint AS verify_not_run, \
+    COUNT(*) FILTER (WHERE r.merge_commit IS NOT NULL)::bigint AS merged_runs \
+ FROM runs r JOIN tasks t ON t.id = r.task_id \
+ WHERE ($1::uuid IS NULL OR t.project_id = $1) \
+   AND r.created_at >= $2 AND r.created_at < $3";
+
+const RUN_STATUS_SQL: &str = "SELECT r.status, COUNT(*)::bigint AS count \
+ FROM runs r JOIN tasks t ON t.id = r.task_id \
+ WHERE ($1::uuid IS NULL OR t.project_id = $1) \
+   AND r.created_at >= $2 AND r.created_at < $3 \
+ GROUP BY r.status";
+
+const RUN_FAILURE_SQL: &str = "SELECT r.failure_class, r.failure_reason, COUNT(*)::bigint AS count \
+ FROM runs r JOIN tasks t ON t.id = r.task_id \
+ WHERE ($1::uuid IS NULL OR t.project_id = $1) \
+   AND r.created_at >= $2 AND r.created_at < $3 \
+   AND r.failure_class IS NOT NULL \
+ GROUP BY r.failure_class, r.failure_reason";
+
+const TASK_AGGREGATE_SQL: &str = "SELECT \
+    COUNT(*)::bigint AS total_tasks, \
+    COUNT(*) FILTER (WHERE status = 'blocked' OR \
+        (needs_attention_reason IS NOT NULL AND btrim(needs_attention_reason) <> ''))::bigint \
+        AS needs_attention_tasks, \
+    COUNT(*) FILTER (WHERE same_signature_streak > 1)::bigint AS repeated_failure_tasks, \
+    COUNT(*) FILTER (WHERE last_feedback_signature IS NOT NULL)::bigint \
+        AS tasks_with_feedback_signature, \
+    COUNT(*) FILTER (WHERE attempts_used > 0)::bigint AS tasks_with_agent_attempts, \
+    COUNT(*) FILTER (WHERE infra_attempts > 0)::bigint AS tasks_with_infra_attempts, \
+    LEAST(COALESCE(SUM(attempts_used::bigint), 0), 9223372036854775807)::bigint \
+        AS agent_attempts_total, \
+    LEAST(COALESCE(SUM(infra_attempts::bigint), 0), 9223372036854775807)::bigint \
+        AS infra_attempts_total \
+ FROM tasks WHERE ($1::uuid IS NULL OR project_id = $1)";
+
+const TASK_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint AS count FROM tasks \
+ WHERE ($1::uuid IS NULL OR project_id = $1) GROUP BY status";
+
+const REVIEW_SQL: &str = "SELECT \
+    COUNT(*)::bigint AS total_decisions, \
+    COUNT(*) FILTER (WHERE d.verdict = 'approve')::bigint AS approve, \
+    COUNT(*) FILTER (WHERE d.verdict = 'reject')::bigint AS reject, \
+    COUNT(*) FILTER (WHERE d.verdict = 'request_changes')::bigint AS request_changes, \
+    COUNT(*) FILTER (WHERE d.source = 'reviewer_agent')::bigint AS reviewer_agent, \
+    COUNT(*) FILTER (WHERE d.source = 'human')::bigint AS human, \
+    COUNT(*) FILTER (WHERE d.source = 'system')::bigint AS system, \
+    COUNT(*) FILTER (WHERE d.feedback_signature IS NOT NULL)::bigint \
+        AS with_feedback_signature, \
+    COUNT(DISTINCT d.feedback_signature) FILTER (WHERE d.feedback_signature IS NOT NULL)::bigint \
+        AS distinct_feedback_signatures \
+ FROM review_decisions d JOIN tasks t ON t.id = d.task_id \
+ WHERE ($1::uuid IS NULL OR t.project_id = $1) \
+   AND d.created_at >= $2 AND d.created_at < $3";
+
+const WORKER_ROWS_SQL: &str = "SELECT id, worker_key, name, version, build_commit, \
+    opencode_version, platform, arch, capacity_slots, status, last_heartbeat_at, registered_at, \
+    updated_at, revoked_at, stale_build \
+ FROM workers ORDER BY id ASC";
+
+/// PostgreSQL-backed metrics and Ops read-model service.
+#[derive(Debug, Clone)]
+pub struct MetricsService {
+    pool: PgPool,
+    expected_commit: Option<String>,
+    worker_offline_after: Duration,
+}
+
+impl MetricsService {
+    /// Creates a read-only metrics service over the shared pool.
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            expected_commit: None,
+            worker_offline_after: DEFAULT_WORKER_OFFLINE_AFTER,
+        }
+    }
+
+    /// Sets the configured expected worker build commit echoed in Ops worker snapshots.
+    #[must_use]
+    pub fn with_expected_commit(mut self, expected_commit: Option<&str>) -> Self {
+        self.expected_commit = expected_commit
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        self
+    }
+
+    /// Overrides the stale-heartbeat offline threshold (defaults to the queue recovery threshold).
+    #[must_use]
+    pub const fn with_worker_offline_after(mut self, offline_after: Duration) -> Self {
+        self.worker_offline_after = offline_after;
+        self
+    }
+
+    /// Returns the underlying PostgreSQL pool.
+    #[must_use]
+    pub const fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Returns the configured expected worker build commit, when set.
+    #[must_use]
+    pub fn expected_commit(&self) -> Option<&str> {
+        self.expected_commit.as_deref()
+    }
+
+    /// Loads project metrics in its own repeatable-read, read-only snapshot transaction.
+    ///
+    /// The HTTP handler authorizes the actor inside the same snapshot and calls
+    /// [`Self::load_project_metrics_in_tx`]; this wrapper is the public service entry point for
+    /// non-HTTP consumers and repository tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shared API error envelope for validation, database or corrupt-row failures.
+    pub async fn load_project_metrics(
+        &self,
+        project_id: Uuid,
+        query: &MetricsQuery,
+        now: OffsetDateTime,
+    ) -> ApiResult<ProjectMetricsView> {
+        let mut tx = self.begin_snapshot_tx().await?;
+        let view = self
+            .load_project_metrics_in_tx(&mut tx, project_id, query, now)
+            .await?;
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        Ok(view)
+    }
+
+    /// Loads project metrics inside an existing repeatable-read, read-only transaction.
+    ///
+    /// The query is validated here; the caller is responsible for having authorized access to
+    /// `project_id` in the same snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shared API error envelope for validation, database or corrupt-row failures.
+    #[allow(clippy::too_many_lines)]
+    pub async fn load_project_metrics_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        project_id: Uuid,
+        query: &MetricsQuery,
+        now: OffsetDateTime,
+    ) -> ApiResult<ProjectMetricsView> {
+        let now_ms = clock_millis(now);
+        let server_time = timestamp_from_millis(now_ms)?;
+        let resolved = resolve_window(query, now_ms)?;
+        let from_dt = datetime_from_timestamp(resolved.window.from)?;
+        let to_dt = datetime_from_timestamp(resolved.window.to)?;
+        let bucket = resolved.window.bucket;
+        let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM projects WHERE id = $1")
+            .bind(project_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?;
+        if exists.is_none() {
+            return Err(ApiError::not_found());
+        }
+        let as_of_seq = project_seq_in_tx(tx.as_mut(), project_id).await?;
+        let runs = load_run_metrics_in_tx(tx.as_mut(), Some(project_id), from_dt, to_dt).await?;
+        let throughput = load_throughput_in_tx(
+            tx.as_mut(),
+            Some(project_id),
+            from_dt,
+            to_dt,
+            bucket,
+            &resolved.buckets,
+        )
+        .await?;
+        let tasks = load_task_metrics_in_tx(tx.as_mut(), Some(project_id)).await?;
+        let failures = load_failures_in_tx(tx.as_mut(), Some(project_id), from_dt, to_dt).await?;
+        let reviews = load_reviews_in_tx(tx.as_mut(), Some(project_id), from_dt, to_dt).await?;
+        let cost = load_cost_in_tx(
+            tx.as_mut(),
+            Some(project_id),
+            from_dt,
+            to_dt,
+            bucket,
+            &resolved.buckets,
+        )
+        .await?;
+        let loop_summary =
+            load_project_loop_summary_in_tx(tx.as_mut(), project_id, &tasks, server_time).await?;
+        Ok(ProjectMetricsView {
+            project_id: ProjectId::from_uuid(project_id),
+            server_time,
+            as_of: server_time,
+            as_of_seq,
+            window: resolved.window,
+            runs,
+            throughput,
+            tasks,
+            failures,
+            reviews,
+            cost,
+            loop_summary,
+        })
+    }
+
+    /// Loads global Ops metrics in its own repeatable-read, read-only snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shared API error envelope for validation, database or corrupt-row failures.
+    pub async fn load_ops_metrics(
+        &self,
+        query: &MetricsQuery,
+        now: OffsetDateTime,
+    ) -> ApiResult<OpsMetricsView> {
+        let mut tx = self.begin_snapshot_tx().await?;
+        let view = self.load_ops_metrics_in_tx(&mut tx, query, now).await?;
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        Ok(view)
+    }
+
+    /// Loads global Ops metrics inside an existing snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shared API error envelope for validation, database or corrupt-row failures.
+    #[allow(clippy::too_many_lines)]
+    pub async fn load_ops_metrics_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        query: &MetricsQuery,
+        now: OffsetDateTime,
+    ) -> ApiResult<OpsMetricsView> {
+        let now_ms = clock_millis(now);
+        let server_time = timestamp_from_millis(now_ms)?;
+        let resolved = resolve_window(query, now_ms)?;
+        let from_dt = datetime_from_timestamp(resolved.window.from)?;
+        let to_dt = datetime_from_timestamp(resolved.window.to)?;
+        let bucket = resolved.window.bucket;
+        let as_of_seq = global_seq_in_tx(tx.as_mut()).await?;
+        let runs = load_run_metrics_in_tx(tx.as_mut(), None, from_dt, to_dt).await?;
+        let throughput =
+            load_throughput_in_tx(tx.as_mut(), None, from_dt, to_dt, bucket, &resolved.buckets)
+                .await?;
+        let tasks = load_task_metrics_in_tx(tx.as_mut(), None).await?;
+        let failures = load_failures_in_tx(tx.as_mut(), None, from_dt, to_dt).await?;
+        let reviews = load_reviews_in_tx(tx.as_mut(), None, from_dt, to_dt).await?;
+        let cost =
+            load_cost_in_tx(tx.as_mut(), None, from_dt, to_dt, bucket, &resolved.buckets).await?;
+        let (_, workers, _) = self.load_workers_in_tx(tx.as_mut(), now_ms).await?;
+        let queue = load_queue_health_in_tx(tx.as_mut(), now_ms, now, &tasks.by_status).await?;
+        let projects = load_project_summaries_in_tx(tx.as_mut()).await?;
+        Ok(OpsMetricsView {
+            server_time,
+            as_of: server_time,
+            as_of_seq,
+            window: resolved.window,
+            runs,
+            throughput,
+            tasks,
+            failures,
+            reviews,
+            cost,
+            workers,
+            queue,
+            projects,
+        })
+    }
+
+    /// Loads the global worker health snapshot in its own snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shared API error envelope for database or corrupt-row failures.
+    pub async fn load_ops_workers(&self, now: OffsetDateTime) -> ApiResult<OpsWorkersView> {
+        let mut tx = self.begin_snapshot_tx().await?;
+        let view = self.load_ops_workers_in_tx(&mut tx, now).await?;
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        Ok(view)
+    }
+
+    /// Loads the global worker health snapshot inside an existing snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shared API error envelope for database or corrupt-row failures.
+    pub async fn load_ops_workers_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        now: OffsetDateTime,
+    ) -> ApiResult<OpsWorkersView> {
+        let now_ms = clock_millis(now);
+        let server_time = timestamp_from_millis(now_ms)?;
+        let as_of_seq = global_seq_in_tx(tx.as_mut()).await?;
+        let (expected_commit, summary, workers) =
+            self.load_workers_in_tx(tx.as_mut(), now_ms).await?;
+        Ok(OpsWorkersView {
+            server_time,
+            as_of: server_time,
+            as_of_seq,
+            expected_commit,
+            summary,
+            workers,
+        })
+    }
+
+    /// Loads the global queue health snapshot in its own snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shared API error envelope for database or corrupt-row failures.
+    pub async fn load_ops_queue(&self, now: OffsetDateTime) -> ApiResult<OpsQueueView> {
+        let mut tx = self.begin_snapshot_tx().await?;
+        let view = self.load_ops_queue_in_tx(&mut tx, now).await?;
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        Ok(view)
+    }
+
+    /// Loads the global queue health snapshot inside an existing snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shared API error envelope for database or corrupt-row failures.
+    pub async fn load_ops_queue_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        now: OffsetDateTime,
+    ) -> ApiResult<OpsQueueView> {
+        let now_ms = clock_millis(now);
+        let server_time = timestamp_from_millis(now_ms)?;
+        let as_of_seq = global_seq_in_tx(tx.as_mut()).await?;
+        let tasks = load_task_metrics_in_tx(tx.as_mut(), None).await?;
+        let health = load_queue_health_in_tx(tx.as_mut(), now_ms, now, &tasks.by_status).await?;
+        let projects = load_project_summaries_in_tx(tx.as_mut()).await?;
+        Ok(OpsQueueView {
+            server_time,
+            as_of: server_time,
+            as_of_seq,
+            health,
+            projects,
+        })
+    }
+
+    async fn begin_snapshot_tx(&self) -> ApiResult<Transaction<'_, Postgres>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| database_error(&error))?;
+        set_repeatable_read_read_only(&mut tx).await?;
+        Ok(tx)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn load_workers_in_tx(
+        &self,
+        conn: &mut PgConnection,
+        now_ms: i64,
+    ) -> ApiResult<(
+        Option<String>,
+        WorkerHealthSummaryView,
+        Vec<WorkerHealthView>,
+    )> {
+        let rows = sqlx::query(WORKER_ROWS_SQL)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|error| database_error(&error))?;
+        let lease_rows = sqlx::query(
+            "SELECT worker_id, COUNT(*)::bigint AS active_leases \
+             FROM worker_commands \
+             WHERE status IN ('claimed', 'running') AND lease_expires_at > $1 \
+               AND worker_id IS NOT NULL \
+             GROUP BY worker_id",
+        )
+        .bind(datetime_from_unix_millis(now_ms)?)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+        let mut active_by_worker: BTreeMap<Uuid, u64> = BTreeMap::new();
+        for row in &lease_rows {
+            let worker_id: Uuid = row
+                .try_get("worker_id")
+                .map_err(|error| database_error(&error))?;
+            active_by_worker.insert(worker_id, row_u64(row, "active_leases")?);
+        }
+        let offline_after_ms = i64::try_from(self.worker_offline_after.whole_milliseconds())
+            .unwrap_or(i64::MAX)
+            .max(0);
+        let mut views = Vec::with_capacity(rows.len());
+        let mut summary_inputs = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let id: Uuid = row.try_get("id").map_err(|error| database_error(&error))?;
+            let status_raw: String = row
+                .try_get("status")
+                .map_err(|error| database_error(&error))?;
+            let stored_status =
+                WorkerStatus::parse(&status_raw).ok_or_else(ApiError::internal_error)?;
+            let last_heartbeat_at: Option<OffsetDateTime> = row
+                .try_get("last_heartbeat_at")
+                .map_err(|error| database_error(&error))?;
+            let registered_at: OffsetDateTime = row
+                .try_get("registered_at")
+                .map_err(|error| database_error(&error))?;
+            let updated_at: OffsetDateTime = row
+                .try_get("updated_at")
+                .map_err(|error| database_error(&error))?;
+            let revoked_at: Option<OffsetDateTime> = row
+                .try_get("revoked_at")
+                .map_err(|error| database_error(&error))?;
+            let stale_build: bool = row
+                .try_get("stale_build")
+                .map_err(|error| database_error(&error))?;
+            let capacity_raw: i32 = row
+                .try_get("capacity_slots")
+                .map_err(|error| database_error(&error))?;
+            let capacity_slots = u64::try_from(capacity_raw).unwrap_or(0);
+            let active_leases = active_by_worker.get(&id).copied().unwrap_or(0);
+            let fact = WorkerHealthFact {
+                status: stored_status,
+                revoked: revoked_at.is_some(),
+                last_heartbeat_at_ms: last_heartbeat_at.map(clock_millis),
+                registered_at_ms: clock_millis(registered_at),
+                stale_build,
+                capacity_slots,
+                active_leases,
+            };
+            let effective = effective_worker_status(&fact, now_ms, offline_after_ms);
+            let reference_ms = fact.last_heartbeat_at_ms.unwrap_or(fact.registered_at_ms);
+            let heartbeat_age_ms = age_ms(now_ms, reference_ms);
+            let worker_key: String = row
+                .try_get("worker_key")
+                .map_err(|error| database_error(&error))?;
+            let name: String = row
+                .try_get("name")
+                .map_err(|error| database_error(&error))?;
+            let version: String = row
+                .try_get("version")
+                .map_err(|error| database_error(&error))?;
+            let build_commit: String = row
+                .try_get("build_commit")
+                .map_err(|error| database_error(&error))?;
+            let opencode_version: Option<String> = row
+                .try_get("opencode_version")
+                .map_err(|error| database_error(&error))?;
+            let platform: String = row
+                .try_get("platform")
+                .map_err(|error| database_error(&error))?;
+            let arch: Option<String> = row
+                .try_get("arch")
+                .map_err(|error| database_error(&error))?;
+            let view = WorkerHealthView {
+                worker_id: WorkerId::from_uuid(id),
+                name: redact_bounded(&name, 200),
+                worker_key: Some(redact_bounded(&worker_key, 200)),
+                version: redact_bounded(&version, 100),
+                build_commit: redact_bounded(&build_commit, 128),
+                opencode_version: opencode_version
+                    .as_deref()
+                    .map(|value| redact_bounded(value, 100)),
+                platform: redact_bounded(&platform, 100),
+                arch: arch.as_deref().map(|value| redact_bounded(value, 100)),
+                status: effective,
+                wire_status: effective.worker_view_status(),
+                stale_build,
+                last_heartbeat_at: last_heartbeat_at.map(timestamp_from_datetime).transpose()?,
+                last_heartbeat_age_ms: Some(heartbeat_age_ms),
+                registered_at: timestamp_from_datetime(registered_at)?,
+                updated_at: timestamp_from_datetime(updated_at)?,
+                revoked_at: revoked_at.map(timestamp_from_datetime).transpose()?,
+                capacity_slots,
+                used_slots: active_leases,
+                active_leases,
+            };
+            summary_inputs.push((effective, fact));
+            views.push(view);
+        }
+        let summary = summarize_worker_health(&summary_inputs);
+        Ok((self.expected_commit.clone(), summary, views))
+    }
+}
+
+/// Sets the current transaction to repeatable-read and read-only before its first query.
+///
+/// # Errors
+///
+/// Returns a generic internal error envelope when PostgreSQL rejects the transaction mode.
+pub async fn set_repeatable_read_read_only(tx: &mut Transaction<'_, Postgres>) -> ApiResult<()> {
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(tx.as_mut())
+        .await
+        .map(|_| ())
+        .map_err(|error| database_error(&error))
+}
+
+fn resolve_window(query: &MetricsQuery, now_ms: i64) -> ApiResult<ResolvedMetricsWindow> {
+    use atrium_contracts::validation::Validate;
+    query.validate().map_err(query_validation_failed)?;
+    resolve_metrics_window(now_ms, query).map_err(query_validation_failed)
+}
+
+fn timestamp_from_millis(ms: i64) -> ApiResult<Timestamp> {
+    Timestamp::from_unix_millis(ms).map_err(|_| ApiError::internal_error())
+}
+
+fn datetime_from_unix_millis(ms: i64) -> ApiResult<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map_err(|_| ApiError::internal_error())
+}
+
+fn datetime_millis(value: OffsetDateTime) -> i64 {
+    i64::try_from(value.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
+}
+
+fn age_ms(now_ms: i64, then_ms: i64) -> u64 {
+    if then_ms >= now_ms {
+        0
+    } else {
+        u64::try_from(i128::from(now_ms) - i128::from(then_ms)).unwrap_or(u64::MAX)
+    }
+}
+
+fn redact_bounded(input: &str, max_chars: usize) -> String {
+    let redacted = RedactionConfig::default()
+        .with_max_chars(max_chars)
+        .redact_text(input);
+    bound_text(&redacted, max_chars)
+}
+
+fn row_u64(row: &PgRow, column: &str) -> ApiResult<u64> {
+    let value: i64 = row
+        .try_get(column)
+        .map_err(|error| database_error(&error))?;
+    u64::try_from(value).map_err(|_| ApiError::internal_error())
+}
+
+fn row_u32(row: &PgRow, column: &str) -> ApiResult<u32> {
+    let value: i64 = row
+        .try_get(column)
+        .map_err(|error| database_error(&error))?;
+    u32::try_from(value).map_err(|_| ApiError::internal_error())
+}
+
+async fn global_seq_in_tx(conn: &mut PgConnection) -> ApiResult<u64> {
+    let seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0)::bigint FROM events")
+        .fetch_one(conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    u64::try_from(seq).map_err(|_| ApiError::internal_error())
+}
+
+async fn project_seq_in_tx(conn: &mut PgConnection, project_id: Uuid) -> ApiResult<u64> {
+    let seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(seq), 0)::bigint FROM events WHERE project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_one(conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    u64::try_from(seq).map_err(|_| ApiError::internal_error())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn load_run_metrics_in_tx(
+    conn: &mut PgConnection,
+    project_id: Option<Uuid>,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+) -> ApiResult<RunMetricsView> {
+    let row = sqlx::query(RUN_AGGREGATE_SQL)
+        .bind(project_id)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    let total_runs = row_u64(&row, "total_runs")?;
+    let tasks_with_runs = row_u64(&row, "tasks_with_runs")?;
+    let max_attempt_number = row_u32(&row, "max_attempt_number")?;
+    let retry_runs = row_u64(&row, "retry_runs")?;
+    let started_runs = row_u64(&row, "started_runs")?;
+    let finished_runs = row_u64(&row, "finished_runs")?;
+    let timed_runs = row_u64(&row, "timed_runs")?;
+    let total_ms = row_u64(&row, "total_duration_ms")?;
+    let max_ms = row_u64(&row, "max_duration_ms")?;
+    let verify_passed = row_u64(&row, "verify_passed")?;
+    let verify_failed = row_u64(&row, "verify_failed")?;
+    let verify_not_run = row_u64(&row, "verify_not_run")?;
+    let merged_runs = row_u64(&row, "merged_runs")?;
+    let mut by_status = RunStatusCountsView::default();
+    let status_rows = sqlx::query(RUN_STATUS_SQL)
+        .bind(project_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    for status_row in &status_rows {
+        let raw: String = status_row
+            .try_get("status")
+            .map_err(|error| database_error(&error))?;
+        let status = parse_run_status(&raw).ok_or_else(ApiError::internal_error)?;
+        let count = row_u64(status_row, "count")?;
+        match status {
+            RunStatus::Starting => by_status.starting = add_u64(by_status.starting, count),
+            RunStatus::Running => by_status.running = add_u64(by_status.running, count),
+            RunStatus::WaitingForApproval => {
+                by_status.waiting_for_approval = add_u64(by_status.waiting_for_approval, count);
+            }
+            RunStatus::Succeeded => by_status.succeeded = add_u64(by_status.succeeded, count),
+            RunStatus::Failed => by_status.failed = add_u64(by_status.failed, count),
+            RunStatus::Cancelled => by_status.cancelled = add_u64(by_status.cancelled, count),
+        }
+    }
+    by_status.total = total_runs;
+    let active_runs = add_u64(
+        add_u64(by_status.starting, by_status.running),
+        by_status.waiting_for_approval,
+    );
+    let completed_runs = add_u64(
+        add_u64(by_status.succeeded, by_status.failed),
+        by_status.cancelled,
+    );
+    Ok(RunMetricsView {
+        total_runs,
+        tasks_with_runs,
+        by_status,
+        active_runs,
+        retry_runs,
+        max_attempt_number,
+        verify: VerifyMetricsView {
+            passed: verify_passed,
+            failed: verify_failed,
+            not_run: verify_not_run,
+            total: add_u64(add_u64(verify_passed, verify_failed), verify_not_run),
+        },
+        durations: RunDurationMetricsView {
+            started_runs,
+            finished_runs,
+            timed_runs,
+            total_ms,
+            average_ms: average_u64(total_ms, timed_runs),
+            max_ms,
+        },
+        completed_runs,
+        merged_runs,
+    })
+}
+
+async fn load_throughput_in_tx(
+    conn: &mut PgConnection,
+    project_id: Option<Uuid>,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+    bucket: MetricsBucket,
+    bounds: &[BucketBounds],
+) -> ApiResult<Vec<ThroughputBucketView>> {
+    let unit = bucket.as_str();
+    let started_sql = format!(
+        "SELECT date_trunc('{unit}', r.started_at, 'UTC') AS bucket_start, \
+                COUNT(*)::bigint AS count \
+         FROM runs r JOIN tasks t ON t.id = r.task_id \
+         WHERE ($1::uuid IS NULL OR t.project_id = $1) \
+           AND r.started_at >= $2 AND r.started_at < $3 \
+         GROUP BY 1 ORDER BY 1"
+    );
+    let started_rows = sqlx::query(sqlx::AssertSqlSafe(started_sql))
+        .bind(project_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    let mut started = Vec::with_capacity(started_rows.len());
+    for row in &started_rows {
+        let bucket_start: OffsetDateTime = row
+            .try_get("bucket_start")
+            .map_err(|error| database_error(&error))?;
+        started.push(ThroughputStartedRow {
+            bucket_start: timestamp_from_datetime(bucket_start)?,
+            count: row_u64(row, "count")?,
+        });
+    }
+    let finished_sql = format!(
+        "SELECT date_trunc('{unit}', r.finished_at, 'UTC') AS bucket_start, \
+                r.status, COUNT(*)::bigint AS count \
+         FROM runs r JOIN tasks t ON t.id = r.task_id \
+         WHERE ($1::uuid IS NULL OR t.project_id = $1) \
+           AND r.finished_at >= $2 AND r.finished_at < $3 \
+         GROUP BY 1, 2 ORDER BY 1, 2"
+    );
+    let finished_rows = sqlx::query(sqlx::AssertSqlSafe(finished_sql))
+        .bind(project_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    let mut finished = Vec::with_capacity(finished_rows.len());
+    for row in &finished_rows {
+        let bucket_start: OffsetDateTime = row
+            .try_get("bucket_start")
+            .map_err(|error| database_error(&error))?;
+        let status_raw: String = row
+            .try_get("status")
+            .map_err(|error| database_error(&error))?;
+        let status = parse_run_status(&status_raw).ok_or_else(ApiError::internal_error)?;
+        finished.push(ThroughputFinishedRow {
+            bucket_start: timestamp_from_datetime(bucket_start)?,
+            status,
+            count: row_u64(row, "count")?,
+        });
+    }
+    Ok(finalize_throughput_buckets(bounds, &started, &finished))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn load_task_metrics_in_tx(
+    conn: &mut PgConnection,
+    project_id: Option<Uuid>,
+) -> ApiResult<TaskMetricsView> {
+    let row = sqlx::query(TASK_AGGREGATE_SQL)
+        .bind(project_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    let total_tasks = row_u64(&row, "total_tasks")?;
+    let needs_attention_tasks = row_u64(&row, "needs_attention_tasks")?;
+    let repeated_failure_tasks = row_u64(&row, "repeated_failure_tasks")?;
+    let tasks_with_feedback_signature = row_u64(&row, "tasks_with_feedback_signature")?;
+    let tasks_with_agent_attempts = row_u64(&row, "tasks_with_agent_attempts")?;
+    let tasks_with_infra_attempts = row_u64(&row, "tasks_with_infra_attempts")?;
+    let agent_attempts_total = row_u64(&row, "agent_attempts_total")?;
+    let infra_attempts_total = row_u64(&row, "infra_attempts_total")?;
+    let mut by_status = TaskStatusCountsView::default();
+    let status_rows = sqlx::query(TASK_STATUS_SQL)
+        .bind(project_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    for status_row in &status_rows {
+        let raw: String = status_row
+            .try_get("status")
+            .map_err(|error| database_error(&error))?;
+        let status = parse_task_status(&raw).ok_or_else(ApiError::internal_error)?;
+        let count = row_u64(status_row, "count")?;
+        match status {
+            TaskStatus::Backlog => by_status.backlog = add_u64(by_status.backlog, count),
+            TaskStatus::Ready => by_status.ready = add_u64(by_status.ready, count),
+            TaskStatus::Running => by_status.running = add_u64(by_status.running, count),
+            TaskStatus::Review => by_status.review = add_u64(by_status.review, count),
+            TaskStatus::Done => by_status.done = add_u64(by_status.done, count),
+            TaskStatus::Blocked => by_status.blocked = add_u64(by_status.blocked, count),
+            TaskStatus::Cancelled => by_status.cancelled = add_u64(by_status.cancelled, count),
+        }
+    }
+    by_status.total = total_tasks;
+    Ok(TaskMetricsView {
+        total_tasks,
+        by_status,
+        blocked_tasks: by_status.blocked,
+        needs_attention_tasks,
+        repeated_failure_tasks,
+        tasks_with_feedback_signature,
+        tasks_with_agent_attempts,
+        tasks_with_infra_attempts,
+        agent_attempts_total,
+        infra_attempts_total,
+    })
+}
+
+async fn load_failures_in_tx(
+    conn: &mut PgConnection,
+    project_id: Option<Uuid>,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+) -> ApiResult<FailureMetricsView> {
+    let rows = sqlx::query(RUN_FAILURE_SQL)
+        .bind(project_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    let mut classes = Vec::new();
+    let mut reasons = Vec::new();
+    for row in &rows {
+        let class_raw: Option<String> = row
+            .try_get("failure_class")
+            .map_err(|error| database_error(&error))?;
+        let Some(class_raw) = class_raw else {
+            continue;
+        };
+        let class = parse_failure_class(&class_raw).ok_or_else(ApiError::internal_error)?;
+        let count = row_u64(row, "count")?;
+        classes.push((class, count));
+        let reason_raw: Option<String> = row
+            .try_get("failure_reason")
+            .map_err(|error| database_error(&error))?;
+        if let Some(reason_raw) = reason_raw {
+            let reason = parse_failure_reason(&reason_raw).ok_or_else(ApiError::internal_error)?;
+            reasons.push((reason, count));
+        }
+    }
+    Ok(summarize_failures(&classes, &reasons))
+}
+
+async fn load_reviews_in_tx(
+    conn: &mut PgConnection,
+    project_id: Option<Uuid>,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+) -> ApiResult<ReviewMetricsView> {
+    let row = sqlx::query(REVIEW_SQL)
+        .bind(project_id)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    Ok(ReviewMetricsView {
+        total_decisions: row_u64(&row, "total_decisions")?,
+        approve: row_u64(&row, "approve")?,
+        reject: row_u64(&row, "reject")?,
+        request_changes: row_u64(&row, "request_changes")?,
+        reviewer_agent: row_u64(&row, "reviewer_agent")?,
+        human: row_u64(&row, "human")?,
+        system: row_u64(&row, "system")?,
+        with_feedback_signature: row_u64(&row, "with_feedback_signature")?,
+        distinct_feedback_signatures: row_u64(&row, "distinct_feedback_signatures")?,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+async fn load_cost_in_tx(
+    conn: &mut PgConnection,
+    project_id: Option<Uuid>,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+    bucket: MetricsBucket,
+    bounds: &[BucketBounds],
+) -> ApiResult<CostMetricsView> {
+    let unit = bucket.as_str();
+    let sql = format!(
+        "SELECT date_trunc('{unit}', s.occurred_at, 'UTC') AS bucket_start, \
+                COUNT(*)::bigint AS entries, \
+                LEAST(COALESCE(SUM(s.cost_micros), 0), 9223372036854775807)::bigint \
+                    AS cost_micros, \
+                LEAST(COALESCE(SUM(s.tokens_in), 0), 9223372036854775807)::bigint \
+                    AS tokens_in, \
+                LEAST(COALESCE(SUM(s.tokens_out), 0), 9223372036854775807)::bigint \
+                    AS tokens_out, \
+                COUNT(*) FILTER (WHERE s.cost_known)::bigint AS known_cost_entries, \
+                COUNT(*) FILTER (WHERE NOT s.cost_known)::bigint AS unknown_cost_entries, \
+                COUNT(*) FILTER (WHERE s.tokens_known)::bigint AS known_token_entries, \
+                COUNT(*) FILTER (WHERE NOT s.tokens_known)::bigint AS unknown_token_entries \
+         FROM spend_ledger s \
+         WHERE ($1::uuid IS NULL OR s.project_id = $1) \
+           AND s.occurred_at >= $2 AND s.occurred_at < $3 \
+         GROUP BY 1 ORDER BY 1"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+    let mut aggregates = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let bucket_start: OffsetDateTime = row
+            .try_get("bucket_start")
+            .map_err(|error| database_error(&error))?;
+        aggregates.push(CostBucketRow {
+            bucket_start: timestamp_from_datetime(bucket_start)?,
+            entries: row_u64(row, "entries")?,
+            cost_micros: row_u64(row, "cost_micros")?,
+            tokens_in: row_u64(row, "tokens_in")?,
+            tokens_out: row_u64(row, "tokens_out")?,
+            known_cost_entries: row_u64(row, "known_cost_entries")?,
+            unknown_cost_entries: row_u64(row, "unknown_cost_entries")?,
+            known_token_entries: row_u64(row, "known_token_entries")?,
+            unknown_token_entries: row_u64(row, "unknown_token_entries")?,
+        });
+    }
+    Ok(finalize_cost_metrics(bounds, &aggregates))
+}
+
+fn wire_loop_state(state: QueueLoopState) -> WireProjectLoopState {
+    match state {
+        QueueLoopState::Active => WireProjectLoopState::Active,
+        QueueLoopState::Paused => WireProjectLoopState::Paused,
+        QueueLoopState::Draining => WireProjectLoopState::Draining,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn load_project_loop_summary_in_tx(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    tasks: &TaskMetricsView,
+    fallback_updated_at: Timestamp,
+) -> ApiResult<ProjectLoopSummaryView> {
+    let loop_row =
+        sqlx::query("SELECT state, revision, updated_at FROM project_loops WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|error| database_error(&error))?;
+    let (state, revision, updated_at) = if let Some(row) = &loop_row {
+        let state_raw: String = row
+            .try_get("state")
+            .map_err(|error| database_error(&error))?;
+        let state = QueueLoopState::parse(&state_raw).ok_or_else(ApiError::internal_error)?;
+        let revision: i64 = row
+            .try_get("revision")
+            .map_err(|error| database_error(&error))?;
+        let revision = u64::try_from(revision).map_err(|_| ApiError::internal_error())?;
+        let updated_raw: OffsetDateTime = row
+            .try_get("updated_at")
+            .map_err(|error| database_error(&error))?;
+        (state, revision, timestamp_from_datetime(updated_raw)?)
+    } else {
+        (QueueLoopState::Active, 0, fallback_updated_at)
+    };
+    let command_row = sqlx::query(
+        "SELECT \
+            COUNT(*) FILTER (WHERE status = 'queued')::bigint AS queued_commands, \
+            COUNT(*) FILTER (WHERE status IN ('claimed', 'running'))::bigint AS active_commands \
+         FROM worker_commands WHERE project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    Ok(ProjectLoopSummaryView {
+        state: wire_loop_state(state),
+        revision,
+        updated_at,
+        ready_tasks: tasks.by_status.ready,
+        running_tasks: tasks.by_status.running,
+        blocked_tasks: tasks.by_status.blocked,
+        needs_attention_tasks: tasks.needs_attention_tasks,
+        queued_commands: row_u64(&command_row, "queued_commands")?,
+        active_commands: row_u64(&command_row, "active_commands")?,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+async fn load_queue_health_in_tx(
+    conn: &mut PgConnection,
+    now_ms: i64,
+    now: OffsetDateTime,
+    tasks: &TaskStatusCountsView,
+) -> ApiResult<QueueHealthView> {
+    let status_rows = sqlx::query(
+        "SELECT status, COUNT(*)::bigint AS count FROM worker_commands GROUP BY status",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let mut commands = CommandStatusCountsView::default();
+    for row in &status_rows {
+        let raw: String = row
+            .try_get("status")
+            .map_err(|error| database_error(&error))?;
+        let status = CommandStatus::parse(&raw).ok_or_else(ApiError::internal_error)?;
+        let count = row_u64(row, "count")?;
+        match status {
+            CommandStatus::Queued => commands.queued = add_u64(commands.queued, count),
+            CommandStatus::Claimed => commands.claimed = add_u64(commands.claimed, count),
+            CommandStatus::Running => commands.running = add_u64(commands.running, count),
+            CommandStatus::Completed => commands.completed = add_u64(commands.completed, count),
+            CommandStatus::Failed => commands.failed = add_u64(commands.failed, count),
+            CommandStatus::Cancelled => commands.cancelled = add_u64(commands.cancelled, count),
+        }
+        commands.total = add_u64(commands.total, count);
+    }
+    let lease_row = sqlx::query(
+        "SELECT \
+            COUNT(*) FILTER (WHERE status IN ('claimed', 'running') \
+                AND lease_expires_at > $1)::bigint AS active_leases, \
+            COUNT(*) FILTER (WHERE status IN ('claimed', 'running') \
+                AND (lease_expires_at IS NULL OR lease_expires_at <= $1))::bigint \
+                AS expired_leases \
+         FROM worker_commands",
+    )
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let active_leases = row_u64(&lease_row, "active_leases")?;
+    let expired_leases = row_u64(&lease_row, "expired_leases")?;
+    let oldest_row = sqlx::query(
+        "SELECT id, created_at FROM worker_commands WHERE status = 'queued' \
+         ORDER BY created_at ASC, id ASC LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let (oldest_queued_command_id, oldest_queued_at, oldest_queued_age_ms) =
+        if let Some(row) = &oldest_row {
+            let id: Uuid = row.try_get("id").map_err(|error| database_error(&error))?;
+            let created_at: OffsetDateTime = row
+                .try_get("created_at")
+                .map_err(|error| database_error(&error))?;
+            (
+                Some(CommandId::from_uuid(id)),
+                Some(timestamp_from_datetime(created_at)?),
+                Some(age_ms(now_ms, datetime_millis(created_at))),
+            )
+        } else {
+            (None, None, None)
+        };
+    let stuck_runs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM runs r \
+         WHERE r.status IN ('starting', 'running') \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM worker_commands c \
+               WHERE c.run_id = r.id AND c.status IN ('claimed', 'running') \
+                 AND c.lease_expires_at > $1 \
+           )",
+    )
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let stuck_runs = u64::try_from(stuck_runs).map_err(|_| ApiError::internal_error())?;
+    let loop_rows =
+        sqlx::query("SELECT state, COUNT(*)::bigint AS count FROM project_loops GROUP BY state")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|error| database_error(&error))?;
+    let mut loops = LoopStateCountsView::default();
+    for row in &loop_rows {
+        let raw: String = row
+            .try_get("state")
+            .map_err(|error| database_error(&error))?;
+        let state = QueueLoopState::parse(&raw).ok_or_else(ApiError::internal_error)?;
+        let count = row_u64(row, "count")?;
+        match state {
+            QueueLoopState::Active => loops.active = add_u64(loops.active, count),
+            QueueLoopState::Paused => loops.paused = add_u64(loops.paused, count),
+            QueueLoopState::Draining => loops.draining = add_u64(loops.draining, count),
+        }
+        loops.total = add_u64(loops.total, count);
+    }
+    Ok(QueueHealthView {
+        commands,
+        tasks: *tasks,
+        active_leases,
+        expired_leases,
+        pending_recovery: expired_leases,
+        oldest_queued_age_ms,
+        oldest_queued_at,
+        oldest_queued_command_id,
+        stuck_runs,
+        loops,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+async fn load_project_summaries_in_tx(
+    conn: &mut PgConnection,
+) -> ApiResult<Vec<ProjectQueueSummaryView>> {
+    let rows = sqlx::query(
+        "WITH task_counts AS ( \
+            SELECT project_id, \
+                COUNT(*) FILTER (WHERE status = 'ready')::bigint AS ready_tasks, \
+                COUNT(*) FILTER (WHERE status = 'running')::bigint AS running_tasks, \
+                COUNT(*) FILTER (WHERE status = 'blocked')::bigint AS blocked_tasks, \
+                COUNT(*) FILTER (WHERE status = 'blocked' OR \
+                    (needs_attention_reason IS NOT NULL \
+                        AND btrim(needs_attention_reason) <> ''))::bigint \
+                    AS needs_attention_tasks \
+            FROM tasks GROUP BY project_id \
+        ), command_counts AS ( \
+            SELECT project_id, \
+                COUNT(*) FILTER (WHERE status = 'queued')::bigint AS queued_commands, \
+                COUNT(*) FILTER (WHERE status IN ('claimed', 'running'))::bigint \
+                    AS active_commands \
+            FROM worker_commands GROUP BY project_id \
+        ), run_counts AS ( \
+            SELECT t.project_id, \
+                COUNT(*) FILTER (WHERE r.status IN ('starting', 'running', 'waiting_for_approval')) \
+                    ::bigint AS active_runs \
+            FROM runs r JOIN tasks t ON t.id = r.task_id GROUP BY t.project_id \
+        ) \
+        SELECT p.id, p.name, p.status, COALESCE(l.state, 'active') AS loop_state, \
+            COALESCE(l.revision, 1)::bigint AS loop_revision, \
+            COALESCE(tc.ready_tasks, 0)::bigint AS ready_tasks, \
+            COALESCE(tc.running_tasks, 0)::bigint AS running_tasks, \
+            COALESCE(tc.blocked_tasks, 0)::bigint AS blocked_tasks, \
+            COALESCE(tc.needs_attention_tasks, 0)::bigint AS needs_attention_tasks, \
+            COALESCE(cc.queued_commands, 0)::bigint AS queued_commands, \
+            COALESCE(cc.active_commands, 0)::bigint AS active_commands, \
+            COALESCE(rc.active_runs, 0)::bigint AS active_runs \
+         FROM projects p \
+         LEFT JOIN project_loops l ON l.project_id = p.id \
+         LEFT JOIN task_counts tc ON tc.project_id = p.id \
+         LEFT JOIN command_counts cc ON cc.project_id = p.id \
+         LEFT JOIN run_counts rc ON rc.project_id = p.id \
+         ORDER BY p.id ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let mut projects = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id: Uuid = row.try_get("id").map_err(|error| database_error(&error))?;
+        let name: String = row
+            .try_get("name")
+            .map_err(|error| database_error(&error))?;
+        let status_raw: String = row
+            .try_get("status")
+            .map_err(|error| database_error(&error))?;
+        let project_status = match status_raw.as_str() {
+            "active" => ProjectStatus::Active,
+            "archived" => ProjectStatus::Archived,
+            _ => return Err(ApiError::internal_error()),
+        };
+        let loop_raw: String = row
+            .try_get("loop_state")
+            .map_err(|error| database_error(&error))?;
+        let loop_state = QueueLoopState::parse(&loop_raw).ok_or_else(ApiError::internal_error)?;
+        let loop_revision: i64 = row
+            .try_get("loop_revision")
+            .map_err(|error| database_error(&error))?;
+        let loop_revision = u64::try_from(loop_revision).map_err(|_| ApiError::internal_error())?;
+        projects.push(ProjectQueueSummaryView {
+            project_id: ProjectId::from_uuid(id),
+            project_name: redact_bounded(&name, 200),
+            project_status,
+            loop_state: wire_loop_state(loop_state),
+            loop_revision,
+            ready_tasks: row_u64(row, "ready_tasks")?,
+            running_tasks: row_u64(row, "running_tasks")?,
+            blocked_tasks: row_u64(row, "blocked_tasks")?,
+            needs_attention_tasks: row_u64(row, "needs_attention_tasks")?,
+            queued_commands: row_u64(row, "queued_commands")?,
+            active_commands: row_u64(row, "active_commands")?,
+            active_runs: row_u64(row, "active_runs")?,
+        });
+    }
+    Ok(projects)
+}

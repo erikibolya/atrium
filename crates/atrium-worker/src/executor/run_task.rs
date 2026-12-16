@@ -59,6 +59,7 @@ struct RunTaskResultBuilder {
     failure: Option<atrium_contracts::worker::RunTaskFailure>,
     dirty_tree: bool,
     summary: Option<String>,
+    audit_report: Option<atrium_contracts::audit_tasks::AuditReportPayload>,
     artifacts: Vec<atrium_contracts::worker::WorkerArtifactRef>,
 }
 
@@ -79,6 +80,7 @@ impl RunTaskResultBuilder {
             failure: self.failure.clone(),
             dirty_tree: self.dirty_tree,
             summary: self.summary.clone(),
+            audit_report: self.audit_report.clone(),
             artifacts: self.artifacts.clone(),
         }
     }
@@ -1169,11 +1171,16 @@ async fn run_agent_phase(
             };
         }
     };
+    let prompt = if payload.task.kind == WireTaskKind::Audit {
+        super::audit::audit_prompt(&payload.agent_prompt.text)
+    } else {
+        payload.agent_prompt.text.clone()
+    };
     let request = SessionRequest {
         working_directory: prepared.path.clone(),
         run_root: run_dir.clone(),
         title: format!("run:{}:agent", identity.run_id),
-        prompt: payload.agent_prompt.text.clone(),
+        prompt,
         timeout,
         source: "agent",
     };
@@ -1216,6 +1223,7 @@ async fn run_agent_phase(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn finish_audit(
     context: &CommandContext,
     events: &ExecEvents,
@@ -1278,14 +1286,74 @@ async fn finish_audit(
         )
         .await;
     }
-    acc.summary = Some(redactor.text(
-        if agent_summary.trim().is_empty() {
-            "Audit completed."
-        } else {
-            agent_summary
-        },
-        4000,
-    ));
+    match super::audit::repository_base_unchanged(context, &identity.project_id, prepared) {
+        Ok(true) => {}
+        Ok(false) => {
+            let failure = ExecFailure::new(
+                FailureReason::VerifyDirtyTree,
+                "audit_repository_modified",
+                false,
+                "Audit task modified the base repository branch; audit runs are read-only.",
+                redactor,
+            )
+            .with_diagnostic("stage", json!("audit"), redactor);
+            return finish_failure(
+                context,
+                events,
+                redactor,
+                identity,
+                acc,
+                failure,
+                Some(usage),
+                Some(prepared),
+                true,
+            )
+            .await;
+        }
+        Err(error) => {
+            let failure = worktree_failure(&error, redactor, "inspect audit base repository");
+            return finish_failure(
+                context,
+                events,
+                redactor,
+                identity,
+                acc,
+                failure,
+                Some(usage),
+                Some(prepared),
+                true,
+            )
+            .await;
+        }
+    }
+    let report = match super::audit::parse_audit_report(agent_summary, redactor) {
+        Ok(report) => report,
+        Err(error) => {
+            let failure = ExecFailure::new(
+                FailureReason::AuditReportInvalid,
+                error.code(),
+                false,
+                error.message(),
+                redactor,
+            )
+            .with_diagnostic("stage", json!("audit"), redactor)
+            .with_diagnostic("audit_report_error", json!(error.kind()), redactor);
+            return finish_failure(
+                context,
+                events,
+                redactor,
+                identity,
+                acc,
+                failure,
+                Some(usage),
+                Some(prepared),
+                true,
+            )
+            .await;
+        }
+    };
+    acc.summary = Some(redactor.text(&report.summary, 4000));
+    acc.audit_report = Some(report);
     finish_success(context, events, redactor, identity, acc, usage, prepared).await
 }
 
@@ -1455,6 +1523,7 @@ fn missing_identity_failure(
         failure: Some(failure.to_run_task_failure()),
         dirty_tree: false,
         summary: Some(redactor.text(&failure.message, 4000)),
+        audit_report: None,
         artifacts: Vec::new(),
     });
     let _ = context;
@@ -1893,9 +1962,11 @@ async fn cleanup_run_worktree(
     events: &ExecEvents,
     redactor: &ExecRedactor,
     identity: &RunIdentity,
+    delete_branch: bool,
 ) -> Result<crate::worktree::CleanupOutcome, WorktreeError> {
     let request =
-        CleanupRequest::for_run(&identity.project_id, &identity.task_id, &identity.run_id);
+        CleanupRequest::for_run(&identity.project_id, &identity.task_id, &identity.run_id)
+            .with_delete_branch(delete_branch);
     let outcome = context.services.worktree().cleanup(&request)?;
     events
         .signal(
@@ -1929,9 +2000,17 @@ async fn finish_failure(
     if context.cancellation.is_cancelled() {
         return cancelled_result(context);
     }
-    if do_cleanup && prepared.is_some() {
+    if do_cleanup && let Some(prepared) = prepared {
         events.phase("cleanup").await;
-        if let Err(error) = cleanup_run_worktree(context, events, redactor, identity).await {
+        let delete_branch = !prepared.reused
+            && matches!(
+                &context.command.payload,
+                atrium_contracts::worker::CommandPayload::RunTask(payload)
+                    if payload.task.kind == WireTaskKind::Audit
+            );
+        if let Err(error) =
+            cleanup_run_worktree(context, events, redactor, identity, delete_branch).await
+        {
             failure = failure.with_diagnostic(
                 "cleanup_error_kind",
                 json!(worktree_error_kind(&error)),
@@ -1986,7 +2065,15 @@ async fn finish_success(
         return cancelled_result(context);
     }
     events.phase("cleanup").await;
-    if let Err(error) = cleanup_run_worktree(context, events, redactor, identity).await {
+    let delete_branch = !prepared.reused
+        && matches!(
+            &context.command.payload,
+            atrium_contracts::worker::CommandPayload::RunTask(payload)
+                if payload.task.kind == WireTaskKind::Audit
+        );
+    if let Err(error) =
+        cleanup_run_worktree(context, events, redactor, identity, delete_branch).await
+    {
         let failure = ExecFailure::new(
             FailureReason::WorktreeFailed,
             "worktree_cleanup_failed",
