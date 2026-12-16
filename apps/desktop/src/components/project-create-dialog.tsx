@@ -10,11 +10,11 @@ import {
   Select,
   Textarea,
 } from "@atrium/ui";
-import { toAtriumApiError } from "../../lib/api/errors";
-import { useI18n } from "../../lib/i18n";
-import type { HubApi, ProjectView } from "../../modules/hub";
+import { localizedError } from "../modules/hub/errors";
+import { useHubI18n } from "../modules/hub/i18n";
+import type { HubApi, ProjectView } from "../modules/hub/types";
 
-export interface CreateProjectDialogProps {
+export interface ProjectCreateDialogProps {
   api: HubApi;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -22,16 +22,17 @@ export interface CreateProjectDialogProps {
 }
 
 /**
- * Title-bar "New project..." flow. Mirrors the Hub create-project fields and payload while
- * keeping project creation available from every module's shared project switcher.
+ * Shared "New project" dialog used by the Hub project roster and the shell's global project
+ * switcher. Keeps the Hub field ids, labels and create-project payload in one place.
  */
-export function CreateProjectDialog({
+export function ProjectCreateDialog({
   api,
   open,
   onOpenChange,
   onCreated,
-}: CreateProjectDialogProps) {
-  const { t } = useI18n();
+}: ProjectCreateDialogProps) {
+  const i18n = useHubI18n();
+  const { t } = i18n;
   const [name, setName] = React.useState("");
   const [slug, setSlug] = React.useState("");
   const [description, setDescription] = React.useState("");
@@ -41,8 +42,8 @@ export function CreateProjectDialog({
   const [reviewPolicy, setReviewPolicy] = React.useState<"human_approval" | "full_autonomy">(
     "human_approval",
   );
-  const [pending, setPending] = React.useState(false);
-  const [error, setError] = React.useState<unknown>(null);
+  const [creating, setCreating] = React.useState(false);
+  const [createError, setCreateError] = React.useState<unknown>(null);
 
   React.useEffect(() => {
     if (!open) return;
@@ -53,14 +54,14 @@ export function CreateProjectDialog({
     setDefaultBranch("dev");
     setVerifyCommand("");
     setReviewPolicy("human_approval");
-    setPending(false);
-    setError(null);
+    setCreating(false);
+    setCreateError(null);
   }, [open]);
 
   const handleCreate = () => {
-    if (!name.trim() || pending) return;
-    setPending(true);
-    setError(null);
+    if (!name.trim() || creating) return;
+    setCreating(true);
+    setCreateError(null);
     api
       .createProject({
         name: name.trim(),
@@ -72,57 +73,52 @@ export function CreateProjectDialog({
         review_policy: reviewPolicy,
       })
       .then((created) => {
-        onCreated(created);
         onOpenChange(false);
+        onCreated(created);
       })
-      .catch((caught: unknown) => setError(caught))
-      .finally(() => setPending(false));
+      .catch((caught: unknown) => setCreateError(caught))
+      .finally(() => setCreating(false));
   };
-
-  const errorMessage = error ? toAtriumApiError(error).message : "";
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-md">
         <DialogHeader>
-          <DialogTitle>{t("shell.project.createTitle")}</DialogTitle>
+          <DialogTitle>{t("hub.projects.createTitle")}</DialogTitle>
         </DialogHeader>
         <div className="grid gap-2">
-          <label className="grid gap-1 text-xs text-secondary" htmlFor="shell-new-project-name">
-            {t("shell.project.name")}
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-project-name">
+            {t("hub.projects.name")}
             <Input
-              id="shell-new-project-name"
+              id="hub-new-project-name"
               value={name}
               onChange={(event) => setName(event.target.value)}
               required
             />
           </label>
-          <label className="grid gap-1 text-xs text-secondary" htmlFor="shell-new-project-slug">
-            {t("shell.project.slug")}
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-project-slug">
+            {t("hub.projects.slug")}
             <Input
-              id="shell-new-project-slug"
+              id="hub-new-project-slug"
               value={slug}
               onChange={(event) => setSlug(event.target.value)}
             />
           </label>
-          <label
-            className="grid gap-1 text-xs text-secondary"
-            htmlFor="shell-new-project-description"
-          >
-            {t("shell.project.description")}
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-project-description">
+            {t("hub.projects.description")}
             <Textarea
-              id="shell-new-project-description"
+              id="hub-new-project-description"
               value={description}
               onChange={(event) => setDescription(event.target.value)}
             />
           </label>
           <label
             className="grid gap-1 text-xs text-secondary"
-            htmlFor="shell-new-project-repository-url"
+            htmlFor="hub-new-project-repository-url"
           >
-            {t("shell.project.repositoryUrl")}
+            {t("hub.projects.repositoryUrl")}
             <Input
-              id="shell-new-project-repository-url"
+              id="hub-new-project-repository-url"
               value={repositoryUrl}
               onChange={(event) => setRepositoryUrl(event.target.value)}
             />
@@ -130,22 +126,22 @@ export function CreateProjectDialog({
           <div className="grid gap-2 sm:grid-cols-2">
             <label
               className="grid gap-1 text-xs text-secondary"
-              htmlFor="shell-new-project-default-branch"
+              htmlFor="hub-new-project-default-branch"
             >
-              {t("shell.project.defaultBranch")}
+              {t("hub.projects.defaultBranch")}
               <Input
-                id="shell-new-project-default-branch"
+                id="hub-new-project-default-branch"
                 value={defaultBranch}
                 onChange={(event) => setDefaultBranch(event.target.value)}
               />
             </label>
             <label
               className="grid gap-1 text-xs text-secondary"
-              htmlFor="shell-new-project-review-policy"
+              htmlFor="hub-new-project-review-policy"
             >
-              {t("shell.project.reviewPolicy")}
+              {t("hub.projects.reviewPolicy")}
               <Select
-                id="shell-new-project-review-policy"
+                id="hub-new-project-review-policy"
                 value={reviewPolicy}
                 onChange={(event) =>
                   setReviewPolicy(
@@ -154,29 +150,28 @@ export function CreateProjectDialog({
                 }
               >
                 <option value="human_approval">
-                  {t("shell.project.reviewPolicy.humanApproval")}
+                  {t("hub.projects.reviewPolicy.human_approval")}
                 </option>
                 <option value="full_autonomy">
-                  {t("shell.project.reviewPolicy.fullAutonomy")}
+                  {t("hub.projects.reviewPolicy.full_autonomy")}
                 </option>
               </Select>
             </label>
           </div>
           <label
             className="grid gap-1 text-xs text-secondary"
-            htmlFor="shell-new-project-verify-command"
+            htmlFor="hub-new-project-verify-command"
           >
-            {t("shell.project.verifyCommand")}
+            {t("hub.projects.verifyCommand")}
             <Input
-              id="shell-new-project-verify-command"
+              id="hub-new-project-verify-command"
               value={verifyCommand}
               onChange={(event) => setVerifyCommand(event.target.value)}
             />
           </label>
-          {error ? (
+          {createError ? (
             <p role="alert" className="text-xs text-danger">
-              {t("shell.project.createError")}
-              {errorMessage ? ` ${errorMessage}` : ""}
+              {localizedError(i18n, createError)}
             </p>
           ) : null}
         </div>
@@ -184,16 +179,16 @@ export function CreateProjectDialog({
           <Button
             variant="secondary"
             onClick={() => onOpenChange(false)}
-            disabled={pending}
+            disabled={creating}
           >
-            {t("shell.project.cancel")}
+            {t("common.cancel")}
           </Button>
           <Button
             variant="primary"
             onClick={handleCreate}
-            disabled={pending || !name.trim()}
+            disabled={creating || !name.trim()}
           >
-            {pending ? t("shell.project.creating") : t("shell.project.create")}
+            {creating ? t("common.working") : t("hub.projects.create")}
           </Button>
         </DialogFooter>
       </DialogContent>

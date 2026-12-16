@@ -88,7 +88,7 @@ import {
   createHubBridgeTransport,
   createStudioBridgeTransport,
 } from "./module-clients";
-import { CreateProjectDialog } from "./create-project-dialog";
+import { ProjectCreateDialog } from "../../components/project-create-dialog";
 import { ModuleErrorBoundary } from "./module-error-boundary";
 import { NotificationBell, NotificationCenter } from "./notification-center";
 import { ProjectSwitcher } from "./project-switcher";
@@ -1243,12 +1243,14 @@ export function RuntimeShell({
         permissionState={permissionState}
       />
 
-      <CreateProjectDialog
-        api={hubApi}
-        open={createProjectOpen}
-        onOpenChange={setCreateProjectOpen}
-        onCreated={handleProjectCreated}
-      />
+      <HubI18nProvider locale={locale === "cs" ? "cs" : "en"}>
+        <ProjectCreateDialog
+          api={hubApi}
+          open={createProjectOpen}
+          onOpenChange={setCreateProjectOpen}
+          onCreated={handleProjectCreated}
+        />
+      </HubI18nProvider>
 
       {selectedProject && projectSettingsOpen ? (
         <HubI18nProvider locale={locale === "cs" ? "cs" : "en"}>

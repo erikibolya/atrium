@@ -221,6 +221,12 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(await screen.findByRole("option", { name: "Checkout Revamp" })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "Billing Portal" })).toBeInTheDocument();
     expect(
+      within(banner).getByRole("button", {
+        name: "Switch project (current: Checkout Revamp)",
+      }),
+    ).toBeInTheDocument();
+    expect(within(banner).queryByRole("button", { name: /^New project/ })).not.toBeInTheDocument();
+    expect(
       fake.calls.api.some((request) => request.path.startsWith("/api/v1/projects?limit=200")),
     ).toBe(true);
     expect(fake.calls.eventsOpen.some((request) => request.path === "/api/v1/me/events")).toBe(true);
@@ -360,6 +366,44 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(within(nextActive).getByText("Active")).toBeInTheDocument();
   });
 
+  it("localizes the shared project switcher and create dialog into Czech", async () => {
+    const user = userEvent.setup();
+    const listProjects = (request: ProxyRequest) => {
+      const url = new URL(request.path, "http://localhost");
+      if (request.method === "GET" && url.pathname === "/api/v1/projects") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            items: url.searchParams.get("status") === "archived" ? [] : LONG_PROJECTS,
+            next_cursor: null,
+            has_more: false,
+          }),
+        };
+      }
+      return undefined;
+    };
+    await renderAuthenticated(
+      { apiHandler: apiForProjects(listProjects), credentialKind: "session" },
+      { initialLabel: "brief", locale: "cs" },
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Přepnout projekt (aktuální: Checkout Revamp)" }),
+    );
+    expect(await screen.findByRole("searchbox", { name: "Hledat projekty" })).toBeInTheDocument();
+    const activeItem = await screen.findByRole("menuitemradio", { name: "Checkout Revamp" });
+    expect(within(activeItem).getByText("Aktuální")).toBeInTheDocument();
+    expect(within(activeItem).getByText("Aktivní")).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("menuitemradio", { name: "Legacy Portal" })).getByText(
+        "Archivováno",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Nastavení projektu..." })).toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: "Nový projekt..." }));
+    const dialog = await screen.findByRole("dialog", { name: "Vytvořit projekt" });
+    expect(within(dialog).getByLabelText("Název projektu")).toBeInTheDocument();
+  });
+
   it("hides the project filter for short lists", async () => {
     const user = userEvent.setup();
     await renderAuthenticated(
@@ -475,6 +519,10 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     );
     await user.click(await screen.findByRole("menuitem", { name: "New project..." }));
     const dialog = await screen.findByRole("dialog", { name: "Create project" });
+    expect(within(dialog).getByLabelText("Project name")).toHaveAttribute(
+      "id",
+      "hub-new-project-name",
+    );
     const createButton = within(dialog).getByRole("button", { name: "Create project" });
     expect(createButton).toBeDisabled();
     await user.type(within(dialog).getByLabelText("Project name"), "New Ops");
