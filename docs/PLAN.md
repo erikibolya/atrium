@@ -205,9 +205,9 @@ Atrium v2 builds itself under its own supervisor/workers; old history/artifacts 
 old AgentAtrium/Redline archived; release docs complete.
 
 Tasks:
-- [ ] **P8-01 Brief/Task domain & canvas**: documents, flowchart/dependency/machine graph nodes,
+- [x] **P8-01 Brief/Task domain & canvas**: documents, flowchart/dependency/machine graph nodes,
   design proposal sketches, convert selected nodes to tasks/goals/acceptance criteria.
-- [ ] **P8-02 Knowledge/visual links**: briefs link to project/role knowledge and captures;
+- [x] **P8-02 Knowledge/visual links**: briefs link to project/role knowledge and captures;
   review/approve flow.
 - [ ] **P8-03 History import/export**: export/import tools from old AgentAtrium Postgres and
   Redline sessions into Atrium domain + artifact store (optional migration; verified counts/

@@ -88,9 +88,22 @@ live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local
     runbook; Ops action UI (`ReasonedActionDialog` + controls via `OpsActionSlot` for loops,
     runs, workers, tokens/sessions, accounts and backup verify/plan; 27 new UI tests, 71 total
     in `apps/ops`).
-  - **P8:** cutover runbook, draft v2 release notes, mobile thin-client API spike,
+  - **P8-01/02 Brief authoring + links/review (verified locally):** core pure brief graph/
+    sketch/conversion rules; contracts brief/brief_links DTOs; migration `0018_brief.sql`
+    (documents/revisions/immutable snapshots/node links/links/reviews); server `/projects/{id}/
+    briefs` CRUD/revisions/restore, conversion preview + atomic idempotent Backlog task/goal
+    creation (links/citations only approved/visible Active knowledge), review flow
+    draft→in_review→approved/changes_requested with human-only approval/feedback, knowledge/
+    capture links with Proposed-vs-Active isolation and broken-link degradation; Brief desktop
+    module (accessible SVG/DOM graph canvas, inspector, bounded sketch editor, sanitized plain
+    markdown, conflict banner, revision history/restore, Convert dialog, links/review panel,
+    EN/CS; wired into runtime shell via Rust proxy). Tests: p8_01/p8_02 server HTTP/migration
+    + core/contracts + desktop (264 tests). Deviations: task dependencies are carried as
+    structured description/links (no new dependency table); no inline capture thumbnail preview
+    in links panel; sketch coordinate editing only via server/core validation/clamping.
+  - **P8 docs/tooling:** cutover runbook, draft v2 release notes, mobile thin-client API spike,
     sanitized legacy export→Atrium import CLI with deterministic IDs/hashes/redaction and 7
-    tests; no live old-DB migration claimed.
+    tests; no live old-DB migration claimed (P8-03/04/05 remain owner/integration-gated).
   - **Contract/schema:** `ops:action` scope added; event/schema docs regenerated for additive
     contract changes. Workspace verification: **158 Rust test binaries ok** (real Postgres,
     fmt + clippy `-D warnings` clean), npm tokens 50 / annotations 41 / ui 50 / extension 130 /

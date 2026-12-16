@@ -26,6 +26,8 @@ pub mod artifacts;
 pub mod audit_tasks;
 pub mod auth;
 pub mod board;
+pub mod brief;
+pub mod brief_links;
 pub mod budgets;
 pub mod capture;
 pub mod common;

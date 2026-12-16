@@ -68,7 +68,7 @@ import type {
 } from "../../lib/runtime/types";
 import { SETTINGS_EVENTS } from "../../lib/runtime/types";
 import { useSettings } from "../../lib/settings/SettingsContext";
-import { BriefModule } from "../../modules/brief";
+import { BriefModule, createBriefApi, createProxyBriefTransport } from "../../modules/brief";
 import { CaptureModule, type CaptureProjectOption, type CaptureRuntimeContext } from "../../modules/capture";
 import {
   PairingConnection,
@@ -313,6 +313,10 @@ export function RuntimeShell({
   const hubApi = React.useMemo(() => createHubApi(createHubBridgeTransport(apiClient)), [apiClient]);
   const studioApi = React.useMemo(
     () => createStudioApi(createStudioBridgeTransport(apiClient)),
+    [apiClient],
+  );
+  const briefApi = React.useMemo(
+    () => createBriefApi(createProxyBriefTransport(apiClient)),
     [apiClient],
   );
   const pairingClient = React.useMemo(
@@ -1135,6 +1139,8 @@ export function RuntimeShell({
               version="0.1.0"
               connectionSlot={moduleConnectionSlot}
               onBackToHub={() => openWindow("hub")}
+              api={briefApi}
+              onOpenTask={(taskId) => openHubTask(selectedProjectId ?? undefined, taskId)}
               className="min-h-0 flex-1"
             />
           </ModuleErrorBoundary>

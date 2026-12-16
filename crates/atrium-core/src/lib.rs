@@ -23,6 +23,7 @@
 mod attempts;
 pub mod board;
 pub mod boost;
+pub mod brief;
 pub mod budget;
 pub mod design;
 mod failure;

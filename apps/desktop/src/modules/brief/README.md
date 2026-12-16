@@ -1,34 +1,63 @@
 # Atrium Brief module (`apps/desktop/src/modules/brief`)
 
-P6-06 placeholder shell for the **Atrium Brief** window (code/window label `brief`). It is
-deliberately isolated so P8-01 replaces the placeholder body with the authoring domain without
-touching window/shell plumbing.
+Atrium Brief authoring workspace (P8-01/P8-02) on top of the P6-06 window shell. The window/code
+label stays `brief`; route descriptor and i18n contracts are unchanged.
 
-The module owns its EN/CS catalog (`catalog.ts`), route descriptor, placeholder tests and
-semantic-token layout primitives. It makes **no API calls**, stores nothing, and never invents
-briefs, documents or project data.
+## What it does
+
+- Project brief list/create/open with optimistic revisions (`ETag`/`If-Match` + `expected_revision`),
+  explicit Save, `409 revision_conflict` banner preserving the local draft, soft archive and
+  revision history/restore.
+- Accessible dependency-free SVG/DOM graph canvas (no `@xyflow/react` dependency added; the
+  package is not installed and a bounded SVG canvas keeps WebView/bundle size small): nodes
+  drag/keyboard-move/add/delete/connect, multi-select, zoom/pan/fit, undo/redo, inspector for
+  title/kind/text/acceptance criteria/dependencies/parent, and a bounded normalized-coordinate
+  sketch editor (rectangle/ellipse/line/arrow/text shapes with plain labels).
+- Markdown/description rendered as plain React text (no `dangerouslySetInnerHTML`, no raw HTML).
+- Convert dialog: preview selected nodes (no writes), edit task/goal drafts, commit to Backlog
+  tasks/goals idempotently, show linked tasks and open Hub via `onOpenTask`.
+- Links/review panel: knowledge links visibly distinguish Proposed vs Active (linking/approving
+  never activates knowledge), captures/rounds, broken-link degradation, add/remove; human review
+  flow submit -> approve / request changes (feedback required) with immutable history.
 
 ## Mounting from the P6-01/P6-05 shell
 
+`BriefModule` keeps P6-06 compatibility: when `api` is omitted the authenticated window renders
+the original fail-closed placeholder (so existing shell tests stay green). To enable the live
+workspace, the shell passes a `BriefApi` and an optional task-open callback:
+
 ```tsx
-import { BriefModule, briefRouteDescriptor } from "./modules/brief";
+import {
+  BriefModule,
+  createBriefApi,
+  createProxyBriefTransport,
+} from "./modules/brief";
+
+const briefApi = React.useMemo(
+  () => createBriefApi(createProxyBriefTransport(apiClient)),
+  [apiClient],
+);
 
 <BriefModule
-  authStatus={auth.phase} // authenticated | signed_out | offline | loading | ...
-  connection={connection} // online | offline | reconnecting | unknown
+  api={briefApi}
+  authStatus={auth.phase}
+  connection={briefConnectionState(connection)}
   project={selectedProject ? { id: selectedProject.id, name: selectedProject.name } : null}
-  locale={locale} // "en" | "cs"
+  locale={locale}
   version="0.1.0"
-  onBackToHub={() => runtime.native.windowOpen("hub")}
+  connectionSlot={moduleConnectionSlot}
+  onBackToHub={() => openWindow("hub")}
+  onOpenTask={(taskId) => openHubTask(taskId)}
 />
 ```
 
-- Window lifecycle/navigation is owned by the Rust shell (`windows.rs`, `tray.rs`,
-  `deeplink.rs`): `window_open("brief")` creates `index.html?window=brief` lazily, focuses an
-  existing window, and `atrium://brief` / `atrium://open?window=brief` deep links are validated
-  by the existing P6-01 parser. Capability `capabilities/brief.json` stays `core:default` only.
-- Unauthenticated and offline states render a fail-closed gate with no authoring or data; the
-  authenticated state shows the explicit P8-01 placeholder copy, planned P8-01 scope, project
-  context indicator, connection status and version.
-- `briefRouteDescriptor.matches("brief") === true`; `parseBriefRouteParams` accepts optional
-  `project_id`/`projectId` query parameters.
+For non-Tauri/browser development `createFetchBriefTransport()` sends cookies + double-submit
+`X-CSRF-Token` for mutations; tokens never enter URLs or localStorage. `onOpenTask` lets the shell
+open the Hub task detail window after conversion.
+
+## Tests
+
+`apps/desktop/tests/p8_01_brief.test.tsx` covers list/create/open, graph editing/undo/zoom,
+conversion preview/commit + Hub callback, markdown/sketch XSS escaping, Proposed/Active link
+styles, broken links, review flow with required feedback, conflict banner, revision restore,
+EN/CS catalogs, theme token classes and Esc dialog dismissal (fake API).

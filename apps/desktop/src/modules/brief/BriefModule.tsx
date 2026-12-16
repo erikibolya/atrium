@@ -12,20 +12,46 @@ import {
 import {
   Badge,
   Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Input,
   Panel,
   PanelBody,
   PanelFooter,
   PanelHeader,
+  Select,
+  Textarea,
   cn,
   type BadgeVariant,
 } from "@atrium/ui";
 
 import { translateBrief, type BriefMessageKey } from "./catalog";
+import { BriefApiError } from "./api";
 import type {
+  BriefApi,
   BriefAuthStatus,
   BriefConnectionStatus,
+  BriefDocumentView,
+  BriefEdgeKind,
+  BriefLinkKindView,
+  BriefLinkView,
   BriefLocale,
+  BriefNodeKind,
+  BriefNodeView,
   BriefProjectContext,
+  BriefReviewView,
+  BriefRevisionView,
+  BriefSketchView,
+  BriefStatus,
+  BriefContentView,
+  ConversionCommitResponse,
+  ConversionDraftView,
+  SketchShapeKind,
+  SketchShapeView,
 } from "./types";
 
 export interface BriefModuleProps {
@@ -40,6 +66,13 @@ export interface BriefModuleProps {
   /** Optional shell slot rendered beside the header badges (e.g. shared status pill). */
   connectionSlot?: React.ReactNode;
   onBackToHub?: () => void;
+  /**
+   * Injectable Brief API (real transport or test fake). When omitted the P6-06 compatibility
+   * placeholder is rendered so existing shell mounts stay fail-closed until wired.
+   */
+  api?: BriefApi;
+  /** Opens a converted task in the Hub window (shell handoff). */
+  onOpenTask?: (taskId: string) => void;
   className?: string;
 }
 
@@ -64,6 +97,128 @@ const CONNECTION_DOT: Record<BriefConnectionStatus, string> = {
   unknown: "bg-muted",
 };
 
+const NODE_KINDS: BriefNodeKind[] = [
+  "flowchart",
+  "dependency",
+  "machine_graph",
+  "task",
+  "goal",
+  "note",
+  "decision",
+  "sketch",
+];
+const EDGE_KINDS: BriefEdgeKind[] = ["flow", "dependency", "transition"];
+const SHAPE_KINDS: SketchShapeKind[] = ["rectangle", "ellipse", "line", "arrow", "text"];
+const TASK_KINDS = ["implementation", "design_study", "audit", "visual_task"] as const;
+
+const STATUS_TONE: Record<BriefStatus, BadgeVariant> = {
+  draft: "neutral",
+  in_review: "info",
+  approved: "success",
+  changes_requested: "warning",
+};
+
+function errorMessage(error: unknown, t: (key: BriefMessageKey) => string): string {
+  if (error instanceof BriefApiError) return error.message || t("brief.editor.error");
+  if (error instanceof Error) return error.message || t("brief.editor.error");
+  return t("brief.editor.error");
+}
+
+function uniqueId(prefix: string, existing: Iterable<string>): string {
+  const taken = new Set(existing);
+  for (let index = 1; index < 10_000; index += 1) {
+    const candidate = `${prefix}-${index}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${prefix}-${Date.now()}`;
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+function contentFromBrief(brief: BriefDocumentView): BriefContentView {
+  return {
+    title: brief.title,
+    description: brief.description,
+    graph: { nodes: brief.graph.nodes, edges: brief.graph.edges },
+    sketches: brief.sketches,
+  };
+}
+
+function cloneContent(content: BriefContentView): BriefContentView {
+  return {
+    title: content.title,
+    description: content.description,
+    graph: {
+      nodes: content.graph.nodes.map((node) => ({
+        ...node,
+        acceptance_criteria: [...node.acceptance_criteria],
+        dependencies: [...node.dependencies],
+      })),
+      edges: content.graph.edges.map((edge) => ({ ...edge })),
+    },
+    sketches: content.sketches.map((sketch) => ({
+      ...sketch,
+      shapes: sketch.shapes.map((shape) => ({ ...shape })),
+    })),
+  };
+}
+
+function splitLines(value: string): string[] {
+  return value
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+function splitIds(value: string): string[] {
+  return value
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+}
+
+function MarkdownPreview({ text }: { text: string }) {
+  const lines = text.split("\n");
+  return (
+    <div data-brief-markdown="true" className="space-y-1 text-xs leading-relaxed text-primary">
+      {lines.map((line, index) => {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("# ")) {
+          return (
+            <h3 key={index} className="text-sm font-semibold text-primary">
+              {trimmed.slice(2)}
+            </h3>
+          );
+        }
+        if (trimmed.startsWith("## ")) {
+          return (
+            <h4 key={index} className="text-xs font-semibold text-primary">
+              {trimmed.slice(3)}
+            </h4>
+          );
+        }
+        if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+          return (
+            <div key={index} className="flex gap-1.5 pl-1">
+              <span aria-hidden="true" className="text-muted">
+                •
+              </span>
+              <span>{trimmed.slice(2)}</span>
+            </div>
+          );
+        }
+        if (trimmed.length === 0) {
+          return <div key={index} className="h-1" aria-hidden="true" />;
+        }
+        return <p key={index}>{line}</p>;
+      })}
+    </div>
+  );
+}
+
 export function BriefModule({
   authStatus = "signed_out",
   connection = "unknown",
@@ -72,6 +227,8 @@ export function BriefModule({
   version = "0.1.0",
   connectionSlot,
   onBackToHub,
+  api,
+  onOpenTask,
   className,
 }: BriefModuleProps) {
   const t = (key: BriefMessageKey, params?: Record<string, string | number>) =>
@@ -91,6 +248,7 @@ export function BriefModule({
       data-brief-module="brief"
       data-brief-locale={locale}
       data-brief-auth={authStatus}
+      data-brief-workspace={api && authenticated ? "live" : "shell"}
       className={cn(
         "flex h-full min-h-0 min-w-0 flex-1 flex-col bg-window text-primary",
         className,
@@ -127,7 +285,10 @@ export function BriefModule({
 
       <main
         aria-label={t("brief.region")}
-        className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-canvas p-4"
+        className={cn(
+          "min-h-0 flex-1 overflow-auto bg-canvas",
+          api && authenticated ? "flex" : "flex items-center justify-center p-4",
+        )}
       >
         {authStatus === "loading" ? (
           <Panel bordered className="w-full max-w-xl" data-brief-state="loading">
@@ -181,7 +342,7 @@ export function BriefModule({
               </dl>
             </PanelBody>
           </Panel>
-        ) : (
+        ) : !api ? (
           <Panel
             bordered
             className="w-full max-w-xl overflow-hidden"
@@ -205,18 +366,17 @@ export function BriefModule({
                 </h2>
                 <ul role="list" className="space-y-1.5">
                   {(
-                    [
-                      "brief.planned.1",
-                      "brief.planned.2",
-                      "brief.planned.3",
-                    ] as const
+                    ["brief.planned.1", "brief.planned.2", "brief.planned.3"] as const
                   ).map((key) => (
                     <li
                       key={key}
                       className="flex items-start gap-1.5 text-xs leading-snug text-secondary"
                     >
                       {key === "brief.planned.2" ? (
-                        <Network className="mt-0.5 size-3.5 shrink-0 text-brand" aria-hidden="true" />
+                        <Network
+                          className="mt-0.5 size-3.5 shrink-0 text-brand"
+                          aria-hidden="true"
+                        />
                       ) : (
                         <CheckCircle2
                           className="mt-0.5 size-3.5 shrink-0 text-brand"
@@ -263,15 +423,2016 @@ export function BriefModule({
               </span>
               <span className="min-w-0 truncate text-[11px] text-muted">
                 {t("brief.project.label")}:{" "}
-                {project ? t("brief.project.current", { project: project.name }) : t("brief.project.none")}
+                {project
+                  ? t("brief.project.current", { project: project.name })
+                  : t("brief.project.none")}
               </span>
               <span className="font-mono text-[11px] text-muted">
                 {t("brief.status.version", { version })}
               </span>
             </PanelFooter>
           </Panel>
+        ) : (
+          <BriefWorkspace
+            api={api}
+            project={project}
+            locale={locale}
+            t={t}
+            onBackToHub={onBackToHub}
+            onOpenTask={onOpenTask}
+          />
         )}
       </main>
+    </div>
+  );
+}
+
+interface WorkspaceProps {
+  api: BriefApi;
+  project: BriefProjectContext | null;
+  locale: BriefLocale;
+  t: (key: BriefMessageKey, params?: Record<string, string | number>) => string;
+  onBackToHub?: () => void;
+  onOpenTask?: (taskId: string) => void;
+}
+
+function BriefWorkspace({ api, project, t, onBackToHub, onOpenTask }: WorkspaceProps) {
+  const [briefs, setBriefs] = React.useState<BriefDocumentView[]>([]);
+  const [loading, setLoading] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [newTitle, setNewTitle] = React.useState("");
+  const [creating, setCreating] = React.useState(false);
+  const [activeBrief, setActiveBrief] = React.useState<BriefDocumentView | null>(null);
+
+  const loadBriefs = React.useCallback(async () => {
+    if (!project) return;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const page = await api.listBriefs(project.id);
+      setBriefs(page.items);
+    } catch (error) {
+      setLoadError(errorMessage(error, t));
+    } finally {
+      setLoading(false);
+    }
+  }, [api, project, t]);
+
+  React.useEffect(() => {
+    void loadBriefs();
+  }, [loadBriefs]);
+
+  if (!project) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-4">
+        <Panel bordered className="w-full max-w-md" data-brief-state="no-project">
+          <PanelBody className="p-4 text-xs text-secondary">
+            {t("brief.workspace.noProject")}
+          </PanelBody>
+        </Panel>
+      </div>
+    );
+  }
+
+  if (activeBrief) {
+    return (
+      <BriefEditor
+        api={api}
+        project={project}
+        initialBrief={activeBrief}
+        t={t}
+        onBack={() => {
+          setActiveBrief(null);
+          void loadBriefs();
+        }}
+        onSaved={(brief) => setActiveBrief(brief)}
+        onOpenTask={onOpenTask}
+      />
+    );
+  }
+
+  const createBrief = async () => {
+    const title = newTitle.trim();
+    if (!title) return;
+    setCreating(true);
+    setLoadError(null);
+    try {
+      const created = await api.createBrief(project.id, {
+        title,
+        description: "",
+        graph: { nodes: [], edges: [] },
+        sketches: [],
+      });
+      setNewTitle("");
+      setActiveBrief(created);
+      await loadBriefs();
+    } catch (error) {
+      setLoadError(errorMessage(error, t));
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  return (
+    <div
+      data-brief-workspace-view="list"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+    >
+      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-subtle bg-toolbar px-2.5">
+        <h2 className="text-xs font-semibold text-primary">{t("brief.workspace.listTitle")}</h2>
+        <span className="min-w-0 truncate text-[11px] text-muted">
+          {t("brief.project.label")}: {project.name}
+        </span>
+        <div className="ml-auto flex items-center gap-1.5">
+          {onBackToHub ? (
+            <Button variant="ghost" size="xs" onClick={onBackToHub}>
+              <ArrowLeft className="size-3" aria-hidden="true" />
+              {t("brief.backToHub")}
+            </Button>
+          ) : null}
+          <Button variant="ghost" size="xs" onClick={() => void loadBriefs()} disabled={loading}>
+            {t("brief.workspace.retry")}
+          </Button>
+        </div>
+      </div>
+
+      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-auto p-3 md:grid-cols-[260px_1fr] md:gap-3">
+        <Panel bordered className="h-fit" data-brief-list-create="true">
+          <PanelHeader title={t("brief.workspace.new")} />
+          <PanelBody className="space-y-2 p-3">
+            <label className="block space-y-1 text-[11px] text-secondary">
+              <span>{t("brief.workspace.name")}</span>
+              <Input
+                aria-label={t("brief.workspace.name")}
+                value={newTitle}
+                onChange={(event) => setNewTitle(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void createBrief();
+                }}
+              />
+            </label>
+            <Button
+              size="sm"
+              onClick={() => void createBrief()}
+              disabled={creating || newTitle.trim().length === 0}
+            >
+              {creating ? t("brief.workspace.creating") : t("brief.workspace.create")}
+            </Button>
+          </PanelBody>
+        </Panel>
+
+        <Panel bordered className="min-h-[240px]" data-brief-list="true">
+          <PanelHeader
+            title={t("brief.workspace.listTitle")}
+            actions={
+              <Badge variant="outline">{t("brief.workspace.revision", { revision: briefs.length })}</Badge>
+            }
+          />
+          <PanelBody className="p-2">
+            {loadError ? (
+              <p
+                role="alert"
+                className="mb-2 rounded-sm border border-danger-border bg-danger-bg px-2 py-1.5 text-[11px] text-danger"
+              >
+                {loadError}
+              </p>
+            ) : null}
+            {loading ? (
+              <p className="flex items-center gap-1.5 p-2 text-xs text-secondary">
+                <Loader2 className="size-3.5 animate-spin text-brand" aria-hidden="true" />
+                {t("brief.workspace.loading")}
+              </p>
+            ) : briefs.length === 0 ? (
+              <p className="p-2 text-xs text-secondary">{t("brief.workspace.empty")}</p>
+            ) : (
+              <ul role="list" className="space-y-1">
+                {briefs.map((brief) => (
+                  <li
+                    key={brief.id}
+                    data-brief-id={brief.id}
+                    className="flex items-center gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 hover:bg-hover"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-medium text-primary">{brief.title}</p>
+                      <p className="text-[11px] text-muted">
+                        {t("brief.workspace.revision", { revision: brief.revision })} ·{" "}
+                        {t("brief.workspace.updated", { time: brief.updated_at })}
+                      </p>
+                    </div>
+                    <Badge variant={STATUS_TONE[brief.status]}>
+                      {t(`brief.status.${brief.status}` as BriefMessageKey)}
+                    </Badge>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      aria-label={`${t("brief.workspace.open")}: ${brief.title}`}
+                      onClick={() => setActiveBrief(brief)}
+                    >
+                      {t("brief.workspace.open")}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </PanelBody>
+        </Panel>
+      </div>
+    </div>
+  );
+}
+
+interface EditorProps {
+  api: BriefApi;
+  project: BriefProjectContext;
+  initialBrief: BriefDocumentView;
+  t: (key: BriefMessageKey, params?: Record<string, string | number>) => string;
+  onBack: () => void;
+  onSaved: (brief: BriefDocumentView) => void;
+  onOpenTask?: (taskId: string) => void;
+}
+
+function BriefEditor({
+  api,
+  project,
+  initialBrief,
+  t,
+  onBack,
+  onSaved,
+  onOpenTask,
+}: EditorProps) {
+  const [content, setContent] = React.useState<BriefContentView>(() =>
+    cloneContent(contentFromBrief(initialBrief)),
+  );
+  const [revision, setRevision] = React.useState(initialBrief.revision);
+  const [status, setStatus] = React.useState<BriefStatus>(initialBrief.status);
+  const [archived, setArchived] = React.useState(Boolean(initialBrief.archived_at));
+  const [dirty, setDirty] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+  const [conflict, setConflict] = React.useState(false);
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = React.useState<string[]>([]);
+  const [zoom, setZoom] = React.useState(1);
+  const [pan, setPan] = React.useState({ x: 0, y: 0 });
+  const [addKind, setAddKind] = React.useState<BriefNodeKind>("task");
+  const [edgeKind, setEdgeKind] = React.useState<BriefEdgeKind>("flow");
+  const [connectMode, setConnectMode] = React.useState(false);
+  const [connectSource, setConnectSource] = React.useState<string | null>(null);
+  const [undoStack, setUndoStack] = React.useState<BriefContentView[]>([]);
+  const [redoStack, setRedoStack] = React.useState<BriefContentView[]>([]);
+  const [revisions, setRevisions] = React.useState<BriefRevisionView[]>([]);
+  const [revisionsLoading, setRevisionsLoading] = React.useState(false);
+  const [links, setLinks] = React.useState<BriefLinkView[]>([]);
+  const [reviews, setReviews] = React.useState<BriefReviewView[]>([]);
+
+  const dragRef = React.useRef<{
+    nodeId: string;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null>(null);
+  const svgRef = React.useRef<SVGSVGElement | null>(null);
+  const snapshotRef = React.useRef(content);
+  snapshotRef.current = content;
+
+  const locked = status === "in_review" || archived;
+  const linksLocked = locked || status === "approved";
+
+  const loadRevisions = React.useCallback(async () => {
+    setRevisionsLoading(true);
+    try {
+      const page = await api.listRevisions(project.id, initialBrief.id);
+      setRevisions(page.items);
+    } catch {
+      // Revision history is non-critical; keep the editor usable.
+      setRevisions([]);
+    } finally {
+      setRevisionsLoading(false);
+    }
+  }, [api, project.id, initialBrief.id, t]);
+
+  const loadLinksAndReviews = React.useCallback(async () => {
+    try {
+      const [linkPage, reviewPage] = await Promise.all([
+        api.listLinks(project.id, initialBrief.id),
+        api.listReviews(project.id, initialBrief.id),
+      ]);
+      setLinks(linkPage.items);
+      setReviews(reviewPage.items);
+    } catch {
+      // Panels stay empty on transient errors; next mutation reloads them.
+    }
+  }, [api, project.id, initialBrief.id]);
+
+  React.useEffect(() => {
+    void loadRevisions();
+    void loadLinksAndReviews();
+  }, [loadRevisions, loadLinksAndReviews]);
+
+  const pushUndo = React.useCallback(() => {
+    setUndoStack((stack) => [...stack.slice(-49), cloneContent(snapshotRef.current)]);
+    setRedoStack([]);
+  }, []);
+
+  const applyChange = React.useCallback(
+    (mutator: (draft: BriefContentView) => void) => {
+      pushUndo();
+      setContent((current) => {
+        const next = cloneContent(current);
+        mutator(next);
+        return next;
+      });
+      setDirty(true);
+      setNotice(null);
+    },
+    [pushUndo],
+  );
+
+  const undo = React.useCallback(() => {
+    setUndoStack((stack) => {
+      if (stack.length === 0) return stack;
+      const previous = stack[stack.length - 1]!;
+      setRedoStack((redo) => [...redo.slice(-49), cloneContent(snapshotRef.current)]);
+      setContent(previous);
+      setDirty(true);
+      return stack.slice(0, -1);
+    });
+  }, []);
+
+  const redo = React.useCallback(() => {
+    setRedoStack((stack) => {
+      if (stack.length === 0) return stack;
+      const next = stack[stack.length - 1]!;
+      setUndoStack((undoStackValue) => [
+        ...undoStackValue.slice(-49),
+        cloneContent(snapshotRef.current),
+      ]);
+      setContent(next);
+      setDirty(true);
+      return stack.slice(0, -1);
+    });
+  }, []);
+
+  const applyServerBrief = React.useCallback(
+    (brief: BriefDocumentView) => {
+      setContent(cloneContent(contentFromBrief(brief)));
+      setRevision(brief.revision);
+      setStatus(brief.status);
+      setArchived(Boolean(brief.archived_at));
+      setDirty(false);
+      setConflict(false);
+      setSelectedIds([]);
+      onSaved(brief);
+      void loadRevisions();
+      void loadLinksAndReviews();
+    },
+    [onSaved, loadRevisions, loadLinksAndReviews],
+  );
+
+  const save = React.useCallback(async () => {
+    if (saving || locked) return;
+    setSaving(true);
+    setConflict(false);
+    setError(null);
+    try {
+      const updated = await api.updateBrief(
+        project.id,
+        initialBrief.id,
+        {
+          title: content.title,
+          description: content.description,
+          graph: content.graph,
+          sketches: content.sketches,
+        },
+        revision,
+      );
+      applyServerBrief(updated);
+      setNotice(t("brief.editor.saved"));
+    } catch (failure) {
+      if (failure instanceof BriefApiError && failure.isRevisionConflict) {
+        setConflict(true);
+      } else {
+        setError(errorMessage(failure, t));
+      }
+    } finally {
+      setSaving(false);
+    }
+  }, [api, project.id, initialBrief.id, content, revision, saving, locked, applyServerBrief, t]);
+
+  const reloadLatest = async () => {
+    setError(null);
+    try {
+      const latest = await api.getBrief(project.id, initialBrief.id);
+      applyServerBrief(latest);
+    } catch (failure) {
+      setError(errorMessage(failure, t));
+    }
+  };
+
+  const archive = async () => {
+    if (archived) return;
+    setError(null);
+    try {
+      const updated = await api.archiveBrief(project.id, initialBrief.id, revision);
+      setArchived(true);
+      setRevision(updated.revision);
+      onSaved(updated);
+      setNotice(t("brief.editor.archiveDone"));
+    } catch (failure) {
+      if (failure instanceof BriefApiError && failure.isRevisionConflict) {
+        setConflict(true);
+      } else {
+        setError(errorMessage(failure, t));
+      }
+    }
+  };
+
+  const addNode = () => {
+    const existing = content.graph.nodes.map((node) => node.id);
+    const id = uniqueId("node", existing);
+    const index = content.graph.nodes.length;
+    const sketchId = addKind === "sketch" ? uniqueId("sketch", content.sketches.map((s) => s.id)) : undefined;
+    const node: BriefNodeView = {
+      id,
+      kind: addKind,
+      title: `${t("brief.editor.newNodeTitle")} ${index + 1}`,
+      text: "",
+      x: clamp01(0.15 + ((index % 5) * 0.14)),
+      y: clamp01(0.15 + (Math.floor(index / 5) % 4) * 0.18),
+      acceptance_criteria: [],
+      dependencies: [],
+      ...(sketchId ? { sketch_id: sketchId } : {}),
+    };
+    applyChange((draft) => {
+      draft.graph.nodes.push(node);
+      if (sketchId) {
+        draft.sketches.push({
+          id: sketchId,
+          title: `${t("brief.editor.sketchTitle")} ${index + 1}`,
+          canvas_width: 640,
+          canvas_height: 480,
+          shapes: [],
+        });
+      }
+    });
+    setSelectedIds([id]);
+  };
+
+  const deleteNodes = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const remove = new Set(ids);
+    applyChange((draft) => {
+      draft.graph.nodes = draft.graph.nodes
+        .filter((node) => !remove.has(node.id))
+        .map((node) => ({
+          ...node,
+          dependencies: node.dependencies.filter((dep) => !remove.has(dep)),
+          parent_node_id:
+            node.parent_node_id && remove.has(node.parent_node_id)
+              ? undefined
+              : node.parent_node_id,
+        }));
+      draft.graph.edges = draft.graph.edges.filter(
+        (edge) => !remove.has(edge.from) && !remove.has(edge.to),
+      );
+    });
+    setSelectedIds((current) => current.filter((id) => !remove.has(id)));
+  };
+
+  const handleNodeClick = (nodeId: string, event: React.MouseEvent | React.KeyboardEvent) => {
+    if (connectMode) {
+      event.stopPropagation();
+      if (!connectSource) {
+        setConnectSource(nodeId);
+        setSelectedIds([nodeId]);
+        return;
+      }
+      if (connectSource === nodeId) {
+        setConnectSource(null);
+        return;
+      }
+      const source = connectSource;
+      const existing = content.graph.edges.map((edge) => edge.id);
+      const id = uniqueId("edge", existing);
+      applyChange((draft) => {
+        draft.graph.edges.push({
+          id,
+          from: source,
+          to: nodeId,
+          kind: edgeKind,
+          label: "",
+        });
+      });
+      setConnectSource(null);
+      setConnectMode(false);
+      return;
+    }
+    event.stopPropagation();
+    const multi = "shiftKey" in event ? event.shiftKey || event.metaKey || event.ctrlKey : false;
+    setSelectedIds((current) => {
+      if (multi) {
+        return current.includes(nodeId)
+          ? current.filter((id) => id !== nodeId)
+          : [...current, nodeId];
+      }
+      return [nodeId];
+    });
+  };
+
+  const moveNodeBy = (nodeId: string, dx: number, dy: number, recordUndo: boolean) => {
+    if (locked) return;
+    if (recordUndo) pushUndo();
+    setContent((current) => {
+      const next = cloneContent(current);
+      const node = next.graph.nodes.find((candidate) => candidate.id === nodeId);
+      if (!node) return current;
+      node.x = clamp01(node.x + dx);
+      node.y = clamp01(node.y + dy);
+      return next;
+    });
+    setDirty(true);
+  };
+
+  const handleCanvasKeyDown = (event: React.KeyboardEvent<SVGSVGElement>) => {
+    const target = event.target as Element | null;
+    if (target && target !== svgRef.current && !target.closest("[data-node-id]")) return;
+    const key = event.key.toLowerCase();
+    if ((event.ctrlKey || event.metaKey) && key === "z") {
+      event.preventDefault();
+      if (event.shiftKey) redo();
+      else undo();
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && key === "y") {
+      event.preventDefault();
+      redo();
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && key === "s") {
+      event.preventDefault();
+      void save();
+      return;
+    }
+    if (event.key === "Escape") {
+      setConnectMode(false);
+      setConnectSource(null);
+      return;
+    }
+    if (event.key === "Delete" || event.key === "Backspace") {
+      if (selectedIds.length > 0) {
+        event.preventDefault();
+        deleteNodes(selectedIds);
+      }
+    }
+  };
+
+  const handleNodeKeyDown = (event: React.KeyboardEvent<SVGGElement>, node: BriefNodeView) => {
+    const key = event.key.toLowerCase();
+    if ((event.ctrlKey || event.metaKey) && key === "z") {
+      event.preventDefault();
+      if (event.shiftKey) redo();
+      else undo();
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      handleNodeClick(node.id, event);
+      return;
+    }
+    if (event.key === "Delete" || event.key === "Backspace") {
+      event.preventDefault();
+      deleteNodes(selectedIds.includes(node.id) ? selectedIds : [node.id]);
+      return;
+    }
+    const step = 0.02;
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      moveNodeBy(node.id, step, 0, true);
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      moveNodeBy(node.id, -step, 0, true);
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      moveNodeBy(node.id, 0, step, true);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      moveNodeBy(node.id, 0, -step, true);
+    }
+  };
+
+  const handlePointerDown = (event: React.PointerEvent, node: BriefNodeView) => {
+    if (connectMode || locked) return;
+    event.stopPropagation();
+    const multi = event.shiftKey || event.metaKey || event.ctrlKey;
+    setSelectedIds((current) => {
+      if (multi) {
+        return current.includes(node.id)
+          ? current.filter((id) => id !== node.id)
+          : [...current, node.id];
+      }
+      return [node.id];
+    });
+    pushUndo();
+    dragRef.current = {
+      nodeId: node.id,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: node.x,
+      originY: node.y,
+      moved: false,
+    };
+    try {
+      (event.currentTarget as Element).setPointerCapture(event.pointerId);
+    } catch {
+      // Pointer capture is best-effort in jsdom.
+    }
+  };
+
+  const handlePointerMove = (event: React.PointerEvent<SVGSVGElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const rect = svgRef.current?.getBoundingClientRect();
+    const width = rect && rect.width > 0 ? rect.width : 1000;
+    const height = rect && rect.height > 0 ? rect.height : 600;
+    const dx = ((event.clientX - drag.startX) / width) / zoom;
+    const dy = ((event.clientY - drag.startY) / height) / zoom;
+    if (dx === 0 && dy === 0) return;
+    drag.moved = true;
+    setContent((current) => {
+      const next = cloneContent(current);
+      const node = next.graph.nodes.find((candidate) => candidate.id === drag.nodeId);
+      if (!node) return current;
+      node.x = clamp01(drag.originX + dx);
+      node.y = clamp01(drag.originY + dy);
+      return next;
+    });
+    setDirty(true);
+  };
+
+  const handlePointerUp = () => {
+    dragRef.current = null;
+  };
+
+  const selectedNode =
+    selectedIds.length === 1
+      ? content.graph.nodes.find((node) => node.id === selectedIds[0]) ?? null
+      : null;
+
+  const updateNode = (nodeId: string, update: (node: BriefNodeView) => void) => {
+    applyChange((draft) => {
+      const node = draft.graph.nodes.find((candidate) => candidate.id === nodeId);
+      if (node) update(node);
+    });
+  };
+
+  const sketchOf = (node: BriefNodeView): BriefSketchView | undefined =>
+    node.sketch_id ? content.sketches.find((sketch) => sketch.id === node.sketch_id) : undefined;
+
+  const updateSketch = (sketchId: string, update: (sketch: BriefSketchView) => void) => {
+    applyChange((draft) => {
+      const sketch = draft.sketches.find((candidate) => candidate.id === sketchId);
+      if (sketch) update(sketch);
+    });
+  };
+
+  const addShape = (sketch: BriefSketchView, kind: SketchShapeKind) => {
+    const id = uniqueId("shape", sketch.shapes.map((shape) => shape.id));
+    const shape: SketchShapeView = {
+      id,
+      kind,
+      x: 0.15,
+      y: 0.2,
+      width: kind === "line" || kind === "arrow" ? 0 : 0.25,
+      height: kind === "line" || kind === "arrow" ? 0 : 0.18,
+      ...(kind === "line" || kind === "arrow" ? { to_x: 0.45, to_y: 0.35 } : {}),
+      label: kind === "text" ? t("brief.editor.shapeLabel") : "",
+    };
+    updateSketch(sketch.id, (draftSketch) => {
+      if (draftSketch.shapes.length < 200) draftSketch.shapes.push(shape);
+    });
+  };
+
+  // Conversion dialog state
+  const [convertOpen, setConvertOpen] = React.useState(false);
+  const [convertLoading, setConvertLoading] = React.useState(false);
+  const [convertError, setConvertError] = React.useState<string | null>(null);
+  const [drafts, setDrafts] = React.useState<ConversionDraftView[]>([]);
+  const [committing, setCommitting] = React.useState(false);
+  const [commitResult, setCommitResult] = React.useState<ConversionCommitResponse | null>(null);
+  const [idempotencyKey, setIdempotencyKey] = React.useState("");
+
+  const openConvert = async () => {
+    if (selectedIds.length === 0) return;
+    setConvertOpen(true);
+    setConvertLoading(true);
+    setConvertError(null);
+    setCommitResult(null);
+    setIdempotencyKey(`brief-${initialBrief.id}-${revision}-${uniqueId("conv", [])}`);
+    try {
+      const preview = await api.previewConversion(project.id, initialBrief.id, selectedIds);
+      setDrafts(preview.drafts);
+    } catch (failure) {
+      setConvertError(errorMessage(failure, t));
+    } finally {
+      setConvertLoading(false);
+    }
+  };
+
+  const commitConversion = async () => {
+    setCommitting(true);
+    setConvertError(null);
+    try {
+      const result = await api.commitConversion(
+        project.id,
+        initialBrief.id,
+        drafts,
+        revision,
+        idempotencyKey,
+      );
+      setCommitResult(result);
+    } catch (failure) {
+      setConvertError(errorMessage(failure, t));
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  // Links and review state
+  const [linkKind, setLinkKind] = React.useState<BriefLinkKindView>("knowledge_document");
+  const [linkTarget, setLinkTarget] = React.useState("");
+  const [linkBusy, setLinkBusy] = React.useState(false);
+  const [panelError, setPanelError] = React.useState<string | null>(null);
+  const [reviewNote, setReviewNote] = React.useState("");
+  const [decisionFeedback, setDecisionFeedback] = React.useState("");
+  const [reviewBusy, setReviewBusy] = React.useState(false);
+  const [reviewError, setReviewError] = React.useState<string | null>(null);
+
+  const addLink = async () => {
+    const target = linkTarget.trim();
+    if (!target) return;
+    setLinkBusy(true);
+    setPanelError(null);
+    try {
+      await api.addLink(project.id, initialBrief.id, linkKind, target, revision);
+      setLinkTarget("");
+      const page = await api.listLinks(project.id, initialBrief.id);
+      setLinks(page.items);
+    } catch (failure) {
+      setPanelError(errorMessage(failure, t));
+    } finally {
+      setLinkBusy(false);
+    }
+  };
+
+  const removeLink = async (linkId: string) => {
+    setLinkBusy(true);
+    setPanelError(null);
+    try {
+      await api.removeLink(project.id, initialBrief.id, linkId);
+      const page = await api.listLinks(project.id, initialBrief.id);
+      setLinks(page.items);
+    } catch (failure) {
+      setPanelError(errorMessage(failure, t));
+    } finally {
+      setLinkBusy(false);
+    }
+  };
+
+  const applyReviewAction = async (action: "submit" | "approve" | "request-changes") => {
+    setReviewBusy(true);
+    setReviewError(null);
+    try {
+      let updated: BriefDocumentView;
+      if (action === "submit") {
+        updated = await api.submitReview(
+          project.id,
+          initialBrief.id,
+          revision,
+          reviewNote.trim() || undefined,
+        );
+        setReviewNote("");
+      } else if (action === "approve") {
+        updated = await api.approveBrief(
+          project.id,
+          initialBrief.id,
+          revision,
+          decisionFeedback.trim() || undefined,
+        );
+        setDecisionFeedback("");
+      } else {
+        const feedback = decisionFeedback.trim();
+        if (!feedback) {
+          setReviewError(t("brief.review.feedbackRequired"));
+          return;
+        }
+        updated = await api.requestChanges(project.id, initialBrief.id, revision, feedback);
+        setDecisionFeedback("");
+      }
+      setRevision(updated.revision);
+      setStatus(updated.status);
+      setArchived(Boolean(updated.archived_at));
+      onSaved(updated);
+      const [reviewPage, linkPage, revisionPage] = await Promise.all([
+        api.listReviews(project.id, initialBrief.id),
+        api.listLinks(project.id, initialBrief.id),
+        api.listRevisions(project.id, initialBrief.id),
+      ]);
+      setReviews(reviewPage.items);
+      setLinks(linkPage.items);
+      setRevisions(revisionPage.items);
+    } catch (failure) {
+      setReviewError(errorMessage(failure, t));
+    } finally {
+      setReviewBusy(false);
+    }
+  };
+
+  const restoreRevision = async (targetRevision: number) => {
+    setError(null);
+    try {
+      const restored = await api.restoreRevision(
+        project.id,
+        initialBrief.id,
+        targetRevision,
+        revision,
+      );
+      applyServerBrief(restored);
+      setNotice(t("brief.editor.restoreDone"));
+    } catch (failure) {
+      if (failure instanceof BriefApiError && failure.isRevisionConflict) {
+        setConflict(true);
+      } else {
+        setError(errorMessage(failure, t));
+      }
+    }
+  };
+
+  const nodeById = new Map(content.graph.nodes.map((node) => [node.id, node]));
+
+  return (
+    <div
+      data-brief-workspace-view="editor"
+      data-brief-id={initialBrief.id}
+      data-brief-status={status}
+      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !convertOpen) {
+          setConnectMode(false);
+          setConnectSource(null);
+          if (document.activeElement === svgRef.current) {
+            (document.activeElement as HTMLElement).blur();
+          }
+        }
+      }}
+    >
+      <div className="flex h-10 shrink-0 flex-wrap items-center gap-1.5 border-b border-subtle bg-toolbar px-2.5">
+        <Button variant="ghost" size="xs" onClick={onBack}>
+          <ArrowLeft className="size-3" aria-hidden="true" />
+          {t("brief.workspace.backToList")}
+        </Button>
+        <input
+          aria-label={t("brief.editor.title")}
+          value={content.title}
+          disabled={locked}
+          onChange={(event) => {
+            const value = event.target.value;
+            applyChange((draft) => {
+              draft.title = value;
+            });
+          }}
+          className="h-7 min-w-40 max-w-72 flex-1 rounded-sm border border-default bg-input px-2 text-xs text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+        />
+        <Badge variant={STATUS_TONE[status]} data-brief-status-badge="true">
+          {t(`brief.status.${status}` as BriefMessageKey)}
+        </Badge>
+        <span className="font-mono text-[11px] text-muted" data-brief-revision={revision}>
+          {t("brief.workspace.revision", { revision })}
+        </span>
+        {dirty ? (
+          <Badge variant="warning" data-dirty="true">
+            {t("brief.editor.dirty")}
+          </Badge>
+        ) : null}
+        <div className="ml-auto flex items-center gap-1.5">
+          <Button
+            size="sm"
+            onClick={() => void save()}
+            disabled={saving || locked || !dirty}
+            data-brief-save="true"
+          >
+            {saving ? t("brief.editor.saving") : t("brief.editor.save")}
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void openConvert()}
+            disabled={selectedIds.length === 0 || archived}
+            data-brief-convert-open="true"
+          >
+            {t("brief.editor.convertSelected")}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void archive()}
+            disabled={archived || locked}
+          >
+            {t("brief.editor.archive")}
+          </Button>
+        </div>
+      </div>
+
+      {locked ? (
+        <p
+          role="note"
+          className="border-b border-warning-border bg-warning-bg px-2.5 py-1.5 text-[11px] text-warning"
+        >
+          {t("brief.editor.locked")}
+        </p>
+      ) : null}
+      {notice ? (
+        <p
+          role="status"
+          className="border-b border-success-border bg-success-bg px-2.5 py-1.5 text-[11px] text-success"
+        >
+          {notice}
+        </p>
+      ) : null}
+      {conflict ? (
+        <div
+          role="alert"
+          data-brief-conflict="true"
+          className="flex flex-wrap items-center gap-2 border-b border-danger-border bg-danger-bg px-2.5 py-1.5 text-[11px] text-danger"
+        >
+          <span>{t("brief.editor.conflict")}</span>
+          <Button variant="secondary" size="xs" onClick={() => void reloadLatest()}>
+            {t("brief.editor.reloadLatest")}
+          </Button>
+        </div>
+      ) : null}
+      {error ? (
+        <p
+          role="alert"
+          className="border-b border-danger-border bg-danger-bg px-2.5 py-1.5 text-[11px] text-danger"
+        >
+          {error}
+        </p>
+      ) : null}
+
+      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[minmax(0,1fr)_340px]">
+        <div className="flex min-h-0 flex-col overflow-hidden">
+          <div className="flex flex-wrap items-center gap-1.5 border-b border-subtle bg-panel px-2 py-1.5">
+            <label className="flex items-center gap-1 text-[11px] text-secondary">
+              <span>{t("brief.editor.nodeKind")}</span>
+              <Select
+                aria-label={t("brief.editor.nodeKind")}
+                value={addKind}
+                onChange={(event) => setAddKind(event.target.value as BriefNodeKind)}
+                wrapperClassName="w-32"
+              >
+                {NODE_KINDS.map((kind) => (
+                  <option key={kind} value={kind}>
+                    {t(`brief.kind.${kind}` as BriefMessageKey)}
+                  </option>
+                ))}
+              </Select>
+            </label>
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={addNode}
+              disabled={locked || content.graph.nodes.length >= 200}
+              data-brief-add-node="true"
+            >
+              {t("brief.editor.addNode")}
+            </Button>
+            <Button
+              variant={connectMode ? "primary" : "secondary"}
+              size="xs"
+              onClick={() => {
+                setConnectMode((value) => !value);
+                setConnectSource(null);
+              }}
+              disabled={locked}
+              data-brief-connect="true"
+            >
+              {t("brief.editor.connect")}
+            </Button>
+            <label className="flex items-center gap-1 text-[11px] text-secondary">
+              <span>{t("brief.editor.edgeKind")}</span>
+              <Select
+                aria-label={t("brief.editor.edgeKind")}
+                value={edgeKind}
+                onChange={(event) => setEdgeKind(event.target.value as BriefEdgeKind)}
+                wrapperClassName="w-28"
+              >
+                {EDGE_KINDS.map((kind) => (
+                  <option key={kind} value={kind}>
+                    {t(`brief.edge.${kind}` as BriefMessageKey)}
+                  </option>
+                ))}
+              </Select>
+            </label>
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={() => deleteNodes(selectedIds)}
+              disabled={locked || selectedIds.length === 0}
+            >
+              {t("brief.editor.deleteSelected")}
+            </Button>
+            <span className="mx-1 h-4 w-px bg-border-subtle" aria-hidden="true" />
+            <Button variant="ghost" size="xs" onClick={undo} disabled={undoStack.length === 0}>
+              {t("brief.editor.undo")}
+            </Button>
+            <Button variant="ghost" size="xs" onClick={redo} disabled={redoStack.length === 0}>
+              {t("brief.editor.redo")}
+            </Button>
+            <span className="mx-1 h-4 w-px bg-border-subtle" aria-hidden="true" />
+            <Button
+              variant="ghost"
+              size="xs"
+              aria-label={t("brief.editor.zoomOut")}
+              onClick={() => setZoom((value) => Math.max(0.5, Number((value - 0.1).toFixed(2))))}
+            >
+              −
+            </Button>
+            <span className="font-mono text-[11px] text-muted" data-brief-zoom={zoom}>
+              {Math.round(zoom * 100)}%
+            </span>
+            <Button
+              variant="ghost"
+              size="xs"
+              aria-label={t("brief.editor.zoomIn")}
+              onClick={() => setZoom((value) => Math.min(2, Number((value + 0.1).toFixed(2))))}
+            >
+              +
+            </Button>
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
+              }}
+            >
+              {t("brief.editor.fit")}
+            </Button>
+            <span className="ml-auto text-[11px] text-muted">
+              {connectMode
+                ? connectSource
+                  ? t("brief.editor.connectActive")
+                  : t("brief.editor.connectHint")
+                : t("brief.editor.selectedCount", { count: selectedIds.length })}
+            </span>
+          </div>
+
+          <div className="min-h-[220px] flex-1 overflow-hidden bg-canvas p-2">
+            <svg
+              ref={svgRef}
+              role="img"
+              aria-label={t("brief.editor.canvasLabel")}
+              data-brief-canvas="true"
+              data-zoom={zoom}
+              data-pan-x={pan.x}
+              data-pan-y={pan.y}
+              viewBox="0 0 1000 600"
+              tabIndex={0}
+              className="h-full w-full rounded-sm border border-subtle bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerLeave={handlePointerUp}
+              onClick={() => {
+                setSelectedIds([]);
+              }}
+              onKeyDown={handleCanvasKeyDown}
+            >
+              <g transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
+                {content.graph.edges.map((edge) => {
+                  const from = nodeById.get(edge.from);
+                  const to = nodeById.get(edge.to);
+                  if (!from || !to) return null;
+                  return (
+                    <line
+                      key={edge.id}
+                      data-edge-id={edge.id}
+                      data-edge-kind={edge.kind}
+                      x1={from.x * 1000}
+                      y1={from.y * 600}
+                      x2={to.x * 1000}
+                      y2={to.y * 600}
+                      style={{
+                        stroke:
+                          edge.kind === "dependency"
+                            ? "var(--atrium-warning)"
+                            : "var(--atrium-node-border)",
+                      }}
+                      strokeWidth={2}
+                      strokeDasharray={edge.kind === "dependency" ? "6 4" : undefined}
+                    />
+                  );
+                })}
+                {content.graph.nodes.map((node) => {
+                  const isSelected = selectedIds.includes(node.id);
+                  const isSource = connectSource === node.id;
+                  return (
+                    <g
+                      key={node.id}
+                      data-node-id={node.id}
+                      data-node-kind={node.kind}
+                      data-node-title={node.title}
+                      data-selected={isSelected ? "true" : "false"}
+                      data-node-x={node.x.toFixed(4)}
+                      data-node-y={node.y.toFixed(4)}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={t("brief.editor.nodeLabel", {
+                        title: node.title,
+                        kind: t(`brief.kind.${node.kind}` as BriefMessageKey),
+                      })}
+                      aria-pressed={isSelected}
+                      className="cursor-pointer outline-none focus-visible:outline-none"
+                      onClick={(event) => handleNodeClick(node.id, event)}
+                      onPointerDown={(event) => handlePointerDown(event, node)}
+                      onKeyDown={(event) => handleNodeKeyDown(event, node)}
+                    >
+                      <rect
+                        x={node.x * 1000 - 70}
+                        y={node.y * 600 - 24}
+                        width={140}
+                        height={48}
+                        rx={8}
+                        style={{
+                          fill: "var(--atrium-node-bg)",
+                          stroke: isSource
+                            ? "var(--atrium-info)"
+                            : isSelected
+                              ? "var(--atrium-node-selected)"
+                              : "var(--atrium-node-border)",
+                        }}
+                        strokeWidth={isSelected || isSource ? 3 : 1.5}
+                      />
+                      <text
+                        x={node.x * 1000}
+                        y={node.y * 600 + 4}
+                        textAnchor="middle"
+                        style={{ fill: "var(--atrium-node-text)" }}
+                        fontSize={12}
+                      >
+                        {node.title.length > 22 ? `${node.title.slice(0, 21)}…` : node.title}
+                      </text>
+                    </g>
+                  );
+                })}
+              </g>
+            </svg>
+          </div>
+
+          <div className="border-t border-subtle bg-panel p-2">
+            <label className="block space-y-1 text-[11px] text-secondary">
+              <span>{t("brief.editor.description")}</span>
+              <Textarea
+                aria-label={t("brief.editor.description")}
+                rows={3}
+                value={content.description}
+                disabled={locked}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  applyChange((draft) => {
+                    draft.description = value;
+                  });
+                }}
+              />
+            </label>
+            <div className="mt-2 rounded-sm border border-subtle bg-panel-raised p-2">
+              <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
+                {t("brief.editor.preview")}
+              </p>
+              <MarkdownPreview text={content.description} />
+            </div>
+          </div>
+        </div>
+
+        <aside className="flex min-h-0 flex-col overflow-auto border-l border-subtle bg-panel">
+          <section className="border-b border-subtle p-2.5" aria-label={t("brief.editor.inspectorTitle")}>
+            <h2 className="mb-2 text-xs font-semibold text-primary">
+              {t("brief.editor.inspectorTitle")}
+            </h2>
+            {!selectedNode ? (
+              <p className="text-[11px] text-secondary">{t("brief.editor.noSelection")}</p>
+            ) : (
+              <div className="space-y-2">
+                <label className="block space-y-1 text-[11px] text-secondary">
+                  <span>{t("brief.editor.nodeTitle")}</span>
+                  <Input
+                    aria-label={t("brief.editor.nodeTitle")}
+                    value={selectedNode.title}
+                    disabled={locked}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      updateNode(selectedNode.id, (node) => {
+                        node.title = value;
+                      });
+                    }}
+                  />
+                </label>
+                <label className="block space-y-1 text-[11px] text-secondary">
+                  <span>{t("brief.editor.nodeKind")}</span>
+                  <Select
+                    aria-label={`${t("brief.editor.nodeKind")} inspector`}
+                    value={selectedNode.kind}
+                    disabled={locked}
+                    onChange={(event) => {
+                      const kind = event.target.value as BriefNodeKind;
+                      updateNode(selectedNode.id, (node) => {
+                        node.kind = kind;
+                        if (kind !== "sketch") delete node.sketch_id;
+                      });
+                    }}
+                  >
+                    {NODE_KINDS.map((kind) => (
+                      <option key={kind} value={kind}>
+                        {t(`brief.kind.${kind}` as BriefMessageKey)}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+                <label className="block space-y-1 text-[11px] text-secondary">
+                  <span>{t("brief.editor.nodeText")}</span>
+                  <Textarea
+                    aria-label={t("brief.editor.nodeText")}
+                    rows={3}
+                    value={selectedNode.text}
+                    disabled={locked}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      updateNode(selectedNode.id, (node) => {
+                        node.text = value;
+                      });
+                    }}
+                  />
+                </label>
+                <label className="block space-y-1 text-[11px] text-secondary">
+                  <span>{t("brief.editor.acceptance")}</span>
+                  <Textarea
+                    aria-label={t("brief.editor.acceptance")}
+                    rows={2}
+                    value={selectedNode.acceptance_criteria.join("\n")}
+                    disabled={locked}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      updateNode(selectedNode.id, (node) => {
+                        node.acceptance_criteria = splitLines(value);
+                      });
+                    }}
+                  />
+                </label>
+                <label className="block space-y-1 text-[11px] text-secondary">
+                  <span>{t("brief.editor.dependencies")}</span>
+                  <Input
+                    aria-label={t("brief.editor.dependencies")}
+                    value={selectedNode.dependencies.join(", ")}
+                    disabled={locked}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      updateNode(selectedNode.id, (node) => {
+                        node.dependencies = splitIds(value);
+                      });
+                    }}
+                  />
+                </label>
+                <label className="block space-y-1 text-[11px] text-secondary">
+                  <span>{t("brief.editor.parent")}</span>
+                  <Select
+                    aria-label={t("brief.editor.parent")}
+                    value={selectedNode.parent_node_id ?? ""}
+                    disabled={locked}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      updateNode(selectedNode.id, (node) => {
+                        if (value) node.parent_node_id = value;
+                        else delete node.parent_node_id;
+                      });
+                    }}
+                  >
+                    <option value="">{t("brief.editor.none")}</option>
+                    {content.graph.nodes
+                      .filter(
+                        (candidate) =>
+                          candidate.id !== selectedNode.id &&
+                          (candidate.kind === "goal" || candidate.kind === "task"),
+                      )
+                      .map((candidate) => (
+                        <option key={candidate.id} value={candidate.id}>
+                          {candidate.title}
+                        </option>
+                      ))}
+                  </Select>
+                </label>
+                <Button
+                  variant="danger"
+                  size="xs"
+                  onClick={() => deleteNodes([selectedNode.id])}
+                  disabled={locked}
+                >
+                  {t("brief.editor.removeNode")}
+                </Button>
+
+                {selectedNode.kind === "sketch" ? (
+                  <div
+                    data-brief-sketch-editor="true"
+                    className="mt-2 space-y-2 rounded-sm border border-subtle bg-panel-raised p-2"
+                  >
+                    <h3 className="text-[11px] font-semibold text-primary">
+                      {t("brief.editor.sketchTitle")}
+                    </h3>
+                    {!sketchOf(selectedNode) ? (
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        disabled={locked}
+                        onClick={() => {
+                          const sketchId = uniqueId(
+                            "sketch",
+                            content.sketches.map((sketch) => sketch.id),
+                          );
+                          applyChange((draft) => {
+                            draft.sketches.push({
+                              id: sketchId,
+                              title: t("brief.editor.sketchTitle"),
+                              canvas_width: 640,
+                              canvas_height: 480,
+                              shapes: [],
+                            });
+                            const node = draft.graph.nodes.find(
+                              (candidate) => candidate.id === selectedNode.id,
+                            );
+                            if (node) node.sketch_id = sketchId;
+                          });
+                        }}
+                      >
+                        {t("brief.editor.addShape")}
+                      </Button>
+                    ) : (
+                      (() => {
+                        const sketch = sketchOf(selectedNode)!;
+                        return (
+                          <>
+                            <Input
+                              aria-label={t("brief.editor.sketchTitle")}
+                              value={sketch.title}
+                              disabled={locked}
+                              onChange={(event) => {
+                                const value = event.target.value;
+                                updateSketch(sketch.id, (draftSketch) => {
+                                  draftSketch.title = value;
+                                });
+                              }}
+                            />
+                            <svg
+                              role="img"
+                              aria-label={t("brief.editor.sketchCanvas")}
+                              data-brief-sketch="true"
+                              viewBox="0 0 320 200"
+                              className="h-32 w-full rounded-sm border border-subtle bg-canvas"
+                            >
+                              {sketch.shapes.map((shape) => {
+                                const x = clamp01(shape.x) * 320;
+                                const y = clamp01(shape.y) * 200;
+                                const width = clamp01(shape.width) * 320;
+                                const height = clamp01(shape.height) * 200;
+                                const stroke = "var(--atrium-annotation-teal)";
+                                if (shape.kind === "rectangle" || shape.kind === "ellipse") {
+                                  return (
+                                    <g key={shape.id} data-shape-id={shape.id} data-shape-kind={shape.kind}>
+                                      {shape.kind === "rectangle" ? (
+                                        <rect
+                                          x={x}
+                                          y={y}
+                                          width={width}
+                                          height={height}
+                                          fill="none"
+                                          style={{ stroke }}
+                                          strokeWidth={2}
+                                        />
+                                      ) : (
+                                        <ellipse
+                                          cx={x + width / 2}
+                                          cy={y + height / 2}
+                                          rx={width / 2}
+                                          ry={height / 2}
+                                          fill="none"
+                                          style={{ stroke }}
+                                          strokeWidth={2}
+                                        />
+                                      )}
+                                      {shape.label ? (
+                                        <text
+                                          x={x + 4}
+                                          y={y + 14}
+                                          style={{ fill: "var(--atrium-node-text)" }}
+                                          fontSize={10}
+                                        >
+                                          {shape.label}
+                                        </text>
+                                      ) : null}
+                                    </g>
+                                  );
+                                }
+                                if (shape.kind === "line" || shape.kind === "arrow") {
+                                  const toX = clamp01(shape.to_x ?? shape.x) * 320;
+                                  const toY = clamp01(shape.to_y ?? shape.y) * 200;
+                                  return (
+                                    <g key={shape.id} data-shape-id={shape.id} data-shape-kind={shape.kind}>
+                                      <line
+                                        x1={x}
+                                        y1={y}
+                                        x2={toX}
+                                        y2={toY}
+                                        style={{ stroke }}
+                                        strokeWidth={2}
+                                        markerEnd={shape.kind === "arrow" ? "url(#brief-arrow)" : undefined}
+                                      />
+                                    </g>
+                                  );
+                                }
+                                return (
+                                  <text
+                                    key={shape.id}
+                                    data-shape-id={shape.id}
+                                    data-shape-kind={shape.kind}
+                                    x={x}
+                                    y={y + 12}
+                                    style={{ fill: "var(--atrium-node-text)" }}
+                                    fontSize={11}
+                                  >
+                                    {shape.label}
+                                  </text>
+                                );
+                              })}
+                              <defs>
+                                <marker
+                                  id="brief-arrow"
+                                  markerWidth="6"
+                                  markerHeight="6"
+                                  refX="5"
+                                  refY="3"
+                                  orient="auto"
+                                >
+                                  <path
+                                    d="M0,0 L6,3 L0,6 z"
+                                    style={{ fill: "var(--atrium-annotation-teal)" }}
+                                  />
+                                </marker>
+                              </defs>
+                            </svg>
+                            <div className="flex flex-wrap gap-1">
+                              {SHAPE_KINDS.map((shapeKind) => (
+                                <Button
+                                  key={shapeKind}
+                                  variant="secondary"
+                                  size="xs"
+                                  disabled={locked || sketch.shapes.length >= 200}
+                                  onClick={() => addShape(sketch, shapeKind)}
+                                >
+                                  + {t(`brief.shape.${shapeKind}` as BriefMessageKey)}
+                                </Button>
+                              ))}
+                            </div>
+                            <ul role="list" className="space-y-1">
+                              {sketch.shapes.map((shape) => (
+                                <li key={shape.id} className="flex items-center gap-1">
+                                  <Input
+                                    aria-label={`${t("brief.editor.shapeLabel")} ${shape.id}`}
+                                    value={shape.label}
+                                    disabled={locked}
+                                    onChange={(event) => {
+                                      const value = event.target.value;
+                                      updateSketch(sketch.id, (draftSketch) => {
+                                        const target = draftSketch.shapes.find(
+                                          (candidate) => candidate.id === shape.id,
+                                        );
+                                        if (target) target.label = value;
+                                      });
+                                    }}
+                                  />
+                                  <Button
+                                    variant="ghost"
+                                    size="xs"
+                                    disabled={locked}
+                                    aria-label={`${t("brief.editor.removeShape")} ${shape.id}`}
+                                    onClick={() => {
+                                      updateSketch(sketch.id, (draftSketch) => {
+                                        draftSketch.shapes = draftSketch.shapes.filter(
+                                          (candidate) => candidate.id !== shape.id,
+                                        );
+                                      });
+                                    }}
+                                  >
+                                    ×
+                                  </Button>
+                                </li>
+                              ))}
+                            </ul>
+                          </>
+                        );
+                      })()
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </section>
+
+          <section className="border-b border-subtle p-2.5" aria-label={t("brief.links.title")}>
+            <h2 className="mb-1 text-xs font-semibold text-primary">{t("brief.links.title")}</h2>
+            <p
+              role="note"
+              className="mb-2 rounded-sm border border-info-border bg-info-bg px-2 py-1 text-[10px] leading-snug text-info"
+            >
+              {t("brief.links.knowledgeNote")}
+            </p>
+            {links.length === 0 ? (
+              <p className="mb-2 text-[11px] text-secondary">{t("brief.links.empty")}</p>
+            ) : (
+              <ul role="list" className="mb-2 space-y-1.5">
+                {links.map((link) => (
+                  <li
+                    key={link.id}
+                    data-brief-link={link.id}
+                    data-link-kind={link.kind}
+                    data-broken={link.broken ? "true" : "false"}
+                    className="rounded-sm border border-subtle bg-panel-raised p-1.5"
+                  >
+                    <div className="flex flex-wrap items-center gap-1">
+                      <Badge variant="outline">
+                        {t(`brief.links.kind.${link.kind}` as BriefMessageKey)}
+                      </Badge>
+                      {link.target_status ? (
+                        <span
+                          data-knowledge-status={link.target_status}
+                          className={cn(
+                            "inline-flex h-5 items-center rounded-full border px-1.5 text-[10px] font-medium",
+                            link.target_status === "active" &&
+                              "border-success-border bg-success-bg text-success",
+                            link.target_status === "proposed" &&
+                              "border-warning-border bg-warning-bg text-warning",
+                            link.target_status === "rejected" &&
+                              "border-danger-border bg-danger-bg text-danger",
+                            link.target_status === "superseded" &&
+                              "border-default bg-panel text-muted",
+                          )}
+                        >
+                          {t(`brief.links.knowledge.${link.target_status}` as BriefMessageKey)}
+                        </span>
+                      ) : null}
+                      {link.broken ? (
+                        <span
+                          data-broken-indicator="true"
+                          className="inline-flex h-5 items-center rounded-full border border-danger-border bg-danger-bg px-1.5 text-[10px] font-medium text-danger"
+                        >
+                          {t("brief.links.broken")}
+                        </span>
+                      ) : null}
+                      {!linksLocked ? (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          className="ml-auto"
+                          disabled={linkBusy}
+                          aria-label={`${t("brief.links.remove")}: ${link.target_title ?? link.target_id}`}
+                          onClick={() => void removeLink(link.id)}
+                        >
+                          ×
+                        </Button>
+                      ) : null}
+                    </div>
+                    {!link.broken ? (
+                      <>
+                        <p className="mt-1 truncate text-[11px] font-medium text-primary">
+                          {link.target_title ?? link.target_id}
+                        </p>
+                        {link.target_excerpt ? (
+                          <p className="text-[10px] leading-snug text-secondary">
+                            {link.target_excerpt}
+                          </p>
+                        ) : null}
+                      </>
+                    ) : (
+                      <p className="mt-1 font-mono text-[10px] text-muted">{link.target_id}</p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {!linksLocked ? (
+              <div className="space-y-1.5">
+                <label className="block space-y-1 text-[11px] text-secondary">
+                  <span>{t("brief.links.kind")}</span>
+                  <Select
+                    aria-label={t("brief.links.kind")}
+                    value={linkKind}
+                    onChange={(event) => setLinkKind(event.target.value as BriefLinkKindView)}
+                  >
+                    {(["knowledge_document", "capture", "round"] as const).map((kind) => (
+                      <option key={kind} value={kind}>
+                        {t(`brief.links.kind.${kind}` as BriefMessageKey)}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+                <label className="block space-y-1 text-[11px] text-secondary">
+                  <span>{t("brief.links.targetId")}</span>
+                  <Input
+                    aria-label={t("brief.links.targetId")}
+                    value={linkTarget}
+                    onChange={(event) => setLinkTarget(event.target.value)}
+                  />
+                </label>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={linkBusy || linkTarget.trim().length === 0}
+                  onClick={() => void addLink()}
+                >
+                  {linkBusy ? t("brief.links.adding") : t("brief.links.add")}
+                </Button>
+              </div>
+            ) : null}
+            {panelError ? (
+              <p role="alert" className="mt-1.5 text-[11px] text-danger">
+                {panelError}
+              </p>
+            ) : null}
+          </section>
+
+          <section className="border-b border-subtle p-2.5" aria-label={t("brief.review.title")}>
+            <h2 className="mb-1 text-xs font-semibold text-primary">{t("brief.review.title")}</h2>
+            <p className="mb-2 text-[10px] text-muted">{t("brief.review.humanOnly")}</p>
+            {status === "draft" || status === "changes_requested" ? (
+              <div className="space-y-1.5">
+                <label className="block space-y-1 text-[11px] text-secondary">
+                  <span>{t("brief.review.submitNote")}</span>
+                  <Textarea
+                    aria-label={t("brief.review.submitNote")}
+                    rows={2}
+                    value={reviewNote}
+                    onChange={(event) => setReviewNote(event.target.value)}
+                  />
+                </label>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={reviewBusy || dirty}
+                  onClick={() => void applyReviewAction("submit")}
+                >
+                  {t("brief.review.submit")}
+                </Button>
+              </div>
+            ) : null}
+            {status === "in_review" ? (
+              <div className="space-y-1.5">
+                <label className="block space-y-1 text-[11px] text-secondary">
+                  <span>{t("brief.review.feedback")}</span>
+                  <Textarea
+                    aria-label={t("brief.review.feedback")}
+                    rows={2}
+                    value={decisionFeedback}
+                    onChange={(event) => setDecisionFeedback(event.target.value)}
+                  />
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    size="xs"
+                    disabled={reviewBusy}
+                    onClick={() => void applyReviewAction("approve")}
+                  >
+                    {t("brief.review.approve")}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={reviewBusy}
+                    onClick={() => void applyReviewAction("request-changes")}
+                  >
+                    {t("brief.review.requestChanges")}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+            {reviewError ? (
+              <p role="alert" className="mt-1.5 text-[11px] text-danger">
+                {reviewError}
+              </p>
+            ) : null}
+            <h3 className="mt-2 text-[11px] font-semibold text-secondary">
+              {t("brief.review.history")}
+            </h3>
+            {reviews.length === 0 ? (
+              <p className="text-[11px] text-secondary">{t("brief.review.empty")}</p>
+            ) : (
+              <ul role="list" className="mt-1 space-y-1">
+                {reviews.map((review) => (
+                  <li
+                    key={review.id}
+                    data-review-action={review.action}
+                    className="rounded-sm border border-subtle bg-panel-raised px-1.5 py-1 text-[10px]"
+                  >
+                    <span className="font-medium text-primary">
+                      {t(`brief.review.action.${review.action}` as BriefMessageKey)}
+                    </span>{" "}
+                    <span className="text-muted">
+                      rev {review.revision} · {review.created_at}
+                    </span>
+                    {review.feedback ? (
+                      <p className="mt-0.5 text-secondary">{review.feedback}</p>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="p-2.5" aria-label={t("brief.editor.history")}>
+            <h2 className="mb-1 text-xs font-semibold text-primary">{t("brief.editor.history")}</h2>
+            {revisionsLoading ? (
+              <p className="text-[11px] text-secondary">{t("brief.editor.loadingRevisions")}</p>
+            ) : revisions.length === 0 ? (
+              <p className="text-[11px] text-secondary">{t("brief.editor.revisionsEmpty")}</p>
+            ) : (
+              <ul role="list" className="space-y-1">
+                {revisions.map((item) => (
+                  <li
+                    key={item.revision}
+                    data-revision-row={item.revision}
+                    className="flex items-center gap-1 rounded-sm border border-subtle bg-panel-raised px-1.5 py-1 text-[11px]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-medium text-primary">
+                        rev {item.revision} · {t(`brief.status.${item.status}` as BriefMessageKey)}
+                      </p>
+                      <p className="truncate text-[10px] text-muted">
+                        {item.content.title}
+                      </p>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={locked || item.revision === revision}
+                      onClick={() => void restoreRevision(item.revision)}
+                    >
+                      {t("brief.editor.restore")}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </aside>
+      </div>
+
+      <Dialog open={convertOpen} onOpenChange={setConvertOpen}>
+        <DialogContent data-brief-convert-dialog="true" className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{t("brief.convert.title")}</DialogTitle>
+            <DialogDescription>{t("brief.convert.description")}</DialogDescription>
+          </DialogHeader>
+          {convertLoading ? (
+            <p className="text-xs text-secondary">{t("brief.convert.loading")}</p>
+          ) : commitResult ? (
+            <div className="space-y-2" data-convert-result="true">
+              <h3 className="text-xs font-semibold text-primary">
+                {t("brief.convert.resultTitle")}
+              </h3>
+              {commitResult.replayed ? (
+                <p className="text-[11px] text-muted">{t("brief.convert.replayed")}</p>
+              ) : null}
+              <ul role="list" className="space-y-1">
+                {commitResult.tasks.map((task) => (
+                  <li
+                    key={task.id}
+                    data-converted-task={task.id}
+                    className="flex items-center gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-medium text-primary">{task.title}</p>
+                      <p className="text-[11px] text-muted">
+                        {task.status} · {task.kind}
+                      </p>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => onOpenTask?.(task.id)}
+                    >
+                      {t("brief.convert.openInHub")}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : (
+            <div className="max-h-96 space-y-2 overflow-auto">
+              {convertError ? (
+                <p role="alert" className="text-[11px] text-danger">
+                  {convertError}
+                </p>
+              ) : null}
+              {drafts.map((draft, index) => (
+                <div
+                  key={draft.node_id}
+                  data-convert-draft={draft.node_id}
+                  className="space-y-1.5 rounded-sm border border-subtle bg-panel-raised p-2"
+                >
+                  <label className="block space-y-1 text-[11px] text-secondary">
+                    <span>{t("brief.convert.draftTitle")}</span>
+                    <Input
+                      aria-label={`${t("brief.convert.draftTitle")} ${draft.node_id}`}
+                      value={draft.title}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        setDrafts((current) =>
+                          current.map((item, itemIndex) =>
+                            itemIndex === index ? { ...item, title: value } : item,
+                          ),
+                        );
+                      }}
+                    />
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <label className="block space-y-1 text-[11px] text-secondary">
+                      <span>{t("brief.convert.draftKind")}</span>
+                      <Select
+                        aria-label={`${t("brief.convert.draftKind")} ${draft.node_id}`}
+                        value={draft.kind}
+                        onChange={(event) => {
+                          const value = event.target.value as ConversionDraftView["kind"];
+                          setDrafts((current) =>
+                            current.map((item, itemIndex) =>
+                              itemIndex === index ? { ...item, kind: value } : item,
+                            ),
+                          );
+                        }}
+                      >
+                        {TASK_KINDS.map((kind) => (
+                          <option key={kind} value={kind}>
+                            {t(`brief.convert.taskKind.${kind}` as BriefMessageKey)}
+                          </option>
+                        ))}
+                      </Select>
+                    </label>
+                    <label className="block space-y-1 text-[11px] text-secondary">
+                      <span>{t("brief.convert.draftPriority")}</span>
+                      <Input
+                        aria-label={`${t("brief.convert.draftPriority")} ${draft.node_id}`}
+                        type="number"
+                        value={draft.priority}
+                        onChange={(event) => {
+                          const value = Number(event.target.value);
+                          setDrafts((current) =>
+                            current.map((item, itemIndex) =>
+                              itemIndex === index
+                                ? { ...item, priority: Number.isFinite(value) ? value : 0 }
+                                : item,
+                            ),
+                          );
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1 text-[11px] text-secondary">
+                      <span>{t("brief.convert.draftRole")}</span>
+                      <Input
+                        aria-label={`${t("brief.convert.draftRole")} ${draft.node_id}`}
+                        value={draft.role_key ?? ""}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setDrafts((current) =>
+                            current.map((item, itemIndex) =>
+                              itemIndex === index
+                                ? { ...item, role_key: value || undefined }
+                                : item,
+                            ),
+                          );
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <label className="block space-y-1 text-[11px] text-secondary">
+                    <span>{t("brief.convert.draftDescription")}</span>
+                    <Textarea
+                      aria-label={`${t("brief.convert.draftDescription")} ${draft.node_id}`}
+                      rows={2}
+                      value={draft.description}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        setDrafts((current) =>
+                          current.map((item, itemIndex) =>
+                            itemIndex === index ? { ...item, description: value } : item,
+                          ),
+                        );
+                      }}
+                    />
+                  </label>
+                  <label className="block space-y-1 text-[11px] text-secondary">
+                    <span>{t("brief.convert.draftAcceptance")}</span>
+                    <Textarea
+                      aria-label={`${t("brief.convert.draftAcceptance")} ${draft.node_id}`}
+                      rows={2}
+                      value={draft.acceptance_criteria.join("\n")}
+                      onChange={(event) => {
+                        const value = splitLines(event.target.value);
+                        setDrafts((current) =>
+                          current.map((item, itemIndex) =>
+                            itemIndex === index ? { ...item, acceptance_criteria: value } : item,
+                          ),
+                        );
+                      }}
+                    />
+                  </label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <label className="block space-y-1 text-[11px] text-secondary">
+                      <span>{t("brief.convert.draftDependencies")}</span>
+                      <Input
+                        aria-label={`${t("brief.convert.draftDependencies")} ${draft.node_id}`}
+                        value={draft.dependency_node_ids.join(", ")}
+                        onChange={(event) => {
+                          const value = splitIds(event.target.value);
+                          setDrafts((current) =>
+                            current.map((item, itemIndex) =>
+                              itemIndex === index ? { ...item, dependency_node_ids: value } : item,
+                            ),
+                          );
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1 text-[11px] text-secondary">
+                      <span>{t("brief.convert.draftParent")}</span>
+                      <Input
+                        aria-label={`${t("brief.convert.draftParent")} ${draft.node_id}`}
+                        value={draft.parent_node_id ?? ""}
+                        onChange={(event) => {
+                          const value = event.target.value || undefined;
+                          setDrafts((current) =>
+                            current.map((item, itemIndex) =>
+                              itemIndex === index ? { ...item, parent_node_id: value } : item,
+                            ),
+                          );
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <label className="flex items-center gap-1.5 text-[11px] text-secondary">
+                    <input
+                      type="checkbox"
+                      checked={draft.is_goal}
+                      onChange={(event) => {
+                        const checked = event.target.checked;
+                        setDrafts((current) =>
+                          current.map((item, itemIndex) =>
+                            itemIndex === index ? { ...item, is_goal: checked } : item,
+                          ),
+                        );
+                      }}
+                    />
+                    <span>{t("brief.convert.draftGoal")}</span>
+                  </label>
+                </div>
+              ))}
+              {convertError ? null : drafts.length === 0 && !convertLoading ? (
+                <p className="text-xs text-secondary">{t("brief.convert.error")}</p>
+              ) : null}
+            </div>
+          )}
+          <DialogFooter>
+            {commitResult ? (
+              <Button variant="secondary" size="sm" onClick={() => setConvertOpen(false)}>
+                {t("brief.convert.close")}
+              </Button>
+            ) : (
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setConvertOpen(false)}
+                  disabled={committing}
+                >
+                  {t("brief.convert.cancel")}
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() => void commitConversion()}
+                  disabled={committing || convertLoading || drafts.length === 0}
+                  data-brief-convert-commit="true"
+                >
+                  {committing ? t("brief.convert.committing") : t("brief.convert.confirm")}
+                </Button>
+              </>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

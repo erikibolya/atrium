@@ -378,13 +378,17 @@ async fn enforce_pat_project_route(
     // P5-07: needs-attention read accepts either project:read or task:read tokens.
     let needs_attention_read =
         matches!(*method, Method::GET | Method::HEAD) && segments.as_slice() == ["needs-attention"];
+    // P8-01/P8-02: brief reads accept `task:read` or `project:read` tokens; mutations require
+    // `task:write`.
+    let briefs_read = matches!(*method, Method::GET | Method::HEAD)
+        && segments.first().copied() == Some("briefs");
     let scope_ok = if board_read {
         principal_has_any_scope(principal, &["project:read", "task:read"])
     } else if metrics_read {
         principal_has_any_scope(principal, &["project:read", "run:read"])
     } else if audit_reports_read {
         principal_has_any_scope(principal, &["project:read", "task:read", "run:read"])
-    } else if needs_attention_read {
+    } else if needs_attention_read || briefs_read {
         principal_has_any_scope(principal, &["project:read", "task:read"])
     } else {
         principal_has_scope(principal, required_scope)
@@ -499,6 +503,13 @@ fn project_route_requirement(method: &Method, segments: &[&str]) -> (Capability,
             }
         }
         "needs-attention" => (Capability::TaskRead, "task:read"),
+        "briefs" => {
+            if read {
+                (Capability::TaskRead, "task:read")
+            } else {
+                (Capability::TaskWrite, "task:write")
+            }
+        }
         "design" => {
             if read {
                 (Capability::DesignRead, "design:read")
@@ -854,6 +865,14 @@ mod tests {
         assert_eq!(
             project_route_requirement(&Method::POST, &["design", "studies", "id", "decisions"]),
             (Capability::DesignDecide, "design:decide")
+        );
+        assert_eq!(
+            project_route_requirement(&Method::GET, &["briefs", "id"]),
+            (Capability::TaskRead, "task:read")
+        );
+        assert_eq!(
+            project_route_requirement(&Method::POST, &["briefs", "id", "convert", "commit"]),
+            (Capability::TaskWrite, "task:write")
         );
     }
 

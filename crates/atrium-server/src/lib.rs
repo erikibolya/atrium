@@ -15,6 +15,8 @@ pub mod audit_tasks;
 pub mod auth;
 pub mod authz;
 pub mod board;
+pub mod brief;
+pub mod brief_links;
 pub mod budgets;
 pub mod config;
 pub mod db;
@@ -191,6 +193,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(events_api::router())
         .merge(worker_api::router())
         .merge(board::router())
+        .merge(brief::router())
+        .merge(brief_links::router())
         .merge(budgets::router())
         .merge(feedback::router())
         .merge(knowledge::router())

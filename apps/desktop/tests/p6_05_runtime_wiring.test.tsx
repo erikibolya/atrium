@@ -251,9 +251,8 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(document.querySelector('[data-brief-module="brief"]')).not.toBeNull();
     expect(screen.queryByText("window: brief")).not.toBeInTheDocument();
     expect(screen.queryByText(/Shell scaffold for brief/)).not.toBeInTheDocument();
-    expect(screen.getByText("Brief authoring arrives in P8-01")).toBeInTheDocument();
-    expect(screen.getByText(/No project selected/)).toBeInTheDocument();
-    expect(screen.getByText("Version 0.1.0")).toBeInTheDocument();
+    expect(screen.getByText("Select a project in the shell to author briefs.")).toBeInTheDocument();
+    expect(screen.queryByText("Brief authoring arrives in P8-01")).not.toBeInTheDocument();
     const rail = screen.getByRole("navigation", { name: "Workspace modules" });
     expect(within(rail).getByRole("button", { name: "Brief" })).toHaveAttribute(
       "aria-current",
@@ -264,7 +263,7 @@ describe("P6-05 runtime shell module wiring", () => {
     await waitFor(() => {
       expect(within(status).getByText("Live updates")).toBeInTheDocument();
     });
-    await user.click(screen.getByRole("button", { name: "Back to Hub" }));
+    await user.click(within(rail).getByRole("button", { name: "Hub" }));
     expect(fake.calls.windowOpen).toContain("hub");
 
     // Deep link into the already-open Brief window updates project context (ids only).
@@ -281,9 +280,10 @@ describe("P6-05 runtime shell module wiring", () => {
     english.unmount();
 
     const cs = await renderWindow({ initialLabel: "brief", locale: "cs" });
-    expect(await screen.findByText("Tvorba zadání přijde v P8-01")).toBeInTheDocument();
-    expect(screen.getByText(/Není vybrán žádný projekt/)).toBeInTheDocument();
-    expect(screen.getByText("Verze 0.1.0")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Pro tvorbu zadání vyberte v obalu aplikace projekt."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Tvorba zadání přijde v P8-01")).not.toBeInTheDocument();
     expect(
       screen.getByRole("navigation", { name: "Moduly pracovního prostoru" }),
     ).toBeInTheDocument();
