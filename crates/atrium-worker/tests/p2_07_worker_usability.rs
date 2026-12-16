@@ -56,9 +56,7 @@ impl Drop for FakeWorkerServer {
     }
 }
 
-async fn start_fake_worker_server(
-    responses: Vec<(u16, String)>,
-) -> FakeWorkerServer {
+async fn start_fake_worker_server(responses: Vec<(u16, String)>) -> FakeWorkerServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -126,7 +124,12 @@ async fn handle_connection(
         .lock()
         .expect("responses lock")
         .next()
-        .unwrap_or_else(|| (500, r#"{"error":{"code":"unexpected","message":"no response"}}"#.to_owned()));
+        .unwrap_or_else(|| {
+            (
+                500,
+                r#"{"error":{"code":"unexpected","message":"no response"}}"#.to_owned(),
+            )
+        });
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -181,7 +184,10 @@ fn job_view_json(dispatch: &WorkerUpdateJobDispatch, worker_id: WorkerId) -> Str
     serde_json::to_string(&WorkerUpdateStateResponse { job: view }).expect("job view json")
 }
 
-fn update_config(env: &TestEnv, trusted: &atrium_contracts::updates::TrustedUpdateKeys) -> WorkerUpdateConfig {
+fn update_config(
+    env: &TestEnv,
+    trusted: &atrium_contracts::updates::TrustedUpdateKeys,
+) -> WorkerUpdateConfig {
     WorkerUpdateConfig {
         update_root: env.data_dir.join("updates"),
         trusted_keys: trusted.clone(),
@@ -205,11 +211,9 @@ async fn update_bridge_claims_signed_job_reports_lifecycle_and_routes_dispatch()
     );
     let dispatch = bundle.dispatch.clone();
     let state_view = job_view_json(&dispatch, worker_id);
-    let claim_body = serde_json::to_string(
-        &atrium_contracts::updates::WorkerUpdateJobResponse {
-            job: dispatch.clone(),
-        },
-    )
+    let claim_body = serde_json::to_string(&atrium_contracts::updates::WorkerUpdateJobResponse {
+        job: dispatch.clone(),
+    })
     .expect("claim json");
     let server = start_fake_worker_server(vec![
         (200, claim_body),
@@ -250,13 +254,19 @@ async fn update_bridge_claims_signed_job_reports_lifecycle_and_routes_dispatch()
             restart_exit_code: Some(75),
         }
     );
-    assert!(bridge.dispatcher().dispatch_for(&dispatch.payload).is_some());
+    assert!(
+        bridge
+            .dispatcher()
+            .dispatch_for(&dispatch.payload)
+            .is_some()
+    );
 
     let requests = server.requests.lock().expect("requests").clone();
     assert_eq!(requests.len(), 5);
     assert_eq!(requests[0].method, "POST");
     assert_eq!(requests[0].path, "/api/v1/worker/update-jobs/claim");
-    let claim_json: serde_json::Value = serde_json::from_str(&requests[0].body).expect("claim body");
+    let claim_json: serde_json::Value =
+        serde_json::from_str(&requests[0].body).expect("claim body");
     assert_eq!(claim_json["worker_id"], WORKER_ID_STR);
     let expected_path = format!("/api/v1/worker/update-jobs/{}/state", dispatch.job_id);
     let mut statuses = Vec::new();
@@ -299,17 +309,11 @@ async fn update_bridge_production_verifier_fails_closed_and_reports_failed() {
     );
     let dispatch = bundle.dispatch.clone();
     let state_view = job_view_json(&dispatch, worker_id);
-    let claim_body = serde_json::to_string(
-        &atrium_contracts::updates::WorkerUpdateJobResponse {
-            job: dispatch.clone(),
-        },
-    )
+    let claim_body = serde_json::to_string(&atrium_contracts::updates::WorkerUpdateJobResponse {
+        job: dispatch.clone(),
+    })
     .expect("claim json");
-    let server = start_fake_worker_server(vec![
-        (200, claim_body),
-        (200, state_view),
-    ])
-    .await;
+    let server = start_fake_worker_server(vec![(200, claim_body), (200, state_view)]).await;
     let client = WorkerClient::from_url_and_token(
         &server.base_url,
         atrium_worker::config::SecretToken::new(WORKER_TOKEN),
@@ -368,7 +372,10 @@ async fn update_client_handles_no_job_and_rejects_invalid_job_id() {
         .report_update_state("../escape", &report)
         .await
         .expect_err("invalid job id");
-    assert!(matches!(error, atrium_worker::client::ClientError::InvalidServerUrl(_)));
+    assert!(matches!(
+        error,
+        atrium_worker::client::ClientError::InvalidServerUrl(_)
+    ));
 }
 
 #[test]
@@ -376,7 +383,10 @@ fn worker_services_wire_accepted_versions_secret_env_and_owner_config_and_fake_c
     let env = TestEnv::new();
     let secret_value = "TEST_P207_PROVIDER_SECRET_123";
     let env_map = BTreeMap::from([
-        (SERVER_URL_ENV.to_owned(), "https://atrium.example.test".to_owned()),
+        (
+            SERVER_URL_ENV.to_owned(),
+            "https://atrium.example.test".to_owned(),
+        ),
         (
             TOKEN_FILE_ENV.to_owned(),
             env.token_file.to_string_lossy().into_owned(),
@@ -397,14 +407,14 @@ fn worker_services_wire_accepted_versions_secret_env_and_owner_config_and_fake_c
             TMP_ROOT_ENV.to_owned(),
             env.tmp_root.to_string_lossy().into_owned(),
         ),
-        (
-            TOOLCHAIN_PATH_ENV.to_owned(),
-            env.toolchain_path_string(),
-        ),
+        (TOOLCHAIN_PATH_ENV.to_owned(), env.toolchain_path_string()),
         (OPENCODE_BIN_ENV.to_owned(), "missing-opencode".to_owned()),
         (
             OPENCODE_CONFIG_DIR_ENV.to_owned(),
-            env.root.join("missing-owner-config").to_string_lossy().into_owned(),
+            env.root
+                .join("missing-owner-config")
+                .to_string_lossy()
+                .into_owned(),
         ),
         (
             OPENCODE_ACCEPTED_VERSIONS_ENV.to_owned(),
@@ -419,8 +429,8 @@ fn worker_services_wire_accepted_versions_secret_env_and_owner_config_and_fake_c
     ]);
     let config = WorkerConfig::from_lookup(|name| env_map.get(name).cloned()).expect("config");
     assert_eq!(config.runtime(), WorkerRuntimeKind::Fake);
-    let services = atrium_worker::runtime::WorkerServices::build(Arc::new(config))
-        .expect("services");
+    let services =
+        atrium_worker::runtime::WorkerServices::build(Arc::new(config)).expect("services");
     let opencode = services.opencode_config();
     assert_eq!(
         opencode.accepted_versions,
@@ -445,13 +455,17 @@ fn worker_services_wire_accepted_versions_secret_env_and_owner_config_and_fake_c
     let config2 = WorkerConfig::from_lookup(|name| env_map.get(name).cloned()).expect("config2");
     let runtime = WorkerRuntime::new(config2, Arc::new(AtriumExecutor::fake())).expect("runtime");
     assert_eq!(runtime.capabilities().opencode.version, "fake");
-    assert!(runtime
-        .capabilities()
-        .toolchains
-        .iter()
-        .any(|toolchain| toolchain.name == "opencode" && toolchain.version == "fake"));
-    assert!(!runtime
-        .capabilities()
-        .command_kinds
-        .contains(&CommandKind::WorkerUpdate));
+    assert!(
+        runtime
+            .capabilities()
+            .toolchains
+            .iter()
+            .any(|toolchain| toolchain.name == "opencode" && toolchain.version == "fake")
+    );
+    assert!(
+        !runtime
+            .capabilities()
+            .command_kinds
+            .contains(&CommandKind::WorkerUpdate)
+    );
 }

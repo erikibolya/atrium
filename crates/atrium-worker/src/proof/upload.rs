@@ -585,30 +585,25 @@ impl ProofRoundWire for HttpProofWire {
                 head.push_str("Connection: close\r\n\r\n");
             }
             let connect_timeout = Duration::from_secs(3).min(self.request_timeout);
-            let stream = net::connect(
-                &endpoint.host,
-                endpoint.port,
-                endpoint.tls,
-                connect_timeout,
-            )
-            .await
-            .map_err(|error| match error {
-                ConnectError::Timeout => ProofUploadError::new(
-                    ProofUploadErrorKind::Transport,
-                    "Proof upload connection timed out.",
-                    true,
-                ),
-                ConnectError::Tls | ConnectError::InvalidHost => ProofUploadError::new(
-                    ProofUploadErrorKind::Transport,
-                    "Proof upload TLS connection failed.",
-                    false,
-                ),
-                ConnectError::Connect => ProofUploadError::new(
-                    ProofUploadErrorKind::Transport,
-                    "Proof upload could not connect to the server.",
-                    true,
-                ),
-            })?;
+            let stream = net::connect(&endpoint.host, endpoint.port, endpoint.tls, connect_timeout)
+                .await
+                .map_err(|error| match error {
+                    ConnectError::Timeout => ProofUploadError::new(
+                        ProofUploadErrorKind::Transport,
+                        "Proof upload connection timed out.",
+                        true,
+                    ),
+                    ConnectError::Tls | ConnectError::InvalidHost => ProofUploadError::new(
+                        ProofUploadErrorKind::Transport,
+                        "Proof upload TLS connection failed.",
+                        false,
+                    ),
+                    ConnectError::Connect => ProofUploadError::new(
+                        ProofUploadErrorKind::Transport,
+                        "Proof upload could not connect to the server.",
+                        true,
+                    ),
+                })?;
             let exchange = async {
                 let mut stream = stream;
                 stream.write_all(head.as_bytes()).await.map_err(|_| {

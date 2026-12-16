@@ -2,13 +2,13 @@
 
 use std::path::Path;
 
+use atrium_contracts::domain::TaskKind as WireTaskKind;
 use atrium_contracts::orchestrator::{
     MAX_ORCHESTRATOR_PLAN_INPUT_BYTES, ORCHESTRATOR_PLAN_PROMPT_CONTRACT, ORCHESTRATOR_ROLE_KEY,
     OrchestratorPlanPayload,
 };
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::RunTaskPayload;
-use atrium_contracts::domain::TaskKind as WireTaskKind;
 use sha2::{Digest, Sha256};
 
 use super::{AttachmentFetcher, ExecFailure, ExecRedactor};
@@ -44,7 +44,10 @@ pub(super) fn build_prompt(payload: &RunTaskPayload, task_id: &str) -> String {
         for attachment in &payload.attachments {
             prompt.push_str(&format!(
                 "- {} ({} · {} · {} bytes)\n",
-                attachment.relative_path, attachment.filename, attachment.mime, attachment.size_bytes
+                attachment.relative_path,
+                attachment.filename,
+                attachment.mime,
+                attachment.size_bytes
             ));
         }
         prompt.push_str(
@@ -109,15 +112,18 @@ pub(super) async fn stage_attachments(
                 redactor,
             ));
         };
-        let bytes = fetcher.fetch(attachment.artifact_id).await.map_err(|error| {
-            ExecFailure::new(
-                FailureReason::ArtifactIoFailed,
-                "attachment_download_failed",
-                true,
-                format!("Attachment download failed: {}", redactor.text(&error, 200)),
-                redactor,
-            )
-        })?;
+        let bytes = fetcher
+            .fetch(attachment.artifact_id)
+            .await
+            .map_err(|error| {
+                ExecFailure::new(
+                    FailureReason::ArtifactIoFailed,
+                    "attachment_download_failed",
+                    true,
+                    format!("Attachment download failed: {}", redactor.text(&error, 200)),
+                    redactor,
+                )
+            })?;
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         let digest = hasher.finalize();
@@ -278,4 +284,3 @@ pub(super) fn plan_failure(error: &PlanParseError, redactor: &ExecRedactor) -> E
     )
     .with_diagnostic("stage", serde_json::json!("orchestrator"), redactor)
 }
-

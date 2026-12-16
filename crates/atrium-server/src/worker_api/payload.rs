@@ -20,8 +20,8 @@ use atrium_contracts::worker::{
     WorktreeSpec, is_protected_branch,
 };
 use atrium_core::prompt::{
-    AgentPromptInput, EvidenceItem, EvidenceKind, PromptCaps, RenderedPrompt,
-    ReviewerPromptInput, render_agent_prompt, render_reviewer_prompt,
+    AgentPromptInput, EvidenceItem, EvidenceKind, PromptCaps, RenderedPrompt, ReviewerPromptInput,
+    render_agent_prompt, render_reviewer_prompt,
 };
 use atrium_core::redaction::RedactionConfig;
 use serde_json::{Value, json};
@@ -181,9 +181,7 @@ async fn load_task_attachments(
     .map_err(|error| internal_error("worker attachment lookup failed", &error))?;
     let mut attachments = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
-        let id: Uuid = row
-            .try_get("id")
-            .map_err(|_| ApiError::internal_error())?;
+        let id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
         let filename: String = row
             .try_get("filename")
             .map_err(|_| ApiError::internal_error())?;
@@ -230,9 +228,7 @@ async fn orchestrator_evidence(
     .map_err(|error| internal_error("worker role lookup failed", &error))?;
     let mut role_lines = String::new();
     for row in &roles {
-        let key: String = row
-            .try_get("key")
-            .map_err(|_| ApiError::internal_error())?;
+        let key: String = row.try_get("key").map_err(|_| ApiError::internal_error())?;
         if key == ORCHESTRATOR_ROLE_KEY || key == "reviewer" {
             continue;
         }

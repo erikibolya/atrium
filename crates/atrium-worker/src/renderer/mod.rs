@@ -256,8 +256,8 @@ impl RendererDispatchHandler {
         worker: &WorkerConfig,
         inner: Arc<dyn CommandHandler>,
     ) -> Result<Self, String> {
-        let uploader = HttpRenderArtifactUploader::from_config(worker)
-            .map_err(|error| error.message)?;
+        let uploader =
+            HttpRenderArtifactUploader::from_config(worker).map_err(|error| error.message)?;
         Self::from_worker_config(worker, inner, Arc::new(uploader))
     }
 

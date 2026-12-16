@@ -43,9 +43,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use crate::client::WorkerClient;
-use crate::config::{
-    ConfigError, WorkerConfig, WorkerRuntimeKind, build_commit, worker_version,
-};
+use crate::config::{ConfigError, WorkerConfig, WorkerRuntimeKind, build_commit, worker_version};
 use crate::exec::{CancelToken, CommandRunner, ExecPolicy};
 use crate::opencode::OpenCodeConfig;
 use crate::protocol::timestamp_now;

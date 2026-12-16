@@ -84,8 +84,10 @@ pub type AttachmentFetchFuture<'a> =
 /// Fetches one intake attachment blob by artifact id for staging into a run worktree.
 pub trait AttachmentFetcher: Send + Sync {
     /// Downloads the attachment bytes.
-    fn fetch<'a>(&'a self, artifact_id: atrium_contracts::ids::ArtifactId)
-    -> AttachmentFetchFuture<'a>;
+    fn fetch<'a>(
+        &'a self,
+        artifact_id: atrium_contracts::ids::ArtifactId,
+    ) -> AttachmentFetchFuture<'a>;
 }
 
 /// Production attachment fetcher backed by the worker protocol HTTP client.
@@ -105,7 +107,9 @@ impl HttpAttachmentFetcher {
     /// # Errors
     ///
     /// Returns a client error when the configured server URL/token is invalid.
-    pub fn from_config(config: &crate::config::WorkerConfig) -> Result<Self, crate::client::ClientError> {
+    pub fn from_config(
+        config: &crate::config::WorkerConfig,
+    ) -> Result<Self, crate::client::ClientError> {
         Ok(Self {
             client: crate::client::WorkerClient::new(config)?,
         })
@@ -585,9 +589,10 @@ pub(super) fn session_runtime_config(
         && let Ok(password) = generate_process_password()
     {
         config.basic_auth_password = Some(SecretValue::new(password.clone()));
-        config
-            .process_secret_env
-            .push(("OPENCODE_SERVER_PASSWORD".to_owned(), SecretValue::new(password)));
+        config.process_secret_env.push((
+            "OPENCODE_SERVER_PASSWORD".to_owned(),
+            SecretValue::new(password),
+        ));
     }
     config
         .known_secrets

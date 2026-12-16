@@ -7,7 +7,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::validation::{Validate, ValidationIssue, push_bounds_i64, push_optional_text, push_required_text};
+use crate::validation::{
+    Validate, ValidationIssue, push_bounds_i64, push_optional_text, push_required_text,
+};
 
 /// Canonical role key for the project orchestrator ("Aria").
 pub const ORCHESTRATOR_ROLE_KEY: &str = "orchestrator";
@@ -108,13 +110,7 @@ impl Validate for OrchestratorTaskDraft {
                 "Acceptance criteria must not be empty.",
             ));
         }
-        push_bounds_i64(
-            &mut issues,
-            "/priority",
-            i64::from(self.priority),
-            0,
-            10,
-        );
+        push_bounds_i64(&mut issues, "/priority", i64::from(self.priority), 0, 10);
         if !(1..=10).contains(&self.max_attempts) {
             issues.push(ValidationIssue::body(
                 "/max_attempts",

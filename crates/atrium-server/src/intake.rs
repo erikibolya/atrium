@@ -7,18 +7,18 @@
 
 use atrium_contracts::orchestrator::ORCHESTRATOR_ROLE_KEY;
 use atrium_contracts::tasks::{
-    GoalIntakeRequest, GoalIntakeResponse, IntakeAttachmentInput, MAX_INTAKE_ATTACHMENTS,
-    MAX_INTAKE_ATTACHMENT_BYTES, MAX_INTAKE_TOTAL_ATTACHMENT_BYTES,
+    GoalIntakeRequest, GoalIntakeResponse, IntakeAttachmentInput, MAX_INTAKE_ATTACHMENT_BYTES,
+    MAX_INTAKE_ATTACHMENTS, MAX_INTAKE_TOTAL_ATTACHMENT_BYTES,
 };
 use atrium_contracts::validation::ValidationIssue;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use axum::Router;
 use axum::body::to_bytes;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::de::DeserializeOwned;
 
 use crate::AppState;
@@ -34,9 +34,7 @@ use crate::artifacts::storage::{StagedUpload, validate_filename};
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::queue::{
-    CreateTaskInput, QueueService, QueueTaskRequest, create_task_in_tx,
-};
+use crate::queue::{CreateTaskInput, QueueService, QueueTaskRequest, create_task_in_tx};
 
 /// Maximum JSON body accepted by the intake endpoint (base64 overhead included).
 const MAX_INTAKE_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -91,8 +89,7 @@ fn sanitize_attachment_filename(raw: &str, index: usize) -> String {
     let cleaned: String = base
         .chars()
         .map(|ch| {
-            if ch.is_control()
-                || matches!(ch, '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')
             {
                 '_'
             } else {
@@ -157,10 +154,7 @@ fn derive_title(message: &str) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("New request");
-    let collapsed = first_line
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= 160 {
         collapsed
     } else {

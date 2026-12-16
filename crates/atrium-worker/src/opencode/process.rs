@@ -130,14 +130,8 @@ pub(crate) fn spawn_managed_process(
             path_to_utf8(&directories.xdg_config_home)?,
         )
         .env("XDG_DATA_HOME", path_to_utf8(&directories.xdg_data_home)?)
-        .env(
-            "XDG_CACHE_HOME",
-            path_to_utf8(&directories.xdg_cache_home)?,
-        )
-        .env(
-            "XDG_STATE_HOME",
-            path_to_utf8(&directories.xdg_state_home)?,
-        )
+        .env("XDG_CACHE_HOME", path_to_utf8(&directories.xdg_cache_home)?)
+        .env("XDG_STATE_HOME", path_to_utf8(&directories.xdg_state_home)?)
         .timeout(process.process_timeout);
     for (key, secret) in &config.process_secret_env {
         spec = spec.secret_env(key.clone(), secret.expose_secret());
@@ -226,10 +220,7 @@ struct CopyBudget {
     total_bytes: u64,
 }
 
-fn copy_owner_config(
-    owner: &Path,
-    directories: &IsolatedDirectories,
-) -> OpenCodeResult<()> {
+fn copy_owner_config(owner: &Path, directories: &IsolatedDirectories) -> OpenCodeResult<()> {
     let metadata = fs::symlink_metadata(owner)
         .map_err(|_| OpenCodeError::config("OpenCode owner config directory is unavailable"))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -291,9 +282,8 @@ fn copy_owner_config(
 }
 
 fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| {
-        !metadata.file_type().is_symlink() && metadata.is_file()
-    })
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -327,9 +317,8 @@ fn copy_tree(
             "OpenCode owner config directory exceeds the depth limit",
         ));
     }
-    let entries = fs::read_dir(source).map_err(|_| {
-        OpenCodeError::config("OpenCode owner config directory could not be read")
-    })?;
+    let entries = fs::read_dir(source)
+        .map_err(|_| OpenCodeError::config("OpenCode owner config directory could not be read"))?;
     for entry in entries {
         let entry = entry.map_err(|_| {
             OpenCodeError::config("OpenCode owner config directory could not be read")
@@ -398,9 +387,8 @@ fn copy_file_secure(
         ));
     }
     if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|_| {
-            OpenCodeError::config("failed to create isolated OpenCode directory")
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|_| OpenCodeError::config("failed to create isolated OpenCode directory"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -414,18 +402,17 @@ fn copy_file_secure(
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut target = options.open(destination).map_err(|_| {
-        OpenCodeError::config("failed to create isolated OpenCode config file")
-    })?;
-    let mut source_file = fs::File::open(source).map_err(|_| {
-        OpenCodeError::config("failed to read OpenCode owner config file")
-    })?;
+    let mut target = options
+        .open(destination)
+        .map_err(|_| OpenCodeError::config("failed to create isolated OpenCode config file"))?;
+    let mut source_file = fs::File::open(source)
+        .map_err(|_| OpenCodeError::config("failed to read OpenCode owner config file"))?;
     let mut buffer = vec![0u8; 64 * 1024];
     let mut copied = 0u64;
     loop {
-        let read = source_file.read(&mut buffer).map_err(|_| {
-            OpenCodeError::config("failed to read OpenCode owner config file")
-        })?;
+        let read = source_file
+            .read(&mut buffer)
+            .map_err(|_| OpenCodeError::config("failed to read OpenCode owner config file"))?;
         if read == 0 {
             break;
         }
@@ -435,13 +422,13 @@ fn copy_file_secure(
                 "OpenCode owner config file changed while copying",
             ));
         }
-        target.write_all(&buffer[..read]).map_err(|_| {
-            OpenCodeError::config("failed to write isolated OpenCode config file")
-        })?;
+        target
+            .write_all(&buffer[..read])
+            .map_err(|_| OpenCodeError::config("failed to write isolated OpenCode config file"))?;
     }
-    target.sync_all().map_err(|_| {
-        OpenCodeError::config("failed to persist isolated OpenCode config file")
-    })?;
+    target
+        .sync_all()
+        .map_err(|_| OpenCodeError::config("failed to persist isolated OpenCode config file"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -494,8 +481,8 @@ mod tests {
             use std::os::unix::fs::symlink;
             let _ = symlink(owner.join("auth.json"), owner.join("linked-auth.json"));
         }
-        let directories = prepare_isolated_directories(&run_root, Some(&owner))
-            .expect("isolated directories");
+        let directories =
+            prepare_isolated_directories(&run_root, Some(&owner)).expect("isolated directories");
         assert!(directories.xdg_config_home.join("opencode").is_dir());
         assert!(directories.config.join("opencode.json").is_file());
         assert!(directories.config.join("agents").join("build.md").is_file());
@@ -526,11 +513,7 @@ mod tests {
                 directories.data.join("auth.json"),
                 directories.data.join("opencode.db"),
             ] {
-                let mode = fs::metadata(&path)
-                    .expect("metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777;
+                let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
                 assert_eq!(mode & 0o077, 0, "mode for {path:?}");
             }
         }
@@ -555,8 +538,8 @@ mod tests {
             b"db",
         )
         .expect("db");
-        let directories = prepare_isolated_directories(&run_root, Some(&owner))
-            .expect("xdg layout directories");
+        let directories =
+            prepare_isolated_directories(&run_root, Some(&owner)).expect("xdg layout directories");
         assert!(directories.config.join("opencode.json").is_file());
         assert!(directories.data.join("opencode.db").is_file());
         #[cfg(unix)]
@@ -582,8 +565,8 @@ mod tests {
         assert!(matches!(error, OpenCodeError::Config { .. }));
         let file = root.join("file");
         fs::write(&file, b"x").expect("file");
-        let error = prepare_isolated_directories(&run_root, Some(&file))
-            .expect_err("file owner fails");
+        let error =
+            prepare_isolated_directories(&run_root, Some(&file)).expect_err("file owner fails");
         assert!(matches!(error, OpenCodeError::Config { .. }));
         let _ = fs::remove_dir_all(&root);
     }

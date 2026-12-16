@@ -74,7 +74,12 @@ pub struct GoalIntakeRequest {
 impl Validate for GoalIntakeRequest {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        push_required_text(&mut issues, "/message", &self.message, MAX_INTAKE_MESSAGE_CHARS);
+        push_required_text(
+            &mut issues,
+            "/message",
+            &self.message,
+            MAX_INTAKE_MESSAGE_CHARS,
+        );
         push_optional_text(
             &mut issues,
             "/acceptance_criteria",

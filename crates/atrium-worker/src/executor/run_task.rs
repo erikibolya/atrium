@@ -1206,8 +1206,8 @@ async fn run_agent_phase(
         }
     };
     let timeout = Duration::from_millis(payload.limits.agent_timeout_ms);
-    let large_transcript = payload.task.kind == WireTaskKind::Audit
-        || super::orchestrator::is_orchestrator(payload);
+    let large_transcript =
+        payload.task.kind == WireTaskKind::Audit || super::orchestrator::is_orchestrator(payload);
     let runtime = match create_runtime(
         provider,
         context,
@@ -1506,7 +1506,8 @@ async fn finish_orchestrator(
             .await;
         }
         Err(error) => {
-            let failure = worktree_failure(&error, redactor, "inspect orchestrator base repository");
+            let failure =
+                worktree_failure(&error, redactor, "inspect orchestrator base repository");
             return finish_failure(
                 context,
                 events,

@@ -19,12 +19,14 @@ use uuid::Uuid;
 use crate::audit_tasks::AuditReportCompletionHook;
 use crate::queue::{
     CommandCompletionHook, CommandCompletionStatus, CommandKind, CompletionContext,
-    CompletionHookFuture, CreateTaskInput, EnqueueRunTaskRequest, NewEvent, QueueActor,
-    QueueError, RunTransitionInput, TaskTransitionInput, append_event_in_tx, create_task_in_tx,
+    CompletionHookFuture, CreateTaskInput, EnqueueRunTaskRequest, NewEvent, QueueActor, QueueError,
+    RunTransitionInput, TaskTransitionInput, append_event_in_tx, create_task_in_tx,
     enqueue_run_task_in_tx, lock_run_in_tx, lock_task_in_tx, record_audit_in_tx,
     transition_run_in_tx, transition_task_in_tx,
 };
-use crate::runs::evidence::{append_run_event_in_tx, persist_run_task_evidence_in_tx, redact_bounded};
+use crate::runs::evidence::{
+    append_run_event_in_tx, persist_run_task_evidence_in_tx, redact_bounded,
+};
 use crate::runs::failure::apply_configuration_block_in_tx;
 use crate::runs::result::parse_stored_result;
 
@@ -413,7 +415,11 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                         now,
                     )
                     .with_links(Some(task.id), Some(run.id), context.worker_id)
-                    .with_resource("task", task.id.to_string(), Some(parent_task.revision));
+                    .with_resource(
+                        "task",
+                        task.id.to_string(),
+                        Some(parent_task.revision),
+                    );
                     append_event_in_tx(tx, &event).await?;
                     record_audit_in_tx(
                         tx,
@@ -431,8 +437,7 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                     .await?;
                 }
                 OrchestratorDisposition::AlreadyDone | OrchestratorDisposition::Duplicate => {
-                    let to_done_reason = if plan.disposition
-                        == OrchestratorDisposition::AlreadyDone
+                    let to_done_reason = if plan.disposition == OrchestratorDisposition::AlreadyDone
                     {
                         "orchestrator_already_done"
                     } else {
@@ -481,7 +486,11 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                         now,
                     )
                     .with_links(Some(task.id), Some(run.id), context.worker_id)
-                    .with_resource("task", task.id.to_string(), Some(parent_task.revision));
+                    .with_resource(
+                        "task",
+                        task.id.to_string(),
+                        Some(parent_task.revision),
+                    );
                     append_event_in_tx(tx, &event).await?;
                     record_audit_in_tx(
                         tx,
@@ -532,7 +541,11 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                         now,
                     )
                     .with_links(Some(task.id), Some(run.id), context.worker_id)
-                    .with_resource("task", task.id.to_string(), Some(parent_task.revision));
+                    .with_resource(
+                        "task",
+                        task.id.to_string(),
+                        Some(parent_task.revision),
+                    );
                     append_event_in_tx(tx, &event).await?;
                     record_audit_in_tx(
                         tx,
@@ -597,11 +610,10 @@ pub async fn orchestrator_task_role(
     tx: &mut Transaction<'_, Postgres>,
     task_id: Uuid,
 ) -> Result<Option<(Option<String>, String)>, QueueError> {
-    Ok(sqlx::query_as(
-        "SELECT role_key, kind FROM tasks WHERE id = $1 AND deleted_at IS NULL",
+    Ok(
+        sqlx::query_as("SELECT role_key, kind FROM tasks WHERE id = $1 AND deleted_at IS NULL")
+            .bind(task_id)
+            .fetch_optional(tx.as_mut())
+            .await?,
     )
-    .bind(task_id)
-    .fetch_optional(tx.as_mut())
-    .await?)
 }
-

@@ -59,9 +59,8 @@ impl TlsClient {
     #[allow(deprecated)]
     pub(crate) fn new() -> Result<Self, ConnectError> {
         let mut roots = RootCertStore::empty();
-        let (_added, _ignored) = roots.add_parsable_certificates(
-            webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
-        );
+        let (_added, _ignored) = roots
+            .add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -117,8 +116,8 @@ pub(crate) async fn connect(
             return Ok(Box::new(stream) as BoxedIo);
         }
         let tls = shared_tls_client()?;
-        let server_name = ServerName::try_from(host_owned)
-            .map_err(|_| ConnectError::InvalidHost)?;
+        let server_name =
+            ServerName::try_from(host_owned).map_err(|_| ConnectError::InvalidHost)?;
         let stream = tls
             .connector
             .connect(server_name, stream)

@@ -43,7 +43,10 @@ impl LatestUpdateDispatch {
 
     /// Returns the latest dispatch when its payload matches the command payload exactly.
     #[must_use]
-    pub fn matching(&self, payload: &WorkerUpdateCommandPayload) -> Option<WorkerUpdateJobDispatch> {
+    pub fn matching(
+        &self,
+        payload: &WorkerUpdateCommandPayload,
+    ) -> Option<WorkerUpdateJobDispatch> {
         self.slot
             .lock()
             .ok()
@@ -105,12 +108,11 @@ impl WorkerUpdateBridge {
         worker: &WorkerConfig,
         _renderers: &[RendererRegistration],
     ) -> Result<Self, String> {
-        let update_config = WorkerUpdateConfig::from_lookup(
-            worker.data_dir(),
-            worker.tmp_root(),
-            |name| std::env::var(name).ok(),
-        )
-        .map_err(|error| error.to_string())?;
+        let update_config =
+            WorkerUpdateConfig::from_lookup(worker.data_dir(), worker.tmp_root(), |name| {
+                std::env::var(name).ok()
+            })
+            .map_err(|error| error.to_string())?;
         Ok(Self::new(
             update_config,
             Arc::new(UnavailableArtifactFetcher),
@@ -197,14 +199,12 @@ impl WorkerUpdateBridge {
         self.dispatcher.store(dispatch.clone());
         let executor = Arc::clone(&self.executor);
         let dispatch_for_run = dispatch.clone();
-        let report = tokio::task::spawn_blocking(move || {
-            executor.execute(&dispatch_for_run, now)
-        })
-        .await
-        .map_err(|_| ClientError::Transport {
-            operation: "update_job",
-            message: "update executor task failed".to_owned(),
-        })?;
+        let report = tokio::task::spawn_blocking(move || executor.execute(&dispatch_for_run, now))
+            .await
+            .map_err(|_| ClientError::Transport {
+                operation: "update_job",
+                message: "update executor task failed".to_owned(),
+            })?;
         let job_id = dispatch.job_id.clone();
         let mut last_rank = status_rank(dispatch.status).saturating_sub(1);
         for status in report.events.iter().copied() {
@@ -277,9 +277,7 @@ fn build_state_report(
                 .as_ref()
                 .map(|failure| failure.message.clone());
         }
-        UpdateJobStatus::Requested
-        | UpdateJobStatus::Verified
-        | UpdateJobStatus::Draining => {}
+        UpdateJobStatus::Requested | UpdateJobStatus::Verified | UpdateJobStatus::Draining => {}
     }
     state_report
 }

@@ -89,7 +89,9 @@ async fn main() -> ExitCode {
     }
 
     let executor_impl = match config.runtime() {
-        atrium_worker::config::WorkerRuntimeKind::Opencode => AtriumExecutor::real_with_config(&config),
+        atrium_worker::config::WorkerRuntimeKind::Opencode => {
+            AtriumExecutor::real_with_config(&config)
+        }
         atrium_worker::config::WorkerRuntimeKind::Fake => {
             eprintln!(
                 "atrium-worker: deterministic fake runtime enabled; this is not real OpenCode"
@@ -101,21 +103,21 @@ async fn main() -> ExitCode {
     let uploader = match HttpRenderArtifactUploader::from_config(&config) {
         Ok(uploader) => Arc::new(uploader),
         Err(error) => {
-            eprintln!("atrium-worker: renderer uploader configuration error: {}", error.message);
+            eprintln!(
+                "atrium-worker: renderer uploader configuration error: {}",
+                error.message
+            );
             return ExitCode::from(3);
         }
     };
-    let renderer_handler = match RendererDispatchHandler::from_worker_config(
-        &config,
-        executor,
-        uploader,
-    ) {
-        Ok(handler) => handler,
-        Err(error) => {
-            eprintln!("atrium-worker: renderer configuration error: {error}");
-            return ExitCode::from(3);
-        }
-    };
+    let renderer_handler =
+        match RendererDispatchHandler::from_worker_config(&config, executor, uploader) {
+            Ok(handler) => handler,
+            Err(error) => {
+                eprintln!("atrium-worker: renderer configuration error: {error}");
+                return ExitCode::from(3);
+            }
+        };
     let command_kinds = vec![
         CommandKind::RunTask,
         CommandKind::MergeRun,

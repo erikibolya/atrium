@@ -14,7 +14,7 @@ use atrium_contracts::orchestrator::ORCHESTRATOR_PLAN_PROMPT_CONTRACT;
 use atrium_contracts::worker::{
     CommandPayload, CommandResultPayload, CommandResultStatus, RunTaskAttachment, RunTaskResult,
 };
-use atrium_worker::executor::{AtriumExecutor, AttachmentFetcher, AttachmentFetchFuture};
+use atrium_worker::executor::{AtriumExecutor, AttachmentFetchFuture, AttachmentFetcher};
 use atrium_worker::opencode::{FakeRuntime, FakeScript, OpenCodeRuntime};
 use atrium_worker::runtime::Cancellation;
 use atrium_worker::worktree::task_branch_name;
@@ -39,7 +39,10 @@ impl FakeAttachmentFetcher {
     }
 
     fn calls(&self) -> Vec<ArtifactId> {
-        self.calls.lock().map(|guard| guard.clone()).unwrap_or_default()
+        self.calls
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -71,7 +74,9 @@ fn plan_json(disposition: &str, tasks: Vec<serde_json::Value>) -> String {
     .to_string()
 }
 
-fn orchestrator_payload(attachments: Vec<RunTaskAttachment>) -> atrium_contracts::worker::RunTaskPayload {
+fn orchestrator_payload(
+    attachments: Vec<RunTaskAttachment>,
+) -> atrium_contracts::worker::RunTaskPayload {
     let mut payload = run_task_payload_with(
         None,
         TaskKind::Implementation,
@@ -140,7 +145,10 @@ async fn orchestrator_run_downloads_attachment_parses_plan_and_stays_read_only()
         execution.error
     );
     let result = expect_result(&execution);
-    let parsed = result.orchestrator_plan.as_ref().expect("orchestrator plan");
+    let parsed = result
+        .orchestrator_plan
+        .as_ref()
+        .expect("orchestrator plan");
     assert_eq!(parsed.tasks.len(), 1);
     assert_eq!(parsed.tasks[0].role, "programmer");
     assert_eq!(parsed.tasks[0].max_attempts, 5);
@@ -179,10 +187,12 @@ async fn orchestrator_mutation_fails_and_invalid_plan_blocks_with_typed_failure(
             "max_attempts": 3
         })],
     ));
-    script.file_edits.push(atrium_worker::opencode::FakeFileEdit {
-        relative_path: "src/evil.txt".to_owned(),
-        content: "modified".to_owned(),
-    });
+    script
+        .file_edits
+        .push(atrium_worker::opencode::FakeFileEdit {
+            relative_path: "src/evil.txt".to_owned(),
+            content: "modified".to_owned(),
+        });
     let fake = Arc::new(FakeRuntime::with_scripts(vec![script]));
     let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
     let services = env.services();
@@ -202,8 +212,14 @@ async fn orchestrator_mutation_fails_and_invalid_plan_blocks_with_typed_failure(
     assert!(result.orchestrator_plan.is_none());
     let failure = result.failure.as_ref().expect("failure");
     assert_eq!(failure.reason, WireFailureReason::VerifyDirtyTree);
-    assert_eq!(failure.message, "Orchestrator run modified the worktree; planning runs are read-only.");
-    assert_eq!(execution.error.as_ref().expect("error").code, "orchestrator_worktree_modified");
+    assert_eq!(
+        failure.message,
+        "Orchestrator run modified the worktree; planning runs are read-only."
+    );
+    assert_eq!(
+        execution.error.as_ref().expect("error").code,
+        "orchestrator_worktree_modified"
+    );
     assert_eq!(env.head_of(&repo, "dev"), base);
 
     // Invalid JSON plan -> configuration failure orchestrator_plan_invalid, never a fake success.
@@ -240,7 +256,9 @@ async fn orchestrator_mutation_fails_and_invalid_plan_blocks_with_typed_failure(
 fn phases(events: &[atrium_contracts::worker::WorkerRunEvent]) -> Vec<String> {
     events
         .iter()
-        .filter(|event| event.event_type == atrium_contracts::worker::WorkerRunEventType::RunPhaseChanged)
+        .filter(|event| {
+            event.event_type == atrium_contracts::worker::WorkerRunEventType::RunPhaseChanged
+        })
         .filter_map(|event| {
             event
                 .payload

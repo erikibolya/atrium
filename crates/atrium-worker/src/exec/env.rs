@@ -365,9 +365,8 @@ impl EnvironmentPolicy {
                 // directories inside the configured run root.
                 validate_value(key, value, MAX_VALUE_BYTES)?;
                 let path = PathBuf::from(value);
-                let canonical = fs::canonicalize(&path).map_err(|_| EnvPolicyError::InvalidValue {
-                    key: key.clone(),
-                })?;
+                let canonical = fs::canonicalize(&path)
+                    .map_err(|_| EnvPolicyError::InvalidValue { key: key.clone() })?;
                 if !path.is_absolute()
                     || !canonical.starts_with(&self.run_root)
                     || !canonical.is_dir()
@@ -690,8 +689,7 @@ mod tests {
         } else {
             PathBuf::from("/bin")
         };
-        let policy =
-            EnvironmentPolicy::new([tool_dir], &run_root).expect("environment policy");
+        let policy = EnvironmentPolicy::new([tool_dir], &run_root).expect("environment policy");
         let env = policy
             .build_env(
                 &[(
@@ -716,10 +714,7 @@ mod tests {
             Err(EnvPolicyError::InvalidValue { .. })
         ));
         assert!(matches!(
-            policy.build_env(
-                &[("XDG_STATE_HOME".to_owned(), "relative".to_owned())],
-                &[],
-            ),
+            policy.build_env(&[("XDG_STATE_HOME".to_owned(), "relative".to_owned())], &[],),
             Err(EnvPolicyError::InvalidValue { .. })
         ));
         remove_dir(&root);

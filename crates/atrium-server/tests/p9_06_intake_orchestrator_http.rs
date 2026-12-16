@@ -25,8 +25,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use p7_03_support::{
-    TestApp, add_membership, bearer_headers, create_agent_token, login, seed_account,
-    seed_project, seed_worker, send, send_json,
+    TestApp, add_membership, bearer_headers, create_agent_token, login, seed_account, seed_project,
+    seed_worker, send, send_json,
 };
 use support::db::migrated_test_db_or_skip;
 
@@ -38,9 +38,21 @@ fn dt(value: &str) -> OffsetDateTime {
 
 async fn seed_roles(pool: &PgPool, project: Uuid) {
     for (key, name, description) in [
-        ("orchestrator", "Orchestrator", "Coordinates tasks and reviews."),
-        ("programmer", "Programmer", "Implements tasks in a task worktree."),
-        ("reviewer", "Reviewer", "Reviews verified changes before merge."),
+        (
+            "orchestrator",
+            "Orchestrator",
+            "Coordinates tasks and reviews.",
+        ),
+        (
+            "programmer",
+            "Programmer",
+            "Implements tasks in a task worktree.",
+        ),
+        (
+            "reviewer",
+            "Reviewer",
+            "Reviews verified changes before merge.",
+        ),
         ("designer", "Designer", "Designs UI changes."),
     ] {
         sqlx::query(
@@ -102,17 +114,32 @@ async fn intake_creates_queued_aria_goal_with_attachment_and_worker_can_download
             .as_str()
             .is_some_and(|text| text.contains("Aria"))
     );
-    assert_eq!(response.body["artifacts"].as_array().expect("artifacts").len(), 2);
-    assert_eq!(response.body["artifacts"][0]["filename"], "receipt note.txt");
+    assert_eq!(
+        response.body["artifacts"]
+            .as_array()
+            .expect("artifacts")
+            .len(),
+        2
+    );
+    assert_eq!(
+        response.body["artifacts"][0]["filename"],
+        "receipt note.txt"
+    );
     assert_eq!(response.body["artifacts"][0]["kind"], "intake_attachment");
-    assert_eq!(response.body["artifacts"][1]["filename"], "unsafe-notes.txt");
-    let task_id = Uuid::parse_str(response.body["task"]["id"].as_str().expect("task id"))
-        .expect("uuid");
+    assert_eq!(
+        response.body["artifacts"][1]["filename"],
+        "unsafe-notes.txt"
+    );
+    let task_id =
+        Uuid::parse_str(response.body["task"]["id"].as_str().expect("task id")).expect("uuid");
     let artifact_id = response.body["artifacts"][0]["id"]
         .as_str()
         .expect("artifact id")
         .to_owned();
-    assert_eq!(response.body["task"]["description"], "Build invoice export\nInclude PDF totals and tax lines.");
+    assert_eq!(
+        response.body["task"]["description"],
+        "Build invoice export\nInclude PDF totals and tax lines."
+    );
 
     let status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1")
         .bind(task_id)
@@ -175,7 +202,10 @@ async fn intake_creates_queued_aria_goal_with_attachment_and_worker_can_download
     assert_eq!(direct.body["task"]["role_key"], "programmer");
     assert_eq!(direct.body["task"]["priority"], 5);
     assert_eq!(direct.body["task"]["status"], "ready");
-    assert_eq!(direct.body["task"]["acceptance_criteria"], "Notes list every merged PR.");
+    assert_eq!(
+        direct.body["task"]["acceptance_criteria"],
+        "Notes list every merged PR."
+    );
 
     // Oversized/invalid intake payloads are rejected cleanly.
     let too_many = send_json(
@@ -189,7 +219,12 @@ async fn intake_creates_queued_aria_goal_with_attachment_and_worker_can_download
         })),
     )
     .await;
-    assert_eq!(too_many.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", too_many.text);
+    assert_eq!(
+        too_many.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        too_many.text
+    );
 }
 
 #[tokio::test]
@@ -337,17 +372,25 @@ async fn orchestrator_plan_creates_and_queues_child_tasks_transactionally() {
     .expect("children");
     assert_eq!(children.len(), 2);
     assert_eq!(children[0].get::<String, _>("role_key"), "programmer");
-    assert_eq!(children[0].get::<String, _>("title"), "Implement PDF invoice export");
+    assert_eq!(
+        children[0].get::<String, _>("title"),
+        "Implement PDF invoice export"
+    );
     assert_eq!(children[0].get::<String, _>("status"), "ready");
     assert_eq!(children[0].get::<i32, _>("priority"), 4);
     assert_eq!(children[0].get::<i32, _>("max_attempts"), 5);
     assert_eq!(
-        children[0].get::<Option<String>, _>("acceptance_criteria").as_deref(),
+        children[0]
+            .get::<Option<String>, _>("acceptance_criteria")
+            .as_deref(),
         Some("Tests cover totals and tax lines.")
     );
     assert_eq!(children[1].get::<String, _>("role_key"), "designer");
     assert_eq!(children[1].get::<String, _>("status"), "ready");
-    assert_eq!(children[0].get::<Option<Uuid>, _>("parent_id"), Some(goal.id));
+    assert_eq!(
+        children[0].get::<Option<Uuid>, _>("parent_id"),
+        Some(goal.id)
+    );
 
     // Both children are automatically queued for workers.
     let child_ids: Vec<Uuid> = children.iter().map(|row| row.get("id")).collect();
@@ -457,12 +500,11 @@ async fn orchestrator_plan_creates_and_queues_child_tasks_transactionally() {
         .await
         .expect("done goal status");
     assert_eq!(done_status, "done");
-    let child_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM tasks WHERE parent_id = $1")
-            .bind(done_goal.id)
-            .fetch_one(&app.pool)
-            .await
-            .expect("child count");
+    let child_count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE parent_id = $1")
+        .bind(done_goal.id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("child count");
     assert_eq!(child_count, 0);
     let _ = WORKER_PROTOCOL_VERSION;
 }

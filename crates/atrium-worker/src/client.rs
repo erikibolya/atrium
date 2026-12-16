@@ -684,7 +684,8 @@ impl WorkerClient {
                 .split(',')
                 .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
         }) {
-            self.read_chunked_body(&mut reader, max_response_bytes).await?
+            self.read_chunked_body(&mut reader, max_response_bytes)
+                .await?
         } else if let Some(length) = headers.get("content-length") {
             let length = length
                 .trim()
@@ -896,9 +897,13 @@ mod tests {
             .expect("https with port/base");
         assert_eq!(https_port.transport(), ("atrium.example.test", 8443, true));
         assert_eq!(https_port.host_header(), "atrium.example.test:8443");
-        assert_eq!(https_port.target("/api/v1/worker/register"), "/base/api/v1/worker/register");
+        assert_eq!(
+            https_port.target("/api/v1/worker/register"),
+            "/base/api/v1/worker/register"
+        );
 
-        let http_default = ServerEndpoint::parse("http://atrium.example.test").expect("http default");
+        let http_default =
+            ServerEndpoint::parse("http://atrium.example.test").expect("http default");
         assert_eq!(http_default.transport(), ("atrium.example.test", 80, false));
         assert_eq!(http_default.host_header(), "atrium.example.test");
 

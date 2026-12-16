@@ -250,19 +250,28 @@ pub(crate) fn map_event(
                         })
                 })
             });
-            assign_text(&mut event, text.as_deref(), redactor, max_text_bytes, &mut truncated);
+            assign_text(
+                &mut event,
+                text.as_deref(),
+                redactor,
+                max_text_bytes,
+                &mut truncated,
+            );
         }
-        "session.reasoning.started"
-        | "session.reasoning.delta"
-        | "session.reasoning.ended" => {
+        "session.reasoning.started" | "session.reasoning.delta" | "session.reasoning.ended" => {
             event.kind = OpenCodeEventKind::Reasoning;
             let message_id = properties_object.and_then(|object| {
                 read_string(object, &["assistantMessageID", "messageID", "messageId"])
             });
             assign_message_id(&mut event, message_id, redactor, &mut truncated);
-            let text = properties_object
-                .and_then(|object| read_string(object, &["delta", "text"]));
-            assign_text(&mut event, text.as_deref(), redactor, max_text_bytes, &mut truncated);
+            let text = properties_object.and_then(|object| read_string(object, &["delta", "text"]));
+            assign_text(
+                &mut event,
+                text.as_deref(),
+                redactor,
+                max_text_bytes,
+                &mut truncated,
+            );
         }
         "session.tool.called"
         | "session.tool.durable"
@@ -297,12 +306,18 @@ pub(crate) fn map_event(
                     );
                 }
                 let output = read_string(object, &["output", "result", "error", "delta"]);
-                assign_text(&mut event, output.as_deref(), redactor, max_text_bytes, &mut truncated);
+                assign_text(
+                    &mut event,
+                    output.as_deref(),
+                    redactor,
+                    max_text_bytes,
+                    &mut truncated,
+                );
             }
         }
         "session.step.ended" | "session.usage.updated" => {
-            if let Some((input, output, cost)) = read_usage(properties)
-                .or_else(|| properties_object.and_then(read_usage_map))
+            if let Some((input, output, cost)) =
+                read_usage(properties).or_else(|| properties_object.and_then(read_usage_map))
             {
                 event.kind = OpenCodeEventKind::Usage;
                 event.input_tokens = input;
@@ -713,8 +728,15 @@ mod tests {
         let failed = r#"{"type":"session.execution.failed","data":{"sessionID":"ses_1","error":{"type":"ProviderError","message":"bad TEST_KnownSecret"}}}"#;
         let mapped = map_event(None, failed, Some("ses_1"), &redactor, 2048).expect("failed");
         assert_eq!(mapped.event.kind, OpenCodeEventKind::Error);
-        assert!(matches!(mapped.terminal, Some(TerminalSignal::Error { .. })));
-        assert!(!serde_json::to_string(&mapped.event).expect("json").contains("TEST_KnownSecret"));
+        assert!(matches!(
+            mapped.terminal,
+            Some(TerminalSignal::Error { .. })
+        ));
+        assert!(
+            !serde_json::to_string(&mapped.event)
+                .expect("json")
+                .contains("TEST_KnownSecret")
+        );
 
         let other = r#"{"type":"session.execution.succeeded","data":{"sessionID":"ses_2"}}"#;
         assert!(map_event(None, other, Some("ses_1"), &redactor, 2048).is_none());

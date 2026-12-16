@@ -111,6 +111,10 @@ pub use ops::{
     HealthLiveResponse, HealthReadyResponse, LivenessStatus, LoopActionRequest, LoopCounts,
     ProjectLoopState, ProjectLoopView, ReadinessStatus,
 };
+pub use orchestrator::{
+    MAX_ORCHESTRATOR_PLAN_INPUT_BYTES, MAX_ORCHESTRATOR_TASKS, ORCHESTRATOR_PLAN_PROMPT_CONTRACT,
+    ORCHESTRATOR_ROLE_KEY, OrchestratorDisposition, OrchestratorPlanPayload, OrchestratorTaskDraft,
+};
 pub use projects::{
     AddMembershipRequest, AgentInstancePage, AgentInstanceView, AgentStatus, ArchiveProjectRequest,
     CreateAgentRequest, CreateProjectRequest, CreateRoleRequest, MembershipPage, MembershipView,
@@ -141,14 +145,9 @@ pub use scopes::{
     SCOPE_CATALOG, Scope, ScopeError, WORKER_SCOPE_CATALOG, is_known_scope, is_known_scope_str,
     is_worker_scope,
 };
-pub use orchestrator::{
-    MAX_ORCHESTRATOR_PLAN_INPUT_BYTES, MAX_ORCHESTRATOR_TASKS, ORCHESTRATOR_PLAN_PROMPT_CONTRACT,
-    ORCHESTRATOR_ROLE_KEY, OrchestratorDisposition, OrchestratorPlanPayload,
-    OrchestratorTaskDraft,
-};
 pub use tasks::{
     CreateTaskRequest, GoalIntakeRequest, GoalIntakeResponse, GoalSummaryView,
-    IntakeAttachmentInput, MAX_INTAKE_ATTACHMENTS, MAX_INTAKE_ATTACHMENT_BYTES,
+    IntakeAttachmentInput, MAX_INTAKE_ATTACHMENT_BYTES, MAX_INTAKE_ATTACHMENTS,
     MAX_INTAKE_MESSAGE_CHARS, MAX_INTAKE_TOTAL_ATTACHMENT_BYTES, TaskCancelRequest,
     TaskCancelResponse, TaskListQuery, TaskPage, TaskQueueRequest, TaskQueueResponse, TaskView,
     UpdateTaskRequest,
@@ -172,8 +171,7 @@ pub use worker::{
     ProjectRepoContext, PromptCitationScope, PromptPayload, RegisterRequest, RegisterResponse,
     ReviewerOutcome, ReviewerTemplate, RunTaskAttachment, RunTaskFailure, RunTaskFeedback,
     RunTaskLimits, RunTaskPayload, RunTaskProject, RunTaskResult, RunTaskTask, SandboxMode,
-    ToolchainInfo,
-    ToolchainPathClass, VerifyEvidence, WORKER_PROTOCOL_VERSION, WorkerArtifactRef,
+    ToolchainInfo, ToolchainPathClass, VerifyEvidence, WORKER_PROTOCOL_VERSION, WorkerArtifactRef,
     WorkerCapabilities, WorkerCapacity, WorkerDesiredState, WorkerErrorEnvelope,
     WorkerEventBatchRequest, WorkerEventBatchResponse, WorkerLoad, WorkerRestartPolicy,
     WorkerRunEvent, WorkerRunEventType, WorkerRuntimeStatus, WorkerUpdateCommandPayload,

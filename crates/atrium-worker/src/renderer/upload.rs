@@ -156,9 +156,8 @@ struct UploadEndpoint {
 
 impl UploadEndpoint {
     fn parse(raw: &str) -> Result<Self, ArtifactUploadError> {
-        let parsed = Url::parse(raw).map_err(|_| {
-            ArtifactUploadError::new("Worker server URL is invalid.", false)
-        })?;
+        let parsed = Url::parse(raw)
+            .map_err(|_| ArtifactUploadError::new("Worker server URL is invalid.", false))?;
         let tls = match parsed.scheme() {
             "http" => false,
             "https" => true,
@@ -304,15 +303,9 @@ impl HttpRenderArtifactUploader {
         &self,
         request: &RenderArtifactUploadRequest,
     ) -> Result<UploadedRenderArtifact, ArtifactUploadError> {
-        let expected_hash = Sha256Hash::parse(&request.sha256).map_err(|_| {
-            ArtifactUploadError::new("Render artifact hash is invalid.", false)
-        })?;
-        verify_local_file(
-            &request.file_path,
-            request.size_bytes,
-            &request.sha256,
-        )
-        .await?;
+        let expected_hash = Sha256Hash::parse(&request.sha256)
+            .map_err(|_| ArtifactUploadError::new("Render artifact hash is invalid.", false))?;
+        verify_local_file(&request.file_path, request.size_bytes, &request.sha256).await?;
         let filename = safe_upload_filename(&request.artifact_path);
         let kind = super::artifact_kind_wire(request.kind);
         let boundary = format!(
@@ -380,14 +373,12 @@ impl HttpRenderArtifactUploader {
         )
         .await
         .map_err(|error| match error {
-            ConnectError::Timeout => ArtifactUploadError::new(
-                "Render artifact upload connection timed out.",
-                true,
-            ),
-            ConnectError::Tls | ConnectError::InvalidHost => ArtifactUploadError::new(
-                "Render artifact upload TLS connection failed.",
-                false,
-            ),
+            ConnectError::Timeout => {
+                ArtifactUploadError::new("Render artifact upload connection timed out.", true)
+            }
+            ConnectError::Tls | ConnectError::InvalidHost => {
+                ArtifactUploadError::new("Render artifact upload TLS connection failed.", false)
+            }
             ConnectError::Connect => ArtifactUploadError::new(
                 "Render artifact upload could not connect to the server.",
                 true,
@@ -407,15 +398,20 @@ impl HttpRenderArtifactUploader {
                     true,
                 )
             })?;
-            stream.write_all(file_header.as_bytes()).await.map_err(|_| {
-                ArtifactUploadError::new(
-                    "Render artifact upload failed while writing the request.",
-                    true,
-                )
-            })?;
-            let mut file = tokio::fs::File::open(&request.file_path).await.map_err(|_| {
-                ArtifactUploadError::new("Render artifact file could not be read.", false)
-            })?;
+            stream
+                .write_all(file_header.as_bytes())
+                .await
+                .map_err(|_| {
+                    ArtifactUploadError::new(
+                        "Render artifact upload failed while writing the request.",
+                        true,
+                    )
+                })?;
+            let mut file = tokio::fs::File::open(&request.file_path)
+                .await
+                .map_err(|_| {
+                    ArtifactUploadError::new("Render artifact file could not be read.", false)
+                })?;
             let mut buffer = vec![0_u8; STREAM_CHUNK_BYTES];
             let mut written = 0u64;
             loop {
@@ -464,13 +460,7 @@ impl HttpRenderArtifactUploader {
                 )
             })?;
             let (status, body) = read_http_response(stream).await?;
-            map_artifact_response(
-                status,
-                &body,
-                request,
-                kind,
-                &expected_hash,
-            )
+            map_artifact_response(status, &body, request, kind, &expected_hash)
         };
         tokio::time::timeout(self.request_timeout, exchange)
             .await
@@ -485,18 +475,18 @@ async fn verify_local_file(
     expected_size: u64,
     expected_sha256: &str,
 ) -> Result<(), ArtifactUploadError> {
-    let metadata = tokio::fs::metadata(path).await.map_err(|_| {
-        ArtifactUploadError::new("Render artifact file could not be read.", false)
-    })?;
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|_| ArtifactUploadError::new("Render artifact file could not be read.", false))?;
     if !metadata.is_file() || metadata.len() != expected_size {
         return Err(ArtifactUploadError::new(
             "Render artifact size changed before upload.",
             false,
         ));
     }
-    let mut file = tokio::fs::File::open(path).await.map_err(|_| {
-        ArtifactUploadError::new("Render artifact file could not be read.", false)
-    })?;
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| ArtifactUploadError::new("Render artifact file could not be read.", false))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; STREAM_CHUNK_BYTES];
     let mut total = 0u64;
@@ -547,8 +537,7 @@ fn safe_upload_filename(artifact_path: &str) -> String {
     let mut cleaned: String = base
         .chars()
         .map(|character| {
-            if character.is_ascii_alphanumeric()
-                || matches!(character, '.' | '-' | '_' | '+' | ' ')
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | '+' | ' ')
             {
                 character
             } else {
@@ -602,13 +591,12 @@ fn map_artifact_response(
 ) -> Result<UploadedRenderArtifact, ArtifactUploadError> {
     match status {
         200..=299 => {
-            let parsed: ArtifactUploadResponse =
-                serde_json::from_slice(body).map_err(|_| {
-                    ArtifactUploadError::new(
-                        "Render artifact upload response could not be decoded.",
-                        false,
-                    )
-                })?;
+            let parsed: ArtifactUploadResponse = serde_json::from_slice(body).map_err(|_| {
+                ArtifactUploadError::new(
+                    "Render artifact upload response could not be decoded.",
+                    false,
+                )
+            })?;
             if parsed.sha256.as_str() != expected_hash.as_str()
                 || parsed.size_bytes != request.size_bytes
             {
@@ -696,9 +684,7 @@ async fn read_line_bounded(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn read_http_response(
-    stream: BoxedIo,
-) -> Result<(u16, Vec<u8>), ArtifactUploadError> {
+async fn read_http_response(stream: BoxedIo) -> Result<(u16, Vec<u8>), ArtifactUploadError> {
     let mut reader = BufReader::new(stream);
     let mut header_bytes = 0usize;
     let (status, headers) = loop {
@@ -820,19 +806,13 @@ async fn read_http_response(
         }
         body.resize(length, 0);
         reader.read_exact(&mut body).await.map_err(|_| {
-            ArtifactUploadError::new(
-                "Render artifact upload response body was truncated.",
-                true,
-            )
+            ArtifactUploadError::new("Render artifact upload response body was truncated.", true)
         })?;
     } else {
         let mut limited =
             reader.take(u64::try_from(MAX_RESPONSE_BODY_BYTES + 1).unwrap_or(u64::MAX));
         limited.read_to_end(&mut body).await.map_err(|_| {
-            ArtifactUploadError::new(
-                "Render artifact upload response could not be read.",
-                true,
-            )
+            ArtifactUploadError::new("Render artifact upload response could not be read.", true)
         })?;
         if body.len() > MAX_RESPONSE_BODY_BYTES {
             return Err(ArtifactUploadError::new(
@@ -997,19 +977,29 @@ mod tests {
         assert_eq!(receipt.artifact.sha256.as_str(), request.sha256);
         assert_eq!(receipt.artifact.size_bytes, request.size_bytes);
         let captured = server.await.expect("server");
-        assert!(captured.head.starts_with("POST /api/v1/worker/artifacts HTTP/1.1"));
-        assert!(captured
-            .head
-            .to_ascii_lowercase()
-            .contains("authorization: bearer atr_agt_test_worker_token_123"));
-        assert!(captured
-            .head
-            .to_ascii_lowercase()
-            .contains("atrium-protocol: 1"));
-        assert!(captured
-            .head
-            .to_ascii_lowercase()
-            .contains("content-type: multipart/form-data; boundary="));
+        assert!(
+            captured
+                .head
+                .starts_with("POST /api/v1/worker/artifacts HTTP/1.1")
+        );
+        assert!(
+            captured
+                .head
+                .to_ascii_lowercase()
+                .contains("authorization: bearer atr_agt_test_worker_token_123")
+        );
+        assert!(
+            captured
+                .head
+                .to_ascii_lowercase()
+                .contains("atrium-protocol: 1")
+        );
+        assert!(
+            captured
+                .head
+                .to_ascii_lowercase()
+                .contains("content-type: multipart/form-data; boundary=")
+        );
         let body = String::from_utf8_lossy(&captured.body);
         assert!(body.contains("name=\"command_id\""));
         assert!(body.contains(&request.command_id.to_string()));
@@ -1044,10 +1034,30 @@ mod tests {
                 false,
                 "lease",
             ),
-            (401, r#"{"error":{"code":"unauthenticated","message":"no"}}"#, false, "authorized"),
-            (429, r#"{"error":{"code":"rate_limited","message":"slow"}}"#, true, "rate"),
-            (500, r#"{"error":{"code":"internal_error","message":"boom"}}"#, true, "server error"),
-            (422, r#"{"error":{"code":"validation_failed","message":"bad"}}"#, false, "rejected"),
+            (
+                401,
+                r#"{"error":{"code":"unauthenticated","message":"no"}}"#,
+                false,
+                "authorized",
+            ),
+            (
+                429,
+                r#"{"error":{"code":"rate_limited","message":"slow"}}"#,
+                true,
+                "rate",
+            ),
+            (
+                500,
+                r#"{"error":{"code":"internal_error","message":"boom"}}"#,
+                true,
+                "server error",
+            ),
+            (
+                422,
+                r#"{"error":{"code":"validation_failed","message":"bad"}}"#,
+                false,
+                "rejected",
+            ),
         ];
         for (status, body, retryable, needle) in cases {
             let (addr, server) = serve_once(status, body).await;
@@ -1130,7 +1140,10 @@ mod tests {
 
     #[test]
     fn upload_filename_is_sanitized_for_server_validation() {
-        assert_eq!(safe_upload_filename("variants/desktop/index.html"), "index.html");
+        assert_eq!(
+            safe_upload_filename("variants/desktop/index.html"),
+            "index.html"
+        );
         assert_eq!(safe_upload_filename("out/../CON"), "artifact-CON");
         assert_eq!(safe_upload_filename(".hidden"), "hidden");
         assert_eq!(safe_upload_filename(""), "artifact.bin");

@@ -345,9 +345,7 @@ fn parse_toolchain_path(raw: &str) -> Result<Vec<PathBuf>, ConfigError> {
     Ok(paths)
 }
 
-fn parse_opencode_accepted_versions(
-    raw: Option<String>,
-) -> Result<Vec<String>, ConfigError> {
+fn parse_opencode_accepted_versions(raw: Option<String>) -> Result<Vec<String>, ConfigError> {
     let Some(raw) = raw else {
         return Ok(DEFAULT_OPENCODE_ACCEPTED_VERSIONS
             .iter()
@@ -403,8 +401,7 @@ where
         if let Some(value) = lookup(name)
             && !value.is_empty()
         {
-            validate_secret_env(name, &value)
-                .map_err(|_| ConfigError::InvalidOpencodeSecretEnv)?;
+            validate_secret_env(name, &value).map_err(|_| ConfigError::InvalidOpencodeSecretEnv)?;
             secrets.push((name.to_owned(), SecretValue::new(value)));
         }
     }
@@ -529,8 +526,10 @@ impl WorkerConfig {
         let opencode_config_dir = lookup_trimmed(&lookup, OPENCODE_CONFIG_DIR_ENV)
             .map(|value| parse_absolute_path(&value, OPENCODE_CONFIG_DIR_ENV))
             .transpose()?;
-        let opencode_accepted_versions =
-            parse_opencode_accepted_versions(lookup_trimmed(&lookup, OPENCODE_ACCEPTED_VERSIONS_ENV))?;
+        let opencode_accepted_versions = parse_opencode_accepted_versions(lookup_trimmed(
+            &lookup,
+            OPENCODE_ACCEPTED_VERSIONS_ENV,
+        ))?;
         let opencode_secret_env =
             parse_opencode_secret_env(&lookup, lookup_trimmed(&lookup, OPENCODE_SECRET_ENV_ENV))?;
         let runtime = match lookup_trimmed(&lookup, RUNTIME_ENV).as_deref() {

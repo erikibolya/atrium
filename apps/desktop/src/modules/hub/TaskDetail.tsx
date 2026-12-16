@@ -680,7 +680,7 @@ export function TaskDetail({
                   >
                     <span className="min-w-0 break-all text-primary">{artifact.filename}</span>
                     <span className="text-muted">
-                      {artifact.mime} · {i18n.formatNumber(artifact.size_bytes)} B
+                      {artifact.mime} Â· {i18n.formatNumber(artifact.size_bytes)} B
                     </span>
                     {artifact.kind ? <Badge variant="outline">{artifact.kind}</Badge> : null}
                   </li>
