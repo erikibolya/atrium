@@ -277,7 +277,9 @@ describe("Notifications center, badge and tray state", () => {
       expect(screen.getByRole("button", { name: "Notifications, 1 unread" })).toBeInTheDocument();
     });
     expect(fake.calls.notifications).toHaveLength(0);
-    expect(fake.calls.tray).toContainEqual({ unread: 1, needsAttention: 0 });
+    await waitFor(() => {
+      expect(fake.calls.tray).toContainEqual({ unread: 1, needsAttention: 0 });
+    });
 
     // Enable notifications in Settings; replaying the same event must not duplicate.
     await user.click(screen.getByRole("button", { name: "Settings" }));
