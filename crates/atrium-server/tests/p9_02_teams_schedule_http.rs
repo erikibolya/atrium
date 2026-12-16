@@ -289,7 +289,7 @@ async fn teams_roles_agents_and_boost_team_scope_persist_and_enforce_integrity()
             "name": "Iris",
             "role_key": "designer",
             "team_id": design_team,
-            "desk_index": 3,
+            "desk_index": 10,
             "model": "openai/gpt-5-mini",
             "avatar": "iris"
         })),
@@ -298,7 +298,7 @@ async fn teams_roles_agents_and_boost_team_scope_persist_and_enforce_integrity()
     assert_eq!(agent.status, StatusCode::OK, "{}", agent.text);
     let agent_id = agent.body["id"].as_str().unwrap().to_owned();
     assert_eq!(agent.body["team_id"], design_team);
-    assert_eq!(agent.body["desk_index"], 3);
+    assert_eq!(agent.body["desk_index"], 10);
     assert_eq!(agent.body["model"], "openai/gpt-5-mini");
     assert_eq!(agent.body["avatar"], "iris");
 
@@ -311,7 +311,7 @@ async fn teams_roles_agents_and_boost_team_scope_persist_and_enforce_integrity()
             "name": "Desk Clash",
             "role_key": "designer",
             "team_id": design_team,
-            "desk_index": 3
+            "desk_index": 10
         })),
     )
     .await;
@@ -385,7 +385,7 @@ async fn teams_roles_agents_and_boost_team_scope_persist_and_enforce_integrity()
     let agents_after = send(
         &app,
         Method::GET,
-        &format!("/api/v1/projects/{project}/agents"),
+        &format!("/api/v1/projects/{project}/agents?team_id={design_team}"),
         manager_session.read_headers(),
         None,
     )

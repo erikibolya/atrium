@@ -401,7 +401,7 @@ pub struct RoleView {
     pub id: RoleId,
     /// Project id.
     pub project_id: ProjectId,
-    /// Stable role key (`orchestrator`, `programmer`, `reviewer`, custom).
+    /// Stable role key (`orchestrator`, `programmer`, `reviewer`, `qa`, custom).
     pub key: String,
     /// Display name.
     pub name: String,
