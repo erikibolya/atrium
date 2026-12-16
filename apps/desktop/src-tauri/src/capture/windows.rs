@@ -44,8 +44,9 @@ use super::geometry::{self, RectF};
 use super::hotkey::{validate_hotkey, HotkeyRegistrar};
 use super::image;
 use super::media::{
-    validate_snapshot_request, validate_source_info, video_capabilities_unavailable,
-    CaptureBackend, CaptureCapabilities, CaptureSourceInfo, CapturedImage, SnapshotRequest,
+    validate_snapshot_request, validate_source_info, validate_thumbnail_request,
+    video_capabilities_unavailable, CaptureBackend, CaptureCapabilities, CaptureSourceInfo,
+    CapturedImage, CapturedThumbnail, SnapshotRequest, ThumbnailRequest,
 };
 use super::plan::{build_plan, PixelRect};
 
@@ -639,6 +640,49 @@ impl<D: WindowsCaptureDriver> CaptureBackend for WindowsCaptureBackend<D> {
             source_name: plan.source.title,
         })
     }
+
+    fn capture_thumbnail(&self, request: &ThumbnailRequest) -> CaptureResult<CapturedThumbnail> {
+        validate_thumbnail_request(request)?;
+        let sources = self.list_sources()?;
+        let source = sources
+            .iter()
+            .find(|source| source.id == request.source_id)
+            .cloned()
+            .ok_or_else(|| {
+                CaptureCommandError::new("invalid_source", "Capture source was not found.")
+            })?;
+        if source.kind != "screen" && source.kind != "window" {
+            return Err(CaptureCommandError::new(
+                "invalid_source",
+                "Capture source kind is invalid.",
+            ));
+        }
+        let mode = source.kind.clone();
+        let snapshot_request = SnapshotRequest {
+            mode: mode.clone(),
+            source_id: Some(source.id.clone()),
+            region: None,
+        };
+        let plan = build_plan(&snapshot_request, &sources)?;
+        let raw = if plan.mode == "window" {
+            self.driver.capture_window(&plan.source, plan.target)?
+        } else {
+            self.driver.capture_rect(plan.target)?
+        };
+        if raw.width != plan.target.width || raw.height != plan.target.height {
+            return Err(capture_failed("Capture returned unexpected dimensions."));
+        }
+        let (width, height, bytes) = image::encode_thumbnail_bgra(raw.width, raw.height, &raw.bgra)?;
+        Ok(CapturedThumbnail {
+            mime: "image/png".to_string(),
+            bytes,
+            width,
+            height,
+            source_id: plan.source.id,
+            source_name: plan.source.title,
+            kind: plan.source.kind,
+        })
+    }
 }
 
 /// Production capabilities wrapper used by `SystemCaptureBackend`.
@@ -654,6 +698,11 @@ pub fn list_sources() -> CaptureResult<Vec<CaptureSourceInfo>> {
 /// Production capture wrapper used by `SystemCaptureBackend`.
 pub fn capture_snapshot(request: &SnapshotRequest) -> CaptureResult<CapturedImage> {
     WindowsCaptureBackend::new().capture_snapshot(request)
+}
+
+/// Production bounded thumbnail wrapper used by `SystemCaptureBackend`.
+pub fn capture_thumbnail(request: &ThumbnailRequest) -> CaptureResult<CapturedThumbnail> {
+    WindowsCaptureBackend::new().capture_thumbnail(request)
 }
 
 // ---------------------------------------------------------------------------

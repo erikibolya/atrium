@@ -1231,6 +1231,7 @@ function CaptureModuleInner({
             />
           ) : (
             <CaptureSetup
+              provider={provider}
               capabilities={capabilities}
               capabilitiesLoading={capabilitiesLoading}
               capabilitiesError={capabilitiesError}
