@@ -15,10 +15,17 @@ live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local
   process-group containment, sandbox abstraction; Windows + Linux tests (incl. WSL run).
 - **P2-08:** WSL systemd/compose templates, security/runbook and smoke tooling in `deploy/wsl/`;
   live smoke intentionally marked blocked until runtime slice lands.
-- **In progress:** P2-03 git worktree service, P2-05 OpenCode adapter + prompt renderer,
-  P2-07 minimal API/SSE/artifacts/CLI.
-- **Next:** P2-02 worker protocol/runtime shell (after P2-03/P2-05/P2-07 interfaces settle),
-  P2-06 run executor/verify/review/merge, live smoke.
+- **P2-02 worker protocol + runtime shell:** additive `run_task`/`merge_run` contracts,
+  migration 0004 worker binding/stale build, `/api/v1/worker/*` routes, idempotent registration/
+  heartbeat/claim/lease/events/result, worker config/token permission checks, HTTP client,
+  runtime loops and `CommandHandler` seam; contracts/server/worker tests verified locally and CI
+  green on `cfb08de`.
+- **P2-03/P2-05/P2-07 foundations:** worktree service, prompt renderer + OpenCode adapter/fake
+  server, and task/run/loop/artifact HTTP API + SSE + CLI verified locally (`83acb37`, `4ae7b83`).
+- **In progress:** P2-06 server runs/review completion hook + human review, and P2-06 worker
+  `run_task`/`merge_run` executor.
+- **Next:** integrate P2-06, mark review endpoint live, full fake-runtime vertical slice tests,
+  update docs/TESTING, live WSL smoke runbook status.
 
 ## 2026-12-15 — P0 foundation, P1 wave A, UI/Capture foundations
 

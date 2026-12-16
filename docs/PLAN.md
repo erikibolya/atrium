@@ -76,7 +76,7 @@ run evidence persisted, review decision applies policy; worker restart/recovery 
 Tasks:
 - [x] **P2-01 Queue/leases**: transactional claim (SKIP LOCKED), lease heartbeat/expiry,
   recovery, stale-run reconciliation, idempotent commands; concurrency tests against Postgres.
-- [ ] **P2-02 Worker protocol**: registration, capabilities/toolchains/capacity, heartbeat,
+- [x] **P2-02 Worker protocol**: registration, capabilities/toolchains/capacity, heartbeat,
   command envelope/result, streaming events, version mismatch/stale-build reporting.
 - [x] **P2-03 Worktree service**: one worktree per task run, base branch resolution, reuse +
   clean sync with default branch, conflict abort, dirty tree rejection, cleanup; tests.
