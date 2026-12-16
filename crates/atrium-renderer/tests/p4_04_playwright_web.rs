@@ -10,6 +10,7 @@ use std::io::Write as _;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use atrium_contracts::common::Metadata;
 use atrium_contracts::domain::ProtocolFailureClass;
@@ -207,7 +208,7 @@ fn find_browser() -> Option<PathBuf> {
         std::env::var("ATRIUM_RENDERER_BROWSER_BIN").or_else(|_| std::env::var("CHROME_PATH"))
     {
         let path = PathBuf::from(raw);
-        if path.is_file() {
+        if path.is_file() && headless_browser_usable(&path) {
             return Some(path);
         }
     }
@@ -227,7 +228,7 @@ fn find_browser() -> Option<PathBuf> {
         for dir in std::env::split_paths(&raw) {
             for name in names {
                 let candidate = dir.join(name);
-                if candidate.is_file() {
+                if candidate.is_file() && headless_browser_usable(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -254,7 +255,65 @@ fn find_browser() -> Option<PathBuf> {
             candidates.push(PathBuf::from(candidate));
         }
     }
-    candidates.into_iter().find(|candidate| candidate.is_file())
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file() && headless_browser_usable(candidate))
+}
+
+/// Probes whether the discovered browser can actually launch headless in this environment.
+///
+/// CI images may ship a browser stub/wrapper or lack runtime libraries; in that case the real
+/// render tests skip explicitly instead of reporting a fake render or failing the workspace.
+fn headless_browser_usable(browser: &Path) -> bool {
+    let profile = std::env::temp_dir().join(format!(
+        "atrium-browser-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |value| value.as_nanos())
+    ));
+    if fs::create_dir_all(&profile).is_err() {
+        return false;
+    }
+    let mut command = Command::new(browser);
+    command
+        .args([
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--disable-extensions",
+            "--mute-audio",
+            "--dump-dom",
+            "about:blank",
+        ])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        let _ = fs::remove_dir_all(&profile);
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut usable = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                usable = status.success();
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&profile);
+    usable
 }
 
 fn orchestrator(
