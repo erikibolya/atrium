@@ -65,16 +65,18 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     const shell = document.querySelector('[data-slot="app-shell"]') as HTMLElement;
     expect(shell).toHaveClass("bg-window", "text-primary", "relative");
     const banner = screen.getByRole("banner");
-    expect(banner).toHaveAttribute("data-tauri-drag-region");
+    // The packaged window uses native Windows decorations; the in-app toolbar must not add a
+    // second drag region or duplicate minimize/maximize/close controls.
+    expect(banner).not.toHaveAttribute("data-tauri-drag-region");
     expect(within(banner).getByText("Atrium")).toHaveClass("text-primary", "font-semibold");
     const brandMark = document.querySelector('[data-slot="brand-mark"]');
     expect(brandMark).toHaveClass("bg-brand", "text-on-brand");
     expect(screen.getByRole("button", { name: "Open command palette" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Theme: Atrium Dark" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Minimize window" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Maximize window" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Close window" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Minimize window" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Maximize window" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Close window" })).not.toBeInTheDocument();
 
     const rail = screen.getByRole("navigation", { name: "Workspace modules" });
     expect(within(rail).getByRole("button", { name: "Hub" })).toHaveAttribute("aria-current", "page");
@@ -129,7 +131,7 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     ).toBe(true);
   });
 
-  it("opens/focuses other windows from the activity rail and handles window controls", async () => {
+  it("opens/focuses other windows from the activity rail without duplicate window chrome", async () => {
     const user = userEvent.setup();
     const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
     const rail = screen.getByRole("navigation", { name: "Workspace modules" });
@@ -143,14 +145,10 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(fake.calls.externalOpen).toEqual(["http://127.0.0.1:8080/ops"]);
     expect(screen.getByRole("status")).toHaveTextContent("Atrium Ops");
 
-    await user.click(screen.getByRole("button", { name: "Minimize window" }));
-    await user.click(screen.getByRole("button", { name: "Maximize window" }));
-    await user.click(screen.getByRole("button", { name: "Close window" }));
-    expect(fake.calls.windowControl).toEqual([
-      { action: "minimize", label: "hub" },
-      { action: "maximize", label: "hub" },
-      { action: "close", label: "hub" },
-    ]);
+    expect(screen.queryByRole("button", { name: "Minimize window" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Maximize window" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Close window" })).not.toBeInTheDocument();
+    expect(fake.calls.windowControl).toEqual([]);
   });
 
   it("starts on the routed window label and returns to Hub via windowOpen", async () => {

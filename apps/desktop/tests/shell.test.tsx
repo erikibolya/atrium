@@ -16,9 +16,10 @@ describe("Atrium Desktop shell", () => {
     expect(root.dataset.atriumTheme).toBe("atrium-dark");
     expect(brandVar()).toBe(dark.tokens.brand.brand);
 
-    // Title bar: brand mark, project switcher, command trigger, accent chip, theme, window controls.
+    // App toolbar: brand mark, project switcher, command trigger, accent chip and theme.
+    // Window chrome (minimize/maximize/close, drag) is native to the OS and not duplicated here.
     const banner = screen.getByRole("banner");
-    expect(banner).toHaveAttribute("data-tauri-drag-region");
+    expect(banner).not.toHaveAttribute("data-tauri-drag-region");
     expect(within(banner).getByText("Atrium")).toHaveClass("text-primary", "font-semibold");
     const brandMark = document.querySelector('[data-slot="brand-mark"]');
     expect(brandMark).toHaveClass("bg-brand", "text-on-brand");
@@ -31,9 +32,9 @@ describe("Atrium Desktop shell", () => {
     expect(accent.querySelector(".bg-brand")).not.toBeNull();
     expect(screen.getByRole("button", { name: "Theme: Atrium Dark" })).toHaveClass("bg-panel-raised");
     expect(screen.getByRole("button", { name: "Notifications, 2 unread" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Minimize window" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Maximize window" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Close window" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Minimize window" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Maximize window" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Close window" })).not.toBeInTheDocument();
 
     // Activity rail: Hub active with brand indicator.
     const rail = screen.getByRole("navigation", { name: "Workspace modules" });

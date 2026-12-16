@@ -586,12 +586,18 @@ pub fn window_set_theme(
 }
 
 /// Tauri command: open/focus a window by validated label.
+///
+/// Window creation is scheduled on the main thread instead of running inside the sync command.
+/// Building a WebView2 window synchronously from the IPC handler can deadlock the main event loop
+/// on Windows, which froze the whole app (every later invoke hung) when opening Design/Capture/
+/// Brief from the Hub.
 #[tauri::command]
-pub fn window_open(app: AppHandle, label: String) -> Result<(), ApiErrorPayload> {
+pub async fn window_open(app: AppHandle, label: String) -> Result<(), ApiErrorPayload> {
     let label = WindowLabel::parse(&label)
         .ok_or_else(|| ApiErrorPayload::new("invalid_window", "Unknown window label."))?;
-    crate::open_window(&app, label);
-    Ok(())
+    let main_app = app.clone();
+    app.run_on_main_thread(move || crate::open_window(&main_app, label))
+        .map_err(|_| ApiErrorPayload::new("window_open_failed", "The window could not be opened."))
 }
 
 /// Tauri command: minimize/maximize/close a validated Atrium window label.
@@ -627,11 +633,22 @@ pub fn window_control(
 }
 
 /// Tauri command: validate a deep link and dispatch it (open/focus window + notify UI).
+///
+/// Like `window_open`, the native window work is scheduled on the main thread so the IPC command
+/// returns immediately and cannot deadlock WebView2 window creation.
 #[tauri::command]
-pub fn deep_link_open(app: AppHandle, raw: String) -> Result<DeepLinkAction, ApiErrorPayload> {
+pub async fn deep_link_open(
+    app: AppHandle,
+    raw: String,
+) -> Result<DeepLinkAction, ApiErrorPayload> {
     let action = crate::deeplink::parse_deep_link(&raw)
         .map_err(|code| ApiErrorPayload::new(code, "Deep link is invalid."))?;
-    crate::handle_deep_link(&app, action.clone());
+    let main_app = app.clone();
+    let main_action = action.clone();
+    app.run_on_main_thread(move || crate::handle_deep_link(&main_app, main_action))
+        .map_err(|_| {
+            ApiErrorPayload::new("window_open_failed", "The window could not be opened.")
+        })?;
     Ok(action)
 }
 

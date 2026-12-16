@@ -65,10 +65,24 @@ export interface RealtimeClientOptions<T> {
 
 let streamCounter = 0;
 
-function makeStreamId(prefix: string): string {
+function randomStreamSuffix(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID().replace(/[^A-Za-z0-9_-]/g, "");
+    }
+  } catch {
+    // Fall through to timestamp/random suffix when Web Crypto is unavailable.
+  }
+  return `${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffffffff).toString(36)}`;
+}
+
+export function makeStreamId(prefix: string): string {
   streamCounter += 1;
-  const safe = prefix.replace(/[^A-Za-z0-9:_-]/g, "_").slice(0, 96);
-  return `${safe}:${streamCounter}`;
+  const safe = prefix.replace(/[^A-Za-z0-9:_-]/g, "_").slice(0, 72);
+  // Unique across WebView reloads/windows: the Rust proxy keeps old streams registered until
+  // their channels fail, so a reload must not reuse the same id (`stream_exists`) and wedge the
+  // new page in a reconnect loop forever.
+  return `${safe}:${streamCounter}:${randomStreamSuffix()}`;
 }
 
 export class RealtimeStreamClient<T> {

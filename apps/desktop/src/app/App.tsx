@@ -4,12 +4,9 @@ import {
   ChevronDown,
   FolderGit2,
   Layers,
-  Minus,
   Plus,
   Search,
-  Square,
   StopCircle,
-  X,
 } from "lucide-react";
 import {
   ActivityRail,
@@ -53,9 +50,6 @@ import type { DesktopRuntime, DesktopSettings } from "../lib/runtime/types";
 import type { Locale } from "../lib/i18n";
 
 type ProjectName = (typeof MOCK_PROJECTS)[number];
-
-const windowControlClass =
-  "inline-flex h-7 w-7 items-center justify-center rounded-sm text-secondary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring";
 
 export interface AppProps {
   /** Override the window label instead of reading the URL (used by tests/storybook). */
@@ -180,14 +174,6 @@ function AtriumDesktopShell({ windowLabel }: { windowLabel: WindowLabel }) {
     });
   };
 
-  const handleWindowControl = (control: string) => {
-    toast({
-      title: `${control} window`,
-      description: "Native window controls are provided by Tauri v2 in the packaged desktop app.",
-      variant: "default",
-    });
-  };
-
   const railItems = MODULES.map((module) => {
     const Icon = module.icon;
     return {
@@ -204,7 +190,6 @@ function AtriumDesktopShell({ windowLabel }: { windowLabel: WindowLabel }) {
       <AppShell
         titleBar={
           <TitleBar
-            dragRegion
             icon={
               <span
                 data-slot="brand-mark"
@@ -303,34 +288,6 @@ function AtriumDesktopShell({ windowLabel }: { windowLabel: WindowLabel }) {
                   />
                 </IconButton>
                 <ThemePicker />
-                <span
-                  aria-hidden="true"
-                  className="mx-0.5 hidden h-4 w-px bg-subtle sm:inline-block"
-                />
-                <button
-                  type="button"
-                  aria-label="Minimize window"
-                  className={windowControlClass}
-                  onClick={() => handleWindowControl("Minimize")}
-                >
-                  <Minus className="size-3.5" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Maximize window"
-                  className={windowControlClass}
-                  onClick={() => handleWindowControl("Maximize")}
-                >
-                  <Square className="size-3" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Close window"
-                  className={`${windowControlClass} hover:bg-danger-bg hover:text-danger`}
-                  onClick={() => handleWindowControl("Close")}
-                >
-                  <X className="size-3.5" aria-hidden="true" />
-                </button>
               </>
             }
           />

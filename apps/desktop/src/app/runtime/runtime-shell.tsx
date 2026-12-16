@@ -4,11 +4,9 @@ import {
   ChevronDown,
   FolderGit2,
   Layers,
-  Minus,
   Plus,
   Search,
   Settings,
-  Square,
   X,
 } from "lucide-react";
 import {
@@ -106,9 +104,6 @@ const defaultPreferences: NotificationPreferences = {
   quiet_hours_start: "22:00",
   quiet_hours_end: "07:00",
 };
-
-const windowControlClass =
-  "inline-flex h-7 w-7 items-center justify-center rounded-sm text-secondary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring";
 
 export interface RuntimeShellProps {
   windowLabel: WindowLabel;
@@ -674,16 +669,6 @@ export function RuntimeShell({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [windowLabel, runtime.native, profile?.server_url, t]);
 
-  const handleWindowControl = (action: "minimize" | "maximize" | "close") => {
-    void runtime.native.windowControl(action, windowLabel).catch(() => {
-      toast({
-        title: t("shell.toast.windowControl", { control: action }),
-        description: t("shell.window.controlsNote"),
-        variant: "default",
-      });
-    });
-  };
-
   const handlePaletteTheme = (themeId: string, themeName: string) => {
     setPreference(themeId);
     toast({
@@ -759,7 +744,6 @@ export function RuntimeShell({
         className="relative"
         titleBar={
           <TitleBar
-            dragRegion
             icon={
               <span
                 data-slot="brand-mark"
@@ -869,34 +853,6 @@ export function RuntimeShell({
                 >
                   <Settings aria-hidden="true" />
                 </IconButton>
-                <span
-                  aria-hidden="true"
-                  className="mx-0.5 hidden h-4 w-px bg-subtle sm:inline-block"
-                />
-                <button
-                  type="button"
-                  aria-label={t("shell.window.minimize")}
-                  className={windowControlClass}
-                  onClick={() => handleWindowControl("minimize")}
-                >
-                  <Minus className="size-3.5" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  aria-label={t("shell.window.maximize")}
-                  className={windowControlClass}
-                  onClick={() => handleWindowControl("maximize")}
-                >
-                  <Square className="size-3" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  aria-label={t("shell.window.close")}
-                  className={`${windowControlClass} hover:bg-danger-bg hover:text-danger`}
-                  onClick={() => handleWindowControl("close")}
-                >
-                  <X className="size-3.5" aria-hidden="true" />
-                </button>
               </>
             }
           />

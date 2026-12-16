@@ -2,13 +2,29 @@ import { describe, expect, it, vi } from "vitest";
 
 import { AtriumApiError } from "../src/lib/api/errors";
 import { computeReconnectDelay } from "../src/lib/events/backoff";
-import { RealtimeStreamClient, type ConnectionState } from "../src/lib/events/client";
+import {
+  RealtimeStreamClient,
+  makeStreamId,
+  type ConnectionState,
+} from "../src/lib/events/client";
 import type {
   SseTransport,
   SseTransportHandlers,
   SseTransportRequest,
 } from "../src/lib/events/transport";
 import type { EventEnvelope } from "../src/lib/events/types";
+
+describe("stream ids", () => {
+  it("are unique across reloads and valid for the Rust SSE guard", () => {
+    const first = makeStreamId("sse:account:profile-1");
+    const second = makeStreamId("sse:account:profile-1");
+    expect(first).not.toBe(second);
+    for (const id of [first, second]) {
+      expect(id.length).toBeLessThanOrEqual(128);
+      expect(id).toMatch(/^[A-Za-z0-9:_-]+$/);
+    }
+  });
+});
 
 class FakeScheduler {
   private nextId = 1;
