@@ -12,7 +12,7 @@ Ops UI) as a Komodo Stack on Holly, behind the existing Traefik network.
 | Stack files | `compose.yaml`, `.env` (mode 0600) |
 | Persistent artifact root | `/mnt/user/appdata/atrium/artifacts` (owned `1000:1000`) |
 | Stack project / network | `atrium` (`atrium_default` + external `traefik_network`) |
-| Public route (LAN/VPN) | `https://atrium.ibolya.cz` (`/` desktop/API, `/ops` Atrium Ops) |
+| Public route (LAN/VPN) | `https://atrium.ibolya.cz` (`/ops/` Atrium Ops, `/api/v1/*` API, `/health/*`; `/` returns 404 by design) |
 
 Keep this stack and its `atrium-pgdata` volume separate from the legacy `agentatrium-preview`
 stack and `agentatrium-db`; do not reuse their database or volumes.
