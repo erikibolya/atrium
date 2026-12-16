@@ -39,7 +39,9 @@ use crate::supervisor::planner::{
 /// Fixed advisory transaction lock key serialising supervisor publishers with deploy drain.
 const SUPERVISOR_ADVISORY_LOCK_KEY: i64 = 7_301_041_091_701;
 /// Highest command priority used for the first planned task; subsequent entries decrement.
-const PLAN_PRIORITY_TOP: i32 = 1_000_000;
+// Reserve 1_000_000 for urgent policy-required commands (merge_run) so planner-scheduled
+// run_task commands cannot starve merges.
+const PLAN_PRIORITY_TOP: i32 = 999_999;
 /// Maximum number of entries embedded in the bounded `supervisor.plan_published` event payload.
 const EVENT_ENTRY_PREVIEW_LIMIT: usize = 8;
 /// Maximum number of snapshot/lock retries when a worker claims a queued command concurrently.

@@ -557,9 +557,11 @@ async fn full_autonomy_success_merge_evidence_and_replay_idempotency() {
     assert_eq!(decisions[0].4["review_policy"], "full_autonomy");
     assert_eq!(decisions[0].4["task_kind"], "implementation");
 
-    // Exactly one queued merge_run command targeting dev, never main/force.
-    let merge_commands: Vec<(Uuid, String, Value)> = sqlx::query_as(
-        "SELECT id, status, payload FROM worker_commands WHERE run_id = $1 AND kind = 'merge_run'",
+    // Exactly one queued merge_run command targeting dev, never main/force, and it must outrank
+    // planner-scheduled run_task commands so autonomous merges cannot starve.
+    let merge_commands: Vec<(Uuid, String, i32, Value)> = sqlx::query_as(
+        "SELECT id, status, priority, payload FROM worker_commands \
+         WHERE run_id = $1 AND kind = 'merge_run'",
     )
     .bind(run_id)
     .fetch_all(&pool)
@@ -567,8 +569,9 @@ async fn full_autonomy_success_merge_evidence_and_replay_idempotency() {
     .expect("merge commands");
     assert_eq!(merge_commands.len(), 1);
     assert_eq!(merge_commands[0].1, "queued");
-    assert_eq!(merge_commands[0].2["target_branch"], "dev");
-    let merge_payload_text = merge_commands[0].2.to_string();
+    assert_eq!(merge_commands[0].2, 1_000_000);
+    assert_eq!(merge_commands[0].3["target_branch"], "dev");
+    let merge_payload_text = merge_commands[0].3.to_string();
     assert!(!merge_payload_text.contains("main"));
     assert!(!merge_payload_text.contains("force"));
 

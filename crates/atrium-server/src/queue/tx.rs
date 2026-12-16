@@ -1653,7 +1653,9 @@ pub async fn enqueue_merge_run_in_tx(
             validate_priority(priority)?;
             priority
         }
-        None => task.priority,
+        // Policy-required merge finalization must outrank planner-scheduled run_task commands
+        // (whose top planned priority is 999_999) so autonomous merges can never starve.
+        None => 1_000_000,
     };
     let default_key = format!("merge_run:{}", run.id);
     let requested_key = request

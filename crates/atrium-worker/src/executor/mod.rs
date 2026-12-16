@@ -581,6 +581,23 @@ pub(super) fn session_runtime_config(
         };
         config.process = Some(process);
     }
+    // Give every managed OpenCode process (agent and reviewer sessions) its own ephemeral
+    // loopback port. Reusing a fixed port lets a lingering or concurrent server collide with the
+    // next session, which surfaced as intermittent `reviewer_config_failed` blocks.
+    let allocated_port = if let Some(process) = config.process.as_mut() {
+        if let Some(port) = allocate_loopback_port() {
+            process.hostname = "127.0.0.1".to_owned();
+            process.port = port;
+            Some(port)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(port) = allocated_port {
+        config.base_url = format!("http://127.0.0.1:{port}");
+    }
     // OpenCode v2.x protects its HTTP API with Basic auth and reads the password from the
     // per-process `OPENCODE_SERVER_PASSWORD` environment variable. Generate one random password per
     // session/process and pass it only through the secret-env channel (never logged).
@@ -604,6 +621,21 @@ pub(super) fn session_runtime_config(
             .push(SecretValue::new(worker_token.to_owned()));
     }
     config
+}
+
+fn allocate_loopback_port() -> Option<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    listener.local_addr().ok().map(|address| address.port())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn allocates_ephemeral_loopback_port() {
+        let port = super::allocate_loopback_port().expect("ephemeral loopback port");
+        assert!(port > 0);
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+    }
 }
 
 fn generate_process_password() -> Result<String, ()> {
