@@ -322,14 +322,14 @@ async fn bubblewrap_real_containment_when_available() {
         }
         map
     };
-    let request = request(
+    let env_request = request(
         &commit,
         RenderAction::Render,
         RendererAdapter::StaticHtml,
         metadata_for(&[("mode", json!("env_probe"))]),
     );
     let outcome = orchestrator
-        .run(RenderInvocation::new(request, repo.clone()))
+        .run(RenderInvocation::new(env_request, repo.clone()))
         .await
         .expect("bubblewrap env probe render");
     assert!(outcome.security_boundary);
@@ -358,14 +358,14 @@ async fn bubblewrap_real_containment_when_available() {
     // Host loopback egress from inside the isolated sandbox network must fail.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("host listener");
     let addr = listener.local_addr().unwrap().to_string();
-    let request = request(
+    let net_request = request(
         &commit,
         RenderAction::Render,
         RendererAdapter::StaticHtml,
         metadata_for(&[("mode", json!("network_probe")), ("target", json!(addr))]),
     );
     let outcome = orchestrator
-        .run(RenderInvocation::new(request, repo.clone()))
+        .run(RenderInvocation::new(net_request, repo.clone()))
         .await
         .expect("bubblewrap network probe");
     let net_artifact = outcome

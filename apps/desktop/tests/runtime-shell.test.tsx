@@ -296,7 +296,9 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
       screen.getByRole("button", { name: "Přepnout projekt (aktuální: Žádný projekt)" }),
     ).toBeInTheDocument();
     const status = screen.getByRole("contentinfo", { name: "Stavový řádek" });
-    expect(within(status).getByText("Živé aktualizace")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(within(status).getByText("Živé aktualizace")).toBeInTheDocument();
+    });
     expect(within(status).getByText("0 nepřečtených")).toBeInTheDocument();
     expect(within(status).getByText("100 %")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Účet: Erik Bolya" })).toBeInTheDocument();
