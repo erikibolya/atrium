@@ -132,6 +132,12 @@ scripts/desktop-release/build.sh --mode debug --channel dev
 # or from PowerShell: scripts\desktop-release\build.ps1 --mode debug --channel dev
 # (uses the wrapper's process-local project Node path; can also call build.mjs with Node on PATH)
 
+# Local Windows dev loop: build debug/dev NSIS, install current-user and launch.
+# Uses project-local Node + Rust and per-process MSVC/SDK PATH; never CI/CD, signing or updater.
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\desktop-release\dev-local.ps1
+# or simply: scripts\desktop-release\dev-local.cmd
+# optional flags: -NoInstall, -NoLaunch
+
 # Release build (owner-configured; requires real public key + signing secret in env/CI)
 export ATRIUM_UPDATER_PUBKEY="$(cat /secure/path/desktop-stable.key.pub)" # base64 .key.pub content
 export ATRIUM_UPDATER_STABLE_ENDPOINT="https://<release-host>/atrium/stable/latest.json"

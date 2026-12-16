@@ -136,6 +136,7 @@ The Tauri desktop Rust workspace lives separately in `apps/desktop/src-tauri` (s
 ```bash
 cd apps/desktop/src-tauri && cargo test --locked && cargo check --all-targets --locked
 node scripts/desktop-release/build.mjs --mode debug --channel dev   # NSIS debug bundle (run from repo root)
+scripts\desktop-release\dev-local.cmd   # local loop: build debug/dev, install current-user, launch (no CI/CD/updater)
 ```
 
 Ops UI is served by the server at `/ops` from `ATRIUM_OPS_UI_DIR` (default `apps/ops/dist`) with a
