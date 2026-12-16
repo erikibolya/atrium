@@ -57,7 +57,8 @@ async fn seed_roles(pool: &PgPool, project: Uuid) {
     ] {
         sqlx::query(
             "INSERT INTO roles (id, project_id, key, name, description, system, status) \
-             VALUES ($1, $2, $3, $4, $5, true, 'active')",
+             VALUES ($1, $2, $3, $4, $5, true, 'active') \
+             ON CONFLICT (project_id, key) DO NOTHING",
         )
         .bind(Uuid::now_v7())
         .bind(project)

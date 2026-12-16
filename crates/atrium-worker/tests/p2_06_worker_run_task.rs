@@ -528,8 +528,8 @@ async fn verify_dirty_tree_is_task_attributable_and_preserves_worktree() {
 }
 
 #[tokio::test]
-async fn dirty_existing_worktree_blocks_prepare_as_infrastructure_untouched() {
-    let env = TestEnv::new("dirty-existing");
+async fn dirty_existing_worktree_is_quarantined_and_run_succeeds() {
+    let env = TestEnv::new("dirty-recovery");
     let repo = env.init_repo(PROJECT_ID);
     let base = env.head_of(&repo, "dev");
     let services = env.services();
@@ -539,10 +539,16 @@ async fn dirty_existing_worktree_blocks_prepare_as_infrastructure_untouched() {
         .expect("prepare existing worktree")
         .path;
     fs::write(old_path.join("README.md"), "local dirty edit\n").expect("dirty edit");
+    fs::write(old_path.join("untracked.txt"), "preserved untracked\n").expect("untracked");
     let dirty_before = env.status_porcelain(&old_path);
     assert!(!dirty_before.is_empty());
 
-    let fake = Arc::new(FakeRuntime::new(FakeScript::success("must not run")));
+    let agent_script = FakeScript::success("Recovered dirty worktree and implemented the task.")
+        .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        FakeScript::success(approve_json()),
+    ]));
     let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
     let (context, mut receiver) = context_for(
         &services,
@@ -556,36 +562,38 @@ async fn dirty_existing_worktree_blocks_prepare_as_infrastructure_untouched() {
     )
     .await;
 
-    assert_eq!(execution.status, CommandResultStatus::Failed);
-    let error = execution.error.as_ref().expect("error");
-    assert_eq!(error.code, "worktree_dirty");
-    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    assert_eq!(execution.status, CommandResultStatus::Succeeded);
     let result = expect_run_result(&execution);
-    let failure = result.failure.as_ref().expect("failure");
-    assert_eq!(failure.reason, WireFailureReason::WorktreeFailed);
-    assert_eq!(failure.classification, ProtocolFailureClass::Infrastructure);
-    assert!(result.reviewer.is_none());
-    assert!(result.agent.is_none());
-    let recorded = fake.recorded();
-    assert!(recorded.sessions.is_empty());
-    assert!(recorded.started_scope.is_none());
-    // Existing dirty worktree and repository left untouched.
-    assert!(old_path.exists());
+    let head = result.head_commit.clone().expect("head");
+    assert_ne!(head, base);
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    assert_eq!(env.head_of(&repo, &task_branch), head);
+    assert_eq!(env.head_of(&repo, "dev"), base);
+    assert_eq!(fake.recorded().sessions.len(), 2);
+
+    // The timed-out dirty worktree is quarantined with all changes intact instead of blocking
+    // the retry forever.
+    let preserved = old_path
+        .parent()
+        .expect("task dir")
+        .join("preserved-run-old-dirty-run");
+    assert!(!old_path.exists());
+    assert!(preserved.is_dir(), "quarantined worktree missing");
     assert_eq!(
-        fs::read_to_string(old_path.join("README.md")).expect("read dirty edit"),
+        fs::read_to_string(preserved.join("README.md")).expect("preserved tracked edit"),
         "local dirty edit\n"
     );
-    assert_eq!(env.status_porcelain(&old_path), dirty_before);
+    assert_eq!(
+        fs::read_to_string(preserved.join("untracked.txt")).expect("preserved untracked"),
+        "preserved untracked\n"
+    );
     assert!(!env.worktree_path().exists());
-    let task_branch = task_branch_name(TASK_ID).expect("branch");
-    assert_eq!(env.head_of(&repo, &task_branch), base);
-    assert_eq!(env.head_of(&repo, "dev"), base);
-    assert!(has_signal(&events, "failure"));
+    assert!(has_signal(&events, "run.finished"));
 }
 
 #[tokio::test]
-async fn sync_conflict_blocks_prepare_as_infrastructure_and_preserves_branches() {
-    let env = TestEnv::new("sync-conflict");
+async fn sync_conflict_is_materialized_for_agent_resolution_and_branches_stay_safe() {
+    let env = TestEnv::new("sync-conflict-resolve");
     let repo = env.init_repo(PROJECT_ID);
     let services = env.services();
     let prepared = env
@@ -605,7 +613,12 @@ async fn sync_conflict_blocks_prepare_as_infrastructure_and_preserves_branches()
     let dev_head = env.commit_file(&repo, "README.md", "dev branch change\n", "dev change");
     assert!(env.status_porcelain(&prepared.path).is_empty());
 
-    let fake = Arc::new(FakeRuntime::new(FakeScript::success("must not run")));
+    let agent_script = FakeScript::success("Resolved conflict between dev and the task branch.")
+        .with_file_edit("README.md", "resolved both changes\n");
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        FakeScript::success(approve_json()),
+    ]));
     let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
     let (context, mut receiver) = context_for(
         &services,
@@ -619,26 +632,27 @@ async fn sync_conflict_blocks_prepare_as_infrastructure_and_preserves_branches()
     )
     .await;
 
-    assert_eq!(execution.status, CommandResultStatus::Failed);
-    let error = execution.error.as_ref().expect("error");
-    assert_eq!(error.code, "worktree_conflict");
-    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    assert_eq!(execution.status, CommandResultStatus::Succeeded);
     let result = expect_run_result(&execution);
-    let failure = result.failure.as_ref().expect("failure");
-    assert_eq!(failure.reason, WireFailureReason::WorktreeFailed);
-    assert_eq!(failure.classification, ProtocolFailureClass::Infrastructure);
-    assert!(fake.recorded().sessions.is_empty());
+    let head = result.head_commit.clone().expect("head");
+    assert_ne!(head, task_head);
+    let recorded = fake.recorded();
+    assert_eq!(recorded.sessions.len(), 2);
+    let prompt = recorded.prompts.first().expect("agent prompt");
+    assert!(prompt.contains("merge conflicts"), "{prompt}");
+    assert!(prompt.contains("Conflict summary"), "{prompt}");
+    assert!(prompt.contains("README.md"), "{prompt}");
     let task_branch = task_branch_name(TASK_ID).expect("branch");
-    assert_eq!(env.head_of(&repo, &task_branch), task_head);
+    assert_eq!(env.head_of(&repo, &task_branch), head);
     assert_eq!(env.head_of(&repo, "dev"), dev_head);
-    assert!(prepared.path.exists());
-    assert_eq!(
-        fs::read_to_string(prepared.path.join("README.md")).expect("read task worktree"),
-        "task branch change\n"
-    );
-    assert!(env.status_porcelain(&prepared.path).is_empty());
+    let parents = env.fixture_git_ok(&repo, &["rev-list", "--parents", "-n", "1", &head]);
+    assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+    let resolved = env.fixture_git_ok(&repo, &["show", &format!("{head}:README.md")]);
+    assert!(resolved.contains("resolved both changes"), "{resolved}");
+    assert!(!prepared.path.exists());
+    assert_eq!(env.status_porcelain(&repo).trim(), "");
     assert!(!env.worktree_path().exists());
-    assert!(has_signal(&events, "failure"));
+    assert!(has_signal(&events, "run.finished"));
 }
 
 #[tokio::test]
