@@ -13,4 +13,5 @@ pub mod executor;
 pub mod opencode;
 pub mod protocol;
 pub mod runtime;
+pub mod update;
 pub mod worktree;

@@ -11,6 +11,7 @@ pub mod accounts;
 pub mod api;
 pub mod artifacts;
 pub mod audit;
+pub mod audit_tasks;
 pub mod auth;
 pub mod authz;
 pub mod board;
@@ -22,11 +23,15 @@ pub mod events_api;
 pub mod feedback;
 pub mod health;
 pub mod knowledge;
+pub mod mcp;
+pub mod metrics;
 pub mod projects;
 pub mod queue;
 pub mod review;
 pub mod runs;
+pub mod supervisor;
 pub mod tokens;
+pub mod updates;
 pub mod worker_api;
 
 use std::sync::Arc;
@@ -177,6 +182,10 @@ pub fn build_router(state: AppState) -> Router {
         .merge(budgets::router())
         .merge(feedback::router())
         .merge(knowledge::router())
+        .merge(audit_tasks::router())
+        .merge(metrics::router())
+        .merge(updates::router())
+        .merge(mcp::router())
         .fallback(fallback_not_found)
         // P1-05 token policy enforcement: bearer PAT/agent-token restrictions are applied ahead
         // of every module router; session-authenticated requests pass through untouched.

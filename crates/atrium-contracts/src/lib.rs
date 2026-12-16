@@ -23,6 +23,7 @@
 #![warn(missing_docs)]
 
 pub mod artifacts;
+pub mod audit_tasks;
 pub mod auth;
 pub mod board;
 pub mod budgets;
@@ -35,6 +36,8 @@ pub mod events;
 pub mod feedback;
 pub mod ids;
 pub mod knowledge;
+pub mod mcp;
+pub mod metrics;
 pub mod ops;
 pub mod projects;
 pub mod renderer;
@@ -45,6 +48,7 @@ pub mod scopes;
 pub mod tasks;
 pub mod time;
 pub mod tokens;
+pub mod updates;
 pub mod validation;
 pub mod worker;
 
