@@ -49,10 +49,16 @@ export function LoginScreen() {
     }
   }, [auth.activeProfileId, auth.profiles, selectedProfileId, selectionTouched]);
 
+  // Derive the displayed selection synchronously so the first paint after the profile list
+  // arrives never flashes the "new profile" option before the sync effect runs.
+  const effectiveSelectedProfileId =
+    !selectionTouched && selectedProfileId === NEW_PROFILE && auth.profiles.length > 0
+      ? (auth.activeProfileId ?? auth.profiles[0]!.id)
+      : selectedProfileId;
   const selectedProfile: Profile | undefined =
-    selectedProfileId === NEW_PROFILE
+    effectiveSelectedProfileId === NEW_PROFILE
       ? undefined
-      : auth.profiles.find((profile) => profile.id === selectedProfileId);
+      : auth.profiles.find((profile) => profile.id === effectiveSelectedProfileId);
 
   if (auth.phase === "loading") {
     return (
@@ -259,7 +265,7 @@ export function LoginScreen() {
             </label>
             <Select
               id="login-profile"
-              value={selectedProfileId}
+              value={effectiveSelectedProfileId}
               onChange={(event) => handleProfileChange(event.target.value)}
               className="w-full"
             >
