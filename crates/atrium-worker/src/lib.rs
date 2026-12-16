@@ -11,6 +11,7 @@ pub mod config;
 pub mod exec;
 pub mod executor;
 pub mod opencode;
+pub mod proof;
 pub mod protocol;
 pub mod renderer;
 pub mod runtime;

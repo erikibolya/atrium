@@ -38,6 +38,7 @@ mod review;
 pub mod split;
 mod state;
 pub mod visual;
+pub mod visual_evidence;
 
 pub use attempts::{
     AttemptBudget, AttemptError, BlockReason, DEFAULT_MAX_ATTEMPTS,
