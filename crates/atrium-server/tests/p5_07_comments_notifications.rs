@@ -983,6 +983,41 @@ async fn needs_attention_matches_board_snapshot_and_redacts_details() {
     .await
     .unwrap();
 
+    // Regression fixtures: finished work with exhausted attempts and stale feedback history, plus
+    // a soft-deleted blocked task. Neither belongs in the active needs-attention projection.
+    let done_task = create_task(
+        &app.pool,
+        project,
+        owner,
+        atrium_core::TaskKind::VisualTask,
+        "Done task with exhausted attempts",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE tasks SET status = 'done', attempts_used = max_attempts, \
+         last_feedback_signature = 'sig-done', same_signature_streak = 2 WHERE id = $1",
+    )
+    .bind(done_task)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let deleted_task = create_task(
+        &app.pool,
+        project,
+        owner,
+        atrium_core::TaskKind::VisualTask,
+        "Deleted blocked task",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE tasks SET status = 'blocked', needs_attention_reason = 'infrastructure_exhausted', \
+         deleted_at = now() WHERE id = $1",
+    )
+    .bind(deleted_task)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
     let attention = send_json(
         &app,
         Method::GET,
@@ -993,6 +1028,18 @@ async fn needs_attention_matches_board_snapshot_and_redacts_details() {
     .await;
     assert_eq!(attention.status, StatusCode::OK, "{}", attention.text);
     let items = attention.body["items"].as_array().unwrap();
+    assert!(
+        !items
+            .iter()
+            .any(|item| item["task_id"] == done_task.to_string()),
+        "done tasks must not need attention"
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|item| item["task_id"] == deleted_task.to_string()),
+        "soft-deleted tasks must not need attention"
+    );
     let reason_for = |task: &str, reason: &str| -> bool {
         items.iter().any(|item| {
             item["task_id"] == task
