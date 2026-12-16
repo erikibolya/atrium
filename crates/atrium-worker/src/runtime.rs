@@ -179,12 +179,22 @@ impl WorkerServices {
             config.worktree_root().to_path_buf(),
             config.tmp_root().to_path_buf(),
         ];
-        let path_dirs: Vec<_> = config
+        let mut path_dirs: Vec<_> = config
             .toolchain_path()
             .iter()
             .filter(|path| path.is_dir())
             .cloned()
             .collect();
+        // An absolute OpenCode binary (for example /opt/atrium/bin/opencode) lives outside the
+        // toolchain PATH; allowlist its containing directory so the runner can execute it.
+        let opencode_bin = config.opencode_bin();
+        if opencode_bin.is_absolute()
+            && let Some(parent) = opencode_bin.parent()
+            && parent.is_dir()
+            && !path_dirs.iter().any(|dir| dir == parent)
+        {
+            path_dirs.push(parent.to_path_buf());
+        }
         if path_dirs.is_empty() {
             return Err(RuntimeError::Config(
                 "no ATRIUM_WORKER_TOOLCHAIN_PATH directory exists".to_owned(),
