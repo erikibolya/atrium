@@ -126,18 +126,18 @@ toolchain); sandbox limits; human-only Design Studio workflow with brief → var
 implementation task; regression tests for renderer lessons.
 
 Tasks:
-- [ ] **P4-01 Artifact blob store**: content-addressed blobs, metadata, access checks, size/MIME
+- [x] **P4-01 Artifact blob store**: content-addressed blobs, metadata, access checks, size/MIME
   caps, retention/cleanup, upload/download APIs, backup notes; tests (incl. path traversal).
-- [ ] **P4-02 Renderer adapter protocol + orchestrator**: JSON protocol, sandbox plan
+- [x] **P4-02 Renderer adapter protocol + orchestrator**: JSON protocol, sandbox plan
   (bubblewrap/Docker/process rules), time/CPU/memory/address-space/file limits, source snapshot
   sanitization, no secrets, infrastructure classification; unit/containment tests.
-- [ ] **P4-03 `static-html` adapter**: manifest validation, preview assets, security sanitization.
+- [x] **P4-03 `static-html` adapter**: manifest validation, preview assets, security sanitization.
 - [ ] **P4-04 `playwright-web` adapter**: build/serve project profile, headless Chromium render
   at viewports, screenshot/PDF/HTML output, Tailwind/build from source, offline safety.
 - [ ] **P4-05 `blazor-static` adapter**: .NET toolchain bridge, Razor component rendering,
   Tailwind from source, correct dotnet/Tailwind/NuGet resolution; regression tests from
   AgentAtrium renderer audit.
-- [ ] **P4-06 Design Studio domain/API**: studies, rounds, variants, comments, decisions, brief
+- [x] **P4-06 Design Studio domain/API**: studies, rounds, variants, comments, decisions, brief
   approval, revision request, variant approve/reject, implementation task handoff + reference
   materialization; never automerge.
 - [ ] **P4-07 Preview/recovery service**: static preview serving/CSP, missing artifact rebuild,
@@ -149,11 +149,11 @@ can be created from capture; agent run receives annotations and returns visual p
 compares original vs proof; drafts/offline export work; security/redaction tests pass.
 
 Tasks:
-- [ ] **P5-01 Visual domain/data model**: `VisualCapture`, `VisualRound`, `Annotation`, media
+- [x] **P5-01 Visual domain/data model**: `VisualCapture`, `VisualRound`, `Annotation`, media
   metadata, normalized schema, links to task/run; migrations + validation tests.
-- [ ] **P5-02 Visual API + artifact integration**: multipart/streaming uploads with caps,
+- [x] **P5-02 Visual API + artifact integration**: multipart/streaming uploads with caps,
   thumbnail/contact-sheet jobs, download/preview auth, round creation/listing; contract tests.
-- [ ] **P5-03 Extension port**: move Redline MV3 extension into `apps/extension`, rebrand to
+- [x] **P5-03 Extension port**: move Redline MV3 extension into `apps/extension`, rebrand to
   Atrium Capture, connect to Atrium API/PAT with origin-scoped permission, preserve overlay
   screenshots/annotations/drafts/offline export.
 - [ ] **P5-04 Extension recording/video**: tabCapture/offscreen/debugger trace/redaction caps,
@@ -172,11 +172,11 @@ and Brief windows, handles notifications/tray/updater and offline/token storage 
 and packaging documented.
 
 Tasks:
-- [ ] **P6-01 Tauri shell**: workspace app, tray, multi-window, deep links/profiles, keyring/DPAPI
+- [x] **P6-01 Tauri shell**: workspace app, tray, multi-window, deep links/profiles, keyring/DPAPI
   token storage, login/PAT flow, updater channels/signing plan.
-- [ ] **P6-02 Realtime client + notifications**: SSE client with reconnect, desktop
+- [x] **P6-02 Realtime client + notifications**: SSE client with reconnect, desktop
   notifications, needs-attention badge, shared contracts with server.
-- [ ] **P6-03 Hub/Board UI**: projects, board tabs, task detail, needs-attention, run evidence,
+- [x] **P6-03 Hub/Board UI**: projects, board tabs, task detail, needs-attention, run evidence,
   metrics summary; responsive/keyboard accessible; i18n EN/CS.
 - [ ] **P6-04 Studio UI**: variant compare/preview, viewports/resizer/fullscreen, brief/comment/
   decision panels, annotations/visual proof comparison; keyboard/focus tests.

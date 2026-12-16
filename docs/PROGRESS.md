@@ -47,11 +47,30 @@ live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local
   (`0010_updates.sql`, `deploy/wsl/P3-09-UPDATES.md`). Completion hook chain is
   `AuditReportCompletionHook` → `UpdatesCompletionHook` → budget spend → P2-06 runs/review.
   Event catalog and docs/api schemas regenerated; all workspace tests/clippy/fmt passed.
-- **In progress (wave C):** P4-01 artifact blob store, P4-02/03 renderer protocol +
-  static-html adapter, P4-06 Design Studio API, P5-02/07 visual capture API + intake,
-  P6-01/02 desktop shell/auth/realtime, P6-03 Hub UI + preferences sync.
-- **Next:** integrate wave C, then P4-07 preview/recovery, P5-03/P5-04 extension port,
-  P5-06 visual proof, P7 Ops backend/UI, final cleanup/smoke/SECURITY updates.
+- **Wave C (verified locally + CI green `60d720b`):** P4-01 verified artifact blob store
+  (`0011_artifacts_blob.sql`: quotas/retention/purge/GC, streaming upload, MIME/caps/hash,
+  worker artifact upload lease check, backup verification), P4-02/03 renderer protocol v1 +
+  orchestrator (NDJSON, sanitizer/CSP, source snapshot, sandbox plans, worker `design.render`
+  bridge) + static-html adapter, P4-06 Design Studio API (`0012_design.sql`: studies/rounds/
+  variants/render jobs/comments/decisions/handoff, human-only, never automerge), P5-01/02/07
+  visual capture domain/API/intake/comments/notifications/STOP/confirm (`0013_visual.sql`;
+  bounded multipart uploads, trace scrubbing, derived media job returns honest
+  `derivation_not_configured`), P5-03 extension port (connect/PAT, overlay, offline drafts/
+  bundles, 84 tests), P6-01/02 desktop shell (Rust auth/SSE proxy, OS keyring/DPAPI,
+  multi-window/tray/deep links, realtime reconciliation/notifications, Tauri debug+NSIS build),
+  P6-03 Hub UI + per-account preferences/theme sync (`0014_preferences.sql`, EN/CS). CI fixes:
+  Linux renderer stderr drain race, unix test shadowing, platform link check, Czech async wait.
+- **Wave D (implemented, pending commit/CI):** P4-07 preview/CSP serving + rebuild recovery
+  (`0015_preview.sql`), P5-04 extension recording/video/trace (125 extension tests), P5-05
+  desktop capture module (59 Tauri tests, 234 desktop tests), P5-06 visual proof compare
+  backend/worker/UI, P7-01 observability backend (redacted log ring/API, Ops snapshots,
+  alerts, read-only admin auth), P6-04 Studio UI module.
+- **In progress (wave E):** P7-02 Ops web UI + admin read APIs/static CSP serving, P7-03 Ops
+  actions + backup/restore tooling/runbook/CLI, P6-05/06 module integration + pairing + Brief
+  shell, P6-07 packaging/release config, P4-04/P4-05 playwright-web + blazor-static adapters.
+- **Next:** integrate wave D+E, regenerate schemas, update contract/docs for additive events,
+  final smoke/cleanup, honest blockers (live WSL OpenCode smoke, real Windows capture/screen
+  smoke, signing keys/clean-profile smoke, Playwright browser/CI provisioning).
 
 ## 2026-12-15 — P0 foundation, P1 wave A, UI/Capture foundations
 
