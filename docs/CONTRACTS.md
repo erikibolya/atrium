@@ -824,3 +824,43 @@ Shape types:
 - Breaking wire changes require an ADR revision and a new major version (`/api/v2`,
   `protocol_version` + 1, event `version` + 1). Additive changes within v1 are allowed and must
   keep `atrium-cli contracts check` green.
+
+### 10.1 Additive implementation notes (P3–P8 as-built)
+
+- **Scopes:** `ops:action` is added to the PAT catalog for Ops mutations (`ops:read`/`ops:admin`
+  remain for Ops reads; all require an active owner/admin account and bearer PAT, never cookie
+  or agent token on mutating routes). `design:read|write|decide`, `capture:read|write`,
+  `knowledge:read|propose`, `worker:update` and `worker:event` are used as documented in §3.2;
+  project-scope exceptions allow `task:read` on board reads, `project:read|run:read` on metrics,
+  and `project:read|task:read|run:read` on audit-report reads.
+- **Routes (all under `/api/v1` unless noted):** projects/tasks/runs/reviews/loop/SSE/artifacts
+  (P2); feedback/unblock/split (P3-02); `/projects/{id}/board`, `/tasks/{id}/children` (P3-03);
+  `/projects/{id}/budgets|boosts` (P3-04); `/projects/{id}/knowledge` propose/approve/reject and
+  `/me/preferences` (P3-05/P6-03); `/projects/{id}/audit-reports`, `/audit-reports/{id}` and
+  remediation (P3-06); hosted MCP `POST /mcp` with `schemas/mcp-tools.json` (P3-07); project
+  metrics and `/ops/{metrics,workers,queue,overview,version,logs,alerts,runs,storage,workers/{id}}`
+  (P3-08/P7-01); `/ops/admin/*` read metadata and `/ops` static CSP-served UI (P7-02); `/ops/actions/*`
+  typed reasoned audited actions (P7-03); worker update/checkout-sync routes (P3-09);
+  artifact project upload/list/metadata/delete/restore/retention + `/worker/artifacts` (P4-01);
+  renderer protocol v1 + static-html/playwright-web/blazor-static adapter packages (P4-02..05);
+  `/projects/{id}/design/...` Design Studio studies/renders/comments/decisions/handoff (P4-06);
+  design/artifact preview descriptors/rebuild/recovery (P4-07); `/projects/{id}/captures`,
+  `/captures/{id}`, `/tasks/{id}/rounds|visual-proof|visual/compare|confirm|stop`, comments,
+  `/me/notifications`, `/projects/{id}/needs-attention`, worker proof-round upload (P5); and
+  `/api/v1/me/events` fallback to `/events` for account streams.
+- **Events:** the contracts event registry (`KnownEventType`/`EVENT_CATALOG`,
+  `docs/api/events.schema.json`) includes P3–P7 additive types for task feedback/unblock/split,
+  knowledge approved/rejected/curated, budget wait/boost/spend, audit report/remediation,
+  supervisor plan/queue/drain, worker update, checkout sync and preferences; remaining
+  component-emitted P4/P5 events (`design.*`, `capture.*`, `round.*`, `proof.*`, `comment.*`,
+  `notification.*`, `preview.*`, `artifact.*`, `visual.*`) are valid open `EventType` strings per
+  the open-enum rule and use bounded/redacted payloads.
+- **MCP:** protocol version pinned to `2025-06-18`; bearer PAT only, no cookies, agent tokens
+  denied; exactly the 10 tools in `schemas/mcp-tools.json` (read: project/task/run/knowledge
+  reads; write: task create, knowledge propose, capture propose); no approve/curate/merge/token/
+  admin tools.
+- **Workers/protocol v1:** command kinds are `run_task`, `merge_run`, `design.render`,
+  `checkout.sync` (plus legacy names) with `worker_commands.kind` forward migration; optional
+  `RunTaskResult.audit_report`; `design.render` results carry `DesignRenderResult`; proof upload
+  uses `POST /api/v1/worker/runs/{run_id}/proof-rounds`; update/checkout routes require
+  `worker:update`/`worker:execute` scopes.
