@@ -70,6 +70,7 @@ import {
   captureWaitingReason,
   type CaptureQueueSnapshot,
 } from "./queue";
+import { clipboardImageFile, importScreenshotFile } from "./screenshot-import";
 import type {
   CaptureApi,
   CaptureCapabilities,
@@ -313,6 +314,8 @@ function CaptureModuleInner({
   // Capture / video state.
   const [captureBusy, setCaptureBusy] = React.useState(false);
   const [captureError, setCaptureError] = React.useState<unknown>(null);
+  const [importBusy, setImportBusy] = React.useState(false);
+  const [importError, setImportError] = React.useState<unknown>(null);
   const [videoConsent, setVideoConsent] = React.useState(false);
   const [recording, setRecording] = React.useState<{ startedAt: number; elapsedMs: number } | null>(
     null,
@@ -390,6 +393,7 @@ function CaptureModuleInner({
 
   const resetTransientMessages = () => {
     setNotice(null);
+    setImportError(null);
     setSaveError(null);
     setSubmitError(null);
     setTaskActionError(null);
@@ -418,6 +422,7 @@ function CaptureModuleInner({
       if (!restored) resetTransientMessages();
       else {
         setNotice(null);
+        setImportError(null);
         setSaveError(null);
         setSubmitError(null);
         setTaskActionError(null);
@@ -455,6 +460,7 @@ function CaptureModuleInner({
     setTaskActionKeys({});
     setNotice(null);
     setCaptureError(null);
+    setImportError(null);
     setVideoError(null);
   };
 
@@ -509,6 +515,56 @@ function CaptureModuleInner({
       setCaptureBusy(false);
     }
   };
+
+  const handleImportFile = React.useCallback(
+    async (file: File, filename?: string) => {
+      if (importBusy) return;
+      setImportBusy(true);
+      setImportError(null);
+      try {
+        const snapshot = await importScreenshotFile(file, {
+          now: now(),
+          filename: filename ?? (file.name || undefined),
+        });
+        const trimmedTask = taskIdInput.trim();
+        const draft = createScreenshotDraft(snapshot, {
+          now: now(),
+          projectId:
+            selectedProjectId ??
+            (runtimeRef.current.activeProjectId &&
+            isUuidV7(runtimeRef.current.activeProjectId)
+              ? runtimeRef.current.activeProjectId
+              : null),
+          taskId: trimmedTask && isUuidV7(trimmedTask) ? trimmedTask : null,
+        });
+        openDraftInEditor(draft, false);
+        setNotice({ key: "capture.import.success", tone: "success" });
+      } catch (error) {
+        setImportError(error);
+      } finally {
+        setImportBusy(false);
+      }
+    },
+    [importBusy, now, openDraftInEditor, selectedProjectId, taskIdInput],
+  );
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const handlePaste = (event: ClipboardEvent) => {
+      if (importBusy || bundleDialog || deleteTargetId) return;
+      const file = clipboardImageFile(event.clipboardData);
+      if (!file) return;
+      event.preventDefault();
+      const rawName = file.name.trim();
+      const filename =
+        rawName && rawName.toLowerCase() !== "image.png"
+          ? rawName
+          : t("capture.import.pastedName");
+      void handleImportFile(file, filename);
+    };
+    window.addEventListener("paste", handlePaste);
+    return () => window.removeEventListener("paste", handlePaste);
+  }, [bundleDialog, deleteTargetId, handleImportFile, importBusy, t]);
 
   const handleStartVideo = async () => {
     setVideoError(null);
@@ -1246,6 +1302,14 @@ function CaptureModuleInner({
               captureBusy={captureBusy}
               captureError={captureError}
               onCapture={() => void handleCapture()}
+              importBusy={importBusy}
+              importError={importError}
+              onImportFile={(file) =>
+                void handleImportFile(
+                  file,
+                  file.name.trim() || t("capture.import.fallbackName"),
+                )
+              }
               region={region}
               onRegionChange={(next) => {
                 setRegion(next);

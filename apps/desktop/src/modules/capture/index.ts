@@ -55,6 +55,23 @@ export {
 export type { AnnotationEditorState, CaptureAnnotationColor } from "./annotation-state";
 
 export {
+  SCREENSHOT_IMPORT_ACCEPT,
+  MAX_IMPORT_IMAGE_DIMENSION,
+  MAX_IMPORT_IMAGE_PIXELS,
+  ScreenshotImportError,
+  screenshotImportErrorKey,
+  detectScreenshotMime,
+  importScreenshotFile,
+  clipboardImageFile,
+} from "./screenshot-import";
+export type {
+  ScreenshotImportErrorCode,
+  ScreenshotImportMime,
+  ScreenshotImportOptions,
+  ClipboardImageSource,
+} from "./screenshot-import";
+
+export {
   DESKTOP_DRAFT_SCHEMA_VERSION,
   MAX_IMAGE_BYTES,
   MAX_VIDEO_BYTES,

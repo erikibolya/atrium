@@ -54,6 +54,20 @@ const en = {
   "capture.capture.failed": "Capture failed.",
   "capture.capture.selectSource": "Select a source first.",
 
+  "capture.import.title": "Add an existing screenshot",
+  "capture.import.hint":
+    "Choose an image file or paste a screenshot with Ctrl+V anywhere in Capture. PNG, JPEG and WebP up to 25 MiB.",
+  "capture.import.button": "Choose screenshot…",
+  "capture.import.importing": "Importing screenshot…",
+  "capture.import.inputLabel": "Screenshot file",
+  "capture.import.success": "Screenshot imported for annotation.",
+  "capture.import.pastedName": "Pasted screenshot",
+  "capture.import.fallbackName": "Imported screenshot",
+  "capture.import.invalidType": "Choose a PNG, JPEG or WebP image.",
+  "capture.import.tooLarge": "The image exceeds the 25 MiB limit.",
+  "capture.import.decodeFailed": "The image could not be read.",
+  "capture.import.dimensions": "The image dimensions are invalid.",
+
   "capture.region.title": "Select region",
   "capture.region.hint": "Drag on the preview to mark the region to capture.",
   "capture.region.selected": "Region {width}% × {height}%",
@@ -287,6 +301,20 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.capture.capturing": "Zachytávání…",
   "capture.capture.failed": "Zachycení selhalo.",
   "capture.capture.selectSource": "Nejprve vyberte zdroj.",
+
+  "capture.import.title": "Přidat existující snímek",
+  "capture.import.hint":
+    "Vyberte soubor obrázku nebo vložte snímek ze schránky pomocí Ctrl+V kdekoliv v Capture. Podporovány jsou PNG, JPEG a WebP do 25 MiB.",
+  "capture.import.button": "Vybrat snímek…",
+  "capture.import.importing": "Načítání snímku…",
+  "capture.import.inputLabel": "Soubor se snímkem",
+  "capture.import.success": "Snímek byl načten k anotaci.",
+  "capture.import.pastedName": "Vložený snímek",
+  "capture.import.fallbackName": "Importovaný snímek",
+  "capture.import.invalidType": "Vyberte obrázek PNG, JPEG nebo WebP.",
+  "capture.import.tooLarge": "Obrázek překračuje limit 25 MiB.",
+  "capture.import.decodeFailed": "Obrázek se nepodařilo načíst.",
+  "capture.import.dimensions": "Rozměry obrázku jsou neplatné.",
 
   "capture.region.title": "Vyberte oblast",
   "capture.region.hint": "Tažením v náhledu označte oblast ke zachycení.",

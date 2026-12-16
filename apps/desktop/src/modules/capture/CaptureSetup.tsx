@@ -3,6 +3,7 @@ import {
   AppWindow,
   Camera,
   CircleAlert,
+  ImagePlus,
   Loader2,
   Monitor,
   RefreshCw,
@@ -17,6 +18,7 @@ import {
   pointerToNormalized,
 } from "./annotation-state";
 import { isValidRegion, regionToPercent } from "./draft";
+import { SCREENSHOT_IMPORT_ACCEPT, screenshotImportErrorKey } from "./screenshot-import";
 import type {
   CaptureCapabilities,
   CaptureDisplaySource,
@@ -104,6 +106,9 @@ export interface CaptureSetupProps {
   captureBusy: boolean;
   captureError: unknown;
   onCapture: () => void;
+  importBusy?: boolean;
+  importError?: unknown;
+  onImportFile?: (file: File) => void;
   region: NormalizedRegion | null;
   onRegionChange: (region: NormalizedRegion | null) => void;
   regionError: boolean;
@@ -146,6 +151,9 @@ export function CaptureSetup({
   captureBusy,
   captureError,
   onCapture,
+  importBusy = false,
+  importError = null,
+  onImportFile,
   region,
   onRegionChange,
   regionError,
@@ -161,6 +169,7 @@ export function CaptureSetup({
 }: CaptureSetupProps) {
   const { t, formatBytes, formatDuration } = useCaptureI18n();
   const pickerRef = React.useRef<HTMLDivElement | null>(null);
+  const importInputRef = React.useRef<HTMLInputElement | null>(null);
   const [drag, setDrag] = React.useState<{ start: Point; end: Point } | null>(null);
   const dragRef = React.useRef<{ start: Point; end: Point } | null>(null);
   dragRef.current = drag;
@@ -584,6 +593,57 @@ export function CaptureSetup({
               </p>
             ) : null}
           </div>
+        </div>
+
+        <div
+          data-testid="capture-import-panel"
+          className="rounded-md border border-subtle bg-panel p-3 shadow-[var(--atrium-shadow-panel)]"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <ImagePlus className="size-4 text-brand" aria-hidden="true" />
+            <h2 className="text-xs font-semibold text-primary">{t("capture.import.title")}</h2>
+          </div>
+          <p className="mt-1 text-xs text-secondary">{t("capture.import.hint")}</p>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <input
+              ref={importInputRef}
+              id="capture-import-input"
+              data-testid="capture-import-input"
+              type="file"
+              accept={SCREENSHOT_IMPORT_ACCEPT}
+              aria-label={t("capture.import.inputLabel")}
+              className="sr-only"
+              disabled={importBusy || !onImportFile}
+              onChange={(event) => {
+                const file = event.target.files?.[0] ?? null;
+                event.target.value = "";
+                if (file && onImportFile) onImportFile(file);
+              }}
+            />
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={importBusy || !onImportFile}
+              onClick={() => importInputRef.current?.click()}
+              data-testid="capture-import-button"
+            >
+              {importBusy ? (
+                <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+              ) : (
+                <ImagePlus className="size-3" aria-hidden="true" />
+              )}
+              {importBusy ? t("capture.import.importing") : t("capture.import.button")}
+            </Button>
+          </div>
+          {importError ? (
+            <p
+              role="alert"
+              data-testid="capture-import-error"
+              className="mt-2 text-xs text-danger"
+            >
+              {t(screenshotImportErrorKey(importError))}
+            </p>
+          ) : null}
         </div>
 
         <div className="rounded-md border border-subtle bg-panel p-3 shadow-[var(--atrium-shadow-panel)]">

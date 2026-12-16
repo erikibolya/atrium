@@ -118,6 +118,15 @@ Draft ids/offline queue state (`upload_state`, `idempotency_key`, `retry_count`,
 `next_attempt_at`, `last_error`, `receipt`) persist across restart; interrupted uploads resume
 with the same idempotency key.
 
+## Manual screenshot import
+
+The New capture screen can add an existing screenshot through the **Choose screenshot…** file
+picker or by pasting from the clipboard with **Ctrl+V** anywhere in Capture. Import accepts
+PNG, JPEG and WebP up to 25 MiB, validates magic bytes and dimensions, normalizes JPEG/WebP to
+PNG, and opens the result as a normal local screenshot draft ready for annotation, offline
+export and upload. Manual import works even when the native screen-capture backend is
+unavailable.
+
 ## Local verification
 
 ```bash
