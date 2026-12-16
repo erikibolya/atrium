@@ -2,6 +2,7 @@ import * as React from "react";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
+  ExternalLink,
   FolderGit2,
   Layers,
   Plus,
@@ -90,7 +91,7 @@ import {
 } from "../../modules/studio";
 import { MODULES, moduleForLabel, moduleForWindowLabel } from "../modules";
 import type { ModuleId } from "../mock-data";
-import { WINDOW_META, type WindowLabel } from "../window";
+import type { WindowLabel } from "../window";
 import {
   briefConnectionState,
   captureConnectionState,
@@ -461,8 +462,8 @@ export function RuntimeShell({
   }, [projects, projectsQuery.isPending, selectedProjectId]);
 
   React.useEffect(() => {
-    document.title = windowLabel === "hub" ? "Atrium" : WINDOW_META[windowLabel].productName;
-  }, [windowLabel]);
+    document.title = activeModule === "hub" ? "Atrium" : moduleForLabel(activeModule).productName;
+  }, [activeModule]);
 
   React.useEffect(() => {
     let active = true;
@@ -639,6 +640,7 @@ export function RuntimeShell({
         void runtime.native.windowOpen(action.window).catch(() => undefined);
         return;
       }
+      setActiveModule(moduleForWindowLabel(action.window).id);
       if (action.project_id) setSelectedProjectId(action.project_id);
       setHubTaskId(action.task_id ?? null);
       toastRef.current({
@@ -667,16 +669,6 @@ export function RuntimeShell({
     };
   }, [runtime.native, windowLabel]);
 
-  const openWindow = (label: WindowLabel) => {
-    if (label === windowLabel) return;
-    void runtime.native.windowOpen(label).catch(() => {
-      toast({
-        title: t("settings.saveFailed"),
-        variant: "danger",
-      });
-    });
-  };
-
   const handleSelectModule = (id: string) => {
     const module = moduleForLabel(id);
     if (module.id === "ops") {
@@ -691,19 +683,24 @@ export function RuntimeShell({
       });
       return;
     }
-    if (module.windowLabel) {
-      if (module.windowLabel === windowLabel) {
-        setActiveModule(module.id);
-      } else {
-        openWindow(module.windowLabel);
-      }
-    }
+    setActiveModule(module.id);
+  };
+
+  const handleDetachModule = (id: string) => {
+    const module = moduleForLabel(id);
+    if (!module.windowLabel) return;
+    void runtime.native.windowOpen(module.windowLabel).catch(() => {
+      toast({
+        title: t("settings.saveFailed"),
+        variant: "danger",
+      });
+    });
   };
 
   const openHubTask = (projectId: string | undefined, taskId: string | undefined) => {
     if (projectId) setSelectedProjectId(projectId);
     if (taskId) setHubTaskId(taskId);
-    if (windowLabel !== "hub") openWindow("hub");
+    setActiveModule("hub");
   };
 
   const handleStudioOpenTask = (taskId: string, projectId?: string) => {
@@ -721,7 +718,7 @@ export function RuntimeShell({
     if (context?.projectId) setSelectedProjectId(context.projectId);
     if (context?.taskId) setHubTaskId(context.taskId);
     if (module === "hub") {
-      if (windowLabel !== "hub") openWindow("hub");
+      setActiveModule("hub");
       return;
     }
     if (module === "ops") {
@@ -767,11 +764,15 @@ export function RuntimeShell({
 
   const railItems = MODULES.map((module) => {
     const Icon = module.icon;
+    const label = t(`shell.modules.${module.id}`);
     return {
       id: module.id,
-      label: t(`shell.modules.${module.id}`),
+      label,
       icon: <Icon aria-hidden="true" />,
       shortcut: module.shortcut,
+      ...(module.windowLabel
+        ? { detachLabel: t("shell.rail.detach", { module: label }) }
+        : {}),
     };
   });
 
@@ -939,7 +940,10 @@ export function RuntimeShell({
             items={railItems}
             activeId={activeModule}
             onSelect={handleSelectModule}
+            onDetach={handleDetachModule}
             ariaLabel={t("shell.modules")}
+            expandLabel={t("shell.rail.expand")}
+            collapseLabel={t("shell.rail.collapse")}
             footer={
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -1112,7 +1116,6 @@ export function RuntimeShell({
               setHubTaskId(null);
               setSelectedProjectId(projectId);
             }}
-            onOpenWindow={openWindow}
             initialTaskId={hubTaskId}
             locale={locale}
             onOpenModule={handleHubOpenModule}
@@ -1144,7 +1147,7 @@ export function RuntimeShell({
               locale={locale}
               now={runtime.now}
               onOpenTask={handleCaptureOpenTask}
-              onOpenHub={() => openWindow("hub")}
+              onOpenHub={() => setActiveModule("hub")}
               connectionSlot={
                 <PairingConnection
                   locale={locale}
@@ -1171,7 +1174,7 @@ export function RuntimeShell({
               locale={locale}
               version="0.1.0"
               connectionSlot={moduleConnectionSlot}
-              onBackToHub={() => openWindow("hub")}
+              onBackToHub={() => setActiveModule("hub")}
               api={briefApi}
               onOpenTask={(taskId) => openHubTask(selectedProjectId ?? undefined, taskId)}
               className="min-h-0 flex-1"
@@ -1220,6 +1223,19 @@ export function RuntimeShell({
                 </CommandPaletteItem>
               );
             })}
+          </CommandPaletteGroup>
+          <CommandPaletteSeparator />
+          <CommandPaletteGroup heading={t("shell.command.newWindow")}>
+            {MODULES.filter((module) => module.windowLabel !== null).map((module, index) => (
+              <CommandPaletteItem
+                key={`detach-${module.id}`}
+                value={`${t("shell.command.detachKeywords")} ${t("shell.command.newWindow")} ${index}`}
+                icon={<ExternalLink aria-hidden="true" />}
+                onSelect={() => handleDetachModule(module.id)}
+              >
+                {t("shell.rail.detach", { module: module.productName })}
+              </CommandPaletteItem>
+            ))}
           </CommandPaletteGroup>
           <CommandPaletteSeparator />
           <CommandPaletteGroup heading={t("shell.command.actions")}>
