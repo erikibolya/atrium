@@ -28,7 +28,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   IconButton,
-  Inspector,
   StatusBar,
   StatusBarItem,
   ThemePicker,
@@ -405,7 +404,6 @@ export function RuntimeShell({
   const [activeModule, setActiveModule] = React.useState<ModuleId>(
     () => moduleForWindowLabel(windowLabel).id,
   );
-  const [inspectorOpen, setInspectorOpen] = React.useState(true);
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [projectSettingsOpen, setProjectSettingsOpen] = React.useState(false);
@@ -1003,55 +1001,6 @@ export function RuntimeShell({
             }
           />
         }
-        inspector={
-          inspectorOpen ? (
-            <Inspector
-              title={t("shell.inspector.title")}
-              icon={<Settings aria-hidden="true" />}
-              footer={
-                <span className="text-[10px] text-muted">
-                  {t("shell.account.keyring")}
-                </span>
-              }
-            >
-              <section aria-label={t("shell.inspector.account")} className="border-b border-subtle p-2.5">
-                <h3 className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted">
-                  {t("shell.inspector.account")}
-                </h3>
-                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-                  <dt className="text-muted">{t("shell.inspector.profile")}</dt>
-                  <dd className="truncate text-right text-primary">{profile?.name ?? "—"}</dd>
-                  <dt className="text-muted">{t("shell.inspector.server")}</dt>
-                  <dd className="truncate text-right font-mono text-[10px] text-secondary">
-                    {profile?.server_url ?? "—"}
-                  </dd>
-                  <dt className="text-muted">{t("shell.inspector.connection")}</dt>
-                  <dd className="text-right text-primary">{t(connectionKey(connection))}</dd>
-                  <dt className="text-muted">{t("shell.account.profile")}</dt>
-                  <dd className="text-right text-secondary">
-                    {auth.credentialKind === "pat"
-                      ? t("shell.account.principalPat")
-                      : t("shell.account.principalSession")}
-                  </dd>
-                  <dt className="text-muted">{t("shell.inspector.locale")}</dt>
-                  <dd className="text-right uppercase text-secondary">{locale}</dd>
-                </dl>
-              </section>
-              <section aria-label={t("shell.inspector.unread")} className="p-2.5">
-                <dl className="grid grid-cols-[1fr_auto] gap-y-1.5 text-xs">
-                  <dt className="text-muted">{t("shell.inspector.unread")}</dt>
-                  <dd className="font-mono text-primary" data-slot="inspector-unread">
-                    {formatNumber(notificationsState.unreadCount)}
-                  </dd>
-                  <dt className="text-muted">{t("shell.inspector.attention")}</dt>
-                  <dd className="font-mono text-primary" data-slot="inspector-attention">
-                    {formatNumber(notificationsState.needsAttentionCount)}
-                  </dd>
-                </dl>
-              </section>
-            </Inspector>
-          ) : undefined
-        }
         statusBar={
           <StatusBar
             label={t("shell.status.label")}
@@ -1228,13 +1177,6 @@ export function RuntimeShell({
               onSelect={() => setSettingsOpen(true)}
             >
               {t("shell.command.openSettings")}
-            </CommandPaletteItem>
-            <CommandPaletteItem
-              icon={<Layers aria-hidden="true" />}
-              shortcut="Ctrl I"
-              onSelect={() => setInspectorOpen((open) => !open)}
-            >
-              {t("shell.command.toggleInspector")}
             </CommandPaletteItem>
             <CommandPaletteItem
               icon={<Plus aria-hidden="true" />}
