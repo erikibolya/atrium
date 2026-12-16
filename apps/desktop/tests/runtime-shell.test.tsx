@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { BUILT_IN_THEMES, getBuiltInTheme } from "@atrium/tokens";
@@ -11,6 +11,10 @@ const PROJECTS = [
   { id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10", name: "Checkout Revamp", slug: "checkout", status: "active" },
   { id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e11", name: "Billing Portal", slug: "billing", status: "active" },
 ];
+
+afterEach(() => {
+  window.localStorage.clear();
+});
 
 const ARCHIVED_PROJECT = {
   id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e12",
@@ -162,7 +166,7 @@ async function renderAuthenticated(
 }
 
 describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
-  it("renders title bar, activity rail, inspector, status bar and server projects with token classes", async () => {
+  it("renders title bar, activity rail, status bar and server projects with token classes and no inspector", async () => {
     const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
 
     const shell = document.querySelector('[data-slot="app-shell"]') as HTMLElement;
@@ -197,12 +201,8 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     }
     expect(screen.getByRole("button", { name: "Account: Erik Bolya" })).toBeInTheDocument();
 
-    const inspector = document.querySelector('[data-slot="inspector"]') as HTMLElement;
-    expect(inspector).toHaveClass("w-72", "border-l", "bg-panel");
-    expect(within(inspector).getByText("Inspector")).toBeInTheDocument();
-    expect(within(inspector).getByText("Local server")).toBeInTheDocument();
-    expect(within(inspector).getByText("http://127.0.0.1:8080")).toBeInTheDocument();
-    expect(within(inspector).getByText("Personal access token")).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="inspector"]')).toBeNull();
+    expect(screen.queryByText("Toggle inspector")).not.toBeInTheDocument();
 
     const status = screen.getByRole("contentinfo", { name: "Status bar" });
     expect(within(status).getByText("No active run")).toBeInTheDocument();
@@ -557,20 +557,36 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     });
   });
 
-  it("opens/focuses other windows from the activity rail without duplicate window chrome", async () => {
+  it("switches modules in the current window from the activity rail without opening windows", async () => {
     const user = userEvent.setup();
     const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
     const rail = screen.getByRole("navigation", { name: "Workspace modules" });
     await user.click(within(rail).getByRole("button", { name: "Design" }));
-    expect(fake.calls.windowOpen).toContain("studio");
+    expect(within(rail).getByRole("button", { name: "Design" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(document.title).toBe("Atrium Design");
+    expect(fake.calls.windowOpen).toEqual([]);
     await user.click(within(rail).getByRole("button", { name: "Capture" }));
-    expect(fake.calls.windowOpen).toContain("capture");
+    expect(within(rail).getByRole("button", { name: "Capture" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(document.title).toBe("Atrium Capture");
+    expect(fake.calls.windowOpen).toEqual([]);
     await user.click(within(rail).getByRole("button", { name: "Brief" }));
-    expect(fake.calls.windowOpen).toContain("brief");
+    expect(within(rail).getByRole("button", { name: "Brief" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(document.title).toBe("Atrium Brief");
+    expect(fake.calls.windowOpen).toEqual([]);
     await user.click(within(rail).getByRole("button", { name: "Ops" }));
     expect(fake.calls.externalOpen).toEqual(["http://127.0.0.1:8080/ops"]);
     const toast = document.querySelector('[data-slot="toast"]') as HTMLElement;
     expect(toast).toHaveTextContent("Atrium Ops");
+    expect(fake.calls.windowOpen).toEqual([]);
 
     expect(screen.queryByRole("button", { name: "Minimize window" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Maximize window" })).not.toBeInTheDocument();
@@ -578,7 +594,99 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(fake.calls.windowControl).toEqual([]);
   });
 
-  it("starts on the routed window label and returns to Hub via windowOpen", async () => {
+  it("expands the activity rail with labels, persists across remount and collapses back to icons", async () => {
+    const user = userEvent.setup();
+    const first = await renderAuthenticated({ apiHandler: apiForProjects() });
+    const rail = screen.getByRole("navigation", { name: "Workspace modules" });
+    expect(rail).toHaveClass("w-11");
+    const expand = screen.getByRole("button", { name: "Expand activity rail" });
+    expect(expand).toHaveAttribute("aria-expanded", "false");
+    const controls = expand.getAttribute("aria-controls");
+    expect(controls).toBeTruthy();
+    expect(document.getElementById(controls!)).toBeInTheDocument();
+    expect(within(rail).queryByText("Design")).not.toBeInTheDocument();
+
+    await user.click(expand);
+    expect(rail).toHaveClass("w-44");
+    expect(within(rail).getByText("Design")).toBeInTheDocument();
+    expect(within(rail).getByRole("button", { name: "Design" })).toHaveTextContent("Design");
+    const collapse = screen.getByRole("button", { name: "Collapse activity rail" });
+    expect(collapse).toHaveAttribute("aria-expanded", "true");
+    expect(collapse).toHaveAttribute("aria-controls", controls);
+    expect(window.localStorage.getItem("atrium.activity-rail.expanded")).toBe("true");
+
+    first.unmount();
+    await renderAuthenticated({ apiHandler: apiForProjects() });
+    const railAfterRemount = screen.getByRole("navigation", { name: "Workspace modules" });
+    expect(railAfterRemount).toHaveClass("w-44");
+    expect(within(railAfterRemount).getByText("Design")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Collapse activity rail" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Collapse activity rail" }));
+    expect(railAfterRemount).toHaveClass("w-11");
+    expect(within(railAfterRemount).queryByText("Design")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Expand activity rail" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(window.localStorage.getItem("atrium.activity-rail.expanded")).toBe("false");
+  });
+
+  it("detaches a module only from the explicit rail control or palette action", async () => {
+    const user = userEvent.setup();
+    const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
+    const rail = screen.getByRole("navigation", { name: "Workspace modules" });
+    expect(
+      screen.queryByRole("button", { name: "Detach Design to a new window" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Expand activity rail" }));
+    const detachDesign = within(rail).getByRole("button", {
+      name: "Detach Design to a new window",
+    });
+    const designButton = within(rail).getByRole("button", { name: "Design" });
+    expect(designButton.contains(detachDesign)).toBe(false);
+    await user.click(detachDesign);
+    expect(fake.calls.windowOpen).toEqual(["studio"]);
+    expect(within(rail).getByRole("button", { name: "Hub" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(document.title).toBe("Atrium");
+
+    await user.click(designButton);
+    expect(within(rail).getByRole("button", { name: "Design" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(fake.calls.windowOpen).toEqual(["studio"]);
+
+    await user.click(within(rail).getByRole("button", { name: "Hub" }));
+    await user.keyboard("{Control>}k{/Control}");
+    const palette = await screen.findByRole("dialog");
+    await user.type(
+      within(palette).getByPlaceholderText("Type a command or search..."),
+      "detach",
+    );
+    const detachPaletteItem = await within(palette).findByText(
+      "Detach Atrium Capture to a new window",
+    );
+    await user.click(
+      detachPaletteItem.closest('[data-slot="command-palette-item"]') as HTMLElement,
+    );
+    await waitFor(() => {
+      expect(fake.calls.windowOpen).toEqual(["studio", "capture"]);
+    });
+    expect(within(rail).getByRole("button", { name: "Hub" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  });
+
+  it("starts on the routed window label and switches back to Hub in the current window", async () => {
     const user = userEvent.setup();
     const { fake } = await renderAuthenticated(
       { apiHandler: apiForProjects() },
@@ -592,7 +700,12 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     const rail = screen.getByRole("navigation", { name: "Workspace modules" });
     expect(within(rail).getByRole("button", { name: "Design" })).toHaveAttribute("aria-current", "page");
     await user.click(within(rail).getByRole("button", { name: "Hub" }));
-    expect(fake.calls.windowOpen).toContain("hub");
+    expect(within(rail).getByRole("button", { name: "Hub" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(document.title).toBe("Atrium");
+    expect(fake.calls.windowOpen).not.toContain("hub");
   });
 
   it("switches themes, persists the preference and pushes validated colours to native windows", async () => {
@@ -737,6 +850,12 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     const bell = within(titlebarRight).getByRole("button", { name: "Oznámení" });
     expect(bell).toHaveAttribute("aria-haspopup", "dialog");
     expect(bell).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Rozbalit postranní panel" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Rozbalit postranní panel" }));
+    expect(screen.getByRole("button", { name: "Sbalit postranní panel" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Odpojit Design do nového okna" }),
+    ).toBeInTheDocument();
     expect(
       await screen.findByRole("button", { name: "Přepnout projekt (aktuální: Checkout Revamp)" }),
     ).toBeInTheDocument();
@@ -755,14 +874,45 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
   it("handles keyboard shortcuts, command palette, deep links and update checks", async () => {
     const user = userEvent.setup();
     const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
+    const rail = screen.getByRole("navigation", { name: "Workspace modules" });
+    await user.keyboard("{Control>}2{/Control}");
+    expect(within(rail).getByRole("button", { name: "Design" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(document.title).toBe("Atrium Design");
+    expect(fake.calls.windowOpen).toEqual([]);
+    await user.keyboard("{Control>}3{/Control}");
+    expect(within(rail).getByRole("button", { name: "Capture" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await user.keyboard("{Control>}4{/Control}");
+    expect(within(rail).getByRole("button", { name: "Brief" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await user.keyboard("{Control>}1{/Control}");
+    expect(within(rail).getByRole("button", { name: "Hub" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+
     await user.keyboard("{Control>}k{/Control}");
     const palette = await screen.findByRole("dialog");
     expect(within(palette).getByPlaceholderText("Type a command or search...")).toBeInTheDocument();
+    expect(within(palette).queryByText("Toggle inspector")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-slot="inspector"]')).toBeNull();
     await user.type(within(palette).getByPlaceholderText("Type a command or search..."), "Design");
     await user.keyboard("{ArrowDown}{Enter}");
     await waitFor(() => {
-      expect(fake.calls.windowOpen).toContain("studio");
+      expect(within(rail).getByRole("button", { name: "Design" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
     });
+    expect(document.title).toBe("Atrium Design");
+    expect(fake.calls.windowOpen).toEqual([]);
 
     // Direct deep-link event navigates and surfaces a bounded toast (ids only).
     fake.emit("atrium://deep-link", {

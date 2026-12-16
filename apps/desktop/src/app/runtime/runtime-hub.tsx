@@ -13,7 +13,8 @@ export interface RuntimeHubProps {
   hubApi: HubApi;
   selectedProjectId: string | null;
   onSelectProject: (projectId: string) => void;
-  onOpenWindow: (label: WindowLabel) => void;
+  /** @deprecated Module switching happens in-window from the activity rail. */
+  onOpenWindow?: (label: WindowLabel) => void;
   /** Deep-link task reference forwarded to the Hub module. */
   initialTaskId?: string | null;
   locale?: Locale;
@@ -43,10 +44,10 @@ export function RuntimeHub({
         onOpenModule(module, context);
         return;
       }
-      if (module === "design") onOpenWindow("studio");
-      else if (module === "capture") onOpenWindow("capture");
-      else if (module === "brief") onOpenWindow("brief");
-      else if (module === "hub") onOpenWindow("hub");
+      if (module === "design") onOpenWindow?.("studio");
+      else if (module === "capture") onOpenWindow?.("capture");
+      else if (module === "brief") onOpenWindow?.("brief");
+      else if (module === "hub") onOpenWindow?.("hub");
     },
     [onOpenModule, onOpenWindow],
   );

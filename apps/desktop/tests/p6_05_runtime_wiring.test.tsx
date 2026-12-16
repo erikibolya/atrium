@@ -81,24 +81,74 @@ describe("P6-05 runtime shell module wiring", () => {
     ).not.toBeInTheDocument();
 
     const rail = screen.getByRole("navigation", { name: "Workspace modules" });
+    expect(screen.queryByRole("button", { name: "Open Atrium Design" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Atrium Capture" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Atrium Brief" })).not.toBeInTheDocument();
+
     await user.click(within(rail).getByRole("button", { name: "Design" }));
-    expect(fake.calls.windowOpen).toContain("studio");
+    expect(within(rail).getByRole("button", { name: "Design" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(document.title).toBe("Atrium Design");
+    expect(document.querySelector('[data-studio-module="studio"]')).not.toBeNull();
+    expect(fake.calls.windowOpen).toEqual([]);
     await user.click(within(rail).getByRole("button", { name: "Capture" }));
-    expect(fake.calls.windowOpen).toContain("capture");
+    expect(within(rail).getByRole("button", { name: "Capture" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(document.title).toBe("Atrium Capture");
+    expect(document.querySelector('[data-testid="capture-module"]')).not.toBeNull();
+    expect(fake.calls.windowOpen).toEqual([]);
     await user.click(within(rail).getByRole("button", { name: "Brief" }));
-    expect(fake.calls.windowOpen).toContain("brief");
+    expect(within(rail).getByRole("button", { name: "Brief" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(document.title).toBe("Atrium Brief");
+    expect(document.querySelector('[data-brief-module="brief"]')).not.toBeNull();
+    expect(fake.calls.windowOpen).toEqual([]);
 
     await user.keyboard("{Control>}2{/Control}");
-    expect(fake.calls.windowOpen.filter((label) => label === "studio").length).toBeGreaterThanOrEqual(2);
+    expect(within(rail).getByRole("button", { name: "Design" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(document.title).toBe("Atrium Design");
     await user.keyboard("{Control>}3{/Control}");
-    expect(fake.calls.windowOpen.filter((label) => label === "capture").length).toBeGreaterThanOrEqual(2);
+    expect(within(rail).getByRole("button", { name: "Capture" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
     await user.keyboard("{Control>}4{/Control}");
-    expect(fake.calls.windowOpen.filter((label) => label === "brief").length).toBeGreaterThanOrEqual(2);
+    expect(within(rail).getByRole("button", { name: "Brief" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(fake.calls.windowOpen).toEqual([]);
+
+    // Command palette switches modules in the current window too.
+    await user.keyboard("{Control>}k{/Control}");
+    const palette = await screen.findByRole("dialog");
+    await user.type(
+      within(palette).getByPlaceholderText("Type a command or search..."),
+      "Design",
+    );
+    await user.keyboard("{ArrowDown}{Enter}");
+    await waitFor(() => {
+      expect(within(rail).getByRole("button", { name: "Design" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+    });
+    expect(document.title).toBe("Atrium Design");
+    expect(fake.calls.windowOpen).toEqual([]);
 
     // Deep link to Brief opens the Brief window from Hub.
     fake.emit("atrium://deep-link", { window: "brief" });
     await waitFor(() => {
-      expect(fake.calls.windowOpen.filter((label) => label === "brief").length).toBeGreaterThanOrEqual(3);
+      expect(fake.calls.windowOpen).toEqual(["brief"]);
     });
     // Malicious deep-link payloads stay ignored.
     const openedBefore = fake.calls.windowOpen.length;
@@ -268,14 +318,26 @@ describe("P6-05 runtime shell module wiring", () => {
       expect(within(status).getByText("Live updates")).toBeInTheDocument();
     });
     await user.click(within(rail).getByRole("button", { name: "Hub" }));
-    expect(fake.calls.windowOpen).toContain("hub");
+    expect(within(rail).getByRole("button", { name: "Hub" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(document.title).toBe("Atrium");
+    await waitFor(() => {
+      expect(document.querySelector('[data-hub-module="hub"]')).not.toBeNull();
+    });
+    expect(fake.calls.windowOpen).not.toContain("hub");
 
-    // Deep link into the already-open Brief window updates project context (ids only).
+    // Deep link into the already-open Brief window switches back and updates project context (ids only).
     fake.emit("atrium://deep-link", {
       window: "brief",
       project_id: RUNTIME_PROJECT_ID,
     });
     await waitFor(() => {
+      expect(within(rail).getByRole("button", { name: "Brief" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
       expect(screen.getAllByText(/Checkout Revamp/).length).toBeGreaterThan(0);
     });
     const briefModule = document.querySelector('[data-brief-module="brief"]') as HTMLElement;
