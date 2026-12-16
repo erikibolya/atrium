@@ -121,7 +121,10 @@ function makeEvent(overrides: Partial<EventEnvelope> & { seq: number; type: stri
 function setupClient(overrides: {
   transport?: ControlledTransport;
   scheduler?: FakeScheduler;
-  snapshot?: Array<{ snapshot: unknown; asOfSeq: number } | Promise<{ snapshot: unknown; asOfSeq: number }>>;
+  snapshot?: Array<
+    | { snapshot: unknown; asOfSeq: number | null }
+    | Promise<{ snapshot: unknown; asOfSeq: number | null }>
+  >;
   options?: Record<string, unknown>;
 } = {}) {
   const transport = overrides.transport ?? new ControlledTransport();
@@ -198,6 +201,26 @@ describe("RealtimeStreamClient snapshot-first recovery", () => {
     });
     expect(client.getLastEventId()).toBe(10);
     expect(states).toEqual(["connecting", "live"]);
+    expect(client.getState()).toBe("live");
+  });
+
+  it("opens at the server head (no Last-Event-ID) when the snapshot has no cursor and accepts a non-zero first seq", async () => {
+    const { client, transport, resets, events } = setupClient({
+      snapshot: [{ snapshot: { name: "initial" }, asOfSeq: 0 }],
+    });
+    client.start();
+    await flush();
+    expect(transport.opens).toHaveLength(1);
+    expect(transport.opens[0]!.lastEventId).toBeNull();
+    expect(client.getLastEventId()).toBeNull();
+    expect(client.getState()).toBe("live");
+
+    // Global event seq is 7 because earlier project events were deleted/filtered; without a
+    // Last-Event-ID cursor this is the first event from the server head and must not loop.
+    transport.event(makeEvent({ seq: 7, type: "project.created" }));
+    expect(events.map((event) => event.seq)).toEqual([7]);
+    expect(resets).toEqual([]);
+    expect(client.getLastEventId()).toBe(7);
     expect(client.getState()).toBe("live");
   });
 

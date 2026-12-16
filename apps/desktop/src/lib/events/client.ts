@@ -31,7 +31,14 @@ export type ConnectionState =
 
 export interface SnapshotResult<T> {
   snapshot: T;
-  asOfSeq: number;
+  /** Authoritative stream cursor when known; `null`/0 means "start at the server head". */
+  asOfSeq: number | null;
+}
+
+function normalizeCursor(asOfSeq: number | null | undefined): number | null {
+  return typeof asOfSeq === "number" && Number.isFinite(asOfSeq) && asOfSeq > 0
+    ? asOfSeq
+    : null;
 }
 
 export interface SnapshotSource<T> {
@@ -203,8 +210,13 @@ export class RealtimeStreamClient<T> {
     try {
       const result = await this.options.snapshot.fetch();
       if (this.stopped) return;
-      this.options.snapshot.apply(result.snapshot, result.asOfSeq);
-      this.lastSeq = result.asOfSeq;
+      const cursor = normalizeCursor(result.asOfSeq);
+      this.options.snapshot.apply(result.snapshot, cursor ?? 0);
+      // No snapshot cursor (for example account notifications expose no stream seq) must mean
+      // "open at the server's current head" (no Last-Event-ID). Sending Last-Event-ID: 0 instead
+      // replays every historic event; any filtered/deleted sequence gap then causes an endless
+      // recovery loop that flickers Live -> Reconnecting.
+      this.lastSeq = cursor;
       await this.openStream();
     } catch (error) {
       if (this.stopped) return;
@@ -391,9 +403,10 @@ export class RealtimeStreamClient<T> {
     try {
       const result = await this.options.snapshot.fetch();
       if (this.stopped) return;
-      this.options.snapshot.apply(result.snapshot, result.asOfSeq);
-      this.lastSeq = result.asOfSeq;
-      const buffered = this.pendingLive;
+      const cursor = normalizeCursor(result.asOfSeq);
+      this.options.snapshot.apply(result.snapshot, cursor ?? 0);
+      this.lastSeq = cursor;
+      const buffered = cursor === null ? [] : this.pendingLive;
       this.pendingLive = [];
       this.recovering = false;
       this.recoveryInFlight = false;

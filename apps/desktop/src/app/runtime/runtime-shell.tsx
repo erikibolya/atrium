@@ -448,7 +448,7 @@ export function RuntimeShell({
         fetch: async () => {
           try {
             const { snapshot, streamSeq } = await apiClient.listNotificationsSnapshot();
-            return { snapshot: snapshot ?? EMPTY_NOTIFICATIONS_SNAPSHOT, asOfSeq: streamSeq ?? 0 };
+            return { snapshot: snapshot ?? EMPTY_NOTIFICATIONS_SNAPSHOT, asOfSeq: streamSeq };
           } catch (error) {
             notificationsStore.setError(toAtriumApiError(error).code);
             throw error;
@@ -501,7 +501,7 @@ export function RuntimeShell({
             throw new Error("invalid_server_response");
           }
           const asOfSeq =
-            response.stream_seq ?? (typeof data.as_of_seq === "number" ? data.as_of_seq : 0);
+            response.stream_seq ?? (typeof data.as_of_seq === "number" ? data.as_of_seq : null);
           return { snapshot: data, asOfSeq };
         },
         apply: (snapshot) => {
