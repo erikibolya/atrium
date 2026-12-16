@@ -116,6 +116,11 @@ export function TaskDetail({
     queryKey: queryKeys.taskRuns(taskId),
     queryFn: () => api.listTaskRuns(taskId),
   });
+  const artifactsQuery = useQuery({
+    queryKey: ["hub", "task-artifacts", projectId, taskId] as const,
+    queryFn: () => api.listProjectArtifacts(projectId, { task_id: taskId, limit: 100 }),
+  });
+  const taskArtifacts = artifactsQuery.data?.items ?? [];
   const task: TaskView | null = taskQuery.data ?? null;
   const feedback: TaskFeedbackView | null = feedbackQuery.data ?? null;
   const runs: RunView[] = runsQuery.data ?? [];
@@ -659,6 +664,30 @@ export function TaskDetail({
               </p>
             </PanelSection>
           </div>
+
+          <PanelSection title={t("task.section.attachments")}>
+            {artifactsQuery.isPending ? (
+              <p className="text-xs text-muted">{t("common.loading")}</p>
+            ) : taskArtifacts.length === 0 ? (
+              <p className="text-xs text-muted">{t("task.noAttachments")}</p>
+            ) : (
+              <ul className="grid gap-1.5" data-task-attachments="true">
+                {taskArtifacts.map((artifact) => (
+                  <li
+                    key={artifact.id}
+                    data-task-attachment={artifact.id}
+                    className="flex flex-wrap items-center gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-xs"
+                  >
+                    <span className="min-w-0 break-all text-primary">{artifact.filename}</span>
+                    <span className="text-muted">
+                      {artifact.mime} · {i18n.formatNumber(artifact.size_bytes)} B
+                    </span>
+                    {artifact.kind ? <Badge variant="outline">{artifact.kind}</Badge> : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </PanelSection>
 
           <PanelSection title={t("task.section.retry")}>
             <p className="whitespace-pre-wrap break-words text-xs text-primary">

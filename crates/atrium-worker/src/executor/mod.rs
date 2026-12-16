@@ -47,10 +47,13 @@
 mod audit;
 mod git_facts;
 mod merge_run;
+mod orchestrator;
 mod review;
 mod run_task;
 mod session;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,6 +77,55 @@ use crate::runtime::{
     HandlerFuture,
 };
 
+/// Future returned by an attachment fetcher.
+pub type AttachmentFetchFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
+
+/// Fetches one intake attachment blob by artifact id for staging into a run worktree.
+pub trait AttachmentFetcher: Send + Sync {
+    /// Downloads the attachment bytes.
+    fn fetch<'a>(&'a self, artifact_id: atrium_contracts::ids::ArtifactId)
+    -> AttachmentFetchFuture<'a>;
+}
+
+/// Production attachment fetcher backed by the worker protocol HTTP client.
+pub struct HttpAttachmentFetcher {
+    client: crate::client::WorkerClient,
+}
+
+impl std::fmt::Debug for HttpAttachmentFetcher {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HttpAttachmentFetcher")
+    }
+}
+
+impl HttpAttachmentFetcher {
+    /// Builds a fetcher from validated worker configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a client error when the configured server URL/token is invalid.
+    pub fn from_config(config: &crate::config::WorkerConfig) -> Result<Self, crate::client::ClientError> {
+        Ok(Self {
+            client: crate::client::WorkerClient::new(config)?,
+        })
+    }
+}
+
+impl AttachmentFetcher for HttpAttachmentFetcher {
+    fn fetch<'a>(
+        &'a self,
+        artifact_id: atrium_contracts::ids::ArtifactId,
+    ) -> AttachmentFetchFuture<'a> {
+        Box::pin(async move {
+            self.client
+                .download_artifact(artifact_id)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
 /// Factory creating one `OpenCode` runtime per agent/reviewer session.
 ///
 /// The executor builds the effective [`OpenCodeConfig`] (run-scoped timeout, known secrets,
@@ -91,6 +143,7 @@ pub type RuntimeProvider = Arc<
 pub struct AtriumExecutor {
     provider: RuntimeProvider,
     proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
+    attachment_fetcher: Option<Arc<dyn AttachmentFetcher>>,
 }
 
 impl std::fmt::Debug for AtriumExecutor {
@@ -112,6 +165,7 @@ impl AtriumExecutor {
         Self {
             provider,
             proof_uploader: None,
+            attachment_fetcher: None,
         }
     }
 
@@ -123,6 +177,13 @@ impl AtriumExecutor {
         self
     }
 
+    /// Overrides the intake attachment fetcher (production uses HTTP; tests inject a fake).
+    #[must_use]
+    pub fn with_attachment_fetcher(mut self, fetcher: Arc<dyn AttachmentFetcher>) -> Self {
+        self.attachment_fetcher = Some(fetcher);
+        self
+    }
+
     /// Creates the production executor using the P2-05 HTTP+SSE `OpenCodeClient` and P2-04 runner.
     #[must_use]
     pub fn real() -> Self {
@@ -130,6 +191,16 @@ impl AtriumExecutor {
             let client = OpenCodeClient::with_runner(config.clone(), runner.clone())?;
             Ok(Arc::new(client) as Arc<dyn OpenCodeRuntime>)
         }))
+    }
+
+    /// Creates the production executor with the worker's HTTP client for attachment downloads.
+    #[must_use]
+    pub fn real_with_config(config: &crate::config::WorkerConfig) -> Self {
+        let mut executor = Self::real();
+        if let Ok(fetcher) = HttpAttachmentFetcher::from_config(config) {
+            executor.attachment_fetcher = Some(Arc::new(fetcher));
+        }
+        executor
     }
 
     /// Creates an executor that returns the same runtime handle for every session (tests).
@@ -163,6 +234,7 @@ impl AtriumExecutor {
                 run_task::execute(
                     &self.provider,
                     self.proof_uploader.clone(),
+                    self.attachment_fetcher.clone(),
                     &context,
                     payload,
                 )
@@ -486,10 +558,14 @@ impl ExecEvents {
 pub(super) fn session_runtime_config(
     context: &CommandContext,
     timeout: Duration,
+    max_diagnostic_bytes: Option<usize>,
 ) -> OpenCodeConfig {
     let services = context.services.as_ref();
     let mut config = services.opencode_config().clone();
     config.prompt_timeout = timeout;
+    if let Some(limit) = max_diagnostic_bytes {
+        config.max_diagnostic_bytes = limit;
+    }
     if config.process.is_none() {
         let process = OpenCodeProcessConfig {
             program: services
@@ -543,8 +619,9 @@ pub(super) fn create_runtime(
     timeout: Duration,
     redactor: &ExecRedactor,
     stage: &str,
+    max_diagnostic_bytes: Option<usize>,
 ) -> Result<Arc<dyn OpenCodeRuntime>, OpenCodeError> {
-    let config = session_runtime_config(context, timeout);
+    let config = session_runtime_config(context, timeout, max_diagnostic_bytes);
     provider(&config, context.services.runner()).map_err(|error| {
         let message = redactor.text(error.message(), 512);
         match error {

@@ -4193,6 +4193,112 @@
         },
         "type": "object"
       },
+      "OrchestratorDisposition": {
+        "description": "Planner disposition for one goal.",
+        "oneOf": [
+          {
+            "const": "work",
+            "description": "Create the listed child tasks.",
+            "type": "string"
+          },
+          {
+            "const": "already_done",
+            "description": "The goal is already implemented; create no child tasks.",
+            "type": "string"
+          },
+          {
+            "const": "duplicate",
+            "description": "The goal duplicates existing project work; create no child tasks.",
+            "type": "string"
+          },
+          {
+            "const": "blocked",
+            "description": "The goal cannot be planned safely; block the goal for attention.",
+            "type": "string"
+          }
+        ]
+      },
+      "OrchestratorPlanPayload": {
+        "additionalProperties": false,
+        "description": "Strict structured plan returned by an orchestrator run.",
+        "properties": {
+          "disposition": {
+            "$ref": "#/components/schemas/OrchestratorDisposition",
+            "description": "Work split disposition."
+          },
+          "evidence": {
+            "default": "",
+            "description": "Evidence for non-work dispositions (optional for work).",
+            "type": "string"
+          },
+          "schema_version": {
+            "description": "Plan schema version (must be 1).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "summary": {
+            "description": "Short plan summary.",
+            "type": "string"
+          },
+          "tasks": {
+            "default": [],
+            "description": "Planned child tasks.",
+            "items": {
+              "$ref": "#/components/schemas/OrchestratorTaskDraft"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "disposition",
+          "schema_version",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "OrchestratorTaskDraft": {
+        "additionalProperties": false,
+        "description": "One planned child task returned by the orchestrator.",
+        "properties": {
+          "acceptance_criteria": {
+            "description": "Child task acceptance criteria.",
+            "type": "string"
+          },
+          "description": {
+            "description": "Child task description.",
+            "type": "string"
+          },
+          "max_attempts": {
+            "default": 3,
+            "description": "Maximum normal agent attempts for the child task.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "priority": {
+            "default": 0,
+            "description": "Priority (higher values are claimed first).",
+            "format": "int32",
+            "type": "integer"
+          },
+          "role": {
+            "description": "Role key assigned to the child task.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Child task title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "acceptance_criteria",
+          "description",
+          "role",
+          "title"
+        ],
+        "type": "object"
+      },
       "PasswordResetCompleteResponse": {
         "description": "`POST /api/v1/auth/password/reset` response.",
         "properties": {
@@ -6196,6 +6302,47 @@
           }
         ]
       },
+      "RunTaskAttachment": {
+        "additionalProperties": false,
+        "description": "One task attachment artifact staged into the run worktree by the worker.",
+        "properties": {
+          "artifact_id": {
+            "$ref": "#/components/schemas/ArtifactId",
+            "description": "Artifact id downloaded through the worker artifact endpoint."
+          },
+          "filename": {
+            "description": "Safe display filename.",
+            "type": "string"
+          },
+          "mime": {
+            "description": "Lowercase IANA MIME type.",
+            "type": "string"
+          },
+          "relative_path": {
+            "description": "Relative POSIX path inside the prepared worktree.",
+            "type": "string"
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Hash",
+            "description": "Content hash in `sha256:<64 lowercase hex>` form."
+          },
+          "size_bytes": {
+            "description": "Content byte size.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "artifact_id",
+          "filename",
+          "mime",
+          "relative_path",
+          "sha256",
+          "size_bytes"
+        ],
+        "type": "object"
+      },
       "RunTaskFailure": {
         "additionalProperties": false,
         "description": "Typed failure evidence summarized inside a `RunTaskResult`.",
@@ -6328,6 +6475,13 @@
           "agent_prompt": {
             "$ref": "#/components/schemas/PromptPayload",
             "description": "Server-rendered agent prompt (redacted, byte-capped)."
+          },
+          "attachments": {
+            "description": "Intake attachments to stage into the worktree before the agent runs.",
+            "items": {
+              "$ref": "#/components/schemas/RunTaskAttachment"
+            },
+            "type": "array"
           },
           "feedback": {
             "$ref": "#/components/schemas/RunTaskFeedback",
@@ -6516,6 +6670,17 @@
               "string",
               "null"
             ]
+          },
+          "orchestrator_plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OrchestratorPlanPayload"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured orchestrator plan returned for orchestrator goal runs."
           },
           "reviewer": {
             "anyOf": [

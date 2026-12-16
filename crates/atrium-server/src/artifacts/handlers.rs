@@ -78,6 +78,10 @@ pub(crate) fn router() -> Router<AppState> {
             put(set_artifact_retention),
         )
         .route("/api/v1/worker/artifacts", post(upload_worker_artifact))
+        .route(
+            "/api/v1/worker/artifacts/{artifact_id}",
+            get(download_worker_attachment),
+        )
 }
 
 struct ParsedUpload {
@@ -691,6 +695,70 @@ async fn upload_worker_artifact(
         record_upload_rejection(&state, artifact_actor, known_project, &context, error).await;
     }
     result
+}
+
+/// Downloads one intake attachment linked to a task visible to the bound worker token.
+///
+/// Only agent tokens with `worker:execute`/`worker:result` scopes and a project allowlist
+/// covering the artifact project may call this route. Only `intake_attachment` artifacts are
+/// exposed through the worker path.
+async fn download_worker_attachment(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(artifact_id_raw): Path<String>,
+) -> ApiResult<Response> {
+    if principal.kind != PrincipalKind::AgentToken {
+        return Err(ApiError::new(
+            ErrorCode::InsufficientScope,
+            "Worker routes require an agent token.",
+        ));
+    }
+    if !principal_has_any_scope(&principal, &["worker:execute", "worker:result"]) {
+        return Err(ApiError::new(
+            ErrorCode::InsufficientScope,
+            "Token lacks the required scope.",
+        ));
+    }
+    let artifact_id = parse_path_uuid(&artifact_id_raw)?;
+    let Some(record) = load_artifact_record(state.pool(), artifact_id).await? else {
+        return Err(ApiError::not_found());
+    };
+    if record.kind.as_deref() != Some("intake_attachment")
+        || !principal
+            .project_ids
+            .iter()
+            .any(|project_id| project_id.as_uuid() == record.project_id)
+    {
+        return Err(ApiError::not_found());
+    }
+    let now = state.auth().now();
+    if record.is_deleted() || record.is_retention_expired(now) {
+        return Err(ApiError::not_found());
+    }
+    let store = state.artifact_store();
+    store
+        .verify_blob(&record.storage_key, &record.sha256, Some(record.size_bytes))
+        .map_err(|error| storage_error(&error))?;
+    let path = store
+        .open_blob_path(&record.storage_key)
+        .map_err(|error| storage_error(&error))?;
+    let bytes = tokio::fs::read(&path).await.map_err(|error| {
+        tracing::error!(
+            error = %crate::audit::redact_log_message(&error.to_string()),
+            "worker attachment read failed"
+        );
+        ApiError::internal_error()
+    })?;
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }
 
 async fn load_artifact_record(

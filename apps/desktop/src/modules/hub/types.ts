@@ -282,6 +282,36 @@ export interface CreateTaskInput {
   role_key?: string;
 }
 
+export interface IntakeAttachmentInput {
+  filename: string;
+  data_base64: string;
+}
+
+export interface CreateIntakeInput {
+  message: string;
+  acceptance_criteria?: string;
+  role_key?: string;
+  kind?: TaskKind;
+  priority?: number;
+  attachments?: IntakeAttachmentInput[];
+}
+
+export interface GoalIntakeResponse {
+  task: TaskView;
+  artifacts: ArtifactView[];
+}
+
+export interface ProjectArtifactsQuery {
+  task_id?: string;
+  run_id?: string;
+  kind?: string;
+  limit?: number;
+  cursor?: string;
+  include_deleted?: boolean;
+}
+
+export interface ArtifactPage extends CursorPage<ArtifactView> {}
+
 export interface UpdateTaskInput {
   title?: string;
   description?: string | null;
@@ -1439,6 +1469,11 @@ export interface HubApi {
   deleteProject(projectId: string): Promise<DeleteProjectResponse | void>;
   getBoard(projectId: string, query: BoardQueryParams): Promise<BoardSnapshotView>;
   createTask(projectId: string, input: CreateTaskInput): Promise<TaskView>;
+  createIntake(projectId: string, input: CreateIntakeInput): Promise<GoalIntakeResponse>;
+  listProjectArtifacts(
+    projectId: string,
+    query?: ProjectArtifactsQuery,
+  ): Promise<ArtifactPage>;
   getTask(taskId: string): Promise<TaskView>;
   updateTask(taskId: string, input: UpdateTaskInput): Promise<TaskView>;
   updateRetryGuidance(taskId: string, input: UpdateRetryGuidanceInput): Promise<TaskView>;

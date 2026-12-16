@@ -480,6 +480,7 @@ fn project_route_requirement(method: &Method, segments: &[&str]) -> (Capability,
                 (Capability::TaskWrite, "task:write")
             }
         }
+        "intake" => (Capability::TaskWrite, "task:write"),
         "runs" => {
             if read {
                 (Capability::RunRead, "run:read")

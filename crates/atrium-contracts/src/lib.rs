@@ -43,6 +43,7 @@ pub mod metrics;
 pub mod ops;
 pub mod ops_actions;
 pub mod ops_admin;
+pub mod orchestrator;
 pub mod preferences;
 pub mod preview;
 pub mod projects;
@@ -140,9 +141,17 @@ pub use scopes::{
     SCOPE_CATALOG, Scope, ScopeError, WORKER_SCOPE_CATALOG, is_known_scope, is_known_scope_str,
     is_worker_scope,
 };
+pub use orchestrator::{
+    MAX_ORCHESTRATOR_PLAN_INPUT_BYTES, MAX_ORCHESTRATOR_TASKS, ORCHESTRATOR_PLAN_PROMPT_CONTRACT,
+    ORCHESTRATOR_ROLE_KEY, OrchestratorDisposition, OrchestratorPlanPayload,
+    OrchestratorTaskDraft,
+};
 pub use tasks::{
-    CreateTaskRequest, GoalSummaryView, TaskCancelRequest, TaskCancelResponse, TaskListQuery,
-    TaskPage, TaskQueueRequest, TaskQueueResponse, TaskView, UpdateTaskRequest,
+    CreateTaskRequest, GoalIntakeRequest, GoalIntakeResponse, GoalSummaryView,
+    IntakeAttachmentInput, MAX_INTAKE_ATTACHMENTS, MAX_INTAKE_ATTACHMENT_BYTES,
+    MAX_INTAKE_MESSAGE_CHARS, MAX_INTAKE_TOTAL_ATTACHMENT_BYTES, TaskCancelRequest,
+    TaskCancelResponse, TaskListQuery, TaskPage, TaskQueueRequest, TaskQueueResponse, TaskView,
+    UpdateTaskRequest,
 };
 pub use time::{Timestamp, TimestampError};
 pub use tokens::{
@@ -161,8 +170,9 @@ pub use worker::{
     KnowledgeCitation, LeaseExtendRequest, LeaseExtendResponse, MergeRunPayload, MergeRunResult,
     OpencodeCapability, OpencodeCommandPayload, OpencodeInvocation, OpencodeResult,
     ProjectRepoContext, PromptCitationScope, PromptPayload, RegisterRequest, RegisterResponse,
-    ReviewerOutcome, ReviewerTemplate, RunTaskFailure, RunTaskFeedback, RunTaskLimits,
-    RunTaskPayload, RunTaskProject, RunTaskResult, RunTaskTask, SandboxMode, ToolchainInfo,
+    ReviewerOutcome, ReviewerTemplate, RunTaskAttachment, RunTaskFailure, RunTaskFeedback,
+    RunTaskLimits, RunTaskPayload, RunTaskProject, RunTaskResult, RunTaskTask, SandboxMode,
+    ToolchainInfo,
     ToolchainPathClass, VerifyEvidence, WORKER_PROTOCOL_VERSION, WorkerArtifactRef,
     WorkerCapabilities, WorkerCapacity, WorkerDesiredState, WorkerErrorEnvelope,
     WorkerEventBatchRequest, WorkerEventBatchResponse, WorkerLoad, WorkerRestartPolicy,

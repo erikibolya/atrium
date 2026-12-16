@@ -7,6 +7,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::artifacts::ArtifactView;
 use crate::common::CursorPage;
 use crate::domain::{TaskKind, TaskStatus};
 use crate::ids::{AccountId, ProjectId, TaskId};
@@ -19,6 +20,103 @@ use crate::validation::{
 pub const MAX_TASK_TITLE_CHARS: usize = 200;
 /// Maximum task description/acceptance/retry-guidance length.
 pub const MAX_TASK_TEXT_CHARS: usize = 16_000;
+/// Maximum intake message length.
+pub const MAX_INTAKE_MESSAGE_CHARS: usize = 8_000;
+/// Maximum attachments per intake request.
+pub const MAX_INTAKE_ATTACHMENTS: usize = 5;
+/// Maximum decoded bytes per intake attachment.
+pub const MAX_INTAKE_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum decoded bytes across all intake attachments.
+pub const MAX_INTAKE_TOTAL_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// One base64-encoded attachment supplied with goal intake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IntakeAttachmentInput {
+    /// User-visible filename.
+    pub filename: String,
+    /// Base64-encoded file content.
+    pub data_base64: String,
+}
+
+impl Validate for IntakeAttachmentInput {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_required_text(&mut issues, "/filename", &self.filename, 255);
+        push_required_text(&mut issues, "/data_base64", &self.data_base64, 16_000_000);
+        issues
+    }
+}
+
+/// `POST /api/v1/projects/{project_id}/intake` request body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalIntakeRequest {
+    /// Free-form request text (becomes the task/goal description).
+    pub message: String,
+    /// Optional acceptance criteria shown in Advanced mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_criteria: Option<String>,
+    /// Optional role key; empty/omitted means the orchestrator plans and splits the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_key: Option<String>,
+    /// Optional task kind; defaults to `implementation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TaskKind>,
+    /// Optional priority; defaults to 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    /// Optional attachments (at most 5, 5 MiB each, 10 MiB total decoded).
+    #[serde(default)]
+    pub attachments: Vec<IntakeAttachmentInput>,
+}
+
+impl Validate for GoalIntakeRequest {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_required_text(&mut issues, "/message", &self.message, MAX_INTAKE_MESSAGE_CHARS);
+        push_optional_text(
+            &mut issues,
+            "/acceptance_criteria",
+            self.acceptance_criteria.as_deref(),
+            MAX_TASK_TEXT_CHARS,
+        );
+        push_optional_text(&mut issues, "/role_key", self.role_key.as_deref(), 64);
+        if let Some(priority) = self.priority {
+            push_bounds_i64(
+                &mut issues,
+                "/priority",
+                i64::from(priority),
+                -1_000_000,
+                1_000_000,
+            );
+        }
+        if self.attachments.len() > MAX_INTAKE_ATTACHMENTS {
+            issues.push(ValidationIssue::body(
+                "/attachments",
+                "too_long",
+                "At most 5 attachments are allowed.",
+            ));
+        }
+        for (index, attachment) in self.attachments.iter().enumerate() {
+            for mut issue in attachment.validation_issues() {
+                issue.path = format!("/attachments/{index}{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        issues
+    }
+}
+
+/// `POST /api/v1/projects/{project_id}/intake` response body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalIntakeResponse {
+    /// Created (and queued) task or goal.
+    pub task: TaskView,
+    /// Stored attachment artifacts linked to the task.
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactView>,
+}
 
 /// Task read model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

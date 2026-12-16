@@ -112,6 +112,7 @@ fn approve_result(branch: &str, verify_command: &str) -> RunTaskResult {
         summary: Some("Completed task".to_owned()),
         artifacts: Vec::new(),
         audit_report: None,
+        orchestrator_plan: None,
     }
 }
 

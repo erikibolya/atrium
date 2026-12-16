@@ -83,6 +83,7 @@ use crate::renderer::{
 };
 use crate::reviews::{ReviewSubmitRequest, ReviewSubmitResponse};
 use crate::runs::{RunCancelRequest, RunCancelResponse, RunDetailView};
+use crate::orchestrator::{OrchestratorPlanPayload, OrchestratorTaskDraft};
 use crate::tasks::{
     CreateTaskRequest, TaskCancelRequest, TaskCancelResponse, TaskPage, TaskQueueRequest,
     TaskQueueResponse, TaskView, UpdateTaskRequest,
@@ -102,7 +103,8 @@ use crate::worker::{
     MergeRunResult, OpencodeCapability, OpencodeCommandPayload, OpencodeInvocation, OpencodeResult,
     ProjectRepoContext, PromptCitationScope, PromptPayload, RegisterRequest, RegisterResponse,
     ReviewerOutcome, ReviewerTemplate, RunTaskFailure, RunTaskFeedback, RunTaskLimits,
-    RunTaskPayload, RunTaskProject, RunTaskResult, RunTaskTask, ToolchainInfo, VerifyEvidence,
+    RunTaskAttachment, RunTaskPayload, RunTaskProject, RunTaskResult, RunTaskTask, ToolchainInfo,
+    VerifyEvidence,
     WORKER_PROTOCOL_VERSION, WorkerArtifactRef, WorkerCapabilities, WorkerCapacity,
     WorkerEventBatchRequest, WorkerEventBatchResponse, WorkerLoad, WorkerPage, WorkerRunEvent,
     WorkerRunEventType, WorkerUpdateCommandPayload, WorkerUpdateResult, WorkerView, WorktreeSpec,
@@ -499,6 +501,9 @@ fn register_worker_nested(generator: &mut SchemaGenerator) {
     let _ = register_type::<CommandKind>(generator);
     let _ = register_type::<CommandPayload>(generator);
     let _ = register_type::<RunTaskPayload>(generator);
+    let _ = register_type::<RunTaskAttachment>(generator);
+    let _ = register_type::<OrchestratorPlanPayload>(generator);
+    let _ = register_type::<OrchestratorTaskDraft>(generator);
     let _ = register_type::<RunTaskTask>(generator);
     let _ = register_type::<RunTaskProject>(generator);
     let _ = register_type::<ReviewerTemplate>(generator);

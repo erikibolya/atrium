@@ -26,6 +26,7 @@ pub mod error;
 pub mod events_api;
 pub mod feedback;
 pub mod health;
+pub mod intake;
 pub mod knowledge;
 pub mod mcp;
 pub mod metrics;
@@ -34,6 +35,7 @@ pub mod ops_actions;
 pub mod ops_admin;
 pub mod ops_api;
 pub mod ops_ui;
+pub mod orchestrator_completion;
 pub mod preferences;
 pub mod preview;
 pub mod projects;
@@ -105,9 +107,9 @@ impl AppState {
             auth,
             artifacts: Arc::new(artifacts::ArtifactStore::from_env()),
             sse_config: events_api::SseConfig::from_env(),
-            worker_completion_hook: Arc::new(audit_tasks::AuditReportCompletionHook::with_inner(
-                Arc::new(updates::UpdatesCompletionHook::new()),
-            )),
+            worker_completion_hook: Arc::new(
+                orchestrator_completion::OrchestratorCompletionHook::new(),
+            ),
         }
     }
 
@@ -196,6 +198,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(autonomy::router())
         .merge(tokens::router())
         .merge(api::router())
+        .merge(intake::router())
         .merge(events_api::router())
         .merge(worker_api::router())
         .merge(board::router())

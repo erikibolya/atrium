@@ -29,9 +29,9 @@ use crate::worktree::{
 
 use super::session::{SessionFailure, SessionRequest, SessionSuccess, run_prompt_session};
 use super::{
-    ExecEvents, ExecFailure, ExecRedactor, RuntimeProvider, cancelled_result, create_runtime,
-    events_for, failure_result, git_facts, open_code_failure, prepare_run_dir, remove_run_dir,
-    succeeded_result,
+    AttachmentFetcher, ExecEvents, ExecFailure, ExecRedactor, RuntimeProvider, cancelled_result,
+    create_runtime, events_for, failure_result, git_facts, open_code_failure, prepare_run_dir,
+    remove_run_dir, succeeded_result,
 };
 
 const MAX_FINDINGS_DIAGNOSTIC: usize = 200;
@@ -62,6 +62,7 @@ struct RunTaskResultBuilder {
     dirty_tree: bool,
     summary: Option<String>,
     audit_report: Option<atrium_contracts::audit_tasks::AuditReportPayload>,
+    orchestrator_plan: Option<atrium_contracts::orchestrator::OrchestratorPlanPayload>,
     artifacts: Vec<atrium_contracts::worker::WorkerArtifactRef>,
 }
 
@@ -83,6 +84,7 @@ impl RunTaskResultBuilder {
             dirty_tree: self.dirty_tree,
             summary: self.summary.clone(),
             audit_report: self.audit_report.clone(),
+            orchestrator_plan: self.orchestrator_plan.clone(),
             artifacts: self.artifacts.clone(),
         }
     }
@@ -93,6 +95,7 @@ impl RunTaskResultBuilder {
 pub(super) async fn execute(
     provider: &RuntimeProvider,
     proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
+    attachment_fetcher: Option<Arc<dyn AttachmentFetcher>>,
     context: &CommandContext,
     payload: &RunTaskPayload,
 ) -> CommandExecutionResult {
@@ -146,10 +149,12 @@ pub(super) async fn execute(
     acc.base_branch = Some(identity.base_branch.clone());
 
     let is_audit = payload.task.kind == WireTaskKind::Audit;
+    let is_orchestrator = super::orchestrator::is_orchestrator(payload);
+    let is_read_only = super::orchestrator::is_read_only(payload);
 
     // Missing verify configuration blocks immediately without running the agent or consuming an
     // attempt (typed configuration failure; see module docs).
-    if !is_audit
+    if !is_read_only
         && payload
             .project
             .verify_command
@@ -207,6 +212,29 @@ pub(super) async fn execute(
         .await;
     events.progress(0.15, "worktree prepared").await;
 
+    if let Err(failure) = super::orchestrator::stage_attachments(
+        attachment_fetcher.as_ref(),
+        payload,
+        &identity.task_id,
+        &prepared.path,
+        &redactor,
+    )
+    .await
+    {
+        return finish_failure(
+            context,
+            &events,
+            &redactor,
+            &identity,
+            acc,
+            failure,
+            None,
+            Some(&prepared),
+            true,
+        )
+        .await;
+    }
+
     // 2. Agent session with the server-rendered prompt.
     events.phase("agent").await;
     let agent_usage = match run_agent_phase(
@@ -242,7 +270,22 @@ pub(super) async fn execute(
     }
     events.progress(0.45, "agent finished").await;
 
-    // 2b. Read-only audit path: never commit, verify or review.
+    // 2b. Read-only orchestrator planning path (Aria goal split).
+    if is_orchestrator {
+        return finish_orchestrator(
+            context,
+            &events,
+            &redactor,
+            &identity,
+            acc,
+            &prepared,
+            agent_usage,
+            &agent_summary,
+        )
+        .await;
+    }
+
+    // 2c. Read-only audit path: never commit, verify or review.
     if is_audit {
         return finish_audit(
             context,
@@ -1163,7 +1206,16 @@ async fn run_agent_phase(
         }
     };
     let timeout = Duration::from_millis(payload.limits.agent_timeout_ms);
-    let runtime = match create_runtime(provider, context, timeout, redactor, "agent") {
+    let large_transcript = payload.task.kind == WireTaskKind::Audit
+        || super::orchestrator::is_orchestrator(payload);
+    let runtime = match create_runtime(
+        provider,
+        context,
+        timeout,
+        redactor,
+        "agent",
+        large_transcript.then_some(64 * 1024),
+    ) {
         Ok(runtime) => runtime,
         Err(error) => {
             remove_run_dir(&run_dir);
@@ -1175,10 +1227,11 @@ async fn run_agent_phase(
             };
         }
     };
+    let base_prompt = super::orchestrator::build_prompt(payload, &identity.task_id);
     let prompt = if payload.task.kind == WireTaskKind::Audit {
-        super::audit::audit_prompt(&payload.agent_prompt.text)
+        super::audit::audit_prompt(&base_prompt)
     } else {
-        payload.agent_prompt.text.clone()
+        base_prompt
     };
     let request = SessionRequest {
         working_directory: prepared.path.clone(),
@@ -1197,6 +1250,7 @@ async fn run_agent_phase(
     )
     .await;
     remove_run_dir(&run_dir);
+    super::orchestrator::cleanup_staged_attachments(&prepared.path, &identity.task_id);
     if context.cancellation.is_cancelled() {
         return AgentPhase::Cancelled;
     }
@@ -1204,7 +1258,7 @@ async fn run_agent_phase(
         Ok(success) => {
             let usage = contract_usage(&success.stats);
             acc.agent = Some(agent_run_stats(&success, usage, redactor));
-            AgentPhase::Success(usage, redactor.text(&success.summary, 4000))
+            AgentPhase::Success(usage, success.summary)
         }
         Err(failure) => {
             if failure.error.is_cancelled() && context.cancellation.is_cancelled() {
@@ -1364,6 +1418,135 @@ async fn finish_audit(
     .await
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn finish_orchestrator(
+    context: &CommandContext,
+    events: &ExecEvents,
+    redactor: &ExecRedactor,
+    identity: &RunIdentity,
+    mut acc: RunTaskResultBuilder,
+    prepared: &PreparedWorktree,
+    usage: TokenUsage,
+    agent_summary: &str,
+) -> CommandExecutionResult {
+    let status = match context.services.worktree().inspect(&prepared.path) {
+        Ok(status) => status,
+        Err(error) => {
+            let failure = worktree_failure(&error, redactor, "inspect orchestrator worktree");
+            return finish_failure(
+                context,
+                events,
+                redactor,
+                identity,
+                acc,
+                failure,
+                Some(usage),
+                Some(prepared),
+                true,
+            )
+            .await;
+        }
+    };
+    acc.head_commit = Some(status.head_commit.clone());
+    if status.branch.as_deref() != Some(prepared.branch.as_str())
+        || status.head_commit != prepared.head_commit
+        || status.dirty
+    {
+        let mut failure = ExecFailure::new(
+            FailureReason::VerifyDirtyTree,
+            "orchestrator_worktree_modified",
+            false,
+            "Orchestrator run modified the worktree; planning runs are read-only.",
+            redactor,
+        )
+        .with_diagnostic("stage", json!("orchestrator"), redactor);
+        acc.dirty_tree = status.dirty;
+        if let Some(reason) = status.dirty_reason {
+            failure = failure.with_diagnostic(
+                "dirty_reason",
+                json!(redactor.text(&reason, 500)),
+                redactor,
+            );
+        }
+        return finish_failure(
+            context,
+            events,
+            redactor,
+            identity,
+            acc,
+            failure,
+            Some(usage),
+            Some(prepared),
+            true,
+        )
+        .await;
+    }
+    match super::audit::repository_base_unchanged(context, &identity.project_id, prepared) {
+        Ok(true) => {}
+        Ok(false) => {
+            let failure = ExecFailure::new(
+                FailureReason::VerifyDirtyTree,
+                "orchestrator_repository_modified",
+                false,
+                "Orchestrator run modified the base repository branch; planning runs are read-only.",
+                redactor,
+            )
+            .with_diagnostic("stage", json!("orchestrator"), redactor);
+            return finish_failure(
+                context,
+                events,
+                redactor,
+                identity,
+                acc,
+                failure,
+                Some(usage),
+                Some(prepared),
+                true,
+            )
+            .await;
+        }
+        Err(error) => {
+            let failure = worktree_failure(&error, redactor, "inspect orchestrator base repository");
+            return finish_failure(
+                context,
+                events,
+                redactor,
+                identity,
+                acc,
+                failure,
+                Some(usage),
+                Some(prepared),
+                true,
+            )
+            .await;
+        }
+    }
+    let plan = match super::orchestrator::parse_plan(agent_summary, redactor) {
+        Ok(plan) => plan,
+        Err(error) => {
+            let failure = super::orchestrator::plan_failure(&error, redactor);
+            return finish_failure(
+                context,
+                events,
+                redactor,
+                identity,
+                acc,
+                failure,
+                Some(usage),
+                Some(prepared),
+                true,
+            )
+            .await;
+        }
+    };
+    acc.summary = Some(redactor.text(&plan.summary, 4000));
+    acc.orchestrator_plan = Some(plan);
+    finish_success(
+        context, events, redactor, identity, acc, usage, prepared, None,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_reviewer_phase(
     provider: &RuntimeProvider,
@@ -1383,7 +1566,7 @@ async fn run_reviewer_phase(
             duration_ms: 0,
         })?;
     let timeout = Duration::from_millis(payload.limits.reviewer_timeout_ms);
-    let runtime = match create_runtime(provider, context, timeout, redactor, "reviewer") {
+    let runtime = match create_runtime(provider, context, timeout, redactor, "reviewer", None) {
         Ok(runtime) => runtime,
         Err(error) => {
             remove_run_dir(&run_dir);
@@ -1531,6 +1714,7 @@ fn missing_identity_failure(
         dirty_tree: false,
         summary: Some(redactor.text(&failure.message, 4000)),
         audit_report: None,
+        orchestrator_plan: None,
         artifacts: Vec::new(),
     });
     let _ = context;
@@ -2013,7 +2197,7 @@ async fn finish_failure(
             && matches!(
                 &context.command.payload,
                 atrium_contracts::worker::CommandPayload::RunTask(payload)
-                    if payload.task.kind == WireTaskKind::Audit
+                    if super::orchestrator::is_read_only(payload)
             );
         if let Err(error) =
             cleanup_run_worktree(context, events, redactor, identity, delete_branch).await
@@ -2072,12 +2256,12 @@ async fn finish_success(
     if context.cancellation.is_cancelled() {
         return cancelled_result(context);
     }
-    let is_audit = matches!(
+    let is_read_only = matches!(
         &context.command.payload,
         atrium_contracts::worker::CommandPayload::RunTask(payload)
-            if payload.task.kind == WireTaskKind::Audit
+            if super::orchestrator::is_read_only(payload)
     );
-    if !is_audit
+    if !is_read_only
         && let Err(failure) = upload_run_proof(
             context,
             events,
@@ -2109,7 +2293,7 @@ async fn finish_success(
         && matches!(
             &context.command.payload,
             atrium_contracts::worker::CommandPayload::RunTask(payload)
-                if payload.task.kind == WireTaskKind::Audit
+                if super::orchestrator::is_read_only(payload)
         );
     if let Err(error) =
         cleanup_run_worktree(context, events, redactor, identity, delete_branch).await

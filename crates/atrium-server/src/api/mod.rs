@@ -12,7 +12,7 @@ pub(crate) mod http;
 mod loops;
 pub mod recovery;
 mod runs;
-mod tasks;
+pub(crate) mod tasks;
 
 use axum::Router;
 

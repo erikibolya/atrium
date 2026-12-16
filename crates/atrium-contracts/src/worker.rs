@@ -1363,6 +1363,44 @@ impl Validate for RunTaskLimits {
     }
 }
 
+/// One task attachment artifact staged into the run worktree by the worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunTaskAttachment {
+    /// Artifact id downloaded through the worker artifact endpoint.
+    pub artifact_id: crate::ids::ArtifactId,
+    /// Safe display filename.
+    pub filename: String,
+    /// Lowercase IANA MIME type.
+    pub mime: String,
+    /// Content byte size.
+    pub size_bytes: u64,
+    /// Content hash in `sha256:<64 lowercase hex>` form.
+    pub sha256: crate::ids::Sha256Hash,
+    /// Relative POSIX path inside the prepared worktree.
+    pub relative_path: String,
+}
+
+impl Validate for RunTaskAttachment {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_required_text(&mut issues, "/filename", &self.filename, 255);
+        push_required_text(&mut issues, "/relative_path", &self.relative_path, 512);
+        if self.relative_path.starts_with('/')
+            || self.relative_path.split('/').any(|segment| {
+                segment.is_empty() || segment == "." || segment == ".." || segment.contains('\\')
+            })
+        {
+            issues.push(ValidationIssue::body(
+                "/relative_path",
+                "invalid_format",
+                "Attachment path must be a safe relative POSIX path.",
+            ));
+        }
+        issues
+    }
+}
+
 /// Payload for `kind = run_task`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1381,6 +1419,9 @@ pub struct RunTaskPayload {
     pub feedback: RunTaskFeedback,
     /// Caps and wall timeouts for agent/verify/reviewer phases.
     pub limits: RunTaskLimits,
+    /// Intake attachments to stage into the worktree before the agent runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<RunTaskAttachment>,
 }
 
 impl Validate for RunTaskPayload {
@@ -1413,6 +1454,12 @@ impl Validate for RunTaskPayload {
         for mut issue in self.limits.validation_issues() {
             issue.path = format!("/limits{}", issue.path);
             issues.push(issue);
+        }
+        for (index, attachment) in self.attachments.iter().enumerate() {
+            for mut issue in attachment.validation_issues() {
+                issue.path = format!("/attachments/{index}{}", issue.path);
+                issues.push(issue);
+            }
         }
         issues
     }
@@ -2088,6 +2135,9 @@ pub struct RunTaskResult {
     /// Structured read-only audit report returned for `TaskKind::Audit` runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_report: Option<crate::audit_tasks::AuditReportPayload>,
+    /// Structured orchestrator plan returned for orchestrator goal runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_plan: Option<crate::orchestrator::OrchestratorPlanPayload>,
     /// Artifact references declared by the run.
     #[serde(default)]
     pub artifacts: Vec<WorkerArtifactRef>,
@@ -2181,6 +2231,12 @@ impl Validate for RunTaskResult {
         if let Some(audit_report) = &self.audit_report {
             for mut issue in audit_report.validation_issues() {
                 issue.path = format!("/audit_report{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        if let Some(orchestrator_plan) = &self.orchestrator_plan {
+            for mut issue in orchestrator_plan.validation_issues() {
+                issue.path = format!("/orchestrator_plan{}", issue.path);
                 issues.push(issue);
             }
         }

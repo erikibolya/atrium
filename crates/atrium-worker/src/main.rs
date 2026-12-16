@@ -89,7 +89,7 @@ async fn main() -> ExitCode {
     }
 
     let executor_impl = match config.runtime() {
-        atrium_worker::config::WorkerRuntimeKind::Opencode => AtriumExecutor::real(),
+        atrium_worker::config::WorkerRuntimeKind::Opencode => AtriumExecutor::real_with_config(&config),
         atrium_worker::config::WorkerRuntimeKind::Fake => {
             eprintln!(
                 "atrium-worker: deterministic fake runtime enabled; this is not real OpenCode"

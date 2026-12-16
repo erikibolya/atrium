@@ -768,6 +768,7 @@ async fn worker_desired_state_drain_and_claim_block_with_active_command_completi
         summary: Some("Completed task".to_owned()),
         audit_report: None,
         artifacts: Vec::new(),
+        orchestrator_plan: None,
     };
     queue
         .complete_command(

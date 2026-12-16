@@ -453,6 +453,7 @@ fn audit_event_payloads_and_worker_result_roundtrip_with_optional_report() {
         dirty_tree: false,
         summary: Some("Audit clean".to_owned()),
         audit_report: Some(sample_report()),
+        orchestrator_plan: None,
         artifacts: Vec::new(),
     };
     assert!(result.validate().is_ok());

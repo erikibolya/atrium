@@ -45,6 +45,7 @@ pub const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+const MAX_ATTACHMENT_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Typed worker protocol client errors. Messages never contain tokens or raw request headers.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -494,11 +495,41 @@ impl WorkerClient {
         post_json(self, "update_job_state", &path, report).await
     }
 
+    /// Downloads one intake attachment through the worker artifact endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns typed [`ClientError`] for transport, auth, API or size failures.
+    pub async fn download_artifact(
+        &self,
+        artifact_id: atrium_contracts::ids::ArtifactId,
+    ) -> Result<Vec<u8>, ClientError> {
+        let path = format!("/api/v1/worker/artifacts/{}", artifact_id.as_uuid());
+        let response = self
+            .send_raw_with_limit("GET", &path, None, MAX_ATTACHMENT_RESPONSE_BYTES)
+            .await?;
+        if (200..300).contains(&response.status) {
+            return Ok(response.body);
+        }
+        Err(map_api_error(&response, "artifact_download"))
+    }
+
     async fn send_raw(
         &self,
         method: &str,
         path: &str,
         body: Option<&[u8]>,
+    ) -> Result<RawResponse, ClientError> {
+        self.send_raw_with_limit(method, path, body, self.max_response_bytes)
+            .await
+    }
+
+    async fn send_raw_with_limit(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        max_response_bytes: usize,
     ) -> Result<RawResponse, ClientError> {
         let target = self.endpoint.target(path);
         if target.contains('\r') || target.contains('\n') || target.contains('\0') {
@@ -571,7 +602,7 @@ impl WorkerClient {
                 operation: "write",
                 message: "failed to flush request".to_owned(),
             })?;
-            self.read_response(stream).await
+            self.read_response(stream, max_response_bytes).await
         };
         tokio::time::timeout(self.request_timeout, exchange)
             .await
@@ -582,7 +613,11 @@ impl WorkerClient {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn read_response(&self, stream: BoxedIo) -> Result<RawResponse, ClientError> {
+    async fn read_response(
+        &self,
+        stream: BoxedIo,
+        max_response_bytes: usize,
+    ) -> Result<RawResponse, ClientError> {
         let mut reader = BufReader::new(stream);
         let mut header_bytes = 0usize;
         let (status, headers) = loop {
@@ -649,7 +684,7 @@ impl WorkerClient {
                 .split(',')
                 .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
         }) {
-            self.read_chunked_body(&mut reader).await?
+            self.read_chunked_body(&mut reader, max_response_bytes).await?
         } else if let Some(length) = headers.get("content-length") {
             let length = length
                 .trim()
@@ -659,7 +694,7 @@ impl WorkerClient {
                     message: "invalid Content-Length header".to_owned(),
                 })?;
             let length = usize::try_from(length).unwrap_or(usize::MAX);
-            if length > self.max_response_bytes {
+            if length > max_response_bytes {
                 return Err(ClientError::Transport {
                     operation: "read",
                     message: "response body exceeded cap".to_owned(),
@@ -687,7 +722,7 @@ impl WorkerClient {
                 if read == 0 {
                     break;
                 }
-                if body.len().saturating_add(read) > self.max_response_bytes {
+                if body.len().saturating_add(read) > max_response_bytes {
                     return Err(ClientError::Transport {
                         operation: "read",
                         message: "response body exceeded cap".to_owned(),
@@ -707,6 +742,7 @@ impl WorkerClient {
     async fn read_chunked_body(
         &self,
         reader: &mut BufReader<BoxedIo>,
+        max_response_bytes: usize,
     ) -> Result<Vec<u8>, ClientError> {
         let mut body = Vec::new();
         loop {
@@ -737,7 +773,7 @@ impl WorkerClient {
                 break;
             }
             let size = usize::try_from(size).unwrap_or(usize::MAX);
-            if body.len().saturating_add(size) > self.max_response_bytes {
+            if body.len().saturating_add(size) > max_response_bytes {
                 return Err(ClientError::Transport {
                     operation: "read",
                     message: "response body exceeded cap".to_owned(),

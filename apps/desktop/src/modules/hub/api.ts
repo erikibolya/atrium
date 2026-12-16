@@ -26,6 +26,10 @@ import {
   type CreateAutonomyScheduleInput,
   type CreateBoostInput,
   type CreateCommentInput,
+  type CreateIntakeInput,
+  type GoalIntakeResponse,
+  type ProjectArtifactsQuery,
+  type ArtifactPage,
   type CreateRemediationTasksInput,
   type CreateRemediationTasksResponse,
   type CreateRoleInput,
@@ -268,6 +272,36 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "POST",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/tasks`,
         body: input,
+      });
+      return data;
+    },
+
+    async createIntake(projectId, input: CreateIntakeInput): Promise<GoalIntakeResponse> {
+      const { data } = await send<GoalIntakeResponse>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/intake`,
+        body: input,
+      });
+      return data;
+    },
+
+    async listProjectArtifacts(
+      projectId,
+      query?: ProjectArtifactsQuery,
+    ): Promise<ArtifactPage> {
+      const { data } = await send<ArtifactPage>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/artifacts`,
+        query: query
+          ? {
+              task_id: query.task_id,
+              run_id: query.run_id,
+              kind: query.kind,
+              limit: query.limit,
+              cursor: query.cursor,
+              include_deleted: query.include_deleted,
+            }
+          : undefined,
       });
       return data;
     },

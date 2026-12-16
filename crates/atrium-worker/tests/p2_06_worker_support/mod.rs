@@ -474,6 +474,7 @@ pub fn run_task_payload_with(
             max_reviewer_evidence_bytes: 8 * 1024,
             ..RunTaskLimits::default()
         },
+        attachments: Vec::new(),
     }
 }
 

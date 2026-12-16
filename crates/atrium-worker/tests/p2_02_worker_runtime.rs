@@ -126,6 +126,7 @@ fn sample_envelope(command_id: CommandId, lease_id: LeaseId, lease_ms: i64) -> C
                 needs_attention_reason: None,
             },
             limits: RunTaskLimits::default(),
+            attachments: Vec::new(),
         }),
     }
 }
@@ -181,6 +182,7 @@ fn success_result() -> CommandExecutionResult {
             summary: Some("Test task completed".to_owned()),
             artifacts: Vec::new(),
             audit_report: None,
+            orchestrator_plan: None,
         }));
     execution.usage = Some(TokenUsage {
         input_tokens: 3,

@@ -1248,16 +1248,17 @@ describe("P9 autonomy and audits tabs", () => {
     // Create audit task via the shared New task dialog locked to audit.
     await user.click(within(panel).getByRole("button", { name: "New audit task" }));
     const taskDialog = await screen.findByRole("dialog", { name: "New task" });
+    await user.type(within(taskDialog).getByLabelText("Message"), "Audit repository secrets");
+    await user.click(within(taskDialog).getByRole("button", { name: "Advanced" }));
     const kindSelect = within(taskDialog).getByLabelText("Kind") as HTMLSelectElement;
     expect(kindSelect.value).toBe("audit");
     expect(kindSelect).toBeDisabled();
-    await user.type(within(taskDialog).getByLabelText("Title"), "Audit repository secrets");
     await user.click(within(taskDialog).getByRole("button", { name: "Create task" }));
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "New task" })).not.toBeInTheDocument(),
     );
-    expect(api.calls.find((call) => call.method === "createTask")?.args[1]).toMatchObject({
-      title: "Audit repository secrets",
+    expect(api.calls.find((call) => call.method === "createIntake")?.args[1]).toMatchObject({
+      message: "Audit repository secrets",
       kind: "audit",
     });
     expect(api.state.board.items.some((item) => item.kind === "audit")).toBe(true);

@@ -6,6 +6,7 @@ import {
   type AccountPreferencesView,
   type AgentRosterView,
   type ArtifactMetadataView,
+  type ArtifactView,
   type ArtifactPreviewDescriptorView,
   type AuditReportView,
   type AutonomyDecisionView,
@@ -841,6 +842,7 @@ export interface FakeState {
   autonomyDecisions: AutonomyDecisionView[];
   auditReports: AuditReportView[];
   memberships: MembershipView[];
+  artifacts: ArtifactView[];
 }
 
 export interface FakeHubApi extends HubApi {
@@ -886,6 +888,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     autonomyProposals: options.state?.autonomyProposals ?? [makeAutonomyProposal()],
     autonomyDecisions: options.state?.autonomyDecisions ?? [makeAutonomyDecision()],
     auditReports: options.state?.auditReports ?? [makeAuditReport()],
+    artifacts: options.state?.artifacts ?? [],
     memberships:
       options.state?.memberships ??
       [
@@ -1110,6 +1113,106 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         ],
       };
       return clone(created);
+    },
+    async createIntake(projectId, input) {
+      calls.push({ method: "createIntake", args: [projectId, clone(input)] });
+      if (typeof api.failNext.createIntake !== "undefined") {
+        const error = api.failNext.createIntake;
+        delete api.failNext.createIntake;
+        throw error;
+      }
+      const firstLine =
+        input.message
+          .split(String.fromCharCode(10))
+          .map((line) => line.trim())
+          .find((line) => line.length > 0) ?? "New request";
+      const title = firstLine.length > 160 ? `${firstLine.slice(0, 157)}…` : firstLine;
+      const kind = input.kind ?? "implementation";
+      const roleKey =
+        input.role_key?.trim() ||
+        (kind === "implementation" ? "orchestrator" : undefined);
+      const index = calls.length;
+      const created = makeTask({
+        id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e${String(index).padStart(2, "0")}`,
+        project_id: projectId,
+        title,
+        description: input.message.trim(),
+        kind,
+        status: "ready",
+        priority: input.priority ?? 0,
+        role_key: roleKey,
+        acceptance_criteria:
+          input.acceptance_criteria ??
+          (roleKey === "orchestrator"
+            ? "Aria's child tasks together satisfy the original request and every requirement in it."
+            : undefined),
+        retry_guidance: undefined,
+        parent_id: undefined,
+        branch_name: undefined,
+        attempts_used: 0,
+        max_attempts: 3,
+        infrastructure_attempts: 0,
+        same_signature_streak: 0,
+        revision: 1,
+        created_at: "2026-12-15T13:10:00.000Z",
+        updated_at: "2026-12-15T13:10:00.000Z",
+      });
+      const createdArtifacts: ArtifactView[] = (input.attachments ?? []).map((attachment, artifactIndex) => {
+        const rawBytes = Math.floor((attachment.data_base64.length * 3) / 4);
+        return {
+          id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9a${String(artifactIndex).padStart(2, "0")}`,
+          project_id: projectId,
+          task_id: created.id,
+          filename: attachment.filename,
+          mime: attachment.filename.toLowerCase().endsWith(".pdf") ? "application/pdf" : "image/png",
+          size_bytes: Math.max(1, rawBytes),
+          sha256: "0".repeat(64),
+          kind: "intake_attachment",
+          created_at: "2026-12-15T13:10:00.000Z",
+        };
+      });
+      state.artifacts = [...createdArtifacts, ...state.artifacts];
+      state.board = {
+        ...state.board,
+        revision: state.board.revision + 1,
+        items: [
+          {
+            id: created.id,
+            title: created.title,
+            description: created.description,
+            kind: created.kind,
+            priority: created.priority,
+            status: created.status,
+            tab: "queued",
+            needs_attention: false,
+            is_goal: false,
+            child_count: 0,
+            open_child_count: 0,
+            closed_child_count: 0,
+            active_child_count: 0,
+            attention_child_count: 0,
+            expanded: false,
+            children: [],
+            revision: created.revision,
+            created_at: created.created_at,
+            updated_at: created.updated_at,
+          },
+          ...state.board.items,
+        ],
+      };
+      return { task: clone(created), artifacts: clone(createdArtifacts) };
+    },
+    async listProjectArtifacts(projectId, query) {
+      calls.push({ method: "listProjectArtifacts", args: [projectId, clone(query ?? {})] });
+      const items = state.artifacts.filter((artifact) => {
+        if (artifact.project_id !== projectId) return false;
+        if (query?.task_id && artifact.task_id !== query.task_id) return false;
+        if (query?.run_id && artifact.run_id !== query.run_id) return false;
+        if (query?.kind && artifact.kind !== query.kind) return false;
+        return true;
+      });
+      const limit = query?.limit ?? 50;
+      return { items: clone(items.slice(0, limit)), has_more: items.length > limit };
     },
     async getTask(taskId) {
       calls.push({ method: "getTask", args: [taskId] });

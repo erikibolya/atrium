@@ -153,6 +153,7 @@ fn audit_result_with_report(
         summary: Some("Audit run finished.".to_owned()),
         audit_report: report,
         artifacts,
+        orchestrator_plan: None,
     }
 }
 

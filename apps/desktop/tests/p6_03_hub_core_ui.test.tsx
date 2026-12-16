@@ -135,8 +135,12 @@ describe("Hub task authoring and editing", () => {
 
     await user.click(screen.getByRole("button", { name: "New task" }));
     const dialog = await screen.findByRole("dialog", { name: "New task" });
-    await user.type(within(dialog).getByLabelText("Title"), "Ship audit report");
-    await user.type(within(dialog).getByLabelText("Description (optional)"), "Write the audit summary.");
+    expect(within(dialog).queryByLabelText("Title")).not.toBeInTheDocument();
+    await user.type(
+      within(dialog).getByLabelText("Message"),
+      "Ship audit report\nWrite the audit summary.",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Advanced" }));
     await user.type(
       within(dialog).getByLabelText("Acceptance criteria (optional)"),
       "Report lists all findings.",
@@ -145,25 +149,91 @@ describe("Hub task authoring and editing", () => {
     const priority = within(dialog).getByLabelText("Priority");
     await user.clear(priority);
     await user.type(priority, "7");
-    await user.type(within(dialog).getByLabelText("Role"), "reviewer");
+    await user.selectOptions(within(dialog).getByLabelText("Role"), "programmer");
     await user.click(within(dialog).getByRole("button", { name: "Create task" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New task" })).not.toBeInTheDocument());
     expect(await screen.findByText("Task created")).toBeInTheDocument();
-    const createCall = api.calls.find((call) => call.method === "createTask");
+    const createCall = api.calls.find((call) => call.method === "createIntake");
     expect(createCall?.args[0]).toBe(PROJECT_ID);
     expect(createCall?.args[1]).toMatchObject({
-      title: "Ship audit report",
-      description: "Write the audit summary.",
+      message: "Ship audit report\nWrite the audit summary.",
       acceptance_criteria: "Report lists all findings.",
       kind: "audit",
       priority: 7,
-      role_key: "reviewer",
+      role_key: "programmer",
     });
+    expect((createCall?.args[1] as Record<string, unknown>).title).toBeUndefined();
     await waitFor(() =>
       expect(screen.getByText("Ship audit report")).toBeInTheDocument(),
     );
     expect(api.calls.filter((call) => call.method === "getBoard").length).toBeGreaterThanOrEqual(2);
+  }, 20000);
+
+  it("defaults to Talk to Aria with attachments and no Title field", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi();
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+
+    await user.click(screen.getByRole("button", { name: "New task" }));
+    const dialog = await screen.findByRole("dialog", { name: "New task" });
+    expect(within(dialog).queryByLabelText("Title")).not.toBeInTheDocument();
+    await user.type(
+      within(dialog).getByLabelText("Message"),
+      "Export receipts for last month",
+    );
+    const file = new File(["receipt-image"], "receipt.png", { type: "image/png" });
+    await user.upload(within(dialog).getByLabelText("Attach files"), file);
+    await waitFor(() =>
+      expect(within(dialog).getByTestId("hub-new-task-attachment")).toHaveTextContent(
+        "receipt.png",
+      ),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Send to Aria" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "New task" })).not.toBeInTheDocument(),
+    );
+    const createCall = api.calls.find((call) => call.method === "createIntake");
+    expect(createCall?.args[0]).toBe(PROJECT_ID);
+    const intake = createCall?.args[1] as Record<string, unknown>;
+    expect(intake).toMatchObject({
+      message: "Export receipts for last month",
+      attachments: [{ filename: "receipt.png" }],
+    });
+    expect(intake.title).toBeUndefined();
+    expect(intake.role_key).toBeUndefined();
+    expect(intake.kind).toBeUndefined();
+    expect(await screen.findByText("Export receipts for last month")).toBeInTheDocument();
+    expect(api.state.artifacts[0]).toMatchObject({
+      filename: "receipt.png",
+      kind: "intake_attachment",
+    });
+  }, 20000);
+
+  it("shows task attachments in task detail", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi();
+    api.state.artifacts = [
+      {
+        id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9a01",
+        project_id: PROJECT_ID,
+        task_id: TASK_ID,
+        filename: "receipt.png",
+        mime: "image/png",
+        size_bytes: 2048,
+        sha256: "0".repeat(64),
+        kind: "intake_attachment",
+        created_at: "2026-12-15T11:00:00.000Z",
+      },
+    ];
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
+    const detail = await screen.findByRole("region", { name: "Overview" });
+    const section = await within(detail).findByRole("heading", { name: "Attachments" });
+    expect(section.parentElement).toHaveTextContent("receipt.png");
+    expect(api.calls.some((call) => call.method === "listProjectArtifacts")).toBe(true);
   }, 20000);
 
   it("edits task fields, retry guidance and deletes the task after confirmation", async () => {

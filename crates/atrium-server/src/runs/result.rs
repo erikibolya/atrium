@@ -74,6 +74,7 @@ fn is_empty_run_task_result(result: &RunTaskResult) -> bool {
         && result.failure.is_none()
         && !result.dirty_tree
         && result.summary.is_none()
+        && result.orchestrator_plan.is_none()
         && result.artifacts.is_empty()
 }
 

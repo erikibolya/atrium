@@ -11,16 +11,17 @@ use atrium_contracts::domain::{
     FailureReason as WireFailureReason, MergePolicy as WireMergePolicy, TaskKind as WireTaskKind,
 };
 use atrium_contracts::ids::{CommandId, LeaseId, ProjectId, RunId, Sha256Hash, TaskId};
+use atrium_contracts::orchestrator::ORCHESTRATOR_ROLE_KEY;
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{
     CommandEnvelope, CommandPayload, KnowledgeCitation, MergeRunPayload, ProjectRepoContext,
-    PromptCitationScope, PromptPayload, ReviewerTemplate, RunTaskFeedback, RunTaskLimits,
-    RunTaskPayload, RunTaskProject, RunTaskTask, WORKER_PROTOCOL_VERSION, WorktreeSpec,
-    is_protected_branch,
+    PromptCitationScope, PromptPayload, ReviewerTemplate, RunTaskAttachment, RunTaskFeedback,
+    RunTaskLimits, RunTaskPayload, RunTaskProject, RunTaskTask, WORKER_PROTOCOL_VERSION,
+    WorktreeSpec, is_protected_branch,
 };
 use atrium_core::prompt::{
-    AgentPromptInput, PromptCaps, RenderedPrompt, ReviewerPromptInput, render_agent_prompt,
-    render_reviewer_prompt,
+    AgentPromptInput, EvidenceItem, EvidenceKind, PromptCaps, RenderedPrompt,
+    ReviewerPromptInput, render_agent_prompt, render_reviewer_prompt,
 };
 use atrium_core::redaction::RedactionConfig;
 use serde_json::{Value, json};
@@ -135,6 +136,156 @@ fn wire_task_kind(kind: atrium_core::TaskKind) -> WireTaskKind {
     WireTaskKind::from(kind)
 }
 
+fn safe_attachment_segment(filename: &str) -> String {
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim()
+        .trim_matches('.');
+    let cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').trim_matches('_');
+    if cleaned.is_empty() {
+        "attachment".to_owned()
+    } else if cleaned.chars().count() > 80 {
+        cleaned.chars().take(80).collect()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+async fn load_task_attachments(
+    state: &AppState,
+    project_id: Uuid,
+    task_id: Uuid,
+) -> ApiResult<Vec<RunTaskAttachment>> {
+    let rows = sqlx::query(
+        "SELECT id, filename, mime, size_bytes, sha256 FROM artifacts \
+         WHERE project_id = $1 AND task_id = $2 AND kind = 'intake_attachment' \
+           AND deleted_at IS NULL AND purged_at IS NULL \
+         ORDER BY created_at ASC, id ASC LIMIT 20",
+    )
+    .bind(project_id)
+    .bind(task_id)
+    .fetch_all(state.pool())
+    .await
+    .map_err(|error| internal_error("worker attachment lookup failed", &error))?;
+    let mut attachments = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let id: Uuid = row
+            .try_get("id")
+            .map_err(|_| ApiError::internal_error())?;
+        let filename: String = row
+            .try_get("filename")
+            .map_err(|_| ApiError::internal_error())?;
+        let mime: String = row
+            .try_get("mime")
+            .map_err(|_| ApiError::internal_error())?;
+        let size_raw: i64 = row
+            .try_get("size_bytes")
+            .map_err(|_| ApiError::internal_error())?;
+        let size_bytes = u64::try_from(size_raw).map_err(|_| ApiError::internal_error())?;
+        let sha256_raw: String = row
+            .try_get("sha256")
+            .map_err(|_| ApiError::internal_error())?;
+        let sha256 = Sha256Hash::parse(&sha256_raw).map_err(|_| ApiError::internal_error())?;
+        let relative_path = format!(
+            ".atrium/intake/{task_id}/{}-{}",
+            index + 1,
+            safe_attachment_segment(&filename)
+        );
+        attachments.push(RunTaskAttachment {
+            artifact_id: atrium_contracts::ids::ArtifactId::from_uuid(id),
+            filename,
+            mime,
+            size_bytes,
+            sha256,
+            relative_path,
+        });
+    }
+    Ok(attachments)
+}
+
+async fn orchestrator_evidence(
+    state: &AppState,
+    project_id: Uuid,
+    task_id: Uuid,
+) -> ApiResult<Vec<EvidenceItem>> {
+    let roles = sqlx::query(
+        "SELECT key, name, description FROM roles \
+         WHERE project_id = $1 AND status = 'active' ORDER BY key ASC",
+    )
+    .bind(project_id)
+    .fetch_all(state.pool())
+    .await
+    .map_err(|error| internal_error("worker role lookup failed", &error))?;
+    let mut role_lines = String::new();
+    for row in &roles {
+        let key: String = row
+            .try_get("key")
+            .map_err(|_| ApiError::internal_error())?;
+        if key == ORCHESTRATOR_ROLE_KEY || key == "reviewer" {
+            continue;
+        }
+        let name: String = row
+            .try_get("name")
+            .map_err(|_| ApiError::internal_error())?;
+        let description: String = row
+            .try_get::<Option<String>, _>("description")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        role_lines.push_str(&format!("- {} ({}): {}\n", key, name, description.trim()));
+    }
+    if role_lines.is_empty() {
+        role_lines.push_str("- programmer (Programmer): Implements tasks in a task worktree.\n");
+    }
+    let tasks = sqlx::query(
+        "SELECT title FROM tasks WHERE project_id = $1 AND deleted_at IS NULL AND id <> $2 \
+         ORDER BY created_at DESC LIMIT 30",
+    )
+    .bind(project_id)
+    .bind(task_id)
+    .fetch_all(state.pool())
+    .await
+    .map_err(|error| internal_error("worker task title lookup failed", &error))?;
+    let mut existing = String::new();
+    for row in &tasks {
+        let title: String = row
+            .try_get("title")
+            .map_err(|_| ApiError::internal_error())?;
+        existing.push_str(&format!("- {title}\n"));
+    }
+    if existing.is_empty() {
+        existing.push_str("- No other tasks exist in this project.\n");
+    }
+    Ok(vec![
+        EvidenceItem {
+            id: "orchestrator-roles".to_owned(),
+            kind: EvidenceKind::Note,
+            title: "Available roles".to_owned(),
+            content: role_lines,
+            path: None,
+        },
+        EvidenceItem {
+            id: "orchestrator-existing-tasks".to_owned(),
+            kind: EvidenceKind::Note,
+            title: "Existing project tasks (avoid duplicates)".to_owned(),
+            content: existing,
+            path: None,
+        },
+    ])
+}
+
 fn reviewer_template(rendered: &RenderedPrompt) -> ApiResult<ReviewerTemplate> {
     let citations = rendered
         .citations
@@ -192,6 +343,12 @@ async fn build_run_task_payload(
     let caps = PromptCaps::default();
     let visual_context =
         crate::visual_proof::load_prompt_visual_context(state, task.id, &caps).await?;
+    let attachments = load_task_attachments(state, task.project_id, task.id).await?;
+    let evidence = if task.role_key.as_deref() == Some(ORCHESTRATOR_ROLE_KEY) {
+        orchestrator_evidence(state, task.project_id, task.id).await?
+    } else {
+        Vec::new()
+    };
 
     let agent_input = AgentPromptInput {
         project_name: project.name.clone(),
@@ -208,7 +365,7 @@ async fn build_run_task_payload(
         previous_feedback: previous_feedback.clone(),
         failure_reason: previous_failure.map(Into::into),
         knowledge: Vec::new(),
-        evidence: Vec::new(),
+        evidence,
         visual_context: visual_context.clone(),
     };
     let rendered_agent = render_agent_prompt(&agent_input, &caps);
@@ -285,6 +442,7 @@ async fn build_run_task_payload(
             needs_attention_reason,
         },
         limits: RunTaskLimits::default(),
+        attachments,
     };
     // Keep the timestamp parameter in the signature for future server-side timing fields.
     let _ = now;
