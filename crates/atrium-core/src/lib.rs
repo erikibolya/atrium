@@ -36,6 +36,7 @@ pub mod prompt;
 pub mod redaction;
 pub mod renderer;
 mod review;
+pub mod roles;
 pub mod split;
 mod state;
 pub mod visual;
@@ -58,5 +59,10 @@ pub use review::{
     ReviewEvidence, ReviewFeedbackAction, ReviewFeedbackHistory, ReviewFeedbackInput,
     ReviewFeedbackLimits, ReviewFeedbackPolicy, ReviewFeedbackReason, ReviewFeedbackSignature,
     ReviewFinding, ReviewFindingSeverity, ReviewResolution, ReviewVerdict,
+};
+pub use roles::{
+    CANONICAL_ROLE_KEYS, CANONICAL_ROLES, DEFAULT_ROSTER, DEFAULT_ROSTER_TEMPLATE_VERSION,
+    DefaultRosterAgent, RoleDefinition, default_roster_for_role, is_canonical_role_key,
+    role_definition, role_prompt_template,
 };
 pub use state::{RunStateMachine, RunTransitionError, TaskStateMachine, TaskTransitionError};

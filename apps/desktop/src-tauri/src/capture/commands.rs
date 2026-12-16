@@ -14,8 +14,8 @@ use super::drafts::DraftSummaryView;
 use super::error::CaptureResult;
 use super::hotkey::HotkeyStatus;
 use super::media::{
-    CaptureCapabilities, CaptureSnapshotView, CaptureSourceInfo, SnapshotRequest,
-    VideoStartRequest, VideoStatusView,
+    CaptureCapabilities, CaptureSnapshotView, CaptureSourceInfo, CaptureThumbnailView,
+    SnapshotRequest, ThumbnailRequest, VideoStartRequest, VideoStatusView,
 };
 use super::upload::{self, UploadRequest};
 use super::{media::CaptureVideoResultView, CaptureState};
@@ -39,6 +39,14 @@ pub fn capture_snapshot(
     request: SnapshotRequest,
 ) -> CaptureResult<CaptureSnapshotView> {
     state.capture_snapshot(&request)
+}
+
+#[tauri::command]
+pub fn capture_thumbnail(
+    state: State<'_, CaptureState>,
+    request: ThumbnailRequest,
+) -> CaptureResult<CaptureThumbnailView> {
+    state.capture_thumbnail(&request)
 }
 
 #[tauri::command]
