@@ -401,6 +401,38 @@ export function RuntimeShell({
   const selectedProjectRef = React.useRef<string | null>(selectedProjectId);
   selectedProjectRef.current = selectedProjectId;
   const notificationsFetchedProjectRef = React.useRef<string | null>(null);
+  const profile = auth.profile ?? undefined;
+  const profileId = profile?.id;
+  const attentionQuery = useQuery({
+    queryKey: queryKeys.needsAttention(selectedProjectId ?? undefined),
+    queryFn: async () => {
+      if (!selectedProjectId) return { items: [], count: 0 };
+      return hubApi.getNeedsAttention(selectedProjectId);
+    },
+    enabled: Boolean(profileId && selectedProjectId),
+  });
+  const attentionCount = selectedProjectId ? (attentionQuery.data?.count ?? 0) : 0;
+
+  React.useEffect(() => {
+    if (!selectedProjectId) {
+      notificationsStore.clearNeedsAttention();
+      return;
+    }
+    if (attentionQuery.data) {
+      notificationsStore.setNeedsAttention(
+        attentionQuery.data.items,
+        attentionQuery.data.count,
+      );
+    } else if (attentionQuery.isPending || attentionQuery.isError) {
+      notificationsStore.clearNeedsAttention();
+    }
+  }, [
+    notificationsStore,
+    selectedProjectId,
+    attentionQuery.data,
+    attentionQuery.isPending,
+    attentionQuery.isError,
+  ]);
   const [hubTaskId, setHubTaskId] = React.useState<string | null>(null);
   const [activeModule, setActiveModule] = React.useState<ModuleId>(
     () => moduleForWindowLabel(windowLabel).id,
@@ -411,9 +443,6 @@ export function RuntimeShell({
   const [projectSettingsOpen, setProjectSettingsOpen] = React.useState(false);
   const [notificationsOpen, setNotificationsOpen] = React.useState(false);
   const [permissionState, setPermissionState] = React.useState("unavailable");
-
-  const profile = auth.profile ?? undefined;
-  const profileId = profile?.id;
 
   // Shared project list (active + archived) with HubModule/RuntimeHub.
   const projectsQuery = useQuery({
@@ -515,11 +544,25 @@ export function RuntimeShell({
               }
             : snapshot;
           notificationsStore.applySnapshot(applied);
+          if (!staleAttentionScope) {
+            queryClient.setQueryData(queryKeys.needsAttention(currentProject ?? undefined), {
+              items: applied.needs_attention_items,
+              count: applied.needs_attention_count,
+            });
+          }
           delivery.markSnapshotLoaded(applied.items.map((item) => item.id));
         },
       },
       onEvent: (event) => {
         if (isNotificationEvent(event)) {
+          if (
+            typeof event.payload.needs_attention_count === "number" &&
+            Number.isFinite(event.payload.needs_attention_count)
+          ) {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.needsAttention(selectedProjectRef.current ?? undefined),
+            });
+          }
           const hasInlineNotification =
             event.payload.notification !== null &&
             typeof event.payload.notification === "object";
@@ -550,14 +593,7 @@ export function RuntimeShell({
       if (accountClientRef.current === client) accountClientRef.current = null;
       setAccountConnection("idle");
     };
-  }, [apiClient, delivery, notificationsStore, profileId, queryBridge, runtime.native]);
-
-  // Refresh the project-scoped needs-attention projection when selection changes without
-  // restarting the account SSE stream or discarding live notifications.
-  React.useEffect(() => {
-    if (!profileId || !selectedProjectId) return;
-    void notificationsStore.loadNeedsAttention(selectedProjectId);
-  }, [notificationsStore, profileId, selectedProjectId]);
+  }, [apiClient, delivery, notificationsStore, profileId, queryBridge, queryClient, runtime.native]);
 
   // Project stream when a project is selected; snapshot is the board snapshot with stream seq.
   React.useEffect(() => {
@@ -1045,7 +1081,7 @@ export function RuntimeShell({
                   </dd>
                   <dt className="text-muted">{t("shell.inspector.attention")}</dt>
                   <dd className="font-mono text-primary" data-slot="inspector-attention">
-                    {formatNumber(notificationsState.needsAttentionCount)}
+                    {formatNumber(attentionCount)}
                   </dd>
                 </dl>
               </section>
@@ -1084,12 +1120,15 @@ export function RuntimeShell({
                   })}
                 </StatusBarItem>
                 <StatusBarItem
-                  tone={notificationsState.needsAttentionCount > 0 ? "warning" : "neutral"}
-                  dot={notificationsState.needsAttentionCount > 0}
+                  tone={attentionCount > 0 ? "warning" : "neutral"}
+                  dot={attentionCount > 0}
                   data-slot="status-attention"
+                  title={t("shell.status.attentionTitle", {
+                    count: formatNumber(attentionCount),
+                  })}
                 >
                   {t("shell.status.attention", {
-                    count: formatNumber(notificationsState.needsAttentionCount),
+                    count: formatNumber(attentionCount),
                   })}
                 </StatusBarItem>
                 <StatusBarItem className="hidden md:inline-flex">

@@ -24,6 +24,7 @@ import {
   type KnowledgeStatus,
   type KnowledgeVersionCompareView,
   type MembershipView,
+  type NeedsAttentionResult,
   type PreferencesSnapshot,
   type ProjectMetricsView,
   type ProjectScheduleView,
@@ -819,6 +820,7 @@ export interface FakeState {
   session: SessionView;
   projects: ProjectView[];
   board: BoardSnapshotView;
+  needsAttention: NeedsAttentionResult;
   task: TaskView;
   feedback: TaskFeedbackView;
   comments: CommentView[];
@@ -859,12 +861,44 @@ export interface FakeOptions {
   state?: Partial<FakeState>;
 }
 
+function deriveNeedsAttention(board: BoardSnapshotView): NeedsAttentionResult {
+  const items: NeedsAttentionResult["items"] = [];
+  const push = (task: {
+    id: string;
+    title: string;
+    kind: string;
+    status: string;
+    priority: number;
+    needs_attention: boolean;
+    needs_attention_reason?: string;
+  }) => {
+    if (!task.needs_attention) return;
+    const reasons = [task.status === "blocked" ? "blocked" : "needs_attention"];
+    items.push({
+      task_id: task.id,
+      title: task.title,
+      kind: task.kind,
+      status: task.status,
+      priority: task.priority,
+      reasons,
+      ...(task.needs_attention_reason ? { detail: task.needs_attention_reason } : {}),
+    });
+  };
+  for (const item of board.items) {
+    push(item);
+    for (const child of item.children) push(child);
+  }
+  return { items, count: items.length };
+}
+
 export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
   const sessionState = options.state?.session ?? makeSession();
+  const initialBoard = options.state?.board ?? loadBoardFixture();
   const state: FakeState = {
     session: sessionState,
     projects: options.state?.projects ?? [makeProject()],
-    board: options.state?.board ?? loadBoardFixture(),
+    board: initialBoard,
+    needsAttention: options.state?.needsAttention ?? deriveNeedsAttention(initialBoard),
     task: options.state?.task ?? makeTask(),
     feedback: options.state?.feedback ?? makeFeedback(),
     comments: options.state?.comments ?? [],
@@ -1056,6 +1090,15 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         has_more: false,
         ...(query.cursor ? { next_cursor: undefined } : {}),
       } as BoardSnapshotView;
+    },
+    async getNeedsAttention(projectId: string): Promise<NeedsAttentionResult> {
+      calls.push({ method: "getNeedsAttention", args: [projectId] });
+      if (typeof api.failNext.getNeedsAttention !== "undefined") {
+        const error = api.failNext.getNeedsAttention;
+        delete api.failNext.getNeedsAttention;
+        throw error;
+      }
+      return clone(state.needsAttention);
     },
     async createTask(projectId, input) {
       calls.push({ method: "createTask", args: [projectId, clone(input)] });

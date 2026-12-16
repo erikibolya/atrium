@@ -99,16 +99,26 @@ export class NotificationsStore {
     }
   }
 
+  /** Applies an authoritative project-scoped needs-attention projection (e.g. shared query data). */
+  setNeedsAttention(items: NeedsAttentionItem[], count: number): void {
+    this.setState({
+      needsAttentionItems: [...items],
+      needsAttentionCount: Math.max(0, Math.trunc(count)),
+    });
+  }
+
+  /** Clears needs-attention state without touching unrelated notifications (project switch/error). */
+  clearNeedsAttention(): void {
+    this.setState({ needsAttentionItems: [], needsAttentionCount: 0 });
+  }
+
   /** Refreshes only the project-scoped needs-attention projection. */
   async loadNeedsAttention(projectId?: string): Promise<void> {
     const requestId = ++this.needsAttentionRequestId;
     try {
       const result = await this.adapter.needsAttention(projectId);
       if (requestId !== this.needsAttentionRequestId) return;
-      this.setState({
-        needsAttentionItems: [...result.items],
-        needsAttentionCount: Math.max(0, Math.trunc(result.count)),
-      });
+      this.setNeedsAttention(result.items, result.count);
     } catch (error) {
       if (requestId !== this.needsAttentionRequestId) return;
       this.setState({ errorCode: errorCodeFrom(error) });
