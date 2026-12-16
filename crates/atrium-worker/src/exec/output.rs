@@ -303,11 +303,6 @@ impl StreamingRedactor {
         if !text.is_empty() {
             self.pending.push_str(text);
         }
-        if self.pending.len() > self.max_pending_bytes {
-            self.pending.clear();
-            self.truncated = true;
-            return String::new();
-        }
         let mut output = String::new();
         loop {
             if self.in_pem_block {
@@ -315,18 +310,37 @@ impl StreamingRedactor {
                     self.in_pem_block = false;
                     continue;
                 }
+                if self.pending.len() > self.max_pending_bytes {
+                    self.pending.clear();
+                    self.truncated = true;
+                }
                 break;
             }
             let Some(newline_index) = self.pending.find('\n') else {
+                // Only an unterminated line/PEM block larger than the streaming budget stops
+                // streaming; complete lines already present in a large read chunk must still be
+                // redacted and emitted before applying the pending-buffer cap.
+                if self.pending.len() > self.max_pending_bytes {
+                    self.pending.clear();
+                    self.truncated = true;
+                }
                 break;
             };
             let line: String = self.pending.drain(..=newline_index).collect();
             if starts_private_key_block(&line) && !private_key_block_closes(&line) {
                 self.pending.insert_str(0, &line);
                 self.in_pem_block = true;
+                if self.pending.len() > self.max_pending_bytes {
+                    self.pending.clear();
+                    self.truncated = true;
+                    break;
+                }
                 break;
             }
             output.push_str(&self.pipeline.redact(&line));
+        }
+        if self.truncated {
+            self.pending.clear();
         }
         output
     }
@@ -843,6 +857,47 @@ mod tests {
         assert!(!output.text.contains(SENTINEL));
         assert!(output.truncated);
         assert!(output.bytes_captured <= 512);
+        assert_eq!(output.bytes_total, text.len() as u64);
+    }
+
+    #[test]
+    fn single_large_read_chunk_still_streams_complete_redacted_lines() {
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let chunks_clone = Arc::clone(&chunks);
+        let callback: StreamCallback = Arc::new(move |chunk: StreamChunk| {
+            chunks_clone.lock().expect("lock chunks").push(chunk.text);
+        });
+        let (mut capture, shared) = StreamCapture::new(
+            OutputStream::Stdout,
+            1024,
+            17,
+            pipeline_with_secret(SENTINEL),
+            Some(callback),
+        );
+        let mut text = String::new();
+        for index in 0..120 {
+            let _ = std::fmt::Write::write_fmt(
+                &mut text,
+                format_args!(
+                    "line-{index:03} token={SENTINEL} tail-padding-abcdefghijklmnopqrstuvwxyz\n"
+                ),
+            );
+        }
+        assert!(text.len() > 1024, "fixture must exceed the pending cap");
+        shared.record_bytes(text.len());
+        capture.feed(text.as_bytes());
+        let output = capture.finish();
+        let chunks = chunks.lock().expect("lock chunks");
+        assert!(!chunks.is_empty(), "complete lines in one read must stream");
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 17));
+        assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
+        let streamed = chunks.concat();
+        assert!(!streamed.contains(SENTINEL));
+        assert!(streamed.contains("[REDACTED]"));
+        let streamed_bytes: usize = chunks.iter().map(String::len).sum();
+        assert!(streamed_bytes <= 1024);
+        assert!(output.truncated);
+        assert!(!output.text.contains(SENTINEL));
         assert_eq!(output.bytes_total, text.len() as u64);
     }
 
