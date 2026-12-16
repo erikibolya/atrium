@@ -84,10 +84,10 @@ Tasks:
   env allowlist, PATH/global-tool guards, shell/sandbox abstractions; tests.
 - [ ] **P2-05 OpenCode adapter**: session create/prompt/SSE/abort/stats through worker; fake
   server for CI; real WSL smoke; prompt rendering with byte caps and no secrets.
-- [ ] **P2-06 Run executor/verify/review gate**: run lifecycle transitions, verify command,
+- [x] **P2-06 Run executor/verify/review gate**: run lifecycle transitions, verify command,
   dirty-tree check, reviewer agent, policy full autonomy vs human approval, merge to `dev`
   (never `main`/force), events/evidence.
-- [ ] **P2-07 Minimal server API + SSE + CLI seed**: projects/tasks/runs/loop endpoints, task
+- [x] **P2-07 Minimal server API + SSE + CLI seed**: projects/tasks/runs/loop endpoints, task
   create/claim/run, artifact upload basics, `/health/live|ready`, CLI prototype; API tests.
 - [ ] **P2-08 Local WSL worker bring-up**: headless worker systemd unit, Docker/WSL sandbox
   layout, secrets file perms, smoke run on Atrium test repo; no Windows worker, no host config

@@ -22,10 +22,19 @@ live in `docs/tasks/`; checkboxes in `docs/PLAN.md` are updated only after local
   green on `cfb08de`.
 - **P2-03/P2-05/P2-07 foundations:** worktree service, prompt renderer + OpenCode adapter/fake
   server, and task/run/loop/artifact HTTP API + SSE + CLI verified locally (`83acb37`, `4ae7b83`).
-- **In progress:** P2-06 server runs/review completion hook + human review, and P2-06 worker
-  `run_task`/`merge_run` executor.
-- **Next:** integrate P2-06, mark review endpoint live, full fake-runtime vertical slice tests,
-  update docs/TESTING, live WSL smoke runbook status.
+- **P2-06 runs/review/executor:** server transactional completion hook (`RunsCompletionHook`),
+  evidence persistence, deterministic retry/infra-budget feedback gate, reviewer/human review
+  policy (full autonomy only for implementation + verify + reviewer approve; human approval for
+  other kinds; DesignStudy never automerges), merge-to-dev flow, live human review endpoint;
+  worker `AtriumExecutor` for `run_task`/`merge_run` with real git worktree, P2-05 OpenCode
+  sessions, verify runner, reviewer mutation checks, typed results/failures and fake-runtime
+  tests. Core redaction word-boundary fix for `sk-` inside branch names. All workspace tests
+  (Postgres, contracts, core, server, worker, CLI) passed locally; CI green on `414bb23`.
+- **In progress:** P3 wave A — P3-02 retry/feedback/split, P3-03 board projection/API, P3-04
+  budgets/spend/boosts, P3-05 knowledge store + trusted curator.
+- **Next:** integrate P3 wave A, then P3-01 supervisor loop / P3-06 audits / P3-08 metrics,
+  update docs/TESTING test inventory, finalize P2-08 smoke status (live WSL OpenCode smoke
+  remains owner/environment dependent).
 
 ## 2026-12-15 — P0 foundation, P1 wave A, UI/Capture foundations
 
