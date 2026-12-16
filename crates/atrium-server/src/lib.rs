@@ -85,7 +85,7 @@ impl AppState {
             auth,
             artifacts: Arc::new(artifacts::ArtifactStore::from_env()),
             sse_config: events_api::SseConfig::from_env(),
-            worker_completion_hook: Arc::new(runs::RunsCompletionHook::new()),
+            worker_completion_hook: Arc::new(budgets::BudgetSpendCompletionHook::new()),
         }
     }
 

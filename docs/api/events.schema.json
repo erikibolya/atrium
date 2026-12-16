@@ -160,6 +160,12 @@
         }
       ]
     },
+    "BoostId": {
+      "description": "UUIDv7 string identifier (temporary boost id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
     "BudgetBoostExpiredPayload": {
       "description": "Budget boost expired payload.",
       "properties": {
@@ -176,6 +182,66 @@
       },
       "required": [
         "boost_id",
+        "released_slots"
+      ],
+      "type": "object"
+    },
+    "BudgetBoostGrantedPayload": {
+      "description": "Payload for [`EVENT_BUDGET_BOOST_GRANTED`].",
+      "properties": {
+        "boost_id": {
+          "$ref": "#/$defs/BoostId",
+          "description": "Granted boost id."
+        },
+        "expires_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Exclusive window end."
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "slots": {
+          "description": "Granted slots.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "starts_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Inclusive window start."
+        }
+      },
+      "required": [
+        "boost_id",
+        "expires_at",
+        "project_id",
+        "slots",
+        "starts_at"
+      ],
+      "type": "object"
+    },
+    "BudgetBoostRevokedPayload": {
+      "description": "Payload for [`EVENT_BUDGET_BOOST_REVOKED`].",
+      "properties": {
+        "boost_id": {
+          "$ref": "#/$defs/BoostId",
+          "description": "Revoked boost id."
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "released_slots": {
+          "description": "Slots released by the revocation.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "boost_id",
+        "project_id",
         "released_slots"
       ],
       "type": "object"
@@ -207,6 +273,56 @@
       ],
       "type": "object"
     },
+    "BudgetGateDecision": {
+      "description": "Budget gate decision returned to the supervisor/claim path.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "Task may be scheduled/claimed within budget.",
+          "type": "string"
+        },
+        {
+          "const": "wait",
+          "description": "Task stays Ready/waiting without consuming an attempt.",
+          "type": "string"
+        },
+        {
+          "const": "block",
+          "description": "Task cap exceeded or unknown usage blocked by policy; needs attention.",
+          "type": "string"
+        }
+      ]
+    },
+    "BudgetGateReasonCode": {
+      "description": "Stable gate reason codes.",
+      "oneOf": [
+        {
+          "const": "project_budget_exceeded",
+          "description": "Project lifetime limit exceeded.",
+          "type": "string"
+        },
+        {
+          "const": "daily_budget_exceeded",
+          "description": "Daily UTC bucket limit exceeded.",
+          "type": "string"
+        },
+        {
+          "const": "task_budget_exceeded",
+          "description": "Per-task limit exceeded.",
+          "type": "string"
+        },
+        {
+          "const": "unknown_cost",
+          "description": "Ledger contains entries with unknown cost.",
+          "type": "string"
+        },
+        {
+          "const": "unknown_tokens",
+          "description": "Ledger contains entries with unknown token counts.",
+          "type": "string"
+        }
+      ]
+    },
     "BudgetScope": {
       "description": "Budget scope.",
       "oneOf": [
@@ -226,6 +342,72 @@
           "type": "string"
         }
       ]
+    },
+    "BudgetSpendRecordedPayload": {
+      "description": "Payload for [`EVENT_BUDGET_SPEND_RECORDED`].",
+      "properties": {
+        "attempt": {
+          "description": "Run attempt number.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bucket_date": {
+          "$ref": "#/$defs/SpendBucketDate",
+          "description": "UTC day bucket of the spend."
+        },
+        "cost_known": {
+          "description": "Whether cost was reported.",
+          "type": "boolean"
+        },
+        "cost_micros": {
+          "description": "Cost in integer micro-units.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "description": "Owning run."
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Owning task."
+        },
+        "tokens_in": {
+          "description": "Input tokens.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_known": {
+          "description": "Whether token counts were reported.",
+          "type": "boolean"
+        },
+        "tokens_out": {
+          "description": "Output tokens.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "attempt",
+        "bucket_date",
+        "cost_known",
+        "cost_micros",
+        "project_id",
+        "run_id",
+        "task_id",
+        "tokens_in",
+        "tokens_known",
+        "tokens_out"
+      ],
+      "type": "object"
     },
     "BudgetUpdatedPayload": {
       "description": "Budget updated payload.",
@@ -255,6 +437,66 @@
       },
       "required": [
         "scope"
+      ],
+      "type": "object"
+    },
+    "BudgetWaitClearedPayload": {
+      "description": "Payload for [`EVENT_BUDGET_WAIT_CLEARED`].",
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/BudgetGateDecision",
+          "description": "Resulting gate decision (`allow` or `block`)."
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task whose wait cleared."
+        }
+      },
+      "required": [
+        "decision",
+        "project_id",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "BudgetWaitStartedPayload": {
+      "description": "Payload for [`EVENT_BUDGET_WAIT_STARTED`].",
+      "properties": {
+        "project_id": {
+          "$ref": "#/$defs/ProjectId",
+          "description": "Owning project."
+        },
+        "reason_codes": {
+          "default": [],
+          "description": "Stable reason codes that caused the wait.",
+          "items": {
+            "$ref": "#/$defs/BudgetGateReasonCode"
+          },
+          "type": "array"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Waiting task."
+        },
+        "wake_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Automatic wake time when waiting can clear without an external change."
+        }
+      },
+      "required": [
+        "project_id",
+        "task_id"
       ],
       "type": "object"
     },
@@ -359,6 +601,12 @@
           "type": "string"
         }
       ]
+    },
+    "CommandId": {
+      "description": "UUIDv7 string identifier (command id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
     },
     "DesignDecisionEventPayload": {
       "description": "Design decision recorded payload (human-only decisions).",
@@ -658,6 +906,9 @@
         "task.created",
         "task.updated",
         "task.status_changed",
+        "task.feedback_updated",
+        "task.unblocked",
+        "task.split",
         "run.created",
         "run.status_changed",
         "run.event",
@@ -676,9 +927,17 @@
         "knowledge.proposed",
         "knowledge.activated",
         "knowledge.superseded",
+        "knowledge.approved",
+        "knowledge.rejected",
+        "knowledge.curated",
         "budget.updated",
         "budget.exhausted",
+        "budget.wait_started",
+        "budget.wait_cleared",
+        "budget.boost_granted",
+        "budget.boost_revoked",
         "budget.boost_expired",
+        "budget.spend_recorded",
         "audit.created"
       ],
       "maxLength": 128,
@@ -699,6 +958,9 @@
         "task.created",
         "task.updated",
         "task.status_changed",
+        "task.feedback_updated",
+        "task.unblocked",
+        "task.split",
         "run.created",
         "run.status_changed",
         "run.event",
@@ -717,9 +979,17 @@
         "knowledge.proposed",
         "knowledge.activated",
         "knowledge.superseded",
+        "knowledge.approved",
+        "knowledge.rejected",
+        "knowledge.curated",
         "budget.updated",
         "budget.exhausted",
+        "budget.wait_started",
+        "budget.wait_cleared",
+        "budget.boost_granted",
+        "budget.boost_revoked",
         "budget.boost_expired",
+        "budget.spend_recorded",
         "audit.created"
       ]
     },
@@ -1431,6 +1701,33 @@
       "pattern": "^sha256:[0-9a-f]{64}$",
       "type": "string"
     },
+    "SpendBucketDate": {
+      "description": "UTC calendar day bucket (YYYY-MM-DD).",
+      "examples": [
+        "2026-12-15"
+      ],
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "type": "string"
+    },
+    "SplitChildEventRef": {
+      "description": "Child reference in a `task.split` event payload.",
+      "properties": {
+        "key": {
+          "description": "Normalized stable child key.",
+          "type": "string"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Created child task id."
+        }
+      },
+      "required": [
+        "key",
+        "task_id"
+      ],
+      "type": "object"
+    },
     "StreamId": {
       "description": "Realtime stream id: project:<project_id>, account:<account_id> or run:<run_id>.",
       "examples": [
@@ -1512,6 +1809,31 @@
       ],
       "type": "object"
     },
+    "TaskFeedbackUpdatedEventPayload": {
+      "description": "Payload of the additive `task.feedback_updated` event.",
+      "properties": {
+        "retry_guidance_chars": {
+          "description": "Character length of the stored redacted retry guidance (0 when cleared).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retry_guidance_present": {
+          "description": "True when redacted retry guidance is present after the update.",
+          "type": "boolean"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task id."
+        }
+      },
+      "required": [
+        "retry_guidance_chars",
+        "retry_guidance_present",
+        "task_id"
+      ],
+      "type": "object"
+    },
     "TaskId": {
       "description": "UUIDv7 string identifier (task id)",
       "format": "uuid",
@@ -1542,6 +1864,44 @@
           "type": "string"
         }
       ]
+    },
+    "TaskSplitEventPayload": {
+      "description": "Payload of the additive `task.split` event.",
+      "properties": {
+        "child_count": {
+          "description": "Number of created children.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "children": {
+          "description": "Created children in stable-key order.",
+          "items": {
+            "$ref": "#/$defs/SplitChildEventRef"
+          },
+          "type": "array"
+        },
+        "parent_derived_status": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "Derived parent goal status."
+        },
+        "parent_status_after": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "Persisted parent status after the split."
+        },
+        "parent_task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Parent task id."
+        }
+      },
+      "required": [
+        "child_count",
+        "children",
+        "parent_derived_status",
+        "parent_status_after",
+        "parent_task_id"
+      ],
+      "type": "object"
     },
     "TaskStatus": {
       "description": "Lifecycle status of a task or goal.",
@@ -1604,6 +1964,73 @@
       },
       "required": [
         "from_status",
+        "to_status"
+      ],
+      "type": "object"
+    },
+    "TaskUnblockedEventPayload": {
+      "description": "Payload of the additive `task.unblocked` event.",
+      "properties": {
+        "attempts_used": {
+          "description": "Attempts used at unblock time.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "from_status": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "Previous status (`blocked`)."
+        },
+        "granted_extra_attempts": {
+          "description": "Extra attempts granted.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_attempts": {
+          "description": "Effective max attempts after unblock.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "next_command_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Enqueued `run_task` command id when created."
+        },
+        "previous_needs_attention_reason": {
+          "description": "Previous needs-attention reason, when present (redacted/bounded).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reset_signature_streak": {
+          "description": "Whether the review signature streak/chain was reset.",
+          "type": "boolean"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Task id."
+        },
+        "to_status": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "New status (`ready`)."
+        }
+      },
+      "required": [
+        "attempts_used",
+        "from_status",
+        "granted_extra_attempts",
+        "max_attempts",
+        "reset_signature_streak",
+        "task_id",
         "to_status"
       ],
       "type": "object"
@@ -1946,6 +2373,24 @@
       "version": 1
     },
     {
+      "payload_ref": "#/$defs/TaskFeedbackUpdatedEventPayload",
+      "payload_schema": "TaskFeedbackUpdatedEventPayload",
+      "type": "task.feedback_updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskUnblockedEventPayload",
+      "payload_schema": "TaskUnblockedEventPayload",
+      "type": "task.unblocked",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/TaskSplitEventPayload",
+      "payload_schema": "TaskSplitEventPayload",
+      "type": "task.split",
+      "version": 1
+    },
+    {
       "payload_ref": "#/$defs/RunCreatedPayload",
       "payload_schema": "RunCreatedPayload",
       "type": "run.created",
@@ -2054,6 +2499,24 @@
       "version": 1
     },
     {
+      "payload_ref": "#/$defs/KnowledgeActivatedPayload",
+      "payload_schema": "KnowledgeActivatedPayload",
+      "type": "knowledge.approved",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/KnowledgeActivatedPayload",
+      "payload_schema": "KnowledgeActivatedPayload",
+      "type": "knowledge.rejected",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/KnowledgeActivatedPayload",
+      "payload_schema": "KnowledgeActivatedPayload",
+      "type": "knowledge.curated",
+      "version": 1
+    },
+    {
       "payload_ref": "#/$defs/BudgetUpdatedPayload",
       "payload_schema": "BudgetUpdatedPayload",
       "type": "budget.updated",
@@ -2066,9 +2529,39 @@
       "version": 1
     },
     {
+      "payload_ref": "#/$defs/BudgetWaitStartedPayload",
+      "payload_schema": "BudgetWaitStartedPayload",
+      "type": "budget.wait_started",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetWaitClearedPayload",
+      "payload_schema": "BudgetWaitClearedPayload",
+      "type": "budget.wait_cleared",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetBoostGrantedPayload",
+      "payload_schema": "BudgetBoostGrantedPayload",
+      "type": "budget.boost_granted",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetBoostRevokedPayload",
+      "payload_schema": "BudgetBoostRevokedPayload",
+      "type": "budget.boost_revoked",
+      "version": 1
+    },
+    {
       "payload_ref": "#/$defs/BudgetBoostExpiredPayload",
       "payload_schema": "BudgetBoostExpiredPayload",
       "type": "budget.boost_expired",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/BudgetSpendRecordedPayload",
+      "payload_schema": "BudgetSpendRecordedPayload",
+      "type": "budget.spend_recorded",
       "version": 1
     },
     {

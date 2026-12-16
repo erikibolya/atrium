@@ -265,6 +265,15 @@ pub enum KnownEventType {
     /// Task status changed.
     #[serde(rename = "task.status_changed")]
     TaskStatusChanged,
+    /// Task retry guidance/feedback metadata updated.
+    #[serde(rename = "task.feedback_updated")]
+    TaskFeedbackUpdated,
+    /// Task unblocked by a human.
+    #[serde(rename = "task.unblocked")]
+    TaskUnblocked,
+    /// Task split into children.
+    #[serde(rename = "task.split")]
+    TaskSplit,
     /// Run created/claimed.
     #[serde(rename = "run.created")]
     RunCreated,
@@ -319,15 +328,39 @@ pub enum KnownEventType {
     /// Knowledge document superseded.
     #[serde(rename = "knowledge.superseded")]
     KnowledgeSuperseded,
+    /// Knowledge document approved/activated by a human.
+    #[serde(rename = "knowledge.approved")]
+    KnowledgeApproved,
+    /// Knowledge document rejected by a human.
+    #[serde(rename = "knowledge.rejected")]
+    KnowledgeRejected,
+    /// Knowledge guideline curated by the trusted auto-curator.
+    #[serde(rename = "knowledge.curated")]
+    KnowledgeCurated,
     /// Budget state/spend updated.
     #[serde(rename = "budget.updated")]
     BudgetUpdated,
     /// Budget exhausted.
     #[serde(rename = "budget.exhausted")]
     BudgetExhausted,
+    /// Task started waiting for budget/boost/rollover.
+    #[serde(rename = "budget.wait_started")]
+    BudgetWaitStarted,
+    /// Task budget wait cleared.
+    #[serde(rename = "budget.wait_cleared")]
+    BudgetWaitCleared,
+    /// Temporary boost granted.
+    #[serde(rename = "budget.boost_granted")]
+    BudgetBoostGranted,
+    /// Temporary boost revoked.
+    #[serde(rename = "budget.boost_revoked")]
+    BudgetBoostRevoked,
     /// Temporary boost expired.
     #[serde(rename = "budget.boost_expired")]
     BudgetBoostExpired,
+    /// Run spend recorded in the ledger.
+    #[serde(rename = "budget.spend_recorded")]
+    BudgetSpendRecorded,
     /// Audit event recorded summary (redacted).
     #[serde(rename = "audit.created")]
     AuditCreated,
@@ -349,6 +382,9 @@ impl KnownEventType {
         Self::TaskCreated,
         Self::TaskUpdated,
         Self::TaskStatusChanged,
+        Self::TaskFeedbackUpdated,
+        Self::TaskUnblocked,
+        Self::TaskSplit,
         Self::RunCreated,
         Self::RunStatusChanged,
         Self::RunEvent,
@@ -367,9 +403,17 @@ impl KnownEventType {
         Self::KnowledgeProposed,
         Self::KnowledgeActivated,
         Self::KnowledgeSuperseded,
+        Self::KnowledgeApproved,
+        Self::KnowledgeRejected,
+        Self::KnowledgeCurated,
         Self::BudgetUpdated,
         Self::BudgetExhausted,
+        Self::BudgetWaitStarted,
+        Self::BudgetWaitCleared,
+        Self::BudgetBoostGranted,
+        Self::BudgetBoostRevoked,
         Self::BudgetBoostExpired,
+        Self::BudgetSpendRecorded,
         Self::AuditCreated,
     ];
 
@@ -390,6 +434,9 @@ impl KnownEventType {
             Self::TaskCreated => "task.created",
             Self::TaskUpdated => "task.updated",
             Self::TaskStatusChanged => "task.status_changed",
+            Self::TaskFeedbackUpdated => "task.feedback_updated",
+            Self::TaskUnblocked => "task.unblocked",
+            Self::TaskSplit => "task.split",
             Self::RunCreated => "run.created",
             Self::RunStatusChanged => "run.status_changed",
             Self::RunEvent => "run.event",
@@ -408,9 +455,17 @@ impl KnownEventType {
             Self::KnowledgeProposed => "knowledge.proposed",
             Self::KnowledgeActivated => "knowledge.activated",
             Self::KnowledgeSuperseded => "knowledge.superseded",
+            Self::KnowledgeApproved => "knowledge.approved",
+            Self::KnowledgeRejected => "knowledge.rejected",
+            Self::KnowledgeCurated => "knowledge.curated",
             Self::BudgetUpdated => "budget.updated",
             Self::BudgetExhausted => "budget.exhausted",
+            Self::BudgetWaitStarted => "budget.wait_started",
+            Self::BudgetWaitCleared => "budget.wait_cleared",
+            Self::BudgetBoostGranted => "budget.boost_granted",
+            Self::BudgetBoostRevoked => "budget.boost_revoked",
             Self::BudgetBoostExpired => "budget.boost_expired",
+            Self::BudgetSpendRecorded => "budget.spend_recorded",
             Self::AuditCreated => "audit.created",
         }
     }
@@ -1170,6 +1225,21 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         payload_schema: "TaskStatusChangedPayload",
     },
     EventCatalogEntry {
+        event_type: KnownEventType::TaskFeedbackUpdated,
+        version: 1,
+        payload_schema: "TaskFeedbackUpdatedEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::TaskUnblocked,
+        version: 1,
+        payload_schema: "TaskUnblockedEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::TaskSplit,
+        version: 1,
+        payload_schema: "TaskSplitEventPayload",
+    },
+    EventCatalogEntry {
         event_type: KnownEventType::RunCreated,
         version: 1,
         payload_schema: "RunCreatedPayload",
@@ -1260,6 +1330,21 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         payload_schema: "KnowledgeSupersededPayload",
     },
     EventCatalogEntry {
+        event_type: KnownEventType::KnowledgeApproved,
+        version: 1,
+        payload_schema: "KnowledgeActivatedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::KnowledgeRejected,
+        version: 1,
+        payload_schema: "KnowledgeActivatedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::KnowledgeCurated,
+        version: 1,
+        payload_schema: "KnowledgeActivatedPayload",
+    },
+    EventCatalogEntry {
         event_type: KnownEventType::BudgetUpdated,
         version: 1,
         payload_schema: "BudgetUpdatedPayload",
@@ -1270,9 +1355,34 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         payload_schema: "BudgetExhaustedPayload",
     },
     EventCatalogEntry {
+        event_type: KnownEventType::BudgetWaitStarted,
+        version: 1,
+        payload_schema: "BudgetWaitStartedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::BudgetWaitCleared,
+        version: 1,
+        payload_schema: "BudgetWaitClearedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::BudgetBoostGranted,
+        version: 1,
+        payload_schema: "BudgetBoostGrantedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::BudgetBoostRevoked,
+        version: 1,
+        payload_schema: "BudgetBoostRevokedPayload",
+    },
+    EventCatalogEntry {
         event_type: KnownEventType::BudgetBoostExpired,
         version: 1,
         payload_schema: "BudgetBoostExpiredPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::BudgetSpendRecorded,
+        version: 1,
+        payload_schema: "BudgetSpendRecordedPayload",
     },
     EventCatalogEntry {
         event_type: KnownEventType::AuditCreated,

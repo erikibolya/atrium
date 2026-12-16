@@ -39,6 +39,10 @@ use crate::auth::{
     LogoutRequest, LogoutResponse, PasswordResetCompleteResponse, PasswordResetCreateRequest,
     PasswordResetCreatedResponse, PasswordResetRequest, UpdateAccountRequest,
 };
+use crate::budgets::{
+    BudgetBoostGrantedPayload, BudgetBoostRevokedPayload, BudgetSpendRecordedPayload,
+    BudgetWaitClearedPayload, BudgetWaitStartedPayload,
+};
 use crate::capture::{
     Annotation, AnnotationShape, AnnotationStyle, AnnotationTime, CaptureMedia, CaptureViewport,
     Point, RoundArtifact, TraceActionEntry, TraceConsoleEntry, TraceDocument, TraceNetworkEntry,
@@ -56,6 +60,9 @@ use crate::events::{
     ReviewDecisionPayload, RoundCreatedPayload, RunCreatedPayload, RunEventPayload,
     RunStatusChangedPayload, StreamResetPayload, StreamResetReason, TaskCreatedPayload,
     TaskStatusChangedPayload, TaskUpdatedPayload, TokenEventPayload, WorkerEventPayload,
+};
+use crate::feedback::{
+    TaskFeedbackUpdatedEventPayload, TaskSplitEventPayload, TaskUnblockedEventPayload,
 };
 use crate::ids::RequestId;
 use crate::ops::{
@@ -470,6 +477,14 @@ fn register_event_payload_types(generator: &mut SchemaGenerator) {
     let _ = register_type::<BudgetUpdatedPayload>(generator);
     let _ = register_type::<BudgetExhaustedPayload>(generator);
     let _ = register_type::<BudgetBoostExpiredPayload>(generator);
+    let _ = register_type::<BudgetWaitStartedPayload>(generator);
+    let _ = register_type::<BudgetWaitClearedPayload>(generator);
+    let _ = register_type::<BudgetBoostGrantedPayload>(generator);
+    let _ = register_type::<BudgetBoostRevokedPayload>(generator);
+    let _ = register_type::<BudgetSpendRecordedPayload>(generator);
+    let _ = register_type::<TaskFeedbackUpdatedEventPayload>(generator);
+    let _ = register_type::<TaskUnblockedEventPayload>(generator);
+    let _ = register_type::<TaskSplitEventPayload>(generator);
     let _ = register_type::<AuditCreatedPayload>(generator);
     let _ = register_type::<EventResource>(generator);
     let _ = register_type::<EventEnvelope<serde_json::Value>>(generator);

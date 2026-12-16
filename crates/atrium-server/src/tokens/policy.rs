@@ -357,7 +357,16 @@ async fn enforce_pat_project_route(
         audit_authorization_denied(state, principal, method, path, "read_only", context).await;
         return Err(read_only_error());
     }
-    if !principal_has_scope(principal, required_scope) {
+    // P3-03: board read endpoints accept either `project:read` or `task:read` tokens (mirroring
+    // the handler's documented scope set).
+    let board_read =
+        matches!(*method, Method::GET | Method::HEAD) && segments.as_slice() == ["board"];
+    let scope_ok = if board_read {
+        principal_has_any_scope(principal, &["project:read", "task:read"])
+    } else {
+        principal_has_scope(principal, required_scope)
+    };
+    if !scope_ok {
         audit_authorization_denied(
             state,
             principal,
