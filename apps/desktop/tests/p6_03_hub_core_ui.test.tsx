@@ -32,6 +32,12 @@ function memoryCache(initial?: AccountPreferencesView): PreferencesCache {
   };
 }
 
+async function openProjectSettings(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole("button", { name: "More actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Project settings" }));
+  return screen.findByRole("dialog", { name: "Project settings" });
+}
+
 let eventSeq = 100;
 function makeEnvelope(
   type: string,
@@ -260,7 +266,8 @@ describe("Hub project creation, settings and lifecycle", () => {
     const api = createFakeHubApi();
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
     await screen.findByText("Add receipt PDF export");
-    await user.click(screen.getByRole("button", { name: "New project" }));
+    await user.click(await screen.findByRole("button", { name: "More actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "New project" }));
     const dialog = await screen.findByRole("dialog", { name: "Create project" });
     await user.type(within(dialog).getByLabelText("Project name"), "Payments v2");
     await user.type(within(dialog).getByLabelText("Repository URL (optional)"), "https://github.com/acme/payments");
@@ -283,7 +290,7 @@ describe("Hub project creation, settings and lifecycle", () => {
       verify_command: "npm test",
       review_policy: "full_autonomy",
     });
-    expect(await screen.findByRole("option", { name: "Payments v2" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Payments v2" })).toBeInTheDocument();
   }, 20000);
 
   it("edits project settings, archives, restores and deletes with shared cache updates", async () => {
@@ -312,8 +319,7 @@ describe("Hub project creation, settings and lifecycle", () => {
     });
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
     await screen.findByText("Add receipt PDF export");
-    await user.click(screen.getByRole("button", { name: "Project settings" }));
-    let dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    let dialog = await openProjectSettings(user);
     expect(within(dialog).getByLabelText("Project name")).toHaveValue("Checkout Revamp");
     expect(within(dialog).getByLabelText("Repository URL (optional)")).toHaveValue(
       "https://github.com/acme/checkout",
@@ -350,7 +356,7 @@ describe("Hub project creation, settings and lifecycle", () => {
     });
     await waitFor(() => expect(api.state.projects[0]!.name).toBe("Checkout Revamp 2"));
     expect(
-      await screen.findByRole("option", { name: "Checkout Revamp 2", hidden: true }),
+      await screen.findByRole("heading", { name: "Checkout Revamp 2" }),
     ).toBeInTheDocument();
 
     // Archive from settings dialog with confirmation.
@@ -411,8 +417,7 @@ describe("Hub project creation, settings and lifecycle", () => {
     };
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
     await screen.findByText("Add receipt PDF export");
-    await user.click(screen.getByRole("button", { name: "Project settings" }));
-    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    const dialog = await openProjectSettings(user);
     await user.click(within(dialog).getByRole("button", { name: "Restore project" }));
     await waitFor(() =>
       expect(

@@ -180,8 +180,10 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     ).not.toBeNull();
 
     // Projects come from the server snapshot via the Rust proxy, not mock data.
-    expect(await screen.findByRole("option", { name: "Checkout Revamp" })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: "Billing Portal" })).toBeInTheDocument();
+    const projectSwitcher = await screen.findByRole("button", {
+      name: "Switch project (current: Checkout Revamp)",
+    });
+    expect(projectSwitcher).toBeInTheDocument();
     expect(
       fake.calls.api.some((request) => request.path.startsWith("/api/v1/projects?limit=200")),
     ).toBe(true);
@@ -190,11 +192,12 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
 
   it("shows loading, empty and error states for the Hub project snapshot", async () => {
     const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
-    expect(await screen.findByRole("option", { name: "Checkout Revamp" })).toBeInTheDocument();
+    await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" });
     fake.calls.api.length = 0;
     // Switching project opens its project stream and requests that project's board snapshot.
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Billing Portal" }));
+    await user.click(screen.getByRole("button", { name: "Switch project (current: Checkout Revamp)" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
     await waitFor(() => {
       expect(
         fake.calls.eventsOpen.some((request) =>
@@ -210,11 +213,13 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     ).toBeInTheDocument();
   });
 
-  it("syncs project selection across the shell, Hub list/select and project SSE stream", async () => {
+  it("syncs project selection across the shell titlebar switcher, Hub header and project SSE stream", async () => {
     const user = userEvent.setup();
     const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
-    const switcher = await screen.findByLabelText("Switch project");
-    expect(await screen.findByRole("option", { name: "Checkout Revamp" })).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Switch project")).not.toBeInTheDocument();
     await waitFor(() => {
       expect(fake.calls.eventsOpen.some((request) =>
         request.path.includes(`/projects/${PROJECTS[0]!.id}/events`),
@@ -224,14 +229,12 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
       request.path.includes(`/projects/${PROJECTS[0]!.id}/events`),
     )!;
 
-    await user.selectOptions(switcher, PROJECTS[1]!.id);
+    await user.click(screen.getByRole("button", { name: "Switch project (current: Checkout Revamp)" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
     expect(
       await screen.findByRole("button", { name: "Switch project (current: Billing Portal)" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Billing Portal" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    expect(await screen.findByRole("heading", { name: "Billing Portal" })).toBeInTheDocument();
     await waitFor(() => {
       expect(fake.calls.eventsOpen.some((request) =>
         request.path.includes(`/projects/${PROJECTS[1]!.id}/events`),
@@ -248,7 +251,7 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
   it("opens the project settings dialog from the shell project menu", async () => {
     const user = userEvent.setup();
     await renderAuthenticated({ apiHandler: apiForProjects() });
-    await screen.findByRole("option", { name: "Checkout Revamp" });
+    await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" });
     await user.click(
       await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
     );

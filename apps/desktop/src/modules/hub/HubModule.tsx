@@ -1,29 +1,37 @@
 import * as React from "react";
 import {
   Activity,
-  Archive,
   BarChart3,
   BookOpen,
+  Camera,
+  ChevronDown,
   ClipboardList,
+  FileText,
   FolderGit2,
   FolderKanban,
+  Menu,
+  MoreHorizontal,
   Palette,
+  PenTool,
   Plus,
   RefreshCw,
-  Settings,
   Timer,
 } from "lucide-react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Badge,
   Button,
-  ConfirmDialog,
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
   Input,
   Select,
   Tabs,
@@ -43,7 +51,11 @@ import { HubI18nProvider, useHubI18n } from "./i18n";
 import { KnowledgePanel } from "./KnowledgePanel";
 import { MetricsPanel } from "./MetricsPanel";
 import { derivePermissions } from "./permissions";
-import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
+import { ProjectRosterPanel } from "./ProjectRosterPanel";
+import {
+  ProjectSettingsDialog,
+  type ProjectSettingsTab,
+} from "./ProjectSettingsDialog";
 import { RunsPanel } from "./RunsPanel";
 import { TaskDetail } from "./TaskDetail";
 import { HubPreferencesProvider, useHubPreferences } from "./theme";
@@ -206,8 +218,10 @@ function HubShell({
   const [newReviewPolicy, setNewReviewPolicy] = React.useState<"human_approval" | "full_autonomy">(
     "human_approval",
   );
-  const [archiveOpen, setArchiveOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
+  const [settingsTab, setSettingsTab] = React.useState<ProjectSettingsTab>("general");
+  const [rosterRefreshKey, setRosterRefreshKey] = React.useState(0);
+  const [rosterDrawerOpen, setRosterDrawerOpen] = React.useState(false);
   const [pending, setPending] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<unknown>(null);
   const [notice, setNotice] = React.useState<{ key: HubMessageKey; params?: TranslateParams } | null>(
@@ -332,34 +346,27 @@ function HubShell({
       .finally(() => setPending(null));
   };
 
-  const handleArchiveProject = () => {
-    if (!selectedProject || pending) return;
-    setPending("archive");
-    setActionError(null);
-    api
-      .archiveProject(selectedProject.id, selectedProject.revision)
-      .then((archived) => {
-        const next: ProjectView = {
-          ...selectedProject,
-          ...archived,
-          status: "archived",
-          archived_at: archived.archived_at ?? new Date().toISOString(),
-        };
-        updateProjectsCache((previous) =>
-          previous.map((project) => (project.id === next.id ? next : project)),
-        );
-        void queryClient.invalidateQueries({ queryKey: queryKeys.board(next.id) });
-        setArchiveOpen(false);
-        setNotice({ key: "hub.projects.archivedDone" });
-      })
-      .catch((caught: unknown) => setActionError(caught))
-      .finally(() => setPending(null));
-  };
-
   const handleViewChange = (next: string) => {
     setView(next as HubView);
     setSelectedTaskId(undefined);
   };
+
+  const openSettings = React.useCallback((tab: ProjectSettingsTab = "general") => {
+    setActionError(null);
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
+
+  const handleOpenModule = (
+    module: "design" | "capture" | "brief",
+    projectId: string,
+  ) => {
+    onOpenModule?.(module, { projectId });
+  };
+
+  React.useEffect(() => {
+    setRosterDrawerOpen(false);
+  }, [selectedProjectId]);
 
   const stateKind = isRevokedError(loadError)
     ? "revoked"
@@ -427,33 +434,31 @@ function HubShell({
           onValueChange={handleViewChange}
           className="flex min-h-0 min-w-0 flex-1 flex-col"
         >
-          <header className="flex flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-2 py-1.5">
-            <div className="flex items-center gap-1.5">
-              <FolderGit2 className="size-3.5 text-muted" aria-hidden="true" />
-              <label htmlFor="hub-project-switcher" className="sr-only">
-                {t("hub.projects.label")}
-              </label>
-              <Select
-                id="hub-project-switcher"
-                aria-label={t("hub.projects.switchLabel")}
-                value={selectedProjectId ?? ""}
-                onChange={(event) => {
-                  selectProject(event.target.value || undefined);
-                }}
-                wrapperClassName="w-52"
-                disabled={projects.length === 0}
+          <header
+            data-hub-header="merged"
+            className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-2 py-1.5"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              {selectedProject ? (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  aria-label={t("hub.roster.open")}
+                  aria-expanded={rosterDrawerOpen}
+                  data-hub-roster-toggle="true"
+                  onClick={() => setRosterDrawerOpen(true)}
+                  className="px-1.5 lg:hidden motion-reduce:transition-none"
+                >
+                  <Menu className="size-3.5" aria-hidden="true" />
+                </Button>
+              ) : null}
+              <FolderGit2 className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
+              <h1
+                data-hub-project-name="true"
+                className="max-w-56 truncate text-sm font-semibold text-primary"
               >
-                {projects.length === 0 ? (
-                  <option value="">{t("hub.projects.empty")}</option>
-                ) : null}
-                {projects.map((project) => (
-                  <option key={project.id} value={project.id}>
-                    {project.status === "archived"
-                      ? `${project.name} · ${t("hub.projects.archived")}`
-                      : project.name}
-                  </option>
-                ))}
-              </Select>
+                {selectedProject?.name ?? t("hub.projects.none")}
+              </h1>
               {selectedProject?.status === "archived" ? (
                 <Badge variant="warning" data-project-archived="true">
                   {t("hub.projects.archived")}
@@ -461,6 +466,116 @@ function HubShell({
               ) : null}
             </div>
 
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              {pending ? (
+                <span role="status" className="text-xs text-muted">
+                  {t("common.working")}
+                </span>
+              ) : null}
+              {connectionSlot ?? (
+                <span
+                  data-connection={offline ? "offline" : "online"}
+                  title={t("hub.connection")}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px]",
+                    offline
+                      ? "border-warning-border bg-warning-bg text-warning"
+                      : "border-success-border bg-success-bg text-success",
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      offline ? "bg-warning" : "bg-success",
+                    )}
+                  />
+                  {offline ? t("hub.connection.offline") : t("hub.connection.synced")}
+                </span>
+              )}
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    aria-label={t("hub.header.openIn")}
+                    className="motion-reduce:transition-none"
+                  >
+                    <span>{t("hub.header.openIn")}</span>
+                    <ChevronDown className="size-3" aria-hidden="true" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-52">
+                  <DropdownMenuLabel>{t("hub.header.openIn")}</DropdownMenuLabel>
+                  <DropdownMenuItem
+                    disabled={!selectedProject}
+                    onSelect={() => {
+                      if (selectedProject) handleOpenModule("design", selectedProject.id);
+                    }}
+                  >
+                    <PenTool aria-hidden="true" />
+                    {t("hub.header.openDesign")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={!selectedProject}
+                    onSelect={() => {
+                      if (selectedProject) handleOpenModule("capture", selectedProject.id);
+                    }}
+                  >
+                    <Camera aria-hidden="true" />
+                    {t("hub.header.openCapture")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={!selectedProject}
+                    onSelect={() => {
+                      if (selectedProject) handleOpenModule("brief", selectedProject.id);
+                    }}
+                  >
+                    <FileText aria-hidden="true" />
+                    {t("hub.header.openBrief")}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-label={t("hub.header.more")}
+                    data-hub-overflow-trigger="true"
+                    className="size-7 px-0 motion-reduce:transition-none"
+                  >
+                    <MoreHorizontal className="size-4" aria-hidden="true" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-48">
+                  <DropdownMenuLabel>{t("hub.header.actions")}</DropdownMenuLabel>
+                  {selectedProject ? (
+                    <DropdownMenuItem onSelect={() => openSettings("general")}>
+                      {t("hub.projects.settings")}
+                    </DropdownMenuItem>
+                  ) : null}
+                  {permissions.canCreateProject ? (
+                    <>
+                      {selectedProject ? <DropdownMenuSeparator /> : null}
+                      <DropdownMenuItem
+                        onSelect={() => {
+                          setActionError(null);
+                          setCreateOpen(true);
+                        }}
+                      >
+                        <Plus aria-hidden="true" />
+                        {t("hub.projects.new")}
+                      </DropdownMenuItem>
+                    </>
+                  ) : null}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          </header>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-2 py-1">
             <TabsList aria-label={t("hub.nav.aria")}>
               <TabsTrigger value="board" className="motion-reduce:transition-none">
                 <FolderKanban className="size-3.5" aria-hidden="true" />
@@ -491,84 +606,13 @@ function HubShell({
                 {t("hub.nav.theme")}
               </TabsTrigger>
             </TabsList>
-
-            <div className="ml-auto flex flex-wrap items-center gap-1.5">
-              {pending ? (
-                <span role="status" className="text-xs text-muted">
-                  {t("common.working")}
-                </span>
-              ) : null}
-              {connectionSlot ?? (
-                <span
-                  data-connection={offline ? "offline" : "online"}
-                  title={t("hub.connection")}
-                  className={cn(
-                    "inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px]",
-                    offline
-                      ? "border-warning-border bg-warning-bg text-warning"
-                      : "border-success-border bg-success-bg text-success",
-                  )}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "size-1.5 rounded-full",
-                      offline ? "bg-warning" : "bg-success",
-                    )}
-                  />
-                  {offline ? t("hub.connection.offline") : t("hub.connection.synced")}
-                </span>
-              )}
-              {permissions.canCreateProject ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    setActionError(null);
-                    setCreateOpen(true);
-                  }}
-                  className="motion-reduce:transition-none"
-                >
-                  <Plus className="size-3.5" aria-hidden="true" />
-                  {t("hub.projects.new")}
-                </Button>
-              ) : null}
-              {selectedProject ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setActionError(null);
-                    setSettingsOpen(true);
-                  }}
-                  className="motion-reduce:transition-none"
-                >
-                  <Settings className="size-3.5" aria-hidden="true" />
-                  {t("hub.projects.settings")}
-                </Button>
-              ) : null}
-              {selectedProject && permissions.canArchiveProject ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setActionError(null);
-                    setArchiveOpen(true);
-                  }}
-                  className="motion-reduce:transition-none"
-                >
-                  <Archive className="size-3.5" aria-hidden="true" />
-                  {t("hub.projects.archive")}
-                </Button>
-              ) : null}
-            </div>
-          </header>
+          </div>
 
           {selectedProject?.status === "archived" ? (
             <div
               role="status"
               data-project-readonly="true"
-              className="border-b border-warning-border bg-warning-bg px-3 py-1.5 text-xs text-warning"
+              className="shrink-0 border-b border-warning-border bg-warning-bg px-3 py-1.5 text-xs text-warning"
             >
               {t("hub.projects.readOnly")}
             </div>
@@ -579,7 +623,7 @@ function HubShell({
               role="status"
               aria-live="polite"
               data-hub-notice={notice.key}
-              className="border-b border-success-border bg-success-bg px-3 py-1.5 text-xs text-success"
+              className="shrink-0 border-b border-success-border bg-success-bg px-3 py-1.5 text-xs text-success"
             >
               {t(notice.key, notice.params)}
             </div>
@@ -587,13 +631,25 @@ function HubShell({
           {actionError ? (
             <div
               role="alert"
-              className="border-b border-danger-border bg-danger-bg px-3 py-1.5 text-xs text-danger"
+              className="shrink-0 border-b border-danger-border bg-danger-bg px-3 py-1.5 text-xs text-danger"
             >
               {localizedError(i18n, actionError)}
             </div>
           ) : null}
 
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+            {selectedProject ? (
+              <ProjectRosterPanel
+                api={api}
+                project={selectedProject}
+                permissions={permissions}
+                onOpenSettings={openSettings}
+                refreshKey={rosterRefreshKey}
+                drawerOpen={rosterDrawerOpen}
+                onCloseDrawer={() => setRosterDrawerOpen(false)}
+              />
+            ) : null}
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             {projects.length === 0 ? (
               <div
                 data-hub-state="empty"
@@ -684,6 +740,7 @@ function HubShell({
                 </TabsContent>
               </>
             ) : null}
+            </div>
           </div>
         </Tabs>
       ) : null}
@@ -795,28 +852,15 @@ function HubShell({
         </DialogContent>
       </Dialog>
 
-      <ConfirmDialog
-        open={archiveOpen}
-        onOpenChange={setArchiveOpen}
-        title={t("hub.projects.archiveTitle")}
-        description={t("hub.projects.archiveDesc")}
-        consequences={[
-          t("hub.projects.archiveConsequence1"),
-          t("hub.projects.archiveConsequence2"),
-          t("hub.projects.archiveConsequence3"),
-        ]}
-        confirmLabel={pending === "archive" ? t("common.working") : t("hub.projects.archive")}
-        cancelLabel={t("common.cancel")}
-        tone="destructive"
-        loading={pending === "archive"}
-        onConfirm={handleArchiveProject}
-      />
-
       <ProjectSettingsDialog
         api={api}
         project={selectedProject ?? null}
         open={settingsOpen}
-        onOpenChange={setSettingsOpen}
+        initialTab={settingsTab}
+        onOpenChange={(open) => {
+          setSettingsOpen(open);
+          if (!open) setRosterRefreshKey((key) => key + 1);
+        }}
         permissions={permissions}
         onDeleted={(deletedId) => {
           setSettingsOpen(false);

@@ -87,7 +87,8 @@ async function openSettingsTab(
 ) {
   render(<HubModule api={api} preferencesCache={memoryCache()} />);
   await screen.findByText("Add receipt PDF export");
-  await user.click(screen.getByRole("button", { name: "Project settings" }));
+  await user.click(await screen.findByRole("button", { name: "More actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Project settings" }));
   const dialog = await screen.findByRole("dialog", { name: "Project settings" });
   await user.click(within(dialog).getByRole("tab", { name: tabName }));
   return dialog;
@@ -164,7 +165,7 @@ describe("P9 project settings parity tabs", () => {
     await user.click(unusedCard.querySelector('[data-team-action="roles"]') as HTMLElement);
     await waitFor(() =>
       expect(
-        api.calls.find((call) => call.method === "listRoles")?.args[1],
+        api.calls.filter((call) => call.method === "listRoles").at(-1)?.args[1],
       ).toMatchObject({ team_id: unused.id }),
     );
     await waitFor(() =>

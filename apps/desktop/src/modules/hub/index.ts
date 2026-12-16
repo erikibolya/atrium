@@ -1,7 +1,12 @@
 export { HubModule } from "./HubModule";
 export type { HubModuleProps, HubView } from "./HubModule";
 export { ProjectSettingsDialog } from "./ProjectSettingsDialog";
-export type { ProjectSettingsDialogProps } from "./ProjectSettingsDialog";
+export type {
+  ProjectSettingsDialogProps,
+  ProjectSettingsTab,
+} from "./ProjectSettingsDialog";
+export { ProjectRosterPanel } from "./ProjectRosterPanel";
+export type { ProjectRosterPanelProps } from "./ProjectRosterPanel";
 export { RunsPanel } from "./RunsPanel";
 export { AutonomyPanel } from "./AutonomyPanel";
 export { AuditsPanel } from "./AuditsPanel";
