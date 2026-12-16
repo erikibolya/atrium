@@ -9,6 +9,7 @@
 pub mod client;
 pub mod config;
 pub mod exec;
+pub mod executor;
 pub mod opencode;
 pub mod protocol;
 pub mod runtime;

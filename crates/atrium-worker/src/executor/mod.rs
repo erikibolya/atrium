@@ -1,0 +1,587 @@
+//! P2-06 run executor: `run_task` (agent -> commit -> verify -> reviewer) and `merge_run`
+//! (policy-approved merge to the project default branch) handlers for the P2-02 worker shell.
+//!
+//! # Design and ownership
+//!
+//! [`AtriumExecutor`] implements [`CommandHandler`]. It never submits results itself: it returns a
+//! typed [`CommandExecutionResult`] and emits bounded, redacted progress events through the P2-02
+//! [`EventSink`]. Command payload construction (prompts, reviewer template, branch names, verify
+//! command, limits) stays server-side; the worker only executes and reports facts.
+//!
+//! All git work goes through [`crate::worktree::WorktreeService`], all project verify commands go
+//! through the P2-04 [`crate::exec::CommandRunner`], and all agent/reviewer runs go through the
+//! P2-05 [`crate::opencode::OpenCodeRuntime`] trait. The runtime is created through an injectable
+//! [`RuntimeProvider`]: production ([`AtriumExecutor::real`]) builds
+//! [`crate::opencode::OpenCodeClient`] with the worker runner, while CI/tests inject
+//! [`crate::opencode::FakeRuntime`] or a fake-server client without network access.
+//!
+//! # Failure classification mapping
+//!
+//! `ProtocolFailureClass` on the worker protocol only has `infrastructure` and `task` values, while
+//! `atrium-core` additionally has `configuration` and `review_rejection` classes. The executor
+//! always sets the typed `FailureReason` from `atrium-core` and derives the proposed protocol
+//! classification as follows:
+//!
+//! - `FailureReason::ConfigurationFailed` (for example a missing project `verify_command` or
+//!   invalid/protected branch payload) and `FailureReason::ReviewerConfigFailed` (malformed
+//!   reviewer verdict, reviewer runtime unavailable, reviewer mutated the worktree) map to
+//!   `infrastructure` on the wire because configuration failures block for attention without
+//!   consuming a task attempt (matching the protocol result fixture). The typed reason carries
+//!   the `configuration` class for the server's shared `RunFailureClassifier`.
+//! - `FailureReason::VerifyFailed`, `VerifyDirtyTree`, `OpencodeFailed` and `ReviewRejected` map
+//!   to `task`; `VerifyFailed` still uses `RunFailureClassifier::classify` with the verify output
+//!   so `MSB3026`/`MSB3027` lock-marker output is proposed as `infrastructure` as required.
+//! - Worktree/OpenCode offline/timeout/version/exec infrastructure failures map to
+//!   `infrastructure`.
+//!
+//! # Task kinds
+//!
+//! `Implementation`, `VisualTask` and `DesignStudy` use the normal agent + commit + verify +
+//! reviewer flow (policy/merge decisions stay server-side). `Audit` uses a safe read-only path:
+//! the agent runs in the prepared worktree, but the worker never commits, verifies or reviews and
+//! fails with a task-attributable dirty-tree error if the worktree changed. Audit report artifact
+//! handling is deferred (the bounded agent summary is returned as run evidence).
+
+mod git_facts;
+mod merge_run;
+mod review;
+mod run_task;
+mod session;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use atrium_contracts::common::Metadata;
+use atrium_contracts::domain::{FailureReason as WireFailureReason, ProtocolFailureClass};
+use atrium_contracts::worker::{
+    CommandError, CommandPayload, CommandResultPayload, RunTaskFailure, WorkerRunEventType,
+};
+use atrium_core::redaction::{RedactionConfig, bound_text};
+use atrium_core::{FailureClass, FailureReason, RunFailureClassifier};
+use serde_json::{Map, Value, json};
+
+use crate::exec::CommandRunner;
+use crate::opencode::{
+    OpenCodeClient, OpenCodeConfig, OpenCodeError, OpenCodeProcessConfig, OpenCodeResult,
+    OpenCodeRuntime, SecretValue,
+};
+use crate::runtime::{
+    CommandCancelReason, CommandContext, CommandExecutionResult, CommandHandler, EventSink,
+    HandlerFuture,
+};
+
+/// Factory creating one `OpenCode` runtime per agent/reviewer session.
+///
+/// The executor builds the effective [`OpenCodeConfig`] (run-scoped timeout, known secrets,
+/// worker-managed process settings) and passes the worker [`CommandRunner`] so production can
+/// construct [`OpenCodeClient::with_runner`]. Tests inject a fake runtime or fake-server client.
+pub type RuntimeProvider = Arc<
+    dyn Fn(&OpenCodeConfig, &CommandRunner) -> OpenCodeResult<Arc<dyn OpenCodeRuntime>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// P2-06 command handler executing `run_task` and `merge_run` commands.
+#[derive(Clone)]
+pub struct AtriumExecutor {
+    provider: RuntimeProvider,
+}
+
+impl std::fmt::Debug for AtriumExecutor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AtriumExecutor")
+    }
+}
+
+impl Default for AtriumExecutor {
+    fn default() -> Self {
+        Self::real()
+    }
+}
+
+impl AtriumExecutor {
+    /// Creates an executor with an injectable runtime provider.
+    #[must_use]
+    pub fn new(provider: RuntimeProvider) -> Self {
+        Self { provider }
+    }
+
+    /// Creates the production executor using the P2-05 HTTP+SSE `OpenCodeClient` and P2-04 runner.
+    #[must_use]
+    pub fn real() -> Self {
+        Self::new(Arc::new(|config, runner| {
+            let client = OpenCodeClient::with_runner(config.clone(), runner.clone())?;
+            Ok(Arc::new(client) as Arc<dyn OpenCodeRuntime>)
+        }))
+    }
+
+    /// Creates an executor that returns the same runtime handle for every session (tests).
+    #[must_use]
+    pub fn with_runtime(runtime: Arc<dyn OpenCodeRuntime>) -> Self {
+        Self::new(Arc::new(move |_, _| Ok(Arc::clone(&runtime))))
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandExecutionResult {
+        if context.cancellation.is_cancelled() {
+            return cancelled_result(&context);
+        }
+        match &context.command.payload {
+            CommandPayload::RunTask(payload) => {
+                run_task::execute(&self.provider, &context, payload).await
+            }
+            CommandPayload::MergeRun(payload) => {
+                merge_run::execute(&self.provider, &context, payload).await
+            }
+            other => {
+                let redactor = ExecRedactor::from_context(&context);
+                let failure = ExecFailure::new(
+                    FailureReason::ConfigurationFailed,
+                    "unsupported_command_kind",
+                    false,
+                    format!(
+                        "Worker executor does not implement `{}` commands.",
+                        other.kind().as_str()
+                    ),
+                    &redactor,
+                );
+                events_for(&context, &redactor)
+                    .signal("error", "failure", failure.event_fields())
+                    .await;
+                CommandExecutionResult {
+                    status: atrium_contracts::worker::CommandResultStatus::Failed,
+                    result: None,
+                    error: Some(failure.to_command_error()),
+                    usage: None,
+                    artifacts: Vec::new(),
+                }
+            }
+        }
+    }
+}
+
+impl CommandHandler for AtriumExecutor {
+    fn handle(&self, context: CommandContext) -> HandlerFuture<'_> {
+        Box::pin(async move { self.execute(context).await })
+    }
+}
+
+/// Redaction and bounded-text helper using the worker token, lease token and configured
+/// `OpenCode` secrets in addition to the shared core secret patterns.
+#[derive(Clone)]
+pub(super) struct ExecRedactor {
+    config: RedactionConfig,
+}
+
+impl ExecRedactor {
+    pub(super) fn from_context(context: &CommandContext) -> Self {
+        let services = context.services.as_ref();
+        let mut config = RedactionConfig::default();
+        config = config.with_known_secret(context.command.lease_token.clone());
+        let worker_token = services.config().token().expose_secret();
+        if !worker_token.is_empty() {
+            config = config.with_known_secret(worker_token.to_owned());
+        }
+        let opencode = services.opencode_config();
+        for secret in &opencode.known_secrets {
+            config = config.with_known_secret(secret.expose_secret().to_owned());
+        }
+        if let Some(password) = &opencode.basic_auth_password {
+            config = config.with_known_secret(password.expose_secret().to_owned());
+        }
+        for (_, value) in &opencode.process_secret_env {
+            config = config.with_known_secret(value.expose_secret().to_owned());
+        }
+        Self { config }
+    }
+
+    pub(super) fn config(&self) -> &RedactionConfig {
+        &self.config
+    }
+
+    /// Redacts then character-bounds text to `max_chars` Unicode scalar values.
+    pub(super) fn text(&self, value: &str, max_chars: usize) -> String {
+        let redacted = self.config.redact_text(value);
+        bound_text(&redacted, max_chars)
+    }
+
+    /// Redacts a JSON value and returns a JSON object.
+    pub(super) fn json(&self, value: &Value) -> Value {
+        let redacted = self.config.redact_json_value(value);
+        if redacted.is_object() {
+            redacted
+        } else {
+            json!({ "value": redacted })
+        }
+    }
+}
+
+/// Typed executor failure used to build both `RunTaskFailure`/`MergeRunResult` evidence and the
+/// outer `CommandError`.
+pub(super) struct ExecFailure {
+    pub(super) reason: FailureReason,
+    pub(super) classification: ProtocolFailureClass,
+    pub(super) code: String,
+    pub(super) retryable: bool,
+    pub(super) message: String,
+    pub(super) diagnostics: Metadata,
+}
+
+impl ExecFailure {
+    pub(super) fn new(
+        reason: FailureReason,
+        code: impl Into<String>,
+        retryable: bool,
+        message: impl Into<String>,
+        redactor: &ExecRedactor,
+    ) -> Self {
+        let core_class = RunFailureClassifier::classify(reason, None);
+        let raw_message = message.into();
+        Self {
+            reason,
+            classification: protocol_class(core_class),
+            code: bound_code(&redactor.text(&code.into(), 128)),
+            retryable,
+            message: redactor.text(&raw_message, 2000),
+            diagnostics: Metadata::new(),
+        }
+    }
+
+    pub(super) fn with_class(mut self, class: FailureClass) -> Self {
+        self.classification = protocol_class(class);
+        self
+    }
+
+    pub(super) fn with_feedback(mut self, feedback: Option<&str>) -> Self {
+        let class = RunFailureClassifier::classify(self.reason, feedback);
+        self.classification = protocol_class(class);
+        self
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    pub(super) fn with_diagnostic(
+        mut self,
+        key: impl Into<String>,
+        value: Value,
+        redactor: &ExecRedactor,
+    ) -> Self {
+        let value = redactor.config.redact_json_value(&value);
+        self.diagnostics.insert(key.into(), value);
+        self
+    }
+
+    pub(super) fn to_run_task_failure(&self) -> RunTaskFailure {
+        RunTaskFailure {
+            reason: WireFailureReason::from(self.reason),
+            classification: self.classification,
+            message: self.message.clone(),
+            diagnostics: self.diagnostics.clone(),
+            retryable: self.retryable,
+        }
+    }
+
+    pub(super) fn to_command_error(&self) -> CommandError {
+        CommandError {
+            code: self.code.clone(),
+            classification: self.classification,
+            retryable: self.retryable,
+            message: self.message.clone(),
+            details: self.diagnostics.clone(),
+        }
+    }
+
+    pub(super) fn event_fields(&self) -> Value {
+        json!({
+            "code": self.code,
+            "reason": self.reason.as_str(),
+            "classification": self.classification.as_str(),
+            "retryable": self.retryable,
+            "message": self.message,
+        })
+    }
+}
+
+fn bound_code(code: &str) -> String {
+    if code.chars().count() <= 128 {
+        code.to_owned()
+    } else {
+        code.chars().take(128).collect()
+    }
+}
+
+/// Maps core failure classes to the two-value worker protocol classification.
+pub(super) fn protocol_class(class: FailureClass) -> ProtocolFailureClass {
+    match class {
+        FailureClass::Infrastructure | FailureClass::Configuration => {
+            ProtocolFailureClass::Infrastructure
+        }
+        FailureClass::TaskAttributable | FailureClass::ReviewRejection => {
+            ProtocolFailureClass::Task
+        }
+    }
+}
+
+/// Result for a command cancelled by the runtime (lease loss, revocation, shutdown or server
+/// request). The runtime shell drops/substitutes no result for cancelled commands; a direct
+/// caller still receives a typed `cancelled` outcome with no success payload.
+pub(super) fn cancelled_result(context: &CommandContext) -> CommandExecutionResult {
+    let (code, message) = match context.cancellation.reason() {
+        Some(CommandCancelReason::LeaseLost) => (
+            "lease_lost",
+            "Command was cancelled because the lease was lost.",
+        ),
+        Some(CommandCancelReason::ServerRequested) => {
+            ("cancelled", "Command was cancelled by the server.")
+        }
+        Some(CommandCancelReason::Revocation) => (
+            "cancelled",
+            "Command was cancelled because the worker was revoked.",
+        ),
+        Some(CommandCancelReason::ProtocolUnsupported) => (
+            "cancelled",
+            "Command was cancelled because the worker protocol is unsupported.",
+        ),
+        Some(CommandCancelReason::Shutdown) | None => {
+            ("cancelled", "Command was cancelled by worker shutdown.")
+        }
+    };
+    CommandExecutionResult {
+        status: atrium_contracts::worker::CommandResultStatus::Cancelled,
+        result: None,
+        error: Some(CommandError::new(
+            code,
+            ProtocolFailureClass::Infrastructure,
+            false,
+            message,
+        )),
+        usage: None,
+        artifacts: Vec::new(),
+    }
+}
+
+pub(super) fn failure_result(
+    result: CommandResultPayload,
+    failure: &ExecFailure,
+    usage: Option<atrium_contracts::common::TokenUsage>,
+) -> CommandExecutionResult {
+    CommandExecutionResult {
+        status: atrium_contracts::worker::CommandResultStatus::Failed,
+        result: Some(result),
+        error: Some(failure.to_command_error()),
+        usage,
+        artifacts: Vec::new(),
+    }
+}
+
+pub(super) fn succeeded_result(
+    result: CommandResultPayload,
+    usage: Option<atrium_contracts::common::TokenUsage>,
+) -> CommandExecutionResult {
+    CommandExecutionResult {
+        status: atrium_contracts::worker::CommandResultStatus::Succeeded,
+        result: Some(result),
+        error: None,
+        usage,
+        artifacts: Vec::new(),
+    }
+}
+
+/// Event emission helper that pre-redacts and bounds payloads before handing them to [`EventSink`].
+#[derive(Clone)]
+pub(super) struct ExecEvents {
+    sink: EventSink,
+    redactor: ExecRedactor,
+}
+
+pub(super) fn events_for(context: &CommandContext, redactor: &ExecRedactor) -> ExecEvents {
+    ExecEvents {
+        sink: context.events.clone(),
+        redactor: redactor.clone(),
+    }
+}
+
+impl ExecEvents {
+    pub(super) async fn started(&self, kind: &str, fields: Value) {
+        let mut payload = self.redactor.json(&fields);
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("command_kind".to_owned(), Value::String(kind.to_owned()));
+        }
+        self.sink
+            .emit(WorkerRunEventType::RunStarted, payload)
+            .await;
+    }
+
+    pub(super) async fn phase(&self, phase: &str) {
+        self.sink.emit_phase(phase).await;
+    }
+
+    pub(super) async fn progress(&self, progress: f64, message: &str) {
+        let message = self.redactor.text(message, 500);
+        self.sink
+            .emit_progress(progress, Some(message.as_str()))
+            .await;
+    }
+
+    pub(super) async fn signal(&self, level: &str, signal: &str, fields: Value) {
+        let fields = self.redactor.json(&fields);
+        let mut payload = Map::new();
+        payload.insert("level".to_owned(), Value::String(level.to_owned()));
+        payload.insert("signal".to_owned(), Value::String(signal.to_owned()));
+        if let Value::Object(map) = fields {
+            for (key, value) in map {
+                payload.entry(key).or_insert(value);
+            }
+        }
+        self.sink
+            .emit(WorkerRunEventType::RunLog, Value::Object(payload))
+            .await;
+    }
+
+    pub(super) async fn log(&self, level: &str, message: impl Into<String>) {
+        let raw = message.into();
+        let message = self.redactor.text(&raw, 1000);
+        self.sink.emit_log(level, message).await;
+    }
+}
+
+/// Builds the effective per-session `OpenCode` config from the worker services.
+pub(super) fn session_runtime_config(
+    context: &CommandContext,
+    timeout: Duration,
+) -> OpenCodeConfig {
+    let services = context.services.as_ref();
+    let mut config = services.opencode_config().clone();
+    config.prompt_timeout = timeout;
+    if config.process.is_none() {
+        let process = OpenCodeProcessConfig {
+            program: services
+                .config()
+                .opencode_bin()
+                .to_string_lossy()
+                .into_owned(),
+            ..OpenCodeProcessConfig::default()
+        };
+        config.process = Some(process);
+    }
+    config
+        .known_secrets
+        .push(SecretValue::new(context.command.lease_token.clone()));
+    let worker_token = services.config().token().expose_secret();
+    if !worker_token.is_empty() {
+        config
+            .known_secrets
+            .push(SecretValue::new(worker_token.to_owned()));
+    }
+    config
+}
+
+pub(super) fn create_runtime(
+    provider: &RuntimeProvider,
+    context: &CommandContext,
+    timeout: Duration,
+    redactor: &ExecRedactor,
+    stage: &str,
+) -> Result<Arc<dyn OpenCodeRuntime>, OpenCodeError> {
+    let config = session_runtime_config(context, timeout);
+    provider(&config, context.services.runner()).map_err(|error| {
+        let message = redactor.text(error.message(), 512);
+        match error {
+            OpenCodeError::Config { .. } => OpenCodeError::config(message),
+            OpenCodeError::Offline { operation, .. } => OpenCodeError::offline(operation, message),
+            OpenCodeError::HttpStatus {
+                operation, status, ..
+            } => OpenCodeError::http_status(operation, status, message),
+            OpenCodeError::Protocol { operation, .. } => {
+                OpenCodeError::protocol(operation, message)
+            }
+            OpenCodeError::VersionMismatch { expected, .. } => {
+                OpenCodeError::version_mismatch(expected, message)
+            }
+            OpenCodeError::Timeout { stage: s, .. } => {
+                OpenCodeError::timeout(if s.is_empty() { stage } else { &s }, timeout)
+            }
+            OpenCodeError::Cancelled { stage: s } => OpenCodeError::cancelled(s),
+            OpenCodeError::Interrupted { .. } => OpenCodeError::interrupted(message),
+            OpenCodeError::AgentFailed { code, .. } => OpenCodeError::agent_failed(code, message),
+        }
+    })
+}
+
+/// Maps a typed `OpenCode` adapter error to executor failure evidence.
+pub(super) fn open_code_failure(
+    error: &OpenCodeError,
+    redactor: &ExecRedactor,
+    stage: &str,
+) -> ExecFailure {
+    let reason = error.failure_reason();
+    let mut failure = ExecFailure::new(
+        reason,
+        error.code(),
+        error.retryable(),
+        format!("OpenCode {stage} failed: {}", error.message()),
+        redactor,
+    )
+    .with_class(error.failure_class());
+    failure = failure.with_diagnostic("stage", json!(stage), redactor);
+    if let OpenCodeError::AgentFailed { code, .. } = error
+        && let Some(code) = code
+    {
+        failure = failure.with_diagnostic("opencode_error_code", json!(code), redactor);
+    }
+    failure
+}
+
+/// Creates an isolated run-scoped directory under the configured worker tmp root.
+pub(super) fn prepare_run_dir(
+    context: &CommandContext,
+    label: &str,
+    redactor: &ExecRedactor,
+) -> Result<std::path::PathBuf, ExecFailure> {
+    let tmp_root = context.services.config().tmp_root();
+    let root = tmp_root
+        .canonicalize()
+        .map_err(|error| io_failure("resolve worker tmp root", &error.to_string(), redactor))?;
+    let run_id = context
+        .command
+        .run_id
+        .map_or_else(|| "unknown-run".to_owned(), |id| id.to_string());
+    let directory = root.join("executor").join(format!("{label}-{run_id}"));
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        io_failure(
+            "create isolated run directory",
+            &error.to_string(),
+            redactor,
+        )
+    })?;
+    let canonical = directory.canonicalize().map_err(|error| {
+        io_failure(
+            "canonicalize isolated run directory",
+            &error.to_string(),
+            redactor,
+        )
+    })?;
+    if !canonical.starts_with(&root) || !canonical.is_dir() {
+        return Err(ExecFailure::new(
+            FailureReason::ArtifactIoFailed,
+            "run_directory_escape",
+            false,
+            "Isolated run directory escaped the worker tmp root.",
+            redactor,
+        ));
+    }
+    Ok(canonical)
+}
+
+pub(super) fn io_failure(operation: &str, message: &str, redactor: &ExecRedactor) -> ExecFailure {
+    ExecFailure::new(
+        FailureReason::ArtifactIoFailed,
+        "artifact_io_failed",
+        false,
+        format!("{operation} failed: {message}"),
+        redactor,
+    )
+}
+
+pub(super) fn remove_run_dir(directory: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(directory);
+}

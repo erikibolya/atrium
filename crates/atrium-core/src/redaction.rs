@@ -714,6 +714,9 @@ fn match_prefixed_token(input: &str, index: usize) -> Option<usize> {
         ("hf_", 12),
         ("sk-", 16),
     ];
+    if !is_word_boundary_before(input.as_bytes(), index) {
+        return None;
+    }
     let rest = input.get(index..)?;
     for (prefix, min_body) in PREFIXES {
         if !rest.starts_with(prefix) {
@@ -1067,6 +1070,23 @@ mod tests {
             !output.contains(secret),
             "expected secret to be redacted from: {output}"
         );
+    }
+
+    #[test]
+    fn preserves_ordinary_identifiers_that_embed_token_prefixes() {
+        for value in [
+            "atrium/task-0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03",
+            "risk-assessment-for-the-release-candidate",
+            "disk-usage-report-0123456789",
+            "atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz",
+        ] {
+            let output = redact_text(value);
+            if value.starts_with("atr_pat_") {
+                assert_eq!(output, REDACTED);
+            } else {
+                assert_eq!(output, value);
+            }
+        }
     }
 
     #[test]

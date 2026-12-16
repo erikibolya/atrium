@@ -1,0 +1,1505 @@
+//! P2-06 worker `run_task` executor integration tests: real git temp repositories, deterministic
+//! fake `OpenCode` runtime and a local fake HTTP+SSE `OpenCode` server (no external network).
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::field_reassign_with_default,
+    clippy::assert_is_empty
+)]
+
+#[path = "p2_06_worker_support/mod.rs"]
+mod support;
+
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use atrium_contracts::domain::{
+    FailureReason as WireFailureReason, ProtocolFailureClass, ReviewFindingSeverity, ReviewVerdict,
+    TaskKind,
+};
+use atrium_contracts::worker::{
+    CommandPayload, CommandResultPayload, CommandResultStatus, RunTaskResult, WorkerRunEvent,
+    WorkerRunEventType,
+};
+use atrium_core::redaction::REDACTED;
+use atrium_core::{FailureClass, FailureReason, RunFailureClassifier};
+use atrium_worker::exec::{CancelToken, CommandRunner};
+use atrium_worker::executor::AtriumExecutor;
+use atrium_worker::opencode::{
+    BoxFuture, CreateSessionRequest, EventCallback, FakeOpenCodeServer, FakeRuntime, FakeScript,
+    FakeServerConfig, OpenCodeClient, OpenCodeConfig, OpenCodeError, OpenCodeResult,
+    OpenCodeRuntime, RuntimeHealth, RuntimeScope, SessionInfo, SessionStats, StreamOptions,
+    StreamOutcome, TranscriptSummary,
+};
+use atrium_worker::runtime::{
+    Cancellation, CommandCancelReason, CommandExecutionResult, CommandHandler,
+};
+use atrium_worker::worktree::{PrepareRequest, task_branch_name};
+use serde_json::{Value, json};
+
+use support::*;
+
+type PayloadMutation = Box<dyn Fn(&mut atrium_contracts::worker::RunTaskPayload)>;
+
+fn expect_run_result(execution: &CommandExecutionResult) -> &RunTaskResult {
+    assert!(
+        execution.result.is_some(),
+        "expected a result payload; error={:?}",
+        execution.error
+    );
+    if let Some(result) = execution.result.as_ref() {
+        let issues = result.validation_issues();
+        assert!(issues.is_empty(), "result failed validation: {issues:?}");
+    }
+    match execution.result.as_ref() {
+        Some(CommandResultPayload::RunTask(result)) => result,
+        other => panic!("expected run_task result, got {other:?}"),
+    }
+}
+
+fn event_payloads(events: &[WorkerRunEvent]) -> Vec<Value> {
+    events.iter().map(|event| event.payload.clone()).collect()
+}
+
+fn has_signal(events: &[WorkerRunEvent], signal: &str) -> bool {
+    events.iter().any(|event| {
+        event.event_type == WorkerRunEventType::RunLog
+            && event.payload.get("signal").and_then(Value::as_str) == Some(signal)
+    })
+}
+
+fn phases(events: &[WorkerRunEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|event| event.event_type == WorkerRunEventType::RunPhaseChanged)
+        .filter_map(|event| event.payload.get("phase").and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn assert_sequence_monotonic(events: &[WorkerRunEvent]) {
+    let mut previous = 0u64;
+    for event in events {
+        assert!(event.worker_seq > previous, "worker_seq must increase");
+        assert!(event.payload.is_object());
+        previous = event.worker_seq;
+    }
+}
+
+#[tokio::test]
+async fn full_run_task_success_commits_verifies_reviews_and_cleans_worktree() {
+    let env = TestEnv::new("success");
+    let repo = env.init_repo(PROJECT_ID);
+    let initial = env.head_of(&repo, "dev");
+    let before_git = host_git_config_snapshot();
+
+    let mut agent_script = FakeScript::success("Implemented the feature.")
+        .with_usage(120, 45, 12_500)
+        .with_text_event("working on src/lib.rs")
+        .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    agent_script.model = Some("anthropic/claude-test".to_owned());
+    agent_script.duration_ms = Some(450);
+    let reviewer_script = FakeScript::success(approve_json());
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        reviewer_script,
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let executor = AtriumExecutor::with_runtime(runtime);
+
+    let services = env.services();
+    let payload = run_task_payload(Some(&verify_ok_command()));
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(payload.clone()),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(executor, context, &mut receiver).await;
+
+    assert_eq!(execution.status, CommandResultStatus::Succeeded);
+    assert!(execution.error.is_none());
+    assert_eq!(
+        execution
+            .usage
+            .map(|u| (u.input_tokens, u.output_tokens, u.cost_micros)),
+        Some((120, 45, 12_500))
+    );
+    let result = expect_run_result(&execution);
+    let task_branch = task_branch_name(TASK_ID).expect("task branch");
+    assert_eq!(result.branch_name.as_deref(), Some(task_branch.as_str()));
+    assert_eq!(result.base_branch.as_deref(), Some("dev"));
+    assert_eq!(result.base_commit.as_deref(), Some(initial.as_str()));
+    let head = result.head_commit.clone().expect("head commit");
+    assert_ne!(head, initial);
+    assert_eq!(result.commits.len(), 1);
+    assert!(result.commits[0].subject.starts_with("atrium: task"));
+    assert_eq!(result.changed_files, vec!["src/lib.rs".to_owned()]);
+    assert!(
+        result
+            .diff_stat
+            .as_deref()
+            .is_some_and(|stat| stat.contains("src/lib.rs"))
+    );
+    assert!(
+        result.diff_summary.as_deref().is_some_and(
+            |summary| summary.contains("1 commit(s)") && summary.contains("src/lib.rs")
+        )
+    );
+    let verify = result.verify.as_ref().expect("verify evidence");
+    assert_eq!(verify.command, "echo verify-ok");
+    assert_eq!(verify.exit_code, Some(0));
+    assert!(!verify.timed_out);
+    assert!(verify.output.contains("verify-ok"));
+    assert!(!verify.output_truncated);
+    let agent = result.agent.as_ref().expect("agent stats");
+    assert_eq!(agent.session_id.as_deref(), Some("fake-ses-1"));
+    assert_eq!(agent.model.as_deref(), Some("anthropic/claude-test"));
+    assert_eq!(agent.duration_ms, Some(450));
+    assert_eq!(
+        (
+            agent.usage.input_tokens,
+            agent.usage.output_tokens,
+            agent.usage.cost_micros
+        ),
+        (120, 45, 12_500)
+    );
+    let reviewer = result.reviewer.as_ref().expect("reviewer outcome");
+    assert_eq!(reviewer.verdict, Some(ReviewVerdict::Approve));
+    assert_eq!(reviewer.findings.len(), 1);
+    assert_eq!(reviewer.findings[0].severity, ReviewFindingSeverity::Minor);
+    assert_eq!(
+        reviewer.feedback.as_deref(),
+        Some("Approved with a minor note.")
+    );
+    assert_eq!(reviewer.session_id.as_deref(), Some("fake-ses-2"));
+    assert!(reviewer.failure.is_none());
+    assert!(result.failure.is_none());
+    assert!(!result.dirty_tree);
+    assert!(
+        result
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.contains("succeeded"))
+    );
+
+    // Worktree cleaned; task branch kept for merge_run; dev untouched.
+    assert!(!env.worktree_path().exists());
+    assert!(env.branch_exists(&repo, &task_branch));
+    assert_eq!(env.head_of(&repo, &task_branch), head);
+    assert_eq!(env.head_of(&repo, "dev"), initial);
+
+    // Two sessions with the server-rendered agent prompt and reviewer template + evidence.
+    let recorded = fake.recorded();
+    assert_eq!(recorded.sessions.len(), 2);
+    assert_eq!(recorded.sessions[0].title, format!("run:{RUN_ID}:agent"));
+    assert_eq!(recorded.sessions[1].title, format!("run:{RUN_ID}:reviewer"));
+    assert_eq!(recorded.prompts.len(), 2);
+    assert_eq!(recorded.prompts[0], payload.agent_prompt.text);
+    let reviewer_prompt = &recorded.prompts[1];
+    assert!(reviewer_prompt.contains("read-only reviewer"));
+    assert!(reviewer_prompt.contains("=== EVIDENCE ==="));
+    assert!(reviewer_prompt.contains("verify-ok"));
+    assert!(reviewer_prompt.contains("src/lib.rs"));
+    assert!(
+        reviewer_prompt.find("=== EVIDENCE ===") < reviewer_prompt.find("=== VERDICT CONTRACT ==="),
+        "evidence must be inserted before the verdict contract"
+    );
+    assert!(recorded.aborts.is_empty());
+    assert!(recorded.stopped);
+    let scope = recorded.started_scope.expect("runtime scope");
+    assert_eq!(
+        scope.working_directory.as_deref(),
+        Some(env.worktree_path().as_path())
+    );
+    assert!(
+        scope
+            .run_root
+            .as_deref()
+            .is_some_and(|path| path.starts_with(&env.tmp_root))
+    );
+
+    // Streamed events: lifecycle, phases, agent log, commit/diff/verify/reviewer/cleanup signals.
+    assert_sequence_monotonic(&events);
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == WorkerRunEventType::RunStarted)
+    );
+    let phase_list = phases(&events);
+    for expected in [
+        "worktree_prepare",
+        "agent",
+        "commit",
+        "verify",
+        "reviewer",
+        "cleanup",
+        "completed",
+    ] {
+        assert!(
+            phase_list.iter().any(|phase| phase == expected),
+            "missing phase {expected}"
+        );
+    }
+    for signal in [
+        "worktree.prepared",
+        "commit",
+        "diff",
+        "verify.started",
+        "verify.finished",
+        "reviewer.started",
+        "reviewer.finished",
+        "cleanup",
+        "run.finished",
+    ] {
+        assert!(has_signal(&events, signal), "missing event signal {signal}");
+    }
+    assert!(has_signal(&events, "agent.text"));
+    let events_json = serde_json::to_string(&event_payloads(&events)).expect("events json");
+    assert!(!events_json.contains(LEASE_TOKEN));
+    assert!(!events_json.contains(WORKER_TOKEN));
+
+    assert_eq!(before_git, host_git_config_snapshot());
+}
+
+#[tokio::test]
+async fn verify_failure_is_task_attributable_and_skips_reviewer() {
+    let env = TestEnv::new("verify-fail");
+    let _repo = env.init_repo(PROJECT_ID);
+    let agent_script = FakeScript::success("Implemented the feature.")
+        .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    let reviewer_script = FakeScript::success(approve_json());
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        reviewer_script,
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_fail_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "verify_failed");
+    assert_eq!(error.classification, ProtocolFailureClass::Task);
+    assert!(!error.retryable);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("run failure");
+    assert_eq!(failure.reason, WireFailureReason::VerifyFailed);
+    assert_eq!(failure.classification, ProtocolFailureClass::Task);
+    let verify = result.verify.as_ref().expect("verify evidence");
+    assert_eq!(verify.exit_code, Some(1));
+    assert!(!verify.timed_out);
+    assert!(verify.output.contains("verify-bad"));
+    assert!(result.reviewer.is_none());
+    assert!(result.agent.is_some());
+    let recorded = fake.recorded();
+    assert_eq!(
+        recorded.sessions.len(),
+        1,
+        "reviewer must be skipped on verify failure"
+    );
+    assert!(has_signal(&events, "verify.finished"));
+    assert!(!has_signal(&events, "reviewer.started"));
+    assert!(
+        !env.worktree_path().exists(),
+        "clean worktree cleaned after verify failure"
+    );
+}
+
+#[tokio::test]
+async fn verify_failure_with_msb_lock_marker_is_proposed_infrastructure() {
+    let env = TestEnv::new("verify-lock-marker");
+    let _repo = env.init_repo(PROJECT_ID);
+    let command = if cfg!(windows) {
+        "echo error MSB3026: could not copy file & exit /b 1"
+    } else {
+        "echo error MSB3026: could not copy file; exit 1"
+    };
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        FakeScript::success("agent finished"),
+        FakeScript::success(approve_json()),
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(command))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "verify_failed");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::VerifyFailed);
+    assert_eq!(failure.classification, ProtocolFailureClass::Infrastructure);
+    let verify = result.verify.as_ref().expect("verify");
+    assert!(verify.output.contains("MSB3026"));
+    let core_reason: FailureReason = failure.reason.into();
+    assert_eq!(
+        RunFailureClassifier::classify(core_reason, Some(&verify.output)),
+        FailureClass::Infrastructure
+    );
+    assert_eq!(fake.recorded().sessions.len(), 1);
+    assert!(!has_signal(&events, "reviewer.started"));
+}
+
+#[tokio::test]
+async fn missing_verify_command_is_configuration_failure_without_running_agent() {
+    let env = TestEnv::new("missing-verify");
+    let repo = env.init_repo(PROJECT_ID);
+    let fake = Arc::new(FakeRuntime::new(
+        FakeScript::success("should not run").with_file_edit("src/lib.rs", "nope\n"),
+    ));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(None)),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "verify_command_missing");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    assert!(!error.retryable);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::ConfigurationFailed);
+    assert_eq!(failure.classification, ProtocolFailureClass::Infrastructure);
+    assert!(result.verify.is_none());
+    assert!(result.agent.is_none());
+    assert!(result.reviewer.is_none());
+    // Core classification is Configuration (blocks for attention; not infra retry).
+    let core_reason: FailureReason = failure.reason.into();
+    assert_eq!(
+        RunFailureClassifier::classify(core_reason, None),
+        FailureClass::Configuration
+    );
+    let recorded = fake.recorded();
+    assert!(recorded.sessions.is_empty());
+    assert!(recorded.started_scope.is_none());
+    assert!(!env.worktree_path().exists());
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    assert!(!env.branch_exists(&repo, &task_branch));
+    assert!(has_signal(&events, "failure"));
+}
+
+#[tokio::test]
+async fn commit_failure_is_task_attributable_dirty_tree_and_preserves_worktree() {
+    let env = TestEnv::new("commit-fail");
+    let repo = env.init_repo(PROJECT_ID);
+    fs::write(repo.join(".gitattributes"), "data.bin filter=fail\n").expect("gitattributes");
+    // A failing clean filter makes `git add -A` fail when the agent modifies data.bin.
+    env.fixture_git_ok(
+        &repo,
+        &[
+            "config",
+            "filter.fail.clean",
+            "git rev-parse --verify refs/heads/definitely-missing",
+        ],
+    );
+    env.fixture_git_ok(&repo, &["config", "filter.fail.required", "true"]);
+    env.fixture_git_ok(&repo, &["add", ".gitattributes"]);
+    env.fixture_git_ok(&repo, &["commit", "-m", "add filter attributes"]);
+    let base = env.head_of(&repo, "dev");
+
+    let agent_script =
+        FakeScript::success("Changed data.bin").with_file_edit("data.bin", "agent bytes\n");
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        FakeScript::success(approve_json()),
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "dirty_worktree");
+    assert_eq!(error.classification, ProtocolFailureClass::Task);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::VerifyDirtyTree);
+    assert_eq!(failure.classification, ProtocolFailureClass::Task);
+    assert!(result.dirty_tree);
+    assert!(
+        result.verify.is_none(),
+        "verify must not run after commit failure"
+    );
+    assert!(result.reviewer.is_none());
+    assert_eq!(fake.recorded().sessions.len(), 1);
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    assert_eq!(env.head_of(&repo, &task_branch), base);
+    // Dirty worktree is preserved for the builder.
+    let worktree = env.worktree_path();
+    assert!(worktree.exists());
+    assert!(worktree.join("data.bin").exists());
+    assert_eq!(
+        fs::read_to_string(worktree.join("data.bin")).expect("read dirty file"),
+        "agent bytes\n"
+    );
+    assert!(!env.status_porcelain(&worktree).is_empty());
+    assert!(has_signal(&events, "failure"));
+}
+
+#[tokio::test]
+async fn verify_dirty_tree_is_task_attributable_and_preserves_worktree() {
+    let env = TestEnv::new("verify-dirty");
+    let repo = env.init_repo(PROJECT_ID);
+    let base = env.head_of(&repo, "dev");
+    let agent_script = FakeScript::success("Implemented the feature.")
+        .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        FakeScript::success(approve_json()),
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_dirty_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "verify_dirty_tree");
+    assert_eq!(error.classification, ProtocolFailureClass::Task);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::VerifyDirtyTree);
+    assert_eq!(failure.classification, ProtocolFailureClass::Task);
+    assert!(result.dirty_tree);
+    assert_eq!(result.verify.as_ref().and_then(|v| v.exit_code), Some(0));
+    assert!(result.reviewer.is_none());
+    assert_eq!(fake.recorded().sessions.len(), 1);
+    let head = result.head_commit.clone().expect("head");
+    assert_ne!(head, base);
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    assert_eq!(env.head_of(&repo, &task_branch), head);
+    let worktree = env.worktree_path();
+    assert!(worktree.exists(), "dirty worktree must be preserved");
+    assert!(worktree.join("build-artifact.txt").exists());
+    assert!(!env.status_porcelain(&worktree).is_empty());
+    assert!(has_signal(&events, "failure"));
+}
+
+#[tokio::test]
+async fn dirty_existing_worktree_blocks_prepare_as_infrastructure_untouched() {
+    let env = TestEnv::new("dirty-existing");
+    let repo = env.init_repo(PROJECT_ID);
+    let base = env.head_of(&repo, "dev");
+    let services = env.services();
+    let old_path = env
+        .worktree_service()
+        .prepare(&PrepareRequest::new(PROJECT_ID, TASK_ID, "old-dirty-run"))
+        .expect("prepare existing worktree")
+        .path;
+    fs::write(old_path.join("README.md"), "local dirty edit\n").expect("dirty edit");
+    let dirty_before = env.status_porcelain(&old_path);
+    assert!(!dirty_before.is_empty());
+
+    let fake = Arc::new(FakeRuntime::new(FakeScript::success("must not run")));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "worktree_dirty");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::WorktreeFailed);
+    assert_eq!(failure.classification, ProtocolFailureClass::Infrastructure);
+    assert!(result.reviewer.is_none());
+    assert!(result.agent.is_none());
+    let recorded = fake.recorded();
+    assert!(recorded.sessions.is_empty());
+    assert!(recorded.started_scope.is_none());
+    // Existing dirty worktree and repository left untouched.
+    assert!(old_path.exists());
+    assert_eq!(
+        fs::read_to_string(old_path.join("README.md")).expect("read dirty edit"),
+        "local dirty edit\n"
+    );
+    assert_eq!(env.status_porcelain(&old_path), dirty_before);
+    assert!(!env.worktree_path().exists());
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    assert_eq!(env.head_of(&repo, &task_branch), base);
+    assert_eq!(env.head_of(&repo, "dev"), base);
+    assert!(has_signal(&events, "failure"));
+}
+
+#[tokio::test]
+async fn sync_conflict_blocks_prepare_as_infrastructure_and_preserves_branches() {
+    let env = TestEnv::new("sync-conflict");
+    let repo = env.init_repo(PROJECT_ID);
+    let services = env.services();
+    let prepared = env
+        .worktree_service()
+        .prepare(&PrepareRequest::new(
+            PROJECT_ID,
+            TASK_ID,
+            "old-conflict-run",
+        ))
+        .expect("prepare existing clean worktree");
+    fs::write(prepared.path.join("README.md"), "task branch change\n").expect("task edit");
+    let task_head = env
+        .worktree_service()
+        .commit_all(&prepared.path, "task branch change")
+        .expect("commit task")
+        .expect("commit created");
+    let dev_head = env.commit_file(&repo, "README.md", "dev branch change\n", "dev change");
+    assert!(env.status_porcelain(&prepared.path).is_empty());
+
+    let fake = Arc::new(FakeRuntime::new(FakeScript::success("must not run")));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "worktree_conflict");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::WorktreeFailed);
+    assert_eq!(failure.classification, ProtocolFailureClass::Infrastructure);
+    assert!(fake.recorded().sessions.is_empty());
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    assert_eq!(env.head_of(&repo, &task_branch), task_head);
+    assert_eq!(env.head_of(&repo, "dev"), dev_head);
+    assert!(prepared.path.exists());
+    assert_eq!(
+        fs::read_to_string(prepared.path.join("README.md")).expect("read task worktree"),
+        "task branch change\n"
+    );
+    assert!(env.status_porcelain(&prepared.path).is_empty());
+    assert!(!env.worktree_path().exists());
+    assert!(has_signal(&events, "failure"));
+}
+
+#[tokio::test]
+async fn reviewer_malformed_output_is_reviewer_configuration_failure() {
+    let env = TestEnv::new("reviewer-malformed");
+    let repo = env.init_repo(PROJECT_ID);
+    let agent_script = FakeScript::success("Implemented the feature.")
+        .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        FakeScript::success("this is not the verdict JSON"),
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "reviewer_output_invalid");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    assert!(!error.retryable);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::ReviewerConfigFailed);
+    assert_eq!(failure.classification, ProtocolFailureClass::Infrastructure);
+    let reviewer = result.reviewer.as_ref().expect("reviewer outcome");
+    assert!(
+        reviewer.verdict.is_none(),
+        "malformed output must not approve"
+    );
+    let reviewer_failure = reviewer.failure.as_ref().expect("reviewer failure");
+    assert_eq!(reviewer_failure.code, "reviewer_output_invalid");
+    assert_eq!(
+        reviewer_failure.classification,
+        ProtocolFailureClass::Infrastructure
+    );
+    assert_eq!(reviewer.session_id.as_deref(), Some("fake-ses-2"));
+    assert_eq!(fake.recorded().sessions.len(), 2);
+    assert!(!env.worktree_path().exists());
+    assert!(env.branch_exists(&repo, &task_branch_name(TASK_ID).expect("branch")));
+    assert!(has_signal(&events, "failure"));
+    let core_reason: FailureReason = failure.reason.into();
+    assert_eq!(
+        RunFailureClassifier::classify(core_reason, None),
+        FailureClass::Configuration
+    );
+}
+
+#[tokio::test]
+async fn reviewer_unavailable_is_reviewer_configuration_failure() {
+    let env = TestEnv::new("reviewer-unavailable");
+    let repo = env.init_repo(PROJECT_ID);
+    let agent_script = FakeScript::success("Implemented the feature.")
+        .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    let mut reviewer_script = FakeScript::default();
+    reviewer_script.stream_error = Some(OpenCodeError::offline(
+        "event stream",
+        "reviewer offline password=TEST_ReviewerOfflineSecret",
+    ));
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        reviewer_script,
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "reviewer_config_failed");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    let serialized_error = serde_json::to_string(error).expect("error json");
+    assert!(!serialized_error.contains("TEST_ReviewerOfflineSecret"));
+    assert!(serialized_error.contains(REDACTED));
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::ReviewerConfigFailed);
+    let reviewer = result.reviewer.as_ref().expect("reviewer outcome");
+    assert!(reviewer.verdict.is_none());
+    assert_eq!(
+        reviewer.failure.as_ref().map(|f| f.code.as_str()),
+        Some("reviewer_config_failed")
+    );
+    let recorded = fake.recorded();
+    assert_eq!(recorded.sessions.len(), 2);
+    assert!(recorded.aborts.contains(&"fake-ses-2".to_owned()));
+    assert!(!env.worktree_path().exists());
+    assert!(env.branch_exists(&repo, &task_branch_name(TASK_ID).expect("branch")));
+    assert!(has_signal(&events, "failure"));
+}
+
+#[tokio::test]
+async fn reviewer_mutation_is_rejected_without_approval_and_preserves_worktree() {
+    let env = TestEnv::new("reviewer-mutates");
+    let repo = env.init_repo(PROJECT_ID);
+    let agent_script = FakeScript::success("Implemented the feature.")
+        .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    let mut reviewer_script = FakeScript::success(approve_json());
+    reviewer_script
+        .file_edits
+        .push(atrium_worker::opencode::FakeFileEdit {
+            relative_path: "src/lib.rs".to_owned(),
+            content: "pub fn answer() -> u32 { 666 }\n".to_owned(),
+        });
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        reviewer_script,
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "reviewer_worktree_modified");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::ReviewerConfigFailed);
+    let reviewer = result.reviewer.as_ref().expect("reviewer outcome");
+    assert!(
+        reviewer.verdict.is_none(),
+        "mutated verdict must not be accepted"
+    );
+    assert_eq!(
+        reviewer.failure.as_ref().map(|f| f.code.as_str()),
+        Some("reviewer_worktree_modified")
+    );
+    assert!(result.dirty_tree);
+    let head = result.head_commit.clone().expect("head commit");
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    assert_eq!(env.head_of(&repo, &task_branch), head);
+    let committed = env.fixture_git_ok(&repo, &["show", &format!("{task_branch}:src/lib.rs")]);
+    assert_eq!(committed, "pub fn answer() -> u32 { 42 }\n");
+    let worktree = env.worktree_path();
+    assert!(worktree.exists(), "dirty worktree preserved");
+    assert_eq!(
+        fs::read_to_string(worktree.join("src/lib.rs")).expect("read mutated file"),
+        "pub fn answer() -> u32 { 666 }\n"
+    );
+    assert!(!env.status_porcelain(&worktree).is_empty());
+    assert!(has_signal(&events, "failure"));
+}
+
+#[tokio::test]
+async fn reviewer_reject_fails_run_with_task_attributable_review_rejected() {
+    let env = TestEnv::new("reviewer-reject");
+    let repo = env.init_repo(PROJECT_ID);
+    let agent_script = FakeScript::success("Implemented the feature.")
+        .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        FakeScript::success(reject_json()),
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "review_rejected");
+    assert_eq!(error.classification, ProtocolFailureClass::Task);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::ReviewRejected);
+    assert_eq!(failure.classification, ProtocolFailureClass::Task);
+    let reviewer = result.reviewer.as_ref().expect("reviewer outcome");
+    assert_eq!(reviewer.verdict, Some(ReviewVerdict::Reject));
+    assert_eq!(reviewer.findings.len(), 1);
+    assert_eq!(reviewer.findings[0].severity, ReviewFindingSeverity::Major);
+    assert_eq!(
+        reviewer.feedback.as_deref(),
+        Some("Add a regression test and resubmit.")
+    );
+    assert!(reviewer.failure.is_none());
+    assert!(
+        result
+            .verify
+            .as_ref()
+            .is_some_and(|v| v.exit_code == Some(0))
+    );
+    assert!(result.agent.is_some());
+    assert!(!env.worktree_path().exists());
+    assert!(env.branch_exists(&repo, &task_branch_name(TASK_ID).expect("branch")));
+    assert!(has_signal(&events, "failure"));
+}
+
+#[tokio::test]
+async fn agent_failure_is_task_attributable_opencode_failed() {
+    let env = TestEnv::new("agent-failed");
+    let _repo = env.init_repo(PROJECT_ID);
+    let mut failed = FakeScript::failed(
+        "ProviderError",
+        "The provider rejected the request password=TEST_AgentFailureSecret",
+    );
+    failed.input_tokens = 7;
+    failed.output_tokens = 3;
+    failed.cost_micros = 11;
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![failed]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "opencode_failed");
+    assert_eq!(error.classification, ProtocolFailureClass::Task);
+    let serialized = serde_json::to_string(error).expect("error json");
+    assert!(!serialized.contains("TEST_AgentFailureSecret"));
+    assert!(serialized.contains(REDACTED));
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::OpencodeFailed);
+    assert_eq!(failure.classification, ProtocolFailureClass::Task);
+    assert!(result.verify.is_none());
+    assert!(result.reviewer.is_none());
+    let agent = result.agent.as_ref().expect("agent evidence");
+    assert_eq!(agent.session_id.as_deref(), Some("fake-ses-1"));
+    assert_eq!(agent.usage.input_tokens, 7);
+    assert_eq!(agent.usage.output_tokens, 3);
+    assert_eq!(agent.usage.cost_micros, 11);
+    assert_eq!(fake.recorded().sessions.len(), 1);
+    assert!(!env.worktree_path().exists());
+    assert!(has_signal(&events, "failure"));
+}
+
+#[tokio::test]
+async fn agent_offline_and_timeout_are_infrastructure() {
+    // Offline factory failure.
+    let env = TestEnv::new("agent-offline");
+    let _repo = env.init_repo(PROJECT_ID);
+    let executor = AtriumExecutor::new(Arc::new(
+        |_, _| -> OpenCodeResult<Arc<dyn OpenCodeRuntime>> {
+            Err(OpenCodeError::offline(
+                "connect",
+                "OpenCode unavailable token=atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz password=TEST_OfflineSecret",
+            ))
+        },
+    ));
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(executor, context, &mut receiver).await;
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    assert_eq!(error.code, "opencode_offline");
+    assert!(error.retryable);
+    let serialized = serde_json::to_string(error).expect("error json");
+    assert!(!serialized.contains("TEST_OfflineSecret"));
+    assert!(!serialized.contains("atr_pat_TEST_"));
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::OpencodeOffline);
+    assert_eq!(failure.classification, ProtocolFailureClass::Infrastructure);
+    assert!(result.agent.is_none());
+    assert!(result.verify.is_none());
+    assert!(!env.worktree_path().exists());
+    assert!(has_signal(&events, "failure"));
+
+    // Timeout during the event stream.
+    let env = TestEnv::new("agent-timeout");
+    let _repo = env.init_repo(PROJECT_ID);
+    let mut timed_out = FakeScript::default();
+    timed_out.stream_error = Some(OpenCodeError::timeout(
+        "event stream",
+        Duration::from_secs(1),
+    ));
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![timed_out]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "opencode_timeout");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    assert!(error.retryable);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::Timeout);
+    assert_eq!(failure.classification, ProtocolFailureClass::Infrastructure);
+    assert!(result.verify.is_none());
+    assert!(result.reviewer.is_none());
+    assert!(fake.recorded().aborts.contains(&"fake-ses-1".to_owned()));
+    assert!(!env.worktree_path().exists());
+    assert!(has_signal(&events, "failure"));
+}
+
+struct BlockingRuntime {
+    inner: FakeRuntime,
+    aborted: AtomicBool,
+    stopped: AtomicBool,
+    cancelled_seen: AtomicBool,
+}
+
+impl BlockingRuntime {
+    fn new(script: FakeScript) -> Self {
+        Self {
+            inner: FakeRuntime::new(script),
+            aborted: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            cancelled_seen: AtomicBool::new(false),
+        }
+    }
+}
+
+impl OpenCodeRuntime for BlockingRuntime {
+    fn start(&self, scope: RuntimeScope) -> BoxFuture<'_, OpenCodeResult<RuntimeHealth>> {
+        self.inner.start(scope)
+    }
+
+    fn create_session(
+        &self,
+        request: CreateSessionRequest,
+        cancel: CancelToken,
+    ) -> BoxFuture<'_, OpenCodeResult<SessionInfo>> {
+        self.inner.create_session(request, cancel)
+    }
+
+    fn prompt<'a>(
+        &'a self,
+        session_id: &'a str,
+        prompt: &'a str,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, OpenCodeResult<()>> {
+        self.inner.prompt(session_id, prompt, cancel)
+    }
+
+    fn stream<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _options: StreamOptions,
+        cancel: CancelToken,
+        _on_event: EventCallback<'a>,
+    ) -> BoxFuture<'a, OpenCodeResult<StreamOutcome>> {
+        Box::pin(async move {
+            while !cancel.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.cancelled_seen.store(true, Ordering::SeqCst);
+            Err(OpenCodeError::cancelled("event stream"))
+        })
+    }
+
+    fn abort<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, OpenCodeResult<()>> {
+        self.aborted.store(true, Ordering::SeqCst);
+        self.inner.abort(session_id)
+    }
+
+    fn transcript<'a>(
+        &'a self,
+        session_id: &'a str,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, OpenCodeResult<TranscriptSummary>> {
+        self.inner.transcript(session_id, cancel)
+    }
+
+    fn stats<'a>(
+        &'a self,
+        session_id: &'a str,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, OpenCodeResult<SessionStats>> {
+        self.inner.stats(session_id, cancel)
+    }
+
+    fn stop(&self) -> BoxFuture<'_, OpenCodeResult<()>> {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.inner.stop()
+    }
+}
+
+#[tokio::test]
+async fn cancellation_aborts_runtime_promptly_and_returns_cancelled() {
+    let env = TestEnv::new("cancel-agent");
+    let _repo = env.init_repo(PROJECT_ID);
+    let runtime_impl = Arc::new(BlockingRuntime::new(FakeScript::success("cancelled run")));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&runtime_impl) as Arc<dyn OpenCodeRuntime>;
+    let executor = AtriumExecutor::with_runtime(runtime);
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let cancellation = context.cancellation.clone();
+    let task = tokio::spawn(async move { executor.handle(context).await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let started = Instant::now();
+    cancellation.cancel(CommandCancelReason::LeaseLost);
+    let execution = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("handler should stop promptly")
+        .expect("join handler");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(execution.status, CommandResultStatus::Cancelled);
+    assert!(
+        execution.result.is_none(),
+        "cancelled run must not submit a success result"
+    );
+    assert_eq!(
+        execution.error.as_ref().map(|e| e.code.as_str()),
+        Some("lease_lost")
+    );
+    assert!(runtime_impl.cancelled_seen.load(Ordering::SeqCst));
+    assert!(runtime_impl.aborted.load(Ordering::SeqCst));
+    assert!(runtime_impl.stopped.load(Ordering::SeqCst));
+    let mut events = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        events.push(event);
+    }
+    assert!(!has_signal(&events, "verify.started"));
+    assert!(!has_signal(&events, "reviewer.started"));
+    assert!(!has_signal(&events, "run.finished"));
+}
+
+#[tokio::test]
+async fn cancellation_aborts_verify_command_promptly_and_returns_cancelled() {
+    let env = TestEnv::new("cancel-verify");
+    let _repo = env.init_repo(PROJECT_ID);
+    let agent_script = FakeScript::success("Implemented the feature.")
+        .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        FakeScript::success(approve_json()),
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let executor = AtriumExecutor::with_runtime(runtime);
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&sleep_command()))),
+        Cancellation::new(),
+    );
+    let cancellation = context.cancellation.clone();
+    let task = tokio::spawn(async move { executor.handle(context).await });
+
+    let mut seen_verify_started = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !seen_verify_started {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "verify.started event not observed");
+        let event = tokio::time::timeout(remaining, receiver.recv())
+            .await
+            .expect("event timeout")
+            .expect("event channel closed");
+        if event.payload.get("signal").and_then(Value::as_str) == Some("verify.started") {
+            seen_verify_started = true;
+        }
+    }
+    let cancel_at = Instant::now();
+    cancellation.cancel(CommandCancelReason::LeaseLost);
+    let execution = tokio::time::timeout(Duration::from_secs(7), task)
+        .await
+        .expect("verify command should be cancelled promptly")
+        .expect("join handler");
+    assert!(
+        cancel_at.elapsed() < Duration::from_secs(6),
+        "verify cancellation took {:?}",
+        cancel_at.elapsed()
+    );
+    assert_eq!(execution.status, CommandResultStatus::Cancelled);
+    assert!(execution.result.is_none());
+    assert_eq!(
+        execution.error.as_ref().map(|e| e.code.as_str()),
+        Some("lease_lost")
+    );
+    let mut events = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        events.push(event);
+    }
+    assert!(!has_signal(&events, "verify.finished"));
+    assert!(!has_signal(&events, "reviewer.started"));
+    assert!(!has_signal(&events, "run.finished"));
+    assert_eq!(fake.recorded().sessions.len(), 1);
+}
+
+#[tokio::test]
+async fn secret_redaction_in_events_result_error_and_no_host_git_config_writes() {
+    let env = TestEnv::new("redaction");
+    let repo = env.init_repo(PROJECT_ID);
+    let before_git = host_git_config_snapshot();
+    let pat = "atr_pat_TEST_0123456789abcdefghijklmnopqrstuvwxyz";
+    let agent_summary =
+        format!("Implemented login token={pat} password=TEST_AgentSecret lease={LEASE_TOKEN}");
+    let agent_script = FakeScript::success(agent_summary)
+        .with_usage(10, 5, 100)
+        .with_text_event(format!(
+            "thinking with Authorization: Bearer TEST_BearerSecret and {WORKER_TOKEN}"
+        ))
+        .with_file_edit("src/lib.rs", "pub fn login() -> bool { true }\n");
+    let reviewer_summary = json!({
+        "verdict": "approve",
+        "summary": format!("Approved with token={pat}"),
+        "findings": [{
+            "file": "src/lib.rs",
+            "line": 1,
+            "severity": "minor",
+            "message": "note password=TEST_FindingSecret"
+        }],
+        "feedback": "feedback token=TEST_ReviewerSecret password=TEST_ReviewSecret"
+    })
+    .to_string();
+    let reviewer_script = FakeScript::success(reviewer_summary);
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        reviewer_script,
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let verify_secret = "echo password=TEST_VerifySecret".to_owned();
+    let mut payload = run_task_payload_with(
+        Some(&verify_secret),
+        TaskKind::Implementation,
+        "Fix password=TEST_TitleSecret issue",
+        &reviewer_template_text(),
+    );
+    payload.feedback.previous_feedback = None;
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(payload),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+    assert_eq!(execution.status, CommandResultStatus::Succeeded);
+    let secrets = [
+        LEASE_TOKEN,
+        WORKER_TOKEN,
+        pat,
+        "TEST_AgentSecret",
+        "TEST_BearerSecret",
+        "TEST_FindingSecret",
+        "TEST_ReviewerSecret",
+        "TEST_ReviewSecret",
+        "TEST_VerifySecret",
+        "TEST_TitleSecret",
+    ];
+    let execution_json = execution_json(&execution);
+    let events_json = serde_json::to_string(&event_payloads(&events)).expect("events json");
+    for secret in secrets {
+        assert!(
+            !execution_json.contains(secret),
+            "secret {secret} leaked in execution result"
+        );
+        assert!(
+            !events_json.contains(secret),
+            "secret {secret} leaked in events"
+        );
+    }
+    assert!(execution_json.contains(REDACTED));
+    assert!(events_json.contains(REDACTED));
+
+    let recorded = fake.recorded();
+    let prompts_json = serde_json::to_string(&recorded.prompts).expect("prompts json");
+    for secret in secrets {
+        assert!(
+            !prompts_json.contains(secret),
+            "secret {secret} leaked in prompts"
+        );
+    }
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    let commit_message = env.fixture_git_ok(
+        &repo,
+        &[
+            "log",
+            "-1",
+            "--format=%B",
+            &format!("refs/heads/{task_branch}"),
+        ],
+    );
+    assert!(!commit_message.contains("TEST_TitleSecret"));
+    assert!(commit_message.contains(REDACTED));
+    assert_eq!(before_git, host_git_config_snapshot());
+}
+
+#[tokio::test]
+async fn payload_branch_guards_reject_main_master_and_mismatches() {
+    let env = TestEnv::new("guards");
+    let repo = env.init_repo(PROJECT_ID);
+    let fake = Arc::new(FakeRuntime::new(FakeScript::success("must not run")));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+
+    let cases: Vec<(&str, PayloadMutation)> = vec![
+        (
+            "protected_branch",
+            Box::new(|payload| {
+                payload.project.default_branch = "main".to_owned();
+                payload.worktree.base_ref = "main".to_owned();
+            }),
+        ),
+        (
+            "protected_branch",
+            Box::new(|payload| {
+                payload.worktree.branch = "main".to_owned();
+            }),
+        ),
+        (
+            "protected_branch",
+            Box::new(|payload| {
+                payload.worktree.base_ref = "master".to_owned();
+            }),
+        ),
+        (
+            "branch_mismatch",
+            Box::new(|payload| {
+                payload.worktree.base_ref = "release".to_owned();
+            }),
+        ),
+        (
+            "branch_mismatch",
+            Box::new(|payload| {
+                payload.worktree.branch = "atrium/task-other".to_owned();
+            }),
+        ),
+        (
+            "invalid_payload",
+            Box::new(|payload| {
+                payload.task.title = String::new();
+            }),
+        ),
+    ];
+    for (expected_code, mutate) in cases {
+        let mut payload = run_task_payload(Some(&verify_ok_command()));
+        mutate(&mut payload);
+        let (context, mut receiver) = context_for(
+            &services,
+            CommandPayload::RunTask(payload),
+            Cancellation::new(),
+        );
+        let (execution, events) = run_context(
+            AtriumExecutor::with_runtime(runtime.clone()),
+            context,
+            &mut receiver,
+        )
+        .await;
+        assert_eq!(execution.status, CommandResultStatus::Failed);
+        let error = execution.error.as_ref().expect("error");
+        assert_eq!(error.code, expected_code);
+        assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+        let result = expect_run_result(&execution);
+        let failure = result.failure.as_ref().expect("failure");
+        assert_eq!(failure.reason, WireFailureReason::ConfigurationFailed);
+        assert!(result.verify.is_none());
+        assert!(has_signal(&events, "failure"));
+    }
+    let recorded = fake.recorded();
+    assert!(recorded.sessions.is_empty());
+    assert!(!env.worktree_path().exists());
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    assert!(!env.branch_exists(&repo, &task_branch));
+}
+
+#[tokio::test]
+async fn audit_task_is_read_only_and_skips_commit_verify_reviewer() {
+    let env = TestEnv::new("audit");
+    let repo = env.init_repo(PROJECT_ID);
+    let base = env.head_of(&repo, "dev");
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![FakeScript::success(
+        "Audit report: no issues found.",
+    )]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let payload = run_task_payload_with(
+        None,
+        TaskKind::Audit,
+        "Audit repository",
+        &reviewer_template_text(),
+    );
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(payload),
+        Cancellation::new(),
+    );
+    let (execution, _events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+    assert_eq!(execution.status, CommandResultStatus::Succeeded);
+    let result = expect_run_result(&execution);
+    assert_eq!(result.base_commit.as_deref(), Some(base.as_str()));
+    assert_eq!(result.head_commit.as_deref(), Some(base.as_str()));
+    assert!(result.commits.is_empty());
+    assert!(result.changed_files.is_empty());
+    assert!(result.verify.is_none());
+    assert!(result.reviewer.is_none());
+    assert!(result.failure.is_none());
+    assert!(result.agent.is_some());
+    assert!(
+        result
+            .summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("Audit report"))
+    );
+    assert_eq!(fake.recorded().sessions.len(), 1);
+    assert!(!env.worktree_path().exists());
+
+    // Audit agent modifying the worktree is rejected as read-only violation.
+    let env2 = TestEnv::new("audit-modified");
+    let _repo2 = env2.init_repo(PROJECT_ID);
+    let fake2 = Arc::new(FakeRuntime::new(
+        FakeScript::success("Audit done but edited files.")
+            .with_file_edit("src/lib.rs", "modified\n"),
+    ));
+    let runtime2: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake2) as Arc<dyn OpenCodeRuntime>;
+    let services2 = env2.services();
+    let payload2 = run_task_payload_with(
+        None,
+        TaskKind::Audit,
+        "Audit repository",
+        &reviewer_template_text(),
+    );
+    let (context2, mut receiver2) = context_for(
+        &services2,
+        CommandPayload::RunTask(payload2),
+        Cancellation::new(),
+    );
+    let (execution2, _events2) = run_context(
+        AtriumExecutor::with_runtime(runtime2),
+        context2,
+        &mut receiver2,
+    )
+    .await;
+    assert_eq!(execution2.status, CommandResultStatus::Failed);
+    let error = execution2.error.as_ref().expect("error");
+    assert_eq!(error.code, "audit_worktree_modified");
+    assert_eq!(error.classification, ProtocolFailureClass::Task);
+    let result2 = expect_run_result(&execution2);
+    assert_eq!(
+        result2.failure.as_ref().map(|f| f.reason),
+        Some(WireFailureReason::VerifyDirtyTree)
+    );
+    assert!(result2.dirty_tree);
+    assert!(env2.worktree_path().exists());
+    assert!(env2.worktree_path().join("src/lib.rs").exists());
+}
+
+#[tokio::test]
+async fn fake_opencode_http_server_runs_agent_and_reviewer_sessions() {
+    let mut server_config = FakeServerConfig::default();
+    server_config.summary = approve_json();
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start fake OpenCode server");
+    let base_url = server.base_url().to_owned();
+    let executor = AtriumExecutor::new(Arc::new(
+        move |config: &OpenCodeConfig,
+              _runner: &CommandRunner|
+              -> OpenCodeResult<Arc<dyn OpenCodeRuntime>> {
+            let mut config = config.clone();
+            config.process = None;
+            config.base_url = base_url.clone();
+            let client = OpenCodeClient::new(config)?;
+            Ok(Arc::new(client) as Arc<dyn OpenCodeRuntime>)
+        },
+    ));
+    let env = TestEnv::new("fake-http");
+    let repo = env.init_repo(PROJECT_ID);
+    let base = env.head_of(&repo, "dev");
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, _events) = run_context(executor, context, &mut receiver).await;
+    assert_eq!(execution.status, CommandResultStatus::Succeeded);
+    let result = expect_run_result(&execution);
+    assert_eq!(result.base_commit.as_deref(), Some(base.as_str()));
+    assert_eq!(result.head_commit.as_deref(), Some(base.as_str()));
+    assert!(result.changed_files.is_empty());
+    let agent = result.agent.as_ref().expect("agent stats");
+    assert_eq!(agent.session_id.as_deref(), Some("ses_fake_1"));
+    assert_eq!(agent.model.as_deref(), Some("anthropic/claude-test"));
+    assert_eq!(agent.usage.input_tokens, 120);
+    assert_eq!(agent.usage.output_tokens, 45);
+    assert_eq!(agent.usage.cost_micros, 12_500);
+    let reviewer = result.reviewer.as_ref().expect("reviewer outcome");
+    assert_eq!(reviewer.verdict, Some(ReviewVerdict::Approve));
+    assert_eq!(reviewer.session_id.as_deref(), Some("ses_fake_1"));
+    let requests = server.requests();
+    let prompt_requests = requests
+        .iter()
+        .filter(|request| request.path.ends_with("/prompt"))
+        .count();
+    assert_eq!(
+        prompt_requests, 2,
+        "agent and reviewer prompts should be sent"
+    );
+    let first_prompt = server
+        .request_body_ending_with("/prompt")
+        .expect("agent prompt body");
+    assert!(first_prompt.contains("Work on the task inside the prepared worktree."));
+    assert!(!env.worktree_path().exists());
+}

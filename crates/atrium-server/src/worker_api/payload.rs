@@ -31,9 +31,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::api::http::timestamp_from_datetime;
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::queue::{
-    ClaimedCommand, CommandKind as QueueCommandKind, QueueService, parse_failure_reason,
-};
+use crate::queue::{ClaimedCommand, CommandKind as QueueCommandKind, QueueService};
 use crate::worker_api::http::internal_error;
 
 /// Maximum serialized redacted project settings embedded in a command payload.
@@ -46,11 +44,6 @@ struct ProjectContext {
     verify_command: Option<String>,
     review_policy: WireMergePolicy,
     settings: Metadata,
-}
-
-struct ReviewFeedback {
-    previous_feedback: Option<String>,
-    feedback_signature: Option<String>,
 }
 
 fn parse_review_policy(raw: &str) -> ApiResult<WireMergePolicy> {
@@ -126,56 +119,6 @@ async fn load_project_context(state: &AppState, project_id: Uuid) -> ApiResult<P
     })
 }
 
-async fn load_latest_review_feedback(state: &AppState, task_id: Uuid) -> ApiResult<ReviewFeedback> {
-    let row = sqlx::query(
-        "SELECT feedback, feedback_signature FROM review_decisions \
-         WHERE task_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
-    )
-    .bind(task_id)
-    .fetch_optional(state.pool())
-    .await
-    .map_err(|error| internal_error("worker feedback lookup failed", &error))?;
-    let Some(row) = row else {
-        return Ok(ReviewFeedback {
-            previous_feedback: None,
-            feedback_signature: None,
-        });
-    };
-    let feedback: Option<String> = row
-        .try_get("feedback")
-        .map_err(|_| ApiError::internal_error())?;
-    let signature: Option<String> = row
-        .try_get("feedback_signature")
-        .map_err(|_| ApiError::internal_error())?;
-    Ok(ReviewFeedback {
-        previous_feedback: feedback
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty()),
-        feedback_signature: signature.filter(|value| !value.trim().is_empty()),
-    })
-}
-
-async fn load_previous_failure_reason(
-    state: &AppState,
-    task_id: Uuid,
-    current_run_id: Uuid,
-) -> ApiResult<Option<WireFailureReason>> {
-    let raw: Option<String> = sqlx::query_scalar(
-        "SELECT failure_reason FROM runs \
-         WHERE task_id = $1 AND id <> $2 AND failure_reason IS NOT NULL \
-         ORDER BY attempt_number DESC, id DESC LIMIT 1",
-    )
-    .bind(task_id)
-    .bind(current_run_id)
-    .fetch_optional(state.pool())
-    .await
-    .map_err(|error| internal_error("worker previous run lookup failed", &error))?;
-    Ok(raw
-        .as_deref()
-        .and_then(parse_failure_reason)
-        .map(WireFailureReason::from))
-}
-
 fn rendered_prompt_payload(rendered: &RenderedPrompt) -> ApiResult<PromptPayload> {
     let sha256 = Sha256Hash::parse(&rendered.sha256_prefixed())
         .map_err(|_| internal_error("rendered prompt hash is invalid", &"sha256"))?;
@@ -228,15 +171,22 @@ async fn build_run_task_payload(
         .await
         .map_err(|error| internal_error("worker task lookup failed", &error))?
         .ok_or_else(|| internal_error("worker command task is missing", &"task"))?;
-    let feedback = load_latest_review_feedback(state, task.id).await?;
-    let previous_failure = load_previous_failure_reason(state, task.id, run.id).await?;
+    let feedback = crate::runs::load_task_feedback_for_run(state.pool(), task.id, Some(run.id))
+        .await
+        .map_err(|error| internal_error("worker feedback lookup failed", &error))?;
+    let previous_failure = feedback
+        .as_ref()
+        .and_then(|feedback| feedback.failure_reason)
+        .map(WireFailureReason::from);
     let task_branch = task
         .branch_name
         .clone()
         .filter(|branch| !branch.trim().is_empty())
         .unwrap_or_else(|| format!("atrium/task-{}", task.id));
     let acceptance_criteria = task.acceptance_criteria.clone().unwrap_or_default();
-    let previous_feedback = feedback.previous_feedback.clone();
+    let previous_feedback = feedback
+        .as_ref()
+        .and_then(|feedback| feedback.previous_feedback.clone());
     let reviewer_head_commit = run.head_commit.clone();
     let reviewer_base_commit = run.base_commit.clone();
 
@@ -289,8 +239,18 @@ async fn build_run_task_payload(
         base_ref: project.default_branch.clone(),
     };
     let feedback_signature = feedback
-        .feedback_signature
+        .as_ref()
+        .and_then(|feedback| feedback.feedback_signature.clone())
         .or_else(|| task.last_feedback_signature.clone());
+    let same_signature_streak = feedback
+        .as_ref()
+        .map_or(task.same_signature_streak, |feedback| {
+            feedback.same_signature_streak
+        });
+    let needs_attention_reason = feedback
+        .as_ref()
+        .and_then(|feedback| feedback.needs_attention_reason.clone())
+        .or_else(|| task.needs_attention_reason.clone());
     let payload = RunTaskPayload {
         task: RunTaskTask {
             title: task.title.clone(),
@@ -319,8 +279,8 @@ async fn build_run_task_payload(
             previous_feedback,
             failure_reason: previous_failure,
             feedback_signature,
-            same_signature_streak: task.same_signature_streak,
-            needs_attention_reason: task.needs_attention_reason.clone(),
+            same_signature_streak,
+            needs_attention_reason,
         },
         limits: RunTaskLimits::default(),
     };

@@ -1,0 +1,130 @@
+//! Task queue feedback access shared with worker payload construction.
+//!
+//! The worker `run_task` payload is rendered when a worker claims a command; it reads the latest
+//! review decision feedback/findings, the previous run failure reason and the task's feedback
+//! signature/streak/attention reason from persisted rows. Keeping this read model in one public
+//! function gives P2-07/CLI/tests a stable seam and ensures completed review feedback is carried
+//! into the next attempt's prompt and `RunTaskFeedback`.
+
+use atrium_core::FailureReason;
+use serde_json::Value;
+use sqlx::types::Json;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::queue::{QueueError, parse_failure_reason};
+use crate::runs::evidence::redact_bounded;
+
+/// Persisted feedback/failure context for a task's next worker attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFeedbackContext {
+    /// Latest review/human/verify feedback text (with structured findings appended).
+    pub previous_feedback: Option<String>,
+    /// Canonical feedback signature of the latest rejection or the task's stored signature.
+    pub feedback_signature: Option<String>,
+    /// Typed failure reason of the previous run when available.
+    pub failure_reason: Option<FailureReason>,
+    /// Consecutive repeats of the current feedback signature.
+    pub same_signature_streak: u32,
+    /// Why the task currently needs human attention, when blocked.
+    pub needs_attention_reason: Option<String>,
+}
+
+fn format_previous_feedback(feedback: Option<&str>, findings: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(feedback) = feedback.map(str::trim).filter(|text| !text.is_empty()) {
+        parts.push(feedback.to_owned());
+    }
+    if let Ok(findings) =
+        serde_json::from_value::<Vec<atrium_contracts::domain::ReviewFinding>>(findings.clone())
+    {
+        for finding in findings.iter().take(20) {
+            let file = finding.file.trim();
+            let location = match (file.is_empty(), finding.line) {
+                (false, Some(line)) => format!("{file}:{line}"),
+                (false, None) => file.to_owned(),
+                (true, Some(line)) => format!("line {line}"),
+                (true, None) => "general".to_owned(),
+            };
+            parts.push(format!(
+                "- [{}] {location}: {}",
+                finding.severity.as_str(),
+                finding.message.trim()
+            ));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(redact_bounded(&parts.join("\n"), 16_000))
+    }
+}
+
+/// Loads the task feedback context for worker payload construction.
+///
+/// `current_run_id` excludes the run currently being built from the "previous failure reason"
+/// lookup so its own row is not reported as prior failure context.
+///
+/// # Errors
+///
+/// Returns database errors when PostgreSQL queries fail.
+pub async fn load_task_feedback_for_run(
+    pool: &PgPool,
+    task_id: Uuid,
+    current_run_id: Option<Uuid>,
+) -> Result<Option<TaskFeedbackContext>, QueueError> {
+    let task_row = sqlx::query(
+        "SELECT last_feedback_signature, same_signature_streak, needs_attention_reason \
+         FROM tasks WHERE id = $1",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(task_row) = task_row else {
+        return Ok(None);
+    };
+    let task_signature: Option<String> = task_row.try_get("last_feedback_signature")?;
+    let streak_i32: i32 = task_row.try_get("same_signature_streak")?;
+    let same_signature_streak = u32::try_from(streak_i32.max(0)).unwrap_or(0);
+    let needs_attention_reason: Option<String> = task_row.try_get("needs_attention_reason")?;
+
+    let decision_row = sqlx::query(
+        "SELECT feedback, feedback_signature, findings FROM review_decisions \
+         WHERE task_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await?;
+    let mut previous_feedback = None;
+    let mut decision_signature = None;
+    if let Some(row) = decision_row {
+        let feedback: Option<String> = row.try_get("feedback")?;
+        let signature: Option<String> = row.try_get("feedback_signature")?;
+        let findings: Json<Value> = row.try_get("findings")?;
+        previous_feedback = format_previous_feedback(feedback.as_deref(), &findings.0);
+        decision_signature = signature.filter(|value| !value.trim().is_empty());
+    }
+    let feedback_signature =
+        decision_signature.or_else(|| task_signature.filter(|value| !value.trim().is_empty()));
+
+    let previous_failure_raw: Option<String> = sqlx::query_scalar(
+        "SELECT failure_reason FROM runs \
+         WHERE task_id = $1 AND failure_reason IS NOT NULL \
+           AND ($2::uuid IS NULL OR id <> $2) \
+         ORDER BY attempt_number DESC, id DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(current_run_id)
+    .fetch_optional(pool)
+    .await?;
+    let failure_reason = previous_failure_raw
+        .as_deref()
+        .and_then(parse_failure_reason);
+    Ok(Some(TaskFeedbackContext {
+        previous_feedback,
+        feedback_signature,
+        failure_reason,
+        same_signature_streak,
+        needs_attention_reason,
+    }))
+}

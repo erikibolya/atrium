@@ -649,7 +649,8 @@ async fn cli_prototype_seeds_and_drives_api_without_leaking_secrets() {
         .unwrap();
     assert_eq!(artifact_row, 1);
 
-    // Review command reaches the gated endpoint: non-zero exit, typed redacted error, no token.
+    // Review command reaches the P2-06 review endpoint: non-zero exit on a non-awaiting run,
+    // typed redacted error, no decision written and no token echoed.
     let review = run_cli(
         &[
             base_args[0],
@@ -675,11 +676,15 @@ async fn cli_prototype_seeds_and_drives_api_without_leaking_secrets() {
         review.stderr
     );
     assert!(
-        review.stderr.contains("dependency_unavailable"),
+        review.stderr.contains("conflict"),
         "stderr={}",
         review.stderr
     );
-    assert!(review.stderr.contains("P2-06"));
+    assert!(
+        review.stderr.contains("Run is not awaiting review."),
+        "stderr={}",
+        review.stderr
+    );
     assert!(!review.stdout.contains(&pat));
     assert!(!review.stderr.contains(&pat));
     let decisions: i64 =

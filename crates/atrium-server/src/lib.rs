@@ -20,6 +20,8 @@ pub mod events_api;
 pub mod health;
 pub mod projects;
 pub mod queue;
+pub mod review;
+pub mod runs;
 pub mod tokens;
 pub mod worker_api;
 
@@ -79,7 +81,7 @@ impl AppState {
             auth,
             artifacts: Arc::new(artifacts::ArtifactStore::from_env()),
             sse_config: events_api::SseConfig::from_env(),
-            worker_completion_hook: Arc::new(queue::NoopCompletionHook),
+            worker_completion_hook: Arc::new(runs::RunsCompletionHook::new()),
         }
     }
 

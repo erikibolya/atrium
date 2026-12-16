@@ -406,7 +406,8 @@ async fn runs_detail_evidence_events_cancel_and_review_gate() {
     .await;
     pat_run_denied.assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
 
-    // Review endpoint is explicitly gated until P2-06 lands but enforces authz/validation first.
+    // Review endpoint enforces authz/validation first, then the P2-06 review service rejects
+    // decisions when the run is not awaiting review.
     let review_url = format!("/api/v1/runs/{run_id}/review");
     let review_body = json!({"decision": "reject", "feedback": "please fix"});
     let viewer_review = send_json(
@@ -454,7 +455,7 @@ async fn runs_detail_evidence_events_cancel_and_review_gate() {
     )
     .await;
     invalid_review.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
-    let gated = send_json(
+    let not_awaiting = send_json(
         &app,
         Method::POST,
         &review_url,
@@ -462,10 +463,10 @@ async fn runs_detail_evidence_events_cancel_and_review_gate() {
         Some(&review_body),
     )
     .await;
-    gated.assert_error(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable");
+    not_awaiting.assert_error(StatusCode::CONFLICT, "conflict");
     assert_eq!(
-        gated.body["error"]["message"],
-        "Review decisions require the P2-06 review service."
+        not_awaiting.body["error"]["message"],
+        "Run is not awaiting review."
     );
     let decisions_after: i64 =
         sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE run_id = $1")
@@ -475,7 +476,7 @@ async fn runs_detail_evidence_events_cancel_and_review_gate() {
             .unwrap();
     assert_eq!(
         decisions_after, 1,
-        "gated review endpoint writes no decisions"
+        "rejected review decision writes no decisions"
     );
 
     let pat_review_denied = send_json(
@@ -496,7 +497,7 @@ async fn runs_detail_evidence_events_cancel_and_review_gate() {
         "review-pat",
     )
     .await;
-    let pat_review_gated = send_json(
+    let pat_review_rejected = send_json(
         &app,
         Method::POST,
         &review_url,
@@ -504,7 +505,7 @@ async fn runs_detail_evidence_events_cancel_and_review_gate() {
         Some(&review_body),
     )
     .await;
-    pat_review_gated.assert_error(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable");
+    pat_review_rejected.assert_error(StatusCode::CONFLICT, "conflict");
     let pat_review_ro = create_pat(
         &app.pool,
         member,

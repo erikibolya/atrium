@@ -1,15 +1,15 @@
-//! Atrium headless worker binary entry point (P2-02 transport/runtime shell).
+//! Atrium headless worker binary entry point (P2-02 transport/runtime shell + P2-06 executor).
 //!
-//! P2-06 registers the real `run_task`/`merge_run` executor by constructing
-//! [`atrium_worker::runtime::WorkerRuntime::new`] with its [`CommandHandler`] implementation.
-//! Until then this binary uses [`UnavailableExecutorHandler`], which reports a typed
-//! infrastructure failure instead of pretending work succeeded.
+//! The binary registers the real `run_task`/`merge_run` [`AtriumExecutor`] with the worker
+//! runtime. The executor uses the P2-05 `OpenCode` HTTP+SSE adapter (launching the configured
+//! `OpenCode` binary per session), the P2-03 worktree service and the P2-04 bounded command runner.
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use atrium_worker::config::{WorkerConfig, build_commit, worker_version};
-use atrium_worker::runtime::{UnavailableExecutorHandler, WorkerRuntime};
+use atrium_worker::executor::AtriumExecutor;
+use atrium_worker::runtime::WorkerRuntime;
 
 const HELP: &str = "\
 atrium-worker — Atrium headless worker (worker protocol v1)
@@ -77,7 +77,7 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let runtime = match WorkerRuntime::new(config, Arc::new(UnavailableExecutorHandler)) {
+    let runtime = match WorkerRuntime::new(config, Arc::new(AtriumExecutor::real())) {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("atrium-worker: startup error: {error}");

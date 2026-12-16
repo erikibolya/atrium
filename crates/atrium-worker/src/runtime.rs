@@ -1,10 +1,10 @@
 //! Async worker runtime shell (P2-02): registration, heartbeat, claim loop, lease renewal, event
 //! batching, idempotent result submission, cancellation and graceful shutdown.
 //!
-//! The runtime is transport/execution agnostic through the [`CommandHandler`] trait: P2-06 plugs
-//! the real `run_task`/`merge_run` executor into [`WorkerRuntime::new`], while tests use scripted
-//! handlers. The default binary uses [`UnavailableExecutorHandler`] until P2-06 registers the
-//! executor; it reports an infrastructure failure instead of pretending work was done.
+//! The runtime is transport/execution agnostic through the [`CommandHandler`] trait: the worker
+//! binary registers the P2-06 `AtriumExecutor` (`run_task`/`merge_run`), while tests use scripted
+//! handlers. [`UnavailableExecutorHandler`] remains as an explicit fallback that reports an
+//! infrastructure failure instead of pretending work was done.
 //!
 //! # Cancellation and lease loss
 //!
@@ -252,6 +252,23 @@ pub struct EventSink {
 }
 
 impl EventSink {
+    /// Creates an in-memory sink and receiver pair for handler tests/embedding.
+    ///
+    /// Production runtime tasks construct an [`EventSink`] over the batched uploader channel;
+    /// this exposes the same redaction/sequence behavior to direct handler tests.
+    #[must_use]
+    pub fn channel(redaction: RedactionConfig) -> (Self, mpsc::Receiver<WorkerRunEvent>) {
+        let (sender, receiver) = mpsc::channel(256);
+        (
+            Self {
+                sender,
+                sequence: Arc::new(Mutex::new(0)),
+                redaction,
+            },
+            receiver,
+        )
+    }
+
     /// Emits one bounded/redacted run event.
     pub async fn emit(&self, event_type: WorkerRunEventType, payload: Value) {
         let payload = sanitize_event_payload(&self.redaction, &payload);

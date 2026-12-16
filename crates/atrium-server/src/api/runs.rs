@@ -7,15 +7,13 @@
 //! - `POST /api/v1/runs/{run_id}/cancel`
 //! - `POST /api/v1/runs/{run_id}/review`
 //!
-//! ## Review integration seam (P2-06)
+//! ## Review decision integration (P2-06)
 //!
-//! Human review decisions are owned by P2-06 (`src/review/**`). Until that service lands, the
-//! review route authenticates, authorizes (`Capability::TaskReview`, PAT `task:review`,
-//! read-only/archive checks) and validates the request body, then returns a typed
-//! `503 dependency_unavailable` instead of writing a decision or faking lifecycle transitions in
-//! SQL. P2-06 replaces the gated return inside [`submit_review`] with its transactional decision
-//! service (insert decision + feedback gate + policy merge enqueue) without changing this route,
-//! DTOs or authorization checks.
+//! The review route authenticates, authorizes (`Capability::TaskReview`, PAT `task:review`,
+//! read-only/archive checks), validates the request body and dispatches to the transactional
+//! [`crate::review::submit_human_review`] service, which inserts the human decision, applies the
+//! deterministic feedback gate or policy merge enqueue and returns the contract response. A run
+//! that is not awaiting review or already completed returns `409 conflict`.
 
 use atrium_contracts::common::{ActorKind, ActorRef, Metadata, TokenUsage};
 use atrium_contracts::domain::{
@@ -559,15 +557,26 @@ async fn submit_review(
     let body: ReviewSubmitRequest = read_json_body(request).await?;
     validate_body(&body)?;
     check_expected_revision(None, if_match, access.run.revision)?;
-    let _ = (actor, context, body, access);
-
-    // INTEGRATION SEAM (P2-06): call the review service inside one transaction (insert human
-    // ReviewDecision, apply the shared core feedback gate, enqueue merge under policy) and return
-    // `ReviewSubmitResponse`. Until that service exists, P2-07 stays explicitly gated rather than
-    // writing a decision or faking task/run transitions in SQL.
-    Err(ApiError::new(
-        ErrorCode::DependencyUnavailable,
-        "Review decisions require the P2-06 review service.",
+    let outcome = crate::review::submit_human_review(
+        state.pool(),
+        crate::review::HumanReviewRequest {
+            run_id,
+            actor_account_id: actor.account_id,
+            request: body,
+            expected_revision: if_match,
+            context: crate::review::HumanReviewContext {
+                request_id: Some(context.request_id),
+                ip_address: context.ip_address.clone(),
+                user_agent: context.user_agent.clone(),
+                token_id: actor
+                    .principal
+                    .token_id
+                    .map(atrium_contracts::PatId::as_uuid),
+            },
+            now: state.auth().now(),
+        },
     )
-    .with_retry_after_ms(1_000))
+    .await
+    .map_err(map_queue_error)?;
+    json_ok(&outcome.response, Some(outcome.run.revision))
 }

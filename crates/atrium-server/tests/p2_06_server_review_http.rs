@@ -1,0 +1,1143 @@
+//! P2-06 human review endpoint integration tests (real PostgreSQL + Axum router).
+//!
+//! Exercises the P2-06 human review service through `POST /api/v1/runs/{run_id}/review`: auth
+//! matrix (viewer/tester/agent token/outsider/PAT scope/read-only/CSRF), approve policy merge
+//! enqueue, `reject`/`request_changes` feedback signature gate (new signature -> `Ready` with next
+//! command and carried feedback; same signature -> Blocked), DesignStudy/VisualTask auto-merge
+//! restrictions, `DesignStudy` human approve without merge, `VisualTask` human approve merge, stale
+//! revision conflicts and idempotency/conflict rules when not awaiting review/already merged.
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::unreadable_literal
+)]
+
+mod p2_07_support;
+mod support;
+
+use atrium_contracts::common::TokenUsage;
+use atrium_contracts::domain::ReviewVerdict as WireVerdict;
+use atrium_contracts::scopes::Scope;
+use atrium_contracts::worker::{
+    AgentRunStats, CommitSummary, MergeRunResult, ReviewerOutcome, RunTaskResult, VerifyEvidence,
+};
+use atrium_core::{FailureReason, TaskKind};
+use atrium_server::queue::{
+    ClaimContext, ClaimedCommand, CommandCompletionStatus, CommandKind, CompleteCommandRequest,
+    CreateTaskInput, QueueActor, QueueService, QueueTaskRequest,
+};
+use atrium_server::runs::load_task_feedback_for_run;
+use atrium_server::tokens::{NewAgentToken, TokenKind, TokenRepository, generate_token};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Row};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use p2_07_support::{
+    TestApp, add_membership, bearer_headers, create_pat, login, seed_account, seed_project,
+    seed_worker, send_json,
+};
+use support::db::migrated_test_db_or_skip;
+
+fn new_id() -> Uuid {
+    Uuid::now_v7()
+}
+
+async fn configure_project(pool: &PgPool, project: Uuid, policy: &str, verify: &str) {
+    sqlx::query("UPDATE projects SET review_policy = $1, verify_command = $2 WHERE id = $3")
+        .bind(policy)
+        .bind(verify)
+        .bind(project)
+        .execute(pool)
+        .await
+        .expect("configure project");
+}
+
+fn approve_result(branch: &str) -> RunTaskResult {
+    RunTaskResult {
+        branch_name: Some(branch.to_owned()),
+        base_branch: Some("dev".to_owned()),
+        base_commit: Some("base111".to_owned()),
+        head_commit: Some("head222".to_owned()),
+        commits: vec![CommitSummary {
+            sha: "head222".to_owned(),
+            subject: "Implement task".to_owned(),
+        }],
+        changed_files: vec!["src/lib.rs".to_owned()],
+        diff_stat: Some("1 file changed".to_owned()),
+        diff_summary: None,
+        verify: Some(VerifyEvidence {
+            command: "verify.sh".to_owned(),
+            exit_code: Some(0),
+            timed_out: false,
+            duration_ms: 12,
+            output: "tests passed".to_owned(),
+            output_truncated: false,
+        }),
+        agent: Some(AgentRunStats {
+            session_id: Some("ses_p206".to_owned()),
+            model: Some("fixture/model".to_owned()),
+            duration_ms: Some(50),
+            usage: TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_micros: 1000,
+            },
+            stats: serde_json::Map::new(),
+        }),
+        reviewer: Some(ReviewerOutcome {
+            verdict: Some(WireVerdict::Approve),
+            findings: Vec::new(),
+            feedback: Some("Approved".to_owned()),
+            summary: Some("Approved".to_owned()),
+            failure: None,
+            session_id: Some("rev_p206".to_owned()),
+        }),
+        failure: None,
+        dirty_tree: false,
+        summary: Some("Completed task".to_owned()),
+        artifacts: Vec::new(),
+    }
+}
+
+async fn queue_task(
+    service: &QueueService,
+    project: Uuid,
+    owner: Uuid,
+    kind: TaskKind,
+    title: &str,
+    now: OffsetDateTime,
+) -> Uuid {
+    let task = service
+        .create_task(&CreateTaskInput {
+            project_id: project,
+            parent_id: None,
+            title: title.to_owned(),
+            description: Some("P2-06 review HTTP test task".to_owned()),
+            kind,
+            priority: 0,
+            role_key: Some("programmer".to_owned()),
+            acceptance_criteria: Some("Verify passes and reviewer approves.".to_owned()),
+            retry_guidance: None,
+            actor: QueueActor::User(owner),
+            now,
+        })
+        .await
+        .expect("create task");
+    service
+        .queue_task(&QueueTaskRequest {
+            task_id: task.id,
+            expected_revision: None,
+            payload: Some(json!({})),
+            priority: None,
+            actor: QueueActor::User(owner),
+            now,
+        })
+        .await
+        .expect("queue task");
+    task.id
+}
+
+async fn claim_task(
+    service: &QueueService,
+    worker: Uuid,
+    project: Uuid,
+    now: OffsetDateTime,
+) -> ClaimedCommand {
+    service
+        .claim_next(&ClaimContext {
+            worker_id: worker,
+            allowed_project_ids: vec![project],
+            supported_kinds: vec![CommandKind::RunTask, CommandKind::MergeRun],
+            available_slots: 1,
+            now,
+        })
+        .await
+        .expect("claim")
+        .expect("claimed")
+}
+
+async fn complete_run_task(
+    app: &TestApp,
+    service: &QueueService,
+    claimed: &ClaimedCommand,
+    result: RunTaskResult,
+    now: OffsetDateTime,
+) {
+    service
+        .complete_command(
+            &CompleteCommandRequest {
+                command_id: claimed.command.id,
+                worker_id: claimed.command.worker_id.expect("worker"),
+                lease_id: claimed.lease_id,
+                lease_token: claimed.lease_token.clone(),
+                idempotency_key: Some(claimed.command.idempotency_key.clone()),
+                status: CommandCompletionStatus::Succeeded,
+                result: Some(serde_json::to_value(result).expect("result json")),
+                error: None,
+                usage: None,
+                artifacts: Vec::new(),
+                started_at: claimed.command.started_at,
+                finished_at: Some(now),
+                now,
+            },
+            app.state.worker_completion_hook(),
+        )
+        .await
+        .expect("complete run_task");
+}
+
+async fn prepare_awaiting_review_run(
+    app: &TestApp,
+    project: Uuid,
+    owner: Uuid,
+    kind: TaskKind,
+    title: &str,
+) -> (Uuid, Uuid, ClaimedCommand) {
+    let service = QueueService::new(app.pool.clone());
+    let now = OffsetDateTime::now_utc() - Duration::hours(1);
+    let task_id = queue_task(&service, project, owner, kind, title, now).await;
+    let worker = seed_worker(&app.pool, &format!("p206-review-{}", new_id().simple())).await;
+    let claimed = claim_task(&service, worker, project, now + Duration::seconds(1)).await;
+    let run_id = claimed.run.as_ref().expect("run").id;
+    complete_run_task(
+        app,
+        &service,
+        &claimed,
+        approve_result(&format!("atrium/task-{task_id}")),
+        now + Duration::seconds(2),
+    )
+    .await;
+    (task_id, run_id, claimed)
+}
+
+async fn complete_merge_success(
+    app: &TestApp,
+    project: Uuid,
+    run_id: Uuid,
+    task_branch: &str,
+    merge_commit: &str,
+) {
+    let service = QueueService::new(app.pool.clone());
+    let worker = seed_worker(&app.pool, &format!("p206-merge-{}", new_id().simple())).await;
+    let base = OffsetDateTime::now_utc() - Duration::hours(1);
+    let claim = claim_task(&service, worker, project, base + Duration::seconds(10)).await;
+    assert_eq!(claim.command.kind, CommandKind::MergeRun);
+    assert_eq!(claim.command.run_id, Some(run_id));
+    let result = MergeRunResult {
+        target_branch: "dev".to_owned(),
+        task_branch: Some(task_branch.to_owned()),
+        merge_commit: Some(merge_commit.to_owned()),
+        target_head: Some("devhead999".to_owned()),
+        merged: true,
+        conflict: None,
+        failure_reason: None,
+        failure: None,
+        post_merge_status: Some("merged".to_owned()),
+    };
+    service
+        .complete_command(
+            &CompleteCommandRequest {
+                command_id: claim.command.id,
+                worker_id: claim.command.worker_id.expect("worker"),
+                lease_id: claim.lease_id,
+                lease_token: claim.lease_token.clone(),
+                idempotency_key: Some(claim.command.idempotency_key.clone()),
+                status: CommandCompletionStatus::Succeeded,
+                result: Some(serde_json::to_value(result).expect("merge result")),
+                error: None,
+                usage: None,
+                artifacts: Vec::new(),
+                started_at: claim.command.started_at,
+                finished_at: Some(base + Duration::seconds(11)),
+                now: base + Duration::seconds(11),
+            },
+            app.state.worker_completion_hook(),
+        )
+        .await
+        .expect("complete merge");
+}
+
+async fn seed_agent_token(pool: &PgPool, created_by: Uuid, project: Uuid) -> String {
+    let generated = generate_token(TokenKind::Agent).expect("agent token");
+    let record = NewAgentToken {
+        id: new_id(),
+        name: "P2-06 Review Agent Token".to_owned(),
+        token_hash: generated.token_hash.clone(),
+        token_prefix: generated.token_prefix.clone(),
+        scopes: vec![Scope::parse("worker:claim").expect("scope")],
+        expires_at: None,
+        project_ids: vec![project],
+        created_by,
+        created_at: OffsetDateTime::now_utc(),
+    };
+    TokenRepository::new(pool.clone())
+        .create_agent_token(&record)
+        .await
+        .expect("create agent token");
+    generated.token
+}
+
+fn review_headers(pat: &str) -> HeaderMap {
+    let mut headers = bearer_headers(pat);
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static("AtriumP206Test/1.0"),
+    );
+    headers
+}
+
+fn response_request_id(response: &p2_07_support::TestResponse) -> Uuid {
+    response.request_id()
+}
+
+async fn assert_no_secret(pool: &PgPool, secret: &str) {
+    let events: Vec<String> = sqlx::query_scalar("SELECT payload::text FROM events")
+        .fetch_all(pool)
+        .await
+        .expect("events");
+    for row in events {
+        assert!(!row.contains(secret), "event leaked secret: {row}");
+    }
+    let audits: Vec<String> = sqlx::query_scalar("SELECT metadata::text FROM audit_events")
+        .fetch_all(pool)
+        .await
+        .expect("audit");
+    for row in audits {
+        assert!(!row.contains(secret), "audit leaked secret: {row}");
+    }
+    let results: Vec<String> =
+        sqlx::query_scalar("SELECT result::text FROM worker_commands WHERE result IS NOT NULL")
+            .fetch_all(pool)
+            .await
+            .expect("results");
+    for row in results {
+        assert!(!row.contains(secret), "stored result leaked secret: {row}");
+    }
+    let decisions: Vec<String> = sqlx::query_scalar(
+        "SELECT COALESCE(feedback, '') || COALESCE(policy_snapshot::text, '') FROM review_decisions",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("decisions");
+    for row in decisions {
+        assert!(!row.contains(secret), "decision leaked secret: {row}");
+    }
+}
+
+#[tokio::test]
+async fn human_review_auth_reject_feedback_retry_and_same_signature_block() {
+    let Some(db) = migrated_test_db_or_skip("p206_human_review_auth_reject_feedback_gate").await
+    else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let owner = seed_account(&app.pool, "p206-review-owner@example.test", "owner").await;
+    let member = seed_account(&app.pool, "p206-review-member@example.test", "member").await;
+    let viewer = seed_account(&app.pool, "p206-review-viewer@example.test", "member").await;
+    let tester = seed_account(&app.pool, "p206-review-tester@example.test", "member").await;
+    let _outsider = seed_account(&app.pool, "p206-review-outsider@example.test", "member").await;
+    let project = seed_project(&app.pool, "p206-review-auth", owner).await;
+    configure_project(&app.pool, project, "human_approval", "verify.sh").await;
+    let other_project = seed_project(&app.pool, "p206-review-other", owner).await;
+    add_membership(&app.pool, project, member, "member", owner).await;
+    add_membership(&app.pool, project, viewer, "viewer", owner).await;
+    add_membership(&app.pool, project, tester, "tester", owner).await;
+    let member_session = login(&app, "p206-review-member@example.test").await;
+    let viewer_session = login(&app, "p206-review-viewer@example.test").await;
+    let tester_session = login(&app, "p206-review-tester@example.test").await;
+    let outsider_session = login(&app, "p206-review-outsider@example.test").await;
+
+    let (task_id, run_id, _claimed) = prepare_awaiting_review_run(
+        &app,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Human reject gate",
+    )
+    .await;
+    let review_url = format!("/api/v1/runs/{run_id}/review");
+    let reject_body = json!({
+        "decision": "reject",
+        "feedback": "Fix footer overlap password=TEST_p206_review_secret",
+        "findings": [{
+            "file": "src/footer.rs",
+            "line": 10,
+            "severity": "major",
+            "message": "button overlaps footer"
+        }]
+    });
+
+    // Agent tokens are rejected on product review routes.
+    let agent_token = seed_agent_token(&app.pool, owner, project).await;
+    let agent_response = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        review_headers(&agent_token),
+        Some(&reject_body),
+    )
+    .await;
+    agent_response.assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+
+    // Viewer/tester lack Capability::TaskReview; outsider is hidden as 404.
+    let viewer_response = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        viewer_session.mutation_headers(),
+        Some(&reject_body),
+    )
+    .await;
+    viewer_response.assert_error(StatusCode::FORBIDDEN, "forbidden");
+    let tester_response = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        tester_session.mutation_headers(),
+        Some(&reject_body),
+    )
+    .await;
+    tester_response.assert_error(StatusCode::FORBIDDEN, "forbidden");
+    let outsider_response = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        outsider_session.mutation_headers(),
+        Some(&reject_body),
+    )
+    .await;
+    outsider_response.assert_error(StatusCode::NOT_FOUND, "not_found");
+    let no_csrf = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        member_session.read_headers(),
+        Some(&reject_body),
+    )
+    .await;
+    no_csrf.assert_error(StatusCode::FORBIDDEN, "csrf_failed");
+    let missing_feedback = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        member_session.mutation_headers(),
+        Some(&json!({"decision": "reject"})),
+    )
+    .await;
+    missing_feedback.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    // PAT scope/read-only/allowlist rules.
+    let pat_no_scope = create_pat(
+        &app.pool,
+        member,
+        &[project],
+        &["run:read"],
+        false,
+        "p206-review-no-scope",
+    )
+    .await;
+    let no_scope_response = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        review_headers(&pat_no_scope),
+        Some(&reject_body),
+    )
+    .await;
+    no_scope_response.assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+    let pat_ro = create_pat(
+        &app.pool,
+        member,
+        &[project],
+        &["task:review"],
+        true,
+        "p206-review-readonly",
+    )
+    .await;
+    let ro_response = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        review_headers(&pat_ro),
+        Some(&reject_body),
+    )
+    .await;
+    ro_response.assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+    let pat_wrong_project = create_pat(
+        &app.pool,
+        member,
+        &[other_project],
+        &["task:review"],
+        false,
+        "p206-review-wrong-project",
+    )
+    .await;
+    let wrong_project_response = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        review_headers(&pat_wrong_project),
+        Some(&reject_body),
+    )
+    .await;
+    wrong_project_response.assert_error(StatusCode::NOT_FOUND, "not_found");
+
+    // Stale If-Match is rejected before any decision is written.
+    let stale_if_match = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        {
+            let mut headers = member_session.mutation_headers();
+            headers.insert(header::IF_MATCH, HeaderValue::from_static("W/\"999999\""));
+            headers
+        },
+        Some(&reject_body),
+    )
+    .await;
+    stale_if_match.assert_error(StatusCode::CONFLICT, "revision_conflict");
+
+    // Member rejects with new feedback: task Ready + next run_task command; feedback carried.
+    let rejected = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        member_session.mutation_headers(),
+        Some(&reject_body),
+    )
+    .await;
+    assert_eq!(rejected.status, StatusCode::OK, "{}", rejected.text);
+    assert_eq!(rejected.body["decision"]["source"], "human");
+    assert_eq!(rejected.body["decision"]["verdict"], "reject");
+    assert_eq!(
+        rejected.body["decision"]["actor_account_id"],
+        member.to_string()
+    );
+    assert_eq!(
+        rejected.body["decision"]["feedback"],
+        "Fix footer overlap password=[REDACTED]"
+    );
+    let signature = rejected.body["decision"]["feedback_signature"]
+        .as_str()
+        .expect("signature")
+        .to_owned();
+    assert_eq!(signature.len(), 64);
+    assert_eq!(
+        rejected.body["decision"]["findings"][0]["file"],
+        "src/footer.rs"
+    );
+    assert_eq!(rejected.body["run_status"], "failed");
+    assert_eq!(rejected.body["task_status"], "ready");
+    let request_id = response_request_id(&rejected);
+    let review_inner = rejected.body["decision"]["id"]
+        .as_str()
+        .expect("decision id");
+    let task_row = sqlx::query(
+        "SELECT status, attempts_used, last_feedback_signature, same_signature_streak \
+         FROM tasks WHERE id = $1",
+    )
+    .bind(task_id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("task");
+    assert_eq!(task_row.get::<String, _>("status"), "ready");
+    assert_eq!(task_row.get::<i32, _>("attempts_used"), 1);
+    assert_eq!(
+        task_row
+            .get::<Option<String>, _>("last_feedback_signature")
+            .as_deref(),
+        Some(signature.as_str())
+    );
+    assert_eq!(task_row.get::<i32, _>("same_signature_streak"), 1);
+    let run_row =
+        sqlx::query("SELECT status, failure_class, failure_reason FROM runs WHERE id = $1")
+            .bind(run_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("run");
+    assert_eq!(run_row.get::<String, _>("status"), "failed");
+    assert_eq!(
+        run_row.get::<Option<String>, _>("failure_class").as_deref(),
+        Some("review_rejection")
+    );
+    assert_eq!(
+        run_row
+            .get::<Option<String>, _>("failure_reason")
+            .as_deref(),
+        Some("review_rejected")
+    );
+    let human_decisions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM review_decisions WHERE run_id = $1 AND source = 'human'",
+    )
+    .bind(run_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(human_decisions, 1);
+    let active_commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task' \
+         AND status = 'queued'",
+    )
+    .bind(task_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(active_commands, 1);
+    let feedback = load_task_feedback_for_run(&app.pool, task_id, None)
+        .await
+        .expect("feedback query")
+        .expect("task feedback");
+    let previous_feedback = feedback.previous_feedback.expect("previous feedback");
+    assert!(previous_feedback.contains("Fix footer overlap"));
+    assert!(previous_feedback.contains("button overlaps footer"));
+    assert_eq!(
+        feedback.feedback_signature.as_deref(),
+        Some(signature.as_str())
+    );
+    assert_eq!(feedback.failure_reason, Some(FailureReason::ReviewRejected));
+    assert_eq!(feedback.same_signature_streak, 1);
+    let audit_row = sqlx::query(
+        "SELECT request_id, metadata::text AS metadata FROM audit_events \
+         WHERE action = 'review.human_decision' AND target_id = $1",
+    )
+    .bind(Uuid::parse_str(review_inner).expect("decision uuid"))
+    .fetch_one(&app.pool)
+    .await
+    .expect("human review audit");
+    assert_eq!(
+        audit_row.get::<Option<Uuid>, _>("request_id"),
+        Some(request_id)
+    );
+    let metadata = audit_row.get::<String, _>("metadata");
+    assert!(!metadata.contains("TEST_p206_review_secret"));
+    assert_no_secret(&app.pool, "TEST_p206_review_secret").await;
+
+    // Duplicate decision after the run already moved on returns conflict with no new row.
+    let duplicate = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        member_session.mutation_headers(),
+        Some(&reject_body),
+    )
+    .await;
+    duplicate.assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(
+        duplicate.body["error"]["message"],
+        "Run is not awaiting review."
+    );
+    let decisions_after_duplicate: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE task_id = $1")
+            .bind(task_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(decisions_after_duplicate, 2);
+
+    // Claim and complete the next run_task attempt, then repeat the same rejection signature.
+    let service = QueueService::new(app.pool.clone());
+    let claim_time = OffsetDateTime::now_utc() - Duration::hours(1) + Duration::seconds(3);
+    let worker = seed_worker(
+        &app.pool,
+        &format!("p206-review-retry-{}", new_id().simple()),
+    )
+    .await;
+    let second_claim = claim_task(&service, worker, project, claim_time).await;
+    assert_eq!(second_claim.command.task_id, task_id);
+    let second_run_id = second_claim.run.as_ref().expect("run").id;
+    complete_run_task(
+        &app,
+        &service,
+        &second_claim,
+        approve_result(&format!("atrium/task-{task_id}")),
+        claim_time + Duration::seconds(1),
+    )
+    .await;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap(),
+        "review"
+    );
+    let second_review_url = format!("/api/v1/runs/{second_run_id}/review");
+    let repeated = send_json(
+        &app,
+        Method::POST,
+        &second_review_url,
+        member_session.mutation_headers(),
+        Some(&reject_body),
+    )
+    .await;
+    assert_eq!(repeated.status, StatusCode::OK, "{}", repeated.text);
+    assert_eq!(repeated.body["run_status"], "failed");
+    assert_eq!(repeated.body["task_status"], "blocked");
+    assert_eq!(
+        repeated.body["decision"]["feedback_signature"].as_str(),
+        Some(signature.as_str())
+    );
+    let blocked = sqlx::query(
+        "SELECT status, needs_attention_reason, attempts_used FROM tasks WHERE id = $1",
+    )
+    .bind(task_id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("blocked task");
+    assert_eq!(blocked.get::<String, _>("status"), "blocked");
+    assert_eq!(
+        blocked
+            .get::<Option<String>, _>("needs_attention_reason")
+            .as_deref(),
+        Some("same_signature")
+    );
+    assert_eq!(blocked.get::<i32, _>("attempts_used"), 2);
+    let queued_after_block: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task' \
+         AND status IN ('queued', 'claimed', 'running')",
+    )
+    .bind(task_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued_after_block, 0);
+    let human_total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM review_decisions WHERE task_id = $1 AND source = 'human'",
+    )
+    .bind(task_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(human_total, 2);
+
+    // request_changes is treated as rejection feedback with a canonical signature.
+    let (change_task, change_run, _) = prepare_awaiting_review_run(
+        &app,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Human request changes",
+    )
+    .await;
+    let request_changes = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/runs/{change_run}/review"),
+        member_session.mutation_headers(),
+        Some(&json!({
+            "decision": "request_changes",
+            "feedback": "Please add regression tests",
+            "findings": [{
+                "file": "src/lib.rs",
+                "line": 3,
+                "severity": "major",
+                "message": "missing tests"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        request_changes.status,
+        StatusCode::OK,
+        "{}",
+        request_changes.text
+    );
+    assert_eq!(
+        request_changes.body["decision"]["verdict"],
+        "request_changes"
+    );
+    assert_eq!(request_changes.body["decision"]["source"], "human");
+    assert_eq!(
+        request_changes.body["decision"]["feedback_signature"]
+            .as_str()
+            .map(str::len),
+        Some(64)
+    );
+    assert_eq!(request_changes.body["run_status"], "failed");
+    assert_eq!(request_changes.body["task_status"], "ready");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = $1")
+            .bind(change_task)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap(),
+        "ready"
+    );
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn human_review_approve_enqueues_merge_and_conflict_rules() {
+    let Some(db) = migrated_test_db_or_skip("p206_human_review_approve_merge_conflicts").await
+    else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let owner = seed_account(&app.pool, "p206-approve-owner@example.test", "owner").await;
+    let member = seed_account(&app.pool, "p206-approve-member@example.test", "member").await;
+    let project = seed_project(&app.pool, "p206-approve", owner).await;
+    configure_project(&app.pool, project, "human_approval", "verify.sh").await;
+    add_membership(&app.pool, project, member, "member", owner).await;
+    let member_session = login(&app, "p206-approve-member@example.test").await;
+
+    let (task_id, run_id, _claimed) = prepare_awaiting_review_run(
+        &app,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Human approve merge",
+    )
+    .await;
+    let review_url = format!("/api/v1/runs/{run_id}/review");
+    let approve_body = json!({"decision": "approve", "feedback": "LGTM"});
+
+    // PAT with task:review works for human approval and is recorded with the actor account.
+    let pat_review = create_pat(
+        &app.pool,
+        member,
+        &[project],
+        &["task:review"],
+        false,
+        "p206-approve-pat",
+    )
+    .await;
+    let approved = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        review_headers(&pat_review),
+        Some(&approve_body),
+    )
+    .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
+    assert_eq!(approved.body["decision"]["source"], "human");
+    assert_eq!(approved.body["decision"]["verdict"], "approve");
+    assert_eq!(approved.body["run_status"], "running");
+    assert_eq!(approved.body["task_status"], "review");
+    assert!(approved.header("etag").is_some());
+    let decision_id = approved.body["decision"]["id"]
+        .as_str()
+        .expect("decision id");
+    let merge_commands: Vec<(Uuid, String, Value)> = sqlx::query_as(
+        "SELECT id, status, payload FROM worker_commands WHERE run_id = $1 AND kind = 'merge_run'",
+    )
+    .bind(run_id)
+    .fetch_all(&app.pool)
+    .await
+    .expect("merge command");
+    assert_eq!(merge_commands.len(), 1);
+    assert_eq!(merge_commands[0].1, "queued");
+    assert_eq!(merge_commands[0].2["target_branch"], "dev");
+    let payload_text = merge_commands[0].2.to_string();
+    assert!(!payload_text.contains("main"));
+    assert!(!payload_text.contains("force"));
+    let merge_audit: Option<Uuid> = sqlx::query_scalar(
+        "SELECT request_id FROM audit_events WHERE action = 'review.human_decision' AND target_id = $1",
+    )
+    .bind(Uuid::parse_str(decision_id).expect("decision uuid"))
+    .fetch_optional(&app.pool)
+    .await
+    .expect("audit query");
+    assert!(merge_audit.is_some());
+
+    // Second decision while merge is pending is rejected.
+    let duplicate = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        member_session.mutation_headers(),
+        Some(&approve_body),
+    )
+    .await;
+    duplicate.assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(
+        duplicate.body["error"]["message"],
+        "Run is not awaiting review."
+    );
+
+    // Complete the merge, then any further decision is rejected as already completed.
+    complete_merge_success(
+        &app,
+        project,
+        run_id,
+        &format!("atrium/task-{task_id}"),
+        "merge777",
+    )
+    .await;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap(),
+        "done"
+    );
+    let final_run = sqlx::query("SELECT status, merge_commit FROM runs WHERE id = $1")
+        .bind(run_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("final run");
+    assert_eq!(final_run.get::<String, _>("status"), "succeeded");
+    assert_eq!(
+        final_run
+            .get::<Option<String>, _>("merge_commit")
+            .as_deref(),
+        Some("merge777")
+    );
+    let after_merge = send_json(
+        &app,
+        Method::POST,
+        &review_url,
+        member_session.mutation_headers(),
+        Some(&approve_body),
+    )
+    .await;
+    after_merge.assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(
+        after_merge.body["error"]["message"],
+        "Run is already completed."
+    );
+    let decision_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(decision_count, 2);
+    let merge_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE run_id = $1 AND kind = 'merge_run'",
+    )
+    .bind(run_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(merge_count, 1);
+
+    // Decision on a run that has not finished run_task yet returns conflict and writes nothing.
+    let service = QueueService::new(app.pool.clone());
+    let now = OffsetDateTime::now_utc() - Duration::hours(1);
+    let running_task = queue_task(
+        &service,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Still running",
+        now,
+    )
+    .await;
+    let worker = seed_worker(&app.pool, &format!("p206-running-{}", new_id().simple())).await;
+    let running_claim = claim_task(&service, worker, project, now + Duration::seconds(1)).await;
+    let running_run = running_claim.run.as_ref().expect("run").id;
+    let not_awaiting = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/runs/{running_run}/review"),
+        member_session.mutation_headers(),
+        Some(&approve_body),
+    )
+    .await;
+    not_awaiting.assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(
+        not_awaiting.body["error"]["message"],
+        "Run is not awaiting review."
+    );
+    let decisions_for_running: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE task_id = $1")
+            .bind(running_task)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(decisions_for_running, 0);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn design_study_and_visual_task_never_automerge_human_policy_behaviour() {
+    let Some(db) = migrated_test_db_or_skip("p206_design_visual_human_policy").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let owner = seed_account(&app.pool, "p206-design-owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "p206-design", owner).await;
+    configure_project(&app.pool, project, "full_autonomy", "verify.sh").await;
+    let owner_session = login(&app, "p206-design-owner@example.test").await;
+
+    // DesignStudy under full autonomy + verify + reviewer approve still waits for a human and
+    // human approval completes review -> done without any merge command.
+    let (design_task, design_run, _) =
+        prepare_awaiting_review_run(&app, project, owner, TaskKind::DesignStudy, "Design study")
+            .await;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = $1")
+            .bind(design_task)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap(),
+        "review"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM runs WHERE id = $1")
+            .bind(design_run)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap(),
+        "waiting_for_approval"
+    );
+    let design_merges_before: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'merge_run'",
+    )
+    .bind(design_task)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(design_merges_before, 0, "design never automerges");
+    let design_approved = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/runs/{design_run}/review"),
+        owner_session.mutation_headers(),
+        Some(&json!({"decision": "approve", "feedback": "Design selected"})),
+    )
+    .await;
+    assert_eq!(
+        design_approved.status,
+        StatusCode::OK,
+        "{}",
+        design_approved.text
+    );
+    assert_eq!(design_approved.body["decision"]["source"], "human");
+    assert_eq!(design_approved.body["decision"]["verdict"], "approve");
+    assert_eq!(design_approved.body["run_status"], "succeeded");
+    assert_eq!(design_approved.body["task_status"], "done");
+    let design_run_row = sqlx::query("SELECT status, merge_commit FROM runs WHERE id = $1")
+        .bind(design_run)
+        .fetch_one(&app.pool)
+        .await
+        .expect("design run");
+    assert_eq!(design_run_row.get::<String, _>("status"), "succeeded");
+    assert!(
+        design_run_row
+            .get::<Option<String>, _>("merge_commit")
+            .is_none()
+    );
+    let design_merges_after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'merge_run'",
+    )
+    .bind(design_task)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(design_merges_after, 0, "design human approve never merges");
+    let design_event: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE run_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'review.human_approved' LIMIT 1",
+    )
+    .bind(design_run)
+    .fetch_optional(&app.pool)
+    .await
+    .expect("design event");
+    let design_event = design_event.expect("design human approved event");
+    assert_eq!(design_event["merge_required"], false);
+    let duplicate_design = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/runs/{design_run}/review"),
+        owner_session.mutation_headers(),
+        Some(&json!({"decision": "approve"})),
+    )
+    .await;
+    duplicate_design.assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(
+        duplicate_design.body["error"]["message"],
+        "Run is already completed."
+    );
+
+    // VisualTask under full autonomy + verify + reviewer approve also waits for a human; an
+    // explicit human approval may then enqueue merge_run.
+    let (visual_task, visual_run, _) =
+        prepare_awaiting_review_run(&app, project, owner, TaskKind::VisualTask, "Visual task")
+            .await;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = $1")
+            .bind(visual_task)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap(),
+        "review"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM runs WHERE id = $1")
+            .bind(visual_run)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap(),
+        "waiting_for_approval"
+    );
+    let visual_merges_before: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'merge_run'",
+    )
+    .bind(visual_task)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(visual_merges_before, 0, "visual task never automerges");
+    let visual_approved = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/runs/{visual_run}/review"),
+        owner_session.mutation_headers(),
+        Some(&json!({"decision": "approve", "feedback": "Visual approved"})),
+    )
+    .await;
+    assert_eq!(
+        visual_approved.status,
+        StatusCode::OK,
+        "{}",
+        visual_approved.text
+    );
+    assert_eq!(visual_approved.body["run_status"], "running");
+    assert_eq!(visual_approved.body["task_status"], "review");
+    let visual_merges_after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'merge_run'",
+    )
+    .bind(visual_task)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        visual_merges_after, 1,
+        "human-approved visual task may merge"
+    );
+    complete_merge_success(
+        &app,
+        project,
+        visual_run,
+        &format!("atrium/task-{visual_task}"),
+        "merge888",
+    )
+    .await;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = $1")
+            .bind(visual_task)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap(),
+        "done"
+    );
+    let visual_final_run = sqlx::query("SELECT status, merge_commit FROM runs WHERE id = $1")
+        .bind(visual_run)
+        .fetch_one(&app.pool)
+        .await
+        .expect("visual run");
+    assert_eq!(visual_final_run.get::<String, _>("status"), "succeeded");
+    assert_eq!(
+        visual_final_run
+            .get::<Option<String>, _>("merge_commit")
+            .as_deref(),
+        Some("merge888")
+    );
+    db.cleanup().await.expect("cleanup");
+}
