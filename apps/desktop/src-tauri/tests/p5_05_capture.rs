@@ -20,10 +20,12 @@ use atrium_desktop_lib::capture::geometry::{
 use atrium_desktop_lib::capture::hotkey::{
     validate_hotkey, HotkeyManager, HotkeyRegistrar, UnavailableHotkeyRegistrar,
 };
+use atrium_desktop_lib::capture::limits::{MAX_THUMBNAIL_HEIGHT, MAX_THUMBNAIL_WIDTH};
 use atrium_desktop_lib::capture::media::{
-    validate_snapshot_request, validate_source_id, CaptureBackend, CaptureCapabilities,
-    CaptureSourceInfo, CapturedImage, CapturedVideo, SnapshotRequest, SystemCaptureBackend,
-    UnavailableVideoBackend, VideoBackend, VideoCapabilities, VideoStartRequest,
+    validate_snapshot_request, validate_source_id, validate_thumbnail_request, CaptureBackend,
+    CaptureCapabilities, CaptureSourceInfo, CapturedImage, CapturedThumbnail, CapturedVideo,
+    SnapshotRequest, SystemCaptureBackend, ThumbnailRequest, UnavailableVideoBackend,
+    VideoBackend, VideoCapabilities, VideoStartRequest,
 };
 use atrium_desktop_lib::capture::redaction::{redact_json_value, redact_text, REDACTED};
 use atrium_desktop_lib::capture::state::CaptureState;
@@ -157,6 +159,9 @@ struct FakeCaptureBackend {
     fail_sources: bool,
     invalid_source: bool,
     bad_image: bool,
+    bad_thumbnail: bool,
+    oversized_thumbnail: bool,
+    mismatched_thumbnail: bool,
 }
 
 impl FakeCaptureBackend {
@@ -165,6 +170,9 @@ impl FakeCaptureBackend {
             fail_sources: false,
             invalid_source: false,
             bad_image: false,
+            bad_thumbnail: false,
+            oversized_thumbnail: false,
+            mismatched_thumbnail: false,
         }
     }
 }
@@ -221,6 +229,33 @@ impl CaptureBackend for FakeCaptureBackend {
             mode: request.mode.clone(),
             source_id: request.source_id.clone(),
             source_name: "Display 1".to_string(),
+        })
+    }
+
+    fn capture_thumbnail(&self, request: &ThumbnailRequest) -> CaptureResult<CapturedThumbnail> {
+        let bytes = if self.bad_thumbnail {
+            b"not-a-png".to_vec()
+        } else {
+            tiny_png()
+        };
+        let (width, height) = if self.oversized_thumbnail {
+            (MAX_THUMBNAIL_WIDTH + 1, MAX_THUMBNAIL_HEIGHT)
+        } else {
+            (320, 180)
+        };
+        let source_id = if self.mismatched_thumbnail {
+            "screen-other".to_string()
+        } else {
+            request.source_id.clone()
+        };
+        Ok(CapturedThumbnail {
+            mime: "image/png".to_string(),
+            bytes,
+            width,
+            height,
+            source_id,
+            source_name: "Display 1".to_string(),
+            kind: "screen".to_string(),
         })
     }
 }
@@ -678,6 +713,97 @@ fn fake_backend_captures_validated_snapshot_and_rejects_bad_backend_output() {
             .unwrap_err()
             .code,
         "invalid_capture"
+    );
+}
+
+#[test]
+fn capture_thumbnail_validates_source_id_output_bounds_and_errors() {
+    let now = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let video = Arc::new(FakeVideoBackend::new());
+    let state = state_with_fakes(temp_dir("thumbnail"), now, video);
+
+    let request = ThumbnailRequest {
+        source_id: "screen-1".to_string(),
+    };
+    assert!(validate_thumbnail_request(&request).is_ok());
+    let view = state.capture_thumbnail(&request).unwrap();
+    assert_eq!(view.source_id, "screen-1");
+    assert_eq!(view.source_name, "Display 1");
+    assert_eq!(view.kind, "screen");
+    assert_eq!(view.mime, "image/png");
+    assert!(view.width > 0 && view.width <= MAX_THUMBNAIL_WIDTH);
+    assert!(view.height > 0 && view.height <= MAX_THUMBNAIL_HEIGHT);
+    assert_eq!(view.size_bytes, tiny_png().len() as u64);
+    assert!(view.image_data_url.starts_with("data:image/png;base64,"));
+    assert!(view.captured_at.ends_with('Z'));
+
+    // Invalid source ids are rejected before reaching any backend.
+    for bad in ["", "../escape", "screen-1/../x", &"a".repeat(65)] {
+        let bad_request = ThumbnailRequest {
+            source_id: bad.to_string(),
+        };
+        assert_eq!(
+            validate_thumbnail_request(&bad_request).unwrap_err().code,
+            "invalid_request"
+        );
+        assert_eq!(
+            state.capture_thumbnail(&bad_request).unwrap_err().code,
+            "invalid_request"
+        );
+    }
+
+    let make_state = |backend: FakeCaptureBackend| {
+        CaptureState::with_parts(
+            Arc::new(backend),
+            Arc::new(UnavailableVideoBackend),
+            Arc::new(UnavailableHotkeyRegistrar),
+            DraftStore::new(temp_dir("thumbnail-bad")),
+            Arc::new(|| 0),
+        )
+    };
+
+    let bad_bytes = make_state(FakeCaptureBackend {
+        bad_thumbnail: true,
+        ..FakeCaptureBackend::ok()
+    });
+    assert_eq!(
+        bad_bytes.capture_thumbnail(&request).unwrap_err().code,
+        "invalid_capture"
+    );
+
+    let oversized = make_state(FakeCaptureBackend {
+        oversized_thumbnail: true,
+        ..FakeCaptureBackend::ok()
+    });
+    assert_eq!(
+        oversized.capture_thumbnail(&request).unwrap_err().code,
+        "capture_too_large"
+    );
+
+    let mismatched = make_state(FakeCaptureBackend {
+        mismatched_thumbnail: true,
+        ..FakeCaptureBackend::ok()
+    });
+    assert_eq!(
+        mismatched.capture_thumbnail(&request).unwrap_err().code,
+        "invalid_capture"
+    );
+
+    // Unavailable production backend fails closed after validating the request.
+    let unavailable = CaptureState::new(temp_dir("thumbnail-unavailable"));
+    let error = unavailable.capture_thumbnail(&request).unwrap_err();
+    #[cfg(not(windows))]
+    assert_eq!(error.code, "capture_backend_unavailable");
+    #[cfg(windows)]
+    assert!(error.code == "invalid_source" || error.code == "capture_failed");
+    assert_eq!(
+        unavailable
+            .capture_thumbnail(&ThumbnailRequest {
+                source_id: "../escape".to_string(),
+            })
+            .unwrap_err()
+            .code,
+        "invalid_request"
     );
 }
 

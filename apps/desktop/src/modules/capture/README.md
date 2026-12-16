@@ -72,7 +72,7 @@ const captureRuntime: CaptureRuntimeContext = {
   (`index.html?window=capture`) and `capabilities/capture.json` stay `core:default` only.
   Custom Rust commands do not need extra capability permissions.
 - Rust registration (already applied in `src-tauri/src/lib.rs`): `app.manage(capture::CaptureState::new(app_data_dir))`
-  and the 16 `capture_*` commands in `tauri::generate_handler!`.
+  and the 17 `capture_*` commands in `tauri::generate_handler!`.
 - Deep links/focus: reuse existing `window_open("capture")`; the Capture window is lazily created
   by P6-01 `windows.rs` (`atrium-capture`, 960x680).
 - Connection/pairing seam: pass P6-05 pairing UI through `connectionSlot`; connection/auth status
@@ -84,7 +84,10 @@ const captureRuntime: CaptureRuntimeContext = {
 `src-tauri/src/capture/**` exposes:
 
 - `capture_capabilities`, `capture_list_sources`, `capture_snapshot` — validated source
-  enumeration and frozen PNG snapshot handoff. Production `SystemCaptureBackend` fails closed
+  enumeration and frozen PNG snapshot handoff.
+- `capture_thumbnail` — bounded (480×270, 512 KiB) live PNG thumbnail for one validated
+  screen/window `source_id`; the Capture setup cards poll it while visible and stop on mode/source
+  change, unmount or hidden document. Production `SystemCaptureBackend` fails closed
   with `capture_backend_unavailable` (no unsafe native capture API/crate is linked in P5-05);
   `CaptureBackend` accepts a future Windows DXGI/GDI backend or test fakes. `geometry.rs`
   implements multi-monitor/DPI/normalized-region math and is unit-tested.

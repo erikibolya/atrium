@@ -230,6 +230,7 @@ pub fn run() {
             capture::commands::capture_capabilities,
             capture::commands::capture_list_sources,
             capture::commands::capture_snapshot,
+            capture::commands::capture_thumbnail,
             capture::commands::capture_video_start,
             capture::commands::capture_video_stop,
             capture::commands::capture_video_cancel,

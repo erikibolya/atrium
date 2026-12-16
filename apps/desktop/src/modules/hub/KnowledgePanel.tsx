@@ -80,7 +80,7 @@ const DEFAULT_FILTERS: KnowledgeFilters = {
   reviewAfter: "",
 };
 
-const roleKeys = ["programmer", "reviewer", "orchestrator"] as const;
+const roleKeys = ["programmer", "reviewer", "orchestrator", "qa"] as const;
 
 const statusBadgeVariant: Record<
   KnowledgeStatus,
@@ -925,6 +925,7 @@ export function KnowledgePanel({
                     <option value="programmer">{t("knowledge.role.programmer")}</option>
                     <option value="reviewer">{t("knowledge.role.reviewer")}</option>
                     <option value="orchestrator">{t("knowledge.role.orchestrator")}</option>
+                    <option value="qa">{t("knowledge.role.qa")}</option>
                   </Select>
                 </label>
               ) : null}
@@ -1090,6 +1091,7 @@ export function KnowledgePanel({
                     <option value="programmer">{t("knowledge.role.programmer")}</option>
                     <option value="reviewer">{t("knowledge.role.reviewer")}</option>
                     <option value="orchestrator">{t("knowledge.role.orchestrator")}</option>
+                    <option value="qa">{t("knowledge.role.qa")}</option>
                   </Select>
                 </label>
               ) : null}

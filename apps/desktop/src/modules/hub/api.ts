@@ -1,3 +1,4 @@
+import { normalizeNeedsAttentionView } from "../../lib/notifications/types";
 import {
   HubApiError,
   type AccountPreferencesView,
@@ -38,6 +39,7 @@ import {
   type HubTransport,
   type HubTransportRequest,
   type HubTransportResponse,
+  type NeedsAttentionResult,
   type KnowledgeDocumentView,
   type KnowledgeHistoryView,
   type KnowledgeLifecycleAction,
@@ -261,6 +263,14 @@ export function createHubApi(transport: HubTransport): HubApi {
         },
       });
       return data;
+    },
+
+    async getNeedsAttention(projectId: string): Promise<NeedsAttentionResult> {
+      const { data } = await send<unknown>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/needs-attention`,
+      });
+      return normalizeNeedsAttentionView(data);
     },
 
     async createTask(projectId, input: CreateTaskInput): Promise<TaskView> {

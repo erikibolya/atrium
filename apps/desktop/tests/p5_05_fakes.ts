@@ -10,6 +10,8 @@ import {
   type CaptureRuntimeContext,
   type CaptureSnapshot,
   type CaptureTaskReceipt,
+  type CaptureThumbnail,
+  type CaptureThumbnailRequest,
   type CaptureUploadRequest,
   type CaptureUploadResult,
   type CaptureVideoResult,
@@ -59,6 +61,21 @@ export function makeSnapshot(overrides: Partial<CaptureSnapshot> = {}): CaptureS
   };
 }
 
+export function makeThumbnail(overrides: Partial<CaptureThumbnail> = {}): CaptureThumbnail {
+  return {
+    source_id: "screen-1",
+    source_name: "Display 1",
+    kind: "screen",
+    mime: "image/png",
+    width: 320,
+    height: 180,
+    size_bytes: PNG_BYTES.length,
+    image_data_url: PNG_DATA_URL,
+    captured_at: "2026-12-16T10:00:00.000Z",
+    ...overrides,
+  };
+}
+
 export function makeDraft(overrides: Partial<DesktopCaptureDraft> = {}): DesktopCaptureDraft {
   const base = createScreenshotDraft(makeSnapshot(), {
     now: FIXED_NOW,
@@ -98,6 +115,16 @@ export interface FakeProviderOptions {
   sourcesError?: CaptureApiError;
   snapshotError?: CaptureApiError;
   snapshot?: Partial<CaptureSnapshot>;
+  thumbnail?:
+    | Partial<CaptureThumbnail>
+    | ((
+        request: CaptureThumbnailRequest,
+        callIndex: number,
+        sourceCallIndex: number,
+      ) => Partial<CaptureThumbnail> | Promise<Partial<CaptureThumbnail>>);
+  thumbnailError?:
+    | CaptureApiError
+    | ((request: CaptureThumbnailRequest, callIndex: number, sourceCallIndex: number) => CaptureApiError | null);
   videoResult?: Partial<CaptureVideoResult>;
   videoError?: CaptureApiError;
 }
@@ -107,6 +134,7 @@ export interface FakeProvider extends CaptureProvider {
     capabilities: number;
     listSources: number;
     captureSnapshot: Parameters<CaptureProvider["captureSnapshot"]>[0][];
+    captureThumbnail: Parameters<CaptureProvider["captureThumbnail"]>[0][];
     startVideo: Parameters<CaptureProvider["startVideo"]>[0][];
     stopVideo: number;
     cancelVideo: number;
@@ -118,6 +146,7 @@ export function createFakeProvider(options: FakeProviderOptions = {}): FakeProvi
     capabilities: 0,
     listSources: 0,
     captureSnapshot: [],
+    captureThumbnail: [],
     startVideo: [],
     stopVideo: 0,
     cancelVideo: 0,
@@ -180,6 +209,29 @@ export function createFakeProvider(options: FakeProviderOptions = {}): FakeProvi
         source_name:
           sources.find((source) => source.id === request.source_id)?.title ?? "Display 1",
         ...(options.snapshot ?? {}),
+      });
+    },
+    async captureThumbnail(request) {
+      calls.captureThumbnail.push(clone(request));
+      const callIndex = calls.captureThumbnail.length;
+      const sourceCallIndex = calls.captureThumbnail.filter(
+        (call) => call.source_id === request.source_id,
+      ).length;
+      const error =
+        typeof options.thumbnailError === "function"
+          ? options.thumbnailError(request, callIndex, sourceCallIndex)
+          : options.thumbnailError;
+      if (error) throw error;
+      const source = sources.find((item) => item.id === request.source_id);
+      const override =
+        typeof options.thumbnail === "function"
+          ? await options.thumbnail(request, callIndex, sourceCallIndex)
+          : options.thumbnail;
+      return makeThumbnail({
+        source_id: request.source_id,
+        source_name: source?.title ?? "Display 1",
+        kind: source?.kind ?? "screen",
+        ...(override ?? {}),
       });
     },
     async startVideo(request) {

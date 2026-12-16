@@ -57,6 +57,8 @@ export {
   type KnowledgeSearchQuery,
   type KnowledgeVersionCompareView,
   type MembershipView,
+  type NeedsAttentionItemView,
+  type NeedsAttentionResult,
   type ProjectMetricsQuery,
   type ProjectScheduleView,
   type PutProjectScheduleInput,

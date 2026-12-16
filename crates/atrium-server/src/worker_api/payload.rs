@@ -31,6 +31,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::api::http::timestamp_from_datetime;
 use crate::error::{ApiError, ApiResult, ErrorCode};
+use crate::knowledge::ActiveKnowledgeProvider;
 use crate::queue::{ClaimedCommand, CommandKind as QueueCommandKind, QueueService};
 use crate::worker_api::http::internal_error;
 
@@ -192,6 +193,15 @@ async fn build_run_task_payload(
     let caps = PromptCaps::default();
     let visual_context =
         crate::visual_proof::load_prompt_visual_context(state, task.id, &caps).await?;
+    let knowledge_provider = ActiveKnowledgeProvider::new(state.pool().clone());
+    let agent_knowledge = knowledge_provider
+        .load_prompt_entries(task.project_id, task.role_key.as_deref())
+        .await
+        .map_err(|error| internal_error("worker knowledge lookup failed", &error))?;
+    let reviewer_knowledge = knowledge_provider
+        .load_prompt_entries(task.project_id, Some("reviewer"))
+        .await
+        .map_err(|error| internal_error("worker knowledge lookup failed", &error))?;
 
     let agent_input = AgentPromptInput {
         project_name: project.name.clone(),
@@ -207,7 +217,7 @@ async fn build_run_task_payload(
         retry_guidance: task.retry_guidance.clone(),
         previous_feedback: previous_feedback.clone(),
         failure_reason: previous_failure.map(Into::into),
-        knowledge: Vec::new(),
+        knowledge: agent_knowledge,
         evidence: Vec::new(),
         visual_context: visual_context.clone(),
     };
@@ -226,7 +236,7 @@ async fn build_run_task_payload(
         head_commit: reviewer_head_commit,
         base_commit: reviewer_base_commit,
         run_summary: None,
-        knowledge: Vec::new(),
+        knowledge: reviewer_knowledge,
         evidence: Vec::new(),
         visual_context,
     };
