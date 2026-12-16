@@ -50,6 +50,7 @@ pub mod time;
 pub mod tokens;
 pub mod updates;
 pub mod validation;
+pub mod visual;
 pub mod worker;
 
 /// REST API base path for v1.

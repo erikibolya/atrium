@@ -24,6 +24,7 @@ mod attempts;
 pub mod board;
 pub mod boost;
 pub mod budget;
+pub mod design;
 mod failure;
 mod fair_share;
 mod goal;
@@ -32,9 +33,11 @@ pub mod knowledge;
 mod model;
 pub mod prompt;
 pub mod redaction;
+pub mod renderer;
 mod review;
 pub mod split;
 mod state;
+pub mod visual;
 
 pub use attempts::{
     AttemptBudget, AttemptError, BlockReason, DEFAULT_MAX_ATTEMPTS,
