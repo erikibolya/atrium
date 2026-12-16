@@ -13,11 +13,15 @@ pub mod artifacts;
 pub mod audit;
 pub mod auth;
 pub mod authz;
+pub mod board;
+pub mod budgets;
 pub mod config;
 pub mod db;
 pub mod error;
 pub mod events_api;
+pub mod feedback;
 pub mod health;
+pub mod knowledge;
 pub mod projects;
 pub mod queue;
 pub mod review;
@@ -169,6 +173,10 @@ pub fn build_router(state: AppState) -> Router {
         .merge(api::router())
         .merge(events_api::router())
         .merge(worker_api::router())
+        .merge(board::router())
+        .merge(budgets::router())
+        .merge(feedback::router())
+        .merge(knowledge::router())
         .fallback(fallback_not_found)
         // P1-05 token policy enforcement: bearer PAT/agent-token restrictions are applied ahead
         // of every module router; session-authenticated requests pass through untouched.

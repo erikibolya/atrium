@@ -21,15 +21,19 @@
 #![forbid(unsafe_code)]
 
 mod attempts;
-mod budget;
+pub mod board;
+pub mod boost;
+pub mod budget;
 mod failure;
 mod fair_share;
 mod goal;
 mod ids;
+pub mod knowledge;
 mod model;
 pub mod prompt;
 pub mod redaction;
 mod review;
+pub mod split;
 mod state;
 
 pub use attempts::{

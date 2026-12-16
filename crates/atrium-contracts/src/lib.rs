@@ -24,13 +24,17 @@
 
 pub mod artifacts;
 pub mod auth;
+pub mod board;
+pub mod budgets;
 pub mod capture;
 pub mod common;
 pub mod design;
 pub mod domain;
 pub mod errors;
 pub mod events;
+pub mod feedback;
 pub mod ids;
+pub mod knowledge;
 pub mod ops;
 pub mod projects;
 pub mod renderer;
