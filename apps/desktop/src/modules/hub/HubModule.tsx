@@ -18,15 +18,22 @@ import {
   Badge,
   Button,
   ConfirmDialog,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Input,
   Select,
   Tabs,
   TabsContent,
   TabsList,
   TabsTrigger,
+  Textarea,
   cn,
 } from "@atrium/ui";
 import { queryKeys } from "../../lib/events/reconcile";
-import { ProjectCreateDialog } from "../../components/project-create-dialog";
 import { AuditsPanel } from "./AuditsPanel";
 import { AutonomyPanel } from "./AutonomyPanel";
 import { BoardView } from "./BoardView";
@@ -190,6 +197,15 @@ function HubShell({
   const [view, setView] = React.useState<HubView>(initialView);
   const [selectedTaskId, setSelectedTaskId] = React.useState<string | undefined>(initialTaskId);
   const [createOpen, setCreateOpen] = React.useState(false);
+  const [newName, setNewName] = React.useState("");
+  const [newSlug, setNewSlug] = React.useState("");
+  const [newDescription, setNewDescription] = React.useState("");
+  const [newRepositoryUrl, setNewRepositoryUrl] = React.useState("");
+  const [newDefaultBranch, setNewDefaultBranch] = React.useState("dev");
+  const [newVerifyCommand, setNewVerifyCommand] = React.useState("");
+  const [newReviewPolicy, setNewReviewPolicy] = React.useState<"human_approval" | "full_autonomy">(
+    "human_approval",
+  );
   const [archiveOpen, setArchiveOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [pending, setPending] = React.useState<string | null>(null);
@@ -281,15 +297,39 @@ function HubShell({
     void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
   };
 
-  const handleProjectCreated = (created: ProjectView) => {
-    updateProjectsCache((previous) => [
-      created,
-      ...previous.filter((project) => project.id !== created.id),
-    ]);
-    selectProject(created.id);
-    setView("board");
-    setCreateOpen(false);
-    setNotice({ key: "hub.projects.created" });
+  const handleCreateProject = () => {
+    if (!newName.trim() || pending) return;
+    setPending("create");
+    setActionError(null);
+    api
+      .createProject({
+        name: newName.trim(),
+        ...(newSlug.trim() ? { slug: newSlug.trim() } : {}),
+        ...(newDescription.trim() ? { description: newDescription.trim() } : {}),
+        ...(newDefaultBranch.trim() ? { default_branch: newDefaultBranch.trim() } : {}),
+        ...(newRepositoryUrl.trim() ? { repository_url: newRepositoryUrl.trim() } : {}),
+        ...(newVerifyCommand.trim() ? { verify_command: newVerifyCommand.trim() } : {}),
+        review_policy: newReviewPolicy,
+      })
+      .then((created) => {
+        updateProjectsCache((previous) => [
+          created,
+          ...previous.filter((project) => project.id !== created.id),
+        ]);
+        selectProject(created.id);
+        setView("board");
+        setCreateOpen(false);
+        setNewName("");
+        setNewSlug("");
+        setNewDescription("");
+        setNewRepositoryUrl("");
+        setNewDefaultBranch("dev");
+        setNewVerifyCommand("");
+        setNewReviewPolicy("human_approval");
+        setNotice({ key: "hub.projects.created" });
+      })
+      .catch((caught: unknown) => setActionError(caught))
+      .finally(() => setPending(null));
   };
 
   const handleArchiveProject = () => {
@@ -648,12 +688,112 @@ function HubShell({
         </Tabs>
       ) : null}
 
-      <ProjectCreateDialog
-        api={api}
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-        onCreated={handleProjectCreated}
-      />
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t("hub.projects.createTitle")}</DialogTitle>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-project-name">
+              {t("hub.projects.name")}
+              <Input
+                id="hub-new-project-name"
+                value={newName}
+                onChange={(event) => setNewName(event.target.value)}
+                required
+              />
+            </label>
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-project-slug">
+              {t("hub.projects.slug")}
+              <Input
+                id="hub-new-project-slug"
+                value={newSlug}
+                onChange={(event) => setNewSlug(event.target.value)}
+              />
+            </label>
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-project-description">
+              {t("hub.projects.description")}
+              <Textarea
+                id="hub-new-project-description"
+                value={newDescription}
+                onChange={(event) => setNewDescription(event.target.value)}
+              />
+            </label>
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-project-repository-url">
+              {t("hub.projects.repositoryUrl")}
+              <Input
+                id="hub-new-project-repository-url"
+                value={newRepositoryUrl}
+                onChange={(event) => setNewRepositoryUrl(event.target.value)}
+              />
+            </label>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label
+                className="grid gap-1 text-xs text-secondary"
+                htmlFor="hub-new-project-default-branch"
+              >
+                {t("hub.projects.defaultBranch")}
+                <Input
+                  id="hub-new-project-default-branch"
+                  value={newDefaultBranch}
+                  onChange={(event) => setNewDefaultBranch(event.target.value)}
+                />
+              </label>
+              <label
+                className="grid gap-1 text-xs text-secondary"
+                htmlFor="hub-new-project-review-policy"
+              >
+                {t("hub.projects.reviewPolicy")}
+                <Select
+                  id="hub-new-project-review-policy"
+                  value={newReviewPolicy}
+                  onChange={(event) =>
+                    setNewReviewPolicy(
+                      event.target.value === "full_autonomy" ? "full_autonomy" : "human_approval",
+                    )
+                  }
+                >
+                  <option value="human_approval">
+                    {t("hub.projects.reviewPolicy.human_approval")}
+                  </option>
+                  <option value="full_autonomy">
+                    {t("hub.projects.reviewPolicy.full_autonomy")}
+                  </option>
+                </Select>
+              </label>
+            </div>
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-project-verify-command">
+              {t("hub.projects.verifyCommand")}
+              <Input
+                id="hub-new-project-verify-command"
+                value={newVerifyCommand}
+                onChange={(event) => setNewVerifyCommand(event.target.value)}
+              />
+            </label>
+            {actionError ? (
+              <p role="alert" className="text-xs text-danger">
+                {localizedError(i18n, actionError)}
+              </p>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button
+              variant="secondary"
+              onClick={() => setCreateOpen(false)}
+              disabled={pending === "create"}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              onClick={handleCreateProject}
+              disabled={pending === "create" || !newName.trim()}
+            >
+              {pending === "create" ? t("common.working") : t("hub.projects.create")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <ConfirmDialog
         open={archiveOpen}

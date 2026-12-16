@@ -519,10 +519,6 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     );
     await user.click(await screen.findByRole("menuitem", { name: "New project..." }));
     const dialog = await screen.findByRole("dialog", { name: "Create project" });
-    expect(within(dialog).getByLabelText("Project name")).toHaveAttribute(
-      "id",
-      "hub-new-project-name",
-    );
     const createButton = within(dialog).getByRole("button", { name: "Create project" });
     expect(createButton).toBeDisabled();
     await user.type(within(dialog).getByLabelText("Project name"), "New Ops");
