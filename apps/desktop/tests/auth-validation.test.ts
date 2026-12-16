@@ -6,7 +6,11 @@ import {
   normalizeDeepLinkAction,
   normalizeServerUrl,
   normalizeWindowLabel,
+  parseRecoveryLink,
+  validateNewPassword,
   validatePatInput,
+  validateRecoveryEmail,
+  validateRecoveryToken,
 } from "../src/lib/auth/validation";
 
 const UUID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e01";
@@ -70,6 +74,89 @@ describe("PAT input validation", () => {
       }
       expect(result.message ?? "").not.toContain("atr_pat_TEST");
     }
+  });
+});
+
+describe("auth recovery input and link parsing", () => {
+  const token = "tok_reset_0123456789abcdef";
+
+  it("extracts reset/invite tokens from query, path and hash locations", () => {
+    expect(parseRecoveryLink(null)).toEqual({ mode: "login", token: "" });
+    expect(parseRecoveryLink({ pathname: "/", search: "", hash: "" })).toEqual({
+      mode: "login",
+      token: "",
+    });
+    expect(parseRecoveryLink({ pathname: `/reset/${token}` })).toEqual({
+      mode: "reset",
+      token,
+    });
+    expect(parseRecoveryLink({ pathname: `/invite/${token}` })).toEqual({
+      mode: "invite",
+      token,
+    });
+    expect(parseRecoveryLink({ pathname: "/", search: `?reset_token=${token}` })).toEqual({
+      mode: "reset",
+      token,
+    });
+    expect(parseRecoveryLink({ pathname: "/", search: `?invite_token=${token}` })).toEqual({
+      mode: "invite",
+      token,
+    });
+    expect(parseRecoveryLink({ pathname: "/", hash: `#/reset/${token}` })).toEqual({
+      mode: "reset",
+      token,
+    });
+    // Explicit query tokens take precedence; malformed/oversized tokens are ignored.
+    expect(
+      parseRecoveryLink({
+        pathname: `/invite/${token}`,
+        search: `?reset_token=${token}`,
+      }),
+    ).toEqual({ mode: "reset", token });
+    expect(parseRecoveryLink({ search: "?reset_token=bad%20token" })).toEqual({
+      mode: "login",
+      token: "",
+    });
+    expect(parseRecoveryLink({ search: `?invite_token=${"a".repeat(600)}` })).toEqual({
+      mode: "login",
+      token: "",
+    });
+  });
+
+  it("validates emails, one-time tokens and new passwords without echoing secrets", () => {
+    expect(validateRecoveryEmail("  Owner@Example.test ")).toEqual({
+      ok: true,
+      value: "Owner@Example.test",
+    });
+    for (const bad of ["", "not-an-email", "a@b", "a b@example.test", "a@example\ntest"]) {
+      const result = validateRecoveryEmail(bad);
+      expect(result.ok, bad).toBe(false);
+      expect(result.code).toBe("invalid_email");
+    }
+    expect(validateRecoveryToken(` ${token} `)).toEqual({ ok: true, value: token });
+    for (const bad of ["", "has space", "line\nbreak", "a".repeat(513)]) {
+      const result = validateRecoveryToken(bad);
+      expect(result.ok, bad).toBe(false);
+      expect(result.code).toBe("invalid_token_input");
+      if (bad.length >= 3) {
+        expect(result.message ?? "").not.toContain(bad);
+      }
+    }
+    const weak = "short-SEC";
+    expect(validateNewPassword(weak)).toMatchObject({
+      ok: false,
+      code: "password_too_short",
+    });
+    expect(validateNewPassword(weak).message ?? "").not.toContain("SECRET");
+    expect(validateNewPassword("")).toMatchObject({ ok: false, code: "invalid_password" });
+    expect(validateNewPassword("a long enough password")).toEqual({
+      ok: true,
+      value: "a long enough password",
+    });
+    expect(validateNewPassword("x".repeat(1025))).toMatchObject({
+      ok: false,
+      code: "invalid_password",
+    });
   });
 });
 

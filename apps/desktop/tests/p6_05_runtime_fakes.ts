@@ -197,11 +197,22 @@ export function makeRuntimeServer(options: {
         { etag: 'W/"2"' },
       );
     }
-    if (method === "GET" && pathname === "/api/v1/notifications") {
-      return json(200, { items: [], unread_count: 0, has_more: false });
+    if (method === "GET" && pathname === "/api/v1/me/notifications") {
+      return json(200, { items: [], next_cursor: null, has_more: false });
     }
-    if (method === "GET" && pathname === "/api/v1/needs-attention") {
-      return json(200, { items: [], total: 0 });
+    if (method === "GET" && pathname === "/api/v1/me/notifications/unread-count") {
+      return json(200, { unread_count: 0 });
+    }
+    if (method === "GET" && /^\/api\/v1\/projects\/[^/]+\/needs-attention$/.test(pathname)) {
+      const projectId = pathname.split("/")[4] ?? RUNTIME_PROJECT_ID;
+      return json(200, {
+        project_id: projectId,
+        generated_at: RUNTIME_TIME,
+        total: 0,
+        counts: [],
+        items: [],
+        truncated: false,
+      });
     }
     if (
       method === "GET" &&

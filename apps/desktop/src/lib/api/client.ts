@@ -18,14 +18,20 @@ import {
   toAtriumApiError,
 } from "./errors";
 import type {
+  NeedsAttentionItem,
   NeedsAttentionResponse,
+  NormalizedNotificationPage,
+  NotificationUnreadCountResponse,
   NotificationsPageResponse,
   NotificationsSnapshot,
+  NotificationView,
 } from "../notifications/types";
 import {
-  EMPTY_NOTIFICATIONS_SNAPSHOT,
-  normalizeNotificationsSnapshot,
+  normalizeNeedsAttentionView,
   normalizeNotification,
+  normalizeNotificationPage,
+  normalizeNotificationsSnapshot,
+  normalizeUnreadCount,
 } from "../notifications/types";
 
 export type QueryValue = string | number | boolean | null | undefined;
@@ -261,66 +267,128 @@ export class AtriumApiClient {
     return this.request("POST", `/api/v1/runs/${encodeURIComponent(runId)}/review`, { body });
   }
 
-  /** Provisional P5-07 notifications endpoints (adapter normalizes tolerant shapes). */
+  /** Server notification page: `GET /api/v1/me/notifications` (cursor paginated). */
+  async listNotificationsPage(params: {
+    limit?: number;
+    cursor?: string;
+    unread_only?: boolean;
+  } = {}): Promise<NormalizedNotificationPage> {
+    const { page } = await this.fetchNotificationPage(params);
+    return page;
+  }
+
+  private async fetchNotificationPage(params: {
+    limit?: number;
+    cursor?: string;
+    unread_only?: boolean;
+  } = {}): Promise<{ page: NormalizedNotificationPage; streamSeq: number | null }> {
+    const query = buildQuery({
+      limit: params.limit ?? 50,
+      cursor: params.cursor,
+      unread_only: params.unread_only,
+    });
+    const result = await this.request<NotificationsPageResponse>(
+      "GET",
+      `/api/v1/me/notifications${query}`,
+    );
+    return {
+      page: normalizeNotificationPage(result.data),
+      streamSeq: result.streamSeq,
+    };
+  }
+
+  /** Server unread count: `GET /api/v1/me/notifications/unread-count`. */
+  async getUnreadNotificationCount(): Promise<number> {
+    const result = await this.request<NotificationUnreadCountResponse>(
+      "GET",
+      "/api/v1/me/notifications/unread-count",
+    );
+    const count = normalizeUnreadCount(result.data);
+    if (count === null) {
+      throw new AtriumApiError({
+        code: "invalid_server_response",
+        message: "The server returned an unexpected unread count response.",
+        status: result.status,
+        retryable: false,
+        request_id: result.requestId,
+      });
+    }
+    return count;
+  }
+
+  /** Server needs-attention projection: `GET /api/v1/projects/{project_id}/needs-attention`. */
+  async getProjectNeedsAttention(
+    projectId: string,
+  ): Promise<{ items: NeedsAttentionItem[]; count: number }> {
+    const result = await this.request<NeedsAttentionResponse>(
+      "GET",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/needs-attention`,
+    );
+    return normalizeNeedsAttentionView(result.data);
+  }
+
   async listNotificationsSnapshot(projectId?: string): Promise<{
     snapshot: NotificationsSnapshot;
     streamSeq: number | null;
   }> {
-    const query = buildQuery({ project_id: projectId });
-    let notifications: ApiResult<NotificationWireResponse>;
-    try {
-      notifications = await this.request<NotificationWireResponse>(
-        "GET",
-        `/api/v1/notifications${query}`,
-      );
-    } catch (error) {
-      if (error instanceof AtriumApiError && error.status === 404) {
-        return {
-          snapshot: { ...EMPTY_NOTIFICATIONS_SNAPSHOT },
-          streamSeq: null,
-        };
-      }
-      throw error;
+    let streamSeq: number | null = null;
+    const items: NotificationView[] = [];
+    let cursor: string | undefined;
+    for (let pageIndex = 0; pageIndex < 10; pageIndex += 1) {
+      const result = await this.fetchNotificationPage({
+        limit: 50,
+        ...(cursor ? { cursor } : {}),
+      });
+      if (pageIndex === 0) streamSeq = result.streamSeq;
+      items.push(...result.page.items);
+      if (!result.page.has_more || !result.page.next_cursor) break;
+      cursor = result.page.next_cursor;
     }
-    let needsAttention: NeedsAttentionResponse | undefined;
-    try {
-      needsAttention = (
-        await this.request<NeedsAttentionResponse>(
-          "GET",
-          `/api/v1/needs-attention${buildQuery({ project_id: projectId })}`,
-        )
-      ).data;
-    } catch (error) {
-      if (!(error instanceof AtriumApiError) || error.status !== 404) throw error;
-      needsAttention = undefined;
-    }
+    const [unreadCount, attention] = await Promise.all([
+      this.getUnreadNotificationCount(),
+      projectId ? this.getProjectNeedsAttention(projectId) : Promise.resolve(undefined),
+    ]);
+    const seenItemKeys = new Set<string>();
+    const uniqueItems = items.filter((item) => {
+      if (seenItemKeys.has(item.id)) return false;
+      seenItemKeys.add(item.id);
+      return true;
+    });
     return {
-      snapshot: normalizeNotificationsSnapshot(notifications.data, needsAttention),
-      streamSeq: notifications.streamSeq,
+      snapshot: normalizeNotificationsSnapshot(
+        { items: uniqueItems },
+        attention ? { items: attention.items, total: attention.count } : undefined,
+        { unread_count: unreadCount },
+      ),
+      streamSeq,
     };
   }
 
-  async markNotificationRead(notificationId: string): Promise<ReturnType<typeof normalizeNotification>> {
+  async markNotificationRead(notificationId: string): Promise<NotificationView | null> {
     const result = await this.request<unknown>(
       "POST",
-      `/api/v1/notifications/${encodeURIComponent(notificationId)}/read`,
-      { body: {} },
+      `/api/v1/me/notifications/${encodeURIComponent(notificationId)}/read`,
     );
-    return normalizeNotification(result.data) ?? null;
+    const data = result.data;
+    const body =
+      data && typeof data === "object" && !Array.isArray(data)
+        ? (data as Record<string, unknown>)
+        : {};
+    return normalizeNotification(body.notification ?? body);
   }
 
-  async markAllNotificationsRead(projectId?: string): Promise<void> {
-    await this.request("POST", `/api/v1/notifications/read-all${buildQuery({ project_id: projectId })}`, {
-      body: {},
-    });
+  async markAllNotificationsRead(_projectId?: string): Promise<void> {
+    await this.request("POST", "/api/v1/me/notifications/read-all", { body: {} });
   }
 
   notificationsSnapshotFromResponse(
     notifications: NotificationWireResponse,
     needsAttention?: NeedsAttentionResponse,
+    unreadCount?: NotificationUnreadCountResponse,
   ): NotificationsSnapshot {
-    return normalizeNotificationsSnapshot(notifications, needsAttention);
+    return normalizeNotificationsSnapshot(notifications, needsAttention, unreadCount);
   }
+
 }
 
 /** Creates an API client bound to the native bridge and optional active-profile getter. */

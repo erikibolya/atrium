@@ -5,13 +5,16 @@ import {
   CheckCircle2,
   ExternalLink,
   ListTree,
+  Pencil,
   Play,
   RefreshCw,
   ShieldCheck,
   Square,
+  Trash2,
   Unlock,
   XCircle,
 } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Badge,
   Button,
@@ -26,20 +29,24 @@ import {
   Textarea,
   cn,
 } from "@atrium/ui";
+import { queryKeys } from "../../lib/events/reconcile";
 import type { HubMessageKey, TranslateParams } from "./catalog";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
 import type { HubPermissions } from "./permissions";
-import type {
-  HubApi,
-  ReviewSummaryView,
-  ReviewVerdict,
-  RunDetailView,
-  RunEventView,
-  RunView,
-  TaskFeedbackView,
-  TaskStatus,
-  TaskView,
+import { TaskComments } from "./TaskComments";
+import {
+  HubApiError,
+  type ArtifactView,
+  type HubApi,
+  type ReviewSummaryView,
+  type ReviewVerdict,
+  type RunDetailView,
+  type RunEventView,
+  type RunView,
+  type TaskFeedbackView,
+  type TaskStatus,
+  type TaskView,
 } from "./types";
 
 export interface TaskDetailProps {
@@ -49,6 +56,7 @@ export interface TaskDetailProps {
   permissions: HubPermissions;
   currentAccountId?: string;
   onBack: () => void;
+  onDeleted?: () => void;
   onOpenModule?: (
     module: "design" | "capture" | "brief" | "ops" | "hub",
     context?: { taskId?: string; projectId?: string },
@@ -90,25 +98,49 @@ export function TaskDetail({
   permissions,
   currentAccountId,
   onBack,
+  onDeleted,
   onOpenModule,
 }: TaskDetailProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
-  const [task, setTask] = React.useState<TaskView | null>(null);
-  const [feedback, setFeedback] = React.useState<TaskFeedbackView | null>(null);
-  const [runs, setRuns] = React.useState<RunView[]>([]);
-  const [loading, setLoading] = React.useState(true);
-  const [error, setError] = React.useState<unknown>(null);
-  const [selectedRunId, setSelectedRunId] = React.useState<string | undefined>(undefined);
-  const [runDetail, setRunDetail] = React.useState<RunDetailView | null>(null);
-  const [runEvents, setRunEvents] = React.useState<RunEventView[]>([]);
-  const [runLoading, setRunLoading] = React.useState(false);
-  const [runError, setRunError] = React.useState<unknown>(null);
-  const [runReloadKey, setRunReloadKey] = React.useState(0);
-  const [reloadKey, setReloadKey] = React.useState(0);
+  const queryClient = useQueryClient();
+  const taskQuery = useQuery({
+    queryKey: queryKeys.task(taskId),
+    queryFn: () => api.getTask(taskId),
+  });
+  const feedbackQuery = useQuery({
+    queryKey: queryKeys.taskFeedback(taskId),
+    queryFn: () => api.getTaskFeedback(taskId),
+  });
+  const runsQuery = useQuery({
+    queryKey: queryKeys.taskRuns(taskId),
+    queryFn: () => api.listTaskRuns(taskId),
+  });
+  const task: TaskView | null = taskQuery.data ?? null;
+  const feedback: TaskFeedbackView | null = feedbackQuery.data ?? null;
+  const runs: RunView[] = runsQuery.data ?? [];
+  const loading = taskQuery.isPending || feedbackQuery.isPending || runsQuery.isPending;
+  const error = taskQuery.error ?? feedbackQuery.error ?? runsQuery.error ?? null;
+
   const [pendingAction, setPendingAction] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<unknown>(null);
   const [notice, setNotice] = React.useState<Notice | null>(null);
+  const [selectedRunId, setSelectedRunId] = React.useState<string | undefined>(undefined);
+  const runDetailQuery = useQuery({
+    queryKey: queryKeys.runEvidence(selectedRunId ?? ""),
+    queryFn: () => api.getRunDetail(selectedRunId as string),
+    enabled: Boolean(selectedRunId),
+  });
+  const runEventsQuery = useQuery({
+    queryKey: queryKeys.runEvents(selectedRunId ?? ""),
+    queryFn: () => api.listRunEvents(selectedRunId as string),
+    enabled: Boolean(selectedRunId),
+  });
+  const runDetail: RunDetailView | null = runDetailQuery.data ?? null;
+  const runEvents: RunEventView[] = runEventsQuery.data ?? [];
+  const runLoading =
+    Boolean(selectedRunId) && (runDetailQuery.isPending || runDetailQuery.isFetching);
+  const runError = runDetailQuery.error ?? runEventsQuery.error ?? null;
 
   const [cancelOpen, setCancelOpen] = React.useState(false);
   const [unblockOpen, setUnblockOpen] = React.useState(false);
@@ -121,67 +153,32 @@ export function TaskDetail({
   const [reviewFeedback, setReviewFeedback] = React.useState("");
   const [stopOpen, setStopOpen] = React.useState(false);
   const [stopReason, setStopReason] = React.useState("");
+  const [editOpen, setEditOpen] = React.useState(false);
+  const [editTitle, setEditTitle] = React.useState("");
+  const [editDescription, setEditDescription] = React.useState("");
+  const [editAcceptance, setEditAcceptance] = React.useState("");
+  const [editPriority, setEditPriority] = React.useState("0");
+  const [editRoleKey, setEditRoleKey] = React.useState("");
+  const [editError, setEditError] = React.useState<unknown>(null);
+  const [retryOpen, setRetryOpen] = React.useState(false);
+  const [retryInput, setRetryInput] = React.useState("");
+  const [retryError, setRetryError] = React.useState<unknown>(null);
+  const [deleteOpen, setDeleteOpen] = React.useState(false);
+  const [deleteError, setDeleteError] = React.useState<unknown>(null);
 
   React.useEffect(() => {
     setSelectedRunId(undefined);
-    setRunDetail(null);
-    setRunEvents([]);
     setNotice(null);
     setActionError(null);
   }, [taskId]);
 
   React.useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    Promise.all([api.getTask(taskId), api.getTaskFeedback(taskId), api.listTaskRuns(taskId)])
-      .then(([taskResult, feedbackResult, runsResult]) => {
-        if (cancelled) return;
-        setTask(taskResult);
-        setFeedback(feedbackResult);
-        setRuns(runsResult);
-        setSelectedRunId((previous) => {
-          if (previous && runsResult.some((run) => run.id === previous)) return previous;
-          return runsResult[0]?.id;
-        });
-        setLoading(false);
-      })
-      .catch((caught: unknown) => {
-        if (cancelled) return;
-        setError(caught);
-        setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, taskId, reloadKey]);
-
-  React.useEffect(() => {
-    if (!selectedRunId) {
-      setRunDetail(null);
-      setRunEvents([]);
-      setRunLoading(false);
-      return;
-    }
-    let cancelled = false;
-    setRunLoading(true);
-    setRunError(null);
-    Promise.all([api.getRunDetail(selectedRunId), api.listRunEvents(selectedRunId)])
-      .then(([detail, events]) => {
-        if (cancelled) return;
-        setRunDetail(detail);
-        setRunEvents(events);
-        setRunLoading(false);
-      })
-      .catch((caught: unknown) => {
-        if (cancelled) return;
-        setRunError(caught);
-        setRunLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, selectedRunId, runReloadKey]);
+    const list = runsQuery.data ?? [];
+    setSelectedRunId((previous) => {
+      if (previous && list.some((run) => run.id === previous)) return previous;
+      return list[0]?.id;
+    });
+  }, [runsQuery.data]);
 
   const runAction = async (
     key: string,
@@ -200,9 +197,30 @@ export function TaskDetail({
     }
   };
 
+  const setTaskCache = (updated: TaskView) => {
+    queryClient.setQueryData(queryKeys.task(taskId), updated);
+  };
+
+  const invalidateTaskData = () => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.task(taskId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.taskFeedback(taskId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.taskRuns(taskId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
+  };
+
   const reloadAfterMutation = () => {
-    setReloadKey((key) => key + 1);
-    setRunReloadKey((key) => key + 1);
+    invalidateTaskData();
+    if (selectedRunId) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runEvidence(selectedRunId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runEvents(selectedRunId) });
+    }
+  };
+
+  const retryTaskLoad = () => {
+    void taskQuery.refetch();
+    void feedbackQuery.refetch();
+    void runsQuery.refetch();
   };
 
   if (loading && !task) {
@@ -233,7 +251,7 @@ export function TaskDetail({
           <Button
             variant="secondary"
             size="xs"
-            onClick={() => setReloadKey((key) => key + 1)}
+            onClick={retryTaskLoad}
             className="motion-reduce:transition-none"
           >
             <RefreshCw className="size-3" aria-hidden="true" />
@@ -254,6 +272,11 @@ export function TaskDetail({
   const canUnblock = !readOnlyNotice && permissions.canWriteTask && task.status === "blocked";
   const canSplit =
     !readOnlyNotice && permissions.canWriteTask && task.status !== "cancelled" && task.status !== "done";
+  const canEdit = !readOnlyNotice && permissions.canWriteTask;
+  const canDelete = canEdit;
+  const canEditRetry = canEdit;
+  const canComment = canEdit;
+  const canModerateComments = canComment && permissions.canManageProject;
   const decisions = feedback?.decisions.items ?? [];
   const activeRun = runDetail?.run;
   const review = runDetail?.evidence.review;
@@ -268,7 +291,7 @@ export function TaskDetail({
   const handleQueue = () => {
     void runAction("queue", async () => {
       const result = await api.queueTask(task.id, task.revision);
-      setTask(result.task);
+      setTaskCache(result.task);
       setNotice({ key: "task.action.queueDone" });
       reloadAfterMutation();
     });
@@ -279,7 +302,7 @@ export function TaskDetail({
       const result = await api.cancelTask(task.id, {
         expected_revision: task.revision,
       });
-      setTask(result.task);
+      setTaskCache(result.task);
       setCancelOpen(false);
       setNotice({ key: "task.action.cancelDone" });
       reloadAfterMutation();
@@ -297,7 +320,7 @@ export function TaskDetail({
         ...(reason ? { reason } : {}),
         expected_revision: task.revision,
       });
-      setTask(result.task);
+      setTaskCache(result.task);
       setUnblockOpen(false);
       setUnblockReason("");
       setUnblockExtra("0");
@@ -319,7 +342,7 @@ export function TaskDetail({
         children: splitLines.map((title) => ({ title })),
         expected_revision: task.revision,
       });
-      setTask(result.parent);
+      setTaskCache(result.parent);
       setSplitOpen(false);
       setSplitTitles("");
       setNotice({ key: "task.action.splitDone", params: { count: result.children.length } });
@@ -358,6 +381,90 @@ export function TaskDetail({
       setStopReason("");
       setNotice({ key: "review.stopDone" });
       reloadAfterMutation();
+    });
+  };
+
+  const openEdit = () => {
+    setEditError(null);
+    setEditTitle(task.title);
+    setEditDescription(task.description ?? "");
+    setEditAcceptance(task.acceptance_criteria ?? "");
+    setEditPriority(String(task.priority));
+    setEditRoleKey(task.role_key ?? "");
+    setEditOpen(true);
+  };
+
+  const handleEditTask = () => {
+    if (pendingAction || editOpen === false) return;
+    if (!editTitle.trim()) {
+      setEditError(
+        new HubApiError(422, { code: "validation_failed", message: "Title is required." }),
+      );
+      return;
+    }
+    const parsedPriority = /^-?\d+$/.test(editPriority.trim())
+      ? Number.parseInt(editPriority.trim(), 10)
+      : Number.NaN;
+    if (!Number.isFinite(parsedPriority)) {
+      setEditError(
+        new HubApiError(422, { code: "validation_failed", message: "Priority must be an integer." }),
+      );
+      return;
+    }
+    void runAction("edit", async () => {
+      setEditError(null);
+      const updated = await api.updateTask(task.id, {
+        title: editTitle.trim(),
+        description: editDescription.trim() ? editDescription : null,
+        acceptance_criteria: editAcceptance.trim() ? editAcceptance : null,
+        priority: parsedPriority,
+        role_key: editRoleKey.trim() ? editRoleKey.trim() : null,
+        expected_revision: task.revision,
+      });
+      setTaskCache(updated);
+      setEditOpen(false);
+      setNotice({ key: "task.editDone" });
+      invalidateTaskData();
+    });
+  };
+
+  const openRetry = () => {
+    setRetryError(null);
+    setRetryInput(feedback?.retry_guidance ?? task.retry_guidance ?? "");
+    setRetryOpen(true);
+  };
+
+  const handleSaveRetry = () => {
+    if (pendingAction) return;
+    void runAction("retry", async () => {
+      setRetryError(null);
+      const trimmed = retryInput.trim();
+      const updated = await api.updateRetryGuidance(task.id, {
+        retry_guidance: trimmed ? trimmed : null,
+        expected_revision: task.revision,
+      });
+      setTaskCache(updated);
+      setRetryOpen(false);
+      setNotice({ key: "task.editRetryDone" });
+      invalidateTaskData();
+    });
+  };
+
+  const handleDeleteTask = () => {
+    if (pendingAction) return;
+    void runAction("delete", async () => {
+      await api.deleteTask(task.id);
+      setDeleteOpen(false);
+      queryClient.removeQueries({ queryKey: queryKeys.task(taskId) });
+      queryClient.removeQueries({ queryKey: queryKeys.taskFeedback(taskId) });
+      queryClient.removeQueries({ queryKey: queryKeys.taskComments(taskId) });
+      queryClient.removeQueries({ queryKey: queryKeys.taskRuns(taskId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
+      if (onDeleted) onDeleted();
+      else onBack();
+    }).then((ok) => {
+      if (!ok) setDeleteOpen(false);
     });
   };
 
@@ -499,6 +606,33 @@ export function TaskDetail({
                   {t("task.action.cancel")}
                 </Button>
               ) : null}
+              {canEdit ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={openEdit}
+                  disabled={working}
+                  className="motion-reduce:transition-none"
+                >
+                  <Pencil className="size-3.5" aria-hidden="true" />
+                  {t("task.edit")}
+                </Button>
+              ) : null}
+              {canDelete ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setDeleteError(null);
+                    setDeleteOpen(true);
+                  }}
+                  disabled={working}
+                  className="text-danger motion-reduce:transition-none"
+                >
+                  <Trash2 className="size-3.5" aria-hidden="true" />
+                  {t("task.delete")}
+                </Button>
+              ) : null}
               {onOpenModule ? (
                 <Button
                   variant="ghost"
@@ -530,6 +664,20 @@ export function TaskDetail({
             <p className="whitespace-pre-wrap break-words text-xs text-primary">
               {feedback?.retry_guidance ?? task.retry_guidance ?? t("task.noRetry")}
             </p>
+            {canEditRetry ? (
+              <div className="mt-2">
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={openRetry}
+                  disabled={working}
+                  className="motion-reduce:transition-none"
+                >
+                  <Pencil className="size-3" aria-hidden="true" />
+                  {t("task.editRetry")}
+                </Button>
+              </div>
+            ) : null}
           </PanelSection>
 
           <PanelSection title={t("task.section.feedback")}>
@@ -587,6 +735,14 @@ export function TaskDetail({
               </ul>
             )}
           </PanelSection>
+
+          <TaskComments
+            api={api}
+            taskId={taskId}
+            canComment={canComment}
+            canModerate={canModerateComments}
+            currentAccountId={currentAccountId}
+          />
 
           <PanelSection title={t("task.section.runs")}>
             {runs.length === 0 ? (
@@ -664,6 +820,7 @@ export function TaskDetail({
             <p className="text-xs text-muted">{t("runs.noRunSelected")}</p>
           ) : (
             <RunEvidencePanel
+              api={api}
               detail={runDetail}
               events={runEvents}
               i18n={i18n}
@@ -890,7 +1047,227 @@ export function TaskDetail({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <Dialog open={editOpen} onOpenChange={setEditOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("task.editTitle")}</DialogTitle>
+            <DialogDescription>{task.id}</DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-edit-task-title">
+              {t("task.field.title")}
+              <Input
+                id="hub-edit-task-title"
+                value={editTitle}
+                onChange={(event) => setEditTitle(event.target.value)}
+                required
+              />
+            </label>
+            <label
+              className="grid gap-1 text-xs text-secondary"
+              htmlFor="hub-edit-task-description"
+            >
+              {t("task.field.description")}
+              <Textarea
+                id="hub-edit-task-description"
+                value={editDescription}
+                onChange={(event) => setEditDescription(event.target.value)}
+              />
+            </label>
+            <label
+              className="grid gap-1 text-xs text-secondary"
+              htmlFor="hub-edit-task-acceptance"
+            >
+              {t("task.field.acceptance")}
+              <Textarea
+                id="hub-edit-task-acceptance"
+                value={editAcceptance}
+                onChange={(event) => setEditAcceptance(event.target.value)}
+              />
+            </label>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label
+                className="grid gap-1 text-xs text-secondary"
+                htmlFor="hub-edit-task-priority"
+              >
+                {t("task.field.priority")}
+                <Input
+                  id="hub-edit-task-priority"
+                  inputMode="numeric"
+                  value={editPriority}
+                  onChange={(event) => setEditPriority(event.target.value)}
+                />
+              </label>
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-edit-task-role">
+                {t("task.field.role")}
+                <Input
+                  id="hub-edit-task-role"
+                  value={editRoleKey}
+                  onChange={(event) => setEditRoleKey(event.target.value)}
+                />
+              </label>
+            </div>
+            {editError ?? actionError ? (
+              <p role="alert" className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger">
+                {localizedError(i18n, editError ?? actionError)}
+              </p>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setEditOpen(false)} disabled={working}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              onClick={handleEditTask}
+              disabled={working || !editTitle.trim()}
+            >
+              {pendingAction === "edit" ? t("task.action.working") : t("common.save")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={retryOpen} onOpenChange={setRetryOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("task.editRetryTitle")}</DialogTitle>
+            <DialogDescription>{t("task.editRetryHint")}</DialogDescription>
+          </DialogHeader>
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-edit-retry-guidance">
+            {t("task.field.retryGuidance")}
+            <Textarea
+              id="hub-edit-retry-guidance"
+              rows={4}
+              value={retryInput}
+              onChange={(event) => setRetryInput(event.target.value)}
+            />
+          </label>
+          {retryError ?? actionError ? (
+            <p role="alert" className="text-xs text-danger">
+              {localizedError(i18n, retryError ?? actionError)}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setRetryOpen(false)} disabled={working}>
+              {t("common.cancel")}
+            </Button>
+            <Button variant="primary" onClick={handleSaveRetry} disabled={working}>
+              {pendingAction === "retry" ? t("task.action.working") : t("common.save")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        open={deleteOpen}
+        onOpenChange={setDeleteOpen}
+        title={t("task.deleteTitle")}
+        description={t("task.deleteDesc")}
+        consequences={[
+          t("task.deleteConsequence1"),
+          t("task.deleteConsequence2"),
+          t("task.deleteConsequence3"),
+        ]}
+        confirmLabel={pendingAction === "delete" ? t("task.action.working") : t("task.delete")}
+        cancelLabel={t("common.cancel")}
+        tone="destructive"
+        loading={pendingAction === "delete"}
+        onConfirm={handleDeleteTask}
+      />
     </section>
+  );
+}
+
+function ArtifactEvidenceItem({
+  api,
+  artifact,
+  i18n,
+}: {
+  api: HubApi;
+  artifact: ArtifactView;
+  i18n: ReturnType<typeof useHubI18n>;
+}) {
+  const { t } = i18n;
+  const [pending, setPending] = React.useState(false);
+  const [error, setError] = React.useState<unknown>(null);
+  const [metadata, setMetadata] = React.useState<Awaited<
+    ReturnType<HubApi["getArtifactMetadata"]>
+  > | null>(null);
+  const [previewState, setPreviewState] = React.useState<string | null>(null);
+
+  const loadDetails = () => {
+    if (pending) return;
+    setPending(true);
+    setError(null);
+    Promise.all([api.getArtifactMetadata(artifact.id), api.getArtifactPreviewDescriptor(artifact.id)])
+      .then(([meta, descriptor]) => {
+        setMetadata(meta);
+        setPreviewState(typeof descriptor.state === "string" ? descriptor.state : "unknown");
+      })
+      .catch((caught: unknown) => setError(caught))
+      .finally(() => setPending(false));
+  };
+
+  return (
+    <li data-artifact-id={artifact.id} className="break-all">
+      <span className="text-primary">{artifact.filename}</span>{" "}
+      <span className="text-muted">
+        {artifact.mime} · {i18n.formatNumber(artifact.size_bytes)} B
+      </span>
+      {artifact.kind ? (
+        <>
+          {" "}
+          <Badge variant="outline" data-artifact-kind={artifact.kind}>
+            {artifact.kind}
+          </Badge>
+        </>
+      ) : null}
+      <div className="font-mono text-[10px] text-muted">{artifact.sha256}</div>
+      <div className="mt-1">
+        <Button
+          variant="ghost"
+          size="xs"
+          data-artifact-details={artifact.id}
+          onClick={loadDetails}
+          disabled={pending}
+          className="motion-reduce:transition-none"
+        >
+          {pending ? t("runs.artifactDetailsLoading") : t("runs.artifactDetails")}
+        </Button>
+      </div>
+      {error ? (
+        <p role="alert" className="mt-1 text-[11px] text-danger">
+          {t("runs.artifactDetailsError")}
+        </p>
+      ) : null}
+      {metadata ? (
+        <div
+          data-artifact-metadata={artifact.id}
+          className="mt-1 rounded-sm border border-subtle bg-panel px-2 py-1 text-[11px] text-secondary"
+        >
+          <p>
+            {t("runs.artifactKind")}: {metadata.kind ?? artifact.kind ?? "—"} · rev{" "}
+            {metadata.revision}
+          </p>
+          {metadata.source ? <p>source: {metadata.source}</p> : null}
+          {metadata.deleted_at ? (
+            <p className="text-danger">{t("runs.artifactDeleted")}</p>
+          ) : null}
+          {metadata.retention_until ? (
+            <p>
+              {t("runs.artifactRetention", {
+                time: i18n.formatDate(metadata.retention_until),
+              })}
+            </p>
+          ) : null}
+          {previewState ? (
+            <p>{t("runs.artifactPreview", { state: previewState })}</p>
+          ) : null}
+        </div>
+      ) : null}
+    </li>
   );
 }
 
@@ -919,6 +1296,7 @@ function MetaItem({ label, value }: { label: string; value: string }) {
 }
 
 function RunEvidencePanel({
+  api,
   detail,
   events,
   i18n,
@@ -931,6 +1309,7 @@ function RunEvidencePanel({
   canStopRun,
   onStopRun,
 }: {
+  api: HubApi;
   detail: RunDetailView;
   events: RunEventView[];
   i18n: ReturnType<typeof useHubI18n>;
@@ -1057,13 +1436,12 @@ function RunEvidencePanel({
             ) : (
               <ul className="grid gap-1 text-xs">
                 {evidence.artifacts.map((artifact) => (
-                  <li key={artifact.id} data-artifact-id={artifact.id} className="break-all">
-                    <span className="text-primary">{artifact.filename}</span>{" "}
-                    <span className="text-muted">
-                      {artifact.mime} · {i18n.formatNumber(artifact.size_bytes)} B
-                    </span>
-                    <div className="font-mono text-[10px] text-muted">{artifact.sha256}</div>
-                  </li>
+                  <ArtifactEvidenceItem
+                    key={artifact.id}
+                    api={api}
+                    artifact={artifact}
+                    i18n={i18n}
+                  />
                 ))}
               </ul>
             )}

@@ -167,6 +167,156 @@ describe("Hub injectable API client (wire contract alignment)", () => {
     await expect(api.getSession()).rejects.toMatchObject({ status: 500, code: "unknown_error" });
   });
 
+  it("wires task and project CRUD endpoints with expected revisions", async () => {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    const project = makeProject({ revision: 3 });
+    const task = {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e44",
+      project_id: project.id,
+      title: "Task",
+      kind: "implementation",
+      status: "backlog",
+      priority: 1,
+      attempts_used: 0,
+      max_attempts: 3,
+      infrastructure_attempts: 0,
+      same_signature_streak: 0,
+      revision: 4,
+      created_at: "2026-12-15T11:00:00.000Z",
+      updated_at: "2026-12-15T11:05:00.000Z",
+    };
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      calls.push({ url, method, body });
+      if (method === "POST" && url.endsWith(`/api/v1/projects/${project.id}/tasks`)) {
+        return jsonResponse({ ...task, title: body.title });
+      }
+      if (method === "PATCH" && url.endsWith(`/api/v1/tasks/${task.id}`)) {
+        return jsonResponse({ ...task, ...body, revision: 5 });
+      }
+      if (method === "PATCH" && url.endsWith(`/api/v1/tasks/${task.id}/feedback`)) {
+        return jsonResponse({ task: { ...task, retry_guidance: body.retry_guidance, revision: 5 } });
+      }
+      if (method === "DELETE" && url.endsWith(`/api/v1/tasks/${task.id}`)) {
+        return jsonResponse({ deleted: true, task_id: task.id });
+      }
+      if (method === "PATCH" && url.endsWith(`/api/v1/projects/${project.id}`)) {
+        return jsonResponse({ ...project, ...body, revision: 4 });
+      }
+      if (method === "POST" && url.endsWith(`/api/v1/projects/${project.id}/restore`)) {
+        return jsonResponse({ ...project, status: "active", revision: 4 });
+      }
+      if (method === "DELETE" && url.endsWith(`/api/v1/projects/${project.id}`)) {
+        return jsonResponse({ deleted: true, project_id: project.id });
+      }
+      return jsonResponse({ error: { code: "not_found", message: "NotFound" } }, { status: 404 });
+    });
+    const api = createHubApi(
+      createFetchTransport({ fetchImpl: fetchImpl as unknown as typeof fetch }),
+    );
+
+    const created = await api.createTask(project.id, {
+      title: "Task",
+      description: "desc",
+      acceptance_criteria: "accept",
+      kind: "audit",
+      priority: 5,
+      role_key: "reviewer",
+    });
+    expect(created.title).toBe("Task");
+    expect(calls[0]).toMatchObject({
+      url: `/api/v1/projects/${project.id}/tasks`,
+      method: "POST",
+      body: {
+        title: "Task",
+        description: "desc",
+        acceptance_criteria: "accept",
+        kind: "audit",
+        priority: 5,
+        role_key: "reviewer",
+      },
+    });
+
+    const updated = await api.updateTask(task.id, {
+      title: "Renamed",
+      description: null,
+      acceptance_criteria: "new accept",
+      priority: 9,
+      role_key: "programmer",
+      expected_revision: 4,
+    });
+    expect(updated.title).toBe("Renamed");
+    expect(calls[1]).toMatchObject({
+      url: `/api/v1/tasks/${task.id}`,
+      method: "PATCH",
+      body: {
+        title: "Renamed",
+        description: null,
+        acceptance_criteria: "new accept",
+        priority: 9,
+        role_key: "programmer",
+        expected_revision: 4,
+      },
+    });
+
+    const guidance = await api.updateRetryGuidance(task.id, {
+      retry_guidance: "Try again",
+      expected_revision: 5,
+    });
+    expect(guidance.retry_guidance).toBe("Try again");
+    expect(calls[2]).toMatchObject({
+      url: `/api/v1/tasks/${task.id}/feedback`,
+      method: "PATCH",
+      body: { retry_guidance: "Try again", expected_revision: 5 },
+    });
+
+    const deletedTask = await api.deleteTask(task.id);
+    expect(deletedTask).toEqual({ deleted: true, task_id: task.id });
+    expect(calls[3]).toMatchObject({
+      url: `/api/v1/tasks/${task.id}`,
+      method: "DELETE",
+    });
+
+    const updatedProject = await api.updateProject(project.id, {
+      name: "Renamed project",
+      repository_url: "https://github.com/acme/repo",
+      verify_command: null,
+      default_branch: "main",
+      review_policy: "full_autonomy",
+      expected_revision: 3,
+    });
+    expect(updatedProject.name).toBe("Renamed project");
+    expect(calls[4]).toMatchObject({
+      url: `/api/v1/projects/${project.id}`,
+      method: "PATCH",
+      body: {
+        name: "Renamed project",
+        repository_url: "https://github.com/acme/repo",
+        verify_command: null,
+        default_branch: "main",
+        review_policy: "full_autonomy",
+        expected_revision: 3,
+      },
+    });
+
+    const restored = await api.restoreProject(project.id, 4);
+    expect(restored.status).toBe("active");
+    expect(calls[5]).toMatchObject({
+      url: `/api/v1/projects/${project.id}/restore`,
+      method: "POST",
+      body: { expected_revision: 4 },
+    });
+
+    const deletedProject = await api.deleteProject(project.id);
+    expect(deletedProject).toMatchObject({ deleted: true });
+    expect(calls[6]).toMatchObject({
+      url: `/api/v1/projects/${project.id}`,
+      method: "DELETE",
+    });
+  });
+
   it("exposes a deterministic fake API contract used by the UI tests", async () => {
     const api = createFakeHubApi();
     const session = await api.getSession();

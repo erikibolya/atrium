@@ -1,9 +1,11 @@
 import * as React from "react";
 import { BarChart3, ExternalLink, RefreshCw } from "lucide-react";
-import { Badge, Button } from "@atrium/ui";
+import { Badge, Button, Input, Select } from "@atrium/ui";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
-import type { HubApi, ProjectMetricsView } from "./types";
+import type { HubApi, ProjectMetricsQuery, ProjectMetricsView } from "./types";
+
+const UTC_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
 
 export interface MetricsPanelProps {
   api: HubApi;
@@ -21,13 +23,23 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<unknown>(null);
   const [reloadKey, setReloadKey] = React.useState(0);
+  const [from, setFrom] = React.useState("");
+  const [to, setTo] = React.useState("");
+  const [bucket, setBucket] = React.useState<"" | "hour" | "day">("");
+  const [roleKey, setRoleKey] = React.useState("");
+  const [appliedQuery, setAppliedQuery] = React.useState<ProjectMetricsQuery | undefined>(
+    undefined,
+  );
+  const [filterError, setFilterError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    api
-      .getMetrics(projectId)
+    const query =
+      appliedQuery && Object.keys(appliedQuery).length > 0 ? appliedQuery : undefined;
+    const request = query ? api.getMetrics(projectId, query) : api.getMetrics(projectId);
+    request
       .then((result) => {
         if (cancelled) return;
         setMetrics(result);
@@ -41,11 +53,53 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
     return () => {
       cancelled = true;
     };
-  }, [api, projectId, reloadKey]);
+  }, [api, projectId, reloadKey, appliedQuery]);
 
   React.useEffect(() => {
     setMetrics(null);
+    setFrom("");
+    setTo("");
+    setBucket("");
+    setRoleKey("");
+    setAppliedQuery(undefined);
+    setFilterError(null);
   }, [projectId]);
+
+  const applyFilters = () => {
+    const nextFrom = from.trim();
+    const nextTo = to.trim();
+    if (nextFrom && !UTC_TIMESTAMP_RE.test(nextFrom)) {
+      setFilterError(t("metrics.filterInvalid"));
+      return;
+    }
+    if (nextTo && !UTC_TIMESTAMP_RE.test(nextTo)) {
+      setFilterError(t("metrics.filterInvalid"));
+      return;
+    }
+    if (nextFrom && nextTo && nextFrom >= nextTo) {
+      setFilterError(t("metrics.filterInvalid"));
+      return;
+    }
+    setFilterError(null);
+    const query: ProjectMetricsQuery = {
+      ...(nextFrom ? { from: nextFrom } : {}),
+      ...(nextTo ? { to: nextTo } : {}),
+      ...(bucket ? { bucket } : {}),
+      ...(roleKey ? { role_key: roleKey } : {}),
+    };
+    setAppliedQuery(Object.keys(query).length > 0 ? query : undefined);
+    setReloadKey((key) => key + 1);
+  };
+
+  const resetFilters = () => {
+    setFrom("");
+    setTo("");
+    setBucket("");
+    setRoleKey("");
+    setFilterError(null);
+    setAppliedQuery(undefined);
+    setReloadKey((key) => key + 1);
+  };
 
   return (
     <section
@@ -70,6 +124,71 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
         ) : null}
       </div>
       <div className="min-h-0 flex-1 overflow-auto p-3">
+        <form
+          aria-label={t("metrics.title")}
+          className="mx-auto mb-3 grid max-w-6xl gap-2 rounded-md border border-subtle bg-panel p-2 sm:grid-cols-[repeat(4,minmax(0,1fr))_auto] sm:items-end"
+          onSubmit={(event) => {
+            event.preventDefault();
+            applyFilters();
+          }}
+        >
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-metrics-from">
+            {t("metrics.from")}
+            <Input
+              id="hub-metrics-from"
+              placeholder="2026-12-14T12:00:00.000Z"
+              value={from}
+              onChange={(event) => setFrom(event.target.value)}
+            />
+          </label>
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-metrics-to">
+            {t("metrics.to")}
+            <Input
+              id="hub-metrics-to"
+              placeholder="2026-12-15T12:00:00.000Z"
+              value={to}
+              onChange={(event) => setTo(event.target.value)}
+            />
+          </label>
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-metrics-bucket">
+            {t("metrics.bucket")}
+            <Select
+              id="hub-metrics-bucket"
+              value={bucket}
+              onChange={(event) => setBucket(event.target.value as "" | "hour" | "day")}
+            >
+              <option value="">{t("metrics.bucket.default")}</option>
+              <option value="hour">{t("metrics.bucket.hour")}</option>
+              <option value="day">{t("metrics.bucket.day")}</option>
+            </Select>
+          </label>
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-metrics-role">
+            {t("metrics.roleFilter")}
+            <Select
+              id="hub-metrics-role"
+              value={roleKey}
+              onChange={(event) => setRoleKey(event.target.value)}
+            >
+              <option value="">{t("metrics.roleFilter.all")}</option>
+              <option value="programmer">{t("knowledge.role.programmer")}</option>
+              <option value="reviewer">{t("knowledge.role.reviewer")}</option>
+              <option value="orchestrator">{t("knowledge.role.orchestrator")}</option>
+            </Select>
+          </label>
+          <div className="flex items-center gap-1.5">
+            <Button type="submit" variant="primary" size="xs" data-metrics-apply="true">
+              {t("metrics.applyFilters")}
+            </Button>
+            <Button type="button" variant="ghost" size="xs" onClick={resetFilters}>
+              {t("metrics.resetFilters")}
+            </Button>
+          </div>
+          {filterError ? (
+            <p role="alert" className="text-xs text-danger sm:col-span-5">
+              {filterError}
+            </p>
+          ) : null}
+        </form>
         {loading && !metrics ? (
           <div role="status" className="rounded-md border border-subtle bg-panel p-4 text-sm text-secondary">
             {t("metrics.loading")}
@@ -119,6 +238,153 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
               >
                 {t("metrics.noData")}
               </div>
+            ) : null}
+
+            {metrics.role_metrics && metrics.role_metrics.length > 0 ? (
+              <section
+                data-metrics-section="roles"
+                aria-label={t("metrics.roleMetrics")}
+                className="grid gap-2 rounded-md border border-subtle bg-panel p-3"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-secondary">
+                    {t("metrics.roleMetrics")}
+                  </h3>
+                  {metrics.role_filter ? (
+                    <Badge variant="brand" data-role-filter={metrics.role_filter}>
+                      {t("metrics.roleFilter.active", { role: metrics.role_filter })}
+                    </Badge>
+                  ) : null}
+                </div>
+                <div className="grid gap-2 lg:grid-cols-2">
+                  {metrics.role_metrics.map((role) => (
+                    <article
+                      key={role.role_key}
+                      data-role-metric={role.role_key}
+                      className="grid gap-2 rounded-md border border-subtle bg-panel-raised p-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <h4 className="font-mono text-sm font-semibold text-primary">
+                          {role.role_key}
+                        </h4>
+                        <Badge
+                          variant={
+                            role.hiring_projection.recommendation === "hire"
+                              ? "warning"
+                              : "success"
+                          }
+                          data-hiring-recommendation={role.hiring_projection.recommendation}
+                        >
+                          {t(
+                            role.hiring_projection.recommendation === "hire"
+                              ? "metrics.hiring.hire"
+                              : "metrics.hiring.no_hire",
+                          )}
+                        </Badge>
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <dl className="grid grid-cols-2 gap-x-2 gap-y-1">
+                          <dt className="col-span-2 text-[10px] uppercase tracking-wide text-muted">
+                            {t("metrics.capacity")}
+                          </dt>
+                          <StatRow
+                            label={t("metrics.activeAgents")}
+                            value={i18n.formatNumber(role.capacity.active_agents)}
+                          />
+                          <StatRow
+                            label={t("metrics.disabledAgents")}
+                            value={i18n.formatNumber(role.capacity.disabled_agents)}
+                          />
+                          <StatRow
+                            label={t("metrics.activeRuns")}
+                            value={i18n.formatNumber(role.capacity.active_runs)}
+                          />
+                          <StatRow
+                            label={t("metrics.utilization")}
+                            value={
+                              role.capacity.utilization_percent !== null &&
+                              role.capacity.utilization_percent !== undefined
+                                ? `${i18n.formatNumber(role.capacity.utilization_percent)}%`
+                                : "—"
+                            }
+                          />
+                        </dl>
+                        <dl className="grid grid-cols-2 gap-x-2 gap-y-1">
+                          <dt className="col-span-2 text-[10px] uppercase tracking-wide text-muted">
+                            {t("metrics.queue")}
+                          </dt>
+                          <StatRow
+                            label={t("metrics.queueDepth")}
+                            value={i18n.formatNumber(role.queue.queue_depth)}
+                          />
+                          <StatRow
+                            label={t("metrics.roleQueueReady")}
+                            value={i18n.formatNumber(role.queue.ready)}
+                          />
+                          <StatRow
+                            label={t("metrics.roleQueueRunning")}
+                            value={i18n.formatNumber(role.queue.running)}
+                          />
+                          <StatRow
+                            label={t("metrics.roleQueueBlocked")}
+                            value={i18n.formatNumber(role.queue.blocked)}
+                          />
+                          <StatRow
+                            label={t("metrics.roleQueueDone")}
+                            value={i18n.formatNumber(role.queue.done)}
+                          />
+                        </dl>
+                      </div>
+                      <dl className="grid grid-cols-3 gap-x-2 gap-y-1">
+                        <dt className="col-span-3 text-[10px] uppercase tracking-wide text-muted">
+                          {t("metrics.roleRuns")}
+                        </dt>
+                        <StatRow
+                          label={t("metrics.roleRunsTotal")}
+                          value={i18n.formatNumber(role.runs.total)}
+                        />
+                        <StatRow
+                          label={t("metrics.roleRunsSucceeded")}
+                          value={i18n.formatNumber(role.runs.succeeded)}
+                        />
+                        <StatRow
+                          label={t("metrics.roleRunsFailed")}
+                          value={i18n.formatNumber(role.runs.failed)}
+                        />
+                      </dl>
+                      <div className="rounded-sm border border-subtle bg-panel p-2">
+                        <h5 className="text-[10px] uppercase tracking-wide text-muted">
+                          {t("metrics.hiringProjection")}
+                        </h5>
+                        <p className="mt-0.5 text-primary">
+                          {t("metrics.rationale")}: {role.hiring_projection.rationale}
+                        </p>
+                        <dl className="mt-1 grid grid-cols-2 gap-x-2 gap-y-1">
+                          <dt className="col-span-2 text-[10px] uppercase tracking-wide text-muted">
+                            {t("metrics.evidence")}
+                          </dt>
+                          <StatRow
+                            label={t("metrics.queueDepth")}
+                            value={i18n.formatNumber(role.hiring_projection.evidence.queue_depth)}
+                          />
+                          <StatRow
+                            label={t("metrics.activeAgents")}
+                            value={i18n.formatNumber(role.hiring_projection.evidence.active_agents)}
+                          />
+                          <StatRow
+                            label={t("metrics.activeRuns")}
+                            value={i18n.formatNumber(role.hiring_projection.evidence.active_runs)}
+                          />
+                          <StatRow
+                            label={t("metrics.roleQueueReady")}
+                            value={i18n.formatNumber(role.hiring_projection.evidence.ready_tasks)}
+                          />
+                        </dl>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </section>
             ) : null}
 
             <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">

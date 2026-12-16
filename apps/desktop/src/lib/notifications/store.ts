@@ -57,6 +57,7 @@ export class NotificationsStore {
   private readonly listeners = new Set<NotificationsListener>();
   private state: NotificationsState = { ...INITIAL_NOTIFICATIONS_STATE };
   private projectId: string | undefined;
+  private needsAttentionRequestId = 0;
 
   constructor(adapter: NotificationsAdapter, now: () => Date = () => new Date()) {
     this.adapter = adapter;
@@ -95,6 +96,22 @@ export class NotificationsStore {
     } catch (error) {
       this.setState({ status: "error", errorCode: errorCodeFrom(error) });
       return null;
+    }
+  }
+
+  /** Refreshes only the project-scoped needs-attention projection. */
+  async loadNeedsAttention(projectId?: string): Promise<void> {
+    const requestId = ++this.needsAttentionRequestId;
+    try {
+      const result = await this.adapter.needsAttention(projectId);
+      if (requestId !== this.needsAttentionRequestId) return;
+      this.setState({
+        needsAttentionItems: [...result.items],
+        needsAttentionCount: Math.max(0, Math.trunc(result.count)),
+      });
+    } catch (error) {
+      if (requestId !== this.needsAttentionRequestId) return;
+      this.setState({ errorCode: errorCodeFrom(error) });
     }
   }
 
@@ -264,6 +281,7 @@ export class NotificationsStore {
   /** Clears state on logout/profile switch/revocation. */
   clear(): void {
     this.projectId = undefined;
+    this.needsAttentionRequestId += 1;
     this.setState({ ...INITIAL_NOTIFICATIONS_STATE });
   }
 

@@ -196,7 +196,7 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(within(dialog).getByTestId("pairing-server-url")).toHaveTextContent(
       "http://127.0.0.1:8080",
     );
-    await user.click(within(dialog).getByLabelText(/Checkout Revamp/));
+    expect(within(dialog).getByLabelText(/Checkout Revamp/)).toBeChecked();
     await user.click(within(dialog).getByTestId("pairing-create"));
     const tokenInput = (await within(dialog).findByLabelText(
       "One-time extension token",
@@ -251,7 +251,12 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(document.querySelector('[data-brief-module="brief"]')).not.toBeNull();
     expect(screen.queryByText("window: brief")).not.toBeInTheDocument();
     expect(screen.queryByText(/Shell scaffold for brief/)).not.toBeInTheDocument();
-    expect(screen.getByText("Select a project in the shell to author briefs.")).toBeInTheDocument();
+    // The shell shares one auto-selected project with Hub, Capture and Brief.
+    await waitFor(() => {
+      const briefModule = document.querySelector('[data-brief-module="brief"]') as HTMLElement;
+      expect(within(briefModule).getAllByText(/Checkout Revamp/).length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByText("Select a project in the shell to author briefs.")).not.toBeInTheDocument();
     expect(screen.queryByText("Brief authoring arrives in P8-01")).not.toBeInTheDocument();
     const rail = screen.getByRole("navigation", { name: "Workspace modules" });
     expect(within(rail).getByRole("button", { name: "Brief" })).toHaveAttribute(
@@ -280,9 +285,13 @@ describe("P6-05 runtime shell module wiring", () => {
     english.unmount();
 
     const cs = await renderWindow({ initialLabel: "brief", locale: "cs" });
+    await waitFor(() => {
+      const briefModule = document.querySelector('[data-brief-module="brief"]') as HTMLElement;
+      expect(within(briefModule).getAllByText(/Checkout Revamp/).length).toBeGreaterThan(0);
+    });
     expect(
-      await screen.findByText("Pro tvorbu zadání vyberte v obalu aplikace projekt."),
-    ).toBeInTheDocument();
+      screen.queryByText("Pro tvorbu zadání vyberte v obalu aplikace projekt."),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText("Tvorba zadání přijde v P8-01")).not.toBeInTheDocument();
     expect(
       screen.getByRole("navigation", { name: "Moduly pracovního prostoru" }),

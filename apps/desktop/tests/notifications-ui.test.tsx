@@ -23,8 +23,109 @@ function notificationsHandler(options: {
   const state = {
     items: (options.notifications ?? []).map((item) => ({ ...(item as Record<string, unknown>) })),
   };
+  const appProjects = [
+    {
+      id: PROJECT_ID,
+      name: "Checkout Revamp",
+      slug: "checkout-revamp",
+      status: "active",
+      default_branch: "dev",
+      review_policy: "human_approval",
+      settings: {},
+      created_by: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e99",
+      revision: 1,
+      created_at: "2026-12-16T09:00:00.000Z",
+      updated_at: "2026-12-16T09:00:00.000Z",
+    },
+  ];
   const handler = (request: ProxyRequest): ApiResponse => {
-    if (request.method === "GET" && request.path.startsWith("/api/v1/notifications")) {
+    const url = new URL(request.path, "http://localhost");
+    const pathname = url.pathname;
+    if (request.method === "GET" && pathname === "/api/v1/projects") {
+      const status = url.searchParams.get("status");
+      return {
+        status: 200,
+        body: JSON.stringify({
+          items: status === "archived" ? [] : appProjects,
+          next_cursor: null,
+          has_more: false,
+        }),
+      };
+    }
+    if (request.method === "GET" && /^\/api\/v1\/projects\/[^/]+\/board$/.test(pathname)) {
+      const projectId = pathname.split("/")[4] ?? PROJECT_ID;
+      return {
+        status: 200,
+        body: JSON.stringify({
+          project_id: projectId,
+          revision: 1,
+          as_of_seq: 0,
+          server_time: "2026-12-16T10:00:00.000Z",
+          counts: { queued: 0, in_progress: 0, failed: 0, done: 0, cancelled: 0, total: 0 },
+          total_count: 0,
+          items: [],
+          has_more: false,
+        }),
+        stream_seq: 0,
+      };
+    }
+    if (request.method === "GET" && pathname === "/api/v1/auth/session") {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          account: {
+            id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02",
+            email: "erik@example.test",
+            display_name: "Erik Bolya",
+            global_role: "owner",
+            status: "active",
+            revision: 1,
+          },
+          principal: {
+            kind: "session",
+            account_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02",
+            global_role: "owner",
+            scopes: [],
+            project_ids: [],
+            read_only: false,
+          },
+          available_projects: [
+            {
+              id: PROJECT_ID,
+              name: "Checkout Revamp",
+              slug: "checkout-revamp",
+              status: "active",
+              role: "manager",
+            },
+          ],
+          csrf_token: "csrf-test",
+          server_time: "2026-12-16T10:00:00.000Z",
+        }),
+      };
+    }
+    if (request.method === "GET" && pathname === "/api/v1/me/preferences") {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          schema_version: 1,
+          revision: 1,
+          theme_id: "atrium-dark",
+          density: "compact",
+          locale: "en",
+          layout: {},
+          custom_themes: [],
+        }),
+      };
+    }
+    if (request.method === "GET" && pathname === "/api/v1/me/notifications/unread-count") {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          unread_count: options.unreadCount ?? state.items.filter((item) => !item.read_at).length,
+        }),
+      };
+    }
+    if (request.method === "GET" && pathname === "/api/v1/me/notifications") {
       if (options.failList) {
         return {
           status: 503,
@@ -37,22 +138,40 @@ function notificationsHandler(options: {
         status: 200,
         body: JSON.stringify({
           items: state.items,
-          unread_count: options.unreadCount ?? state.items.filter((item) => !item.read_at).length,
+          next_cursor: null,
+          has_more: false,
         }),
         ...(options.streamSeq !== undefined ? { stream_seq: options.streamSeq } : {}),
       };
     }
-    if (request.method === "GET" && request.path.startsWith("/api/v1/needs-attention")) {
+    if (
+      request.method === "GET" &&
+      new RegExp(`^/api/v1/projects/${PROJECT_ID}/needs-attention$`).test(pathname)
+    ) {
       return {
         status: 200,
         body: JSON.stringify({
-          items: options.attention ?? [],
+          project_id: PROJECT_ID,
+          generated_at: "2026-12-16T10:00:00.000Z",
           total: options.attentionTotal ?? options.attention?.length ?? 0,
+          counts: [{ reason: "blocked", count: options.attentionTotal ?? options.attention?.length ?? 0 }],
+          items: options.attention ?? [],
+          truncated: false,
         }),
       };
     }
-    if (request.method === "POST" && request.path.startsWith("/api/v1/notifications/") && request.path.endsWith("/read")) {
-      const id = decodeURIComponent(request.path.split("/")[4] ?? "");
+    if (request.method === "POST" && pathname === "/api/v1/me/notifications/read-all") {
+      state.items = state.items.map((item) => ({
+        ...item,
+        read_at: item.read_at ?? "2026-12-16T10:06:00.000Z",
+      }));
+      return { status: 200, body: JSON.stringify({ marked_count: state.items.length }) };
+    }
+    if (
+      request.method === "POST" &&
+      /^\/api\/v1\/me\/notifications\/[^/]+\/read$/.test(pathname)
+    ) {
+      const id = decodeURIComponent(pathname.split("/")[5] ?? "");
       if (options.markReadStatus && options.markReadStatus >= 400) {
         return {
           status: options.markReadStatus,
@@ -68,14 +187,7 @@ function notificationsHandler(options: {
         read_at: "2026-12-16T10:05:00.000Z",
       };
       state.items = state.items.map((item) => (item.id === id ? updated : item));
-      return { status: 200, body: JSON.stringify(updated) };
-    }
-    if (request.method === "POST" && request.path.startsWith("/api/v1/notifications/read-all")) {
-      state.items = state.items.map((item) => ({
-        ...item,
-        read_at: item.read_at ?? "2026-12-16T10:06:00.000Z",
-      }));
-      return { status: 200, body: JSON.stringify({ ok: true }) };
+      return { status: 200, body: JSON.stringify({ notification: updated }) };
     }
     return {
       status: 404,
@@ -114,7 +226,17 @@ describe("Notifications center, badge and tray state", () => {
         },
       ],
       unreadCount: 1,
-      attention: [{ task_id: TASK_ID, project_id: PROJECT_ID, reason: "blocked" }],
+      attention: [
+        {
+          task_id: TASK_ID,
+          title: "Blocked task",
+          kind: "implementation",
+          status: "blocked",
+          priority: 5,
+          reasons: ["blocked"],
+          detail: "Needs a human",
+        },
+      ],
       attentionTotal: 1,
     });
     const fake = createFakeRuntime({ initialAuth: "authenticated", apiHandler: server.handler });
@@ -159,7 +281,24 @@ describe("Notifications center, badge and tray state", () => {
     expect(
       server.state.items.find((item) => item.id === "n-1")?.read_at,
     ).toBe("2026-12-16T10:05:00.000Z");
-    expect(fake.calls.api.some((request) => request.path === "/api/v1/notifications/n-1/read")).toBe(true);
+    expect(
+      fake.calls.api.some(
+        (request) => request.method === "POST" && request.path === "/api/v1/me/notifications/n-1/read",
+      ),
+    ).toBe(true);
+    expect(
+      fake.calls.api.some((request) => request.path.startsWith("/api/v1/notifications")),
+    ).toBe(false);
+    expect(
+      fake.calls.api.some((request) => request.path.startsWith("/api/v1/needs-attention")),
+    ).toBe(false);
+    expect(
+      fake.calls.api.some(
+        (request) =>
+          request.method === "GET" &&
+          request.path === `/api/v1/projects/${PROJECT_ID}/needs-attention`,
+      ),
+    ).toBe(true);
     await waitFor(() => {
       expect(fake.calls.tray.at(-1)).toEqual({ unread: 0, needsAttention: 1 });
     });
@@ -206,6 +345,12 @@ describe("Notifications center, badge and tray state", () => {
     expect(fake.calls.tray.at(-1)).toEqual({ unread: 0, needsAttention: 0 });
     expect(
       server.state.items.every((item) => typeof item.read_at === "string"),
+    ).toBe(true);
+    expect(
+      fake.calls.api.some(
+        (request) =>
+          request.method === "POST" && request.path === "/api/v1/me/notifications/read-all",
+      ),
     ).toBe(true);
   });
 
@@ -346,6 +491,68 @@ describe("Notifications center, badge and tray state", () => {
     expect(fake.calls.deepLinkOpen[0]).toBe(
       `atrium://open?window=studio&project_id=${PROJECT_ID}&task_id=${TASK_ID}`,
     );
+  });
+
+  it("refreshes the server snapshot for ids-only notification.created events", async () => {
+    const server = notificationsHandler({
+      notifications: [],
+      attention: [],
+      attentionTotal: 0,
+      streamSeq: 0,
+    });
+    const fake = createFakeRuntime({ initialAuth: "authenticated", apiHandler: server.handler });
+    render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+    await waitForShell();
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Notifications" })).toBeInTheDocument();
+      expect(fake.calls.eventsOpen.some((request) => request.path === "/api/v1/me/events")).toBe(true);
+    });
+    const accountStream = fake.calls.eventsOpen.find((request) => request.path === "/api/v1/me/events")!;
+    const beforeSnapshotCalls = fake.calls.api.filter(
+      (request) => request.method === "GET" && request.path.startsWith("/api/v1/me/notifications"),
+    ).length;
+
+    server.state.items.push({
+      id: "n-ids-only",
+      kind: "review_ready",
+      title: "Server notification row",
+      summary: "Loaded from snapshot",
+      project_id: PROJECT_ID,
+      task_id: TASK_ID,
+      created_at: "2026-12-16T10:02:00.000Z",
+      read_at: null,
+    });
+    const event = {
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e90",
+      seq: 1,
+      stream_id: "account:acc-1",
+      type: "notification.created",
+      version: 1,
+      project_id: null,
+      occurred_at: "2026-12-16T10:02:00.000Z",
+      actor: { kind: "system", id: "system" },
+      payload: {
+        notification_id: "n-ids-only",
+        account_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02",
+        kind: "review_ready",
+        project_id: PROJECT_ID,
+      },
+    };
+    fake.emitSse(accountStream.stream_id, {
+      kind: "chunk",
+      data: `id: 1\nevent: notification.created\ndata: ${JSON.stringify(event)}\n\n`,
+    });
+    expect(
+      await screen.findByRole("button", { name: "Notifications, 1 unread" }),
+    ).toBeInTheDocument();
+    const afterSnapshotCalls = fake.calls.api.filter(
+      (request) => request.method === "GET" && request.path.startsWith("/api/v1/me/notifications"),
+    ).length;
+    expect(afterSnapshotCalls).toBeGreaterThan(beforeSnapshotCalls);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Notifications, 1 unread" }));
+    const center = await screen.findByRole("dialog", { name: "Notifications" });
+    expect(within(center).getByText("Server notification row")).toBeInTheDocument();
   });
 
   it("falls back to an in-app toast when OS notification permission is denied", async () => {

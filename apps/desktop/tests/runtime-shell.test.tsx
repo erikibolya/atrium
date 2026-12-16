@@ -16,10 +16,75 @@ function apiForProjects(extra?: (request: ProxyRequest) => ReturnType<typeof ok>
   return (request: ProxyRequest) => {
     const custom = extra?.(request);
     if (custom) return custom;
-    if (request.method === "GET" && request.path === "/api/v1/projects") {
-      return { status: 200, body: JSON.stringify({ items: PROJECTS, next_cursor: null, has_more: false }) };
+    const url = new URL(request.path, "http://localhost");
+    if (request.method === "GET" && url.pathname === "/api/v1/projects") {
+      const status = url.searchParams.get("status");
+      return {
+        status: 200,
+        body: JSON.stringify({
+          items: status === "archived" ? [] : PROJECTS,
+          next_cursor: null,
+          has_more: false,
+        }),
+      };
     }
-    if (request.method === "GET" && request.path.startsWith("/api/v1/projects/") && request.path.endsWith("/board")) {
+    if (request.method === "GET" && url.pathname === "/api/v1/auth/session") {
+      return ok({
+        account: {
+          id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02",
+          email: "erik@example.test",
+          display_name: "Erik Bolya",
+          global_role: "owner",
+          status: "active",
+          revision: 1,
+        },
+        principal: {
+          kind: "session",
+          account_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02",
+          global_role: "owner",
+          scopes: [],
+          project_ids: [],
+          read_only: false,
+        },
+        available_projects: PROJECTS.map((project) => ({
+          id: project.id,
+          name: project.name,
+          slug: project.slug,
+          status: project.status,
+          role: "manager",
+        })),
+        csrf_token: "csrf-test",
+        server_time: "2026-12-16T10:00:00.000Z",
+      });
+    }
+    if (request.method === "GET" && url.pathname === "/api/v1/me/preferences") {
+      return ok({
+        schema_version: 1,
+        revision: 1,
+        theme_id: "atrium-dark",
+        density: "compact",
+        locale: "en",
+        layout: {},
+        custom_themes: [],
+      });
+    }
+    if (request.method === "GET" && url.pathname === "/api/v1/me/notifications/unread-count") {
+      return ok({ unread_count: 0 });
+    }
+    if (request.method === "GET" && url.pathname === "/api/v1/me/notifications") {
+      return ok({ items: [], next_cursor: null, has_more: false });
+    }
+    if (request.method === "GET" && /^\/api\/v1\/projects\/[^/]+\/needs-attention$/.test(url.pathname)) {
+      return ok({
+        project_id: url.pathname.split("/")[4] ?? PROJECTS[0]!.id,
+        generated_at: "2026-12-16T10:00:00.000Z",
+        total: 0,
+        counts: [],
+        items: [],
+        truncated: false,
+      });
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/api/v1/projects/") && url.pathname.endsWith("/board")) {
       return {
         status: 200,
         body: JSON.stringify({ project_id: PROJECTS[0]!.id, revision: 1, as_of_seq: 0 }),
@@ -106,29 +171,101 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     ).not.toBeNull();
 
     // Projects come from the server snapshot via the Rust proxy, not mock data.
-    expect(await screen.findByRole("button", { name: /Checkout Revamp/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Billing Portal/ })).toBeInTheDocument();
-    expect(fake.calls.api.some((request) => request.path === "/api/v1/projects")).toBe(true);
+    expect(await screen.findByRole("option", { name: "Checkout Revamp" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Billing Portal" })).toBeInTheDocument();
+    expect(
+      fake.calls.api.some((request) => request.path.startsWith("/api/v1/projects?limit=200")),
+    ).toBe(true);
     expect(fake.calls.eventsOpen.some((request) => request.path === "/api/v1/me/events")).toBe(true);
   });
 
   it("shows loading, empty and error states for the Hub project snapshot", async () => {
     const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
-    expect(await screen.findByText("Checkout Revamp")).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: "Checkout Revamp" })).toBeInTheDocument();
     fake.calls.api.length = 0;
-    // Selecting a project opens its project stream and requests the board snapshot.
+    // Switching project opens its project stream and requests that project's board snapshot.
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: /Checkout Revamp/ }));
+    await user.click(screen.getByRole("button", { name: "Billing Portal" }));
     await waitFor(() => {
       expect(
         fake.calls.eventsOpen.some((request) =>
-          request.path.includes("/api/v1/projects/") && request.path.endsWith("/events"),
+          request.path.includes(`/projects/${PROJECTS[1]!.id}/events`),
         ),
       ).toBe(true);
     });
     expect(
-      fake.calls.api.some((request) => request.path.endsWith(`/${PROJECTS[0]!.id}/board`)),
+      fake.calls.api.some((request) => request.path.endsWith(`/${PROJECTS[1]!.id}/board`)),
     ).toBe(true);
+    expect(
+      await screen.findByRole("button", { name: "Switch project (current: Billing Portal)" }),
+    ).toBeInTheDocument();
+  });
+
+  it("syncs project selection across the shell, Hub list/select and project SSE stream", async () => {
+    const user = userEvent.setup();
+    const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
+    const switcher = await screen.findByLabelText("Switch project");
+    expect(await screen.findByRole("option", { name: "Checkout Revamp" })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(fake.calls.eventsOpen.some((request) =>
+        request.path.includes(`/projects/${PROJECTS[0]!.id}/events`),
+      )).toBe(true);
+    });
+    const oldStream = fake.calls.eventsOpen.find((request) =>
+      request.path.includes(`/projects/${PROJECTS[0]!.id}/events`),
+    )!;
+
+    await user.selectOptions(switcher, PROJECTS[1]!.id);
+    expect(
+      await screen.findByRole("button", { name: "Switch project (current: Billing Portal)" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Billing Portal" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await waitFor(() => {
+      expect(fake.calls.eventsOpen.some((request) =>
+        request.path.includes(`/projects/${PROJECTS[1]!.id}/events`),
+      )).toBe(true);
+      expect(fake.calls.eventsCloses).toContain(oldStream.stream_id);
+    });
+    expect(
+      fake.calls.api.some((request) =>
+        request.path.endsWith(`/${PROJECTS[1]!.id}/board`),
+      ),
+    ).toBe(true);
+  });
+
+  it("opens the project settings dialog from the shell project menu", async () => {
+    const user = userEvent.setup();
+    await renderAuthenticated({ apiHandler: apiForProjects() });
+    await screen.findByRole("option", { name: "Checkout Revamp" });
+    await user.click(
+      await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "Project settings..." }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    expect(within(dialog).getByLabelText("Project name")).toHaveValue("Checkout Revamp");
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Project settings" })).not.toBeInTheDocument(),
+    );
+  });
+
+  it("keeps the Brief project context in sync with the shell project dropdown", async () => {
+    const user = userEvent.setup();
+    await renderAuthenticated({ apiHandler: apiForProjects() }, { initialLabel: "brief" });
+    const briefModule = document.querySelector('[data-brief-module="brief"]') as HTMLElement;
+    await waitFor(() => {
+      expect(within(briefModule).getAllByText(/Checkout Revamp/).length).toBeGreaterThan(0);
+    });
+    await user.click(
+      await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" }),
+    );
+    await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
+    await waitFor(() => {
+      expect(within(briefModule).getAllByText(/Billing Portal/).length).toBeGreaterThan(0);
+    });
   });
 
   it("opens/focuses other windows from the activity rail without duplicate window chrome", async () => {
@@ -143,7 +280,8 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(fake.calls.windowOpen).toContain("brief");
     await user.click(within(rail).getByRole("button", { name: "Ops" }));
     expect(fake.calls.externalOpen).toEqual(["http://127.0.0.1:8080/ops"]);
-    expect(screen.getByRole("status")).toHaveTextContent("Atrium Ops");
+    const toast = document.querySelector('[data-slot="toast"]') as HTMLElement;
+    expect(toast).toHaveTextContent("Atrium Ops");
 
     expect(screen.queryByRole("button", { name: "Minimize window" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Maximize window" })).not.toBeInTheDocument();
@@ -293,7 +431,7 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(screen.getByRole("button", { name: "Otevřít paletu příkazů" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Nastavení" })).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Přepnout projekt (aktuální: Žádný projekt)" }),
+      await screen.findByRole("button", { name: "Přepnout projekt (aktuální: Checkout Revamp)" }),
     ).toBeInTheDocument();
     const status = screen.getByRole("contentinfo", { name: "Stavový řádek" });
     await waitFor(() => {

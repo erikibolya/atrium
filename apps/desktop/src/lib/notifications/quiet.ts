@@ -99,9 +99,17 @@ export function genericNotificationCopy(
   kind: NotificationKind,
   t: (key: string, params?: Record<string, string | number>) => string,
 ): { title: string; body: string } {
-  const safeKind = ["review_ready", "needs_attention", "agent_finished", "proof_ready", "comment_reply", "design_decision"].includes(
-    kind,
-  )
+  const safeKind = [
+    "review_ready",
+    "needs_attention",
+    "agent_finished",
+    "proof_ready",
+    "comment_reply",
+    "design_decision",
+    "design_decision_pending",
+    "capture_created",
+    "system",
+  ].includes(kind)
     ? kind
     : "unknown";
   const title = t(`notifications.kind.${safeKind}.title`).slice(0, MAX_TITLE_CHARS);
@@ -120,7 +128,11 @@ export function containsSecretMarker(value: string): boolean {
 /** Builds a validated deep-link route for a notification (UUID references only; no secrets). */
 export function routeForNotification(item: NotificationView): DeepLinkAction {
   const window =
-    item.kind === "design_decision" || item.kind === "proof_ready" ? "studio" : "hub";
+    item.kind === "design_decision" ||
+    item.kind === "design_decision_pending" ||
+    item.kind === "proof_ready"
+      ? "studio"
+      : "hub";
   const action: DeepLinkAction = { window };
   if (isUuid(item.task_id)) action.task_id = item.task_id.toLowerCase();
   if (isUuid(item.run_id)) action.run_id = item.run_id.toLowerCase();

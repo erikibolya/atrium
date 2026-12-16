@@ -14,9 +14,10 @@ import {
 import { NotificationsStore } from "../src/lib/notifications/store";
 import { createTrayBadgeSyncer } from "../src/lib/notifications/tray";
 import {
-  EMPTY_NOTIFICATIONS_SNAPSHOT,
   normalizeNotification,
+  normalizeNotificationPage,
   normalizeNotificationsSnapshot,
+  normalizeUnreadCount,
   type NeedsAttentionItem,
   type NotificationsAdapter,
   type NotificationsSnapshot,
@@ -55,11 +56,24 @@ function notification(overrides: Partial<NotificationView> = {}): NotificationVi
   };
 }
 
+function attentionItem(overrides: Partial<NeedsAttentionItem> = {}): NeedsAttentionItem {
+  return {
+    task_id: TASK_ID,
+    title: "Blocked task",
+    kind: "implementation",
+    status: "blocked",
+    priority: 5,
+    reasons: ["blocked"],
+    detail: "Needs a human",
+    ...overrides,
+  };
+}
+
 function snapshot(overrides: Partial<NotificationsSnapshot> = {}): NotificationsSnapshot {
   return {
     items: [notification()],
     unread_count: 1,
-    needs_attention_items: [{ task_id: TASK_ID, project_id: UUID, reason: "blocked" }],
+    needs_attention_items: [attentionItem()],
     needs_attention_count: 1,
     ...overrides,
   };
@@ -111,40 +125,80 @@ class FakeAdapter implements NotificationsAdapter {
 }
 
 describe("notification types and normalization", () => {
-  it("normalizes tolerant server shapes, bounds text and dedupes items", () => {
+  it("normalizes server notification pages, unread counts and needs-attention projections", () => {
     const normalized = normalizeNotificationsSnapshot(
       {
         items: [
           {
             id: "n-1",
+            account_id: UUID,
             kind: "review_ready",
             title: "  Review\nready  ",
             summary: "S".repeat(400),
+            project_id: UUID,
+            task_id: TASK_ID,
             created_at: "2026-12-16T10:00:00.000Z",
             unknown_field: "ignored",
           },
           { id: "n-1", kind: "review_ready", title: "Duplicate", summary: "" },
-          { id: "n-2", kind: "some.future_kind", title: "Future", summary: "ok" },
+          { id: "n-2", kind: "design_decision_pending", title: "Future", summary: "ok" },
+          { id: "n-3", kind: "capture_created", title: "Capture ready", summary: "ok" },
+          { id: "n-4", kind: "some.future_kind", title: "Unknown", summary: "ok" },
           { id: "", title: "bad" },
-          { id: "n-3", title: "" },
+          { id: "n-5", title: "" },
         ],
-        unread_count: 5,
+        next_cursor: "cursor-2",
+        has_more: true,
       },
       {
-        items: [
-          { task_id: TASK_ID, reason: "blocked", summary: "Needs a human" },
-          { task_id: TASK_ID, reason: "duplicate" },
-        ],
+        project_id: UUID,
+        generated_at: "2026-12-16T10:00:00.000Z",
         total: 2,
+        counts: [{ reason: "blocked", count: 2 }],
+        items: [
+          {
+            task_id: TASK_ID,
+            title: "  Blocked task  ",
+            kind: "implementation",
+            status: "blocked",
+            priority: 5,
+            reasons: ["blocked", "attempts_exhausted"],
+            detail: "Needs a human",
+          },
+          { task_id: TASK_ID, title: "duplicate" },
+        ],
+        truncated: false,
       },
+      { unread_count: 5 },
     );
-    expect(normalized.items).toHaveLength(2);
+    expect(normalized.items).toHaveLength(4);
     expect(normalized.items[0]!.title).toBe("Review ready");
     expect(normalized.items[0]!.summary.length).toBeLessThanOrEqual(300);
-    expect(normalized.items[1]!.kind).toBe("unknown");
+    expect(normalized.items[0]!.account_id).toBe(UUID);
+    expect(normalized.items[1]!.kind).toBe("design_decision_pending");
+    expect(normalized.items[2]!.kind).toBe("capture_created");
+    expect(normalized.items[3]!.kind).toBe("unknown");
     expect(normalized.unread_count).toBe(5);
     expect(normalized.needs_attention_items).toHaveLength(1);
+    expect(normalized.needs_attention_items[0]).toMatchObject({
+      task_id: TASK_ID,
+      title: "Blocked task",
+      kind: "implementation",
+      status: "blocked",
+      priority: 5,
+      reasons: ["blocked", "attempts_exhausted"],
+      detail: "Needs a human",
+    });
     expect(normalized.needs_attention_count).toBe(2);
+    const page = normalizeNotificationPage({
+      items: [{ id: "n-1", kind: "system", title: "System", summary: "ok" }],
+      next_cursor: "abc",
+      has_more: true,
+    });
+    expect(page).toMatchObject({ next_cursor: "abc", has_more: true });
+    expect(page.items).toHaveLength(1);
+    expect(normalizeUnreadCount({ unread_count: 7 })).toBe(7);
+    expect(normalizeUnreadCount({})).toBeNull();
     expect(normalizeNotification(null)).toBeNull();
     expect(normalizeNotification({ id: "x", title: "y", kind: "proof-ready" })?.kind).toBe(
       "proof_ready",
@@ -269,11 +323,33 @@ describe("NotificationsStore", () => {
     expect(store.getState().errorCode).toBe("dependency_unavailable");
   });
 
-  it("fetches notifications through the HTTP adapter and tolerates 404 on older servers", async () => {
+  it("uses the real /me/notifications endpoints, paginates and surfaces errors instead of swallowing 404", async () => {
+    const seen: string[] = [];
     const fake = createFakeRuntime({
       initialAuth: "authenticated",
       apiHandler: (request) => {
-        if (request.path.startsWith("/api/v1/notifications")) {
+        seen.push(`${request.method} ${request.path}`);
+        if (request.method === "GET" && request.path.startsWith("/api/v1/me/notifications/unread-count")) {
+          return { status: 200, body: JSON.stringify({ unread_count: 4 }) };
+        }
+        if (request.method === "GET" && request.path.startsWith("/api/v1/me/notifications")) {
+          if (request.path.includes("cursor=page-2")) {
+            return {
+              status: 200,
+              body: JSON.stringify({
+                items: [
+                  {
+                    id: "n-http-2",
+                    kind: "system",
+                    title: "Second page",
+                    summary: "page two",
+                    created_at: "2026-12-16T09:00:00.000Z",
+                  },
+                ],
+                has_more: false,
+              }),
+            };
+          }
           return {
             status: 200,
             body: JSON.stringify({
@@ -286,27 +362,87 @@ describe("NotificationsStore", () => {
                   created_at: "2026-12-16T10:00:00.000Z",
                 },
               ],
-              unread_count: 1,
+              next_cursor: "page-2",
+              has_more: true,
             }),
           };
         }
-        if (request.path.startsWith("/api/v1/needs-attention")) {
+        if (request.method === "GET" && request.path === `/api/v1/projects/${UUID}/needs-attention`) {
           return {
             status: 200,
-            body: JSON.stringify({ items: [{ task_id: TASK_ID, reason: "blocked" }], total: 1 }),
+            body: JSON.stringify({
+              project_id: UUID,
+              generated_at: "2026-12-16T10:00:00.000Z",
+              total: 1,
+              counts: [{ reason: "blocked", count: 1 }],
+              items: [
+                {
+                  task_id: TASK_ID,
+                  title: "Blocked task",
+                  kind: "implementation",
+                  status: "blocked",
+                  priority: 5,
+                  reasons: ["blocked"],
+                  detail: "Needs a human",
+                },
+              ],
+              truncated: false,
+            }),
           };
         }
-        return { status: 404, body: JSON.stringify({ error: { code: "not_found", message: "Not found." } }) };
+        if (request.method === "POST" && request.path === "/api/v1/me/notifications/n-http/read") {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              notification: {
+                id: "n-http",
+                kind: "review_ready",
+                title: "Review ready",
+                summary: "summary",
+                created_at: "2026-12-16T10:00:00.000Z",
+                read_at: "2026-12-16T10:05:00.000Z",
+              },
+            }),
+          };
+        }
+        if (request.method === "POST" && request.path === "/api/v1/me/notifications/read-all") {
+          return { status: 200, body: JSON.stringify({ marked_count: 1 }) };
+        }
+        return {
+          status: 404,
+          body: JSON.stringify({ error: { code: "not_found", message: "Not found." } }),
+        };
       },
     });
     const { createApiClient } = await import("../src/lib/api/client");
     const { createHttpNotificationsAdapter } = await import("../src/lib/notifications/adapter");
     const client = createApiClient(fake.bridge, () => "profile-test");
     const adapter = createHttpNotificationsAdapter(client);
-    const result = await adapter.listNotifications();
+    const result = await adapter.listNotifications(UUID);
+    expect(result.items.map((item) => item.id)).toEqual(["n-http", "n-http-2"]);
     expect(result.items[0]!.title).toBe("<b>Review</b> ready");
-    expect(result.unread_count).toBe(1);
+    expect(result.unread_count).toBe(4);
+    expect(result.needs_attention_items[0]).toMatchObject({
+      task_id: TASK_ID,
+      title: "Blocked task",
+      reasons: ["blocked"],
+      detail: "Needs a human",
+    });
     expect(result.needs_attention_count).toBe(1);
+    const read = await adapter.markRead("n-http");
+    expect(read?.read_at).toBe("2026-12-16T10:05:00.000Z");
+    await adapter.markAllRead();
+    const attention = await adapter.needsAttention(UUID);
+    expect(attention).toMatchObject({ count: 1 });
+    expect(seen).toContain("GET /api/v1/me/notifications?limit=50");
+    expect(seen).toContain("GET /api/v1/me/notifications?limit=50&cursor=page-2");
+    expect(seen).toContain("GET /api/v1/me/notifications/unread-count");
+    expect(seen).toContain("GET /api/v1/me/notifications/unread-count");
+    expect(seen).toContain("POST /api/v1/me/notifications/n-http/read");
+    expect(seen).toContain("POST /api/v1/me/notifications/read-all");
+    expect(seen).toContain(`GET /api/v1/projects/${UUID}/needs-attention`);
+    expect(seen.some((entry) => entry.includes("/api/v1/notifications"))).toBe(false);
+    expect(seen.some((entry) => entry.includes("/api/v1/needs-attention"))).toBe(false);
 
     const missing = createFakeRuntime({
       initialAuth: "authenticated",
@@ -318,7 +454,7 @@ describe("NotificationsStore", () => {
     const missingAdapter = createHttpNotificationsAdapter(
       createApiClient(missing.bridge, () => "profile-test"),
     );
-    expect(await missingAdapter.listNotifications()).toEqual(EMPTY_NOTIFICATIONS_SNAPSHOT);
+    await expect(missingAdapter.listNotifications()).rejects.toMatchObject({ status: 404 });
   });
 });
 

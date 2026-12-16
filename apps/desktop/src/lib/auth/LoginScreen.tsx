@@ -1,15 +1,39 @@
 import * as React from "react";
-import { KeyRound, Loader2, PlugZap, Server, ShieldCheck } from "lucide-react";
+import {
+  ArrowLeft,
+  KeyRound,
+  Loader2,
+  Mail,
+  PlugZap,
+  Server,
+  ShieldCheck,
+  UserPlus,
+} from "lucide-react";
 import { Button, Input, Select, cn } from "@atrium/ui";
 
 import { useI18n } from "../i18n";
-import { authErrorKey, normalizeServerUrl, validatePatInput } from "./validation";
+import {
+  authErrorKey,
+  normalizeServerUrl,
+  parseRecoveryLink,
+  validateNewPassword,
+  validatePatInput,
+  validateRecoveryEmail,
+  validateRecoveryToken,
+  type RecoveryLinkRequest,
+} from "./validation";
 import { useAuth } from "./AuthContext";
 import type { Profile } from "../runtime/types";
 
 type LoginMethod = "pat" | "password";
+type AuthView = "login" | "forgot" | "reset" | "invite";
 
 const NEW_PROFILE = "__new__";
+
+interface NoticeMessage {
+  key: string;
+  params?: Record<string, string | number>;
+}
 
 function errorText(
   t: (key: string, params?: Record<string, string | number>) => string,
@@ -21,17 +45,48 @@ function errorText(
   return translated === key ? t("auth.login.error.generic") : translated;
 }
 
+function recoveryErrorText(
+  t: (key: string, params?: Record<string, string | number>) => string,
+  code: string | null | undefined,
+): string {
+  if (!code) return "";
+  const key = `auth.recovery.error.${authErrorKey(code)}`;
+  const translated = t(key);
+  return translated === key ? errorText(t, code) : translated;
+}
+
+function validateDisplayName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    Array.from(trimmed).length > 120 ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return "invalid_display_name";
+  }
+  return null;
+}
+
 export function LoginScreen() {
   const { t } = useI18n();
   const auth = useAuth();
+  const initialRecovery = React.useRef<RecoveryLinkRequest>(
+    parseRecoveryLink(typeof window !== "undefined" ? window.location : null),
+  );
   const initialSelection = auth.activeProfileId ?? auth.profiles[0]?.id ?? NEW_PROFILE;
   const [selectedProfileId, setSelectedProfileId] = React.useState<string>(initialSelection);
+  const [view, setView] = React.useState<AuthView>(initialRecovery.current.mode);
   const [profileName, setProfileName] = React.useState("");
   const [serverUrl, setServerUrl] = React.useState("");
   const [method, setMethod] = React.useState<LoginMethod>("pat");
   const [token, setToken] = React.useState("");
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
+  const [recoveryToken, setRecoveryToken] = React.useState(initialRecovery.current.token);
+  const [displayName, setDisplayName] = React.useState("");
+  const [newPassword, setNewPassword] = React.useState("");
+  const [confirmPassword, setConfirmPassword] = React.useState("");
+  const [successNotice, setSuccessNotice] = React.useState<NoticeMessage | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [testResult, setTestResult] = React.useState<"ok" | "failed" | null>(null);
@@ -149,10 +204,53 @@ export function LoginScreen() {
     }
   };
 
-  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const switchView = (next: AuthView) => {
+    setView(next);
     setFieldError(null);
     setErrorCode(null);
+    setToken("");
+    setPassword("");
+    setNewPassword("");
+    setConfirmPassword("");
+    if (next === "login" || next === "forgot") setRecoveryToken("");
+  };
+
+  /** Saves the new-profile form when needed and returns the profile id for a recovery call. */
+  const ensureProfileForRecovery = async (): Promise<string | null> => {
+    let profileId = selectedProfile?.id;
+    if (showNewProfileForm) {
+      const invalid = validateNewProfile();
+      if (invalid) {
+        setFieldError(invalid);
+        return null;
+      }
+      const urlResult = normalizeServerUrl(serverUrl);
+      const saved = await auth.saveProfile({
+        name: profileName.trim(),
+        server_url: urlResult.value!,
+      });
+      const known = new Set(auth.profiles.map((profile) => profile.id));
+      const created =
+        saved.profiles.find((profile) => !known.has(profile.id)) ??
+        saved.profiles[saved.profiles.length - 1];
+      if (!created) {
+        setErrorCode("invalid_server_response");
+        return null;
+      }
+      profileId = created.id;
+      await auth.setActiveProfile(created.id);
+    }
+    if (!profileId) {
+      setErrorCode("profile_required");
+      return null;
+    }
+    return profileId;
+  };
+
+  const submitLogin = async () => {
+    setFieldError(null);
+    setErrorCode(null);
+    setSuccessNotice(null);
     const tokenCopy = token;
     const passwordCopy = password;
     // Never keep a secret in the controlled input after a submit attempt; errors reference
@@ -184,14 +282,14 @@ export function LoginScreen() {
     try {
       if (showNewProfileForm) {
         const urlResult = normalizeServerUrl(serverUrl);
-        const view = await auth.saveProfile({
+        const saved = await auth.saveProfile({
           name: profileName.trim(),
           server_url: urlResult.value!,
         });
         const known = new Set(auth.profiles.map((profile) => profile.id));
         const created =
-          view.profiles.find((profile) => !known.has(profile.id)) ??
-          view.profiles[view.profiles.length - 1];
+          saved.profiles.find((profile) => !known.has(profile.id)) ??
+          saved.profiles[saved.profiles.length - 1];
         if (!created) {
           setErrorCode("invalid_server_response");
           return;
@@ -216,6 +314,139 @@ export function LoginScreen() {
     }
   };
 
+  const submitForgot = async () => {
+    setFieldError(null);
+    setErrorCode(null);
+    setSuccessNotice(null);
+    const validated = validateRecoveryEmail(email);
+    if (!validated.ok) {
+      setFieldError(validated.code ?? "invalid_email");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const profileId = await ensureProfileForRecovery();
+      if (!profileId) return;
+      await auth.requestPasswordReset(profileId, validated.value!);
+      setSuccessNotice({ key: "auth.recovery.forgotSuccess" });
+    } catch (error) {
+      const typed = error as { code?: string };
+      setErrorCode(typed.code ?? "generic");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const submitReset = async () => {
+    setFieldError(null);
+    setErrorCode(null);
+    setSuccessNotice(null);
+    const tokenCopy = recoveryToken;
+    const newPasswordCopy = newPassword;
+    const confirmCopy = confirmPassword;
+    // Never keep one-time tokens or passwords in controlled inputs after submit.
+    setRecoveryToken("");
+    setNewPassword("");
+    setConfirmPassword("");
+    const tokenResult = validateRecoveryToken(tokenCopy);
+    if (!tokenResult.ok) {
+      setFieldError(tokenResult.code ?? "invalid_token_input");
+      return;
+    }
+    const passwordResult = validateNewPassword(newPasswordCopy);
+    if (!passwordResult.ok) {
+      setFieldError(passwordResult.code ?? "invalid_password");
+      return;
+    }
+    if (newPasswordCopy !== confirmCopy) {
+      setFieldError("password_mismatch");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const profileId = await ensureProfileForRecovery();
+      if (!profileId) return;
+      await auth.resetPassword(profileId, tokenResult.value!, newPasswordCopy);
+      setFieldError(null);
+      setErrorCode(null);
+      setMethod("password");
+      setView("login");
+      setSuccessNotice({ key: "auth.recovery.resetSuccess" });
+    } catch (error) {
+      const typed = error as { code?: string };
+      setErrorCode(typed.code ?? "generic");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const submitInvite = async () => {
+    setFieldError(null);
+    setErrorCode(null);
+    setSuccessNotice(null);
+    const tokenCopy = recoveryToken;
+    const nameCopy = displayName.trim();
+    const passwordCopy = newPassword;
+    const confirmCopy = confirmPassword;
+    // Never keep one-time tokens or passwords in controlled inputs after submit.
+    setRecoveryToken("");
+    setNewPassword("");
+    setConfirmPassword("");
+    const tokenResult = validateRecoveryToken(tokenCopy);
+    if (!tokenResult.ok) {
+      setFieldError(tokenResult.code ?? "invalid_token_input");
+      return;
+    }
+    const nameError = validateDisplayName(nameCopy);
+    if (nameError) {
+      setFieldError(nameError);
+      return;
+    }
+    const passwordResult = validateNewPassword(passwordCopy);
+    if (!passwordResult.ok) {
+      setFieldError(passwordResult.code ?? "invalid_password");
+      return;
+    }
+    if (passwordCopy !== confirmCopy) {
+      setFieldError("password_mismatch");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const profileId = await ensureProfileForRecovery();
+      if (!profileId) return;
+      const account = await auth.acceptInvite(profileId, tokenResult.value!, nameCopy, passwordCopy);
+      setDisplayName("");
+      setEmail(account.email);
+      setMethod("password");
+      setFieldError(null);
+      setErrorCode(null);
+      setView("login");
+      setSuccessNotice({
+        key: "auth.recovery.inviteSuccess",
+        params: { email: account.email },
+      });
+    } catch (error) {
+      const typed = error as { code?: string };
+      setErrorCode(typed.code ?? "generic");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (view === "login") {
+      await submitLogin();
+    } else if (view === "forgot") {
+      await submitForgot();
+    } else if (view === "reset") {
+      await submitReset();
+    } else {
+      await submitInvite();
+    }
+  };
+
   const handleProfileChange = (value: string) => {
     setSelectionTouched(true);
     setSelectedProfileId(value);
@@ -223,6 +454,34 @@ export function LoginScreen() {
     setErrorCode(null);
     setTestResult(null);
   };
+
+  const headerTitle =
+    view === "login"
+      ? t("auth.login.title")
+      : view === "forgot"
+        ? t("auth.recovery.forgotTitle")
+        : view === "reset"
+          ? t("auth.recovery.resetTitle")
+          : t("auth.recovery.inviteTitle");
+  const headerSubtitle =
+    view === "login"
+      ? t("auth.login.subtitle")
+      : view === "forgot"
+        ? t("auth.recovery.forgotSubtitle")
+        : view === "reset"
+          ? t("auth.recovery.resetSubtitle")
+          : t("auth.recovery.inviteSubtitle");
+  const errorSummary =
+    fieldError || errorCode ? (
+      <p
+        role="alert"
+        className="rounded-sm border border-danger-border bg-danger-bg px-2.5 py-2 text-xs text-danger"
+      >
+        {view === "login"
+          ? errorText(t, fieldError ?? errorCode)
+          : recoveryErrorText(t, fieldError ?? errorCode)}
+      </p>
+    ) : null;
 
   return (
     <div className="flex h-screen w-screen items-center justify-center overflow-auto bg-canvas p-6 text-primary">
@@ -235,10 +494,8 @@ export function LoginScreen() {
             <ShieldCheck className="size-5" aria-hidden="true" />
           </span>
           <div className="min-w-0">
-            <h1 className="text-base font-semibold text-primary">{t("auth.login.title")}</h1>
-            <p className="mt-1 text-xs leading-relaxed text-secondary">
-              {t("auth.login.subtitle")}
-            </p>
+            <h1 className="text-base font-semibold text-primary">{headerTitle}</h1>
+            <p className="mt-1 text-xs leading-relaxed text-secondary">{headerSubtitle}</p>
           </div>
         </header>
 
@@ -256,6 +513,15 @@ export function LoginScreen() {
               {activeNotice === "revoked"
                 ? t("auth.login.revokedNotice")
                 : t("auth.login.signedOutNotice")}
+            </p>
+          ) : null}
+          {successNotice ? (
+            <p
+              role="status"
+              data-slot="auth-success"
+              className="rounded-sm border border-success-border bg-success-bg px-2.5 py-2 text-xs text-success"
+            >
+              {t(successNotice.key, successNotice.params)}
             </p>
           ) : null}
 
@@ -338,64 +604,147 @@ export function LoginScreen() {
             ) : null}
           </div>
 
-          <div
-            role="tablist"
-            aria-label={t("auth.login.methodLabel")}
-            className="grid grid-cols-2 gap-1 rounded-sm border border-subtle bg-panel-raised p-1"
-          >
-            {(
-              [
-                ["pat", t("auth.login.methodPat")],
-                ["password", t("auth.login.methodPassword")],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                role="tab"
-                aria-selected={method === value}
-                onClick={() => {
-                  setMethod(value);
-                  setErrorCode(null);
-                  setFieldError(null);
-                }}
-                className={cn(
-                  "h-7 rounded-sm px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
-                  method === value
-                    ? "bg-selected text-primary"
-                    : "text-secondary hover:bg-hover hover:text-primary",
-                )}
+          {view === "login" ? (
+            <>
+              <div
+                role="tablist"
+                aria-label={t("auth.login.methodLabel")}
+                className="grid grid-cols-2 gap-1 rounded-sm border border-subtle bg-panel-raised p-1"
               >
-                {label}
-              </button>
-            ))}
-          </div>
+                {(
+                  [
+                    ["pat", t("auth.login.methodPat")],
+                    ["password", t("auth.login.methodPassword")],
+                  ] as const
+                ).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    role="tab"
+                    aria-selected={method === value}
+                    onClick={() => {
+                      setMethod(value);
+                      setErrorCode(null);
+                      setFieldError(null);
+                    }}
+                    className={cn(
+                      "h-7 rounded-sm px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
+                      method === value
+                        ? "bg-selected text-primary"
+                        : "text-secondary hover:bg-hover hover:text-primary",
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
 
-          {method === "pat" ? (
-            <div className="space-y-1.5">
-              <label htmlFor="login-pat" className="block text-xs font-medium text-secondary">
-                {t("auth.login.patLabel")}
-              </label>
-              <Input
-                id="login-pat"
-                type="password"
-                value={token}
-                onChange={(event) => setToken(event.target.value)}
-                placeholder={t("auth.login.patPlaceholder")}
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono"
-              />
-              <p className="text-[10px] leading-relaxed text-muted">{t("auth.login.patHint")}</p>
-            </div>
-          ) : (
-            <div className="grid gap-3">
+              {method === "pat" ? (
+                <div className="space-y-1.5">
+                  <label htmlFor="login-pat" className="block text-xs font-medium text-secondary">
+                    {t("auth.login.patLabel")}
+                  </label>
+                  <Input
+                    id="login-pat"
+                    type="password"
+                    value={token}
+                    onChange={(event) => setToken(event.target.value)}
+                    placeholder={t("auth.login.patPlaceholder")}
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="font-mono"
+                  />
+                  <p className="text-[10px] leading-relaxed text-muted">
+                    {t("auth.login.patHint")}
+                  </p>
+                </div>
+              ) : (
+                <div className="grid gap-3">
+                  <div className="space-y-1.5">
+                    <label htmlFor="login-email" className="block text-xs font-medium text-secondary">
+                      {t("auth.login.emailLabel")}
+                    </label>
+                    <Input
+                      id="login-email"
+                      type="email"
+                      value={email}
+                      onChange={(event) => setEmail(event.target.value)}
+                      placeholder={t("auth.login.emailPlaceholder")}
+                      autoComplete="username"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label htmlFor="login-password" className="block text-xs font-medium text-secondary">
+                      {t("auth.login.passwordLabel")}
+                    </label>
+                    <Input
+                      id="login-password"
+                      type="password"
+                      value={password}
+                      onChange={(event) => setPassword(event.target.value)}
+                      placeholder={t("auth.login.passwordPlaceholder")}
+                      autoComplete="current-password"
+                    />
+                    <p className="text-[10px] leading-relaxed text-muted">
+                      {t("auth.login.passwordHint")}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {errorSummary}
+
+              <Button
+                type="submit"
+                variant="primary"
+                size="md"
+                className="w-full"
+                disabled={submitting}
+              >
+                {submitting ? (
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <KeyRound className="size-3.5" aria-hidden="true" />
+                )}
+                {submitting
+                  ? t("auth.login.submitting")
+                  : method === "pat"
+                    ? t("auth.login.submitPat")
+                    : t("auth.login.submitPassword")}
+              </Button>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-subtle pt-3">
+                <button
+                  type="button"
+                  onClick={() => switchView("forgot")}
+                  className="rounded-sm text-[11px] font-medium text-brand hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                >
+                  {t("auth.login.forgot")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchView("reset")}
+                  className="rounded-sm text-[11px] font-medium text-brand hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                >
+                  {t("auth.recovery.haveToken")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchView("invite")}
+                  className="rounded-sm text-[11px] font-medium text-brand hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                >
+                  {t("auth.login.acceptInvite")}
+                </button>
+              </div>
+            </>
+          ) : view === "forgot" ? (
+            <>
               <div className="space-y-1.5">
-                <label htmlFor="login-email" className="block text-xs font-medium text-secondary">
+                <label htmlFor="recovery-email" className="block text-xs font-medium text-secondary">
                   {t("auth.login.emailLabel")}
                 </label>
                 <Input
-                  id="login-email"
+                  id="recovery-email"
                   type="email"
                   value={email}
                   onChange={(event) => setEmail(event.target.value)}
@@ -403,54 +752,208 @@ export function LoginScreen() {
                   autoComplete="username"
                 />
               </div>
+              {errorSummary}
+              <Button
+                type="submit"
+                variant="primary"
+                size="md"
+                className="w-full"
+                disabled={submitting}
+              >
+                {submitting ? (
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Mail className="size-3.5" aria-hidden="true" />
+                )}
+                {submitting
+                  ? t("auth.recovery.forgotSubmitting")
+                  : t("auth.recovery.forgotSubmit")}
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                className="w-full"
+                disabled={submitting}
+                onClick={() => switchView("reset")}
+              >
+                {t("auth.recovery.haveToken")}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="w-full"
+                disabled={submitting}
+                onClick={() => switchView("login")}
+              >
+                <ArrowLeft className="size-3.5" aria-hidden="true" />
+                {t("auth.recovery.back")}
+              </Button>
+            </>
+          ) : view === "reset" ? (
+            <>
               <div className="space-y-1.5">
-                <label htmlFor="login-password" className="block text-xs font-medium text-secondary">
-                  {t("auth.login.passwordLabel")}
+                <label htmlFor="recovery-token" className="block text-xs font-medium text-secondary">
+                  {t("auth.recovery.tokenLabel")}
                 </label>
                 <Input
-                  id="login-password"
+                  id="recovery-token"
                   type="password"
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  placeholder={t("auth.login.passwordPlaceholder")}
-                  autoComplete="current-password"
+                  value={recoveryToken}
+                  onChange={(event) => setRecoveryToken(event.target.value)}
+                  placeholder={t("auth.recovery.tokenPlaceholder")}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="font-mono"
                 />
-                <p className="text-[10px] leading-relaxed text-muted">
-                  {t("auth.login.passwordHint")}
-                </p>
               </div>
-            </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label htmlFor="recovery-new-password" className="block text-xs font-medium text-secondary">
+                    {t("auth.recovery.newPassword")}
+                  </label>
+                  <Input
+                    id="recovery-new-password"
+                    type="password"
+                    value={newPassword}
+                    onChange={(event) => setNewPassword(event.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="recovery-confirm-password" className="block text-xs font-medium text-secondary">
+                    {t("auth.recovery.confirmPassword")}
+                  </label>
+                  <Input
+                    id="recovery-confirm-password"
+                    type="password"
+                    value={confirmPassword}
+                    onChange={(event) => setConfirmPassword(event.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+              </div>
+              <p className="text-[10px] leading-relaxed text-muted">
+                {t("auth.recovery.passwordHint")}
+              </p>
+              {errorSummary}
+              <Button
+                type="submit"
+                variant="primary"
+                size="md"
+                className="w-full"
+                disabled={submitting}
+              >
+                {submitting ? (
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <KeyRound className="size-3.5" aria-hidden="true" />
+                )}
+                {submitting
+                  ? t("auth.recovery.resetSubmitting")
+                  : t("auth.recovery.resetSubmit")}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="w-full"
+                disabled={submitting}
+                onClick={() => switchView("login")}
+              >
+                <ArrowLeft className="size-3.5" aria-hidden="true" />
+                {t("auth.recovery.back")}
+              </Button>
+            </>
+          ) : (
+            <>
+              <div className="space-y-1.5">
+                <label htmlFor="recovery-token" className="block text-xs font-medium text-secondary">
+                  {t("auth.recovery.inviteTokenLabel")}
+                </label>
+                <Input
+                  id="recovery-token"
+                  type="password"
+                  value={recoveryToken}
+                  onChange={(event) => setRecoveryToken(event.target.value)}
+                  placeholder={t("auth.recovery.tokenPlaceholder")}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="font-mono"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="recovery-display-name" className="block text-xs font-medium text-secondary">
+                  {t("auth.recovery.displayNameLabel")}
+                </label>
+                <Input
+                  id="recovery-display-name"
+                  value={displayName}
+                  onChange={(event) => setDisplayName(event.target.value)}
+                  placeholder={t("auth.recovery.displayNamePlaceholder")}
+                  autoComplete="name"
+                />
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label htmlFor="recovery-new-password" className="block text-xs font-medium text-secondary">
+                    {t("auth.recovery.newPassword")}
+                  </label>
+                  <Input
+                    id="recovery-new-password"
+                    type="password"
+                    value={newPassword}
+                    onChange={(event) => setNewPassword(event.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="recovery-confirm-password" className="block text-xs font-medium text-secondary">
+                    {t("auth.recovery.confirmPassword")}
+                  </label>
+                  <Input
+                    id="recovery-confirm-password"
+                    type="password"
+                    value={confirmPassword}
+                    onChange={(event) => setConfirmPassword(event.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+              </div>
+              <p className="text-[10px] leading-relaxed text-muted">
+                {t("auth.recovery.passwordHint")}
+              </p>
+              {errorSummary}
+              <Button
+                type="submit"
+                variant="primary"
+                size="md"
+                className="w-full"
+                disabled={submitting}
+              >
+                {submitting ? (
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <UserPlus className="size-3.5" aria-hidden="true" />
+                )}
+                {submitting
+                  ? t("auth.recovery.inviteSubmitting")
+                  : t("auth.recovery.inviteSubmit")}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="w-full"
+                disabled={submitting}
+                onClick={() => switchView("login")}
+              >
+                <ArrowLeft className="size-3.5" aria-hidden="true" />
+                {t("auth.recovery.back")}
+              </Button>
+            </>
           )}
-
-          {fieldError || errorCode ? (
-            <p
-              role="alert"
-              className="rounded-sm border border-danger-border bg-danger-bg px-2.5 py-2 text-xs text-danger"
-            >
-              {fieldError
-                ? errorText(t, fieldError)
-                : errorText(t, errorCode)}
-            </p>
-          ) : null}
-
-          <Button
-            type="submit"
-            variant="primary"
-            size="md"
-            className="w-full"
-            disabled={submitting}
-          >
-            {submitting ? (
-              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <KeyRound className="size-3.5" aria-hidden="true" />
-            )}
-            {submitting
-              ? t("auth.login.submitting")
-              : method === "pat"
-                ? t("auth.login.submitPat")
-                : t("auth.login.submitPassword")}
-          </Button>
 
           <p className="flex items-start gap-1.5 border-t border-subtle pt-3 text-[10px] leading-relaxed text-muted">
             <ShieldCheck className="mt-0.5 size-3 shrink-0 text-brand" aria-hidden="true" />

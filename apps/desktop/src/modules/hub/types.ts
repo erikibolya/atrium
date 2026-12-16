@@ -223,6 +223,36 @@ export interface TaskFeedbackView {
   decisions: CursorPage<FeedbackDecisionView>;
 }
 
+export type CommentTargetKind = "task" | "run" | "capture" | "round";
+
+/** Plain-text comment read model (deleted comments are tombstones with `body` omitted). */
+export interface CommentView {
+  id: string;
+  project_id: string;
+  target_kind: CommentTargetKind;
+  target_id: string;
+  parent_id?: string;
+  author_account_id?: string;
+  author_display_name: string;
+  body?: string;
+  deleted: boolean;
+  edited_at?: string;
+  created_at: string;
+  updated_at: string;
+  revision: number;
+}
+
+export interface CommentPage extends CursorPage<CommentView> {}
+
+export interface CreateCommentInput {
+  body: string;
+  parent_id?: string;
+}
+
+export interface UpdateCommentInput {
+  body: string;
+}
+
 export interface TaskQueueResponse {
   task: TaskView;
 }
@@ -241,6 +271,55 @@ export interface UnblockResponse {
   granted_extra_attempts: number;
   next_command_id?: string;
 }
+export interface CreateTaskInput {
+  title: string;
+  description?: string;
+  kind?: TaskKind;
+  priority?: number;
+  parent_id?: string;
+  acceptance_criteria?: string;
+  retry_guidance?: string;
+  role_key?: string;
+}
+
+export interface UpdateTaskInput {
+  title?: string;
+  description?: string | null;
+  priority?: number;
+  parent_id?: string | null;
+  acceptance_criteria?: string | null;
+  retry_guidance?: string | null;
+  role_key?: string | null;
+  expected_revision?: number;
+}
+
+export interface UpdateRetryGuidanceInput {
+  retry_guidance: string | null;
+  expected_revision?: number;
+}
+
+export interface DeleteTaskResponse {
+  deleted: boolean;
+  task_id: string;
+}
+
+export interface UpdateProjectInput {
+  name?: string;
+  slug?: string;
+  description?: string | null;
+  default_branch?: string;
+  repository_url?: string | null;
+  verify_command?: string | null;
+  review_policy?: "human_approval" | "full_autonomy";
+  settings?: Record<string, unknown>;
+  expected_revision?: number;
+}
+
+export interface DeleteProjectResponse {
+  deleted: boolean;
+  project_id?: string;
+}
+
 export interface SplitChildDraftRequest {
   key?: string;
   title: string;
@@ -417,9 +496,715 @@ export interface KnowledgeDocumentView {
   rejected_at?: string;
   decision_note?: string;
   curation?: { actor: string; source: string; idempotency_key?: string };
+  /** Extended curation metadata (P9); omitted by older servers. */
+  tags?: string[];
+  pinned?: boolean;
+  archived_at?: string;
+  disabled_at?: string;
+  review_after?: string;
   revision: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface KnowledgeSearchQuery {
+  q?: string;
+  status?: KnowledgeStatus[];
+  scope?: KnowledgeScope;
+  role_key?: string;
+  pinned?: boolean;
+  review_after?: string;
+  include_archived?: boolean;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface UpdateKnowledgeInput {
+  title?: string;
+  summary?: string | null;
+  body?: string;
+  citations?: KnowledgeCitation[];
+  tags?: string[];
+  scope?: KnowledgeScope;
+  role_key?: string | null;
+  review_after?: string | null;
+  expected_revision?: number;
+}
+
+export interface SupersedeKnowledgeInput {
+  title?: string;
+  summary?: string | null;
+  body?: string;
+  citations?: KnowledgeCitation[];
+  tags?: string[];
+  scope?: KnowledgeScope;
+  role_key?: string | null;
+  review_after?: string | null;
+  note?: string;
+}
+
+export type KnowledgeLifecycleAction =
+  | "archive"
+  | "restore"
+  | "disable"
+  | "enable"
+  | "pin"
+  | "unpin";
+
+export interface KnowledgeFieldChangeView {
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+
+export interface KnowledgeVersionCompareView {
+  document_id: string;
+  project_id: string;
+  from: KnowledgeDocumentView;
+  to: KnowledgeDocumentView;
+  changes: KnowledgeFieldChangeView[];
+  identical: boolean;
+}
+
+export interface KnowledgeHistoryEntryView {
+  action: string;
+  status_after: KnowledgeStatus;
+  version: number;
+  actor: { kind: string; id: string } | string;
+  provenance?: Record<string, unknown>;
+  supersedes_id?: string;
+  superseded_by?: string;
+  note?: string;
+  created_at: string;
+}
+
+export interface KnowledgeHistoryView {
+  document_id: string;
+  project_id: string;
+  stable_key?: string;
+  scope: KnowledgeScope;
+  role_key?: string;
+  versions: KnowledgeDocumentView[];
+  history: KnowledgeHistoryEntryView[];
+}
+
+export interface ProjectMetricsQuery {
+  from?: string;
+  to?: string;
+  bucket?: "hour" | "day";
+  role_key?: string;
+}
+
+export interface RoleCapacityMetricsView {
+  active_agents: number;
+  disabled_agents: number;
+  active_runs: number;
+  utilization_ratio: number | null;
+  utilization_percent: number | null;
+}
+
+export interface RoleQueueMetricsView {
+  total: number;
+  backlog: number;
+  ready: number;
+  running: number;
+  review: number;
+  done: number;
+  blocked: number;
+  cancelled: number;
+  queue_depth: number;
+}
+
+export interface RoleRunMetricsView {
+  total: number;
+  active_in_window: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+}
+
+export interface HiringProjectionEvidence {
+  queue_depth: number;
+  ready_tasks: number;
+  active_agents: number;
+  active_runs: number;
+  runs_succeeded: number;
+  runs_failed: number;
+}
+
+export interface HiringProjectionView {
+  recommendation: "hire" | "no_hire" | string;
+  rationale: string;
+  evidence: HiringProjectionEvidence;
+}
+
+export interface RoleMetricsView {
+  role_key: string;
+  capacity: RoleCapacityMetricsView;
+  queue: RoleQueueMetricsView;
+  runs: RoleRunMetricsView;
+  hiring_projection: HiringProjectionView;
+}
+
+export interface TeamCountsView {
+  agents: number;
+  active_agents: number;
+  tasks: number;
+  roles: number;
+  boosts: number;
+}
+
+export interface TeamView {
+  id: string;
+  project_id: string;
+  name: string;
+  slug: string;
+  color: string;
+  icon: string;
+  description?: string;
+  preset: string;
+  is_default: boolean;
+  archived_at?: string;
+  revision: number;
+  counts: TeamCountsView;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TeamPage extends CursorPage<TeamView> {}
+
+export interface CreateTeamInput {
+  name: string;
+  slug?: string;
+  color?: string;
+  icon?: string;
+  description?: string;
+  preset?: string;
+}
+
+export interface UpdateTeamInput {
+  name?: string;
+  color?: string;
+  icon?: string;
+  description?: string | null;
+  expected_revision?: number;
+}
+
+export interface RoleDraftAssistantInput {
+  name?: string;
+  key?: string;
+  brief?: string;
+  team_id?: string;
+}
+
+export interface RoleDraftAssistantView {
+  source: string;
+  name: string;
+  key: string;
+  agent_name: string;
+  model?: string;
+  prompt: string;
+  permissions: Record<string, string>;
+  team_id?: string;
+  requires_human_confirmation: boolean;
+}
+
+export type RolePermissionValue = "allow" | "ask" | "deny";
+
+export interface RoleView {
+  id: string;
+  project_id: string;
+  key: string;
+  name: string;
+  description?: string;
+  is_system: boolean;
+  status: string;
+  team_id?: string;
+  team_name?: string;
+  agent_name: string;
+  model?: string;
+  prompt: string;
+  permissions: Record<string, string>;
+  agent_count: number;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RoleExtPage extends CursorPage<RoleView> {}
+
+export interface RoleListQuery {
+  teamId?: string;
+  team_id?: string;
+  scope?: "shared" | "team";
+  roleKey?: string;
+  role_key?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface CreateRoleInput {
+  key: string;
+  name: string;
+  description?: string;
+  team_id?: string;
+  agent_name?: string;
+  model?: string;
+  prompt?: string;
+  permissions?: Record<string, RolePermissionValue>;
+}
+
+export interface UpdateRoleInput {
+  name?: string;
+  description?: string | null;
+  team_id?: string;
+  agent_name?: string;
+  model?: string | null;
+  prompt?: string;
+  permissions?: Record<string, RolePermissionValue>;
+  expected_revision?: number;
+}
+
+export type AgentStatus = "active" | "disabled";
+
+export interface AgentRosterView {
+  id: string;
+  project_id: string;
+  role_id?: string;
+  role_key?: string;
+  team_id?: string;
+  team_name?: string;
+  name: string;
+  status: AgentStatus;
+  desk_index?: number;
+  model?: string;
+  avatar?: string;
+  config: Record<string, unknown>;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentExtPage extends CursorPage<AgentRosterView> {}
+
+export interface AgentListQuery {
+  teamId?: string;
+  team_id?: string;
+  roleKey?: string;
+  role_key?: string;
+  status?: AgentStatus;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface CreateAgentInput {
+  name: string;
+  role_id?: string;
+  role_key?: string;
+  team_id?: string;
+  desk_index?: number;
+  model?: string;
+  avatar?: string;
+  config?: Record<string, unknown>;
+}
+
+export interface UpdateAgentInput {
+  name?: string;
+  role_id?: string;
+  role_key?: string;
+  team_id?: string;
+  desk_index?: number;
+  status?: AgentStatus;
+  model?: string | null;
+  avatar?: string | null;
+  config?: Record<string, unknown>;
+  expected_revision?: number;
+}
+
+export interface BudgetLimitView {
+  limit_micros?: number;
+  limit_tokens?: number;
+}
+
+export interface TaskBudgetLimitView {
+  task_id: string;
+  limit_micros?: number;
+  limit_tokens?: number;
+}
+
+export interface BudgetLimitsView {
+  project_id: string;
+  project: BudgetLimitView;
+  daily: BudgetLimitView;
+  tasks: TaskBudgetLimitView[];
+  revision: number;
+  updated_at: string;
+}
+
+export interface UpdateBudgetLimitsInput {
+  project_limit_micros?: number | null;
+  project_limit_tokens?: number | null;
+  daily_limit_micros?: number | null;
+  daily_limit_tokens?: number | null;
+  task_limits?: Array<{
+    task_id: string;
+    limit_micros?: number | null;
+    limit_tokens?: number | null;
+  }>;
+  expected_revision?: number;
+}
+
+export type BoostStatus = "scheduled" | "active" | "expired" | "revoked";
+
+export interface BoostView {
+  id: string;
+  project_id: string;
+  team_id?: string;
+  kind: string;
+  slots: number;
+  reason?: string;
+  starts_at: string;
+  expires_at: string;
+  status: BoostStatus;
+  effective_slots: number;
+  revoked_at?: string;
+  revoke_reason?: string;
+  released_at?: string;
+  released_reason?: string;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BoostListQuery {
+  status?: BoostStatus;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface BoostPage extends CursorPage<BoostView> {}
+
+export interface CreateBoostInput {
+  kind?: string;
+  slots: number;
+  starts_at: string;
+  expires_at: string;
+  reason?: string;
+  team_id?: string;
+}
+
+export interface ScheduleWindowView {
+  days: number[];
+  day_mask: number;
+  start: string;
+  end: string;
+}
+
+export interface ProjectScheduleView {
+  project_id: string;
+  enabled: boolean;
+  timezone: string;
+  windows: ScheduleWindowView[];
+  finish_in_progress: boolean;
+  manual_override_until?: string;
+  is_open_now: boolean;
+  revision: number;
+  updated_at: string;
+}
+
+export interface ScheduleWindowInput {
+  days?: number[];
+  day_mask?: number;
+  start: string;
+  end: string;
+}
+
+export interface PutProjectScheduleInput {
+  enabled: boolean;
+  timezone: string;
+  windows: ScheduleWindowInput[];
+  finish_in_progress?: boolean;
+  manual_override_until?: string | null;
+  expected_revision?: number;
+}
+
+export type AutonomyCadence = "once" | "interval" | "daily" | "weekly";
+
+export type AutonomyScheduleState =
+  | "draft"
+  | "enabled"
+  | "paused"
+  | "completed"
+  | "cancelled";
+
+export interface AutonomyScheduleView {
+  id: string;
+  project_id: string;
+  name: string;
+  state: AutonomyScheduleState;
+  cadence: AutonomyCadence;
+  timezone: string;
+  starts_at: string;
+  local_time?: string;
+  days_of_week: number[];
+  interval_minutes?: number;
+  duration_minutes: number;
+  budget_cap_micros: number;
+  max_proposals: number;
+  ends_at?: string;
+  max_occurrences?: number;
+  occurrence_count: number;
+  consecutive_skipped: number;
+  next_occurrence_at?: string;
+  revision: number;
+  created_by?: string;
+  updated_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateAutonomyScheduleInput {
+  name: string;
+  cadence: AutonomyCadence;
+  timezone: string;
+  starts_at: string;
+  local_time?: string;
+  days_of_week?: number[];
+  interval_minutes?: number;
+  duration_minutes: number;
+  budget_cap_micros: number;
+  max_proposals?: number;
+  ends_at?: string;
+  max_occurrences?: number;
+  enabled?: boolean;
+}
+
+export interface UpdateAutonomyScheduleInput {
+  name?: string;
+  timezone?: string;
+  starts_at?: string;
+  local_time?: string | null;
+  days_of_week?: number[];
+  interval_minutes?: number | null;
+  duration_minutes?: number;
+  budget_cap_micros?: number;
+  max_proposals?: number;
+  ends_at?: string | null;
+  max_occurrences?: number | null;
+  expected_revision?: number;
+}
+
+export interface AutonomyScheduleActionInput {
+  expected_revision?: number;
+}
+
+export interface AutonomySessionView {
+  id: string;
+  schedule_id: string;
+  project_id: string;
+  occurrence_at: string;
+  occurrence_at_local: string;
+  timezone: string;
+  dst_adjustment: string;
+  state: string;
+  stop_reason?: string;
+  stop_detail?: string;
+  started_at?: string;
+  ends_at?: string;
+  ended_at?: string;
+  finalized_at?: string;
+  budget_cap_micros: number;
+  spend_micros: number;
+  proposal_spend_micros: number;
+  loop_started_by_session: boolean;
+  loop_status_at_start?: string;
+  loop_status_at_end?: string;
+  report_version?: number;
+  report_generated_at?: string;
+  report_error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AutonomyReportView {
+  id: string;
+  session_id: string;
+  project_id: string;
+  version: number;
+  schema_version: string;
+  trigger: string;
+  report: Record<string, unknown>;
+  content_hash: string;
+  generated_at: string;
+  reviewed_at?: string;
+  reviewed_by?: string;
+  review_note?: string;
+}
+
+export interface AutonomyProposalView {
+  id: string;
+  session_id: string;
+  project_id: string;
+  title: string;
+  description: string;
+  acceptance_criteria: string;
+  rationale: string;
+  role_key?: string;
+  priority: number;
+  estimated_budget_micros: number;
+  state: string;
+  ordinal: number;
+  task_id?: string;
+  feedback?: string;
+  decided_by?: string;
+  decided_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AutonomyDecisionView {
+  id: string;
+  project_id: string;
+  schedule_id?: string;
+  session_id?: string;
+  proposal_id?: string;
+  kind: string;
+  actor: string;
+  actor_account_id?: string;
+  feedback?: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export type AuditFindingSeverity = "critical" | "high" | "medium" | "low" | "info";
+
+export interface AuditScopeView {
+  description: string;
+  paths: string[];
+}
+
+export interface AuditFindingView {
+  finding_key: string;
+  severity: AuditFindingSeverity;
+  title?: string;
+  description: string;
+  evidence_refs: string[];
+  recommended_remediation: string;
+}
+
+export interface WorkerArtifactRef {
+  kind: string;
+  path: string;
+  sha256: string;
+  size_bytes: number;
+  mime: string;
+}
+
+export interface AuditRedactionInfo {
+  redacted: boolean;
+  redacted_fields: number;
+}
+
+export interface AuditRemediationLinkView {
+  report_id: string;
+  finding_key: string;
+  remediation_task_id: string;
+  created_at: string;
+}
+
+export interface AuditReportView {
+  id: string;
+  project_id: string;
+  task_id: string;
+  run_id: string;
+  schema_version: number;
+  summary: string;
+  scope: AuditScopeView;
+  findings: AuditFindingView[];
+  content_bytes: number;
+  redaction: AuditRedactionInfo;
+  artifact_refs: WorkerArtifactRef[];
+  remediation_links: AuditRemediationLinkView[];
+  created_at: string;
+}
+
+export interface AuditReportPage extends CursorPage<AuditReportView> {}
+
+export interface AuditReportQuery {
+  limit?: number;
+  cursor?: string;
+  task_id?: string;
+  run_id?: string;
+  severity?: AuditFindingSeverity[];
+  created_after?: string;
+  created_before?: string;
+}
+
+export interface CreateRemediationTasksInput {
+  mode: "all" | "selected";
+  finding_keys?: string[];
+  priority?: number;
+  role_key?: string;
+  parent_id?: string;
+}
+
+export interface CreateRemediationTasksResponse {
+  report_id: string;
+  links: AuditRemediationLinkView[];
+  tasks: TaskView[];
+}
+
+export interface MembershipAccountView {
+  id: string;
+  email: string;
+  display_name: string;
+  global_role: GlobalRole;
+  status: "active" | "disabled";
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MembershipView {
+  project_id: string;
+  account_id: string;
+  role: ProjectRole;
+  account?: MembershipAccountView;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MembershipPage extends CursorPage<MembershipView> {}
+
+export interface AddMembershipInput {
+  account_id: string;
+  role: ProjectRole;
+}
+
+export interface ProjectRunsQuery {
+  limit?: number;
+  cursor?: string;
+  status?: RunStatus[];
+  task_id?: string;
+}
+
+export interface ArtifactMetadataView extends ArtifactView {
+  deleted_at?: string;
+  retention_until?: string;
+  purged_at?: string;
+  deleted_by?: string;
+  revision: number;
+  updated_at: string;
+  source?: string;
+}
+
+export interface ArtifactPreviewDescriptorView {
+  artifact_id?: string;
+  state?: string;
+  preview_url?: string;
+  content_type?: string;
+  [key: string]: unknown;
 }
 
 export interface ProposeKnowledgeRequest {
@@ -543,6 +1328,9 @@ export interface ProjectMetricsView {
     queued_commands: number;
     active_commands: number;
   };
+  /** Per-role capacity/queue/run metrics and hiring projection (P9 additive). */
+  role_metrics?: RoleMetricsView[];
+  role_filter?: string;
 }
 
 export interface ThemeDocument {
@@ -639,14 +1427,33 @@ export interface HubApi {
     name: string;
     slug?: string;
     description?: string;
+    default_branch?: string;
+    repository_url?: string;
+    verify_command?: string;
+    review_policy?: "human_approval" | "full_autonomy";
+    settings?: Record<string, unknown>;
   }): Promise<ProjectView>;
+  updateProject(projectId: string, input: UpdateProjectInput): Promise<ProjectView>;
   archiveProject(projectId: string, expectedRevision: number): Promise<ProjectView>;
+  restoreProject(projectId: string, expectedRevision?: number): Promise<ProjectView>;
+  deleteProject(projectId: string): Promise<DeleteProjectResponse | void>;
   getBoard(projectId: string, query: BoardQueryParams): Promise<BoardSnapshotView>;
+  createTask(projectId: string, input: CreateTaskInput): Promise<TaskView>;
   getTask(taskId: string): Promise<TaskView>;
+  updateTask(taskId: string, input: UpdateTaskInput): Promise<TaskView>;
+  updateRetryGuidance(taskId: string, input: UpdateRetryGuidanceInput): Promise<TaskView>;
+  deleteTask(taskId: string): Promise<DeleteTaskResponse>;
   getTaskFeedback(taskId: string): Promise<TaskFeedbackView>;
+  listTaskComments(taskId: string): Promise<CommentView[]>;
+  createTaskComment(taskId: string, input: CreateCommentInput): Promise<CommentView>;
+  updateComment(commentId: string, input: UpdateCommentInput): Promise<CommentView>;
+  deleteComment(commentId: string): Promise<CommentView>;
   listTaskRuns(taskId: string): Promise<RunView[]>;
+  listProjectRuns(projectId: string, query?: ProjectRunsQuery): Promise<RunPage>;
   getRunDetail(runId: string): Promise<RunDetailView>;
   listRunEvents(runId: string): Promise<RunEventView[]>;
+  getArtifactMetadata(artifactId: string): Promise<ArtifactMetadataView>;
+  getArtifactPreviewDescriptor(artifactId: string): Promise<ArtifactPreviewDescriptorView>;
   queueTask(taskId: string, expectedRevision: number): Promise<TaskQueueResponse>;
   cancelTask(
     taskId: string,
@@ -676,7 +1483,139 @@ export interface HubApi {
     expectedRevision: number,
     note?: string,
   ): Promise<KnowledgeDocumentView>;
-  getMetrics(projectId: string): Promise<ProjectMetricsView>;
+  searchKnowledge(
+    projectId: string,
+    query: KnowledgeSearchQuery,
+  ): Promise<KnowledgeDocumentView[]>;
+  updateKnowledge(
+    projectId: string,
+    documentId: string,
+    input: UpdateKnowledgeInput,
+  ): Promise<KnowledgeDocumentView>;
+  knowledgeLifecycleAction(
+    projectId: string,
+    documentId: string,
+    action: KnowledgeLifecycleAction,
+    expectedRevision?: number,
+  ): Promise<KnowledgeDocumentView>;
+  supersedeKnowledge(
+    projectId: string,
+    documentId: string,
+    input: SupersedeKnowledgeInput,
+  ): Promise<KnowledgeDocumentView>;
+  compareKnowledge(
+    projectId: string,
+    documentId: string,
+    params?: { from?: string; to?: string },
+  ): Promise<KnowledgeVersionCompareView>;
+  getKnowledgeHistory(
+    projectId: string,
+    documentId: string,
+  ): Promise<KnowledgeHistoryView>;
+  listTeams(projectId: string): Promise<TeamView[]>;
+  getTeam(projectId: string, teamId: string): Promise<TeamView>;
+  createTeam(projectId: string, input: CreateTeamInput): Promise<TeamView>;
+  updateTeam(projectId: string, teamId: string, input: UpdateTeamInput): Promise<TeamView>;
+  deleteTeam(projectId: string, teamId: string, confirmation?: string): Promise<void>;
+  archiveTeam(projectId: string, teamId: string): Promise<TeamView>;
+  restoreTeam(projectId: string, teamId: string): Promise<TeamView>;
+  makeDefaultTeam(projectId: string, teamId: string): Promise<TeamView>;
+  draftRoleAssistant(
+    projectId: string,
+    input: RoleDraftAssistantInput,
+  ): Promise<RoleDraftAssistantView>;
+  listRoles(projectId: string, query?: RoleListQuery): Promise<RoleView[]>;
+  createRole(projectId: string, input: CreateRoleInput): Promise<RoleView>;
+  updateRole(projectId: string, roleId: string, input: UpdateRoleInput): Promise<RoleView>;
+  listAgents(projectId: string, query?: AgentListQuery): Promise<AgentRosterView[]>;
+  createAgent(projectId: string, input: CreateAgentInput): Promise<AgentRosterView>;
+  updateAgent(
+    projectId: string,
+    agentId: string,
+    input: UpdateAgentInput,
+  ): Promise<AgentRosterView>;
+  deleteAgent(projectId: string, agentId: string): Promise<void>;
+  getBudgets(projectId: string): Promise<BudgetLimitsView>;
+  putBudgets(projectId: string, input: UpdateBudgetLimitsInput): Promise<BudgetLimitsView>;
+  listBoosts(projectId: string, query?: BoostListQuery): Promise<BoostView[]>;
+  getBoost(projectId: string, boostId: string): Promise<BoostView>;
+  createBoost(projectId: string, input: CreateBoostInput): Promise<BoostView>;
+  revokeBoost(projectId: string, boostId: string, reason: string): Promise<BoostView>;
+  getSchedule(projectId: string): Promise<ProjectScheduleView>;
+  putSchedule(
+    projectId: string,
+    input: PutProjectScheduleInput,
+  ): Promise<ProjectScheduleView>;
+  listAutonomySchedules(
+    projectId: string,
+    query?: { state?: string; cadence?: string },
+  ): Promise<AutonomyScheduleView[]>;
+  createAutonomySchedule(
+    projectId: string,
+    input: CreateAutonomyScheduleInput,
+  ): Promise<AutonomyScheduleView>;
+  getAutonomySchedule(projectId: string, scheduleId: string): Promise<AutonomyScheduleView>;
+  updateAutonomySchedule(
+    projectId: string,
+    scheduleId: string,
+    input: UpdateAutonomyScheduleInput,
+  ): Promise<AutonomyScheduleView>;
+  autonomyScheduleAction(
+    projectId: string,
+    scheduleId: string,
+    action: "enable" | "pause" | "resume" | "cancel",
+    expectedRevision?: number,
+  ): Promise<AutonomyScheduleView>;
+  listAutonomySessions(
+    projectId: string,
+    query?: { schedule_id?: string; state?: string; limit?: number },
+  ): Promise<AutonomySessionView[]>;
+  getAutonomySession(projectId: string, sessionId: string): Promise<AutonomySessionView>;
+  stopAutonomySession(
+    projectId: string,
+    sessionId: string,
+    detail?: string,
+  ): Promise<AutonomySessionView>;
+  getAutonomyReport(
+    projectId: string,
+    sessionId: string,
+    version?: number,
+  ): Promise<AutonomyReportView>;
+  markAutonomyReportReviewed(
+    projectId: string,
+    sessionId: string,
+    note?: string,
+  ): Promise<AutonomyReportView>;
+  listAutonomyProposals(
+    projectId: string,
+    query?: { session_id?: string; state?: string },
+  ): Promise<AutonomyProposalView[]>;
+  getAutonomyProposal(projectId: string, proposalId: string): Promise<AutonomyProposalView>;
+  approveAutonomyProposal(
+    projectId: string,
+    proposalId: string,
+  ): Promise<AutonomyProposalView>;
+  rejectAutonomyProposal(
+    projectId: string,
+    proposalId: string,
+    feedback: string,
+  ): Promise<AutonomyProposalView>;
+  listAutonomyDecisions(projectId: string): Promise<AutonomyDecisionView[]>;
+  listAuditReports(projectId: string, query?: AuditReportQuery): Promise<AuditReportView[]>;
+  getAuditReport(reportId: string): Promise<AuditReportView>;
+  createRemediationTasks(
+    reportId: string,
+    input: CreateRemediationTasksInput,
+  ): Promise<CreateRemediationTasksResponse>;
+  listMemberships(projectId: string): Promise<MembershipView[]>;
+  addMembership(projectId: string, input: AddMembershipInput): Promise<MembershipView>;
+  updateMembership(
+    projectId: string,
+    accountId: string,
+    role: ProjectRole,
+  ): Promise<MembershipView>;
+  removeMembership(projectId: string, accountId: string): Promise<void>;
+  getMetrics(projectId: string, query?: ProjectMetricsQuery): Promise<ProjectMetricsView>;
   getPreferences(): Promise<PreferencesSnapshot>;
   putPreferences(
     input: UpdatePreferencesRequest,

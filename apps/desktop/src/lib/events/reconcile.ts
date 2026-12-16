@@ -15,6 +15,8 @@ export const queryKeys = {
   projects: ["projects"] as const,
   board: (projectId: string) => ["board", projectId] as const,
   task: (taskId: string) => ["task", taskId] as const,
+  taskFeedback: (taskId: string) => ["task-feedback", taskId] as const,
+  taskComments: (taskId: string) => ["task-comments", taskId] as const,
   taskChildren: (taskId: string) => ["task-children", taskId] as const,
   taskRuns: (taskId: string) => ["task-runs", taskId] as const,
   run: (runId: string) => ["run", runId] as const,
@@ -68,6 +70,26 @@ export class RealtimeQueryBridge {
     const projectId = event.project_id ?? null;
     const resource = event.resource;
     switch (event.type) {
+      case "task.deleted": {
+        const taskId =
+          resource?.kind === "task"
+            ? resource.id
+            : typeof event.payload.task_id === "string"
+              ? event.payload.task_id
+              : null;
+        if (taskId) {
+          this.queryClient.removeQueries({ queryKey: queryKeys.task(taskId) });
+          this.queryClient.removeQueries({ queryKey: queryKeys.taskFeedback(taskId) });
+          this.queryClient.removeQueries({ queryKey: queryKeys.taskComments(taskId) });
+          this.queryClient.removeQueries({ queryKey: queryKeys.taskRuns(taskId) });
+          this.queryClient.removeQueries({ queryKey: queryKeys.taskChildren(taskId) });
+        }
+        if (projectId) {
+          this.invalidate(queryKeys.board(projectId));
+          this.invalidate(queryKeys.needsAttention(projectId));
+        }
+        break;
+      }
       case "task.created":
       case "task.updated":
       case "task.status_changed":
@@ -76,6 +98,7 @@ export class RealtimeQueryBridge {
       case "task.split": {
         if (resource && resource.kind === "task") {
           this.patchTask(resource.id, event);
+          this.invalidate(queryKeys.taskFeedback(resource.id));
           this.invalidate(queryKeys.taskChildren(resource.id));
           this.invalidate(queryKeys.taskRuns(resource.id));
         }
@@ -101,6 +124,7 @@ export class RealtimeQueryBridge {
         const taskId = typeof event.payload.task_id === "string" ? event.payload.task_id : null;
         if (taskId) {
           this.invalidate(queryKeys.task(taskId));
+          this.invalidate(queryKeys.taskFeedback(taskId));
           this.invalidate(queryKeys.taskRuns(taskId));
         }
         if (resource?.kind === "task") this.invalidate(queryKeys.task(resource.id));
@@ -220,7 +244,7 @@ export class RealtimeQueryBridge {
 
   private patchTask(taskId: string, event: EventEnvelope): void {
     const key = queryKeys.task(taskId);
-    setPatchData(this.queryClient, key, event);
+    setPatchData(this.queryClient, key, event, { mapPayload: taskPatchFromEvent });
   }
 
   private patchRun(runId: string, event: EventEnvelope): void {
@@ -229,14 +253,41 @@ export class RealtimeQueryBridge {
   }
 }
 
+function taskPatchFromEvent(event: EventEnvelope): Record<string, unknown> {
+  const patch: Record<string, unknown> = { ...event.payload };
+  // Wire payloads use `to_status`/`reason` for status transitions while TaskView uses
+  // `status`/`needs_attention_reason`; map the server fields onto the task view shape.
+  if (event.type === "task.status_changed") {
+    if (typeof event.payload.to_status === "string") {
+      patch.status = event.payload.to_status;
+    }
+    if (typeof event.payload.reason === "string" && event.payload.reason.length > 0) {
+      patch.needs_attention_reason = event.payload.reason;
+    } else if (event.payload.to_status === "running" || event.payload.to_status === "ready") {
+      patch.needs_attention_reason = undefined;
+    }
+    delete patch.from_status;
+    delete patch.to_status;
+    delete patch.reason;
+  }
+  if (event.type === "task.feedback_updated") {
+    if (typeof event.payload.same_signature_streak === "number") {
+      patch.same_signature_streak = event.payload.same_signature_streak;
+    }
+  }
+  return patch;
+}
+
 function setPatchData(
   queryClient: QueryClient,
   key: readonly unknown[],
   event: EventEnvelope,
+  options: { mapPayload?: (event: EventEnvelope) => Record<string, unknown> } = {},
 ): void {
   const existing = queryClient.getQueryData<unknown>(key);
   if (!isRecord(existing)) return;
-  const next: Record<string, unknown> = { ...existing, ...event.payload };
+  const patch = options.mapPayload ? options.mapPayload(event) : event.payload;
+  const next: Record<string, unknown> = { ...existing, ...patch };
   if (event.resource?.revision !== undefined) {
     const currentRevision =
       typeof existing.revision === "number" ? existing.revision : undefined;

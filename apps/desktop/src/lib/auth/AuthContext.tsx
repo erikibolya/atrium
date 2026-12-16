@@ -1,7 +1,12 @@
 import * as React from "react";
 
-import { toAtriumApiError, type AtriumApiError } from "../api/errors";
+import {
+  AtriumApiError,
+  parseErrorEnvelope,
+  toAtriumApiError,
+} from "../api/errors";
 import type {
+  AuthInviteAccount,
   AuthSessionView,
   AuthStatusView,
   ConnectionTest,
@@ -41,6 +46,15 @@ export interface AuthContextValue extends AuthState {
   loginPat: (profileId: string, token: string) => Promise<void>;
   loginPassword: (profileId: string, email: string, password: string) => Promise<void>;
   logout: (revoke?: boolean) => Promise<void>;
+  requestPasswordReset: (profileId: string, email: string) => Promise<void>;
+  resetPassword: (profileId: string, token: string, newPassword: string) => Promise<void>;
+  acceptInvite: (
+    profileId: string,
+    token: string,
+    displayName: string,
+    password: string,
+  ) => Promise<AuthInviteAccount>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   markRevoked: (errorCode?: string) => void;
   clearNotice: () => void;
 }
@@ -53,6 +67,10 @@ type AuthBridge = Pick<
   | "authLoginPat"
   | "authLoginPassword"
   | "authLogout"
+  | "authRequestPasswordReset"
+  | "authResetPassword"
+  | "authAcceptInvite"
+  | "apiRequest"
   | "profilesList"
   | "profileSave"
   | "profileRemove"
@@ -293,6 +311,126 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
     [state.activeProfileId, state.profiles],
   );
 
+  const requestPasswordReset = React.useCallback(
+    async (profileId: string, email: string) => {
+      try {
+        const result = await bridgeRef.current.authRequestPasswordReset(profileId, email);
+        if (!result || result.accepted !== true) {
+          throw new AtriumApiError({
+            code: "invalid_server_response",
+            message: "The server returned an unexpected authentication response.",
+            status: null,
+            retryable: false,
+            request_id: null,
+          });
+        }
+      } catch (error) {
+        throw toAtriumApiError(error) as AtriumApiError;
+      }
+    },
+    [],
+  );
+
+  const resetPassword = React.useCallback(
+    async (profileId: string, token: string, newPassword: string) => {
+      try {
+        const result = await bridgeRef.current.authResetPassword(
+          profileId,
+          token,
+          newPassword,
+        );
+        if (!result || result.ok !== true) {
+          throw new AtriumApiError({
+            code: "invalid_server_response",
+            message: "The server returned an unexpected authentication response.",
+            status: null,
+            retryable: false,
+            request_id: null,
+          });
+        }
+      } catch (error) {
+        throw toAtriumApiError(error) as AtriumApiError;
+      }
+    },
+    [],
+  );
+
+  const acceptInvite = React.useCallback(
+    async (profileId: string, token: string, displayName: string, password: string) => {
+      try {
+        const result = await bridgeRef.current.authAcceptInvite(
+          profileId,
+          token,
+          displayName,
+          password,
+        );
+        const account = result?.account;
+        if (
+          !account ||
+          typeof account.email !== "string" ||
+          !account.email.includes("@") ||
+          typeof account.id !== "string" ||
+          typeof account.display_name !== "string"
+        ) {
+          throw new AtriumApiError({
+            code: "invalid_server_response",
+            message: "The server returned an unexpected authentication response.",
+            status: null,
+            retryable: false,
+            request_id: null,
+          });
+        }
+        return account;
+      } catch (error) {
+        throw toAtriumApiError(error) as AtriumApiError;
+      }
+    },
+    [],
+  );
+
+  const changePassword = React.useCallback(
+    async (currentPassword: string, newPassword: string) => {
+      const profileId = state.activeProfileId ?? undefined;
+      try {
+        const response = await bridgeRef.current.apiRequest(profileId, {
+          method: "POST",
+          path: "/api/v1/auth/change-password",
+          body: {
+            current_password: currentPassword,
+            new_password: newPassword,
+          },
+        });
+        if (response.status < 200 || response.status >= 300) {
+          throw new AtriumApiError(
+            parseErrorEnvelope(response.body, response.status, response.request_id),
+          );
+        }
+        let nextSession: AuthSessionView | null = null;
+        try {
+          const parsed = JSON.parse(response.body) as Partial<AuthSessionView> | null;
+          if (parsed && typeof parsed === "object" && parsed.account && parsed.principal) {
+            nextSession = parsed as AuthSessionView;
+          }
+        } catch {
+          nextSession = null;
+        }
+        if (nextSession) {
+          const updated = nextSession;
+          setState((previous) =>
+            previous.phase === "authenticated"
+              ? { ...previous, session: updated, errorCode: null }
+              : previous,
+          );
+        } else {
+          await refresh();
+        }
+      } catch (error) {
+        throw toAtriumApiError(error) as AtriumApiError;
+      }
+    },
+    [refresh, state.activeProfileId],
+  );
+
   const markRevoked = React.useCallback((errorCode = "invalid_token") => {
     clearedRef.current?.();
     setState((previous) => ({
@@ -320,6 +458,10 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
       loginPat,
       loginPassword,
       logout,
+      requestPasswordReset,
+      resetPassword,
+      acceptInvite,
+      changePassword,
       markRevoked,
       clearNotice,
     }),
@@ -333,6 +475,10 @@ export function AuthProvider({ bridge, onAuthCleared, children }: AuthProviderPr
       loginPat,
       loginPassword,
       logout,
+      requestPasswordReset,
+      resetPassword,
+      acceptInvite,
+      changePassword,
       markRevoked,
       clearNotice,
     ],

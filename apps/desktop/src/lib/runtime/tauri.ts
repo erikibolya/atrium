@@ -13,6 +13,9 @@ import type { WindowLabel } from "../../app/window";
 import { toAtriumApiError } from "../api/errors";
 import type {
   ApiResponse,
+  AuthInviteAcceptResult,
+  AuthPasswordForgotResult,
+  AuthPasswordResetResult,
   AuthStatusView,
   ConnectionTest,
   DeepLinkAction,
@@ -103,6 +106,32 @@ export function createTauriNativeBridge(deps: TauriDeps = defaultDeps()): Native
       return invoke<AuthStatusView>("auth_logout", {
         profileId: profileId ?? null,
         revoke,
+      });
+    },
+    async authRequestPasswordReset(profileId: string, email: string) {
+      return invoke<AuthPasswordForgotResult>("auth_password_forgot", {
+        profileId,
+        email,
+      });
+    },
+    async authResetPassword(profileId: string, token: string, newPassword: string) {
+      return invoke<AuthPasswordResetResult>("auth_password_reset", {
+        profileId,
+        token,
+        newPassword,
+      });
+    },
+    async authAcceptInvite(
+      profileId: string,
+      token: string,
+      displayName: string,
+      password: string,
+    ) {
+      return invoke<AuthInviteAcceptResult>("auth_invite_accept", {
+        profileId,
+        token,
+        displayName,
+        password,
       });
     },
     async apiRequest(profileId: string | undefined, request: ProxyRequest) {

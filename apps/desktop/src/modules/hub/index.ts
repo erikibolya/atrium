@@ -1,5 +1,12 @@
 export { HubModule } from "./HubModule";
 export type { HubModuleProps, HubView } from "./HubModule";
+export { ProjectSettingsDialog } from "./ProjectSettingsDialog";
+export type { ProjectSettingsDialogProps } from "./ProjectSettingsDialog";
+export { RunsPanel } from "./RunsPanel";
+export { AutonomyPanel } from "./AutonomyPanel";
+export { AuditsPanel } from "./AuditsPanel";
+export { TaskCreateDialog } from "./TaskCreateDialog";
+export { HubI18nProvider, useHubI18n } from "./i18n";
 export { hubRouteDescriptor } from "./route";
 export type { HubRouteDescriptor } from "./route";
 export {
@@ -13,12 +20,72 @@ export type { HubI18n, HubMessageKey, TranslateParams } from "./catalog";
 export {
   HubApiError,
   type AccountPreferencesView,
+  type AddMembershipInput,
+  type AgentListQuery,
+  type AgentRosterView,
+  type AgentStatus,
+  type ArtifactMetadataView,
+  type ArtifactPreviewDescriptorView,
+  type AuditFindingSeverity,
+  type AuditFindingView,
+  type AuditReportQuery,
+  type AuditReportView,
+  type AuditScopeView,
+  type AutonomyCadence,
+  type AutonomyDecisionView,
+  type AutonomyProposalView,
+  type AutonomyReportView,
+  type AutonomyScheduleState,
+  type AutonomyScheduleView,
+  type AutonomySessionView,
   type BoardCardView,
   type BoardChildView,
+  type BoostListQuery,
+  type BoostStatus,
+  type BoostView,
+  type BudgetLimitsView,
+  type CreateAgentInput,
+  type CreateAutonomyScheduleInput,
+  type CreateBoostInput,
+  type CreateRemediationTasksInput,
+  type CreateRemediationTasksResponse,
+  type CreateRoleInput,
+  type CreateTeamInput,
+  type KnowledgeHistoryEntryView,
+  type KnowledgeHistoryView,
+  type KnowledgeLifecycleAction,
+  type KnowledgeSearchQuery,
+  type KnowledgeVersionCompareView,
+  type MembershipView,
+  type ProjectMetricsQuery,
+  type ProjectScheduleView,
+  type PutProjectScheduleInput,
+  type RoleDraftAssistantInput,
+  type RoleDraftAssistantView,
+  type RoleListQuery,
+  type RolePermissionValue,
+  type RoleView,
+  type ScheduleWindowInput,
+  type ScheduleWindowView,
+  type TeamView,
+  type UpdateAgentInput,
+  type UpdateAutonomyScheduleInput,
+  type UpdateBudgetLimitsInput,
+  type UpdateKnowledgeInput,
+  type UpdateRoleInput,
+  type UpdateTeamInput,
+  type CreateRoleInput as RoleCreateInput,
+  type CreateTeamInput as TeamCreateInput,
   type BoardQueryParams,
   type BoardSnapshotView,
   type BoardTab,
   type BoardTabCounts,
+  type CommentPage,
+  type CommentTargetKind,
+  type CommentView,
+  type CreateCommentInput,
+  type CreateTaskInput,
+  type DeleteTaskResponse,
   type HubApi,
   type HubLocale,
   type HubTransport,
@@ -34,7 +101,11 @@ export {
   type TaskFeedbackView,
   type TaskView,
   type ThemeDocument,
+  type UpdateCommentInput,
   type UpdatePreferencesRequest,
+  type UpdateProjectInput,
+  type UpdateRetryGuidanceInput,
+  type UpdateTaskInput,
 } from "./types";
 export { derivePermissions, principalHasScope, projectRoleFor } from "./permissions";
 export type { HubPermissions } from "./permissions";

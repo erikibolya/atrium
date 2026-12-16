@@ -1,12 +1,12 @@
 import * as React from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Camera, FileText, FolderGit2, Loader2, PenTool, RefreshCw } from "lucide-react";
 import { Badge, Button, Panel, PanelBody, PanelHeader, cn } from "@atrium/ui";
 
-import type { AtriumApiClient, ProjectView } from "../../lib/api/client";
+import type { AtriumApiClient } from "../../lib/api/client";
 import { queryKeys } from "../../lib/events/reconcile";
 import { useI18n, type Locale } from "../../lib/i18n";
-import { HubModule, type HubApi, type HubModuleProps } from "../../modules/hub";
+import { HubModule, type HubApi, type HubModuleProps, type ProjectView } from "../../modules/hub";
 import type { WindowLabel } from "../window";
 import { ModuleErrorBoundary } from "./module-error-boundary";
 
@@ -37,13 +37,12 @@ export function RuntimeHub({
   connectionSlot,
 }: RuntimeHubProps) {
   const { t } = useI18n();
+  const queryClient = useQueryClient();
   const projects = useQuery({
     queryKey: queryKeys.projects,
-    queryFn: async (): Promise<ProjectView[]> => {
-      const result = await apiClient.listProjects();
-      return Array.isArray(result.data?.items) ? result.data.items : [];
-    },
+    queryFn: (): Promise<ProjectView[]> => hubApi.listProjects(),
   });
+  void apiClient;
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
@@ -97,6 +96,7 @@ export function RuntimeHub({
                     <li key={project.id}>
                       <button
                         type="button"
+                        aria-label={project.name}
                         aria-pressed={active}
                         onClick={() => onSelectProject(project.id)}
                         className={cn(
@@ -156,6 +156,9 @@ export function RuntimeHub({
                 key={`hub-module:${locale}:${selectedProjectId ?? "none"}:${initialTaskId ?? ""}`}
                 api={hubApi}
                 locale={locale}
+                queryClient={queryClient}
+                selectedProjectId={selectedProjectId}
+                onSelectProject={onSelectProject}
                 initialProjectId={selectedProjectId ?? undefined}
                 initialTaskId={initialTaskId ?? undefined}
                 onOpenModule={onOpenModule}

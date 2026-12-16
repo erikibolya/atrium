@@ -156,7 +156,10 @@ describe("Atrium Desktop auth flow (login / PAT / password / profiles)", () => {
     const fake = createFakeRuntime({
       initialAuth: "authenticated",
       apiHandler: (request) => {
-        if (request.path.startsWith("/api/v1/notifications")) {
+        if (request.path.startsWith("/api/v1/me/notifications/unread-count")) {
+          return { status: 200, body: JSON.stringify({ unread_count: 1 }) };
+        }
+        if (request.path.startsWith("/api/v1/me/notifications")) {
           return {
             status: 200,
             body: JSON.stringify({
@@ -169,12 +172,10 @@ describe("Atrium Desktop auth flow (login / PAT / password / profiles)", () => {
                   created_at: "2026-12-16T10:00:00.000Z",
                 },
               ],
-              unread_count: 1,
+              next_cursor: null,
+              has_more: false,
             }),
           };
-        }
-        if (request.path.startsWith("/api/v1/needs-attention")) {
-          return { status: 200, body: JSON.stringify({ items: [], total: 0 }) };
         }
         return { status: 404, body: JSON.stringify({ error: { code: "not_found", message: "Not found." } }) };
       },

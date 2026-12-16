@@ -360,12 +360,10 @@ export class RealtimeStreamClient<T> {
     }
     if (this.seenIds.has(event.id)) return;
     if (this.lastSeq !== null) {
+      // Server `seq` is a global sequence while streams filter by scope/project/account, so a gap
+      // between consecutive delivered events is normal. Apply every strictly newer event and keep
+      // the Last-Event-ID cursor monotonic; only true stream resets / 409 / 410 trigger recovery.
       if (event.seq <= this.lastSeq) return;
-      if (event.seq > this.lastSeq + 1) {
-        this.options.onReset?.(`seq_gap:${this.lastSeq + 1}:${event.seq}`);
-        this.beginRecovery("seq_gap");
-        return;
-      }
     }
     this.recordSeen(event.id);
     this.applyOrderedEvent(event);
@@ -377,6 +375,7 @@ export class RealtimeStreamClient<T> {
       this.beginRecovery("stream_reset");
       return;
     }
+    if (this.lastSeq !== null && event.seq <= this.lastSeq) return;
     this.lastSeq = event.seq;
     if (!isKnownEventType(event.type)) {
       this.options.onUnknownEvent?.(event);
@@ -418,7 +417,6 @@ export class RealtimeStreamClient<T> {
           return;
         }
         if (this.lastSeq !== null && event.seq <= this.lastSeq) continue;
-        if (this.lastSeq !== null && event.seq > this.lastSeq + 1) break;
         if (!this.recordSeen(event.id)) continue;
         this.applyOrderedEvent(event);
       }

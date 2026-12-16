@@ -1,0 +1,436 @@
+import { describe, expect, it } from "vitest";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient } from "@tanstack/react-query";
+import { HubModule } from "../src/modules/hub";
+import type {
+  AccountPreferencesView,
+  PreferencesCache,
+} from "../src/modules/hub/types";
+import { HubApiError } from "../src/modules/hub/types";
+import { RealtimeQueryBridge } from "../src/lib/events/reconcile";
+import type { EventEnvelope } from "../src/lib/events/types";
+import {
+  createFakeHubApi,
+  makeProject,
+  makeSession,
+  makeTask,
+  PROJECT_ID,
+  TASK_ID,
+} from "./p6_03_fakes";
+
+function memoryCache(initial?: AccountPreferencesView): PreferencesCache {
+  let stored: AccountPreferencesView | null = initial ? JSON.parse(JSON.stringify(initial)) : null;
+  return {
+    load: () => (stored ? JSON.parse(JSON.stringify(stored)) : null),
+    save: (value) => {
+      stored = JSON.parse(JSON.stringify(value)) as AccountPreferencesView;
+    },
+    clear: () => {
+      stored = null;
+    },
+  };
+}
+
+let eventSeq = 100;
+function makeEnvelope(
+  type: string,
+  overrides: Partial<EventEnvelope> = {},
+): EventEnvelope {
+  eventSeq += 1;
+  return {
+    id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d${String(eventSeq).padStart(4, "0")}`,
+    seq: eventSeq,
+    stream_id: `project:${PROJECT_ID}`,
+    type,
+    version: 1,
+    project_id: PROJECT_ID,
+    occurred_at: "2026-12-16T11:00:00.000Z",
+    actor: { kind: "user", id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e99" },
+    payload: {},
+    ...overrides,
+  };
+}
+
+describe("Hub board/task realtime React Query integration", () => {
+  it("refetches the board when the realtime bridge invalidates the project board query", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const api = createFakeHubApi();
+    const bridge = new RealtimeQueryBridge(queryClient);
+    render(
+      <HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />,
+    );
+    await screen.findByText("Add receipt PDF export");
+
+    const card = api.state.board.items.find((item) => item.id === TASK_ID)!;
+    card.title = "Add receipt PDF export v2";
+    bridge.apply(
+      makeEnvelope("task.updated", {
+        resource: { kind: "task", id: TASK_ID, revision: 9 },
+        payload: { title: "Add receipt PDF export v2" },
+      }),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("Add receipt PDF export v2")).toBeInTheDocument(),
+    );
+    expect(screen.queryByText("Add receipt PDF export")).not.toBeInTheDocument();
+  }, 20000);
+
+  it("updates task detail live from task cache patches and feedback invalidations", async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const api = createFakeHubApi();
+    const bridge = new RealtimeQueryBridge(queryClient);
+    render(
+      <HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />,
+    );
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
+    const detail = await screen.findByRole("region", { name: "Overview" });
+
+    bridge.apply(
+      makeEnvelope("task.updated", {
+        resource: { kind: "task", id: TASK_ID, revision: 10 },
+        payload: { title: "Live updated task title" },
+      }),
+    );
+    await waitFor(() =>
+      expect(within(detail).getByRole("heading", { name: "Live updated task title" })).toBeInTheDocument(),
+    );
+
+    bridge.apply(
+      makeEnvelope("task.status_changed", {
+        resource: { kind: "task", id: TASK_ID, revision: 11 },
+        payload: { from_status: "backlog", to_status: "blocked", reason: "Needs human help" },
+      }),
+    );
+    await waitFor(() =>
+      expect(document.querySelector("[data-task-status]")).toHaveAttribute(
+        "data-task-status",
+        "blocked",
+      ),
+    );
+    expect(within(detail).getByText(/Needs human help/)).toBeInTheDocument();
+
+    api.state.task = { ...api.state.task, retry_guidance: "Live retry guidance" };
+    bridge.apply(
+      makeEnvelope("task.feedback_updated", {
+        resource: { kind: "task", id: TASK_ID, revision: 12 },
+        payload: {},
+      }),
+    );
+    await waitFor(() =>
+      expect(within(detail).getByText("Live retry guidance")).toBeInTheDocument(),
+    );
+  }, 20000);
+});
+
+describe("Hub task authoring and editing", () => {
+  it("creates a task from the board dialog with all authored fields and refreshes the board", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi();
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+
+    await user.click(screen.getByRole("button", { name: "New task" }));
+    const dialog = await screen.findByRole("dialog", { name: "New task" });
+    await user.type(within(dialog).getByLabelText("Title"), "Ship audit report");
+    await user.type(within(dialog).getByLabelText("Description (optional)"), "Write the audit summary.");
+    await user.type(
+      within(dialog).getByLabelText("Acceptance criteria (optional)"),
+      "Report lists all findings.",
+    );
+    await user.selectOptions(within(dialog).getByLabelText("Kind"), "audit");
+    const priority = within(dialog).getByLabelText("Priority");
+    await user.clear(priority);
+    await user.type(priority, "7");
+    await user.type(within(dialog).getByLabelText("Role"), "reviewer");
+    await user.click(within(dialog).getByRole("button", { name: "Create task" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New task" })).not.toBeInTheDocument());
+    expect(await screen.findByText("Task created")).toBeInTheDocument();
+    const createCall = api.calls.find((call) => call.method === "createTask");
+    expect(createCall?.args[0]).toBe(PROJECT_ID);
+    expect(createCall?.args[1]).toMatchObject({
+      title: "Ship audit report",
+      description: "Write the audit summary.",
+      acceptance_criteria: "Report lists all findings.",
+      kind: "audit",
+      priority: 7,
+      role_key: "reviewer",
+    });
+    await waitFor(() =>
+      expect(screen.getByText("Ship audit report")).toBeInTheDocument(),
+    );
+    expect(api.calls.filter((call) => call.method === "getBoard").length).toBeGreaterThanOrEqual(2);
+  }, 20000);
+
+  it("edits task fields, retry guidance and deletes the task after confirmation", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({ revision: 4 }),
+        session: makeSession({
+          available_projects: [
+            {
+              id: PROJECT_ID,
+              name: "Checkout Revamp",
+              slug: "checkout-revamp",
+              status: "active",
+              role: "manager",
+            },
+          ],
+        }),
+      },
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
+    const detail = await screen.findByRole("region", { name: "Overview" });
+
+    await user.click(screen.getByRole("button", { name: "Edit task" }));
+    let dialog = await screen.findByRole("dialog", { name: "Edit task" });
+    const titleInput = within(dialog).getByLabelText("Title");
+    await user.clear(titleInput);
+    await user.type(titleInput, "Edited receipt task");
+    const descriptionInput = within(dialog).getByLabelText("Description");
+    await user.clear(descriptionInput);
+    await user.type(descriptionInput, "Updated description");
+    const acceptanceInput = within(dialog).getByLabelText("Acceptance criteria");
+    await user.clear(acceptanceInput);
+    await user.type(acceptanceInput, "Updated acceptance");
+    const priorityInput = within(dialog).getByLabelText("Priority");
+    await user.clear(priorityInput);
+    await user.type(priorityInput, "9");
+    const roleInput = within(dialog).getByLabelText("Role");
+    await user.clear(roleInput);
+    await user.type(roleInput, "reviewer");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit task" })).not.toBeInTheDocument());
+    expect(await screen.findByText("Task updated")).toBeInTheDocument();
+    const updateCall = api.calls.find((call) => call.method === "updateTask");
+    expect(updateCall?.args[1]).toMatchObject({
+      title: "Edited receipt task",
+      description: "Updated description",
+      acceptance_criteria: "Updated acceptance",
+      priority: 9,
+      role_key: "reviewer",
+      expected_revision: 4,
+    });
+    expect(within(detail).getByRole("heading", { name: "Edited receipt task" })).toBeInTheDocument();
+    expect(api.state.task.title).toBe("Edited receipt task");
+
+    await user.click(screen.getByRole("button", { name: "Edit retry guidance" }));
+    dialog = await screen.findByRole("dialog", { name: "Edit retry guidance" });
+    const guidance = within(dialog).getByLabelText("Retry guidance");
+    await user.clear(guidance);
+    await user.type(guidance, "Check the new regression test.");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Edit retry guidance" })).not.toBeInTheDocument(),
+    );
+    expect(await screen.findByText("Retry guidance updated")).toBeInTheDocument();
+    const retryCall = api.calls.find((call) => call.method === "updateRetryGuidance");
+    expect(retryCall?.args[1]).toMatchObject({
+      retry_guidance: "Check the new regression test.",
+      expected_revision: 5,
+    });
+    expect(within(detail).getByText("Check the new regression test.")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Delete task" }));
+    const confirm = await screen.findByText("Delete this task?");
+    const confirmDialog = confirm.closest('[role="dialog"]') as HTMLElement;
+    expect(
+      within(confirmDialog).getByText("The task is removed from the board and task detail."),
+    ).toBeInTheDocument();
+    await user.click(within(confirmDialog).getByRole("button", { name: "Delete task" }));
+
+    await waitFor(() => expect(api.calls.some((call) => call.method === "deleteTask")).toBe(true));
+    expect(api.calls.find((call) => call.method === "deleteTask")?.args[0]).toBe(TASK_ID);
+    expect(await screen.findByText("Task deleted")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText("No tasks in this tab.")).toBeInTheDocument());
+  }, 20000);
+});
+
+describe("Hub project creation, settings and lifecycle", () => {
+  it("creates a project with repository, branch, verify command and review policy", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi();
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("button", { name: "New project" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create project" });
+    await user.type(within(dialog).getByLabelText("Project name"), "Payments v2");
+    await user.type(within(dialog).getByLabelText("Repository URL (optional)"), "https://github.com/acme/payments");
+    const branch = within(dialog).getByLabelText("Default branch");
+    await user.clear(branch);
+    await user.type(branch, "main");
+    await user.type(within(dialog).getByLabelText("Verify command (optional)"), "npm test");
+    await user.selectOptions(within(dialog).getByLabelText("Review policy"), "full_autonomy");
+    await user.click(within(dialog).getByRole("button", { name: "Create project" }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Create project" })).not.toBeInTheDocument(),
+    );
+    expect(await screen.findByText("Project created")).toBeInTheDocument();
+    const createCall = api.calls.find((call) => call.method === "createProject");
+    expect(createCall?.args[0]).toMatchObject({
+      name: "Payments v2",
+      repository_url: "https://github.com/acme/payments",
+      default_branch: "main",
+      verify_command: "npm test",
+      review_policy: "full_autonomy",
+    });
+    expect(await screen.findByRole("option", { name: "Payments v2" })).toBeInTheDocument();
+  }, 20000);
+
+  it("edits project settings, archives, restores and deletes with shared cache updates", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi({
+      state: {
+        projects: [
+          makeProject({
+            repository_url: "https://github.com/acme/checkout",
+            verify_command: "npm run verify",
+            revision: 3,
+          }),
+        ],
+        session: makeSession({
+          available_projects: [
+            {
+              id: PROJECT_ID,
+              name: "Checkout Revamp",
+              slug: "checkout-revamp",
+              status: "active",
+              role: "manager",
+            },
+          ],
+        }),
+      },
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("button", { name: "Project settings" }));
+    let dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    expect(within(dialog).getByLabelText("Project name")).toHaveValue("Checkout Revamp");
+    expect(within(dialog).getByLabelText("Repository URL (optional)")).toHaveValue(
+      "https://github.com/acme/checkout",
+    );
+    expect(within(dialog).getByLabelText("Verify command (optional)")).toHaveValue("npm run verify");
+
+    const nameInput = within(dialog).getByLabelText("Project name");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Checkout Revamp 2");
+    const repoInput = within(dialog).getByLabelText("Repository URL (optional)");
+    await user.clear(repoInput);
+    await user.type(repoInput, "https://github.com/acme/checkout-v2");
+    const branchInput = within(dialog).getByLabelText("Default branch");
+    await user.clear(branchInput);
+    await user.type(branchInput, "main");
+    const verifyInput = within(dialog).getByLabelText("Verify command (optional)");
+    await user.clear(verifyInput);
+    await user.type(verifyInput, "npm run verify:ci");
+    await user.selectOptions(within(dialog).getByLabelText("Review policy"), "full_autonomy");
+    await user.click(within(dialog).getByRole("button", { name: "Save project" }));
+
+    await waitFor(() =>
+      expect(within(dialog).getByText("Project settings saved")).toBeInTheDocument(),
+    );
+    const updateCall = api.calls.find((call) => call.method === "updateProject");
+    expect(updateCall?.args[0]).toBe(PROJECT_ID);
+    expect(updateCall?.args[1]).toMatchObject({
+      name: "Checkout Revamp 2",
+      repository_url: "https://github.com/acme/checkout-v2",
+      default_branch: "main",
+      verify_command: "npm run verify:ci",
+      review_policy: "full_autonomy",
+      expected_revision: 3,
+    });
+    await waitFor(() => expect(api.state.projects[0]!.name).toBe("Checkout Revamp 2"));
+    expect(
+      await screen.findByRole("option", { name: "Checkout Revamp 2", hidden: true }),
+    ).toBeInTheDocument();
+
+    // Archive from settings dialog with confirmation.
+    await user.click(within(dialog).getByRole("button", { name: "Archive project" }));
+    const archiveTitle = await screen.findByText("Archive this project?");
+    const archiveConfirm = archiveTitle.closest('[role="dialog"]') as HTMLElement;
+    await user.click(within(archiveConfirm).getByRole("button", { name: "Archive project" }));
+    await waitFor(() =>
+      expect(within(dialog).getByText("Project archived")).toBeInTheDocument(),
+    );
+    expect(api.state.projects[0]!.status).toBe("archived");
+    expect(within(dialog).getByRole("button", { name: "Restore project" })).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Restore project" }));
+    await waitFor(() =>
+      expect(within(dialog).getByText("Project restored")).toBeInTheDocument(),
+    );
+    expect(api.state.projects[0]!.status).toBe("active");
+    expect(api.calls.some((call) => call.method === "restoreProject")).toBe(true);
+
+    await user.click(within(dialog).getByRole("button", { name: "Delete project" }));
+    const deleteTitle = await screen.findByText("Delete this project?");
+    const deleteConfirm = deleteTitle.closest('[role="dialog"]') as HTMLElement;
+    await user.click(within(deleteConfirm).getByRole("button", { name: "Delete project" }));
+    await waitFor(() => expect(api.calls.some((call) => call.method === "deleteProject")).toBe(true));
+    expect(api.state.projects).toHaveLength(0);
+    expect(await screen.findByText("Project deleted")).toBeInTheDocument();
+  }, 20000);
+
+  it("tolerates unavailable restore/delete endpoints gracefully", async () => {
+    const user = userEvent.setup();
+    const archived = makeProject({
+      status: "archived",
+      archived_at: "2026-12-01T10:00:00.000Z",
+      revision: 5,
+    });
+    const api = createFakeHubApi({
+      state: {
+        projects: [archived],
+        session: makeSession({
+          available_projects: [
+            {
+              id: PROJECT_ID,
+              name: archived.name,
+              slug: archived.slug,
+              status: "archived",
+              role: "manager",
+            },
+          ],
+        }),
+      },
+    });
+    api.restoreProject = async () => {
+      throw new HubApiError(404, { code: "not_found", message: "Not found." });
+    };
+    api.deleteProject = async () => {
+      throw new HubApiError(405, { code: "method_not_allowed", message: "Method not allowed." });
+    };
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("button", { name: "Project settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    await user.click(within(dialog).getByRole("button", { name: "Restore project" }));
+    await waitFor(() =>
+      expect(
+        within(dialog).getByText("This action is not available on this server version."),
+      ).toBeInTheDocument(),
+    );
+    expect(api.state.projects[0]!.status).toBe("archived");
+
+    await user.click(within(dialog).getByRole("button", { name: "Delete project" }));
+    const deleteTitle = await screen.findByText("Delete this project?");
+    const deleteConfirm = deleteTitle.closest('[role="dialog"]') as HTMLElement;
+    await user.click(within(deleteConfirm).getByRole("button", { name: "Delete project" }));
+    await waitFor(() =>
+      expect(
+        within(dialog).getByText("This action is not available on this server version."),
+      ).toBeInTheDocument(),
+    );
+    expect(api.state.projects).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "Project settings" })).toBeInTheDocument();
+  }, 20000);
+});

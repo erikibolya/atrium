@@ -38,6 +38,8 @@ export interface FakeRuntimeOptions {
   apiHandler?: (request: ProxyRequest, profileId: string | undefined) => ApiResponse | Promise<ApiResponse>;
   permission?: "granted" | "denied" | "prompt" | "unavailable";
   now?: () => Date;
+  credentialKind?: "pat" | "session";
+  inviteAccountEmail?: string;
 }
 
 export interface FakeRuntime {
@@ -64,6 +66,18 @@ export interface FakeRuntime {
     settingsUpdates: SettingsPatch[];
     logins: { kind: "pat" | "password"; profileId: string; tokenLength?: number }[];
     logouts: { profileId: string | undefined; revoke: boolean }[];
+    passwordResetRequests: { profileId: string; email: string }[];
+    passwordResetCompletions: {
+      profileId: string;
+      tokenLength: number;
+      passwordLength: number;
+    }[];
+    inviteAccepts: {
+      profileId: string;
+      tokenLength: number;
+      displayName: string;
+      passwordLength: number;
+    }[];
   };
   /** Emits a Tauri-style event to subscribed listeners. */
   emit(event: string, payload: unknown): void;
@@ -163,6 +177,9 @@ export function createFakeRuntime(options: FakeRuntimeOptions = {}): FakeRuntime
     settingsUpdates: [],
     logins: [],
     logouts: [],
+    passwordResetRequests: [],
+    passwordResetCompletions: [],
+    inviteAccepts: [],
   };
 
   const emit = (event: string, payload: unknown) => {
@@ -315,7 +332,7 @@ export function createFakeRuntime(options: FakeRuntimeOptions = {}): FakeRuntime
         };
       }
       if (state.credentials.has(profile.id)) {
-        return authenticatedView(profile, "pat");
+        return authenticatedView(profile, options.credentialKind ?? "pat");
       }
       return signedOutView(profile);
     },
@@ -377,6 +394,89 @@ export function createFakeRuntime(options: FakeRuntimeOptions = {}): FakeRuntime
       const profile = state.profiles.find((item) => item.id === id);
       emit("atrium://auth-changed", { profile_id: id, status: "signed_out" });
       return signedOutView(profile);
+    },
+    async authRequestPasswordReset(profileId: string, email: string) {
+      calls.passwordResetRequests.push({ profileId, email });
+      const profile = state.profiles.find((item) => item.id === profileId);
+      if (!profile) {
+        throw { code: "profile_not_found", message: "Profile not found.", status: null, retryable: false };
+      }
+      if (!email.includes("@")) {
+        throw { code: "invalid_email", message: "Enter a valid email address.", status: null, retryable: false };
+      }
+      if (email.includes("ratelimit")) {
+        throw {
+          code: "rate_limited",
+          message: "Too many requests.",
+          status: 429,
+          retryable: true,
+          request_id: "req-forgot",
+        };
+      }
+      return { accepted: true };
+    },
+    async authResetPassword(profileId: string, token: string, newPassword: string) {
+      calls.passwordResetCompletions.push({
+        profileId,
+        tokenLength: token.length,
+        passwordLength: newPassword.length,
+      });
+      const profile = state.profiles.find((item) => item.id === profileId);
+      if (!profile) {
+        throw { code: "profile_not_found", message: "Profile not found.", status: null, retryable: false };
+      }
+      if (!token || token.includes("invalid") || newPassword.length < 12) {
+        throw {
+          code: "validation_failed",
+          message: "Request validation failed.",
+          status: 422,
+          retryable: false,
+          request_id: "req-reset",
+        };
+      }
+      return { ok: true };
+    },
+    async authAcceptInvite(
+      profileId: string,
+      token: string,
+      displayName: string,
+      password: string,
+    ) {
+      calls.inviteAccepts.push({
+        profileId,
+        tokenLength: token.length,
+        displayName,
+        passwordLength: password.length,
+      });
+      const profile = state.profiles.find((item) => item.id === profileId);
+      if (!profile) {
+        throw { code: "profile_not_found", message: "Profile not found.", status: null, retryable: false };
+      }
+      if (!token || token.includes("invalid")) {
+        throw {
+          code: "validation_failed",
+          message: "Request validation failed.",
+          status: 422,
+          retryable: false,
+          request_id: "req-invite",
+        };
+      }
+      if (displayName.includes("existing")) {
+        throw {
+          code: "conflict",
+          message: "An account with this email already exists.",
+          status: 409,
+          retryable: false,
+        };
+      }
+      const email = options.inviteAccountEmail ?? "invited@example.test";
+      return {
+        account: {
+          id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03",
+          email,
+          display_name: displayName,
+        },
+      };
     },
     async apiRequest(profileId: string | undefined, request: ProxyRequest) {
       calls.api.push(request);

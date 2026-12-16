@@ -69,6 +69,32 @@ describe("RealtimeQueryBridge cache reconciliation", () => {
     ).toBe(true);
   });
 
+  it("maps task status transition fields and invalidates task feedback", () => {
+    const { queryClient, bridge } = setup();
+    queryClient.setQueryData(queryKeys.task(TASK_ID), {
+      id: TASK_ID,
+      title: "Fix overlap",
+      status: "backlog",
+      revision: 6,
+    });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    bridge.apply(
+      envelope({
+        seq: 12,
+        type: "task.status_changed",
+        resource: { kind: "task", id: TASK_ID, revision: 7 },
+        payload: { from_status: "backlog", to_status: "blocked", reason: "Needs help" },
+      }),
+    );
+    expect(queryClient.getQueryData(queryKeys.task(TASK_ID))).toMatchObject({
+      status: "blocked",
+      needs_attention_reason: "Needs help",
+      revision: 7,
+    });
+    const keys = invalidateSpy.mock.calls.map(([arg]) => JSON.stringify(arg?.queryKey));
+    expect(keys).toContain(JSON.stringify(queryKeys.taskFeedback(TASK_ID)));
+  });
+
   it("is idempotent by event id and ignores stale resource revisions", () => {
     const { queryClient, bridge } = setup();
     queryClient.setQueryData(queryKeys.task(TASK_ID), {

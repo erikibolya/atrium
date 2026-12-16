@@ -1,5 +1,13 @@
 import * as React from "react";
-import { ChevronDown, ChevronRight, RefreshCw, Search, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Plus,
+  RefreshCw,
+  Search,
+  X,
+} from "lucide-react";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Badge,
   Button,
@@ -9,8 +17,10 @@ import {
   TabsTrigger,
   cn,
 } from "@atrium/ui";
+import { queryKeys } from "../../lib/events/reconcile";
 import { useHubI18n } from "./i18n";
 import { localizedError, isNetworkError } from "./errors";
+import { TaskCreateDialog } from "./TaskCreateDialog";
 import type {
   BoardCardView,
   BoardChildView,
@@ -18,8 +28,8 @@ import type {
   BoardSnapshotView,
   BoardTab,
   HubApi,
-  TaskStatus,
   TaskKind,
+  TaskStatus,
 } from "./types";
 import type { HubPermissions } from "./permissions";
 
@@ -61,19 +71,21 @@ function parsePriorityInput(raw: string): number | undefined {
 export function BoardView({ api, projectId, permissions, onSelectTask }: BoardViewProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
+  const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = React.useState<BoardTab>("queued");
   const [search, setSearch] = React.useState("");
   const [priorityInput, setPriorityInput] = React.useState("");
   const [expandedIds, setExpandedIds] = React.useState<string[]>([]);
   const [expansionTouched, setExpansionTouched] = React.useState(false);
-  const [refetchKey, setRefetchKey] = React.useState(0);
-  const [snapshot, setSnapshot] = React.useState<BoardSnapshotView | null>(null);
-  const [items, setItems] = React.useState<BoardCardView[]>([]);
-  const [loading, setLoading] = React.useState(true);
   const [loadingMore, setLoadingMore] = React.useState(false);
-  const [error, setError] = React.useState<unknown>(null);
-  const requestIdRef = React.useRef(0);
+  const [extraItems, setExtraItems] = React.useState<BoardCardView[]>([]);
+  const [extraNextCursor, setExtraNextCursor] = React.useState<string | undefined>(undefined);
+  const [extraHasMore, setExtraHasMore] = React.useState<boolean | null>(null);
+  const [pageError, setPageError] = React.useState<unknown>(null);
   const searchInputRef = React.useRef<HTMLInputElement>(null);
+
+  const [createOpen, setCreateOpen] = React.useState(false);
+  const [createdNotice, setCreatedNotice] = React.useState(false);
 
   const trimmedSearch = search.trim();
   const priority = parsePriorityInput(priorityInput);
@@ -110,33 +122,45 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
     [activeTab, trimmedSearch, priority, expansionTouched, expandedIds.join("|")],
   );
 
-  React.useEffect(() => {
-    const requestId = requestIdRef.current + 1;
-    requestIdRef.current = requestId;
-    setLoading(true);
-    setError(null);
-    api
-      .getBoard(projectId, query)
-      .then((result) => {
-        if (requestIdRef.current !== requestId) return;
-        setSnapshot(result);
-        setItems(result.items);
-        setLoading(false);
-      })
-      .catch((caught: unknown) => {
-        if (requestIdRef.current !== requestId) return;
-        setError(caught);
-        setLoading(false);
-      });
-  }, [api, projectId, query, refetchKey]);
+  const queryKey = React.useMemo(
+    () => [...queryKeys.board(projectId), query] as const,
+    [projectId, query],
+  );
+  const querySignature = React.useMemo(() => JSON.stringify(queryKey), [queryKey]);
+
+  const boardQuery = useQuery({
+    queryKey,
+    queryFn: () => api.getBoard(projectId, query),
+    placeholderData: keepPreviousData,
+  });
+  const snapshot: BoardSnapshotView | null = boardQuery.data ?? null;
 
   React.useEffect(() => {
-    // Reset expansion when switching project.
+    // Reset pagination extras and expansion when switching project.
     setExpandedIds([]);
     setExpansionTouched(false);
-    setSnapshot(null);
-    setItems([]);
+    setExtraItems([]);
+    setExtraNextCursor(undefined);
+    setExtraHasMore(null);
+    setPageError(null);
+    setCreatedNotice(false);
   }, [projectId]);
+
+  React.useEffect(() => {
+    setExtraItems([]);
+    setExtraNextCursor(undefined);
+    setExtraHasMore(null);
+    setPageError(null);
+  }, [querySignature]);
+
+  const lastUpdatedAtRef = React.useRef(boardQuery.dataUpdatedAt);
+  React.useEffect(() => {
+    if (lastUpdatedAtRef.current === boardQuery.dataUpdatedAt) return;
+    lastUpdatedAtRef.current = boardQuery.dataUpdatedAt;
+    setExtraItems([]);
+    setExtraNextCursor(undefined);
+    setExtraHasMore(null);
+  }, [boardQuery.dataUpdatedAt]);
 
   const handleToggleGoal = (cardId: string, currentlyExpanded: boolean) => {
     setExpansionTouched(true);
@@ -144,28 +168,45 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
       if (currentlyExpanded) return previous.filter((id) => id !== cardId);
       return previous.includes(cardId) ? previous : [...previous, cardId];
     });
-    setRefetchKey((key) => key + 1);
   };
 
+  const nextCursor = extraHasMore === null ? snapshot?.next_cursor : extraNextCursor;
+  const hasMore = extraHasMore === null ? Boolean(snapshot?.has_more) : extraHasMore;
+
   const handleLoadMore = async () => {
-    if (!snapshot?.next_cursor || loadingMore) return;
+    if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
     try {
       const result = await api.getBoard(projectId, {
         ...query,
-        cursor: snapshot.next_cursor,
+        cursor: nextCursor,
       });
-      setSnapshot(result);
-      setItems((previous) => {
+      setExtraItems((previous) => {
         const seen = new Set(previous.map((item) => item.id));
         return [...previous, ...result.items.filter((item) => !seen.has(item.id))];
       });
+      setExtraNextCursor(result.next_cursor);
+      setExtraHasMore(result.has_more);
+      setPageError(null);
     } catch (caught) {
-      setError(caught);
+      setPageError(caught);
     } finally {
       setLoadingMore(false);
     }
   };
+
+  const handleTaskCreated = () => {
+    setCreatedNotice(true);
+    void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
+  };
+
+  const items = React.useMemo(() => {
+    const base = snapshot?.items ?? [];
+    if (extraItems.length === 0) return base;
+    const seen = new Set(base.map((item) => item.id));
+    return [...base, ...extraItems.filter((item) => !seen.has(item.id))];
+  }, [snapshot?.items, extraItems]);
 
   const counts = snapshot?.counts ?? {
     queued: 0,
@@ -177,6 +218,9 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
   };
   const tabItems = items.filter((item) => item.tab === activeTab);
   const hasActiveFilter = Boolean(trimmedSearch) || priority !== undefined;
+  const loading = boardQuery.isPending || (boardQuery.isFetching && !snapshot);
+  const error = boardQuery.error ?? pageError;
+  const canCreate = permissions.canWriteTask && !permissions.readOnlyProject;
 
   return (
     <section
@@ -240,10 +284,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
             ) : null}
           </div>
           <div className="flex items-center gap-1">
-            <label
-              htmlFor="hub-board-priority"
-              className="text-xs text-secondary"
-            >
+            <label htmlFor="hub-board-priority" className="text-xs text-secondary">
               {t("board.priority.label")}
             </label>
             <Input
@@ -269,6 +310,19 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
               {t("common.clear")}
             </Button>
           ) : null}
+          {canCreate ? (
+            <Button
+              variant="primary"
+              size="xs"
+              onClick={() => {
+                setCreateOpen(true);
+              }}
+              className="motion-reduce:transition-none"
+            >
+              <Plus className="size-3.5" aria-hidden="true" />
+              {t("board.newTask")}
+            </Button>
+          ) : null}
           <div className="ml-auto flex items-center gap-2 text-xs text-muted">
             <span className="hidden lg:inline">{t("board.keyboardHint")}</span>
             {snapshot ? (
@@ -278,6 +332,15 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
             ) : null}
           </div>
         </div>
+        {createdNotice ? (
+          <p
+            role="status"
+            data-board-notice="task-created"
+            className="rounded-sm border border-success-border bg-success-bg px-2 py-1 text-xs text-success"
+          >
+            {t("task.createDone")}
+          </p>
+        ) : null}
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto p-2">
@@ -301,7 +364,10 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
             <Button
               variant="secondary"
               size="xs"
-              onClick={() => setRefetchKey((key) => key + 1)}
+              onClick={() => {
+                setPageError(null);
+                void boardQuery.refetch();
+              }}
               className="motion-reduce:transition-none"
             >
               <RefreshCw className="size-3" aria-hidden="true" />
@@ -333,7 +399,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
                   })}
                 </span>
               )}
-              {loading ? <span role="status">{t("common.loading")}</span> : null}
+              {boardQuery.isFetching ? <span role="status">{t("common.loading")}</span> : null}
             </div>
             <ul
               role="list"
@@ -351,7 +417,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
                 />
               ))}
             </ul>
-            {snapshot.has_more && snapshot.next_cursor ? (
+            {hasMore && nextCursor ? (
               <div>
                 <Button
                   variant="secondary"
@@ -367,6 +433,14 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
           </div>
         ) : null}
       </div>
+
+      <TaskCreateDialog
+        api={api}
+        projectId={projectId}
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        onCreated={handleTaskCreated}
+      />
     </section>
   );
 }
@@ -408,9 +482,7 @@ function BoardCard({ item, readOnlyProject, onSelect, onToggleGoal }: BoardCardP
             ) : null}
           </span>
           <span className="mt-1 flex flex-wrap items-center gap-1">
-            <Badge variant={statusTone[item.status]}>
-              {t(`status.${item.status}`)}
-            </Badge>
+            <Badge variant={statusTone[item.status]}>{t(`status.${item.status}`)}</Badge>
             <Badge variant="outline">{t(`kind.${item.kind}`)}</Badge>
             <Badge variant={item.priority >= 5 ? "warning" : "neutral"}>
               {t("board.priorityValue", { priority: item.priority })}

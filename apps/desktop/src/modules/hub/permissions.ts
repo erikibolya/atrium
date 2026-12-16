@@ -10,6 +10,11 @@ export interface HubPermissions {
   readOnlyProject: boolean;
   canCreateProject: boolean;
   canArchiveProject: boolean;
+  canManageProject: boolean;
+  /** Manager-level mutating project settings (teams, roles, agents, budgets, schedule, members). */
+  canManageSettings: boolean;
+  /** Manager-level autonomy schedule/session/proposal actions. */
+  canManageAutonomy: boolean;
   canQueueTask: boolean;
   canWriteTask: boolean;
   canReviewHuman: boolean;
@@ -23,6 +28,9 @@ const NO_PERMISSIONS: HubPermissions = {
   readOnlyProject: true,
   canCreateProject: false,
   canArchiveProject: false,
+  canManageProject: false,
+  canManageSettings: false,
+  canManageAutonomy: false,
   canQueueTask: false,
   canWriteTask: false,
   canReviewHuman: false,
@@ -73,6 +81,18 @@ export function derivePermissions(
     readOnlyProject: archived,
     canCreateProject:
       !readOnlyToken &&
+      (session.principal.kind === "session" || principalHasScope(session, "project:write")),
+    canManageProject:
+      !readOnlyToken &&
+      isManager &&
+      (session.principal.kind === "session" || principalHasScope(session, "project:write")),
+    canManageSettings:
+      mutatingAllowed &&
+      isManager &&
+      (session.principal.kind === "session" || principalHasScope(session, "project:write")),
+    canManageAutonomy:
+      mutatingAllowed &&
+      isManager &&
       (session.principal.kind === "session" || principalHasScope(session, "project:write")),
     canArchiveProject:
       mutatingAllowed &&

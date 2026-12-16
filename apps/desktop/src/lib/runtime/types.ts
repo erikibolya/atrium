@@ -167,6 +167,28 @@ export interface ConnectionTest {
   server_url: string;
 }
 
+/** Enumeration-safe response for `POST /api/v1/auth/password/forgot`. */
+export interface AuthPasswordForgotResult {
+  accepted: boolean;
+}
+
+/** Response for `POST /api/v1/auth/password/reset`. */
+export interface AuthPasswordResetResult {
+  ok: boolean;
+}
+
+/** Minimal account returned by `POST /api/v1/auth/invite/accept`. */
+export interface AuthInviteAccount {
+  id: string;
+  email: string;
+  display_name: string;
+}
+
+/** Response for `POST /api/v1/auth/invite/accept`. */
+export interface AuthInviteAcceptResult {
+  account: AuthInviteAccount;
+}
+
 export interface NativeThemeRequest {
   appearance: ThemeAppearance;
   background: string;
@@ -203,6 +225,18 @@ export interface NativeBridge {
   authLoginPat(profileId: string, token: string): Promise<AuthStatusView>;
   authLoginPassword(profileId: string, email: string, password: string): Promise<AuthStatusView>;
   authLogout(profileId: string | undefined, revoke: boolean): Promise<AuthStatusView>;
+  authRequestPasswordReset(profileId: string, email: string): Promise<AuthPasswordForgotResult>;
+  authResetPassword(
+    profileId: string,
+    token: string,
+    newPassword: string,
+  ): Promise<AuthPasswordResetResult>;
+  authAcceptInvite(
+    profileId: string,
+    token: string,
+    displayName: string,
+    password: string,
+  ): Promise<AuthInviteAcceptResult>;
   apiRequest(profileId: string | undefined, request: ProxyRequest): Promise<ApiResponse>;
   eventsOpen(request: SseOpenRequest, onMessage: (message: SseStreamMessage) => void): Promise<() => void>;
   eventsCloseAll(): Promise<number>;

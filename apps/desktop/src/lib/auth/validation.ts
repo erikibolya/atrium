@@ -81,6 +81,143 @@ export function validatePatInput(raw: string): ValidationResult<string> {
   return { ok: true, value: trimmed };
 }
 
+const MAX_EMAIL_LEN = 254;
+const MAX_RECOVERY_TOKEN_LEN = 512;
+const MAX_PASSWORD_LEN = 1024;
+/** Default server password policy minimum (Rust/server remains authoritative). */
+export const MIN_PASSWORD_CHARS = 12;
+
+/** Validates an email for recovery/invite forms without echoing the value in errors. */
+export function validateRecoveryEmail(raw: string): ValidationResult<string> {
+  const email = raw.trim();
+  if (
+    email.length === 0 ||
+    Array.from(email).length > MAX_EMAIL_LEN ||
+    /[\s\u0000-\u001f\u007f]/.test(email)
+  ) {
+    return {
+      ok: false,
+      code: "invalid_email",
+      message: "Enter a valid email address.",
+    };
+  }
+  const parts = email.split("@");
+  const local = parts[0] ?? "";
+  const domain = parts[1] ?? "";
+  if (
+    parts.length !== 2 ||
+    local.length === 0 ||
+    domain.length === 0 ||
+    !domain.includes(".") ||
+    domain.startsWith(".") ||
+    domain.endsWith(".")
+  ) {
+    return {
+      ok: false,
+      code: "invalid_email",
+      message: "Enter a valid email address.",
+    };
+  }
+  return { ok: true, value: email };
+}
+
+/** Validates a one-time reset/invite token shape (no whitespace/control characters). */
+export function validateRecoveryToken(raw: string): ValidationResult<string> {
+  const token = raw.trim();
+  if (
+    token.length === 0 ||
+    token.length > MAX_RECOVERY_TOKEN_LEN ||
+    /[\s\u0000-\u001f\u007f]/.test(token)
+  ) {
+    return {
+      ok: false,
+      code: "invalid_token_input",
+      message: "The token is invalid or no longer usable.",
+    };
+  }
+  return { ok: true, value: token };
+}
+
+/** Validates a chosen new password for UX; the server enforces its full policy. */
+export function validateNewPassword(raw: string): ValidationResult<string> {
+  const length = Array.from(raw).length;
+  if (length === 0 || length > MAX_PASSWORD_LEN || raw.includes("\u0000")) {
+    return {
+      ok: false,
+      code: "invalid_password",
+      message: "Enter a valid new password.",
+    };
+  }
+  if (length < MIN_PASSWORD_CHARS) {
+    return {
+      ok: false,
+      code: "password_too_short",
+      message: `Password must be at least ${MIN_PASSWORD_CHARS} characters.`,
+    };
+  }
+  return { ok: true, value: raw };
+}
+
+export type RecoveryMode = "login" | "reset" | "invite";
+
+export interface RecoveryLinkRequest {
+  mode: RecoveryMode;
+  token: string;
+}
+
+function sanitizeRecoveryToken(raw: string | null): string {
+  if (!raw) return "";
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return "";
+  }
+  const result = validateRecoveryToken(decoded);
+  return result.ok ? (result.value ?? "") : "";
+}
+
+/**
+ * Extracts a reset/invite token from an in-app location path, hash or explicit query parameter
+ * (`reset_token` / `invite_token`). Invalid/oversized tokens are ignored, never echoed.
+ */
+export function parseRecoveryLink(
+  location:
+    | { pathname?: string; search?: string; hash?: string }
+    | null
+    | undefined,
+): RecoveryLinkRequest {
+  if (!location) return { mode: "login", token: "" };
+  const pathname = location.pathname ?? "";
+  const hash = (location.hash ?? "").replace(/^#/, "");
+  let mode: RecoveryMode = "login";
+  let token = "";
+  const pathMatch = /^\/(reset|invite)\/([^/]+)\/?$/.exec(pathname);
+  if (pathMatch) {
+    mode = pathMatch[1] === "reset" ? "reset" : "invite";
+    token = sanitizeRecoveryToken(pathMatch[2] ?? "");
+  } else {
+    const hashMatch = /^\/(reset|invite)\/([^/]+)\/?$/.exec(hash);
+    if (hashMatch) {
+      mode = hashMatch[1] === "reset" ? "reset" : "invite";
+      token = sanitizeRecoveryToken(hashMatch[2] ?? "");
+    }
+  }
+  if (location.search) {
+    const params = new URLSearchParams(location.search);
+    const resetToken = sanitizeRecoveryToken(params.get("reset_token"));
+    const inviteToken = sanitizeRecoveryToken(params.get("invite_token"));
+    if (resetToken) {
+      mode = "reset";
+      token = resetToken;
+    } else if (inviteToken) {
+      mode = "invite";
+      token = inviteToken;
+    }
+  }
+  return { mode, token };
+}
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isUuid(value: unknown): value is string {

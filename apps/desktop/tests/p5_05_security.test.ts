@@ -84,12 +84,21 @@ describe("P5-05 desktop capture security gates (static)", () => {
     for (const file of files) {
       const source = readFileSync(file, "utf8");
       const relative = path.relative(tauriRoot, file);
+      const normalizedRelative = relative.split(path.sep).join("/");
+      // The real Windows GDI/RegisterHotKey backend necessarily calls Win32 APIs through
+      // `unsafe`; confine that exception to capture/windows.rs (all other capture Rust files
+      // remain unsafe-free and no capture module may spawn shell/processes).
+      const allowWin32Unsafe = normalizedRelative.endsWith("src/capture/windows.rs");
       for (const [label, pattern] of [
         ["std::process::Command", /std::process::Command/],
         ["Command::new", /Command::new\s*\(/],
         ["shell executable", /cmd\.exe|\/bin\/sh|powershell/i],
-        ["unsafe block", /\bunsafe\s*\{/],
-        ["unsafe fn", /\bunsafe\s+fn\b/],
+        ...(allowWin32Unsafe
+          ? []
+          : ([
+              ["unsafe block", /\bunsafe\s*\{/],
+              ["unsafe fn", /\bunsafe\s+fn\b/],
+            ] as const)),
         ["localStorage", /localStorage/],
       ] as const) {
         if (pattern.test(source)) violations.push(`${relative}: ${label}`);

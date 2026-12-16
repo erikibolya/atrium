@@ -1,0 +1,1016 @@
+import * as React from "react";
+import { Plus, RefreshCw, Trash2 } from "lucide-react";
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Input,
+  Select,
+  Textarea,
+} from "@atrium/ui";
+import type { HubMessageKey } from "../catalog";
+import { localizedError } from "../errors";
+import { useHubI18n } from "../i18n";
+import type {
+  AgentRosterView,
+  AgentStatus,
+  HubApi,
+  RolePermissionValue,
+  RoleView,
+  TeamView,
+} from "../types";
+
+const ROLE_KEY_RE = /^[a-z][a-z0-9_]{0,63}$/;
+const PERMISSION_KEYS = ["edit", "shell", "subagent"] as const;
+const MAX_ACTIVE_AGENTS = 500;
+
+export interface RolesAgentsTabProps {
+  api: HubApi;
+  projectId: string;
+  canManage: boolean;
+}
+
+interface RoleFormState {
+  key: string;
+  name: string;
+  teamId: string;
+  description: string;
+  agentName: string;
+  model: string;
+  prompt: string;
+  permissions: Record<(typeof PERMISSION_KEYS)[number], "" | RolePermissionValue>;
+}
+
+const EMPTY_ROLE_FORM: RoleFormState = {
+  key: "",
+  name: "",
+  teamId: "",
+  description: "",
+  agentName: "",
+  model: "",
+  prompt: "",
+  permissions: { edit: "", shell: "", subagent: "" },
+};
+
+interface AgentFormState {
+  name: string;
+  roleKey: string;
+  teamId: string;
+  deskIndex: string;
+  model: string;
+  avatar: string;
+  status: AgentStatus;
+}
+
+const EMPTY_AGENT_FORM: AgentFormState = {
+  name: "",
+  roleKey: "",
+  teamId: "",
+  deskIndex: "",
+  model: "",
+  avatar: "",
+  status: "active",
+};
+
+function rolePermissionsFrom(role: RoleView): RoleFormState["permissions"] {
+  return {
+    edit: asPermission(role.permissions?.edit),
+    shell: asPermission(role.permissions?.shell),
+    subagent: asPermission(role.permissions?.subagent),
+  };
+}
+
+function asPermission(value: unknown): "" | RolePermissionValue {
+  return value === "allow" || value === "ask" || value === "deny" ? value : "";
+}
+
+function buildPermissions(
+  permissions: RoleFormState["permissions"],
+): Record<string, RolePermissionValue> {
+  const result: Record<string, RolePermissionValue> = {};
+  for (const key of PERMISSION_KEYS) {
+    if (permissions[key]) result[key] = permissions[key] as RolePermissionValue;
+  }
+  return result;
+}
+
+export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProps) {
+  const i18n = useHubI18n();
+  const { t } = i18n;
+  const [teams, setTeams] = React.useState<TeamView[]>([]);
+  const [roles, setRoles] = React.useState<RoleView[]>([]);
+  const [agents, setAgents] = React.useState<AgentRosterView[]>([]);
+  const [rolesLoading, setRolesLoading] = React.useState(true);
+  const [agentsLoading, setAgentsLoading] = React.useState(true);
+  const [rolesError, setRolesError] = React.useState<unknown>(null);
+  const [agentsError, setAgentsError] = React.useState<unknown>(null);
+  const [reloadKey, setReloadKey] = React.useState(0);
+  const [pending, setPending] = React.useState<string | null>(null);
+  const [actionError, setActionError] = React.useState<unknown>(null);
+  const [notice, setNotice] = React.useState<HubMessageKey | null>(null);
+
+  const [roleScope, setRoleScope] = React.useState("");
+  const [roleTeamFilter, setRoleTeamFilter] = React.useState("");
+  const [roleKeyFilter, setRoleKeyFilter] = React.useState("");
+  const [agentTeamFilter, setAgentTeamFilter] = React.useState("");
+  const [agentRoleFilter, setAgentRoleFilter] = React.useState("");
+  const [agentStatusFilter, setAgentStatusFilter] = React.useState("");
+
+  const [roleFormOpen, setRoleFormOpen] = React.useState(false);
+  const [editingRole, setEditingRole] = React.useState<RoleView | null>(null);
+  const [roleForm, setRoleForm] = React.useState<RoleFormState>(EMPTY_ROLE_FORM);
+  const [roleFormError, setRoleFormError] = React.useState<string | null>(null);
+
+  const [agentFormOpen, setAgentFormOpen] = React.useState(false);
+  const [editingAgent, setEditingAgent] = React.useState<AgentRosterView | null>(null);
+  const [agentForm, setAgentForm] = React.useState<AgentFormState>(EMPTY_AGENT_FORM);
+  const [agentFormError, setAgentFormError] = React.useState<string | null>(null);
+  const [deleteAgentTarget, setDeleteAgentTarget] = React.useState<AgentRosterView | null>(null);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    api
+      .listTeams(projectId)
+      .then((items) => {
+        if (!cancelled) setTeams(items);
+      })
+      .catch(() => {
+        if (!cancelled) setTeams([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, projectId, reloadKey]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    setRolesLoading(true);
+    setRolesError(null);
+    const query = {
+      ...(roleScope ? { scope: roleScope as "shared" | "team" } : {}),
+      ...(roleTeamFilter ? { team_id: roleTeamFilter } : {}),
+      ...(roleKeyFilter.trim() ? { role_key: roleKeyFilter.trim() } : {}),
+    };
+    api
+      .listRoles(projectId, query)
+      .then((items) => {
+        if (cancelled) return;
+        setRoles(items);
+        setRolesLoading(false);
+      })
+      .catch((caught: unknown) => {
+        if (cancelled) return;
+        setRolesError(caught);
+        setRolesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, projectId, roleScope, roleTeamFilter, roleKeyFilter, reloadKey]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    setAgentsLoading(true);
+    setAgentsError(null);
+    const query = {
+      ...(agentTeamFilter ? { team_id: agentTeamFilter } : {}),
+      ...(agentRoleFilter ? { role_key: agentRoleFilter } : {}),
+      ...(agentStatusFilter ? { status: agentStatusFilter as AgentStatus } : {}),
+    };
+    api
+      .listAgents(projectId, query)
+      .then((items) => {
+        if (cancelled) return;
+        setAgents(items);
+        setAgentsLoading(false);
+      })
+      .catch((caught: unknown) => {
+        if (cancelled) return;
+        setAgentsError(caught);
+        setAgentsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, projectId, agentTeamFilter, agentRoleFilter, agentStatusFilter, reloadKey]);
+
+  React.useEffect(() => {
+    setNotice(null);
+    setActionError(null);
+  }, [projectId]);
+
+  const teamName = (teamId?: string) =>
+    teams.find((team) => team.id === teamId)?.name ?? "";
+
+  const openCreateRole = () => {
+    setEditingRole(null);
+    setRoleForm(EMPTY_ROLE_FORM);
+    setRoleFormError(null);
+    setRoleFormOpen(true);
+  };
+
+  const openEditRole = (role: RoleView) => {
+    setEditingRole(role);
+    setRoleForm({
+      key: role.key,
+      name: role.name,
+      teamId: role.team_id ?? "",
+      description: role.description ?? "",
+      agentName: role.agent_name ?? "",
+      model: role.model ?? "",
+      prompt: role.prompt ?? "",
+      permissions: rolePermissionsFrom(role),
+    });
+    setRoleFormError(null);
+    setRoleFormOpen(true);
+  };
+
+  const handleSaveRole = () => {
+    if (!canManage || pending) return;
+    const key = roleForm.key.trim();
+    const name = roleForm.name.trim();
+    if (!editingRole && (!key || !name)) {
+      setRoleFormError(t("roles.required"));
+      return;
+    }
+    if (!editingRole && !ROLE_KEY_RE.test(key)) {
+      setRoleFormError(t("roles.keyInvalid"));
+      return;
+    }
+    if (!name) {
+      setRoleFormError(t("roles.required"));
+      return;
+    }
+    setRoleFormError(null);
+    setPending("save-role");
+    setActionError(null);
+    setNotice(null);
+    const permissions = buildPermissions(roleForm.permissions);
+    const description = roleForm.description.trim();
+    const agentName = roleForm.agentName.trim();
+    const model = roleForm.model.trim();
+    const prompt = roleForm.prompt;
+    const request = editingRole
+      ? api.updateRole(projectId, editingRole.id, {
+          name,
+          description: description ? description : null,
+          ...(agentName ? { agent_name: agentName } : {}),
+          model: model ? model : null,
+          prompt,
+          permissions,
+          expected_revision: editingRole.revision,
+        })
+      : api.createRole(projectId, {
+          key,
+          name,
+          ...(description ? { description } : {}),
+          ...(roleForm.teamId ? { team_id: roleForm.teamId } : {}),
+          ...(agentName ? { agent_name: agentName } : {}),
+          ...(model ? { model } : {}),
+          ...(prompt ? { prompt } : {}),
+          ...(Object.keys(permissions).length > 0 ? { permissions } : {}),
+        });
+    request
+      .then((saved) => {
+        setRoles((previous) => {
+          if (editingRole) {
+            return previous.map((role) => (role.id === saved.id ? saved : role));
+          }
+          return [saved, ...previous];
+        });
+        setNotice(editingRole ? "roles.saved" : "roles.created");
+        setRoleFormOpen(false);
+        setEditingRole(null);
+      })
+      .catch((caught: unknown) => setRoleFormError(localizedError(i18n, caught)))
+      .finally(() => setPending(null));
+  };
+
+  const openCreateAgent = () => {
+    setEditingAgent(null);
+    setAgentForm({
+      ...EMPTY_AGENT_FORM,
+      roleKey: roles[0]?.key ?? "",
+    });
+    setAgentFormError(null);
+    setAgentFormOpen(true);
+  };
+
+  const openEditAgent = (agent: AgentRosterView) => {
+    setEditingAgent(agent);
+    setAgentForm({
+      name: agent.name,
+      roleKey: agent.role_key ?? "",
+      teamId: agent.team_id ?? "",
+      deskIndex: agent.desk_index !== undefined ? String(agent.desk_index) : "",
+      model: agent.model ?? "",
+      avatar: agent.avatar ?? "",
+      status: agent.status,
+    });
+    setAgentFormError(null);
+    setAgentFormOpen(true);
+  };
+
+  const handleSaveAgent = () => {
+    if (!canManage || pending) return;
+    const name = agentForm.name.trim();
+    const roleKey = agentForm.roleKey.trim();
+    if (!name || !roleKey) {
+      setAgentFormError(t("agents.required"));
+      return;
+    }
+    let deskIndex: number | undefined;
+    if (agentForm.deskIndex.trim()) {
+      if (!/^\d+$/.test(agentForm.deskIndex.trim())) {
+        setAgentFormError(t("agents.deskInvalid"));
+        return;
+      }
+      deskIndex = Number.parseInt(agentForm.deskIndex.trim(), 10);
+      if (!Number.isFinite(deskIndex) || deskIndex < 0 || deskIndex > 100000) {
+        setAgentFormError(t("agents.deskInvalid"));
+        return;
+      }
+    }
+    const avatar = agentForm.avatar.trim();
+    if (avatar && avatar.length > 64) {
+      setAgentFormError(t("agents.avatarInvalid"));
+      return;
+    }
+    setAgentFormError(null);
+    setPending("save-agent");
+    setActionError(null);
+    setNotice(null);
+    const model = agentForm.model.trim();
+    const request = editingAgent
+      ? api.updateAgent(projectId, editingAgent.id, {
+          name,
+          role_key: roleKey,
+          ...(agentForm.teamId ? { team_id: agentForm.teamId } : {}),
+          ...(deskIndex !== undefined ? { desk_index: deskIndex } : {}),
+          status: agentForm.status,
+          model: model ? model : null,
+          avatar: avatar ? avatar : null,
+          expected_revision: editingAgent.revision,
+        })
+      : api.createAgent(projectId, {
+          name,
+          role_key: roleKey,
+          ...(agentForm.teamId ? { team_id: agentForm.teamId } : {}),
+          ...(deskIndex !== undefined ? { desk_index: deskIndex } : {}),
+          ...(model ? { model } : {}),
+          ...(avatar ? { avatar } : {}),
+        });
+    request
+      .then((saved) => {
+        setAgents((previous) => {
+          if (editingAgent) {
+            return previous.map((agent) => (agent.id === saved.id ? saved : agent));
+          }
+          return [saved, ...previous];
+        });
+        setNotice(editingAgent ? "agents.saved" : "agents.created");
+        setAgentFormOpen(false);
+        setEditingAgent(null);
+      })
+      .catch((caught: unknown) => setAgentFormError(localizedError(i18n, caught)))
+      .finally(() => setPending(null));
+  };
+
+  const toggleAgentStatus = (agent: AgentRosterView) => {
+    if (!canManage || pending) return;
+    const nextStatus: AgentStatus = agent.status === "active" ? "disabled" : "active";
+    setPending(`status-${agent.id}`);
+    setActionError(null);
+    setNotice(null);
+    api
+      .updateAgent(projectId, agent.id, {
+        status: nextStatus,
+        expected_revision: agent.revision,
+      })
+      .then((saved) => {
+        setAgents((previous) =>
+          previous.map((item) => (item.id === saved.id ? saved : item)),
+        );
+        setNotice(nextStatus === "active" ? "agents.enabled" : "agents.disabled");
+      })
+      .catch((caught: unknown) => setActionError(caught))
+      .finally(() => setPending(null));
+  };
+
+  const handleDeleteAgent = () => {
+    if (!deleteAgentTarget || pending) return;
+    const target = deleteAgentTarget;
+    setDeleteAgentTarget(null);
+    setPending(`delete-${target.id}`);
+    setActionError(null);
+    setNotice(null);
+    api
+      .deleteAgent(projectId, target.id)
+      .then(() => {
+        setAgents((previous) => previous.filter((agent) => agent.id !== target.id));
+        setNotice("agents.deleted");
+      })
+      .catch((caught: unknown) => setActionError(caught))
+      .finally(() => setPending(null));
+  };
+
+  const roleKeys = React.useMemo(() => {
+    const keys = new Set<string>();
+    for (const role of roles) keys.add(role.key);
+    if (keys.size === 0) {
+      keys.add("programmer");
+      keys.add("reviewer");
+      keys.add("orchestrator");
+    }
+    return [...keys].sort();
+  }, [roles]);
+
+  const activeCount = agents.filter((agent) => agent.status === "active").length;
+
+  return (
+    <div data-settings-tab="roles-agents" className="grid gap-4">
+      {!canManage ? (
+        <p className="rounded-sm border border-default bg-panel-raised px-2 py-1 text-xs text-secondary">
+          {t("settings.managerOnly")}
+        </p>
+      ) : null}
+      {notice ? (
+        <p
+          role="status"
+          data-settings-notice={notice}
+          className="rounded-sm border border-success-border bg-success-bg px-2 py-1 text-xs text-success"
+        >
+          {t(notice)}
+        </p>
+      ) : null}
+      {actionError ? (
+        <p
+          role="alert"
+          className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
+        >
+          {localizedError(i18n, actionError)}
+        </p>
+      ) : null}
+
+      <section className="grid gap-2" aria-label={t("roles.title")}>
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-secondary">
+            {t("roles.title")}
+          </h3>
+          <Badge variant="outline" data-role-count={roles.length}>
+            {i18n.formatNumber(roles.length)}
+          </Badge>
+          <div className="ml-auto flex items-center gap-1">
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => setReloadKey((key) => key + 1)}
+              disabled={rolesLoading}
+            >
+              <RefreshCw className="size-3" aria-hidden="true" />
+              {t("common.refresh")}
+            </Button>
+            {canManage ? (
+              <Button variant="primary" size="xs" onClick={openCreateRole}>
+                <Plus className="size-3" aria-hidden="true" />
+                {t("roles.new")}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+        <div className="grid gap-2 rounded-md border border-subtle bg-panel p-2 sm:grid-cols-3">
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-roles-filter-scope">
+            {t("roles.filterScope")}
+            <Select
+              id="hub-roles-filter-scope"
+              value={roleScope}
+              onChange={(event) => setRoleScope(event.target.value)}
+            >
+              <option value="">{t("roles.filterScope.all")}</option>
+              <option value="shared">{t("roles.filterScope.shared")}</option>
+              <option value="team">{t("roles.filterScope.team")}</option>
+            </Select>
+          </label>
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-roles-filter-team">
+            {t("roles.filterTeam")}
+            <Select
+              id="hub-roles-filter-team"
+              value={roleTeamFilter}
+              onChange={(event) => setRoleTeamFilter(event.target.value)}
+            >
+              <option value="">{t("roles.filterAllTeams")}</option>
+              {teams.map((team) => (
+                <option key={team.id} value={team.id}>
+                  {team.name}
+                </option>
+              ))}
+            </Select>
+          </label>
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-roles-filter-key">
+            {t("roles.filterRoleKey")}
+            <Input
+              id="hub-roles-filter-key"
+              value={roleKeyFilter}
+              onChange={(event) => setRoleKeyFilter(event.target.value)}
+            />
+          </label>
+        </div>
+        {rolesLoading && roles.length === 0 ? (
+          <p role="status" className="rounded-md border border-subtle bg-panel p-3 text-xs text-secondary">
+            {t("settings.loading")}
+          </p>
+        ) : null}
+        {rolesError ? (
+          <p role="alert" className="rounded-md border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger">
+            {localizedError(i18n, rolesError)}
+          </p>
+        ) : null}
+        {!rolesLoading && !rolesError && roles.length === 0 ? (
+          <p className="rounded-md border border-dashed border-default bg-panel p-3 text-xs text-muted">
+            {t("roles.empty")}
+          </p>
+        ) : null}
+        {roles.length > 0 ? (
+          <ul className="grid gap-2" role="list" aria-label={t("roles.title")}>
+            {roles.map((role) => (
+              <li
+                key={role.id}
+                data-role-id={role.id}
+                data-role-key={role.key}
+                className="grid gap-1 rounded-md border border-subtle bg-panel p-2 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-medium text-primary">{role.name}</span>
+                  <span className="font-mono text-[10px] text-muted">{role.key}</span>
+                  <Badge variant={role.team_id ? "info" : "outline"}>
+                    {role.team_id
+                      ? role.team_name || teamName(role.team_id) || role.team_id
+                      : t("roles.shared")}
+                  </Badge>
+                  {role.is_system ? <Badge variant="neutral">{t("roles.system")}</Badge> : null}
+                  <Badge variant="outline">
+                    {t("roles.agentCount", { count: role.agent_count })}
+                  </Badge>
+                  {canManage ? (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      className="ml-auto"
+                      data-role-action="edit"
+                      onClick={() => openEditRole(role)}
+                    >
+                      {t("common.edit")}
+                    </Button>
+                  ) : null}
+                </div>
+                <p className="text-[11px] text-muted">
+                  {role.agent_name || "—"}
+                  {role.model ? ` · ${role.model}` : ""}
+                  {Object.keys(role.permissions ?? {}).length > 0
+                    ? ` · ${Object.entries(role.permissions)
+                        .map(([key, value]) => `${key}:${value}`)
+                        .join(" ")}`
+                    : ""}
+                </p>
+                {role.prompt ? (
+                  <p className="whitespace-pre-wrap break-words text-secondary">{role.prompt}</p>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </section>
+
+      <section className="grid gap-2" aria-label={t("agents.title")}>
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-secondary">
+            {t("agents.title")}
+          </h3>
+          <Badge variant="outline" data-agent-count={agents.length}>
+            {i18n.formatNumber(agents.length)}
+          </Badge>
+          <span className="text-[11px] text-muted" data-agent-capacity={activeCount}>
+            {t("agents.capacity", {
+              active: i18n.formatNumber(activeCount),
+              max: i18n.formatNumber(MAX_ACTIVE_AGENTS),
+            })}
+          </span>
+          <div className="ml-auto flex items-center gap-1">
+            {canManage ? (
+              <Button variant="primary" size="xs" onClick={openCreateAgent}>
+                <Plus className="size-3" aria-hidden="true" />
+                {t("agents.new")}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+        <div className="grid gap-2 rounded-md border border-subtle bg-panel p-2 sm:grid-cols-3">
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agents-filter-team">
+            {t("agents.team")}
+            <Select
+              id="hub-agents-filter-team"
+              value={agentTeamFilter}
+              onChange={(event) => setAgentTeamFilter(event.target.value)}
+            >
+              <option value="">{t("roles.filterAllTeams")}</option>
+              {teams.map((team) => (
+                <option key={team.id} value={team.id}>
+                  {team.name}
+                </option>
+              ))}
+            </Select>
+          </label>
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agents-filter-role">
+            {t("agents.filterRole")}
+            <Select
+              id="hub-agents-filter-role"
+              value={agentRoleFilter}
+              onChange={(event) => setAgentRoleFilter(event.target.value)}
+            >
+              <option value="">{t("agents.filterAllRoles")}</option>
+              {roleKeys.map((key) => (
+                <option key={key} value={key}>
+                  {key}
+                </option>
+              ))}
+            </Select>
+          </label>
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agents-filter-status">
+            {t("agents.filterStatus")}
+            <Select
+              id="hub-agents-filter-status"
+              value={agentStatusFilter}
+              onChange={(event) => setAgentStatusFilter(event.target.value)}
+            >
+              <option value="">{t("agents.filterStatusAll")}</option>
+              <option value="active">{t("agents.statusActive")}</option>
+              <option value="disabled">{t("agents.statusDisabled")}</option>
+            </Select>
+          </label>
+        </div>
+        {agentsLoading && agents.length === 0 ? (
+          <p role="status" className="rounded-md border border-subtle bg-panel p-3 text-xs text-secondary">
+            {t("settings.loading")}
+          </p>
+        ) : null}
+        {agentsError ? (
+          <p role="alert" className="rounded-md border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger">
+            {localizedError(i18n, agentsError)}
+          </p>
+        ) : null}
+        {!agentsLoading && !agentsError && agents.length === 0 ? (
+          <p className="rounded-md border border-dashed border-default bg-panel p-3 text-xs text-muted">
+            {t("agents.empty")}
+          </p>
+        ) : null}
+        {agents.length > 0 ? (
+          <ul className="grid gap-2" role="list" aria-label={t("agents.title")}>
+            {agents.map((agent) => (
+              <li
+                key={agent.id}
+                data-agent-id={agent.id}
+                data-agent-status={agent.status}
+                className="grid gap-1 rounded-md border border-subtle bg-panel p-2 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-medium text-primary">{agent.name}</span>
+                  <Badge variant={agent.status === "active" ? "success" : "neutral"}>
+                    {agent.status === "active"
+                      ? t("agents.statusActive")
+                      : t("agents.statusDisabled")}
+                  </Badge>
+                  <span className="font-mono text-[10px] text-muted">
+                    {agent.role_key ?? "—"}
+                  </span>
+                  <Badge variant="outline">
+                    {agent.team_name || teamName(agent.team_id) || t("agents.teamAuto")}
+                  </Badge>
+                  {agent.desk_index !== undefined ? (
+                    <Badge variant="outline">
+                      {t("agents.desk")} {agent.desk_index}
+                    </Badge>
+                  ) : null}
+                  {agent.avatar ? <Badge variant="info">{agent.avatar}</Badge> : null}
+                  {agent.model ? (
+                    <span className="text-[11px] text-muted">{agent.model}</span>
+                  ) : null}
+                </div>
+                {canManage ? (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      data-agent-action="edit"
+                      onClick={() => openEditAgent(agent)}
+                      disabled={pending !== null}
+                    >
+                      {t("common.edit")}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      data-agent-action={agent.status === "active" ? "disable" : "enable"}
+                      onClick={() => toggleAgentStatus(agent)}
+                      disabled={pending !== null}
+                    >
+                      {agent.status === "active" ? t("agents.disable") : t("agents.enable")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      data-agent-action="delete"
+                      onClick={() => setDeleteAgentTarget(agent)}
+                      disabled={pending !== null}
+                      className="text-danger"
+                    >
+                      <Trash2 className="size-3" aria-hidden="true" />
+                      {t("agents.delete")}
+                    </Button>
+                  </div>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </section>
+
+      <Dialog open={roleFormOpen} onOpenChange={setRoleFormOpen}>
+        <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{editingRole ? t("roles.editTitle") : t("roles.createTitle")}</DialogTitle>
+            <DialogDescription>{editingRole?.key ?? t("roles.title")}</DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-role-key">
+                {t("roles.key")}
+                <Input
+                  id="hub-role-key"
+                  value={roleForm.key}
+                  disabled={Boolean(editingRole)}
+                  onChange={(event) => setRoleForm({ ...roleForm, key: event.target.value })}
+                  required
+                />
+              </label>
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-role-name">
+                {t("roles.name")}
+                <Input
+                  id="hub-role-name"
+                  value={roleForm.name}
+                  onChange={(event) => setRoleForm({ ...roleForm, name: event.target.value })}
+                  required
+                />
+              </label>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-role-team">
+                {t("roles.team")}
+                <Select
+                  id="hub-role-team"
+                  value={roleForm.teamId}
+                  disabled={Boolean(editingRole)}
+                  onChange={(event) => setRoleForm({ ...roleForm, teamId: event.target.value })}
+                >
+                  <option value="">{t("roles.shared")}</option>
+                  {teams
+                    .filter((team) => !team.archived_at)
+                    .map((team) => (
+                      <option key={team.id} value={team.id}>
+                        {team.name}
+                      </option>
+                    ))}
+                </Select>
+              </label>
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-role-agent-name">
+                {t("roles.agentName")}
+                <Input
+                  id="hub-role-agent-name"
+                  value={roleForm.agentName}
+                  onChange={(event) => setRoleForm({ ...roleForm, agentName: event.target.value })}
+                />
+              </label>
+            </div>
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-role-model">
+              {t("roles.model")}
+              <Input
+                id="hub-role-model"
+                value={roleForm.model}
+                onChange={(event) => setRoleForm({ ...roleForm, model: event.target.value })}
+              />
+            </label>
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-role-description">
+              {t("roles.description")}
+              <Textarea
+                id="hub-role-description"
+                rows={2}
+                value={roleForm.description}
+                onChange={(event) => setRoleForm({ ...roleForm, description: event.target.value })}
+              />
+            </label>
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-role-prompt">
+              {t("roles.prompt")}
+              <Textarea
+                id="hub-role-prompt"
+                rows={4}
+                value={roleForm.prompt}
+                onChange={(event) => setRoleForm({ ...roleForm, prompt: event.target.value })}
+              />
+            </label>
+            <fieldset className="grid gap-2 rounded-sm border border-subtle p-2">
+              <legend className="px-1 text-xs text-secondary">{t("roles.permissions")}</legend>
+              <div className="grid gap-2 sm:grid-cols-3">
+                {PERMISSION_KEYS.map((permission) => (
+                  <label
+                    key={permission}
+                    className="grid gap-1 text-xs text-secondary"
+                    htmlFor={`hub-role-perm-${permission}`}
+                  >
+                    {t(`roles.permission.${permission}`)}
+                    <Select
+                      id={`hub-role-perm-${permission}`}
+                      value={roleForm.permissions[permission]}
+                      onChange={(event) =>
+                        setRoleForm({
+                          ...roleForm,
+                          permissions: {
+                            ...roleForm.permissions,
+                            [permission]: event.target.value as "" | RolePermissionValue,
+                          },
+                        })
+                      }
+                    >
+                      <option value="">{t("roles.permission.inherit")}</option>
+                      <option value="allow">{t("roles.permission.allow")}</option>
+                      <option value="ask">{t("roles.permission.ask")}</option>
+                      <option value="deny">{t("roles.permission.deny")}</option>
+                    </Select>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            {roleFormError ? (
+              <p role="alert" className="text-xs text-danger">
+                {roleFormError}
+              </p>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setRoleFormOpen(false)} disabled={pending !== null}>
+              {t("common.cancel")}
+            </Button>
+            <Button variant="primary" onClick={handleSaveRole} disabled={pending !== null}>
+              {pending === "save-role"
+                ? t("common.working")
+                : editingRole
+                  ? t("roles.save")
+                  : t("roles.create")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={agentFormOpen} onOpenChange={setAgentFormOpen}>
+        <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>
+              {editingAgent ? t("agents.editTitle") : t("agents.createTitle")}
+            </DialogTitle>
+            <DialogDescription>{editingAgent?.id ?? t("agents.title")}</DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-name">
+              {t("agents.name")}
+              <Input
+                id="hub-agent-name"
+                value={agentForm.name}
+                onChange={(event) => setAgentForm({ ...agentForm, name: event.target.value })}
+                required
+              />
+            </label>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-role">
+                {t("agents.role")}
+                <Select
+                  id="hub-agent-role"
+                  value={agentForm.roleKey}
+                  onChange={(event) => setAgentForm({ ...agentForm, roleKey: event.target.value })}
+                >
+                  <option value="">—</option>
+                  {roleKeys.map((key) => (
+                    <option key={key} value={key}>
+                      {key}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-team">
+                {t("agents.team")}
+                <Select
+                  id="hub-agent-team"
+                  value={agentForm.teamId}
+                  onChange={(event) => setAgentForm({ ...agentForm, teamId: event.target.value })}
+                >
+                  <option value="">{t("agents.teamAuto")}</option>
+                  {teams
+                    .filter((team) => !team.archived_at)
+                    .map((team) => (
+                      <option key={team.id} value={team.id}>
+                        {team.name}
+                      </option>
+                    ))}
+                </Select>
+              </label>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-desk">
+                {t("agents.desk")}
+                <Input
+                  id="hub-agent-desk"
+                  inputMode="numeric"
+                  placeholder={t("agents.deskNone")}
+                  value={agentForm.deskIndex}
+                  onChange={(event) => setAgentForm({ ...agentForm, deskIndex: event.target.value })}
+                />
+              </label>
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-model">
+                {t("agents.model")}
+                <Input
+                  id="hub-agent-model"
+                  value={agentForm.model}
+                  onChange={(event) => setAgentForm({ ...agentForm, model: event.target.value })}
+                />
+              </label>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-avatar">
+                {t("agents.avatar")}
+                <Input
+                  id="hub-agent-avatar"
+                  value={agentForm.avatar}
+                  onChange={(event) => setAgentForm({ ...agentForm, avatar: event.target.value })}
+                />
+              </label>
+              {editingAgent ? (
+                <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-status">
+                  {t("agents.status")}
+                  <Select
+                    id="hub-agent-status"
+                    value={agentForm.status}
+                    onChange={(event) =>
+                      setAgentForm({ ...agentForm, status: event.target.value as AgentStatus })
+                    }
+                  >
+                    <option value="active">{t("agents.statusActive")}</option>
+                    <option value="disabled">{t("agents.statusDisabled")}</option>
+                  </Select>
+                </label>
+              ) : null}
+            </div>
+            {agentFormError ? (
+              <p role="alert" className="text-xs text-danger">
+                {agentFormError}
+              </p>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setAgentFormOpen(false)} disabled={pending !== null}>
+              {t("common.cancel")}
+            </Button>
+            <Button variant="primary" onClick={handleSaveAgent} disabled={pending !== null}>
+              {pending === "save-agent"
+                ? t("common.working")
+                : editingAgent
+                  ? t("agents.save")
+                  : t("agents.create")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        open={deleteAgentTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteAgentTarget(null);
+        }}
+        title={t("agents.deleteTitle")}
+        description={
+          deleteAgentTarget
+            ? `${deleteAgentTarget.name} — ${t("agents.deleteDesc")}`
+            : undefined
+        }
+        consequences={[t("agents.deleteConsequence1"), t("agents.deleteConsequence2")]}
+        confirmLabel={t("agents.delete")}
+        cancelLabel={t("common.cancel")}
+        tone="destructive"
+        loading={pending !== null}
+        onConfirm={handleDeleteAgent}
+      />
+    </div>
+  );
+}

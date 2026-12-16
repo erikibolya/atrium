@@ -1,14 +1,19 @@
 import * as React from "react";
 import {
+  Activity,
   Archive,
   BarChart3,
   BookOpen,
+  ClipboardList,
   FolderGit2,
   FolderKanban,
   Palette,
   Plus,
   RefreshCw,
+  Settings,
+  Timer,
 } from "lucide-react";
+import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Badge,
   Button,
@@ -28,6 +33,9 @@ import {
   Textarea,
   cn,
 } from "@atrium/ui";
+import { queryKeys } from "../../lib/events/reconcile";
+import { AuditsPanel } from "./AuditsPanel";
+import { AutonomyPanel } from "./AutonomyPanel";
 import { BoardView } from "./BoardView";
 import type { HubMessageKey, TranslateParams } from "./catalog";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
@@ -35,6 +43,8 @@ import { HubI18nProvider, useHubI18n } from "./i18n";
 import { KnowledgePanel } from "./KnowledgePanel";
 import { MetricsPanel } from "./MetricsPanel";
 import { derivePermissions } from "./permissions";
+import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
+import { RunsPanel } from "./RunsPanel";
 import { TaskDetail } from "./TaskDetail";
 import { HubPreferencesProvider, useHubPreferences } from "./theme";
 import { ThemeSettingsPanel } from "./ThemeSettingsPanel";
@@ -47,7 +57,14 @@ import type {
   SessionView,
 } from "./types";
 
-export type HubView = "board" | "knowledge" | "metrics" | "theme";
+export type HubView =
+  | "board"
+  | "knowledge"
+  | "runs"
+  | "autonomy"
+  | "audits"
+  | "metrics"
+  | "theme";
 
 export interface HubModuleProps {
   /** Injectable API adapter (real transport or test fake). */
@@ -55,6 +72,11 @@ export interface HubModuleProps {
   /** Fallback locale before cached/server preferences are available. */
   locale?: HubLocale;
   initialProjectId?: string;
+  /** Controlled selection from the shell/Hub workspace. `undefined` keeps local state. */
+  selectedProjectId?: string | null;
+  onSelectProject?: (projectId: string) => void;
+  /** Shared TanStack query client (shell provider); a local one is used when omitted. */
+  queryClient?: QueryClient;
   initialView?: HubView;
   initialTaskId?: string;
   /** Non-secret local appearance cache; defaults to localStorage. */
@@ -73,6 +95,9 @@ export function HubModule({
   api,
   locale = "en",
   initialProjectId,
+  selectedProjectId,
+  onSelectProject,
+  queryClient,
   initialView = "board",
   initialTaskId,
   preferencesCache,
@@ -82,26 +107,40 @@ export function HubModule({
   onRetrySession,
   className,
 }: HubModuleProps) {
+  const localClient = React.useMemo(
+    () =>
+      queryClient ??
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, refetchOnWindowFocus: false, staleTime: 5_000 },
+        },
+      }),
+    [queryClient],
+  );
   return (
-    <HubPreferencesProvider
-      api={api}
-      initialLocale={locale}
-      {...(preferencesCache ? { cache: preferencesCache } : {})}
-      {...(onPreferencesSynced ? { onPreferencesSynced } : {})}
-    >
-      <HubLocaleBridge>
-        <HubShell
-          api={api}
-          initialProjectId={initialProjectId}
-          initialView={initialView}
-          initialTaskId={initialTaskId}
-          onOpenModule={onOpenModule}
-          connectionSlot={connectionSlot}
-          onRetrySession={onRetrySession}
-          className={className}
-        />
-      </HubLocaleBridge>
-    </HubPreferencesProvider>
+    <QueryClientProvider client={localClient}>
+      <HubPreferencesProvider
+        api={api}
+        initialLocale={locale}
+        {...(preferencesCache ? { cache: preferencesCache } : {})}
+        {...(onPreferencesSynced ? { onPreferencesSynced } : {})}
+      >
+        <HubLocaleBridge>
+          <HubShell
+            api={api}
+            initialProjectId={initialProjectId}
+            controlledProjectId={selectedProjectId}
+            onSelectProject={onSelectProject}
+            initialView={initialView}
+            initialTaskId={initialTaskId}
+            onOpenModule={onOpenModule}
+            connectionSlot={connectionSlot}
+            onRetrySession={onRetrySession}
+            className={className}
+          />
+        </HubLocaleBridge>
+      </HubPreferencesProvider>
+    </QueryClientProvider>
   );
 }
 
@@ -113,6 +152,8 @@ function HubLocaleBridge({ children }: { children: React.ReactNode }) {
 function HubShell({
   api,
   initialProjectId,
+  controlledProjectId,
+  onSelectProject,
   initialView,
   initialTaskId,
   onOpenModule,
@@ -122,6 +163,8 @@ function HubShell({
 }: {
   api: HubApi;
   initialProjectId?: string;
+  controlledProjectId?: string | null;
+  onSelectProject?: (projectId: string) => void;
   initialView: HubView;
   initialTaskId?: string;
   onOpenModule?: HubModuleProps["onOpenModule"];
@@ -132,21 +175,39 @@ function HubShell({
   const i18n = useHubI18n();
   const { t } = i18n;
   const { offline } = useHubPreferences();
+  const queryClient = useQueryClient();
   const [session, setSession] = React.useState<SessionView | null>(null);
-  const [projects, setProjects] = React.useState<ProjectView[]>([]);
-  const [loading, setLoading] = React.useState(true);
-  const [loadError, setLoadError] = React.useState<unknown>(null);
+  const [sessionLoading, setSessionLoading] = React.useState(true);
+  const [sessionError, setSessionError] = React.useState<unknown>(null);
   const [reloadKey, setReloadKey] = React.useState(0);
-  const [selectedProjectId, setSelectedProjectId] = React.useState<string | undefined>(
-    initialProjectId,
-  );
+  const projectsQuery = useQuery({
+    queryKey: queryKeys.projects,
+    queryFn: () => api.listProjects(),
+  });
+  const projects = projectsQuery.data ?? [];
+  const loading = sessionLoading || projectsQuery.isPending;
+  const loadError = sessionError ?? projectsQuery.error ?? null;
+  const selectionControlled = controlledProjectId !== undefined;
+  const [internalSelectedProjectId, setInternalSelectedProjectId] = React.useState<
+    string | undefined
+  >(initialProjectId);
+  const selectedProjectId = selectionControlled
+    ? (controlledProjectId ?? undefined)
+    : internalSelectedProjectId;
   const [view, setView] = React.useState<HubView>(initialView);
   const [selectedTaskId, setSelectedTaskId] = React.useState<string | undefined>(initialTaskId);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [newName, setNewName] = React.useState("");
   const [newSlug, setNewSlug] = React.useState("");
   const [newDescription, setNewDescription] = React.useState("");
+  const [newRepositoryUrl, setNewRepositoryUrl] = React.useState("");
+  const [newDefaultBranch, setNewDefaultBranch] = React.useState("dev");
+  const [newVerifyCommand, setNewVerifyCommand] = React.useState("");
+  const [newReviewPolicy, setNewReviewPolicy] = React.useState<"human_approval" | "full_autonomy">(
+    "human_approval",
+  );
   const [archiveOpen, setArchiveOpen] = React.useState(false);
+  const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [pending, setPending] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<unknown>(null);
   const [notice, setNotice] = React.useState<{ key: HubMessageKey; params?: TranslateParams } | null>(
@@ -155,34 +216,67 @@ function HubShell({
 
   React.useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setLoadError(null);
-    Promise.all([api.getSession(), api.listProjects()])
-      .then(([sessionResult, projectsResult]) => {
+    setSessionLoading(true);
+    setSessionError(null);
+    api
+      .getSession()
+      .then((sessionResult) => {
         if (cancelled) return;
         setSession(sessionResult);
-        setProjects(projectsResult);
-        setSelectedProjectId((previous) => {
-          const candidates = [previous, initialProjectId].filter(
-            (id): id is string => Boolean(id),
-          );
-          for (const candidate of candidates) {
-            if (projectsResult.some((project) => project.id === candidate)) return candidate;
-          }
-          const active = projectsResult.find((project) => project.status === "active");
-          return active?.id ?? projectsResult[0]?.id;
-        });
-        setLoading(false);
+        setSessionLoading(false);
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
-        setLoadError(caught);
-        setLoading(false);
+        setSessionError(caught);
+        setSessionLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, initialProjectId, reloadKey]);
+  }, [api, reloadKey]);
+
+  const selectProject = React.useCallback(
+    (projectId: string | undefined) => {
+      if (selectionControlled) {
+        if (projectId && onSelectProject) onSelectProject(projectId);
+      } else {
+        setInternalSelectedProjectId(projectId);
+      }
+      setSelectedTaskId(undefined);
+      setNotice(null);
+    },
+    [selectionControlled, onSelectProject],
+  );
+
+  React.useEffect(() => {
+    if (selectionControlled || projectsQuery.isPending) return;
+    if (selectedProjectId && projects.some((project) => project.id === selectedProjectId)) {
+      return;
+    }
+    const candidates = [selectedProjectId, initialProjectId].filter(
+      (id): id is string => Boolean(id),
+    );
+    let next: string | undefined;
+    for (const candidate of candidates) {
+      if (projects.some((project) => project.id === candidate)) {
+        next = candidate;
+        break;
+      }
+    }
+    if (!next) {
+      next = (projects.find((project) => project.status === "active") ?? projects[0])?.id;
+    }
+    if (next !== selectedProjectId) {
+      setInternalSelectedProjectId(next);
+      setSelectedTaskId(undefined);
+    }
+  }, [
+    selectionControlled,
+    projectsQuery.isPending,
+    projects,
+    selectedProjectId,
+    initialProjectId,
+  ]);
 
   const selectedProject = projects.find((project) => project.id === selectedProjectId);
   const permissions = React.useMemo(
@@ -193,6 +287,14 @@ function HubShell({
   const handleRetry = () => {
     onRetrySession?.();
     setReloadKey((key) => key + 1);
+    void projectsQuery.refetch();
+  };
+
+  const updateProjectsCache = (updater: (previous: ProjectView[]) => ProjectView[]) => {
+    queryClient.setQueryData<ProjectView[]>(queryKeys.projects, (previous) =>
+      updater(Array.isArray(previous) ? previous : []),
+    );
+    void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
   };
 
   const handleCreateProject = () => {
@@ -204,16 +306,26 @@ function HubShell({
         name: newName.trim(),
         ...(newSlug.trim() ? { slug: newSlug.trim() } : {}),
         ...(newDescription.trim() ? { description: newDescription.trim() } : {}),
+        ...(newDefaultBranch.trim() ? { default_branch: newDefaultBranch.trim() } : {}),
+        ...(newRepositoryUrl.trim() ? { repository_url: newRepositoryUrl.trim() } : {}),
+        ...(newVerifyCommand.trim() ? { verify_command: newVerifyCommand.trim() } : {}),
+        review_policy: newReviewPolicy,
       })
       .then((created) => {
-        setProjects((previous) => [created, ...previous]);
-        setSelectedProjectId(created.id);
-        setSelectedTaskId(undefined);
+        updateProjectsCache((previous) => [
+          created,
+          ...previous.filter((project) => project.id !== created.id),
+        ]);
+        selectProject(created.id);
         setView("board");
         setCreateOpen(false);
         setNewName("");
         setNewSlug("");
         setNewDescription("");
+        setNewRepositoryUrl("");
+        setNewDefaultBranch("dev");
+        setNewVerifyCommand("");
+        setNewReviewPolicy("human_approval");
         setNotice({ key: "hub.projects.created" });
       })
       .catch((caught: unknown) => setActionError(caught))
@@ -227,13 +339,16 @@ function HubShell({
     api
       .archiveProject(selectedProject.id, selectedProject.revision)
       .then((archived) => {
-        setProjects((previous) =>
-          previous.map((project) =>
-            project.id === archived.id
-              ? { ...archived, status: "archived" as const, archived_at: archived.archived_at ?? new Date().toISOString() }
-              : project,
-          ),
+        const next: ProjectView = {
+          ...selectedProject,
+          ...archived,
+          status: "archived",
+          archived_at: archived.archived_at ?? new Date().toISOString(),
+        };
+        updateProjectsCache((previous) =>
+          previous.map((project) => (project.id === next.id ? next : project)),
         );
+        void queryClient.invalidateQueries({ queryKey: queryKeys.board(next.id) });
         setArchiveOpen(false);
         setNotice({ key: "hub.projects.archivedDone" });
       })
@@ -323,9 +438,7 @@ function HubShell({
                 aria-label={t("hub.projects.switchLabel")}
                 value={selectedProjectId ?? ""}
                 onChange={(event) => {
-                  setSelectedProjectId(event.target.value || undefined);
-                  setSelectedTaskId(undefined);
-                  setNotice(null);
+                  selectProject(event.target.value || undefined);
                 }}
                 wrapperClassName="w-52"
                 disabled={projects.length === 0}
@@ -356,6 +469,18 @@ function HubShell({
               <TabsTrigger value="knowledge" className="motion-reduce:transition-none">
                 <BookOpen className="size-3.5" aria-hidden="true" />
                 {t("hub.nav.knowledge")}
+              </TabsTrigger>
+              <TabsTrigger value="runs" className="motion-reduce:transition-none">
+                <Activity className="size-3.5" aria-hidden="true" />
+                {t("hub.nav.runs")}
+              </TabsTrigger>
+              <TabsTrigger value="autonomy" className="motion-reduce:transition-none">
+                <Timer className="size-3.5" aria-hidden="true" />
+                {t("hub.nav.autonomy")}
+              </TabsTrigger>
+              <TabsTrigger value="audits" className="motion-reduce:transition-none">
+                <ClipboardList className="size-3.5" aria-hidden="true" />
+                {t("hub.nav.audits")}
               </TabsTrigger>
               <TabsTrigger value="metrics" className="motion-reduce:transition-none">
                 <BarChart3 className="size-3.5" aria-hidden="true" />
@@ -406,6 +531,20 @@ function HubShell({
                 >
                   <Plus className="size-3.5" aria-hidden="true" />
                   {t("hub.projects.new")}
+                </Button>
+              ) : null}
+              {selectedProject ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setActionError(null);
+                    setSettingsOpen(true);
+                  }}
+                  className="motion-reduce:transition-none"
+                >
+                  <Settings className="size-3.5" aria-hidden="true" />
+                  {t("hub.projects.settings")}
                 </Button>
               ) : null}
               {selectedProject && permissions.canArchiveProject ? (
@@ -483,6 +622,11 @@ function HubShell({
                 permissions={permissions}
                 currentAccountId={session.account.id}
                 onBack={() => setSelectedTaskId(undefined)}
+                onDeleted={() => {
+                  setSelectedTaskId(undefined);
+                  setNotice({ key: "task.deleted" });
+                  void queryClient.invalidateQueries({ queryKey: queryKeys.board(selectedProject.id) });
+                }}
                 onOpenModule={onOpenModule}
               />
             ) : selectedProject ? (
@@ -500,6 +644,32 @@ function HubShell({
                     api={api}
                     projectId={selectedProject.id}
                     permissions={permissions}
+                    currentAccountId={session.account.id}
+                  />
+                </TabsContent>
+                <TabsContent value="runs" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
+                  <RunsPanel
+                    api={api}
+                    projectId={selectedProject.id}
+                    permissions={permissions}
+                    onSelectTask={(taskId) => setSelectedTaskId(taskId)}
+                  />
+                </TabsContent>
+                <TabsContent value="autonomy" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
+                  <AutonomyPanel
+                    api={api}
+                    projectId={selectedProject.id}
+                    reviewPolicy={selectedProject.review_policy}
+                    permissions={permissions}
+                    onSelectTask={(taskId) => setSelectedTaskId(taskId)}
+                  />
+                </TabsContent>
+                <TabsContent value="audits" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
+                  <AuditsPanel
+                    api={api}
+                    projectId={selectedProject.id}
+                    permissions={permissions}
+                    onSelectTask={(taskId) => setSelectedTaskId(taskId)}
                   />
                 </TabsContent>
                 <TabsContent value="metrics" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
@@ -549,6 +719,57 @@ function HubShell({
                 onChange={(event) => setNewDescription(event.target.value)}
               />
             </label>
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-project-repository-url">
+              {t("hub.projects.repositoryUrl")}
+              <Input
+                id="hub-new-project-repository-url"
+                value={newRepositoryUrl}
+                onChange={(event) => setNewRepositoryUrl(event.target.value)}
+              />
+            </label>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label
+                className="grid gap-1 text-xs text-secondary"
+                htmlFor="hub-new-project-default-branch"
+              >
+                {t("hub.projects.defaultBranch")}
+                <Input
+                  id="hub-new-project-default-branch"
+                  value={newDefaultBranch}
+                  onChange={(event) => setNewDefaultBranch(event.target.value)}
+                />
+              </label>
+              <label
+                className="grid gap-1 text-xs text-secondary"
+                htmlFor="hub-new-project-review-policy"
+              >
+                {t("hub.projects.reviewPolicy")}
+                <Select
+                  id="hub-new-project-review-policy"
+                  value={newReviewPolicy}
+                  onChange={(event) =>
+                    setNewReviewPolicy(
+                      event.target.value === "full_autonomy" ? "full_autonomy" : "human_approval",
+                    )
+                  }
+                >
+                  <option value="human_approval">
+                    {t("hub.projects.reviewPolicy.human_approval")}
+                  </option>
+                  <option value="full_autonomy">
+                    {t("hub.projects.reviewPolicy.full_autonomy")}
+                  </option>
+                </Select>
+              </label>
+            </div>
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-new-project-verify-command">
+              {t("hub.projects.verifyCommand")}
+              <Input
+                id="hub-new-project-verify-command"
+                value={newVerifyCommand}
+                onChange={(event) => setNewVerifyCommand(event.target.value)}
+              />
+            </label>
             {actionError ? (
               <p role="alert" className="text-xs text-danger">
                 {localizedError(i18n, actionError)}
@@ -589,6 +810,23 @@ function HubShell({
         tone="destructive"
         loading={pending === "archive"}
         onConfirm={handleArchiveProject}
+      />
+
+      <ProjectSettingsDialog
+        api={api}
+        project={selectedProject ?? null}
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        permissions={permissions}
+        onDeleted={(deletedId) => {
+          setSettingsOpen(false);
+          setSelectedTaskId(undefined);
+          if (!selectionControlled && selectedProjectId === deletedId) {
+            const next = projects.find((project) => project.id !== deletedId);
+            setInternalSelectedProjectId(next?.id);
+          }
+          setNotice({ key: "hub.projects.deleted" });
+        }}
       />
     </div>
   );

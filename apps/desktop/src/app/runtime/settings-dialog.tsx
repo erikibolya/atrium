@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { KeyRound, LogOut, Plus, Trash2 } from "lucide-react";
 import {
   Badge,
   Button,
@@ -20,7 +20,7 @@ import {
 } from "@atrium/ui";
 
 import { useAuth } from "../../lib/auth/AuthContext";
-import { normalizeServerUrl } from "../../lib/auth/validation";
+import { authErrorKey, normalizeServerUrl } from "../../lib/auth/validation";
 import { useI18n } from "../../lib/i18n";
 import { useSettings } from "../../lib/settings/SettingsContext";
 import type { NotificationPreferences } from "../../lib/runtime/types";
@@ -90,12 +90,85 @@ export function SettingsDialog({ open, onOpenChange, permissionState = "unavaila
   const [removeTarget, setRemoveTarget] = React.useState<{ id: string; name: string } | null>(null);
   const [quietStart, setQuietStart] = React.useState(settings.notifications.quiet_hours_start);
   const [quietEnd, setQuietEnd] = React.useState(settings.notifications.quiet_hours_end);
+  const [currentPassword, setCurrentPassword] = React.useState("");
+  const [newPassword, setNewPassword] = React.useState("");
+  const [confirmPassword, setConfirmPassword] = React.useState("");
+  const [passwordError, setPasswordError] = React.useState<string | null>(null);
+  const [passwordStatus, setPasswordStatus] = React.useState<"idle" | "saving" | "changed">(
+    "idle",
+  );
 
   React.useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPasswordError(null);
+      setPasswordStatus("idle");
+      return;
+    }
     setQuietStart(settings.notifications.quiet_hours_start);
     setQuietEnd(settings.notifications.quiet_hours_end);
   }, [open, settings.notifications.quiet_hours_start, settings.notifications.quiet_hours_end]);
+
+  const session = auth.session;
+  const credentialKind = auth.credentialKind ?? session?.principal.kind ?? null;
+  const credentialLabel =
+    credentialKind === "pat"
+      ? t("settings.account.credentialPat")
+      : credentialKind === "session"
+        ? t("settings.account.credentialSession")
+        : (credentialKind ?? "—");
+  const canChangePassword = credentialKind === "session";
+  const passwordErrorText = (code: string | null): string => {
+    if (!code) return "";
+    if (code === "changeRequired") return t("settings.account.changeRequired");
+    if (code === "passwordMismatch") return t("settings.account.passwordMismatch");
+    if (code === "passwordTooShort") return t("settings.account.passwordTooShort");
+    const key = `settings.account.changeError.${authErrorKey(code)}`;
+    const translated = t(key);
+    return translated === key ? t("settings.account.changeError.generic") : translated;
+  };
+
+  const handleChangePassword = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setPasswordError(null);
+    setPasswordStatus("idle");
+    const currentCopy = currentPassword;
+    const nextCopy = newPassword;
+    const confirmCopy = confirmPassword;
+    // Never keep passwords in controlled inputs after submit.
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmPassword("");
+    if (!currentCopy || !nextCopy) {
+      setPasswordError("changeRequired");
+      return;
+    }
+    if (Array.from(nextCopy).length < 12) {
+      setPasswordError("passwordTooShort");
+      return;
+    }
+    if (nextCopy !== confirmCopy) {
+      setPasswordError("passwordMismatch");
+      return;
+    }
+    setPasswordStatus("saving");
+    try {
+      await auth.changePassword(currentCopy, nextCopy);
+      setPasswordStatus("changed");
+      toast({ title: t("settings.account.changed"), variant: "success" });
+    } catch (error) {
+      setPasswordStatus("idle");
+      const code = (error as { code?: string }).code ?? "generic";
+      setPasswordError(code);
+    }
+  };
+
+  const handleSignOut = (revoke: boolean) => {
+    onOpenChange(false);
+    void auth.logout(revoke);
+  };
 
   const saveNotifications = async (next: NotificationPreferences) => {
     try {
@@ -177,6 +250,7 @@ export function SettingsDialog({ open, onOpenChange, permissionState = "unavaila
           <Tabs value={tab} onValueChange={setTab}>
             <TabsList aria-label={t("settings.title")}>
               <TabsTrigger value="general">{t("settings.tab.general")}</TabsTrigger>
+              <TabsTrigger value="account">{t("settings.tab.account")}</TabsTrigger>
               <TabsTrigger value="notifications">{t("settings.tab.notifications")}</TabsTrigger>
               <TabsTrigger value="profiles">{t("settings.tab.profiles")}</TabsTrigger>
             </TabsList>
@@ -216,6 +290,151 @@ export function SettingsDialog({ open, onOpenChange, permissionState = "unavaila
                   );
                 }}
               />
+            </TabsContent>
+
+            <TabsContent value="account" className="mt-3 space-y-3">
+              {session ? (
+                <>
+                  <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 rounded-sm border border-subtle bg-panel-raised p-2.5 text-xs">
+                    <dt className="text-muted">{t("settings.account.email")}</dt>
+                    <dd className="truncate text-primary" data-slot="account-email">
+                      {session.account.email}
+                    </dd>
+                    <dt className="text-muted">{t("settings.account.role")}</dt>
+                    <dd className="text-primary" data-slot="account-role">
+                      {session.account.global_role}
+                    </dd>
+                    <dt className="text-muted">{t("settings.account.credential")}</dt>
+                    <dd className="text-primary" data-slot="account-credential">
+                      {credentialLabel}
+                    </dd>
+                    <dt className="text-muted">{t("settings.account.profile")}</dt>
+                    <dd className="truncate text-secondary">{auth.profile?.name ?? "—"}</dd>
+                    <dt className="text-muted">{t("settings.account.server")}</dt>
+                    <dd className="truncate font-mono text-[10px] text-secondary">
+                      {auth.profile?.server_url ?? "—"}
+                    </dd>
+                  </dl>
+
+                  <form
+                    onSubmit={(event) => void handleChangePassword(event)}
+                    className="space-y-2 rounded-sm border border-subtle bg-panel p-2.5"
+                    data-slot="account-password-form"
+                    noValidate
+                  >
+                    <div>
+                      <p className="text-xs font-medium text-secondary">
+                        {t("settings.account.changeTitle")}
+                      </p>
+                      <p className="mt-0.5 text-[10px] leading-relaxed text-muted">
+                        {canChangePassword
+                          ? t("settings.account.changeHint")
+                          : t("settings.account.changeUnavailable")}
+                      </p>
+                    </div>
+                    {canChangePassword ? (
+                      <>
+                        <div className="grid gap-2 sm:grid-cols-3">
+                          <label className="space-y-1" htmlFor="settings-current-password">
+                            <span className="block text-[10px] text-secondary">
+                              {t("settings.account.currentPassword")}
+                            </span>
+                            <Input
+                              id="settings-current-password"
+                              type="password"
+                              value={currentPassword}
+                              onChange={(event) => setCurrentPassword(event.target.value)}
+                              autoComplete="current-password"
+                            />
+                          </label>
+                          <label className="space-y-1" htmlFor="settings-new-password">
+                            <span className="block text-[10px] text-secondary">
+                              {t("settings.account.newPassword")}
+                            </span>
+                            <Input
+                              id="settings-new-password"
+                              type="password"
+                              value={newPassword}
+                              onChange={(event) => setNewPassword(event.target.value)}
+                              autoComplete="new-password"
+                            />
+                          </label>
+                          <label className="space-y-1" htmlFor="settings-confirm-password">
+                            <span className="block text-[10px] text-secondary">
+                              {t("settings.account.confirmPassword")}
+                            </span>
+                            <Input
+                              id="settings-confirm-password"
+                              type="password"
+                              value={confirmPassword}
+                              onChange={(event) => setConfirmPassword(event.target.value)}
+                              autoComplete="new-password"
+                            />
+                          </label>
+                        </div>
+                        {passwordError ? (
+                          <p
+                            role="alert"
+                            data-slot="account-password-error"
+                            className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
+                          >
+                            {passwordErrorText(passwordError)}
+                          </p>
+                        ) : null}
+                        {passwordStatus === "changed" ? (
+                          <p
+                            role="status"
+                            data-slot="account-password-changed"
+                            className="rounded-sm border border-success-border bg-success-bg px-2 py-1 text-xs text-success"
+                          >
+                            {t("settings.account.changed")}
+                          </p>
+                        ) : null}
+                        <Button
+                          type="submit"
+                          variant="primary"
+                          size="sm"
+                          disabled={passwordStatus === "saving"}
+                        >
+                          <KeyRound className="size-3.5" aria-hidden="true" />
+                          {passwordStatus === "saving"
+                            ? t("settings.account.saving")
+                            : t("settings.account.savePassword")}
+                        </Button>
+                      </>
+                    ) : null}
+                  </form>
+
+                  <div className="space-y-2 rounded-sm border border-subtle bg-panel p-2.5">
+                    <p className="text-[10px] leading-relaxed text-muted">
+                      {t("settings.account.signOutHint")}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => handleSignOut(false)}
+                      >
+                        <LogOut className="size-3.5" aria-hidden="true" />
+                        {t("settings.account.signOut")}
+                      </Button>
+                      {credentialKind === "pat" ? (
+                        <Button
+                          type="button"
+                          variant="danger"
+                          size="sm"
+                          onClick={() => handleSignOut(true)}
+                        >
+                          {t("settings.account.signOutRevoke")}
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <p className="text-xs text-muted">{t("settings.account.notSignedIn")}</p>
+              )}
             </TabsContent>
 
             <TabsContent value="notifications" className="mt-3 space-y-2.5">

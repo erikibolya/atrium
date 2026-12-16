@@ -40,7 +40,7 @@ import {
   type StatusTone,
 } from "@atrium/ui";
 
-import { createApiClient, type BoardSnapshot, type ProjectView } from "../../lib/api/client";
+import { createApiClient, type BoardSnapshot } from "../../lib/api/client";
 import { toAtriumApiError } from "../../lib/api/errors";
 import { useAuth } from "../../lib/auth/AuthContext";
 import { normalizeDeepLinkAction } from "../../lib/auth/validation";
@@ -72,7 +72,15 @@ import {
   PairingConnection,
   createDesktopPairingClient,
 } from "../../modules/capture/connection";
-import { createHubApi, type HubModuleProps } from "../../modules/hub";
+import {
+  HubI18nProvider,
+  ProjectSettingsDialog,
+  createHubApi,
+  derivePermissions,
+  type HubModuleProps,
+  type ProjectView,
+  type SessionView,
+} from "../../modules/hub";
 import {
   StudioModule,
   createStudioApi,
@@ -390,6 +398,9 @@ export function RuntimeShell({
   const projectClientRef = React.useRef<RealtimeStreamClient<BoardSnapshot> | null>(null);
 
   const [selectedProjectId, setSelectedProjectId] = React.useState<string | null>(null);
+  const selectedProjectRef = React.useRef<string | null>(selectedProjectId);
+  selectedProjectRef.current = selectedProjectId;
+  const notificationsFetchedProjectRef = React.useRef<string | null>(null);
   const [hubTaskId, setHubTaskId] = React.useState<string | null>(null);
   const [activeModule, setActiveModule] = React.useState<ModuleId>(
     () => moduleForWindowLabel(windowLabel).id,
@@ -397,24 +408,57 @@ export function RuntimeShell({
   const [inspectorOpen, setInspectorOpen] = React.useState(true);
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
+  const [projectSettingsOpen, setProjectSettingsOpen] = React.useState(false);
   const [notificationsOpen, setNotificationsOpen] = React.useState(false);
   const [permissionState, setPermissionState] = React.useState("unavailable");
 
   const profile = auth.profile ?? undefined;
   const profileId = profile?.id;
 
-  // Localized project list (shared TanStack query key with RuntimeHub).
+  // Shared project list (active + archived) with HubModule/RuntimeHub.
   const projectsQuery = useQuery({
     queryKey: queryKeys.projects,
-    queryFn: async (): Promise<ProjectView[]> => {
-      const result = await apiClient.listProjects();
-      return Array.isArray(result.data?.items) ? result.data.items : [];
-    },
+    queryFn: (): Promise<ProjectView[]> => hubApi.listProjects(),
   });
   const projects = projectsQuery.data ?? [];
   const selectedProject =
     projects.find((project) => project.id === selectedProjectId) ?? null;
   const projectLabel = selectedProject?.name ?? t("shell.project.none");
+  const projectSettingsPermissions = React.useMemo(() => {
+    const session = auth.session
+      ? ({
+          ...auth.session,
+          available_projects: auth.session.available_projects ?? [],
+        } as unknown as SessionView)
+      : null;
+    return derivePermissions(session, selectedProject);
+  }, [auth.session, selectedProject]);
+
+  // Keep one valid project selected across shell top dropdown, Hub left list, Hub select,
+  // Capture and Brief.
+  React.useEffect(() => {
+    setProjectSettingsOpen(false);
+  }, [selectedProjectId]);
+
+  React.useEffect(() => {
+    if (projectsQuery.isPending) return;
+    if (selectedProjectId && projects.some((project) => project.id === selectedProjectId)) {
+      return;
+    }
+    if (projects.length === 0) {
+      if (selectedProjectId !== null) {
+        setSelectedProjectId(null);
+        setHubTaskId(null);
+      }
+      return;
+    }
+    const next =
+      projects.find((project) => project.status !== "archived") ?? projects[0] ?? null;
+    if (next && next.id !== selectedProjectId) {
+      setSelectedProjectId(next.id);
+      setHubTaskId(null);
+    }
+  }, [projects, projectsQuery.isPending, selectedProjectId]);
 
   React.useEffect(() => {
     document.title = windowLabel === "hub" ? "Atrium" : WINDOW_META[windowLabel].productName;
@@ -447,7 +491,11 @@ export function RuntimeShell({
       snapshot: {
         fetch: async () => {
           try {
-            const { snapshot, streamSeq } = await apiClient.listNotificationsSnapshot();
+            const projectId = selectedProjectRef.current;
+            notificationsFetchedProjectRef.current = projectId;
+            const { snapshot, streamSeq } = await apiClient.listNotificationsSnapshot(
+              projectId ?? undefined,
+            );
             return { snapshot: snapshot ?? EMPTY_NOTIFICATIONS_SNAPSHOT, asOfSeq: streamSeq };
           } catch (error) {
             notificationsStore.setError(toAtriumApiError(error).code);
@@ -455,12 +503,38 @@ export function RuntimeShell({
           }
         },
         apply: (snapshot) => {
-          notificationsStore.applySnapshot(snapshot);
-          delivery.markSnapshotLoaded(snapshot.items.map((item) => item.id));
+          const currentProject = selectedProjectRef.current;
+          const staleAttentionScope =
+            currentProject !== null &&
+            notificationsFetchedProjectRef.current !== currentProject;
+          const applied = staleAttentionScope
+            ? {
+                ...snapshot,
+                needs_attention_items: notificationsStore.getState().needsAttentionItems,
+                needs_attention_count: notificationsStore.getState().needsAttentionCount,
+              }
+            : snapshot;
+          notificationsStore.applySnapshot(applied);
+          delivery.markSnapshotLoaded(applied.items.map((item) => item.id));
         },
       },
       onEvent: (event) => {
         if (isNotificationEvent(event)) {
+          const hasInlineNotification =
+            event.payload.notification !== null &&
+            typeof event.payload.notification === "object";
+          if (event.type === "notification.created" && !hasInlineNotification) {
+            // Server `notification.created` payload carries ids/kind only; refresh the
+            // authoritative notification snapshot so the center shows the real row.
+            void (async () => {
+              const snapshot = await notificationsStore.loadSnapshot(
+                selectedProjectRef.current ?? undefined,
+              );
+              if (snapshot) {
+                delivery.markSnapshotLoaded(snapshot.items.map((item) => item.id));
+              }
+            })();
+          }
           void delivery.handleRealtimeEvent(event);
         } else {
           queryBridge.apply(event);
@@ -477,6 +551,13 @@ export function RuntimeShell({
       setAccountConnection("idle");
     };
   }, [apiClient, delivery, notificationsStore, profileId, queryBridge, runtime.native]);
+
+  // Refresh the project-scoped needs-attention projection when selection changes without
+  // restarting the account SSE stream or discarding live notifications.
+  React.useEffect(() => {
+    if (!profileId || !selectedProjectId) return;
+    void notificationsStore.loadNeedsAttention(selectedProjectId);
+  }, [notificationsStore, profileId, selectedProjectId]);
 
   // Project stream when a project is selected; snapshot is the board snapshot with stream seq.
   React.useEffect(() => {
@@ -506,6 +587,7 @@ export function RuntimeShell({
         },
         apply: (snapshot) => {
           queryClient.setQueryData(queryKeys.board(projectId), snapshot);
+          void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
         },
       },
       onEvent: (event) => queryBridge.apply(event),
@@ -800,13 +882,8 @@ export function RuntimeShell({
                     </DropdownMenuRadioGroup>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
-                      onSelect={() =>
-                        toast({
-                          title: t("shell.project.settings"),
-                          description: t("shell.project.settingsPending"),
-                          variant: "default",
-                        })
-                      }
+                      disabled={!selectedProject}
+                      onSelect={() => setProjectSettingsOpen(true)}
                     >
                       {t("shell.project.settings")}
                     </DropdownMenuItem>
@@ -1111,7 +1188,9 @@ export function RuntimeShell({
           onOpen={handleOpenNotification}
           onRetry={() => {
             void (async () => {
-              const snapshot = await notificationsStore.loadSnapshot();
+              const snapshot = await notificationsStore.loadSnapshot(
+                selectedProjectRef.current ?? undefined,
+              );
               if (snapshot) {
                 delivery.markSnapshotLoaded(snapshot.items.map((item) => item.id));
               }
@@ -1199,6 +1278,22 @@ export function RuntimeShell({
         onOpenChange={setSettingsOpen}
         permissionState={permissionState}
       />
+
+      {selectedProject && projectSettingsOpen ? (
+        <HubI18nProvider locale={locale === "cs" ? "cs" : "en"}>
+          <ProjectSettingsDialog
+            api={hubApi}
+            project={selectedProject}
+            open={projectSettingsOpen}
+            onOpenChange={setProjectSettingsOpen}
+            permissions={projectSettingsPermissions}
+            onDeleted={() => {
+              setProjectSettingsOpen(false);
+              setHubTaskId(null);
+            }}
+          />
+        </HubI18nProvider>
+      ) : null}
     </TooltipProvider>
   );
 }

@@ -265,7 +265,51 @@ describe("RealtimeStreamClient snapshot-first recovery", () => {
     expect(events[1]!.type).toBe("task.updated");
   });
 
-  it("detects a seq gap, buffers live events while refetching the snapshot, drops stale ones and resumes from the new seq", async () => {
+  it("tolerates global seq gaps on filtered streams and keeps a monotonic Last-Event-ID cursor", async () => {
+    const { client, transport, scheduler, fetchSnapshot, events, resets, unknown } = setupClient({
+      snapshot: [{ snapshot: { name: "initial" }, asOfSeq: 10 }],
+    });
+    client.start();
+    await flush();
+    transport.event(makeEvent({ seq: 11, type: "task.updated" }));
+    expect(events.map((event) => event.seq)).toEqual([11]);
+
+    // Server seq is global while the project stream is filtered; seq 12 belongs to another
+    // project. seq 13 must apply directly without snapshot recovery.
+    transport.event(makeEvent({ seq: 13, type: "task.updated" }));
+    expect(events.map((event) => event.seq)).toEqual([11, 13]);
+    expect(resets).toEqual([]);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+    expect(client.getLastEventId()).toBe(13);
+    expect(client.getState()).toBe("live");
+
+    // Late/duplicate events <= cursor are ignored and never move Last-Event-ID backwards.
+    transport.event(makeEvent({ seq: 12, type: "task.updated" }));
+    transport.event(makeEvent({ seq: 11, type: "task.updated" }));
+    expect(events.map((event) => event.seq)).toEqual([11, 13]);
+    expect(client.getLastEventId()).toBe(13);
+
+    // Cursor advances across further gaps, including unknown event types.
+    transport.event(makeEvent({ seq: 19, type: "future.unknown" }));
+    expect(unknown.map((event) => event.seq)).toEqual([19]);
+    expect(client.getLastEventId()).toBe(19);
+    transport.event(makeEvent({ seq: 25, type: "task.updated" }));
+    expect(events.map((event) => event.seq)).toEqual([11, 13, 25]);
+    expect(resets).toEqual([]);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+
+    // Reconnect preserves the latest monotonic cursor.
+    transport.close(200);
+    expect(client.getState()).toBe("reconnecting");
+    expect(client.getLastEventId()).toBe(25);
+    scheduler.runNext();
+    await flush();
+    expect(transport.opens).toHaveLength(2);
+    expect(transport.opens[1]!.lastEventId).toBe(25);
+    expect(client.getState()).toBe("live");
+  });
+
+  it("applies buffered events with gaps during snapshot recovery without another repair loop", async () => {
     const recovery = deferred<{ snapshot: unknown; asOfSeq: number }>();
     const { client, transport, fetchSnapshot, applySnapshot, events, resets, states } = setupClient({
       snapshot: [
@@ -278,37 +322,39 @@ describe("RealtimeStreamClient snapshot-first recovery", () => {
     transport.event(makeEvent({ seq: 11, type: "task.updated" }));
     expect(events).toHaveLength(1);
 
-    // Gap: seq 13 arrives while seq 12 is missing -> recovery + snapshot refetch.
-    transport.event(makeEvent({ seq: 13, type: "task.updated" }));
+    // True stream reset triggers recovery + snapshot refetch.
+    const reset = makeEvent({
+      seq: 20,
+      type: "stream.reset",
+      payload: { reason: "cursor_expired", snapshot_required: true },
+    });
+    transport.event(reset);
     await flush();
-    expect(resets.some((reason) => reason.startsWith("seq_gap"))).toBe(true);
+    expect(resets).toContain("cursor_expired");
     expect(fetchSnapshot).toHaveBeenCalledTimes(2);
     expect(client.getState()).toBe("reconnecting");
 
-    // Events continue arriving on the old stream while the snapshot fetch is pending.
-    const bufferedStale = makeEvent({ seq: 13, type: "task.updated" });
-    const buffered13 = makeEvent({ seq: 13, type: "task.updated" });
+    // Live events keep arriving on the old stream; some belong to other projects.
     const buffered14 = makeEvent({ seq: 14, type: "task.updated" });
-    const buffered15 = makeEvent({ seq: 15, type: "run.status_changed" });
-    // Same seq as snapshot as_of_seq should be dropped; 14/15 apply in order after snapshot.
-    recovery.resolve({ snapshot: { name: "recovered" }, asOfSeq: 13 });
+    const buffered21 = makeEvent({ seq: 21, type: "task.updated" });
+    const buffered25 = makeEvent({ seq: 25, type: "run.status_changed" });
+    transport.event(buffered14);
+    transport.event(buffered21);
+    transport.event(buffered25);
+    recovery.resolve({ snapshot: { name: "recovered" }, asOfSeq: 20 });
     await flush();
-    transport.chunk(`data: ${JSON.stringify(bufferedStale)}\n\n`);
-    // The old stream was already closed and a new transport open happened after flush; emit on new.
-    const currentHandlers = transport.handlers;
-    currentHandlers?.onChunk(`data: ${JSON.stringify(buffered13)}\n\n`);
-    currentHandlers?.onChunk(`data: ${JSON.stringify(buffered14)}\n\n`);
-    currentHandlers?.onChunk(`data: ${JSON.stringify(buffered15)}\n\n`);
-    expect(applySnapshot).toHaveBeenLastCalledWith({ name: "recovered" }, 13);
-    expect(events.map((event) => event.seq)).toEqual([11, 14, 15]);
-    expect(client.getLastEventId()).toBe(15);
-    expect(transport.opens[1]!.lastEventId).toBe(13);
+    expect(applySnapshot).toHaveBeenLastCalledWith({ name: "recovered" }, 20);
+    // Buffered <= as_of_seq dropped; newer events apply even with gaps in their own sequence.
+    expect(events.map((event) => event.seq)).toEqual([11, 21, 25]);
+    expect(client.getLastEventId()).toBe(25);
+    expect(transport.opens[1]!.lastEventId).toBe(25);
     expect(states).toContain("reconnecting");
     expect(client.getState()).toBe("live");
+    expect(resets).not.toContain("seq_gap");
 
-    // Replaying seq 14 after resume is ignored.
-    transport.event(buffered14);
-    expect(events.map((event) => event.seq)).toEqual([11, 14, 15]);
+    // Replaying seq 21 after resume is ignored.
+    transport.event(buffered21);
+    expect(events.map((event) => event.seq)).toEqual([11, 21, 25]);
   });
 
   it("buffers live events during recovery before applying snapshot and drops events <= as_of_seq", async () => {
