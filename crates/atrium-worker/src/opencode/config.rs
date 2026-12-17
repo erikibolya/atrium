@@ -29,7 +29,12 @@ pub const DEFAULT_EVENT_PATH: &str = "/api/event";
 /// Legacy SSE event stream endpoint path used as fallback when v2 is unavailable.
 pub const LEGACY_EVENT_PATH: &str = "/event";
 /// Default per-request timeout for control API calls.
-pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// Control calls (create session, prompt enqueue, transcript/stats reads) can take longer than a
+/// few seconds when several OpenCode servers start concurrently on one worker; a short 5 s timeout
+/// surfaced as transient `opencode_timeout`/`reviewer_config_failed` blocks. The prompt wall-clock
+/// timeout and SSE idle timeout still bound actual agent/reviewer work.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default health/version probe timeout.
 pub const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 /// Default TCP connect timeout.

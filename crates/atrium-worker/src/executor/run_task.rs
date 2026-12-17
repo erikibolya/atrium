@@ -2021,11 +2021,21 @@ fn failure_agent_stats(failure: &SessionFailure, redactor: &ExecRedactor) -> Opt
 }
 
 fn reviewer_failure_from_session(failure: &SessionFailure, redactor: &ExecRedactor) -> ExecFailure {
-    let mut exec_failure = reviewer_config_failure(
-        "reviewer_config_failed",
-        format!("Reviewer was unavailable: {}", failure.error.detail()),
-        redactor,
-    )
+    let message = format!("Reviewer was unavailable: {}", failure.error.detail());
+    let mut exec_failure = if matches!(failure.error, crate::opencode::OpenCodeError::Timeout { .. })
+    {
+        // A control/stream timeout is infrastructure-shaped: let the task retry on its
+        // infrastructure budget instead of blocking it as a reviewer configuration failure.
+        ExecFailure::new(
+            FailureReason::Timeout,
+            "reviewer_timeout",
+            true,
+            message,
+            redactor,
+        )
+    } else {
+        reviewer_config_failure("reviewer_config_failed", message, redactor)
+    }
     .with_diagnostic("stage", json!("reviewer"), redactor)
     .with_diagnostic("opencode_error_code", json!(failure.error.code()), redactor);
     if let Some(session_id) = &failure.session_id {
