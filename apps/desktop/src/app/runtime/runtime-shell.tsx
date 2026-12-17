@@ -1108,7 +1108,6 @@ export function RuntimeShell({
               locale={locale}
               now={runtime.now}
               onOpenTask={handleCaptureOpenTask}
-              onOpenHub={() => setActiveModule("hub")}
               connectionSlot={
                 <PairingConnection
                   locale={locale}

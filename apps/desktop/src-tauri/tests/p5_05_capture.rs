@@ -1362,6 +1362,18 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
     .unwrap_err();
     assert_eq!(create_error.code, "invalid_request");
 
+    let bad_queue = atrium_desktop_lib::capture::upload::perform_create_task(
+        None,
+        &state,
+        None,
+        CAPTURE_ID,
+        "key-queue",
+        &json!({ "title": "Fix overlap", "queue": "yes" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_queue.code, "invalid_request");
+
     let attach_error = atrium_desktop_lib::capture::upload::perform_attach_capture(
         None,
         &state,
@@ -1392,7 +1404,12 @@ async fn authenticated_transport_fails_closed_without_credentials_or_valid_ids()
         None,
         CAPTURE_ID,
         "key-3",
-        &json!({ "title": "Fix overlap" }),
+        &json!({
+            "title": "Fix overlap",
+            "kind": "implementation",
+            "role_key": "orchestrator",
+            "queue": true
+        }),
     )
     .await
     .unwrap_err();

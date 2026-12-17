@@ -117,6 +117,7 @@ function sanitizeRequestBody(request: CreateTaskFromCaptureInput | AttachCapture
           "retry_guidance",
           "role_key",
           "round_id",
+          "queue",
         ]
       : ["task_id", "kind", "summary"];
   const out: Record<string, unknown> = {};

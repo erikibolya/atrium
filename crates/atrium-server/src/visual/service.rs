@@ -52,7 +52,8 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::model::{CancelTaskRequest, CreateTaskInput, QueueActor, TaskRecord};
 use crate::queue::rows::{TASK_COLUMNS, map_task_row};
 use crate::queue::{
-    NewEvent, append_event_in_tx, cancel_task_in_tx, create_task_in_tx, lock_task_in_tx,
+    EnqueueRunTaskRequest, NewEvent, TaskTransitionInput, append_event_in_tx, cancel_task_in_tx,
+    create_task_in_tx, enqueue_run_task_in_tx, lock_task_in_tx, transition_task_in_tx,
 };
 use crate::visual::media::{
     ParsedCaptureUpload, ScrubbedTraceDocument, detect_and_validate_media, parse_and_scrub_trace,
@@ -1291,9 +1292,86 @@ pub(crate) async fn create_task_from_capture(
         actor: actor.queue_actor(),
         now,
     };
-    let task = create_task_in_tx(&mut tx, &task_input)
+    let mut task = create_task_in_tx(&mut tx, &task_input)
         .await
         .map_err(crate::api::access::map_queue_error)?;
+    if request.queue {
+        let ready = transition_task_in_tx(
+            &mut tx,
+            &TaskTransitionInput {
+                task_id: task.id,
+                expected_status: Some(task.status),
+                expected_revision: Some(task.revision),
+                to: TaskStatus::Ready,
+                reason: Some("capture_intake_queued".to_owned()),
+                attempt_budget: None,
+                actor: actor.queue_actor(),
+                now,
+            },
+        )
+        .await
+        .map_err(crate::api::access::map_queue_error)?;
+        let _ = ready;
+        enqueue_run_task_in_tx(
+            &mut tx,
+            &EnqueueRunTaskRequest {
+                task_id: task.id,
+                idempotency_key: None,
+                payload: json!({}),
+                priority: None,
+                actor: actor.queue_actor(),
+                now,
+            },
+        )
+        .await
+        .map_err(crate::api::access::map_queue_error)?;
+        task = lock_task_in_tx(&mut tx, task.id)
+            .await
+            .map_err(crate::api::access::map_queue_error)?
+            .ok_or_else(ApiError::internal_error)?;
+    }
+    let mut study_id: Option<Uuid> = None;
+    if task.kind == TaskKind::DesignStudy {
+        let brief: String = task.description.chars().take(16_000).collect();
+        let created_study = crate::design::service::insert_study_for_task_in_tx(
+            &mut tx,
+            task.project_id,
+            task.id,
+            &task.title,
+            (!brief.trim().is_empty()).then_some(brief.as_str()),
+            actor.account_id,
+            now,
+        )
+        .await?;
+        study_id = Some(created_study);
+        let design_event = NewEvent::new(
+            "design.study_created",
+            Some(task.project_id),
+            actor.queue_actor(),
+            json!({
+                "study_id": created_study.to_string(),
+                "task_id": task.id.to_string(),
+                "status": "draft",
+                "state": "draft",
+            }),
+            now,
+        )
+        .with_links(Some(task.id), None, None)
+        .with_resource("design_study", created_study.to_string(), Some(1));
+        append_event_in_tx(&mut tx, &design_event)
+            .await
+            .map_err(crate::api::access::map_queue_error)?;
+        let study_audit = AuditRecord::custom(format_audit_actor(actor), "design.study.created")
+            .with_project_id(task.project_id)
+            .with_target_ref("design_study", created_study)
+            .with_metadata(json!({
+                "study_id": created_study.to_string(),
+                "task_id": task.id.to_string(),
+                "status": "draft",
+                "state": "draft",
+            }));
+        record_audit_in_tx(&mut tx, context, study_audit).await?;
+    }
     let (_, created_by_kind, created_by_id, created_by_account_id) = actor_string(actor);
     let round_id = Uuid::now_v7();
     repo::insert_round_in_tx(
@@ -1377,6 +1455,8 @@ pub(crate) async fn create_task_from_capture(
         "capture_id": capture_id.to_string(),
         "round_id": round_id.to_string(),
         "kind": task.kind.as_str(),
+        "queued": request.queue,
+        "study_id": study_id.map(|id| id.to_string()),
     }));
     record_audit_in_tx(&mut tx, context, audit).await?;
     let task_view = task_view_from_record(&task)?;

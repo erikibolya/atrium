@@ -478,25 +478,14 @@ describe("P5-05 annotation editor UI, geometry, notes, keyboard and CS localizat
   });
 });
 
-describe("P5-05 drafts, offline queue, submit receipt and task actions UI", () => {
-  it("saves draft offline, queues it, uploads when online and shows receipt + task actions", async () => {
+describe("P5-05 drafts, upload queue and one-step create actions", () => {
+  it("saves a draft locally and Create task uploads, queues an orchestrator task and opens it", async () => {
     const provider = createFakeProvider();
     const api = createFakeApi();
     const storage = createFakeStorage();
     const onOpenTask = vi.fn();
-    const onOpenHub = vi.fn();
-    let runtime: CaptureRuntimeContext = makeRuntime({
-      connection: "offline",
-      authStatus: "authenticated",
-    });
-    const view = renderModule({
-      provider,
-      api,
-      storage,
-      runtime,
-      onOpenTask,
-      onOpenHub,
-    });
+    const runtime = makeRuntime();
+    renderModule({ provider, api, storage, runtime, onOpenTask });
     const user = userEvent.setup();
     await screen.findByRole("button", { name: /Display 1/ });
     await user.click(screen.getByTestId("capture-capture-button"));
@@ -509,6 +498,15 @@ describe("P5-05 drafts, offline queue, submit receipt and task actions UI", () =
     fireEvent.change(screen.getByLabelText("Summary"), {
       target: { value: "Footer overlap token=summarysecret" },
     });
+
+    // Only Save draft, Create task and Create design study are offered (no separate submit/receipt).
+    expect(screen.getByTestId("capture-save-draft")).toBeInTheDocument();
+    expect(screen.getByTestId("capture-create-task")).toBeInTheDocument();
+    expect(screen.getByTestId("capture-create-study")).toBeInTheDocument();
+    expect(screen.queryByTestId("capture-submit")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("capture-receipt")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Hub" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Task ID")).not.toBeInTheDocument();
 
     await user.click(screen.getByTestId("capture-save-draft"));
     expect(await screen.findByTestId("capture-notice")).toHaveTextContent(
@@ -524,83 +522,41 @@ describe("P5-05 drafts, offline queue, submit receipt and task actions UI", () =
     await waitFor(() =>
       expect(screen.getByTestId("capture-drafts-panel")).toHaveTextContent("Local draft"),
     );
-    expect(screen.getByTestId("capture-drafts-panel")).toHaveTextContent("Display 1");
 
-    // Submit while offline: queued locally, no API call, waiting-for-connection badge.
-    await user.click(screen.getByTestId("capture-submit"));
-    await waitFor(() =>
-      expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Waiting for connection"),
+    // Create task uploads the capture and queues an Aria orchestrator goal in one action.
+    await user.click(screen.getByTestId("capture-create-task"));
+    const result = await screen.findByTestId("capture-action-result");
+    expect(screen.getByTestId("capture-notice")).toHaveTextContent(
+      "Task created and queued.",
     );
-    expect(api.calls.upload).toHaveLength(0);
-    expect(storage.snapshot()[0]!.upload_state).toBe("queued");
-    expect(screen.getByTestId("capture-offline-banner")).toBeInTheDocument();
-
-    // Reconnect: the queue flushes automatically with the same idempotency key.
-    runtime = makeRuntime({ connection: "online", authStatus: "authenticated" });
-    view.rerender(
-      <CaptureModule
-        provider={provider}
-        api={api}
-        storage={storage}
-        runtime={runtime}
-        now={() => FIXED_NOW}
-        onOpenTask={onOpenTask}
-        onOpenHub={onOpenHub}
-      />,
-    );
-    const receiptPanel = await screen.findByTestId("capture-receipt");
+    expect(result).toHaveTextContent(TASK_ID);
     expect(api.calls.upload).toHaveLength(1);
-    const request = api.calls.upload[0]!;
-    expect(request.idempotency_key).toBe(savedDraft.idempotency_key);
-    expect(request.project_id).toBe(PROJECT_ID);
-    expect(request.metadata.source).toBe("desktop");
-    expect(request.metadata.summary).toContain("[REDACTED]");
-    expect(request.metadata.annotations).toHaveLength(1);
-    expect(request.media.base64).not.toBe("");
-    expect(receiptPanel).toHaveTextContent("Receipt");
-    expect(receiptPanel).toHaveTextContent(CAPTURE_ID);
-    expect(receiptPanel).toHaveTextContent(ROUND_ID);
-    expect(receiptPanel).toHaveTextContent("Round 1");
+    const upload = api.calls.upload[0]!;
+    expect(upload.idempotency_key).toBe(savedDraft.idempotency_key);
+    expect(upload.project_id).toBe(PROJECT_ID);
+    expect(upload.metadata.source).toBe("desktop");
+    expect(upload.metadata.summary).toContain("[REDACTED]");
+    expect(upload.metadata.annotations).toHaveLength(1);
+    expect(upload.media.base64).not.toBe("");
+    expect(api.calls.createTask).toHaveLength(1);
+    expect(api.calls.createTask[0]).toMatchObject({
+      capture_id: CAPTURE_ID,
+      request: {
+        title: "Footer overlap token=[REDACTED]",
+        kind: "implementation",
+        role_key: "orchestrator",
+        queue: true,
+      },
+    });
+    expect(api.calls.createTask[0]!.idempotency_key).toMatch(/^desktop-task:/);
     expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Uploaded");
-    expect(screen.getByTestId("capture-inspector")).toHaveTextContent(
-      "Submitted captures are immutable. Editing creates a new local draft.",
-    );
     expect(storage.snapshot()[0]!.upload_state).toBe("uploaded");
     expect(storage.snapshot()[0]!.receipt?.capture_id).toBe(CAPTURE_ID);
 
-    // Task create/attach actions with validation and receipts.
-    await user.click(screen.getByRole("button", { name: "Create visual task" }));
-    expect(await screen.findByTestId("capture-task-action-error")).toHaveTextContent(
-      "Enter a task title.",
-    );
-    await user.type(screen.getByLabelText("Task title"), "Fix overlapping button");
-    await user.click(screen.getByRole("button", { name: "Create visual task" }));
-    expect(await screen.findByTestId("capture-task-action-result")).toHaveTextContent("Task created");
-    expect(api.calls.createTask[0]).toMatchObject({
-      capture_id: CAPTURE_ID,
-      request: { title: "Fix overlapping button", kind: "visual_task" },
-    });
-    expect(api.calls.createTask[0]!.idempotency_key).toMatch(/^desktop-task:/);
-    expect(screen.getByTestId("capture-task-action-result")).toHaveTextContent(TASK_ID);
-    await user.click(screen.getByRole("button", { name: "Open task" }));
+    await user.click(screen.getByTestId("capture-open-task"));
     expect(onOpenTask).toHaveBeenCalledWith({ projectId: PROJECT_ID, taskId: TASK_ID });
 
-    await user.click(screen.getByRole("button", { name: "Attach capture" }));
-    expect(await screen.findByTestId("capture-task-action-error")).toHaveTextContent(
-      "Enter a task ID.",
-    );
-    await user.type(screen.getByLabelText("Task ID"), TASK_ID);
-    await user.click(screen.getByRole("button", { name: "Attach capture" }));
-    await waitFor(() =>
-      expect(screen.getByTestId("capture-task-action-result")).toHaveTextContent("Capture attached"),
-    );
-    expect(api.calls.attach[0]).toMatchObject({
-      capture_id: CAPTURE_ID,
-      request: { task_id: TASK_ID, kind: "intake" },
-    });
-    expect(api.calls.attach[0]!.idempotency_key).toMatch(/^desktop-attach:/);
-
-    // Editing an uploaded draft forks a new local draft, preserving the receipt on the original.
+    // Editing an uploaded draft forks a new local draft and preserves the original receipt.
     fireEvent.change(screen.getByLabelText("Summary"), {
       target: { value: "Follow-up edit" },
     });
@@ -609,6 +565,7 @@ describe("P5-05 drafts, offline queue, submit receipt and task actions UI", () =
         "Editing created a new local draft.",
       ),
     );
+    expect(screen.queryByTestId("capture-action-result")).not.toBeInTheDocument();
     expect(storage.snapshot()).toHaveLength(2);
     const fork = storage.snapshot().find((draft) => draft.draft_id !== savedDraft.draft_id)!;
     expect(fork.upload_state).toBe("local");
@@ -617,7 +574,35 @@ describe("P5-05 drafts, offline queue, submit receipt and task actions UI", () =
     const original = storage.snapshot().find((draft) => draft.draft_id === savedDraft.draft_id)!;
     expect(original.upload_state).toBe("uploaded");
     expect(original.receipt?.capture_id).toBe(CAPTURE_ID);
-    expect(screen.getByTestId("capture-drafts-panel")).toHaveTextContent("Uploaded");
+  });
+
+  it("Create design study uploads and creates a design study with an auto-derived title", async () => {
+    const provider = createFakeProvider();
+    const api = createFakeApi();
+    const storage = createFakeStorage();
+    const onOpenTask = vi.fn();
+    renderModule({ provider, api, storage, runtime: makeRuntime(), onOpenTask });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    await user.click(screen.getByTestId("capture-capture-button"));
+    await screen.findByTestId("capture-editor");
+    fireEvent.change(screen.getByLabelText("Summary"), {
+      target: { value: "Redesign checkout footer" },
+    });
+
+    await user.click(screen.getByTestId("capture-create-study"));
+    expect(await screen.findByTestId("capture-action-result")).toHaveTextContent(TASK_ID);
+    expect(screen.getByTestId("capture-notice")).toHaveTextContent("Design study created.");
+    expect(api.calls.upload).toHaveLength(1);
+    expect(api.calls.createTask[0]).toMatchObject({
+      capture_id: CAPTURE_ID,
+      request: { title: "Redesign checkout footer", kind: "design_study" },
+    });
+    expect(api.calls.createTask[0]!.request.role_key).toBeUndefined();
+    expect(api.calls.createTask[0]!.request.queue).toBeUndefined();
+    expect(api.calls.createTask[0]!.idempotency_key).toMatch(/^desktop-design_study:/);
+    await user.click(screen.getByTestId("capture-open-task"));
+    expect(onOpenTask).toHaveBeenCalledWith({ projectId: PROJECT_ID, taskId: TASK_ID });
   });
 
   it("shows typed upload errors, retry/cancel queue controls and restores/deletes drafts with confirmation", async () => {
@@ -671,16 +656,20 @@ describe("P5-05 drafts, offline queue, submit receipt and task actions UI", () =
     await waitFor(() => expect(storage.snapshot().map((d) => d.draft_id)).toEqual([DRAFT_ID]));
     expect(await screen.findByTestId("capture-setup")).toBeInTheDocument();
 
-    // Capture -> submit -> 413 typed error -> failed status -> retry succeeds.
+    // Create task -> upload 413 typed error -> failed draft -> retry upload -> create succeeds.
     await user.click(screen.getByTestId("capture-capture-button"));
     await screen.findByTestId("capture-editor");
-    await user.click(screen.getByTestId("capture-submit"));
+    await user.click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-error")).toHaveTextContent(
+      "The capture exceeds the server size limit.",
+    );
     await waitFor(() =>
       expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Upload failed"),
     );
     expect(screen.getByTestId("capture-status-error")).toHaveTextContent(
       "The capture exceeds the server size limit.",
     );
+    expect(api.calls.createTask).toHaveLength(0);
     const failedItem = screen
       .getByTestId("capture-drafts-panel")
       .querySelector('[data-upload-state="failed"]') as HTMLElement;
@@ -689,10 +678,15 @@ describe("P5-05 drafts, offline queue, submit receipt and task actions UI", () =
       "The capture exceeds the server size limit.",
     );
     await user.click(within(failedItem).getByRole("button", { name: /Retry upload:/ }));
-    await screen.findByTestId("capture-receipt");
+    await waitFor(() =>
+      expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Uploaded"),
+    );
     expect(api.calls.upload).toHaveLength(2);
-    expect(screen.getByTestId("capture-status-badge")).toHaveTextContent("Uploaded");
     expect(screen.getByTestId("capture-status-queue")).toHaveTextContent("0 queued · 0 failed");
+    await user.click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-result")).toHaveTextContent(TASK_ID);
+    expect(api.calls.createTask).toHaveLength(1);
+    expect(api.calls.upload).toHaveLength(2);
   });
 
   it("shows authentication-waiting queue state, retry/cancel controls and project requirement", async () => {
@@ -729,7 +723,7 @@ describe("P5-05 drafts, offline queue, submit receipt and task actions UI", () =
     expect(api.calls.upload).toHaveLength(0);
     first.unmount();
 
-    // Project missing: submission shows a localized error without queueing.
+    // Project missing: Create task shows a localized error without uploading.
     const emptyProjects = renderModule({
       provider: createFakeProvider(),
       runtime: makeRuntime({ projects: [], activeProjectId: null }),
@@ -739,11 +733,30 @@ describe("P5-05 drafts, offline queue, submit receipt and task actions UI", () =
     await waitFor(() => expect(emptySource).toHaveAttribute("aria-pressed", "true"));
     await userEvent.setup().click(screen.getByTestId("capture-capture-button"));
     await screen.findByTestId("capture-editor");
-    await userEvent.setup().click(screen.getByTestId("capture-submit"));
-    expect(await screen.findByTestId("capture-submit-error")).toHaveTextContent(
+    await userEvent.setup().click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-error")).toHaveTextContent(
       "Select a project before uploading.",
     );
     expect(emptyProjects.api.calls.upload).toHaveLength(0);
+    expect(emptyProjects.api.calls.createTask).toHaveLength(0);
+    emptyProjects.unmount();
+
+    // Offline: Create task explains the server is unreachable without queuing work.
+    const offline = renderModule({
+      provider: createFakeProvider(),
+      runtime: makeRuntime({ connection: "offline", authStatus: "authenticated" }),
+      storage: createFakeStorage(),
+    });
+    const offlineSource = await screen.findByRole("button", { name: /Display 1/ });
+    await waitFor(() => expect(offlineSource).toHaveAttribute("aria-pressed", "true"));
+    await userEvent.setup().click(screen.getByTestId("capture-capture-button"));
+    await screen.findByTestId("capture-editor");
+    await userEvent.setup().click(screen.getByTestId("capture-create-task"));
+    expect(await screen.findByTestId("capture-action-error")).toHaveTextContent(
+      "The server is unreachable. The draft is saved locally.",
+    );
+    expect(offline.api.calls.upload).toHaveLength(0);
+    expect(offline.api.calls.createTask).toHaveLength(0);
   });
 
   it("exports and imports redacted offline bundles through the dialog without native file dialogs", async () => {

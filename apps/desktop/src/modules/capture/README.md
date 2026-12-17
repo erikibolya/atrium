@@ -61,7 +61,6 @@ const captureRuntime: CaptureRuntimeContext = {
   onOpenTask={({ projectId, taskId }) =>
     runtime.native.windowOpen("hub") /* or deep link to Hub task detail */
   }
-  onOpenHub={() => runtime.native.windowOpen("hub")}
   connectionSlot={<PairingStatusSlot />} // P6-05 pairing/connection seam
 />
 ```
@@ -117,6 +116,13 @@ const captureRuntime: CaptureRuntimeContext = {
 Draft ids/offline queue state (`upload_state`, `idempotency_key`, `retry_count`,
 `next_attempt_at`, `last_error`, `receipt`) persist across restart; interrupted uploads resume
 with the same idempotency key.
+
+The capture editor exposes three actions only: **Save draft** (local), **Create task** and
+**Create design study**. Create task uploads the capture, creates an implementation/orchestrator
+goal with an auto-derived title and atomically queues it (`queue: true`) so Aria plans the work;
+Create design study uploads the capture and creates a Design Studio study with its backing
+`DesignStudy` backlog task. There is no separate Submit/Receipt step; successful actions show
+`Open task` for the created task.
 
 ## Manual screenshot import
 

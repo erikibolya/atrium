@@ -188,6 +188,16 @@ const en = {
     "Submitted captures are immutable. Editing creates a new local draft.",
   "capture.submit.editForked": "Editing created a new local draft.",
 
+  "capture.actions.title": "Actions",
+  "capture.actions.createTask": "Create task",
+  "capture.actions.createTaskWorking": "Creating task…",
+  "capture.actions.createTaskQueued": "Task created and queued.",
+  "capture.actions.createStudy": "Create design study",
+  "capture.actions.createStudyWorking": "Creating design study…",
+  "capture.actions.createStudyDone": "Design study created.",
+  "capture.actions.defaultTaskTitle": "Task from screenshot",
+  "capture.actions.defaultStudyTitle": "Design study from screenshot",
+
   "capture.receipt.createTaskTitle": "Create task from capture",
   "capture.receipt.taskTitle": "Task title",
   "capture.receipt.taskTitlePlaceholder": "e.g. Fix overlapping checkout button",
@@ -436,6 +446,16 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.submit.uploadedWarning":
     "Odeslané snímky jsou neměnné. Úprava vytvoří nový lokální koncept.",
   "capture.submit.editForked": "Úprava vytvořila nový lokální koncept.",
+
+  "capture.actions.title": "Akce",
+  "capture.actions.createTask": "Vytvořit úkol",
+  "capture.actions.createTaskWorking": "Vytváření úkolu…",
+  "capture.actions.createTaskQueued": "Úkol vytvořen a zařazen do fronty.",
+  "capture.actions.createStudy": "Vytvořit design study",
+  "capture.actions.createStudyWorking": "Vytváření design study…",
+  "capture.actions.createStudyDone": "Design study vytvořena.",
+  "capture.actions.defaultTaskTitle": "Úkol ze snímku",
+  "capture.actions.defaultStudyTitle": "Design study ze snímku",
 
   "capture.receipt.createTaskTitle": "Vytvořit úkol ze snímku",
   "capture.receipt.taskTitle": "Název úkolu",

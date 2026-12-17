@@ -487,10 +487,24 @@ async fn create_task_from_capture_handler(
         &["task:write", "capture:write"],
     )
     .await?;
-    require_pat_has_all_scopes(&actor, &["task:write", "capture:write"])?;
     let idempotency_key = parse_idempotency_key(request.headers())?;
     let body: CreateTaskFromCaptureRequest = read_json_body(request).await?;
     body.validate().map_err(body_validation_failed)?;
+    if body.queue {
+        authorize_project(
+            &state,
+            &actor,
+            row.project_id,
+            Capability::TaskQueue,
+            &["task:queue"],
+        )
+        .await?;
+    }
+    let mut required_scopes = vec!["task:write", "capture:write"];
+    if body.queue {
+        required_scopes.push("task:queue");
+    }
+    require_pat_has_all_scopes(&actor, &required_scopes)?;
     let now = state.auth().now();
     let route = format!("POST /api/v1/captures/{capture_id}/task");
     let outcome = create_task_from_capture(

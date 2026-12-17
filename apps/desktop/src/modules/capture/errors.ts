@@ -210,6 +210,9 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
     case "offline":
     case "timeout":
       return "capture.error.network";
+    case "auth_required":
+    case "session_expired":
+      return "capture.error.auth";
     case "project_required":
       return "capture.error.projectRequired";
     case "source_required":

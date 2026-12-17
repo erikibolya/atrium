@@ -231,6 +231,7 @@ fn request_dtos_validate_bounds_and_reject_unknown_fields() {
         retry_guidance: None,
         role_key: None,
         round_id: None,
+        queue: false,
     };
     assert!(empty_title.validate().is_err());
     let valid_task = CreateTaskFromCaptureRequest {
@@ -242,6 +243,7 @@ fn request_dtos_validate_bounds_and_reject_unknown_fields() {
         retry_guidance: None,
         role_key: None,
         round_id: Some(RoundId::from_uuid(Uuid::now_v7())),
+        queue: true,
     };
     assert!(valid_task.validate().is_ok());
     roundtrip(&valid_task);

@@ -27,7 +27,6 @@ import {
   DialogHeader,
   DialogTitle,
   IconButton,
-  Input,
   Panel,
   PanelBody,
   PanelFooter,
@@ -161,6 +160,32 @@ function connectionTone(connection: string): StatusTone {
   return "danger";
 }
 
+function firstTitleLine(text: string | null | undefined): string {
+  if (!text) return "";
+  const line = text
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find((part) => part.length > 0);
+  if (!line) return "";
+  const collapsed = line.replace(/\s+/g, " ");
+  return collapsed.length > 160 ? `${collapsed.slice(0, 157)}…` : collapsed;
+}
+
+function deriveCaptureActionTitle(
+  draft: DesktopCaptureDraft,
+  fallback: string,
+): string {
+  const summary = firstTitleLine(draft.summary);
+  if (summary) return summary;
+  for (const annotation of draft.annotations) {
+    const note = firstTitleLine(annotation.note);
+    if (note) return note;
+  }
+  const pageTitle = firstTitleLine(draft.page_title);
+  if (pageTitle) return pageTitle;
+  return fallback;
+}
+
 export interface CaptureModuleProps {
   provider: CaptureProvider;
   api: CaptureApi;
@@ -172,7 +197,6 @@ export interface CaptureModuleProps {
   /** Default true; tests can disable timer-driven retry scheduling. */
   autoFlush?: boolean;
   onOpenTask?: (task: { projectId: string; taskId: string }) => void;
-  onOpenHub?: () => void;
   downloadBundle?: (filename: string, json: string) => void;
   /** Reserved for P6-05 pairing/connection status; rendered in the header. */
   connectionSlot?: React.ReactNode;
@@ -196,7 +220,6 @@ function CaptureModuleInner({
   initialDraftId,
   autoFlush = true,
   onOpenTask,
-  onOpenHub,
   downloadBundle,
   connectionSlot,
   className,
@@ -354,24 +377,20 @@ function CaptureModuleInner({
     if (active && runtime.projects.some((project) => project.id === active)) return active;
     return null;
   });
-  const [taskIdInput, setTaskIdInput] = React.useState("");
   const [notice, setNotice] = React.useState<CaptureNotice | null>(null);
   const [saveBusy, setSaveBusy] = React.useState(false);
   const [saveError, setSaveError] = React.useState<unknown>(null);
-  const [submitBusy, setSubmitBusy] = React.useState(false);
-  const [submitError, setSubmitError] = React.useState<unknown>(null);
   const [deleteTargetId, setDeleteTargetId] = React.useState<string | null>(null);
 
-  // Receipt task actions.
-  const [taskTitle, setTaskTitle] = React.useState("");
-  const [attachTaskId, setAttachTaskId] = React.useState("");
-  const [taskActionBusy, setTaskActionBusy] = React.useState<"create" | "attach" | null>(null);
-  const [taskActionError, setTaskActionError] = React.useState<unknown>(null);
-  const [taskActionResult, setTaskActionResult] = React.useState<{
-    kind: "create" | "attach";
+  // One-step "Create task" / "Create design study" actions.
+  const [actionBusy, setActionBusy] = React.useState<"task" | "design_study" | null>(null);
+  const [actionError, setActionError] = React.useState<unknown>(null);
+  const [actionResult, setActionResult] = React.useState<{
+    kind: "task" | "design_study";
     receipt: CaptureTaskReceipt;
+    projectId: string;
   } | null>(null);
-  const [taskActionKeys, setTaskActionKeys] = React.useState<Record<string, string>>({});
+  const [actionKeys, setActionKeys] = React.useState<Record<string, string>>({});
 
   // Offline bundle dialog.
   const [bundleDialog, setBundleDialog] = React.useState<{
@@ -388,19 +407,14 @@ function CaptureModuleInner({
   const waiting = captureWaitingReason(runtime);
   const queuedCount = queueSnapshot.drafts.filter((draft) => draft.upload_state === "queued").length;
   const failedCount = queueSnapshot.drafts.filter((draft) => draft.upload_state === "failed").length;
-  const receipt =
-    statusDraft?.upload_state === "uploaded" && statusDraft.receipt ? statusDraft.receipt : null;
 
   const resetTransientMessages = () => {
     setNotice(null);
     setImportError(null);
     setSaveError(null);
-    setSubmitError(null);
-    setTaskActionError(null);
-    setTaskActionResult(null);
-    setTaskActionKeys({});
-    setTaskTitle("");
-    setAttachTaskId("");
+    setActionError(null);
+    setActionResult(null);
+    setActionKeys({});
   };
 
   const openDraftInEditor = React.useCallback(
@@ -415,7 +429,6 @@ function CaptureModuleInner({
             ? runtimeRef.current.activeProjectId
             : null),
       );
-      setTaskIdInput(draft.task_id ?? "");
       setTool("select");
       setZoom(1);
       setDirty(false);
@@ -424,12 +437,8 @@ function CaptureModuleInner({
         setNotice(null);
         setImportError(null);
         setSaveError(null);
-        setSubmitError(null);
-        setTaskActionError(null);
-        setTaskActionResult(null);
-        setTaskActionKeys({});
-        setTaskTitle("");
-        setAttachTaskId("");
+        setActionError(null);
+        setActionResult(null);
       }
     },
     [],
@@ -454,10 +463,9 @@ function CaptureModuleInner({
     setZoom(1);
     setDirty(false);
     setSaveError(null);
-    setSubmitError(null);
-    setTaskActionError(null);
-    setTaskActionResult(null);
-    setTaskActionKeys({});
+    setActionError(null);
+    setActionResult(null);
+    setActionKeys({});
     setNotice(null);
     setCaptureError(null);
     setImportError(null);
@@ -498,7 +506,6 @@ function CaptureModuleInner({
               region,
             })
           : await provider.captureSnapshot({ mode, source_id: selectedSource.id });
-      const trimmedTask = taskIdInput.trim();
       const draft = createScreenshotDraft(snapshot, {
         now: now(),
         projectId:
@@ -506,7 +513,7 @@ function CaptureModuleInner({
           (runtime.activeProjectId && isUuidV7(runtime.activeProjectId)
             ? runtime.activeProjectId
             : null),
-        taskId: trimmedTask && isUuidV7(trimmedTask) ? trimmedTask : null,
+        taskId: null,
       });
       openDraftInEditor(draft, false);
     } catch (error) {
@@ -526,7 +533,6 @@ function CaptureModuleInner({
           now: now(),
           filename: filename ?? (file.name || undefined),
         });
-        const trimmedTask = taskIdInput.trim();
         const draft = createScreenshotDraft(snapshot, {
           now: now(),
           projectId:
@@ -535,7 +541,7 @@ function CaptureModuleInner({
             isUuidV7(runtimeRef.current.activeProjectId)
               ? runtimeRef.current.activeProjectId
               : null),
-          taskId: trimmedTask && isUuidV7(trimmedTask) ? trimmedTask : null,
+          taskId: null,
         });
         openDraftInEditor(draft, false);
         setNotice({ key: "capture.import.success", tone: "success" });
@@ -545,7 +551,7 @@ function CaptureModuleInner({
         setImportBusy(false);
       }
     },
-    [importBusy, now, openDraftInEditor, selectedProjectId, taskIdInput],
+    [importBusy, now, openDraftInEditor, selectedProjectId],
   );
 
   React.useEffect(() => {
@@ -627,7 +633,7 @@ function CaptureModuleInner({
         {
           now: now(),
           projectId: selectedProjectId,
-          taskId: taskIdInput.trim() && isUuidV7(taskIdInput.trim()) ? taskIdInput.trim() : null,
+          taskId: null,
         },
       );
       setRecording(null);
@@ -653,71 +659,67 @@ function CaptureModuleInner({
     }
   };
 
-  const persistCurrentDraft = React.useCallback(async (): Promise<DesktopCaptureDraft | null> => {
-    if (!workingDraft) return null;
-    const trimmedTask = taskIdInput.trim();
-    if (trimmedTask !== "" && !isUuidV7(trimmedTask)) {
-      setSubmitError(
-        new CaptureApiError({
-          code: "validation_failed",
-          message: "Task ID must be a canonical UUIDv7.",
-        }),
+  const persistCurrentDraft = React.useCallback(
+    async (surface: "save" | "action" = "save"): Promise<DesktopCaptureDraft | null> => {
+      if (!workingDraft) return null;
+      const reportError = (error: unknown) => {
+        const typed = toCaptureApiError(error);
+        if (surface === "action") setActionError(typed);
+        else setSaveError(typed);
+      };
+      if (selectedProjectId !== null && !isUuidV7(selectedProjectId)) {
+        reportError(
+          new CaptureApiError({
+            code: "validation_failed",
+            message: "Project ID must be a canonical UUIDv7.",
+          }),
+        );
+        return null;
+      }
+      const patch = {
+        annotations: editorState.annotations,
+        summary,
+        project_id: selectedProjectId,
+      };
+      const existing = queueSnapshot.drafts.find(
+        (draft) => draft.draft_id === workingDraft.draft_id,
       );
-      return null;
-    }
-    const taskId = trimmedTask === "" ? null : trimmedTask;
-    if (selectedProjectId !== null && !isUuidV7(selectedProjectId)) {
-      setSubmitError(
-        new CaptureApiError({
-          code: "validation_failed",
-          message: "Project ID must be a canonical UUIDv7.",
-        }),
-      );
-      return null;
-    }
-    const patch = {
-      annotations: editorState.annotations,
+      try {
+        let result: { draft: DesktopCaptureDraft; forked: boolean };
+        if (existing) {
+          if (!dirty) return existing;
+          result = await queue.editDraft(existing.draft_id, patch);
+        } else {
+          const edited = applyDraftEdits(workingDraft, patch, now());
+          await queue.saveLocal(edited.draft);
+          result = { draft: edited.draft, forked: false };
+        }
+        setWorkingDraft(result.draft);
+        setEditorState(createEditorState(result.draft.annotations));
+        setSummary(result.draft.summary);
+        setDirty(false);
+        if (result.forked) {
+          setNotice({ key: "capture.submit.editForked", tone: "info" });
+          setActionResult(null);
+          setActionError(null);
+        }
+        return result.draft;
+      } catch (error) {
+        reportError(error);
+        return null;
+      }
+    },
+    [
+      dirty,
+      editorState.annotations,
+      now,
+      queue,
+      queueSnapshot.drafts,
+      selectedProjectId,
       summary,
-      project_id: selectedProjectId,
-      task_id: taskId,
-    };
-    const existing = queueSnapshot.drafts.find(
-      (draft) => draft.draft_id === workingDraft.draft_id,
-    );
-    try {
-      let result: { draft: DesktopCaptureDraft; forked: boolean };
-      if (existing) {
-        if (!dirty) return existing;
-        result = await queue.editDraft(existing.draft_id, patch);
-      } else {
-        const edited = applyDraftEdits(workingDraft, patch, now());
-        await queue.saveLocal(edited.draft);
-        result = { draft: edited.draft, forked: false };
-      }
-      setWorkingDraft(result.draft);
-      setEditorState(createEditorState(result.draft.annotations));
-      setSummary(result.draft.summary);
-      setDirty(false);
-      if (result.forked) {
-        setNotice({ key: "capture.submit.editForked", tone: "info" });
-      }
-      return result.draft;
-    } catch (error) {
-      const typed = toCaptureApiError(error);
-      setSaveError(typed);
-      return null;
-    }
-  }, [
-    editorState.annotations,
-    dirty,
-    now,
-    queue,
-    queueSnapshot.drafts,
-    selectedProjectId,
-    summary,
-    taskIdInput,
-    workingDraft,
-  ]);
+      workingDraft,
+    ],
+  );
 
   const handleSaveDraft = async () => {
     setSaveBusy(true);
@@ -725,7 +727,7 @@ function CaptureModuleInner({
     setNotice(null);
     try {
       if (!workingDraft) return;
-      const saved = await persistCurrentDraft();
+      const saved = await persistCurrentDraft("save");
       if (saved) {
         setNotice({ key: "capture.draft.saved", tone: "success" });
       }
@@ -734,11 +736,13 @@ function CaptureModuleInner({
     }
   };
 
-  const handleSubmit = async () => {
-    if (!workingDraft) return;
-    setSubmitError(null);
+  const handleCreateFromCapture = async (action: "task" | "design_study") => {
+    if (!workingDraft || actionBusy) return;
+    setActionError(null);
+    setActionResult(null);
+    setNotice(null);
     if (!selectedProjectId || !isUuidV7(selectedProjectId)) {
-      setSubmitError(
+      setActionError(
         new CaptureApiError({
           code: "project_required",
           message: "Select a project before uploading.",
@@ -746,51 +750,93 @@ function CaptureModuleInner({
       );
       return;
     }
-    const trimmedTask = taskIdInput.trim();
-    if (trimmedTask !== "" && !isUuidV7(trimmedTask)) {
-      setSubmitError(
+    const waitingReason = captureWaitingReason(runtimeRef.current);
+    if (waitingReason !== null) {
+      setActionError(
         new CaptureApiError({
-          code: "validation_failed",
-          message: "Task ID must be a canonical UUIDv7.",
+          code: waitingReason === "auth" ? "auth_required" : "network_error",
+          message:
+            waitingReason === "auth"
+              ? "Sign in to create tasks."
+              : "The server is unreachable.",
+          status: null,
+          retryable: false,
         }),
       );
       return;
     }
-    setSubmitBusy(true);
+    setActionBusy(action);
     try {
-      const existing = queueSnapshot.drafts.find(
-        (draft) => draft.draft_id === workingDraft.draft_id,
-      );
-      let draft: DesktopCaptureDraft | null;
-      if (existing && !dirty) {
-        draft = existing;
-      } else {
-        draft = await persistCurrentDraft();
-      }
+      let draft = await persistCurrentDraft("action");
       if (!draft) return;
-      if (draft.upload_state === "uploaded") {
-        setNotice({ key: "capture.submit.success", tone: "success" });
-        return;
+      if (draft.upload_state !== "uploaded" || !draft.receipt) {
+        const queued = await queue.enqueue({
+          ...draft,
+          project_id: selectedProjectId,
+          task_id: null,
+        });
+        await queue.flush();
+        const latest =
+          queue.getSnapshot().drafts.find((item) => item.draft_id === queued.draft_id) ??
+          queued;
+        setWorkingDraft(latest);
+        draft = latest;
+        if (draft.upload_state !== "uploaded" || !draft.receipt) {
+          if (draft.last_error) {
+            throw new CaptureApiError({
+              code: draft.last_error.code,
+              message: draft.last_error.message,
+              status: draft.last_error.status,
+              retryable: draft.last_error.retryable,
+            });
+          }
+          throw new CaptureApiError({
+            code: draft.upload_state === "failed" ? "upload_failed" : "network_error",
+            message: "Capture upload did not complete.",
+            status: null,
+            retryable: draft.upload_state === "queued",
+          });
+        }
       }
-      if (draft.upload_state === "uploading" || (draft.upload_state === "queued" && !dirty)) {
-        setNotice({ key: "capture.submit.queued", tone: "info" });
-        await queue.onContextChanged();
-        return;
+      const captureId = draft.receipt!.capture_id;
+      const scope = `${action}:${draft.draft_id}:${captureId}`;
+      const idempotencyKey =
+        actionKeys[scope] ?? `desktop-${action}:${newUuidV7(now().getTime())}`;
+      if (!actionKeys[scope]) {
+        setActionKeys((previous) => ({ ...previous, [scope]: idempotencyKey }));
       }
-      const queued = await queue.enqueue({
-        ...draft,
-        project_id: selectedProjectId,
-        task_id: trimmedTask === "" ? null : trimmedTask,
+      const title = deriveCaptureActionTitle(
+        draft,
+        action === "task"
+          ? t("capture.actions.defaultTaskTitle")
+          : t("capture.actions.defaultStudyTitle"),
+      );
+      const request =
+        action === "task"
+          ? {
+              title,
+              kind: "implementation" as const,
+              role_key: "orchestrator",
+              queue: true,
+            }
+          : { title, kind: "design_study" as const };
+      const result = await api.createTaskFromCapture({
+        capture_id: captureId,
+        idempotency_key: idempotencyKey,
+        request,
       });
-      setWorkingDraft(queued);
-      setEditorState(createEditorState(queued.annotations));
-      setSummary(queued.summary);
-      setDirty(false);
-      setNotice({ key: "capture.submit.queued", tone: "info" });
+      setActionResult({ kind: action, receipt: result, projectId: selectedProjectId });
+      setNotice({
+        key:
+          action === "task"
+            ? "capture.actions.createTaskQueued"
+            : "capture.actions.createStudyDone",
+        tone: "success",
+      });
     } catch (error) {
-      setSubmitError(toCaptureApiError(error));
+      setActionError(toCaptureApiError(error));
     } finally {
-      setSubmitBusy(false);
+      setActionBusy(null);
     }
   };
 
@@ -798,6 +844,8 @@ function CaptureModuleInner({
     (nextState: AnnotationEditorState, nextSummary: string) => {
       setEditorState(nextState);
       setSummary(nextSummary);
+      setActionResult(null);
+      setActionError(null);
       if (!workingDraft) return;
       setDirty(true);
       const existing = queueSnapshot.drafts.find(
@@ -816,7 +864,7 @@ function CaptureModuleInner({
               setNotice({ key: "capture.submit.editForked", tone: "info" });
             }
           } catch (error) {
-            setSubmitError(toCaptureApiError(error));
+            setActionError(toCaptureApiError(error));
           }
         })();
       } else if (existing.upload_state === "queued" || existing.upload_state === "uploading") {
@@ -831,7 +879,7 @@ function CaptureModuleInner({
       const next = updateAnnotationNote(editorState, annotationId, note);
       handleEditorMutation(next, summary);
     } catch (error) {
-      setSubmitError(toCaptureApiError(error));
+      setActionError(toCaptureApiError(error));
     }
   };
 
@@ -852,19 +900,8 @@ function CaptureModuleInner({
   const handleProjectChange = (value: string) => {
     setSelectedProjectId(value === "" ? null : value);
     setDirty(true);
-    if (workingDraft) {
-      const existing = queueSnapshot.drafts.find(
-        (draft) => draft.draft_id === workingDraft.draft_id,
-      );
-      if (existing?.upload_state === "queued" || existing?.upload_state === "failed") {
-        void queue.cancel(existing.draft_id);
-      }
-    }
-  };
-
-  const handleTaskIdChange = (value: string) => {
-    setTaskIdInput(value);
-    setDirty(true);
+    setActionResult(null);
+    setActionError(null);
     if (workingDraft) {
       const existing = queueSnapshot.drafts.find(
         (draft) => draft.draft_id === workingDraft.draft_id,
@@ -938,98 +975,6 @@ function CaptureModuleInner({
       anchor.download = filename;
       anchor.click();
       setTimeout(() => URL.revokeObjectURL(url), 0);
-    }
-  };
-
-  const taskKeyFor = (scope: string): string => {
-    const existing = taskActionKeys[scope];
-    if (existing) return existing;
-    const key = `desktop-${scope}:${newUuidV7(now().getTime())}`;
-    setTaskActionKeys((previous) => ({ ...previous, [scope]: key }));
-    return key;
-  };
-
-  const handleCreateTask = async () => {
-    if (!receipt) {
-      setTaskActionError(
-        new CaptureApiError({ code: "validation_failed", message: "Upload the capture first." }),
-      );
-      return;
-    }
-    const title = taskTitle.trim();
-    if (title === "") {
-      setTaskActionError(
-        new CaptureApiError({
-          code: "task_title_required",
-          message: "Enter a task title.",
-        }),
-      );
-      return;
-    }
-    const scope = `task:${receipt.capture_id}`;
-    const key = taskKeyFor(scope);
-    setTaskActionBusy("create");
-    setTaskActionError(null);
-    try {
-      const result = await api.createTaskFromCapture({
-        capture_id: receipt.capture_id,
-        idempotency_key: key,
-        request: { title, kind: "visual_task" },
-      });
-      setTaskActionResult({ kind: "create", receipt: result });
-      setTaskActionKeys((previous) => {
-        const next = { ...previous };
-        delete next[scope];
-        return next;
-      });
-    } catch (error) {
-      setTaskActionError(toCaptureApiError(error));
-    } finally {
-      setTaskActionBusy(null);
-    }
-  };
-
-  const handleAttachCapture = async () => {
-    if (!receipt) {
-      setTaskActionError(
-        new CaptureApiError({ code: "validation_failed", message: "Upload the capture first." }),
-      );
-      return;
-    }
-    const taskId = attachTaskId.trim();
-    if (taskId === "" || !isUuidV7(taskId)) {
-      setTaskActionError(
-        new CaptureApiError({
-          code: "task_id_required",
-          message: "Enter a task ID.",
-        }),
-      );
-      return;
-    }
-    const scope = `attach:${receipt.capture_id}`;
-    const key = taskKeyFor(scope);
-    setTaskActionBusy("attach");
-    setTaskActionError(null);
-    try {
-      const result = await api.attachCapture({
-        capture_id: receipt.capture_id,
-        idempotency_key: key,
-        request: {
-          task_id: taskId,
-          kind: "intake",
-          ...(summary.trim() === "" ? {} : { summary: summary.trim() }),
-        },
-      });
-      setTaskActionResult({ kind: "attach", receipt: result });
-      setTaskActionKeys((previous) => {
-        const next = { ...previous };
-        delete next[scope];
-        return next;
-      });
-    } catch (error) {
-      setTaskActionError(toCaptureApiError(error));
-    } finally {
-      setTaskActionBusy(null);
     }
   };
 
@@ -1408,24 +1353,12 @@ function CaptureModuleInner({
               {runtime.projects.length === 0 ? (
                 <p className="text-[11px] text-muted">{t("capture.destination.noProjects")}</p>
               ) : null}
-              <label htmlFor="capture-task-id" className="block text-[11px] font-medium text-secondary">
-                {t("capture.destination.task")}
-              </label>
-              <Input
-                id="capture-task-id"
-                value={taskIdInput}
-                placeholder={t("capture.destination.taskPlaceholder")}
-                onChange={(event) => handleTaskIdChange(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-              />
-              <p className="text-[10px] leading-snug text-muted">{t("capture.destination.taskHint")}</p>
             </section>
 
-            <section aria-label={t("capture.submit.title")} className="space-y-1.5 border-t border-subtle pt-2">
+            <section aria-label={t("capture.actions.title")} className="space-y-1.5 border-t border-subtle pt-2">
               <div className="flex items-center justify-between gap-1">
                 <h2 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
-                  {t("capture.submit.title")}
+                  {t("capture.actions.title")}
                 </h2>
                 {statusBadge ? (
                   <Badge variant={statusBadge.variant} data-testid="capture-status-badge">
@@ -1437,7 +1370,7 @@ function CaptureModuleInner({
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={!workingDraft || saveBusy}
+                  disabled={!workingDraft || saveBusy || actionBusy !== null}
                   onClick={() => void handleSaveDraft()}
                   data-testid="capture-save-draft"
                 >
@@ -1451,16 +1384,34 @@ function CaptureModuleInner({
                 <Button
                   variant="primary"
                   size="xs"
-                  disabled={!workingDraft || submitBusy}
-                  onClick={() => void handleSubmit()}
-                  data-testid="capture-submit"
+                  disabled={!workingDraft || actionBusy !== null || saveBusy}
+                  onClick={() => void handleCreateFromCapture("task")}
+                  data-testid="capture-create-task"
                 >
-                  {submitBusy ? (
+                  {actionBusy === "task" ? (
                     <Loader2 className="size-3 animate-spin" aria-hidden="true" />
                   ) : (
                     <Send className="size-3" aria-hidden="true" />
                   )}
-                  {submitBusy ? t("capture.submit.saving") : t("capture.submit.button")}
+                  {actionBusy === "task"
+                    ? t("capture.actions.createTaskWorking")
+                    : t("capture.actions.createTask")}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={!workingDraft || actionBusy !== null || saveBusy}
+                  onClick={() => void handleCreateFromCapture("design_study")}
+                  data-testid="capture-create-study"
+                >
+                  {actionBusy === "design_study" ? (
+                    <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Send className="size-3" aria-hidden="true" />
+                  )}
+                  {actionBusy === "design_study"
+                    ? t("capture.actions.createStudyWorking")
+                    : t("capture.actions.createStudy")}
                 </Button>
               </div>
               {saveError ? (
@@ -1468,9 +1419,9 @@ function CaptureModuleInner({
                   {captureErrorLabel(t, saveError)}
                 </p>
               ) : null}
-              {submitError ? (
-                <p role="alert" data-testid="capture-submit-error" className="text-[11px] text-danger">
-                  {captureErrorLabel(t, submitError)}
+              {actionError ? (
+                <p role="alert" data-testid="capture-action-error" className="text-[11px] text-danger">
+                  {captureErrorLabel(t, actionError)}
                 </p>
               ) : null}
               {statusError && statusDraft?.upload_state === "failed" ? (
@@ -1484,148 +1435,38 @@ function CaptureModuleInner({
               {statusDraft?.upload_state === "queued" && waiting === "auth" ? (
                 <p className="text-[11px] text-warning">{t("capture.status.authBanner")}</p>
               ) : null}
-              {statusDraft?.upload_state === "uploaded" ? (
-                <p className="text-[11px] text-muted">{t("capture.submit.uploadedWarning")}</p>
+              {actionResult ? (
+                <div
+                  role="status"
+                  data-testid="capture-action-result"
+                  className="space-y-1 rounded-sm border border-success-border bg-success-bg p-1.5 text-[11px] text-secondary"
+                >
+                  <p className="font-medium text-primary">
+                    {actionResult.kind === "task"
+                      ? t("capture.receipt.createTaskDone")
+                      : t("capture.actions.createStudyDone")}
+                  </p>
+                  <p className="truncate font-mono text-primary">
+                    {actionResult.receipt.task_id}
+                  </p>
+                  {onOpenTask ? (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      data-testid="capture-open-task"
+                      onClick={() =>
+                        onOpenTask({
+                          projectId: actionResult.projectId,
+                          taskId: actionResult.receipt.task_id,
+                        })
+                      }
+                    >
+                      {t("capture.receipt.openTask")}
+                    </Button>
+                  ) : null}
+                </div>
               ) : null}
             </section>
-
-            {receipt ? (
-              <section
-                aria-label={t("capture.submit.receipt")}
-                data-testid="capture-receipt"
-                className="space-y-2 rounded-sm border border-success-border bg-success-bg p-2 text-xs"
-              >
-                <div className="flex items-center gap-1.5">
-                  <Badge variant="success">{t("capture.submit.receipt")}</Badge>
-                  {receipt.round_number !== null ? (
-                    <span className="text-[11px] text-secondary">
-                      {t("capture.submit.roundNumber", { number: receipt.round_number })}
-                    </span>
-                  ) : null}
-                </div>
-                <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-[11px]">
-                  <dt className="text-muted">{t("capture.submit.captureId")}</dt>
-                  <dd className="truncate font-mono text-primary" data-testid="capture-receipt-capture">
-                    {receipt.capture_id}
-                  </dd>
-                  <dt className="text-muted">{t("capture.submit.roundId")}</dt>
-                  <dd className="truncate font-mono text-primary" data-testid="capture-receipt-round">
-                    {receipt.round_id}
-                  </dd>
-                  {receipt.submitted_at ? (
-                    <>
-                      <dt className="text-muted">{t("capture.draft.updated", { when: "" })}</dt>
-                      <dd className="text-secondary">{formatDate(receipt.submitted_at)}</dd>
-                    </>
-                  ) : null}
-                </dl>
-                {onOpenHub ? (
-                  <Button variant="secondary" size="xs" onClick={onOpenHub}>
-                    {t("capture.submit.openHub")}
-                  </Button>
-                ) : null}
-
-                <div className="space-y-1.5 border-t border-success-border pt-2">
-                  <h3 className="text-[11px] font-semibold text-primary">
-                    {t("capture.receipt.createTaskTitle")}
-                  </h3>
-                  <label htmlFor="capture-task-title" className="sr-only">
-                    {t("capture.receipt.taskTitle")}
-                  </label>
-                  <Input
-                    id="capture-task-title"
-                    value={taskTitle}
-                    placeholder={t("capture.receipt.taskTitlePlaceholder")}
-                    onChange={(event) => setTaskTitle(event.target.value)}
-                  />
-                  <Button
-                    variant="primary"
-                    size="xs"
-                    disabled={taskActionBusy !== null}
-                    onClick={() => void handleCreateTask()}
-                  >
-                    {taskActionBusy === "create" ? (
-                      <Loader2 className="size-3 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Send className="size-3" aria-hidden="true" />
-                    )}
-                    {taskActionBusy === "create"
-                      ? t("capture.receipt.createTaskWorking")
-                      : t("capture.receipt.createTask")}
-                  </Button>
-                </div>
-
-                <div className="space-y-1.5 border-t border-success-border pt-2">
-                  <h3 className="text-[11px] font-semibold text-primary">
-                    {t("capture.receipt.attachTitle")}
-                  </h3>
-                  <label htmlFor="capture-attach-task" className="sr-only">
-                    {t("capture.receipt.taskId")}
-                  </label>
-                  <Input
-                    id="capture-attach-task"
-                    value={attachTaskId}
-                    placeholder={t("capture.receipt.taskIdPlaceholder")}
-                    onChange={(event) => setAttachTaskId(event.target.value)}
-                    spellCheck={false}
-                    autoComplete="off"
-                  />
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    disabled={taskActionBusy !== null}
-                    onClick={() => void handleAttachCapture()}
-                  >
-                    {taskActionBusy === "attach" ? (
-                      <Loader2 className="size-3 animate-spin" aria-hidden="true" />
-                    ) : null}
-                    {taskActionBusy === "attach"
-                      ? t("capture.receipt.attachWorking")
-                      : t("capture.receipt.attach")}
-                  </Button>
-                </div>
-                {taskActionError ? (
-                  <p role="alert" data-testid="capture-task-action-error" className="text-[11px] text-danger">
-                    {captureErrorLabel(t, taskActionError)}
-                  </p>
-                ) : null}
-                {taskActionResult ? (
-                  <div
-                    role="status"
-                    data-testid="capture-task-action-result"
-                    className="space-y-1 rounded-sm border border-success-border bg-panel p-1.5 text-[11px] text-secondary"
-                  >
-                    <p className="font-medium text-primary">
-                      {taskActionResult.kind === "create"
-                        ? t("capture.receipt.createTaskDone")
-                        : t("capture.receipt.attachDone")}
-                    </p>
-                    <p className="truncate font-mono text-primary">
-                      {taskActionResult.receipt.task_id}
-                    </p>
-                    {taskActionResult.receipt.round_id ? (
-                      <p className="truncate font-mono text-muted">
-                        {taskActionResult.receipt.round_id}
-                      </p>
-                    ) : null}
-                    {onOpenTask && selectedProjectId ? (
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        onClick={() =>
-                          onOpenTask({
-                            projectId: selectedProjectId,
-                            taskId: taskActionResult.receipt.task_id,
-                          })
-                        }
-                      >
-                        {t("capture.receipt.openTask")}
-                      </Button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </section>
-            ) : null}
           </PanelBody>
         </Panel>
       </div>

@@ -874,6 +874,10 @@ pub struct CreateTaskFromCaptureRequest {
     /// Optional round within the capture's project to reference explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_id: Option<RoundId>,
+    /// When true, immediately move the created task to `Ready` and enqueue its `run_task`
+    /// command atomically with task creation (requires `task:queue` for PATs).
+    #[serde(default)]
+    pub queue: bool,
 }
 
 impl Validate for CreateTaskFromCaptureRequest {

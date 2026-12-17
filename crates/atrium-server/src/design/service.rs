@@ -375,49 +375,16 @@ pub(crate) async fn create_study(
     )
     .await
     .map_err(map_queue_error)?;
-    let study_id = Uuid::now_v7();
-    let round_id = Uuid::now_v7();
-    let insert_study = format!(
-        "INSERT INTO design_studies \
-         (id, project_id, task_id, title, brief, status, state, created_by, revision, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, 'draft', 'draft', $6, 1, $7, $7) \
-         RETURNING {STUDY_SELECT}"
-    );
-    let study_row = sqlx::query(sqlx::AssertSqlSafe(insert_study))
-        .bind(study_id)
-        .bind(project_id)
-        .bind(task.id)
-        .bind(&title)
-        .bind(brief.as_deref())
-        .bind(actor.account_id)
-        .bind(now)
-        .fetch_one(tx.as_mut())
-        .await;
-    let study_row = match study_row {
-        Ok(row) => row,
-        Err(error) if is_unique(&error) => {
-            return Err(conflict_error(
-                "A design study already exists for this task.",
-            ));
-        }
-        Err(error) => return Err(database_error(&error)),
-    };
-    let _study = map_study_row(&study_row)?;
-    let insert_round = format!(
-        "INSERT INTO design_rounds \
-         (id, study_id, round_number, brief_snapshot, adapter, adapter_config, state, created_by, created_at, updated_at) \
-         VALUES ($1, $2, 1, $3, 'static-html', '{{}}'::jsonb, 'draft', $4, $5, $5) \
-         RETURNING {ROUND_SELECT}"
-    );
-    let _round_row = sqlx::query(sqlx::AssertSqlSafe(insert_round))
-        .bind(round_id)
-        .bind(study_id)
-        .bind(brief.as_deref().unwrap_or_default())
-        .bind(actor.account_id)
-        .bind(now)
-        .fetch_one(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
+    let study_id = insert_study_for_task_in_tx(
+        &mut tx,
+        project_id,
+        task.id,
+        &title,
+        brief.as_deref(),
+        actor.account_id,
+        now,
+    )
+    .await?;
     let study = load_study_in_tx(&mut tx, project_id, study_id, false)
         .await?
         .ok_or_else(ApiError::internal_error)?;
@@ -458,6 +425,65 @@ pub(crate) async fn create_study(
         study: view,
         revision,
     })
+}
+
+/// Inserts the `design_studies` row and its initial `design_rounds` draft round for an existing
+/// backing task. Shared by Design Studio creation and capture-created design studies.
+pub(crate) async fn insert_study_for_task_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    task_id: Uuid,
+    title: &str,
+    brief: Option<&str>,
+    created_by: Uuid,
+    now: OffsetDateTime,
+) -> ApiResult<Uuid> {
+    let study_id = Uuid::now_v7();
+    let round_id = Uuid::now_v7();
+    let insert_study = format!(
+        "INSERT INTO design_studies \
+         (id, project_id, task_id, title, brief, status, state, created_by, revision, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 'draft', 'draft', $6, 1, $7, $7) \
+         RETURNING {STUDY_SELECT}"
+    );
+    let study_row = sqlx::query(sqlx::AssertSqlSafe(insert_study))
+        .bind(study_id)
+        .bind(project_id)
+        .bind(task_id)
+        .bind(title)
+        .bind(brief)
+        .bind(created_by)
+        .bind(now)
+        .fetch_one(tx.as_mut())
+        .await;
+    match study_row {
+        Ok(row) => {
+            let _study = map_study_row(&row)?;
+        }
+        Err(error) if is_unique(&error) => {
+            return Err(conflict_error(
+                "A design study already exists for this task.",
+            ));
+        }
+        Err(error) => return Err(database_error(&error)),
+    }
+    let insert_round = format!(
+        "INSERT INTO design_rounds \
+         (id, study_id, round_number, brief_snapshot, adapter, adapter_config, state, created_by, created_at, updated_at) \
+         VALUES ($1, $2, 1, $3, 'static-html', '{{}}'::jsonb, 'draft', $4, $5, $5) \
+         RETURNING {ROUND_SELECT}"
+    );
+    let round_row = sqlx::query(sqlx::AssertSqlSafe(insert_round))
+        .bind(round_id)
+        .bind(study_id)
+        .bind(brief.unwrap_or_default())
+        .bind(created_by)
+        .bind(now)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    let _round = map_round_row(&round_row)?;
+    Ok(study_id)
 }
 
 fn is_unique(error: &sqlx::Error) -> bool {

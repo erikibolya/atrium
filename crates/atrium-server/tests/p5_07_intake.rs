@@ -463,3 +463,214 @@ async fn create_task_from_capture_and_attach_rounds() {
     let _ = (archived_task, owner_session);
     db.cleanup().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn capture_task_can_queue_immediately_and_create_design_study() {
+    let Some(db) = migrated_test_db_or_skip("capture_task_queue_and_design_study").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let owner = seed_account(&app.pool, "capture-queue-owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "p5-capture-queue", owner).await;
+    let member = seed_account(&app.pool, "capture-queue-member@example.test", "member").await;
+    add_membership(&app.pool, project, member, "member", owner).await;
+    let member_session = login(&app, "capture-queue-member@example.test").await;
+    let shot = png_bytes(320, 200, 0);
+    let metadata = screenshot_metadata(320, 200, vec![]);
+
+    // Capture-created orchestrator task can be queued atomically with creation.
+    let first_capture = upload_capture(
+        &app,
+        project,
+        &member_session.mutation_headers(),
+        &metadata,
+        Some(&shot),
+        None,
+        None,
+        "queue.png",
+        Some("image/png"),
+    )
+    .await;
+    assert_eq!(
+        first_capture.status,
+        StatusCode::OK,
+        "{}",
+        first_capture.text
+    );
+    let first_capture_id = first_capture.body["capture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let body = json!({
+        "title": "Plan screenshot fix",
+        "kind": "implementation",
+        "role_key": "orchestrator",
+        "queue": true,
+    });
+    let queued = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/captures/{first_capture_id}/task"),
+        idem_headers(&member_session, "capture-queue-1"),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(queued.status, StatusCode::OK, "{}", queued.text);
+    assert_eq!(queued.body["task"]["kind"], "implementation");
+    assert_eq!(queued.body["task"]["role_key"], "orchestrator");
+    assert_eq!(queued.body["task"]["status"], "ready");
+    let task_id = queued.body["task"]["id"].as_str().unwrap().to_owned();
+    let task_uuid = uuid::Uuid::parse_str(&task_id).unwrap();
+    let queued_commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task' \
+         AND status = 'queued'",
+    )
+    .bind(task_uuid)
+    .fetch_one(&app.pool)
+    .await
+    .expect("queued commands");
+    assert_eq!(queued_commands, 1);
+
+    // Idempotent replay does not enqueue a duplicate run_task command.
+    let replay = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/captures/{first_capture_id}/task"),
+        idem_headers(&member_session, "capture-queue-1"),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::OK, "{}", replay.text);
+    assert_eq!(replay.header("x-atrium-idempotent-replay"), Some("true"));
+    let queued_commands_after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task'",
+    )
+    .bind(task_uuid)
+    .fetch_one(&app.pool)
+    .await
+    .expect("queued commands after replay");
+    assert_eq!(queued_commands_after, 1);
+
+    // Queueing requires task:queue for PATs even when task:write + capture:write are present.
+    let second_capture = upload_capture(
+        &app,
+        project,
+        &member_session.mutation_headers(),
+        &metadata,
+        Some(&shot),
+        None,
+        None,
+        "queue-denied.png",
+        Some("image/png"),
+    )
+    .await;
+    assert_eq!(
+        second_capture.status,
+        StatusCode::OK,
+        "{}",
+        second_capture.text
+    );
+    let second_capture_id = second_capture.body["capture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let no_queue_pat = create_pat(
+        &app.pool,
+        member,
+        &[project],
+        &["task:write", "capture:write"],
+        false,
+        "capture queue missing scope",
+    )
+    .await;
+    let denied = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/captures/{second_capture_id}/task"),
+        bearer_headers(&no_queue_pat),
+        Some(&json!({
+            "title": "Queue denied",
+            "kind": "implementation",
+            "role_key": "orchestrator",
+            "queue": true,
+        })),
+    )
+    .await;
+    denied.assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
+
+    // Design study creation from capture creates the Design Studio study + first draft round and
+    // stays in Backlog (human Design Studio workflow, not queued).
+    let study_capture = upload_capture(
+        &app,
+        project,
+        &member_session.mutation_headers(),
+        &metadata,
+        Some(&shot),
+        None,
+        None,
+        "study.png",
+        Some("image/png"),
+    )
+    .await;
+    assert_eq!(
+        study_capture.status,
+        StatusCode::OK,
+        "{}",
+        study_capture.text
+    );
+    let study_capture_id = study_capture.body["capture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let study_response = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/captures/{study_capture_id}/task"),
+        member_session.mutation_headers(),
+        Some(&json!({"title": "Study from screenshot", "kind": "design_study"})),
+    )
+    .await;
+    assert_eq!(
+        study_response.status,
+        StatusCode::OK,
+        "{}",
+        study_response.text
+    );
+    assert_eq!(study_response.body["task"]["kind"], "design_study");
+    assert_eq!(study_response.body["task"]["status"], "backlog");
+    let study_task_id =
+        uuid::Uuid::parse_str(study_response.body["task"]["id"].as_str().unwrap()).unwrap();
+    let study_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM design_studies WHERE task_id = $1 AND title = 'Study from screenshot'",
+    )
+    .bind(study_task_id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("study count");
+    assert_eq!(study_count, 1);
+    let round_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM design_rounds dr JOIN design_studies ds ON ds.id = dr.study_id \
+         WHERE ds.task_id = $1 AND dr.round_number = 1",
+    )
+    .bind(study_task_id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("round count");
+    assert_eq!(round_count, 1);
+    let study_commands: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM worker_commands WHERE task_id = $1")
+            .bind(study_task_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("study commands");
+    assert_eq!(study_commands, 0);
+    let study_events = event_payloads(&app.pool, project, "design.study_created").await;
+    assert_eq!(study_events.len(), 1);
+    let actions = audit_actions(&app.pool, project).await;
+    assert!(
+        actions
+            .iter()
+            .any(|action| action == "design.study.created")
+    );
+    db.cleanup().await.expect("cleanup");
+}

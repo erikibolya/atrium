@@ -264,7 +264,12 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     const taskResult = await api.createTaskFromCapture({
       capture_id: CAPTURE_ID,
       idempotency_key: "desktop-task:1",
-      request: { title: "Fix overlap", kind: "visual_task" },
+      request: {
+        title: "Fix overlap",
+        kind: "implementation",
+        role_key: "orchestrator",
+        queue: true,
+      },
     });
     expect(taskResult).toEqual({
       capture_id: CAPTURE_ID,
@@ -278,7 +283,12 @@ describe("P5-05 Tauri capture bridge mapping", () => {
       profileId: "profile-1",
       captureId: CAPTURE_ID,
       idempotencyKey: "desktop-task:1",
-      request: { title: "Fix overlap", kind: "visual_task" },
+      request: {
+        title: "Fix overlap",
+        kind: "implementation",
+        role_key: "orchestrator",
+        queue: true,
+      },
     });
 
     const attachResult = await api.attachCapture({

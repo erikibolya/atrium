@@ -309,6 +309,7 @@ export interface CreateTaskFromCaptureInput {
   retry_guidance?: string;
   role_key?: string;
   round_id?: string;
+  queue?: boolean;
 }
 
 export interface AttachCaptureInput {

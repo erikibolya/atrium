@@ -666,6 +666,7 @@ fn validate_task_create_body(request: &Value) -> CaptureResult<()> {
         "retry_guidance",
         "role_key",
         "round_id",
+        "queue",
     ];
     for key in object.keys() {
         if !ALLOWED.contains(&key.as_str()) {
@@ -706,6 +707,11 @@ fn validate_task_create_body(request: &Value) -> CaptureResult<()> {
     }
     if let Some(round_id) = object.get("round_id").and_then(Value::as_str) {
         validate_canonical_uuid(round_id, "Task round_id is invalid.")?;
+    }
+    if let Some(queue) = object.get("queue") {
+        if !queue.is_boolean() {
+            return Err(invalid("Task queue flag must be a boolean."));
+        }
     }
     Ok(())
 }
