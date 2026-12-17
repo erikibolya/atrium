@@ -942,6 +942,60 @@ async fn reviewer_unavailable_is_reviewer_configuration_failure() {
 }
 
 #[tokio::test]
+async fn reviewer_timeout_is_infrastructure_retryable_not_configuration_failure() {
+    let env = TestEnv::new("reviewer-timeout");
+    let repo = env.init_repo(PROJECT_ID);
+    let agent_script = FakeScript::success("Implemented the feature.")
+        .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    let mut reviewer_script = FakeScript::default();
+    reviewer_script.stream_error = Some(OpenCodeError::timeout(
+        "wait",
+        Duration::from_millis(900_000),
+    ));
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        reviewer_script,
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "reviewer_timeout");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    assert!(error.retryable);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::Timeout);
+    assert_eq!(failure.classification, ProtocolFailureClass::Infrastructure);
+    let reviewer = result.reviewer.as_ref().expect("reviewer outcome");
+    assert!(reviewer.verdict.is_none());
+    assert_eq!(
+        reviewer.failure.as_ref().map(|f| f.code.as_str()),
+        Some("reviewer_timeout")
+    );
+    let core_reason: FailureReason = failure.reason.into();
+    assert_eq!(
+        RunFailureClassifier::classify(core_reason, None),
+        FailureClass::Infrastructure
+    );
+    assert!(!env.worktree_path().exists());
+    assert!(env.branch_exists(&repo, &task_branch_name(TASK_ID).expect("branch")));
+    assert!(has_signal(&events, "failure"));
+}
+
+#[tokio::test]
 async fn reviewer_mutation_is_rejected_without_approval_and_preserves_worktree() {
     let env = TestEnv::new("reviewer-mutates");
     let repo = env.init_repo(PROJECT_ID);
