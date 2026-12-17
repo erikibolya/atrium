@@ -145,6 +145,56 @@
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
       "type": "string"
     },
+    "AuditFindingDismissedPayload": {
+      "description": "Event payload for `audit.finding_dismissed`.",
+      "properties": {
+        "finding_key": {
+          "description": "Dismissed finding key.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Optional bounded redacted dismiss reason.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "report_id": {
+          "$ref": "#/$defs/AuditReportId",
+          "description": "Source report id."
+        }
+      },
+      "required": [
+        "finding_key",
+        "report_id"
+      ],
+      "type": "object"
+    },
+    "AuditFindingRestoredPayload": {
+      "description": "Event payload for `audit.finding_restored`.",
+      "properties": {
+        "finding_key": {
+          "description": "Restored finding key.",
+          "type": "string"
+        },
+        "previous_reason": {
+          "description": "Previous bounded redacted dismiss reason, retained for audit history.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "report_id": {
+          "$ref": "#/$defs/AuditReportId",
+          "description": "Source report id."
+        }
+      },
+      "required": [
+        "finding_key",
+        "report_id"
+      ],
+      "type": "object"
+    },
     "AuditOutcome": {
       "description": "Outcome of an audited security/administrative action.",
       "oneOf": [
@@ -1025,6 +1075,8 @@
         "audit.created",
         "audit.report_created",
         "audit.remediation_created",
+        "audit.finding_dismissed",
+        "audit.finding_restored",
         "supervisor.plan_published",
         "supervisor.queue_started",
         "supervisor.queue_stopped",
@@ -1099,6 +1151,8 @@
         "audit.created",
         "audit.report_created",
         "audit.remediation_created",
+        "audit.finding_dismissed",
+        "audit.finding_restored",
         "supervisor.plan_published",
         "supervisor.queue_started",
         "supervisor.queue_stopped",
@@ -2823,6 +2877,18 @@
       "payload_ref": "#/$defs/AuditRemediationCreatedPayload",
       "payload_schema": "AuditRemediationCreatedPayload",
       "type": "audit.remediation_created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/AuditFindingDismissedPayload",
+      "payload_schema": "AuditFindingDismissedPayload",
+      "type": "audit.finding_dismissed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/AuditFindingRestoredPayload",
+      "payload_schema": "AuditFindingRestoredPayload",
+      "type": "audit.finding_restored",
       "version": 1
     },
     {

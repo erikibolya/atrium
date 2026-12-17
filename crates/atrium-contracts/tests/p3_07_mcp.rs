@@ -147,6 +147,10 @@ fn mcp_tool_schema_export_is_deterministic_and_fresh() {
     let tools = doc["tools"].as_array().expect("tools array");
     let expected_names = [
         "atrium_agent_list",
+        "atrium_audit_finding_dismiss",
+        "atrium_audit_finding_restore",
+        "atrium_audit_report_get",
+        "atrium_audit_report_list",
         "atrium_board_get",
         "atrium_capture_propose",
         "atrium_knowledge_get",
@@ -242,7 +246,7 @@ fn mcp_tool_schema_export_is_deterministic_and_fresh() {
 
 #[test]
 fn mcp_tool_surface_excludes_human_only_admin_merge_and_token_tools() {
-    assert_eq!(tool_registry().len(), 21);
+    assert_eq!(tool_registry().len(), 25);
     for spec in MCP_TOOL_SPECS {
         assert!(spec.name.starts_with("atrium_"));
         let segments: Vec<&str> = spec.name.split('_').collect();
@@ -287,6 +291,8 @@ fn mcp_tool_surface_excludes_human_only_admin_merge_and_token_tools() {
         "atrium_run_list",
         "atrium_run_evidence_get",
         "atrium_knowledge_list",
+        "atrium_audit_report_list",
+        "atrium_audit_report_get",
     ] {
         let tool = registry
             .iter()
@@ -301,6 +307,8 @@ fn mcp_tool_surface_excludes_human_only_admin_merge_and_token_tools() {
         "atrium_task_create",
         "atrium_knowledge_propose",
         "atrium_capture_propose",
+        "atrium_audit_finding_dismiss",
+        "atrium_audit_finding_restore",
     ] {
         let tool = registry
             .iter()

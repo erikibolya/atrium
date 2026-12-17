@@ -856,6 +856,125 @@
           }
         ]
       },
+      "AuditFindingStatus": {
+        "description": "Durable remediation workflow status of an audit finding.",
+        "oneOf": [
+          {
+            "const": "open",
+            "description": "Finding has no remediation task and is not dismissed.",
+            "type": "string"
+          },
+          {
+            "const": "created",
+            "description": "Finding is linked to a remediation task.",
+            "type": "string"
+          },
+          {
+            "const": "dismissed",
+            "description": "Finding was dismissed with an optional bounded reason.",
+            "type": "string"
+          }
+        ]
+      },
+      "AuditFindingView": {
+        "description": "Persisted audit finding read model: immutable finding content plus additive durable status and\ndismiss/restore metadata.",
+        "properties": {
+          "description": {
+            "description": "Finding description.",
+            "type": "string"
+          },
+          "dismiss_reason": {
+            "description": "Optional bounded dismiss reason; present while the finding is dismissed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dismissed_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the finding was dismissed."
+          },
+          "dismissed_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Account that dismissed the finding."
+          },
+          "evidence_refs": {
+            "default": [],
+            "description": "Relative evidence references (paths, artifact refs, identifiers).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "finding_key": {
+            "description": "Stable deterministic lowercase kebab-case key unique within the report.",
+            "type": "string"
+          },
+          "recommended_remediation": {
+            "description": "Recommended remediation for this finding.",
+            "type": "string"
+          },
+          "restored_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the finding was last restored."
+          },
+          "restored_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Account that restored the finding."
+          },
+          "severity": {
+            "$ref": "#/components/schemas/AuditFindingSeverity",
+            "description": "Severity from the allowlist."
+          },
+          "status": {
+            "$ref": "#/components/schemas/AuditFindingStatus",
+            "default": "open",
+            "description": "Durable remediation workflow status (`open | created | dismissed`)."
+          },
+          "title": {
+            "description": "Optional short title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "description",
+          "finding_key",
+          "recommended_remediation",
+          "severity"
+        ],
+        "type": "object"
+      },
       "AuditOutcome": {
         "description": "Outcome of an audited security/administrative action.",
         "oneOf": [
@@ -870,6 +989,59 @@
             "type": "string"
           }
         ]
+      },
+      "AuditRedactionInfo": {
+        "additionalProperties": false,
+        "description": "Redaction metadata recorded with a persisted audit report.",
+        "properties": {
+          "redacted": {
+            "default": false,
+            "description": "True when at least one field changed during redaction.",
+            "type": "boolean"
+          },
+          "redacted_fields": {
+            "default": 0,
+            "description": "Number of fields changed during redaction.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "AuditRemediationLinkView": {
+        "description": "Link between audit finding key and the generated remediation task.",
+        "properties": {
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "finding_key": {
+            "description": "Source finding key.",
+            "type": "string"
+          },
+          "remediation_task_id": {
+            "$ref": "#/components/schemas/TaskId",
+            "description": "Generated remediation task id."
+          },
+          "report_id": {
+            "$ref": "#/components/schemas/AuditReportId",
+            "description": "Source audit report."
+          }
+        },
+        "required": [
+          "created_at",
+          "finding_key",
+          "remediation_task_id",
+          "report_id"
+        ],
+        "type": "object"
+      },
+      "AuditReportId": {
+        "description": "UUIDv7 string identifier (audit report id).",
+        "format": "uuid",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
       },
       "AuditReportPayload": {
         "additionalProperties": false,
@@ -902,6 +1074,92 @@
           "schema_version",
           "scope",
           "summary"
+        ],
+        "type": "object"
+      },
+      "AuditReportView": {
+        "description": "Persisted audit report read model returned by report endpoints.",
+        "properties": {
+          "artifact_refs": {
+            "default": [],
+            "description": "Bounded artifact references declared by the run (download via artifact auth).",
+            "items": {
+              "$ref": "#/components/schemas/WorkerArtifactRef"
+            },
+            "type": "array"
+          },
+          "content_bytes": {
+            "description": "Serialized byte size of the validated report payload.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "findings": {
+            "default": [],
+            "description": "Redacted structured findings with durable status and dismiss/restore metadata.",
+            "items": {
+              "$ref": "#/components/schemas/AuditFindingView"
+            },
+            "type": "array"
+          },
+          "id": {
+            "$ref": "#/components/schemas/AuditReportId",
+            "description": "Report id."
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project."
+          },
+          "redaction": {
+            "$ref": "#/components/schemas/AuditRedactionInfo",
+            "description": "Redaction metadata."
+          },
+          "remediation_links": {
+            "default": [],
+            "description": "Remediation task links created from this report.",
+            "items": {
+              "$ref": "#/components/schemas/AuditRemediationLinkView"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "$ref": "#/components/schemas/RunId",
+            "description": "Run that produced the report."
+          },
+          "schema_version": {
+            "description": "Structured report schema version.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/AuditScope",
+            "description": "Redacted audit scope."
+          },
+          "summary": {
+            "description": "Redacted plain-text summary.",
+            "type": "string"
+          },
+          "task_id": {
+            "$ref": "#/components/schemas/TaskId",
+            "description": "Audit task id."
+          }
+        },
+        "required": [
+          "content_bytes",
+          "created_at",
+          "id",
+          "project_id",
+          "redaction",
+          "run_id",
+          "schema_version",
+          "scope",
+          "summary",
+          "task_id"
         ],
         "type": "object"
       },
@@ -1868,6 +2126,83 @@
         ],
         "type": "object"
       },
+      "CreateRemediationTasksRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/audit-reports/{report_id}/remediation-tasks` request body.",
+        "properties": {
+          "finding_keys": {
+            "default": [],
+            "description": "Finding keys to remediate when `mode = selected`; must be empty for `mode = all`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RemediationSelectionMode",
+            "description": "Explicit selection mode (`all` or `selected`)."
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional parent goal task id in the same project."
+          },
+          "priority": {
+            "description": "Optional priority for generated tasks (defaults to 0).",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "role_key": {
+            "description": "Optional role key for generated tasks.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "type": "object"
+      },
+      "CreateRemediationTasksResponse": {
+        "description": "Response of the remediation task generation endpoint.",
+        "properties": {
+          "links": {
+            "default": [],
+            "description": "Finding-to-task links ordered by report finding order.",
+            "items": {
+              "$ref": "#/components/schemas/AuditRemediationLinkView"
+            },
+            "type": "array"
+          },
+          "report_id": {
+            "$ref": "#/components/schemas/AuditReportId",
+            "description": "Source audit report."
+          },
+          "tasks": {
+            "default": [],
+            "description": "Linked remediation tasks ordered to match `links`.",
+            "items": {
+              "$ref": "#/components/schemas/TaskView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "report_id"
+        ],
+        "type": "object"
+      },
       "CreateRoleRequest": {
         "additionalProperties": false,
         "description": "`POST /api/v1/projects/{id}/roles` request body.",
@@ -2059,7 +2394,7 @@
           "items": {
             "description": "Items in the requested sort order.",
             "items": {
-              "$ref": "#/components/schemas/TaskView"
+              "$ref": "#/components/schemas/AuditReportView"
             },
             "type": "array"
           },
@@ -2087,7 +2422,7 @@
           "items": {
             "description": "Items in the requested sort order.",
             "items": {
-              "$ref": "#/components/schemas/RunView"
+              "$ref": "#/components/schemas/TaskView"
             },
             "type": "array"
           },
@@ -2115,7 +2450,7 @@
           "items": {
             "description": "Items in the requested sort order.",
             "items": {
-              "$ref": "#/components/schemas/RunEventView"
+              "$ref": "#/components/schemas/RunView"
             },
             "type": "array"
           },
@@ -2134,6 +2469,34 @@
         "type": "object"
       },
       "CursorPage13": {
+        "description": "Cursor-paginated response envelope.\n\n`next_cursor` is present if and only if `has_more` is true. Cursors are opaque base64url\nversioned keyset positions bound to the endpoint, filter and sort.",
+        "properties": {
+          "has_more": {
+            "description": "True when more items exist beyond this page.",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Items in the requested sort order.",
+            "items": {
+              "$ref": "#/components/schemas/RunEventView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Opaque cursor for the next page; omitted when there are no more items.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "has_more",
+          "items"
+        ],
+        "type": "object"
+      },
+      "CursorPage14": {
         "description": "Cursor-paginated response envelope.\n\n`next_cursor` is present if and only if `has_more` is true. Cursors are opaque base64url\nversioned keyset positions bound to the endpoint, filter and sort.",
         "properties": {
           "has_more": {
@@ -2601,6 +2964,20 @@
         "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         "type": "string"
       },
+      "DismissFindingRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/audit-reports/{report_id}/findings/{finding_key}/dismiss` request body.",
+        "properties": {
+          "reason": {
+            "description": "Optional bounded reason for dismissing the finding (max 2000 characters, non-empty).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ErrorCode": {
         "description": "Stable machine error code. New codes may be added additively in v1; clients must fall back to the HTTP status for unknown codes.",
         "examples": [
@@ -2751,6 +3128,8 @@
           "audit.created",
           "audit.report_created",
           "audit.remediation_created",
+          "audit.finding_dismissed",
+          "audit.finding_restored",
           "supervisor.plan_published",
           "supervisor.queue_started",
           "supervisor.queue_stopped",
@@ -2825,6 +3204,8 @@
           "audit.created",
           "audit.report_created",
           "audit.remediation_created",
+          "audit.finding_dismissed",
+          "audit.finding_restored",
           "supervisor.plan_published",
           "supervisor.queue_started",
           "supervisor.queue_stopped",
@@ -5359,6 +5740,21 @@
         ],
         "type": "object"
       },
+      "RemediationSelectionMode": {
+        "description": "Selection mode for remediation task generation.",
+        "oneOf": [
+          {
+            "const": "all",
+            "description": "Create remediation tasks for every finding in the report.",
+            "type": "string"
+          },
+          {
+            "const": "selected",
+            "description": "Create remediation tasks only for the explicitly listed finding keys.",
+            "type": "string"
+          }
+        ]
+      },
       "RenderArtifact": {
         "description": "Artifact entry in a render manifest.",
         "properties": {
@@ -5727,6 +6123,11 @@
         "minLength": 1,
         "pattern": "^[A-Za-z0-9._:-]{1,128}$",
         "type": "string"
+      },
+      "RestoreFindingRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/audit-reports/{report_id}/findings/{finding_key}/restore` request body.",
+        "type": "object"
       },
       "ReviewDecisionId": {
         "description": "UUIDv7 string identifier (review decision id)",
@@ -9095,6 +9496,188 @@
         ]
       }
     },
+    "/api/v1/audit-reports/{report_id}": {
+      "get": {
+        "operationId": "audit_reports_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "report_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditReportView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Get one audit report with findings, statuses and remediation links",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
+    "/api/v1/audit-reports/{report_id}/findings/{finding_key}/dismiss": {
+      "post": {
+        "operationId": "audit_findings_dismiss",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "report_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "finding_key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DismissFindingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditReportView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Dismiss an open audit finding with an optional bounded reason",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
+    "/api/v1/audit-reports/{report_id}/findings/{finding_key}/restore": {
+      "post": {
+        "operationId": "audit_findings_restore",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "report_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "finding_key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreFindingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditReportView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Restore a dismissed audit finding to open",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
+    "/api/v1/audit-reports/{report_id}/remediation-tasks": {
+      "post": {
+        "operationId": "audit_remediation_tasks_create",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "report_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRemediationTasksRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateRemediationTasksResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Generate remediation tasks for audit findings",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
     "/api/v1/auth/change-password": {
       "post": {
         "operationId": "auth_change_password",
@@ -9826,6 +10409,59 @@
         ]
       }
     },
+    "/api/v1/projects/{project_id}/audit-reports": {
+      "get": {
+        "operationId": "audit_reports_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CursorPage10"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "List project audit reports with finding statuses",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
     "/api/v1/projects/{project_id}/design-studies": {
       "post": {
         "operationId": "design_studies_create",
@@ -10488,7 +11124,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CursorPage10"
+                  "$ref": "#/components/schemas/CursorPage11"
                 }
               }
             },
@@ -10636,6 +11272,59 @@
         ]
       }
     },
+    "/api/v1/runs/{run_id}/audit-reports": {
+      "get": {
+        "operationId": "audit_reports_list_by_run",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CursorPage10"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "List audit reports for a run",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
     "/api/v1/runs/{run_id}/cancel": {
       "post": {
         "operationId": "runs_cancel",
@@ -10717,7 +11406,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CursorPage12"
+                  "$ref": "#/components/schemas/CursorPage13"
                 }
               }
             },
@@ -10853,6 +11542,59 @@
         ]
       }
     },
+    "/api/v1/tasks/{task_id}/audit-reports": {
+      "get": {
+        "operationId": "audit_reports_list_by_task",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CursorPage10"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "List audit reports for a task",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
     "/api/v1/tasks/{task_id}/cancel": {
       "post": {
         "operationId": "tasks_cancel",
@@ -10978,7 +11720,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CursorPage11"
+                  "$ref": "#/components/schemas/CursorPage12"
                 }
               }
             },
@@ -11490,7 +12232,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CursorPage13"
+                  "$ref": "#/components/schemas/CursorPage14"
                 }
               }
             },

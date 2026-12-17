@@ -4,12 +4,15 @@
 #![allow(clippy::too_many_lines)]
 
 use atrium_contracts::audit_tasks::{
-    AUDIT_REMEDIATION_CREATED_EVENT, AUDIT_REPORT_CREATED_EVENT, AUDIT_REPORT_PROMPT_CONTRACT,
-    AUDIT_REPORT_SCHEMA_VERSION, AuditFinding, AuditFindingSeverity, AuditRedactionInfo,
-    AuditRemediationCreatedPayload, AuditReportCreatedPayload, AuditReportId, AuditReportPayload,
-    AuditScope, CreateRemediationTasksRequest, MAX_AUDIT_FINDINGS, MAX_AUDIT_REPORT_BYTES,
-    RemediationSelectionMode, audit_report_bytes, derive_finding_key, is_safe_audit_reference,
-    is_valid_finding_key, plan_remediation, redact_audit_report, validate_and_redact_audit_report,
+    AUDIT_FINDING_DISMISSED_EVENT, AUDIT_FINDING_RESTORED_EVENT, AUDIT_REMEDIATION_CREATED_EVENT,
+    AUDIT_REPORT_CREATED_EVENT, AUDIT_REPORT_PROMPT_CONTRACT, AUDIT_REPORT_SCHEMA_VERSION,
+    AuditFinding, AuditFindingDismissedPayload, AuditFindingRestoredPayload, AuditFindingSeverity,
+    AuditFindingStatus, AuditFindingView, AuditRedactionInfo, AuditRemediationCreatedPayload,
+    AuditReportCreatedPayload, AuditReportId, AuditReportPayload, AuditScope,
+    CreateRemediationTasksRequest, DismissFindingRequest, MAX_AUDIT_DISMISS_REASON_CHARS,
+    MAX_AUDIT_FINDINGS, MAX_AUDIT_REPORT_BYTES, RemediationSelectionMode, RestoreFindingRequest,
+    audit_report_bytes, derive_finding_key, is_safe_audit_reference, is_valid_finding_key,
+    plan_remediation, redact_audit_report, validate_and_redact_audit_report,
 };
 use atrium_contracts::ids::{RunId, TaskId};
 use atrium_contracts::validation::Validate;
@@ -385,6 +388,97 @@ fn finding_keys_are_deterministic_and_remediation_planning_is_stable_and_idempot
     assert!(!text.contains(FAKE_SECRET));
     // Finding title with secret is scrubbed too.
     assert!(text.contains("[REDACTED]"));
+}
+
+#[test]
+fn audit_finding_status_views_and_dismiss_contracts_are_additive_and_bounded() {
+    for status in AuditFindingStatus::ALL {
+        roundtrip(status);
+        assert_eq!(AuditFindingStatus::parse(status.as_str()), Some(*status));
+    }
+    assert_eq!(AuditFindingStatus::default(), AuditFindingStatus::Open);
+    assert_eq!(AuditFindingStatus::parse("unknown"), None);
+
+    // Legacy finding JSON without status/dismiss fields deserializes as open through the view.
+    let finding = finding("missing-auth-check", AuditFindingSeverity::High);
+    let view = AuditFindingView::open(&finding);
+    let mut value = serde_json::to_value(&view).expect("view json");
+    assert_eq!(value["status"], json!("open"));
+    assert!(value.get("dismiss_reason").is_none());
+    value.as_object_mut().unwrap().remove("status");
+    let legacy: AuditFindingView = serde_json::from_value(value).expect("legacy finding view");
+    assert_eq!(legacy.status, AuditFindingStatus::Open);
+    assert_eq!(legacy.finding_key, "missing-auth-check");
+    let mut bad_status = serde_json::to_value(&view).expect("view json");
+    bad_status["status"] = json!("archived");
+    assert!(serde_json::from_value::<AuditFindingView>(bad_status).is_err());
+
+    // Dismiss request is strict, optional-reason, bounded and redacts secrets on normalization.
+    let absent: DismissFindingRequest =
+        serde_json::from_value(json!({})).expect("empty dismiss request");
+    assert!(absent.validate().is_ok());
+    assert_eq!(absent.normalized_reason(), None);
+    let blank: DismissFindingRequest =
+        serde_json::from_value(json!({"reason": "   "})).expect("blank dismiss request");
+    assert!(
+        blank
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/reason" && issue.code == "required")
+    );
+    let too_long: DismissFindingRequest = serde_json::from_value(json!({
+        "reason": "x".repeat(MAX_AUDIT_DISMISS_REASON_CHARS + 1)
+    }))
+    .expect("long dismiss request");
+    assert!(
+        too_long
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/reason" && issue.code == "too_long")
+    );
+    let control: DismissFindingRequest =
+        serde_json::from_value(json!({"reason": "bad\u{0000}reason"})).expect("control reason");
+    assert!(
+        control
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/reason" && issue.code == "invalid_format")
+    );
+    assert!(serde_json::from_value::<DismissFindingRequest>(json!({"unknown": 1})).is_err());
+    let redacted: DismissFindingRequest = serde_json::from_value(json!({
+        "reason": format!("Accepted risk for {FAKE_SECRET} in tests")
+    }))
+    .expect("secret dismiss request");
+    assert!(redacted.validate().is_ok());
+    let normalized = redacted.normalized_reason().expect("normalized reason");
+    assert!(normalized.contains("[REDACTED]"));
+    assert!(!normalized.contains(FAKE_SECRET));
+    let bounded: DismissFindingRequest = serde_json::from_value(json!({
+        "reason": format!("  {}  ", "r".repeat(200))
+    }))
+    .expect("trimmed reason");
+    assert_eq!(bounded.normalized_reason(), Some("r".repeat(200)));
+
+    let restore: RestoreFindingRequest =
+        serde_json::from_value(json!({})).expect("restore request");
+    assert!(restore.validate().is_ok());
+    assert!(serde_json::from_value::<RestoreFindingRequest>(json!({"reason": "x"})).is_err());
+
+    assert_eq!(AUDIT_FINDING_DISMISSED_EVENT, "audit.finding_dismissed");
+    assert_eq!(AUDIT_FINDING_RESTORED_EVENT, "audit.finding_restored");
+    roundtrip(&AuditFindingDismissedPayload {
+        report_id: report_id(),
+        finding_key: "missing-auth-check".to_owned(),
+        reason: Some("Accepted risk".to_owned()),
+    });
+    roundtrip(&AuditFindingRestoredPayload {
+        report_id: report_id(),
+        finding_key: "missing-auth-check".to_owned(),
+        previous_reason: Some("Accepted risk".to_owned()),
+    });
 }
 
 #[test]

@@ -32,7 +32,11 @@ use schemars::generate::{SchemaGenerator, SchemaSettings};
 use serde_json::{Map, Value, json};
 
 use crate::artifacts::ArtifactView;
-use crate::audit_tasks::{AuditRemediationCreatedPayload, AuditReportCreatedPayload};
+use crate::audit_tasks::{
+    AuditFindingDismissedPayload, AuditFindingRestoredPayload, AuditRemediationCreatedPayload,
+    AuditReportCreatedPayload, AuditReportPage, AuditReportView, CreateRemediationTasksRequest,
+    CreateRemediationTasksResponse, DismissFindingRequest, RestoreFindingRequest,
+};
 use crate::auth::{
     AcceptedResponse, AccountPage, AccountView, AuthSessionView, ChangePasswordRequest,
     CreateAccountRequest, ForgotPasswordRequest, InviteAcceptRequest, InviteAcceptResponse,
@@ -492,6 +496,8 @@ fn register_event_payload_types(generator: &mut SchemaGenerator) {
     let _ = register_type::<AuditCreatedPayload>(generator);
     let _ = register_type::<AuditReportCreatedPayload>(generator);
     let _ = register_type::<AuditRemediationCreatedPayload>(generator);
+    let _ = register_type::<AuditFindingDismissedPayload>(generator);
+    let _ = register_type::<AuditFindingRestoredPayload>(generator);
     let _ = register_type::<OpsEventPayload>(generator);
     let _ = register_type::<EventResource>(generator);
     let _ = register_type::<EventEnvelope<serde_json::Value>>(generator);
@@ -1116,6 +1122,55 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "audit",
         "List redacted audit events (owner/admin)",
         &pagination_params(),
+    );
+    doc.add_get::<AuditReportPage>(
+        "/api/v1/projects/{project_id}/audit-reports",
+        "audit_reports_list",
+        "audit",
+        "List project audit reports with finding statuses",
+        &pagination_params(),
+    );
+    doc.add_get::<AuditReportPage>(
+        "/api/v1/tasks/{task_id}/audit-reports",
+        "audit_reports_list_by_task",
+        "audit",
+        "List audit reports for a task",
+        &pagination_params(),
+    );
+    doc.add_get::<AuditReportPage>(
+        "/api/v1/runs/{run_id}/audit-reports",
+        "audit_reports_list_by_run",
+        "audit",
+        "List audit reports for a run",
+        &pagination_params(),
+    );
+    doc.add_get::<AuditReportView>(
+        "/api/v1/audit-reports/{report_id}",
+        "audit_reports_get",
+        "audit",
+        "Get one audit report with findings, statuses and remediation links",
+        &[],
+    );
+    doc.add_post::<CreateRemediationTasksRequest, CreateRemediationTasksResponse>(
+        "/api/v1/audit-reports/{report_id}/remediation-tasks",
+        "audit_remediation_tasks_create",
+        "audit",
+        "Generate remediation tasks for audit findings",
+        "200",
+    );
+    doc.add_post::<DismissFindingRequest, AuditReportView>(
+        "/api/v1/audit-reports/{report_id}/findings/{finding_key}/dismiss",
+        "audit_findings_dismiss",
+        "audit",
+        "Dismiss an open audit finding with an optional bounded reason",
+        "200",
+    );
+    doc.add_post::<RestoreFindingRequest, AuditReportView>(
+        "/api/v1/audit-reports/{report_id}/findings/{finding_key}/restore",
+        "audit_findings_restore",
+        "audit",
+        "Restore a dismissed audit finding to open",
+        "200",
     );
 
     // Tasks.

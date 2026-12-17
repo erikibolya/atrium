@@ -56,7 +56,7 @@ use uuid::Uuid;
 use atrium_core::redaction::{RedactionConfig, bound_text};
 
 use crate::common::CursorPage;
-use crate::ids::{ProjectId, RunId, TaskId, WireIdError, is_canonical_uuid_v7};
+use crate::ids::{AccountId, ProjectId, RunId, TaskId, WireIdError, is_canonical_uuid_v7};
 use crate::tasks::{MAX_TASK_TEXT_CHARS, TaskView};
 use crate::time::Timestamp;
 use crate::validation::{
@@ -70,6 +70,10 @@ pub const AUDIT_REPORT_SCHEMA_VERSION: u32 = 1;
 pub const AUDIT_REPORT_CREATED_EVENT: &str = "audit.report_created";
 /// Event type emitted when remediation tasks are linked to audit findings.
 pub const AUDIT_REMEDIATION_CREATED_EVENT: &str = "audit.remediation_created";
+/// Event type emitted when an audit finding is dismissed.
+pub const AUDIT_FINDING_DISMISSED_EVENT: &str = "audit.finding_dismissed";
+/// Event type emitted when a dismissed audit finding is restored.
+pub const AUDIT_FINDING_RESTORED_EVENT: &str = "audit.finding_restored";
 
 /// Maximum characters of the report summary.
 pub const MAX_AUDIT_SUMMARY_CHARS: usize = 4_000;
@@ -95,6 +99,8 @@ pub const MAX_AUDIT_REPORT_BYTES: usize = 64 * 1024;
 pub const MAX_AUDIT_REPORT_INPUT_BYTES: usize = 256 * 1024;
 /// Maximum number of findings selected for one remediation request.
 pub const MAX_AUDIT_REMEDIATION_TASKS: usize = MAX_AUDIT_FINDINGS;
+/// Maximum characters of an optional finding dismiss reason.
+pub const MAX_AUDIT_DISMISS_REASON_CHARS: usize = 2_000;
 
 /// Strict prompt contract appended to the server-rendered agent prompt for audit runs.
 pub const AUDIT_REPORT_PROMPT_CONTRACT: &str = r#"=== AUDIT REPORT CONTRACT ===
@@ -262,6 +268,64 @@ impl fmt::Display for AuditFindingSeverity {
     }
 }
 
+/// Durable remediation workflow status of an audit finding.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditFindingStatus {
+    /// Finding has no remediation task and is not dismissed.
+    #[default]
+    Open,
+    /// Finding is linked to a remediation task.
+    Created,
+    /// Finding was dismissed with an optional bounded reason.
+    Dismissed,
+}
+
+impl AuditFindingStatus {
+    /// Every finding status in workflow order.
+    pub const ALL: &'static [Self] = &[Self::Open, Self::Created, Self::Dismissed];
+
+    /// Returns the stable lowercase wire/database name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Created => "created",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    /// Parses a wire/database status name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "open" => Some(Self::Open),
+            "created" => Some(Self::Created),
+            "dismissed" => Some(Self::Dismissed),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AuditFindingStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// Report scope: what was audited and which relative paths were inspected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -393,6 +457,65 @@ pub struct AuditRedactionInfo {
     pub redacted_fields: u32,
 }
 
+/// Persisted audit finding read model: immutable finding content plus additive durable status and
+/// dismiss/restore metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuditFindingView {
+    /// Stable deterministic lowercase kebab-case key unique within the report.
+    pub finding_key: String,
+    /// Severity from the allowlist.
+    pub severity: AuditFindingSeverity,
+    /// Optional short title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Finding description.
+    pub description: String,
+    /// Relative evidence references (paths, artifact refs, identifiers).
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    /// Recommended remediation for this finding.
+    pub recommended_remediation: String,
+    /// Durable remediation workflow status (`open | created | dismissed`).
+    #[serde(default)]
+    pub status: AuditFindingStatus,
+    /// Optional bounded dismiss reason; present while the finding is dismissed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismiss_reason: Option<String>,
+    /// When the finding was dismissed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at: Option<Timestamp>,
+    /// Account that dismissed the finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_by: Option<AccountId>,
+    /// When the finding was last restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_at: Option<Timestamp>,
+    /// Account that restored the finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_by: Option<AccountId>,
+}
+
+impl AuditFindingView {
+    /// Builds an `open` finding view from an immutable finding payload.
+    #[must_use]
+    pub fn open(finding: &AuditFinding) -> Self {
+        Self {
+            finding_key: finding.finding_key.clone(),
+            severity: finding.severity,
+            title: finding.title.clone(),
+            description: finding.description.clone(),
+            evidence_refs: finding.evidence_refs.clone(),
+            recommended_remediation: finding.recommended_remediation.clone(),
+            status: AuditFindingStatus::Open,
+            dismiss_reason: None,
+            dismissed_at: None,
+            dismissed_by: None,
+            restored_at: None,
+            restored_by: None,
+        }
+    }
+}
+
 /// Persisted audit report read model returned by report endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AuditReportView {
@@ -410,9 +533,9 @@ pub struct AuditReportView {
     pub summary: String,
     /// Redacted audit scope.
     pub scope: AuditScope,
-    /// Redacted structured findings.
+    /// Redacted structured findings with durable status and dismiss/restore metadata.
     #[serde(default)]
-    pub findings: Vec<AuditFinding>,
+    pub findings: Vec<AuditFindingView>,
     /// Serialized byte size of the validated report payload.
     pub content_bytes: u64,
     /// Redaction metadata.
@@ -592,6 +715,74 @@ impl Validate for CreateRemediationTasksRequest {
     }
 }
 
+/// `POST /api/v1/audit-reports/{report_id}/findings/{finding_key}/dismiss` request body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DismissFindingRequest {
+    /// Optional bounded reason for dismissing the finding (max 2000 characters, non-empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Validate for DismissFindingRequest {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if let Some(reason) = self.reason.as_deref() {
+            if reason.trim().is_empty() {
+                issues.push(ValidationIssue::body(
+                    "/reason",
+                    "required",
+                    "Dismiss reason must not be empty when provided.",
+                ));
+            } else if reason.chars().count() > MAX_AUDIT_DISMISS_REASON_CHARS {
+                issues.push(ValidationIssue::body(
+                    "/reason",
+                    "too_long",
+                    format!(
+                        "Dismiss reason must be at most {MAX_AUDIT_DISMISS_REASON_CHARS} characters."
+                    ),
+                ));
+            } else if reason
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+            {
+                issues.push(ValidationIssue::body(
+                    "/reason",
+                    "invalid_format",
+                    "Dismiss reason must not contain control characters.",
+                ));
+            }
+        }
+        issues
+    }
+}
+
+impl DismissFindingRequest {
+    /// Returns the trimmed, secret-redacted, bounded dismiss reason, or `None` when absent/blank.
+    #[must_use]
+    pub fn normalized_reason(&self) -> Option<String> {
+        let reason = self.reason.as_deref()?.trim();
+        if reason.is_empty() {
+            return None;
+        }
+        let redacted = RedactionConfig::default().redact_text(reason);
+        let bounded = bound_text(&redacted, MAX_AUDIT_DISMISS_REASON_CHARS);
+        let trimmed = bounded.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+}
+
+/// `POST /api/v1/audit-reports/{report_id}/findings/{finding_key}/restore` request body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreFindingRequest {}
+
+impl Validate for RestoreFindingRequest {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        Vec::new()
+    }
+}
+
 /// Deterministic draft of one remediation task derived from a report finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RemediationDraft {
@@ -652,6 +843,30 @@ pub struct AuditRemediationCreatedPayload {
     pub remediation_task_ids: Vec<TaskId>,
     /// Number of links/events created by this request.
     pub created_count: u32,
+}
+
+/// Event payload for `audit.finding_dismissed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuditFindingDismissedPayload {
+    /// Source report id.
+    pub report_id: AuditReportId,
+    /// Dismissed finding key.
+    pub finding_key: String,
+    /// Optional bounded redacted dismiss reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Event payload for `audit.finding_restored`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuditFindingRestoredPayload {
+    /// Source report id.
+    pub report_id: AuditReportId,
+    /// Restored finding key.
+    pub finding_key: String,
+    /// Previous bounded redacted dismiss reason, retained for audit history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_reason: Option<String>,
 }
 
 /// Returns true when `value` is a valid lowercase kebab-case finding key.

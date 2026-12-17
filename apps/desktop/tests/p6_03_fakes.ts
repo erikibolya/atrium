@@ -560,6 +560,7 @@ export function makeAuditReport(overrides: Partial<AuditReportView> = {}): Audit
         description: "The HTTP client has no timeout configured.",
         evidence_refs: ["src/http.rs:42"],
         recommended_remediation: "Add a bounded request timeout.",
+        status: "open",
       },
       {
         finding_key: "stale-doc",
@@ -568,6 +569,7 @@ export function makeAuditReport(overrides: Partial<AuditReportView> = {}): Audit
         description: "The README still describes the old retry policy.",
         evidence_refs: ["README.md:12"],
         recommended_remediation: "Update the README retry section.",
+        status: "open",
       },
     ],
     content_bytes: 512,
@@ -2492,7 +2494,9 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       if (!report) throw new HubApiError(404, { code: "not_found", message: "Report not found." });
       let keys: string[];
       if (input.mode === "all") {
-        keys = report.findings.map((finding) => finding.finding_key);
+        keys = report.findings
+          .filter((finding) => (finding.status ?? "open") !== "dismissed")
+          .map((finding) => finding.finding_key);
       } else {
         const requested = input.finding_keys ?? [];
         if (requested.length === 0) {
@@ -2501,6 +2505,14 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         const known = new Set(report.findings.map((finding) => finding.finding_key));
         if (requested.some((key) => !known.has(key))) {
           throw new HubApiError(422, { code: "validation_failed", message: "Unknown finding key." });
+        }
+        const dismissed = new Set(
+          report.findings
+            .filter((finding) => (finding.status ?? "open") === "dismissed")
+            .map((finding) => finding.finding_key),
+        );
+        if (requested.some((key) => dismissed.has(key))) {
+          throw new HubApiError(422, { code: "validation_failed", message: "Dismissed findings cannot be remediated." });
         }
         keys = requested;
       }
@@ -2529,7 +2541,48 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         ...report.remediation_links,
         ...links.filter((link) => !existing.has(`${link.finding_key}:${link.remediation_task_id}`)),
       ];
+      for (const finding of report.findings) {
+        if (keys.includes(finding.finding_key) && (finding.status ?? "open") !== "dismissed") {
+          finding.status = "created";
+        }
+      }
       return clone({ report_id: report.id, links, tasks });
+    },
+    async dismissAuditFinding(reportId, findingKey, input) {
+      calls.push({ method: "dismissAuditFinding", args: [reportId, findingKey, clone(input)] });
+      const report = state.auditReports.find((item) => item.id === reportId);
+      if (!report) throw new HubApiError(404, { code: "not_found", message: "Report not found." });
+      const finding = report.findings.find((item) => item.finding_key === findingKey);
+      if (!finding) throw new HubApiError(404, { code: "not_found", message: "Finding not found." });
+      if ((finding.status ?? "open") === "created") {
+        throw new HubApiError(409, { code: "conflict", message: "Created findings cannot be dismissed." });
+      }
+      if ((finding.status ?? "open") !== "dismissed") {
+        finding.status = "dismissed";
+        if (input.reason && input.reason.trim()) finding.dismiss_reason = input.reason.trim();
+        finding.dismissed_at = "2026-12-16T12:00:00.000Z";
+        finding.dismissed_by = state.session.account.id;
+      }
+      return clone(report);
+    },
+    async restoreAuditFinding(reportId, findingKey) {
+      calls.push({ method: "restoreAuditFinding", args: [reportId, findingKey] });
+      const report = state.auditReports.find((item) => item.id === reportId);
+      if (!report) throw new HubApiError(404, { code: "not_found", message: "Report not found." });
+      const finding = report.findings.find((item) => item.finding_key === findingKey);
+      if (!finding) throw new HubApiError(404, { code: "not_found", message: "Finding not found." });
+      if ((finding.status ?? "open") === "created") {
+        throw new HubApiError(409, { code: "conflict", message: "Created findings cannot be restored." });
+      }
+      if ((finding.status ?? "open") === "dismissed") {
+        finding.status = "open";
+        delete finding.dismiss_reason;
+        delete finding.dismissed_at;
+        delete finding.dismissed_by;
+        finding.restored_at = "2026-12-16T12:00:00.000Z";
+        finding.restored_by = state.session.account.id;
+      }
+      return clone(report);
     },
     async listMemberships(projectId) {
       calls.push({ method: "listMemberships", args: [projectId] });
