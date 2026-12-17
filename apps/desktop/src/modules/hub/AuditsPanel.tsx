@@ -10,6 +10,8 @@ import type { HubPermissions } from "./permissions";
 import { TaskCreateDialog } from "./TaskCreateDialog";
 import type {
   AuditFindingSeverity,
+  AuditFindingStatus,
+  AuditFindingView,
   AuditReportView,
   HubApi,
 } from "./types";
@@ -26,6 +28,25 @@ const severityTone: Record<
   low: "info",
   info: "neutral",
 };
+
+const findingStatusTone: Record<
+  AuditFindingStatus,
+  "neutral" | "info" | "warning" | "success" | "danger"
+> = {
+  open: "info",
+  created: "success",
+  dismissed: "neutral",
+};
+
+const findingStatusKey: Record<AuditFindingStatus, HubMessageKey> = {
+  open: "audits.status.open",
+  created: "audits.status.created",
+  dismissed: "audits.status.dismissed",
+};
+
+function findingStatus(finding: AuditFindingView): AuditFindingStatus {
+  return finding.status ?? "open";
+}
 
 export interface AuditsPanelProps {
   api: HubApi;
@@ -62,6 +83,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
   const [remediationPriority, setRemediationPriority] = React.useState("");
   const [remediationRole, setRemediationRole] = React.useState("");
   const [remediationError, setRemediationError] = React.useState<string | null>(null);
+  const [dismissReasons, setDismissReasons] = React.useState<Record<string, string>>({});
 
   React.useEffect(() => {
     let cancelled = false;
@@ -94,6 +116,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
     setNotice(null);
     setActionError(null);
     setSelectedFindings([]);
+    setDismissReasons({});
   }, [projectId]);
 
   const openReport = (reportId: string) => {
@@ -102,6 +125,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
     setDetailError(null);
     setSelectedFindings([]);
     setRemediationError(null);
+    setDismissReasons({});
     setDetailLoading(true);
     api
       .getAuditReport(reportId)
@@ -147,6 +171,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
       })
       .then((result) => {
         const count = result.tasks.length || result.links.length;
+        const linkedKeys = new Set(result.links.map((link) => link.finding_key));
         setDetail((previous) => {
           if (!previous) return previous;
           const existing = new Set(
@@ -158,12 +183,59 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
               (link) => !existing.has(`${link.finding_key}:${link.remediation_task_id}`),
             ),
           ];
-          return { ...previous, remediation_links: merged };
+          const findings = previous.findings.map((finding) =>
+            linkedKeys.has(finding.finding_key) && findingStatus(finding) !== "dismissed"
+              ? { ...finding, status: "created" as const }
+              : finding,
+          );
+          return { ...previous, findings, remediation_links: merged };
         });
         setSelectedFindings([]);
         setNotice({ key: "audits.remediationCreated", params: { count } });
         void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
         void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
+      })
+      .catch((caught: unknown) => setActionError(caught))
+      .finally(() => setPending(null));
+  };
+
+  const handleDismissFinding = (findingKey: string) => {
+    if (!detail || !permissions.canWriteTask || pending) return;
+    const reason = (dismissReasons[findingKey] ?? "").trim();
+    setActionError(null);
+    setNotice(null);
+    setPending(`dismiss-${findingKey}`);
+    api
+      .dismissAuditFinding(detail.id, findingKey, reason ? { reason } : {})
+      .then((updated) => {
+        setDetail(updated);
+        setReports((previous) =>
+          previous.map((report) => (report.id === updated.id ? updated : report)),
+        );
+        setDismissReasons((previous) => {
+          const next = { ...previous };
+          delete next[findingKey];
+          return next;
+        });
+        setNotice({ key: "audits.findingDismissed" });
+      })
+      .catch((caught: unknown) => setActionError(caught))
+      .finally(() => setPending(null));
+  };
+
+  const handleRestoreFinding = (findingKey: string) => {
+    if (!detail || !permissions.canWriteTask || pending) return;
+    setActionError(null);
+    setNotice(null);
+    setPending(`restore-${findingKey}`);
+    api
+      .restoreAuditFinding(detail.id, findingKey)
+      .then((updated) => {
+        setDetail(updated);
+        setReports((previous) =>
+          previous.map((report) => (report.id === updated.id ? updated : report)),
+        );
+        setNotice({ key: "audits.findingRestored" });
       })
       .catch((caught: unknown) => setActionError(caught))
       .finally(() => setPending(null));
@@ -424,57 +496,132 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                     <p className="text-muted">{t("audits.noFindings")}</p>
                   ) : (
                     <ul className="grid gap-2" data-audit-findings="true">
-                      {detail.findings.map((finding) => (
-                        <li
-                          key={finding.finding_key}
-                          data-audit-finding={finding.finding_key}
-                          className="grid gap-1 rounded-sm border border-subtle bg-panel-raised p-2"
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {permissions.canWriteTask ? (
-                              <input
-                                type="checkbox"
-                                aria-label={t("audits.selectFinding", { key: finding.finding_key })}
-                                checked={selectedFindings.includes(finding.finding_key)}
-                                onChange={() => toggleFinding(finding.finding_key)}
-                                className="size-3.5 accent-[var(--atrium-brand)]"
-                              />
-                            ) : null}
-                            <Badge variant={severityTone[finding.severity]}>{finding.severity}</Badge>
-                            <span className="font-mono text-[10px] text-muted">
-                              {finding.finding_key}
-                            </span>
-                            {finding.title ? (
-                              <span className="font-medium text-primary">{finding.title}</span>
-                            ) : null}
-                          </div>
-                          <p className="whitespace-pre-wrap break-words text-primary">
-                            {finding.description}
-                          </p>
-                          <div>
-                            <p className="text-[10px] uppercase tracking-wide text-muted">
-                              {t("audits.findingRemediation")}
+                      {detail.findings.map((finding) => {
+                        const status = findingStatus(finding);
+                        const reasonId = `hub-audit-dismiss-reason-${finding.finding_key}`;
+                        return (
+                          <li
+                            key={finding.finding_key}
+                            data-audit-finding={finding.finding_key}
+                            data-audit-finding-status-value={status}
+                            className="grid gap-1 rounded-sm border border-subtle bg-panel-raised p-2"
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {permissions.canWriteTask ? (
+                                <input
+                                  type="checkbox"
+                                  aria-label={t("audits.selectFinding", { key: finding.finding_key })}
+                                  checked={selectedFindings.includes(finding.finding_key)}
+                                  onChange={() => toggleFinding(finding.finding_key)}
+                                  disabled={status === "dismissed"}
+                                  className="size-3.5 accent-[var(--atrium-brand)]"
+                                />
+                              ) : null}
+                              <Badge variant={severityTone[finding.severity]}>{finding.severity}</Badge>
+                              <Badge
+                                variant={findingStatusTone[status]}
+                                data-audit-finding-status={status}
+                              >
+                                {t(findingStatusKey[status])}
+                              </Badge>
+                              <span className="font-mono text-[10px] text-muted">
+                                {finding.finding_key}
+                              </span>
+                              {finding.title ? (
+                                <span className="font-medium text-primary">{finding.title}</span>
+                              ) : null}
+                            </div>
+                            <p className="whitespace-pre-wrap break-words text-primary">
+                              {finding.description}
                             </p>
-                            <p className="whitespace-pre-wrap break-words text-secondary">
-                              {finding.recommended_remediation}
-                            </p>
-                          </div>
-                          {finding.evidence_refs.length > 0 ? (
                             <div>
                               <p className="text-[10px] uppercase tracking-wide text-muted">
-                                {t("audits.evidenceRefs")}
+                                {t("audits.findingRemediation")}
                               </p>
-                              <ul className="list-disc pl-4 font-mono text-[11px] text-secondary">
-                                {finding.evidence_refs.map((ref, index) => (
-                                  <li key={`${finding.finding_key}-ref-${index}`} className="break-all">
-                                    {ref}
-                                  </li>
-                                ))}
-                              </ul>
+                              <p className="whitespace-pre-wrap break-words text-secondary">
+                                {finding.recommended_remediation}
+                              </p>
                             </div>
-                          ) : null}
-                        </li>
-                      ))}
+                            {finding.evidence_refs.length > 0 ? (
+                              <div>
+                                <p className="text-[10px] uppercase tracking-wide text-muted">
+                                  {t("audits.evidenceRefs")}
+                                </p>
+                                <ul className="list-disc pl-4 font-mono text-[11px] text-secondary">
+                                  {finding.evidence_refs.map((ref, index) => (
+                                    <li key={`${finding.finding_key}-ref-${index}`} className="break-all">
+                                      {ref}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            ) : null}
+                            {status === "dismissed" ? (
+                              <div className="grid gap-1.5 rounded-sm border border-subtle bg-canvas p-1.5">
+                                <p
+                                  data-audit-dismiss-reason-display={finding.finding_key}
+                                  className="whitespace-pre-wrap break-words text-secondary"
+                                >
+                                  {finding.dismiss_reason
+                                    ? t("audits.dismissedReason", { reason: finding.dismiss_reason })
+                                    : t("audits.dismissedNoReason")}
+                                </p>
+                                {permissions.canWriteTask ? (
+                                  <div>
+                                    <Button
+                                      variant="secondary"
+                                      size="xs"
+                                      data-audit-restore={finding.finding_key}
+                                      onClick={() => handleRestoreFinding(finding.finding_key)}
+                                      disabled={pending !== null}
+                                    >
+                                      {pending === `restore-${finding.finding_key}`
+                                        ? t("common.working")
+                                        : t("audits.restoreFinding")}
+                                    </Button>
+                                  </div>
+                                ) : null}
+                              </div>
+                            ) : null}
+                            {status === "open" && permissions.canWriteTask ? (
+                              <div className="grid gap-1.5 rounded-sm border border-subtle bg-canvas p-1.5">
+                                <label
+                                  htmlFor={reasonId}
+                                  className="text-[11px] text-secondary"
+                                >
+                                  {t("audits.dismissReason")}
+                                </label>
+                                <Input
+                                  id={reasonId}
+                                  data-audit-dismiss-input={finding.finding_key}
+                                  value={dismissReasons[finding.finding_key] ?? ""}
+                                  maxLength={2000}
+                                  placeholder={t("audits.dismissReasonPlaceholder")}
+                                  onChange={(event) =>
+                                    setDismissReasons((previous) => ({
+                                      ...previous,
+                                      [finding.finding_key]: event.target.value,
+                                    }))
+                                  }
+                                />
+                                <div>
+                                  <Button
+                                    variant="secondary"
+                                    size="xs"
+                                    data-audit-dismiss={finding.finding_key}
+                                    onClick={() => handleDismissFinding(finding.finding_key)}
+                                    disabled={pending !== null}
+                                  >
+                                    {pending === `dismiss-${finding.finding_key}`
+                                      ? t("common.working")
+                                      : t("audits.dismissFinding")}
+                                  </Button>
+                                </div>
+                              </div>
+                            ) : null}
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </div>

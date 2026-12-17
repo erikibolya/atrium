@@ -33,6 +33,8 @@ import {
   type ArtifactPage,
   type CreateRemediationTasksInput,
   type CreateRemediationTasksResponse,
+  type DismissFindingInput,
+  type RestoreFindingInput,
   type CreateRoleInput,
   type CreateTaskInput,
   type CreateTeamInput,
@@ -1041,6 +1043,32 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "POST",
         path: `/api/v1/audit-reports/${encodeURIComponent(reportId)}/remediation-tasks`,
         body: input,
+      });
+      return data;
+    },
+
+    async dismissAuditFinding(
+      reportId,
+      findingKey,
+      input: DismissFindingInput,
+    ): Promise<AuditReportView> {
+      const { data } = await send<AuditReportView>(transport, {
+        method: "POST",
+        path: `/api/v1/audit-reports/${encodeURIComponent(reportId)}/findings/${encodeURIComponent(findingKey)}/dismiss`,
+        body: input,
+      });
+      return data;
+    },
+
+    async restoreAuditFinding(
+      reportId,
+      findingKey,
+      input?: RestoreFindingInput,
+    ): Promise<AuditReportView> {
+      const { data } = await send<AuditReportView>(transport, {
+        method: "POST",
+        path: `/api/v1/audit-reports/${encodeURIComponent(reportId)}/findings/${encodeURIComponent(findingKey)}/restore`,
+        body: input ?? {},
       });
       return data;
     },

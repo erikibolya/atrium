@@ -44,12 +44,13 @@ use crate::AppState;
 pub use completion::{AuditReportCompletionHook, audit_task_kind};
 pub use handlers::AUDIT_REPORT_READ_SCOPES;
 pub use model::{
-    AuditRemediationLinkRecord, AuditReportRecord, AuditTaskError, RemediationLinkWithTask,
+    AuditFindingStateRecord, AuditRemediationLinkRecord, AuditReportRecord, AuditTaskError,
+    RemediationLinkWithTask,
 };
 pub use service::{
-    AuditCompletionRecord, AuditRequestMeta, AuditTaskService, ListReportsFilter,
-    RemediationContext, RemediationIdempotency, RemediationWriteOutcome,
-    persist_audit_report_in_tx, record_audit_report_after_completion,
+    AuditCompletionRecord, AuditRequestMeta, AuditTaskService, FindingActionContext,
+    FindingStatusWriteOutcome, ListReportsFilter, RemediationContext, RemediationIdempotency,
+    RemediationWriteOutcome, persist_audit_report_in_tx, record_audit_report_after_completion,
 };
 
 /// Returns the audit tasks router merged by [`crate::build_router`].

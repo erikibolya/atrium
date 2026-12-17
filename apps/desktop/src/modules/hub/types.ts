@@ -1126,6 +1126,8 @@ export interface AutonomyDecisionView {
 
 export type AuditFindingSeverity = "critical" | "high" | "medium" | "low" | "info";
 
+export type AuditFindingStatus = "open" | "created" | "dismissed";
+
 export interface AuditScopeView {
   description: string;
   paths: string[];
@@ -1138,6 +1140,12 @@ export interface AuditFindingView {
   description: string;
   evidence_refs: string[];
   recommended_remediation: string;
+  status?: AuditFindingStatus;
+  dismiss_reason?: string;
+  dismissed_at?: string;
+  dismissed_by?: string;
+  restored_at?: string;
+  restored_by?: string;
 }
 
 export interface WorkerArtifactRef {
@@ -1201,6 +1209,12 @@ export interface CreateRemediationTasksResponse {
   links: AuditRemediationLinkView[];
   tasks: TaskView[];
 }
+
+export interface DismissFindingInput {
+  reason?: string;
+}
+
+export interface RestoreFindingInput {}
 
 export interface MembershipAccountView {
   id: string;
@@ -1667,6 +1681,16 @@ export interface HubApi {
     reportId: string,
     input: CreateRemediationTasksInput,
   ): Promise<CreateRemediationTasksResponse>;
+  dismissAuditFinding(
+    reportId: string,
+    findingKey: string,
+    input: DismissFindingInput,
+  ): Promise<AuditReportView>;
+  restoreAuditFinding(
+    reportId: string,
+    findingKey: string,
+    input?: RestoreFindingInput,
+  ): Promise<AuditReportView>;
   listMemberships(projectId: string): Promise<MembershipView[]>;
   addMembership(projectId: string, input: AddMembershipInput): Promise<MembershipView>;
   updateMembership(

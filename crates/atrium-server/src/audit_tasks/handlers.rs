@@ -16,11 +16,11 @@
 use std::collections::BTreeMap;
 
 use atrium_contracts::audit_tasks::{
-    AuditFindingSeverity, AuditRemediationLinkView, AuditReportId, AuditReportListQuery,
-    AuditReportPage, AuditReportView, CreateRemediationTasksRequest,
-    CreateRemediationTasksResponse,
+    AuditFindingSeverity, AuditReportListQuery, AuditReportPage, AuditReportView,
+    CreateRemediationTasksRequest, CreateRemediationTasksResponse, DismissFindingRequest,
+    RestoreFindingRequest,
 };
-use atrium_contracts::ids::{ProjectId, RunId, TaskId};
+use atrium_contracts::ids::{RunId, TaskId};
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::{Validate, ValidationIssue, ValidationLocation};
 use axum::Router;
@@ -40,12 +40,12 @@ use crate::api::http::{
     CursorPosition, database_error, datetime_from_micros, datetime_from_timestamp, datetime_micros,
     decode_cursor, encode_cursor, invalid_query_value, json_ok, parse_path_uuid, parse_query_pairs,
     parse_query_u32, parse_query_uuid, query_validation_failed, read_json_body,
-    reject_unknown_query, single_query_value, timestamp_from_datetime,
+    reject_unknown_query, single_query_value,
 };
-use crate::audit_tasks::model::{AuditRemediationLinkRecord, AuditReportRecord, AuditTaskError};
+use crate::audit_tasks::model::{AuditReportRecord, AuditTaskError};
 use crate::audit_tasks::service::{
-    AuditRequestMeta, AuditTaskService, ListReportsFilter, RemediationContext,
-    RemediationIdempotency, RemediationWriteOutcome,
+    AuditRequestMeta, AuditTaskService, FindingActionContext, FindingStatusWriteOutcome,
+    ListReportsFilter, RemediationContext, RemediationIdempotency, RemediationWriteOutcome,
 };
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
@@ -72,6 +72,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/audit-reports/{report_id}/remediation-tasks",
             post(create_remediation_tasks),
+        )
+        .route(
+            "/api/v1/audit-reports/{report_id}/findings/{finding_key}/dismiss",
+            post(dismiss_finding),
+        )
+        .route(
+            "/api/v1/audit-reports/{report_id}/findings/{finding_key}/restore",
+            post(restore_finding),
         )
         .layer(axum::middleware::from_fn(
             crate::auth::request_context_middleware,
@@ -102,35 +110,8 @@ fn map_audit_error(error: AuditTaskError) -> ApiError {
     }
 }
 
-fn link_view(link: &AuditRemediationLinkRecord) -> ApiResult<AuditRemediationLinkView> {
-    Ok(AuditRemediationLinkView {
-        report_id: AuditReportId::from_uuid(link.report_id),
-        finding_key: link.finding_key.clone(),
-        remediation_task_id: TaskId::from_uuid(link.remediation_task_id),
-        created_at: timestamp_from_datetime(link.created_at)?,
-    })
-}
-
 fn report_view(record: &AuditReportRecord) -> ApiResult<AuditReportView> {
-    let mut links = Vec::with_capacity(record.links.len());
-    for link in &record.links {
-        links.push(link_view(link)?);
-    }
-    Ok(AuditReportView {
-        id: AuditReportId::from_uuid(record.id),
-        project_id: ProjectId::from_uuid(record.project_id),
-        task_id: TaskId::from_uuid(record.task_id),
-        run_id: RunId::from_uuid(record.run_id),
-        schema_version: record.schema_version,
-        summary: record.summary.clone(),
-        scope: record.scope.clone(),
-        findings: record.findings.clone(),
-        content_bytes: record.content_bytes,
-        redaction: record.redaction,
-        artifact_refs: record.artifact_refs.clone(),
-        remediation_links: links,
-        created_at: timestamp_from_datetime(record.created_at)?,
-    })
+    record.to_view().map_err(map_audit_error)
 }
 
 fn parse_optional_timestamp(
@@ -408,13 +389,29 @@ fn hex_lower(bytes: &[u8]) -> String {
     output
 }
 
-fn request_fingerprint(route: &str, body: &CreateRemediationTasksRequest) -> ApiResult<String> {
+fn request_fingerprint<T: serde::Serialize>(route: &str, body: &T) -> ApiResult<String> {
     let canonical = serde_json::to_vec(body).map_err(|_| ApiError::internal_error())?;
     let mut hasher = Sha256::new();
     hasher.update(route.as_bytes());
     hasher.update([0u8]);
     hasher.update(canonical);
     Ok(format!("sha256:{}", hex_lower(&hasher.finalize())))
+}
+
+fn finding_status_response(outcome: FindingStatusWriteOutcome) -> ApiResult<Response> {
+    let (view, replay): (AuditReportView, bool) = match outcome {
+        FindingStatusWriteOutcome::Applied(view) => (view, false),
+        FindingStatusWriteOutcome::Replayed(view) => (view, true),
+    };
+    let body = serde_json::to_value(&view).map_err(|_| ApiError::internal_error())?;
+    let mut response = (StatusCode::OK, axum::Json(body)).into_response();
+    if replay {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-atrium-idempotent-replay"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    Ok(response)
 }
 
 fn remediation_response(outcome: RemediationWriteOutcome) -> ApiResult<Response> {
@@ -488,4 +485,152 @@ async fn create_remediation_tasks(
         .await
         .map_err(map_audit_error)?;
     remediation_response(outcome)
+}
+
+async fn finding_action_response(
+    state: &AppState,
+    principal: &Principal,
+    request_context: RequestContext,
+    report_id: &str,
+    finding_key: &str,
+    request: Request,
+    action: FindingAction,
+) -> ApiResult<Response> {
+    let actor = require_actor(principal)?;
+    let report_id = parse_path_uuid(report_id)?;
+    let service = AuditTaskService::new(state.pool().clone());
+    let record = service
+        .get_report(report_id)
+        .await
+        .map_err(map_audit_error)?
+        .ok_or_else(ApiError::not_found)?;
+    authorize_project(
+        state,
+        &actor,
+        record.project_id,
+        Capability::TaskWrite,
+        &["task:write"],
+    )
+    .await?;
+    let idempotency_key = parse_idempotency_key(request.headers())?;
+    let route = format!(
+        "POST /api/v1/audit-reports/{report_id}/findings/{finding_key}/{}",
+        action.route_segment()
+    );
+    let request_meta = AuditRequestMeta {
+        request_id: Some(request_context.request_id),
+        ip_address: request_context.ip_address.clone(),
+        user_agent: request_context.user_agent.clone(),
+    };
+    let now = state.auth().now();
+    let token_id = actor
+        .principal
+        .token_id
+        .map(atrium_contracts::ids::PatId::as_uuid);
+    let outcome = match action {
+        FindingAction::Dismiss => {
+            let body: DismissFindingRequest = read_json_body(request).await?;
+            let idempotency = match idempotency_key {
+                Some(key) => Some(RemediationIdempotency {
+                    actor_key: format!("user:{}", actor.account_id),
+                    route: route.clone(),
+                    key,
+                    request_hash: request_fingerprint(&route, &body)?,
+                }),
+                None => None,
+            };
+            let context = FindingActionContext {
+                report_id,
+                finding_key: finding_key.to_owned(),
+                actor_account_id: actor.account_id,
+                token_id,
+                now,
+                idempotency,
+                request_meta,
+            };
+            service
+                .dismiss_finding(&context, &body)
+                .await
+                .map_err(map_audit_error)?
+        }
+        FindingAction::Restore => {
+            let body: RestoreFindingRequest = read_json_body(request).await?;
+            let idempotency = match idempotency_key {
+                Some(key) => Some(RemediationIdempotency {
+                    actor_key: format!("user:{}", actor.account_id),
+                    route: route.clone(),
+                    key,
+                    request_hash: request_fingerprint(&route, &body)?,
+                }),
+                None => None,
+            };
+            let context = FindingActionContext {
+                report_id,
+                finding_key: finding_key.to_owned(),
+                actor_account_id: actor.account_id,
+                token_id,
+                now,
+                idempotency,
+                request_meta,
+            };
+            service
+                .restore_finding(&context, &body)
+                .await
+                .map_err(map_audit_error)?
+        }
+    };
+    finding_status_response(outcome)
+}
+
+#[derive(Clone, Copy)]
+enum FindingAction {
+    Dismiss,
+    Restore,
+}
+
+impl FindingAction {
+    const fn route_segment(self) -> &'static str {
+        match self {
+            Self::Dismiss => "dismiss",
+            Self::Restore => "restore",
+        }
+    }
+}
+
+async fn dismiss_finding(
+    State(state): State<AppState>,
+    principal: Principal,
+    request_context: RequestContext,
+    Path((report_id, finding_key)): Path<(String, String)>,
+    request: Request,
+) -> ApiResult<Response> {
+    finding_action_response(
+        &state,
+        &principal,
+        request_context,
+        &report_id,
+        &finding_key,
+        request,
+        FindingAction::Dismiss,
+    )
+    .await
+}
+
+async fn restore_finding(
+    State(state): State<AppState>,
+    principal: Principal,
+    request_context: RequestContext,
+    Path((report_id, finding_key)): Path<(String, String)>,
+    request: Request,
+) -> ApiResult<Response> {
+    finding_action_response(
+        &state,
+        &principal,
+        request_context,
+        &report_id,
+        &finding_key,
+        request,
+        FindingAction::Restore,
+    )
+    .await
 }

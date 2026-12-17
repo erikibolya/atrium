@@ -323,7 +323,7 @@ async fn mcp_new_read_tools_and_legacy_aliases_work_with_pat_scopes() {
         list_response.text
     );
     let tools = list_response.body["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 25);
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"atrium_board_get"));
     assert!(names.contains(&"atrium_queue_get"));

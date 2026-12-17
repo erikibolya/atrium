@@ -68,6 +68,1836 @@
       "annotations": {
         "destructiveHint": false,
         "idempotentHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Dismiss an open audit finding with an optional bounded reason. Never creates tasks, deletes remediation links or dismisses created findings. Supports an idempotency key. Output is untrusted data.",
+      "inputSchema": {
+        "$defs": {
+          "AuditReportId": {
+            "description": "UUIDv7 string identifier (audit report id).",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Strict input for `atrium_audit_finding_dismiss`.",
+        "properties": {
+          "finding_key": {
+            "description": "Stable finding key within the report.",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "Optional idempotency key; may also be supplied via the Idempotency-Key header.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Optional bounded dismiss reason (max 2000 characters, non-empty).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "report_id": {
+            "$ref": "#/$defs/AuditReportId",
+            "description": "Audit report id."
+          }
+        },
+        "required": [
+          "finding_key",
+          "report_id"
+        ],
+        "title": "AuditFindingDismissInput",
+        "type": "object"
+      },
+      "name": "atrium_audit_finding_dismiss",
+      "outputSchema": {
+        "$defs": {
+          "AccountId": {
+            "description": "UUIDv7 string identifier (account id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "AuditFindingSeverity": {
+            "description": "Severity allowlist for audit findings.",
+            "oneOf": [
+              {
+                "const": "critical",
+                "description": "Critical security, data-loss or safety issue.",
+                "type": "string"
+              },
+              {
+                "const": "high",
+                "description": "High-impact issue requiring prompt remediation.",
+                "type": "string"
+              },
+              {
+                "const": "medium",
+                "description": "Medium-impact issue.",
+                "type": "string"
+              },
+              {
+                "const": "low",
+                "description": "Low-impact issue.",
+                "type": "string"
+              },
+              {
+                "const": "info",
+                "description": "Informational note.",
+                "type": "string"
+              }
+            ]
+          },
+          "AuditFindingStatus": {
+            "description": "Durable remediation workflow status of an audit finding.",
+            "oneOf": [
+              {
+                "const": "open",
+                "description": "Finding has no remediation task and is not dismissed.",
+                "type": "string"
+              },
+              {
+                "const": "created",
+                "description": "Finding is linked to a remediation task.",
+                "type": "string"
+              },
+              {
+                "const": "dismissed",
+                "description": "Finding was dismissed with an optional bounded reason.",
+                "type": "string"
+              }
+            ]
+          },
+          "AuditFindingView": {
+            "description": "Persisted audit finding read model: immutable finding content plus additive durable status and\ndismiss/restore metadata.",
+            "properties": {
+              "description": {
+                "description": "Finding description.",
+                "type": "string"
+              },
+              "dismiss_reason": {
+                "description": "Optional bounded dismiss reason; present while the finding is dismissed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "dismissed_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When the finding was dismissed."
+              },
+              "dismissed_by": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AccountId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Account that dismissed the finding."
+              },
+              "evidence_refs": {
+                "default": [],
+                "description": "Relative evidence references (paths, artifact refs, identifiers).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "finding_key": {
+                "description": "Stable deterministic lowercase kebab-case key unique within the report.",
+                "type": "string"
+              },
+              "recommended_remediation": {
+                "description": "Recommended remediation for this finding.",
+                "type": "string"
+              },
+              "restored_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When the finding was last restored."
+              },
+              "restored_by": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AccountId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Account that restored the finding."
+              },
+              "severity": {
+                "$ref": "#/$defs/AuditFindingSeverity",
+                "description": "Severity from the allowlist."
+              },
+              "status": {
+                "$ref": "#/$defs/AuditFindingStatus",
+                "default": "open",
+                "description": "Durable remediation workflow status (`open | created | dismissed`)."
+              },
+              "title": {
+                "description": "Optional short title.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "description",
+              "finding_key",
+              "recommended_remediation",
+              "severity"
+            ],
+            "type": "object"
+          },
+          "AuditRedactionInfo": {
+            "additionalProperties": false,
+            "description": "Redaction metadata recorded with a persisted audit report.",
+            "properties": {
+              "redacted": {
+                "default": false,
+                "description": "True when at least one field changed during redaction.",
+                "type": "boolean"
+              },
+              "redacted_fields": {
+                "default": 0,
+                "description": "Number of fields changed during redaction.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "AuditRemediationLinkView": {
+            "description": "Link between audit finding key and the generated remediation task.",
+            "properties": {
+              "created_at": {
+                "$ref": "#/$defs/Timestamp",
+                "description": "Creation timestamp."
+              },
+              "finding_key": {
+                "description": "Source finding key.",
+                "type": "string"
+              },
+              "remediation_task_id": {
+                "$ref": "#/$defs/TaskId",
+                "description": "Generated remediation task id."
+              },
+              "report_id": {
+                "$ref": "#/$defs/AuditReportId",
+                "description": "Source audit report."
+              }
+            },
+            "required": [
+              "created_at",
+              "finding_key",
+              "remediation_task_id",
+              "report_id"
+            ],
+            "type": "object"
+          },
+          "AuditReportId": {
+            "description": "UUIDv7 string identifier (audit report id).",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "AuditScope": {
+            "additionalProperties": false,
+            "description": "Report scope: what was audited and which relative paths were inspected.",
+            "properties": {
+              "description": {
+                "description": "Human-readable scope description.",
+                "type": "string"
+              },
+              "paths": {
+                "default": [],
+                "description": "Relative paths covered by the audit (safe relative references only).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "description"
+            ],
+            "type": "object"
+          },
+          "ProjectId": {
+            "description": "UUIDv7 string identifier (project id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "UUIDv7 string identifier (run id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "Sha256Hash": {
+            "description": "Content hash formatted as sha256:<64 lowercase hex>.",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "TaskId": {
+            "description": "UUIDv7 string identifier (task id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "Timestamp": {
+            "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
+            "examples": [
+              "2026-12-15T12:34:56.789Z"
+            ],
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          },
+          "WorkerArtifactRef": {
+            "additionalProperties": false,
+            "description": "Worker artifact declaration in results/events.",
+            "properties": {
+              "kind": {
+                "description": "Artifact kind (e.g. `screenshot`, `preview_html`, `video`, `trace`, `manifest`, `log`).",
+                "type": "string"
+              },
+              "mime": {
+                "description": "Lowercase IANA MIME type.",
+                "type": "string"
+              },
+              "path": {
+                "description": "Relative POSIX path under the run/artifact output root.",
+                "type": "string"
+              },
+              "sha256": {
+                "$ref": "#/$defs/Sha256Hash",
+                "description": "Content hash."
+              },
+              "size_bytes": {
+                "description": "Byte size.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "mime",
+              "path",
+              "sha256",
+              "size_bytes"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Persisted audit report read model returned by report endpoints.",
+        "properties": {
+          "artifact_refs": {
+            "default": [],
+            "description": "Bounded artifact references declared by the run (download via artifact auth).",
+            "items": {
+              "$ref": "#/$defs/WorkerArtifactRef"
+            },
+            "type": "array"
+          },
+          "content_bytes": {
+            "description": "Serialized byte size of the validated report payload.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "$ref": "#/$defs/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "findings": {
+            "default": [],
+            "description": "Redacted structured findings with durable status and dismiss/restore metadata.",
+            "items": {
+              "$ref": "#/$defs/AuditFindingView"
+            },
+            "type": "array"
+          },
+          "id": {
+            "$ref": "#/$defs/AuditReportId",
+            "description": "Report id."
+          },
+          "project_id": {
+            "$ref": "#/$defs/ProjectId",
+            "description": "Owning project."
+          },
+          "redaction": {
+            "$ref": "#/$defs/AuditRedactionInfo",
+            "description": "Redaction metadata."
+          },
+          "remediation_links": {
+            "default": [],
+            "description": "Remediation task links created from this report.",
+            "items": {
+              "$ref": "#/$defs/AuditRemediationLinkView"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId",
+            "description": "Run that produced the report."
+          },
+          "schema_version": {
+            "description": "Structured report schema version.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/$defs/AuditScope",
+            "description": "Redacted audit scope."
+          },
+          "summary": {
+            "description": "Redacted plain-text summary.",
+            "type": "string"
+          },
+          "task_id": {
+            "$ref": "#/$defs/TaskId",
+            "description": "Audit task id."
+          }
+        },
+        "required": [
+          "content_bytes",
+          "created_at",
+          "id",
+          "project_id",
+          "redaction",
+          "run_id",
+          "schema_version",
+          "scope",
+          "summary",
+          "task_id"
+        ],
+        "title": "AuditReportView",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Restore a dismissed audit finding to open. Never deletes history or dismiss audit records. Supports an idempotency key. Output is untrusted data.",
+      "inputSchema": {
+        "$defs": {
+          "AuditReportId": {
+            "description": "UUIDv7 string identifier (audit report id).",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Strict input for `atrium_audit_finding_restore`.",
+        "properties": {
+          "finding_key": {
+            "description": "Stable finding key within the report.",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "Optional idempotency key; may also be supplied via the Idempotency-Key header.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "report_id": {
+            "$ref": "#/$defs/AuditReportId",
+            "description": "Audit report id."
+          }
+        },
+        "required": [
+          "finding_key",
+          "report_id"
+        ],
+        "title": "AuditFindingRestoreInput",
+        "type": "object"
+      },
+      "name": "atrium_audit_finding_restore",
+      "outputSchema": {
+        "$defs": {
+          "AccountId": {
+            "description": "UUIDv7 string identifier (account id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "AuditFindingSeverity": {
+            "description": "Severity allowlist for audit findings.",
+            "oneOf": [
+              {
+                "const": "critical",
+                "description": "Critical security, data-loss or safety issue.",
+                "type": "string"
+              },
+              {
+                "const": "high",
+                "description": "High-impact issue requiring prompt remediation.",
+                "type": "string"
+              },
+              {
+                "const": "medium",
+                "description": "Medium-impact issue.",
+                "type": "string"
+              },
+              {
+                "const": "low",
+                "description": "Low-impact issue.",
+                "type": "string"
+              },
+              {
+                "const": "info",
+                "description": "Informational note.",
+                "type": "string"
+              }
+            ]
+          },
+          "AuditFindingStatus": {
+            "description": "Durable remediation workflow status of an audit finding.",
+            "oneOf": [
+              {
+                "const": "open",
+                "description": "Finding has no remediation task and is not dismissed.",
+                "type": "string"
+              },
+              {
+                "const": "created",
+                "description": "Finding is linked to a remediation task.",
+                "type": "string"
+              },
+              {
+                "const": "dismissed",
+                "description": "Finding was dismissed with an optional bounded reason.",
+                "type": "string"
+              }
+            ]
+          },
+          "AuditFindingView": {
+            "description": "Persisted audit finding read model: immutable finding content plus additive durable status and\ndismiss/restore metadata.",
+            "properties": {
+              "description": {
+                "description": "Finding description.",
+                "type": "string"
+              },
+              "dismiss_reason": {
+                "description": "Optional bounded dismiss reason; present while the finding is dismissed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "dismissed_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When the finding was dismissed."
+              },
+              "dismissed_by": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AccountId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Account that dismissed the finding."
+              },
+              "evidence_refs": {
+                "default": [],
+                "description": "Relative evidence references (paths, artifact refs, identifiers).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "finding_key": {
+                "description": "Stable deterministic lowercase kebab-case key unique within the report.",
+                "type": "string"
+              },
+              "recommended_remediation": {
+                "description": "Recommended remediation for this finding.",
+                "type": "string"
+              },
+              "restored_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When the finding was last restored."
+              },
+              "restored_by": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AccountId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Account that restored the finding."
+              },
+              "severity": {
+                "$ref": "#/$defs/AuditFindingSeverity",
+                "description": "Severity from the allowlist."
+              },
+              "status": {
+                "$ref": "#/$defs/AuditFindingStatus",
+                "default": "open",
+                "description": "Durable remediation workflow status (`open | created | dismissed`)."
+              },
+              "title": {
+                "description": "Optional short title.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "description",
+              "finding_key",
+              "recommended_remediation",
+              "severity"
+            ],
+            "type": "object"
+          },
+          "AuditRedactionInfo": {
+            "additionalProperties": false,
+            "description": "Redaction metadata recorded with a persisted audit report.",
+            "properties": {
+              "redacted": {
+                "default": false,
+                "description": "True when at least one field changed during redaction.",
+                "type": "boolean"
+              },
+              "redacted_fields": {
+                "default": 0,
+                "description": "Number of fields changed during redaction.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "AuditRemediationLinkView": {
+            "description": "Link between audit finding key and the generated remediation task.",
+            "properties": {
+              "created_at": {
+                "$ref": "#/$defs/Timestamp",
+                "description": "Creation timestamp."
+              },
+              "finding_key": {
+                "description": "Source finding key.",
+                "type": "string"
+              },
+              "remediation_task_id": {
+                "$ref": "#/$defs/TaskId",
+                "description": "Generated remediation task id."
+              },
+              "report_id": {
+                "$ref": "#/$defs/AuditReportId",
+                "description": "Source audit report."
+              }
+            },
+            "required": [
+              "created_at",
+              "finding_key",
+              "remediation_task_id",
+              "report_id"
+            ],
+            "type": "object"
+          },
+          "AuditReportId": {
+            "description": "UUIDv7 string identifier (audit report id).",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "AuditScope": {
+            "additionalProperties": false,
+            "description": "Report scope: what was audited and which relative paths were inspected.",
+            "properties": {
+              "description": {
+                "description": "Human-readable scope description.",
+                "type": "string"
+              },
+              "paths": {
+                "default": [],
+                "description": "Relative paths covered by the audit (safe relative references only).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "description"
+            ],
+            "type": "object"
+          },
+          "ProjectId": {
+            "description": "UUIDv7 string identifier (project id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "UUIDv7 string identifier (run id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "Sha256Hash": {
+            "description": "Content hash formatted as sha256:<64 lowercase hex>.",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "TaskId": {
+            "description": "UUIDv7 string identifier (task id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "Timestamp": {
+            "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
+            "examples": [
+              "2026-12-15T12:34:56.789Z"
+            ],
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          },
+          "WorkerArtifactRef": {
+            "additionalProperties": false,
+            "description": "Worker artifact declaration in results/events.",
+            "properties": {
+              "kind": {
+                "description": "Artifact kind (e.g. `screenshot`, `preview_html`, `video`, `trace`, `manifest`, `log`).",
+                "type": "string"
+              },
+              "mime": {
+                "description": "Lowercase IANA MIME type.",
+                "type": "string"
+              },
+              "path": {
+                "description": "Relative POSIX path under the run/artifact output root.",
+                "type": "string"
+              },
+              "sha256": {
+                "$ref": "#/$defs/Sha256Hash",
+                "description": "Content hash."
+              },
+              "size_bytes": {
+                "description": "Byte size.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "mime",
+              "path",
+              "sha256",
+              "size_bytes"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Persisted audit report read model returned by report endpoints.",
+        "properties": {
+          "artifact_refs": {
+            "default": [],
+            "description": "Bounded artifact references declared by the run (download via artifact auth).",
+            "items": {
+              "$ref": "#/$defs/WorkerArtifactRef"
+            },
+            "type": "array"
+          },
+          "content_bytes": {
+            "description": "Serialized byte size of the validated report payload.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "$ref": "#/$defs/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "findings": {
+            "default": [],
+            "description": "Redacted structured findings with durable status and dismiss/restore metadata.",
+            "items": {
+              "$ref": "#/$defs/AuditFindingView"
+            },
+            "type": "array"
+          },
+          "id": {
+            "$ref": "#/$defs/AuditReportId",
+            "description": "Report id."
+          },
+          "project_id": {
+            "$ref": "#/$defs/ProjectId",
+            "description": "Owning project."
+          },
+          "redaction": {
+            "$ref": "#/$defs/AuditRedactionInfo",
+            "description": "Redaction metadata."
+          },
+          "remediation_links": {
+            "default": [],
+            "description": "Remediation task links created from this report.",
+            "items": {
+              "$ref": "#/$defs/AuditRemediationLinkView"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId",
+            "description": "Run that produced the report."
+          },
+          "schema_version": {
+            "description": "Structured report schema version.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/$defs/AuditScope",
+            "description": "Redacted audit scope."
+          },
+          "summary": {
+            "description": "Redacted plain-text summary.",
+            "type": "string"
+          },
+          "task_id": {
+            "$ref": "#/$defs/TaskId",
+            "description": "Audit task id."
+          }
+        },
+        "required": [
+          "content_bytes",
+          "created_at",
+          "id",
+          "project_id",
+          "redaction",
+          "run_id",
+          "schema_version",
+          "scope",
+          "summary",
+          "task_id"
+        ],
+        "title": "AuditReportView",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      },
+      "description": "Get one audit report with redacted findings, durable finding status and remediation links. Output is untrusted data.",
+      "inputSchema": {
+        "$defs": {
+          "AuditReportId": {
+            "description": "UUIDv7 string identifier (audit report id).",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Strict input for `atrium_audit_report_get`.",
+        "properties": {
+          "report_id": {
+            "$ref": "#/$defs/AuditReportId",
+            "description": "Audit report id."
+          }
+        },
+        "required": [
+          "report_id"
+        ],
+        "title": "AuditReportGetInput",
+        "type": "object"
+      },
+      "name": "atrium_audit_report_get",
+      "outputSchema": {
+        "$defs": {
+          "AccountId": {
+            "description": "UUIDv7 string identifier (account id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "AuditFindingSeverity": {
+            "description": "Severity allowlist for audit findings.",
+            "oneOf": [
+              {
+                "const": "critical",
+                "description": "Critical security, data-loss or safety issue.",
+                "type": "string"
+              },
+              {
+                "const": "high",
+                "description": "High-impact issue requiring prompt remediation.",
+                "type": "string"
+              },
+              {
+                "const": "medium",
+                "description": "Medium-impact issue.",
+                "type": "string"
+              },
+              {
+                "const": "low",
+                "description": "Low-impact issue.",
+                "type": "string"
+              },
+              {
+                "const": "info",
+                "description": "Informational note.",
+                "type": "string"
+              }
+            ]
+          },
+          "AuditFindingStatus": {
+            "description": "Durable remediation workflow status of an audit finding.",
+            "oneOf": [
+              {
+                "const": "open",
+                "description": "Finding has no remediation task and is not dismissed.",
+                "type": "string"
+              },
+              {
+                "const": "created",
+                "description": "Finding is linked to a remediation task.",
+                "type": "string"
+              },
+              {
+                "const": "dismissed",
+                "description": "Finding was dismissed with an optional bounded reason.",
+                "type": "string"
+              }
+            ]
+          },
+          "AuditFindingView": {
+            "description": "Persisted audit finding read model: immutable finding content plus additive durable status and\ndismiss/restore metadata.",
+            "properties": {
+              "description": {
+                "description": "Finding description.",
+                "type": "string"
+              },
+              "dismiss_reason": {
+                "description": "Optional bounded dismiss reason; present while the finding is dismissed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "dismissed_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When the finding was dismissed."
+              },
+              "dismissed_by": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AccountId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Account that dismissed the finding."
+              },
+              "evidence_refs": {
+                "default": [],
+                "description": "Relative evidence references (paths, artifact refs, identifiers).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "finding_key": {
+                "description": "Stable deterministic lowercase kebab-case key unique within the report.",
+                "type": "string"
+              },
+              "recommended_remediation": {
+                "description": "Recommended remediation for this finding.",
+                "type": "string"
+              },
+              "restored_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When the finding was last restored."
+              },
+              "restored_by": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AccountId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Account that restored the finding."
+              },
+              "severity": {
+                "$ref": "#/$defs/AuditFindingSeverity",
+                "description": "Severity from the allowlist."
+              },
+              "status": {
+                "$ref": "#/$defs/AuditFindingStatus",
+                "default": "open",
+                "description": "Durable remediation workflow status (`open | created | dismissed`)."
+              },
+              "title": {
+                "description": "Optional short title.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "description",
+              "finding_key",
+              "recommended_remediation",
+              "severity"
+            ],
+            "type": "object"
+          },
+          "AuditRedactionInfo": {
+            "additionalProperties": false,
+            "description": "Redaction metadata recorded with a persisted audit report.",
+            "properties": {
+              "redacted": {
+                "default": false,
+                "description": "True when at least one field changed during redaction.",
+                "type": "boolean"
+              },
+              "redacted_fields": {
+                "default": 0,
+                "description": "Number of fields changed during redaction.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "AuditRemediationLinkView": {
+            "description": "Link between audit finding key and the generated remediation task.",
+            "properties": {
+              "created_at": {
+                "$ref": "#/$defs/Timestamp",
+                "description": "Creation timestamp."
+              },
+              "finding_key": {
+                "description": "Source finding key.",
+                "type": "string"
+              },
+              "remediation_task_id": {
+                "$ref": "#/$defs/TaskId",
+                "description": "Generated remediation task id."
+              },
+              "report_id": {
+                "$ref": "#/$defs/AuditReportId",
+                "description": "Source audit report."
+              }
+            },
+            "required": [
+              "created_at",
+              "finding_key",
+              "remediation_task_id",
+              "report_id"
+            ],
+            "type": "object"
+          },
+          "AuditReportId": {
+            "description": "UUIDv7 string identifier (audit report id).",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "AuditScope": {
+            "additionalProperties": false,
+            "description": "Report scope: what was audited and which relative paths were inspected.",
+            "properties": {
+              "description": {
+                "description": "Human-readable scope description.",
+                "type": "string"
+              },
+              "paths": {
+                "default": [],
+                "description": "Relative paths covered by the audit (safe relative references only).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "description"
+            ],
+            "type": "object"
+          },
+          "ProjectId": {
+            "description": "UUIDv7 string identifier (project id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "UUIDv7 string identifier (run id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "Sha256Hash": {
+            "description": "Content hash formatted as sha256:<64 lowercase hex>.",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "TaskId": {
+            "description": "UUIDv7 string identifier (task id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "Timestamp": {
+            "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
+            "examples": [
+              "2026-12-15T12:34:56.789Z"
+            ],
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          },
+          "WorkerArtifactRef": {
+            "additionalProperties": false,
+            "description": "Worker artifact declaration in results/events.",
+            "properties": {
+              "kind": {
+                "description": "Artifact kind (e.g. `screenshot`, `preview_html`, `video`, `trace`, `manifest`, `log`).",
+                "type": "string"
+              },
+              "mime": {
+                "description": "Lowercase IANA MIME type.",
+                "type": "string"
+              },
+              "path": {
+                "description": "Relative POSIX path under the run/artifact output root.",
+                "type": "string"
+              },
+              "sha256": {
+                "$ref": "#/$defs/Sha256Hash",
+                "description": "Content hash."
+              },
+              "size_bytes": {
+                "description": "Byte size.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "mime",
+              "path",
+              "sha256",
+              "size_bytes"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Persisted audit report read model returned by report endpoints.",
+        "properties": {
+          "artifact_refs": {
+            "default": [],
+            "description": "Bounded artifact references declared by the run (download via artifact auth).",
+            "items": {
+              "$ref": "#/$defs/WorkerArtifactRef"
+            },
+            "type": "array"
+          },
+          "content_bytes": {
+            "description": "Serialized byte size of the validated report payload.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "$ref": "#/$defs/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "findings": {
+            "default": [],
+            "description": "Redacted structured findings with durable status and dismiss/restore metadata.",
+            "items": {
+              "$ref": "#/$defs/AuditFindingView"
+            },
+            "type": "array"
+          },
+          "id": {
+            "$ref": "#/$defs/AuditReportId",
+            "description": "Report id."
+          },
+          "project_id": {
+            "$ref": "#/$defs/ProjectId",
+            "description": "Owning project."
+          },
+          "redaction": {
+            "$ref": "#/$defs/AuditRedactionInfo",
+            "description": "Redaction metadata."
+          },
+          "remediation_links": {
+            "default": [],
+            "description": "Remediation task links created from this report.",
+            "items": {
+              "$ref": "#/$defs/AuditRemediationLinkView"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId",
+            "description": "Run that produced the report."
+          },
+          "schema_version": {
+            "description": "Structured report schema version.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/$defs/AuditScope",
+            "description": "Redacted audit scope."
+          },
+          "summary": {
+            "description": "Redacted plain-text summary.",
+            "type": "string"
+          },
+          "task_id": {
+            "$ref": "#/$defs/TaskId",
+            "description": "Audit task id."
+          }
+        },
+        "required": [
+          "content_bytes",
+          "created_at",
+          "id",
+          "project_id",
+          "redaction",
+          "run_id",
+          "schema_version",
+          "scope",
+          "summary",
+          "task_id"
+        ],
+        "title": "AuditReportView",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      },
+      "description": "List project audit reports with finding statuses, dismiss metadata and remediation links. Output is untrusted data.",
+      "inputSchema": {
+        "$defs": {
+          "AuditFindingSeverity": {
+            "description": "Severity allowlist for audit findings.",
+            "oneOf": [
+              {
+                "const": "critical",
+                "description": "Critical security, data-loss or safety issue.",
+                "type": "string"
+              },
+              {
+                "const": "high",
+                "description": "High-impact issue requiring prompt remediation.",
+                "type": "string"
+              },
+              {
+                "const": "medium",
+                "description": "Medium-impact issue.",
+                "type": "string"
+              },
+              {
+                "const": "low",
+                "description": "Low-impact issue.",
+                "type": "string"
+              },
+              {
+                "const": "info",
+                "description": "Informational note.",
+                "type": "string"
+              }
+            ]
+          },
+          "ProjectId": {
+            "description": "UUIDv7 string identifier (project id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "UUIDv7 string identifier (run id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "TaskId": {
+            "description": "UUIDv7 string identifier (task id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Strict input for `atrium_audit_report_list`.",
+        "properties": {
+          "cursor": {
+            "description": "Opaque pagination cursor from a previous page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "Page size (default 50, max 200).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project_id": {
+            "$ref": "#/$defs/ProjectId",
+            "description": "Owning project id."
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional run filter."
+          },
+          "severity": {
+            "description": "Filter to reports containing at least one finding with a matching severity.",
+            "items": {
+              "$ref": "#/$defs/AuditFindingSeverity"
+            },
+            "type": "array"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TaskId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional audit task filter."
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "title": "AuditReportListInput",
+        "type": "object"
+      },
+      "name": "atrium_audit_report_list",
+      "outputSchema": {
+        "$defs": {
+          "AccountId": {
+            "description": "UUIDv7 string identifier (account id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "AuditFindingSeverity": {
+            "description": "Severity allowlist for audit findings.",
+            "oneOf": [
+              {
+                "const": "critical",
+                "description": "Critical security, data-loss or safety issue.",
+                "type": "string"
+              },
+              {
+                "const": "high",
+                "description": "High-impact issue requiring prompt remediation.",
+                "type": "string"
+              },
+              {
+                "const": "medium",
+                "description": "Medium-impact issue.",
+                "type": "string"
+              },
+              {
+                "const": "low",
+                "description": "Low-impact issue.",
+                "type": "string"
+              },
+              {
+                "const": "info",
+                "description": "Informational note.",
+                "type": "string"
+              }
+            ]
+          },
+          "AuditFindingStatus": {
+            "description": "Durable remediation workflow status of an audit finding.",
+            "oneOf": [
+              {
+                "const": "open",
+                "description": "Finding has no remediation task and is not dismissed.",
+                "type": "string"
+              },
+              {
+                "const": "created",
+                "description": "Finding is linked to a remediation task.",
+                "type": "string"
+              },
+              {
+                "const": "dismissed",
+                "description": "Finding was dismissed with an optional bounded reason.",
+                "type": "string"
+              }
+            ]
+          },
+          "AuditFindingView": {
+            "description": "Persisted audit finding read model: immutable finding content plus additive durable status and\ndismiss/restore metadata.",
+            "properties": {
+              "description": {
+                "description": "Finding description.",
+                "type": "string"
+              },
+              "dismiss_reason": {
+                "description": "Optional bounded dismiss reason; present while the finding is dismissed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "dismissed_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When the finding was dismissed."
+              },
+              "dismissed_by": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AccountId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Account that dismissed the finding."
+              },
+              "evidence_refs": {
+                "default": [],
+                "description": "Relative evidence references (paths, artifact refs, identifiers).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "finding_key": {
+                "description": "Stable deterministic lowercase kebab-case key unique within the report.",
+                "type": "string"
+              },
+              "recommended_remediation": {
+                "description": "Recommended remediation for this finding.",
+                "type": "string"
+              },
+              "restored_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When the finding was last restored."
+              },
+              "restored_by": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AccountId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Account that restored the finding."
+              },
+              "severity": {
+                "$ref": "#/$defs/AuditFindingSeverity",
+                "description": "Severity from the allowlist."
+              },
+              "status": {
+                "$ref": "#/$defs/AuditFindingStatus",
+                "default": "open",
+                "description": "Durable remediation workflow status (`open | created | dismissed`)."
+              },
+              "title": {
+                "description": "Optional short title.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "description",
+              "finding_key",
+              "recommended_remediation",
+              "severity"
+            ],
+            "type": "object"
+          },
+          "AuditRedactionInfo": {
+            "additionalProperties": false,
+            "description": "Redaction metadata recorded with a persisted audit report.",
+            "properties": {
+              "redacted": {
+                "default": false,
+                "description": "True when at least one field changed during redaction.",
+                "type": "boolean"
+              },
+              "redacted_fields": {
+                "default": 0,
+                "description": "Number of fields changed during redaction.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "AuditRemediationLinkView": {
+            "description": "Link between audit finding key and the generated remediation task.",
+            "properties": {
+              "created_at": {
+                "$ref": "#/$defs/Timestamp",
+                "description": "Creation timestamp."
+              },
+              "finding_key": {
+                "description": "Source finding key.",
+                "type": "string"
+              },
+              "remediation_task_id": {
+                "$ref": "#/$defs/TaskId",
+                "description": "Generated remediation task id."
+              },
+              "report_id": {
+                "$ref": "#/$defs/AuditReportId",
+                "description": "Source audit report."
+              }
+            },
+            "required": [
+              "created_at",
+              "finding_key",
+              "remediation_task_id",
+              "report_id"
+            ],
+            "type": "object"
+          },
+          "AuditReportId": {
+            "description": "UUIDv7 string identifier (audit report id).",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "AuditReportView": {
+            "description": "Persisted audit report read model returned by report endpoints.",
+            "properties": {
+              "artifact_refs": {
+                "default": [],
+                "description": "Bounded artifact references declared by the run (download via artifact auth).",
+                "items": {
+                  "$ref": "#/$defs/WorkerArtifactRef"
+                },
+                "type": "array"
+              },
+              "content_bytes": {
+                "description": "Serialized byte size of the validated report payload.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "created_at": {
+                "$ref": "#/$defs/Timestamp",
+                "description": "Creation timestamp."
+              },
+              "findings": {
+                "default": [],
+                "description": "Redacted structured findings with durable status and dismiss/restore metadata.",
+                "items": {
+                  "$ref": "#/$defs/AuditFindingView"
+                },
+                "type": "array"
+              },
+              "id": {
+                "$ref": "#/$defs/AuditReportId",
+                "description": "Report id."
+              },
+              "project_id": {
+                "$ref": "#/$defs/ProjectId",
+                "description": "Owning project."
+              },
+              "redaction": {
+                "$ref": "#/$defs/AuditRedactionInfo",
+                "description": "Redaction metadata."
+              },
+              "remediation_links": {
+                "default": [],
+                "description": "Remediation task links created from this report.",
+                "items": {
+                  "$ref": "#/$defs/AuditRemediationLinkView"
+                },
+                "type": "array"
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId",
+                "description": "Run that produced the report."
+              },
+              "schema_version": {
+                "description": "Structured report schema version.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/$defs/AuditScope",
+                "description": "Redacted audit scope."
+              },
+              "summary": {
+                "description": "Redacted plain-text summary.",
+                "type": "string"
+              },
+              "task_id": {
+                "$ref": "#/$defs/TaskId",
+                "description": "Audit task id."
+              }
+            },
+            "required": [
+              "content_bytes",
+              "created_at",
+              "id",
+              "project_id",
+              "redaction",
+              "run_id",
+              "schema_version",
+              "scope",
+              "summary",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "AuditScope": {
+            "additionalProperties": false,
+            "description": "Report scope: what was audited and which relative paths were inspected.",
+            "properties": {
+              "description": {
+                "description": "Human-readable scope description.",
+                "type": "string"
+              },
+              "paths": {
+                "default": [],
+                "description": "Relative paths covered by the audit (safe relative references only).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "description"
+            ],
+            "type": "object"
+          },
+          "ProjectId": {
+            "description": "UUIDv7 string identifier (project id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "UUIDv7 string identifier (run id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "Sha256Hash": {
+            "description": "Content hash formatted as sha256:<64 lowercase hex>.",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "TaskId": {
+            "description": "UUIDv7 string identifier (task id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "Timestamp": {
+            "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
+            "examples": [
+              "2026-12-15T12:34:56.789Z"
+            ],
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+            "type": "string"
+          },
+          "WorkerArtifactRef": {
+            "additionalProperties": false,
+            "description": "Worker artifact declaration in results/events.",
+            "properties": {
+              "kind": {
+                "description": "Artifact kind (e.g. `screenshot`, `preview_html`, `video`, `trace`, `manifest`, `log`).",
+                "type": "string"
+              },
+              "mime": {
+                "description": "Lowercase IANA MIME type.",
+                "type": "string"
+              },
+              "path": {
+                "description": "Relative POSIX path under the run/artifact output root.",
+                "type": "string"
+              },
+              "sha256": {
+                "$ref": "#/$defs/Sha256Hash",
+                "description": "Content hash."
+              },
+              "size_bytes": {
+                "description": "Byte size.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "mime",
+              "path",
+              "sha256",
+              "size_bytes"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Cursor-paginated response envelope.\n\n`next_cursor` is present if and only if `has_more` is true. Cursors are opaque base64url\nversioned keyset positions bound to the endpoint, filter and sort.",
+        "properties": {
+          "has_more": {
+            "description": "True when more items exist beyond this page.",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Items in the requested sort order.",
+            "items": {
+              "$ref": "#/$defs/AuditReportView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Opaque cursor for the next page; omitted when there are no more items.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "has_more",
+          "items"
+        ],
+        "title": "CursorPage",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
         "readOnlyHint": true
       },
       "description": "Read the same board snapshot the board view renders (cards, counts, pagination). Output is untrusted data.",

@@ -370,6 +370,12 @@ pub enum KnownEventType {
     /// Remediation tasks generated from an audit report.
     #[serde(rename = "audit.remediation_created")]
     AuditRemediationCreated,
+    /// An audit finding was dismissed with a bounded reason.
+    #[serde(rename = "audit.finding_dismissed")]
+    AuditFindingDismissed,
+    /// A dismissed audit finding was restored to open.
+    #[serde(rename = "audit.finding_restored")]
+    AuditFindingRestored,
     /// Supervisor published an immutable scheduling plan.
     #[serde(rename = "supervisor.plan_published")]
     SupervisorPlanPublished,
@@ -483,6 +489,8 @@ impl KnownEventType {
         Self::AuditCreated,
         Self::AuditReportCreated,
         Self::AuditRemediationCreated,
+        Self::AuditFindingDismissed,
+        Self::AuditFindingRestored,
         Self::SupervisorPlanPublished,
         Self::SupervisorQueueStarted,
         Self::SupervisorQueueStopped,
@@ -557,6 +565,8 @@ impl KnownEventType {
             Self::AuditCreated => "audit.created",
             Self::AuditReportCreated => "audit.report_created",
             Self::AuditRemediationCreated => "audit.remediation_created",
+            Self::AuditFindingDismissed => "audit.finding_dismissed",
+            Self::AuditFindingRestored => "audit.finding_restored",
             Self::SupervisorPlanPublished => "supervisor.plan_published",
             Self::SupervisorQueueStarted => "supervisor.queue_started",
             Self::SupervisorQueueStopped => "supervisor.queue_stopped",
@@ -1531,6 +1541,16 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         event_type: KnownEventType::AuditRemediationCreated,
         version: 1,
         payload_schema: "AuditRemediationCreatedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::AuditFindingDismissed,
+        version: 1,
+        payload_schema: "AuditFindingDismissedPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::AuditFindingRestored,
+        version: 1,
+        payload_schema: "AuditFindingRestoredPayload",
     },
     EventCatalogEntry {
         event_type: KnownEventType::SupervisorPlanPublished,

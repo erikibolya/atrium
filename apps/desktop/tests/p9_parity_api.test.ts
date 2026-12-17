@@ -410,6 +410,28 @@ describe("P9 parity HubApi client (teams, roles, agents, budgets, boosts, schedu
       if (path.endsWith(`/audit-reports/${AUDIT_REPORT_ID}/remediation-tasks`)) {
         return { report_id: AUDIT_REPORT_ID, links: [], tasks: [] };
       }
+      if (
+        path.endsWith(`/audit-reports/${AUDIT_REPORT_ID}/findings/missing-timeout/dismiss`)
+      ) {
+        return {
+          ...audit,
+          findings: audit.findings.map((finding) =>
+            finding.finding_key === "missing-timeout"
+              ? { ...finding, status: "dismissed", dismiss_reason: "Accepted" }
+              : finding,
+          ),
+        };
+      }
+      if (
+        path.endsWith(`/audit-reports/${AUDIT_REPORT_ID}/findings/missing-timeout/restore`)
+      ) {
+        return {
+          ...audit,
+          findings: audit.findings.map((finding) =>
+            finding.finding_key === "missing-timeout" ? { ...finding, status: "open" } : finding,
+          ),
+        };
+      }
       if (path.endsWith("/metrics")) return metrics;
       if (path.endsWith("/runs")) return { items: [run], has_more: false };
       if (path.endsWith(`/artifacts/${runDetail.evidence.artifacts[0]!.id}/metadata`)) {
@@ -583,6 +605,26 @@ describe("P9 parity HubApi client (teams, roles, agents, budgets, boosts, schedu
     expect(calls.at(-1)?.url.pathname).toBe(
       `/api/v1/audit-reports/${AUDIT_REPORT_ID}/remediation-tasks`,
     );
+    const dismissed = await api.dismissAuditFinding(AUDIT_REPORT_ID, "missing-timeout", {
+      reason: "Accepted",
+    });
+    expect(calls.at(-1)).toMatchObject({
+      method: "POST",
+      body: { reason: "Accepted" },
+    });
+    expect(calls.at(-1)?.url.pathname).toBe(
+      `/api/v1/audit-reports/${AUDIT_REPORT_ID}/findings/missing-timeout/dismiss`,
+    );
+    expect(dismissed.findings[0]?.status).toBe("dismissed");
+    const restoredAudit = await api.restoreAuditFinding(AUDIT_REPORT_ID, "missing-timeout");
+    expect(calls.at(-1)).toMatchObject({
+      method: "POST",
+      body: {},
+    });
+    expect(calls.at(-1)?.url.pathname).toBe(
+      `/api/v1/audit-reports/${AUDIT_REPORT_ID}/findings/missing-timeout/restore`,
+    );
+    expect(restoredAudit.findings[0]?.status).toBe("open");
 
     await api.getMetrics(PROJECT_ID, {
       from: "2026-12-14T12:00:00.000Z",
