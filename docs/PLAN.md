@@ -220,10 +220,10 @@ Tasks:
 
 ### P9 — Parity, multi-team runtime and operational hardening
 Full task specs and waves live in `docs/tasks/P9.md`. Wave 1 (safe parallel autonomy):
-- [ ] **P9-01 Task dependencies & work-scope serialization**
-- [ ] **P9-02 Supervisor loop safety gates & stopped lifecycle**
-- [ ] **P9-03 Checkout sync worker wiring**
-- [ ] **P9-04 Output language directive**
+- [x] **P9-01 Task dependencies & work-scope serialization**
+- [x] **P9-02 Supervisor loop safety gates & stopped lifecycle** (no-progress gate documented as not yet ported)
+- [x] **P9-03 Checkout sync worker wiring**
+- [x] **P9-04 Output language directive**
 Wave 2 (teams/routing): P9-05 teams as runtime scope + worker capability routing; P9-06 autonomy
 safeguards. Wave 3 (lifecycle/learning): P9-07 audit controls; P9-08 permanent delete cleanup;
 P9-09 run evidence & knowledge learning; P9-10 design preview/metrics; P9-11 temporary boost modes.
