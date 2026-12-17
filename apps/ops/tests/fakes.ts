@@ -24,6 +24,8 @@ import type {
   OpsStorageView,
   OpsWorkersView,
   OpsWorkerDetailView,
+  OpsWorkerCapacityRequest,
+  OpsWorkerCapacityResponse,
   PasswordResetCreatedResponse,
   PasswordResetView,
   PatCreateResponse,
@@ -235,6 +237,8 @@ export function fixtureWorkers(): OpsWorkersView {
         registered_at: "2026-12-15T10:00:00.000Z",
         updated_at: "2026-12-15T12:34:30.000Z",
         capacity_slots: 2,
+        recommended_capacity_slots: 4,
+        build_capacity_slots: 2,
         used_slots: 0,
         active_leases: 0,
       },
@@ -253,10 +257,38 @@ export function fixtureWorkers(): OpsWorkersView {
         registered_at: "2026-12-15T09:00:00.000Z",
         updated_at: "2026-12-15T12:20:00.000Z",
         capacity_slots: 2,
+        recommended_capacity_slots: 2,
+        build_capacity_slots: 2,
         used_slots: 0,
         active_leases: 0,
       },
     ],
+  };
+}
+
+export function fixtureWorkerCapacityResponse(
+  workerId = WORKER_ID,
+  body: Partial<OpsWorkerCapacityRequest> = {},
+): OpsWorkerCapacityResponse {
+  const worker = fixtureWorkers().workers[0]!;
+  const capacityOverride =
+    body.capacity_override === null
+      ? undefined
+      : body.capacity_override ?? worker.capacity_override;
+  const buildOverride =
+    body.build_capacity_override === null
+      ? undefined
+      : body.build_capacity_override ?? worker.build_capacity_override;
+  return {
+    worker_id: workerId,
+    capacity_slots: worker.capacity_slots,
+    recommended_capacity_slots: worker.recommended_capacity_slots,
+    build_capacity_slots: worker.build_capacity_slots,
+    ...(capacityOverride !== undefined ? { capacity_override: capacityOverride } : {}),
+    ...(buildOverride !== undefined ? { build_capacity_override: buildOverride } : {}),
+    changed: true,
+    updated_at: NOW,
+    replayed: false,
   };
 }
 
@@ -1118,6 +1150,14 @@ export function createFakeApi(overrides: Partial<OpsApi> = {}): FakeOpsApi {
     }),
     getWorkers: async () => fixtureWorkers(),
     getWorkerDetail: async () => fixtureWorkerDetail(),
+    updateWorkerCapacity: async (
+      workerId: string,
+      body: OpsWorkerCapacityRequest,
+    ) => ({
+      data: fixtureWorkerCapacityResponse(workerId, body),
+      idempotentReplay: false,
+      requestId: "req-worker-capacity",
+    }),
     getQueue: async () => fixtureQueue(),
     getRuns: async () => fixtureRuns(),
     getLogs: async () => fixtureLogs(),
@@ -1261,6 +1301,7 @@ export function createFakeApi(overrides: Partial<OpsApi> = {}): FakeOpsApi {
     "getVersion",
     "getWorkers",
     "getWorkerDetail",
+    "updateWorkerCapacity",
     "getQueue",
     "getRuns",
     "getLogs",

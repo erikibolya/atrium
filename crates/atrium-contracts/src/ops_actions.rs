@@ -405,6 +405,94 @@ pub struct OpsWorkerRevokeResponse {
     pub replayed: bool,
 }
 
+/// Request body for `POST /api/v1/ops/actions/workers/{worker_id}/capacity`.
+///
+/// Override fields use the three-state PATCH convention: omitted = unchanged, explicit `null` =
+/// clear the override, a positive integer = set the override. The worker applies the persisted
+/// desired overrides from its next heartbeat/registration response without a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpsWorkerCapacityRequest {
+    /// Typed reason code for the action (required).
+    pub reason_code: OpsActionReasonCode,
+    /// Optional bounded operator note (redacted before audit/logging).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Capacity override: omitted = unchanged, `null` = clear, value = set (clamped to hardware
+    /// recommendation by the worker).
+    #[serde(
+        default,
+        deserialize_with = "crate::common::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub capacity_override: Option<Option<u32>>,
+    /// Build/verify/render capacity override: omitted = unchanged, `null` = clear, value = set.
+    #[serde(
+        default,
+        deserialize_with = "crate::common::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub build_capacity_override: Option<Option<u32>>,
+}
+
+impl Validate for OpsWorkerCapacityRequest {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_note_issues(&mut issues, self.note.as_deref());
+        if self.capacity_override.is_none() && self.build_capacity_override.is_none() {
+            issues.push(ValidationIssue::body(
+                "/capacity_override",
+                "required",
+                "At least one of capacity_override or build_capacity_override must be provided.",
+            ));
+        }
+        if let Some(Some(value)) = self.capacity_override {
+            push_bounds(
+                &mut issues,
+                "/capacity_override",
+                u64::from(value),
+                1,
+                u64::from(crate::worker::MAX_WORKER_CAPACITY_OVERRIDE),
+            );
+        }
+        if let Some(Some(value)) = self.build_capacity_override {
+            push_bounds(
+                &mut issues,
+                "/build_capacity_override",
+                u64::from(value),
+                u64::from(crate::worker::MIN_WORKER_BUILD_CAPACITY_SLOTS),
+                u64::from(crate::worker::MAX_WORKER_BUILD_CAPACITY_SLOTS),
+            );
+        }
+        issues
+    }
+}
+
+/// Response for worker capacity-override actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OpsWorkerCapacityResponse {
+    /// Worker id.
+    pub worker_id: WorkerId,
+    /// Effective reported capacity slots after the action.
+    pub capacity_slots: u32,
+    /// Hardware-recommended capacity slots reported by the worker.
+    pub recommended_capacity_slots: u32,
+    /// Effective reported heavy build/verify/render capacity slots.
+    pub build_capacity_slots: u32,
+    /// Persisted desired capacity override after the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_override: Option<u32>,
+    /// Persisted desired build-capacity override after the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_capacity_override: Option<u32>,
+    /// True when at least one persisted override value changed.
+    pub changed: bool,
+    /// Worker row update timestamp.
+    pub updated_at: Timestamp,
+    /// True when an idempotent replay returned the stored response.
+    pub replayed: bool,
+}
+
 /// Response for PAT revoke actions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OpsPatRevokeResponse {

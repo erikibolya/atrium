@@ -199,11 +199,13 @@ pub(crate) async fn claim_design_render_if_next(
         return Ok(None);
     }
     let mut tx = state.pool().begin().await?;
-    let worker_row =
-        sqlx::query("SELECT id, capacity_slots, revoked_at FROM workers WHERE id = $1 FOR UPDATE")
-            .bind(worker_id)
-            .fetch_optional(tx.as_mut())
-            .await?;
+    let worker_row = sqlx::query(
+        "SELECT id, capacity_slots, capacity_override, revoked_at FROM workers \
+         WHERE id = $1 FOR UPDATE",
+    )
+    .bind(worker_id)
+    .fetch_optional(tx.as_mut())
+    .await?;
     let Some(worker_row) = worker_row else {
         return Err(QueueError::NotFound("worker"));
     };
@@ -212,7 +214,11 @@ pub(crate) async fn claim_design_render_if_next(
         return Err(QueueError::WorkerRevoked);
     }
     let capacity_slots: i32 = worker_row.try_get("capacity_slots")?;
-    let capacity_limit = u32::try_from(capacity_slots).unwrap_or(1);
+    let capacity_override: Option<i32> = worker_row.try_get("capacity_override")?;
+    let capacity_limit = crate::queue::effective_capacity_limit(
+        u32::try_from(capacity_slots).unwrap_or(0),
+        capacity_override.and_then(|value| u32::try_from(value).ok()),
+    );
     if capacity_limit == 0 {
         tx.rollback().await?;
         return Ok(None);

@@ -137,6 +137,8 @@ impl FakeState {
                         claim_wait_max_ms: 0,
                         desired_state: WorkerDesiredState::Run,
                         stale_build: false,
+                        capacity_override: None,
+                        build_capacity_override: None,
                     },
                 );
             }
@@ -153,6 +155,8 @@ impl FakeState {
                         protocol_version: WORKER_PROTOCOL_VERSION,
                         stale_build: false,
                         revoked: false,
+                        capacity_override: None,
+                        build_capacity_override: None,
                     },
                 );
             }

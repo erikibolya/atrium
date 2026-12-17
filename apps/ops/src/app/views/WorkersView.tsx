@@ -16,11 +16,16 @@ import {
   statusLabel,
 } from "../components";
 import type {
+  OpsActionReasonCode,
   OpsWorkerDetailView,
   StaleBuildSnapshot,
   UpdateJobView,
   WorkerHealthStatus,
 } from "../../lib/types";
+import {
+  OPS_ACTION_REASON_CODES,
+  OPS_ACTION_REASON_LABEL_KEYS,
+} from "../../features/actions/reason-codes";
 import {
   ScheduleUpdateDialog,
   UpdateJobDetailDialog,
@@ -36,6 +41,14 @@ const WORKER_STATUSES: WorkerHealthStatus[] = [
   "offline",
   "revoked",
 ];
+
+function parseOverrideInput(raw: string, max: number): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) return null;
+  return parsed;
+}
 
 export function WorkersView({
   api,
@@ -254,7 +267,17 @@ export function WorkersView({
                               {worker.arch ? ` / ${worker.arch}` : ""}
                             </td>
                             <td className="whitespace-nowrap font-mono text-[11px]">
-                              {formatNumber(worker.used_slots)} / {formatNumber(worker.capacity_slots)}
+                              <div>
+                                {formatNumber(worker.used_slots)} / {formatNumber(worker.capacity_slots)}
+                                {worker.capacity_override !== undefined
+                                  ? ` (${t("workers.capacityOverride")} ${formatNumber(worker.capacity_override)})`
+                                  : ""}
+                              </div>
+                              <div className="text-[10px] text-muted">
+                                {t("workers.recommendedCapacity")} {formatNumber(worker.recommended_capacity_slots ?? worker.capacity_slots)}
+                                {" · "}
+                                {t("workers.buildCapacity")} {formatNumber(worker.build_capacity_slots)}
+                              </div>
                             </td>
                             <td>
                               <StateBadge
@@ -297,6 +320,7 @@ export function WorkersView({
                   updateJobs={jobsQuery.data?.items ?? []}
                   refreshKey={refreshKey}
                   onAuthError={onAuthError}
+                  onCapacityChanged={listQuery.reload}
                   renderAction={renderAction}
                   onRequestUpdate={(detail) =>
                     setScheduleTarget({
@@ -358,6 +382,7 @@ function WorkerDetail({
   updateJobs,
   refreshKey,
   onAuthError,
+  onCapacityChanged,
   renderAction,
   onRequestUpdate,
 }: {
@@ -368,6 +393,7 @@ function WorkerDetail({
   updateJobs: UpdateJobView[];
   refreshKey: number;
   onAuthError: (error: unknown) => boolean;
+  onCapacityChanged?: () => void;
   renderAction?: OpsViewProps["renderAction"];
   onRequestUpdate?: (detail: OpsWorkerDetailView) => void;
 }) {
@@ -378,6 +404,50 @@ function WorkerDetail({
     [api, workerId, refreshKey],
     onAuthError,
   );
+  const [capacityInput, setCapacityInput] = React.useState("");
+  const [buildCapacityInput, setBuildCapacityInput] = React.useState("");
+  const [capacityReason, setCapacityReason] = React.useState<OpsActionReasonCode>("maintenance");
+  const [capacityBusy, setCapacityBusy] = React.useState(false);
+  const [capacityError, setCapacityError] = React.useState<unknown>(undefined);
+  const [capacityNotice, setCapacityNotice] = React.useState<string | undefined>(undefined);
+  const detail = detailQuery.data;
+  React.useEffect(() => {
+    if (!detail) return;
+    setCapacityInput(
+      detail.capacity_override !== undefined ? String(detail.capacity_override) : "",
+    );
+    setBuildCapacityInput(
+      detail.build_capacity_override !== undefined
+        ? String(detail.build_capacity_override)
+        : "",
+    );
+  }, [detail]);
+  const submitCapacity = async (patch: {
+    capacity_override?: number | null;
+    build_capacity_override?: number | null;
+  }) => {
+    if (!canMutate || !detail || capacityBusy) return;
+    setCapacityBusy(true);
+    setCapacityError(undefined);
+    setCapacityNotice(undefined);
+    try {
+      const call = await api.updateWorkerCapacity(detail.worker_id, {
+        reason_code: capacityReason,
+        ...patch,
+      });
+      setCapacityBusy(false);
+      setCapacityNotice(
+        call.idempotentReplay || call.data.replayed
+          ? t("workers.capacityUpdatedReplay")
+          : t("workers.capacityUpdated"),
+      );
+      detailQuery.reload();
+      onCapacityChanged?.();
+    } catch (caught) {
+      setCapacityBusy(false);
+      if (!onAuthError(caught)) setCapacityError(caught);
+    }
+  };
   if (detailQuery.loading) return <LoadingState label={t("workers.detailLoading")} />;
   if (detailQuery.error) {
     return (
@@ -386,8 +456,7 @@ function WorkerDetail({
       </div>
     );
   }
-  if (!detailQuery.data) return <EmptyState message={t("workers.detailEmpty")} />;
-  const detail: OpsWorkerDetailView = detailQuery.data;
+  if (!detail) return <EmptyState message={t("workers.detailEmpty")} />;
   const latestJob = [...updateJobs]
     .filter((job) => job.worker_id === detail.worker_id)
     .sort((left, right) => right.created_at.localeCompare(left.created_at))[0];
@@ -471,6 +540,150 @@ function WorkerDetail({
         </KeyValue>
         <KeyValue label={t("workers.usedSlots")}>{formatNumber(detail.used_slots)}</KeyValue>
       </dl>
+
+      <section
+        aria-label={t("workers.capacityControls")}
+        data-testid="worker-capacity-controls"
+        className="rounded-sm border border-subtle p-2"
+      >
+        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {t("workers.capacityControls")}
+        </h2>
+        <dl className="m-0">
+          <KeyValue label={t("workers.recommendedCapacity")}>
+            {formatNumber(detail.recommended_capacity_slots ?? detail.capacity_slots)}
+          </KeyValue>
+          <KeyValue label={t("workers.buildCapacity")}>
+            {formatNumber(detail.build_capacity_slots)}
+          </KeyValue>
+          <KeyValue label={t("workers.capacityOverride")}>
+            {detail.capacity_override !== undefined
+              ? formatNumber(detail.capacity_override)
+              : t("workers.overrideNone")}
+          </KeyValue>
+          <KeyValue label={t("workers.buildCapacityOverride")}>
+            {detail.build_capacity_override !== undefined
+              ? formatNumber(detail.build_capacity_override)
+              : t("workers.overrideNone")}
+          </KeyValue>
+        </dl>
+        <p className="mb-2 mt-1 text-[11px] text-muted">{t("workers.capacityControlsHint")}</p>
+        <div className="flex flex-col gap-2">
+          <label className="flex max-w-48 flex-col gap-1 text-[11px] text-muted">
+            {t("actions.reason.label")}
+            <Select
+              aria-label={`${t("workers.capacityControls")} ${t("actions.reason.label")}`}
+              value={capacityReason}
+              disabled={!canMutate || capacityBusy}
+              onChange={(event) => setCapacityReason(event.target.value as OpsActionReasonCode)}
+            >
+              {OPS_ACTION_REASON_CODES.map((code) => (
+                <option key={code} value={code}>
+                  {t(OPS_ACTION_REASON_LABEL_KEYS[code])}
+                </option>
+              ))}
+            </Select>
+          </label>
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="flex w-32 flex-col gap-1 text-[11px] text-muted">
+              {t("workers.capacityOverride")}
+              <Input
+                type="number"
+                min={1}
+                max={64}
+                step={1}
+                aria-label={t("workers.capacityOverride")}
+                placeholder={t("workers.overrideNone")}
+                value={capacityInput}
+                disabled={!canMutate || capacityBusy}
+                onChange={(event) => setCapacityInput(event.target.value)}
+              />
+            </label>
+            <Button
+              type="button"
+              size="xs"
+              data-testid="worker-capacity-set"
+              disabled={
+                !canMutate ||
+                capacityBusy ||
+                parseOverrideInput(capacityInput, 64) === null
+              }
+              title={!canMutate ? t("access.locked.scope") : undefined}
+              onClick={() => {
+                const parsed = parseOverrideInput(capacityInput, 64);
+                if (parsed !== null) void submitCapacity({ capacity_override: parsed });
+              }}
+            >
+              {t("workers.overrideSet")}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              data-testid="worker-capacity-clear"
+              disabled={!canMutate || capacityBusy}
+              title={!canMutate ? t("access.locked.scope") : undefined}
+              onClick={() => void submitCapacity({ capacity_override: null })}
+            >
+              {t("workers.overrideClear")}
+            </Button>
+          </div>
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="flex w-32 flex-col gap-1 text-[11px] text-muted">
+              {t("workers.buildCapacityOverride")}
+              <Input
+                type="number"
+                min={1}
+                max={12}
+                step={1}
+                aria-label={t("workers.buildCapacityOverride")}
+                placeholder={t("workers.overrideNone")}
+                value={buildCapacityInput}
+                disabled={!canMutate || capacityBusy}
+                onChange={(event) => setBuildCapacityInput(event.target.value)}
+              />
+            </label>
+            <Button
+              type="button"
+              size="xs"
+              data-testid="worker-build-capacity-set"
+              disabled={
+                !canMutate ||
+                capacityBusy ||
+                parseOverrideInput(buildCapacityInput, 12) === null
+              }
+              title={!canMutate ? t("access.locked.scope") : undefined}
+              onClick={() => {
+                const parsed = parseOverrideInput(buildCapacityInput, 12);
+                if (parsed !== null) {
+                  void submitCapacity({ build_capacity_override: parsed });
+                }
+              }}
+            >
+              {t("workers.overrideSet")}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              data-testid="worker-build-capacity-clear"
+              disabled={!canMutate || capacityBusy}
+              title={!canMutate ? t("access.locked.scope") : undefined}
+              onClick={() => void submitCapacity({ build_capacity_override: null })}
+            >
+              {t("workers.overrideClear")}
+            </Button>
+          </div>
+          {capacityError ? (
+            <div role="alert" className="text-xs text-danger">
+              {localizedError(i18n, capacityError)}
+            </div>
+          ) : null}
+          {capacityNotice ? (
+            <div role="status" className="text-xs text-success">
+              {capacityNotice}
+            </div>
+          ) : null}
+        </div>
+      </section>
 
       <section aria-label={t("workers.capabilities")} className="rounded-sm border border-subtle p-2">
         <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">

@@ -552,6 +552,8 @@ fn register_body(worker_key: &str, slots: u32) -> Value {
         capabilities: worker_capabilities(),
         capacity: WorkerCapacity {
             slots,
+            recommended_slots: None,
+            build_capacity_slots: None,
             labels: vec!["wsl".to_owned()],
         },
     })
@@ -596,7 +598,9 @@ async fn heartbeat_http(
         active_leases: Vec::new(),
         load: WorkerLoad {
             used_slots: 0,
-            capacity_slots: 1,
+            capacity_slots: 2,
+            recommended_capacity_slots: None,
+            build_capacity_slots: None,
         },
         version: "0.1.0".to_owned(),
         build_commit: "abc1234".to_owned(),

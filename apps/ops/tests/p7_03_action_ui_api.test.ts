@@ -102,6 +102,20 @@ describe("P7-03 Ops actions API client", () => {
         body: { reason_code: "worker_compromised" },
       },
       {
+        run: () =>
+          api.updateWorkerCapacity("worker-1", {
+            reason_code: "maintenance",
+            capacity_override: 2,
+            build_capacity_override: null,
+          }),
+        path: "/api/v1/ops/actions/workers/worker-1/capacity",
+        body: {
+          reason_code: "maintenance",
+          capacity_override: 2,
+          build_capacity_override: null,
+        },
+      },
+      {
         run: () => api.revokePat("token/with space", { reason_code: "token_leak" }),
         path: "/api/v1/ops/actions/pat-tokens/token%2Fwith%20space/revoke",
         body: { reason_code: "token_leak" },

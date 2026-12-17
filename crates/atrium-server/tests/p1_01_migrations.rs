@@ -329,6 +329,11 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "revoked_at",
             // Added additively by forward migration 0004_worker_protocol.sql (P2-02).
             "stale_build",
+            // Added additively by forward migration 0029_worker_capacity_control.sql (P9-05b).
+            "capacity_override",
+            "build_capacity_slots",
+            "build_capacity_override",
+            "recommended_capacity_slots",
         ]),
     );
     tables.insert(

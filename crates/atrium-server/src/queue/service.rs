@@ -63,6 +63,18 @@ pub const DEFAULT_WORKER_OFFLINE_AFTER: Duration = Duration::seconds(300);
 /// Maximum expired commands processed in one recovery transaction batch.
 const RECOVERY_BATCH_SIZE: i64 = 100;
 
+/// Computes the capacity limit enforced on claims from the worker's last reported effective
+/// capacity and the persisted desired override. A lowered override takes effect immediately
+/// (even before the next heartbeat reports it), while a raised override never exceeds the
+/// capacity the worker actually reported.
+#[must_use]
+pub fn effective_capacity_limit(reported_capacity_slots: u32, override_slots: Option<u32>) -> u32 {
+    match override_slots {
+        Some(override_slots) => reported_capacity_slots.min(override_slots),
+        None => reported_capacity_slots,
+    }
+}
+
 /// Configuration for queue claims, leases and recovery.
 #[derive(Debug, Clone)]
 pub struct QueueConfig {
@@ -329,7 +341,8 @@ impl QueueService {
         let mut tx = self.pool.begin().await?;
 
         let worker_row = sqlx::query(
-            "SELECT id, capacity_slots, revoked_at FROM workers WHERE id = $1 FOR UPDATE",
+            "SELECT id, capacity_slots, capacity_override, revoked_at FROM workers \
+             WHERE id = $1 FOR UPDATE",
         )
         .bind(context.worker_id)
         .fetch_optional(tx.as_mut())
@@ -342,7 +355,11 @@ impl QueueService {
             return Err(QueueError::WorkerRevoked);
         }
         let capacity_slots: i32 = worker_row.try_get("capacity_slots")?;
-        let capacity_limit = u32::try_from(capacity_slots).unwrap_or(1);
+        let capacity_override: Option<i32> = worker_row.try_get("capacity_override")?;
+        let capacity_limit = effective_capacity_limit(
+            u32::try_from(capacity_slots).unwrap_or(0),
+            capacity_override.and_then(|value| u32::try_from(value).ok()),
+        );
         if capacity_limit == 0 || context.available_slots == 0 {
             tx.rollback().await?;
             return Ok(ClaimAttempt::Empty);

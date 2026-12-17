@@ -55,6 +55,8 @@ pub const RUNTIME_ENV: &str = "ATRIUM_WORKER_RUNTIME";
 pub const CAPACITY_ENV: &str = "ATRIUM_WORKER_CAPACITY";
 /// Environment variable holding the separate concurrent build/verify/render capacity.
 pub const BUILD_CAPACITY_ENV: &str = "ATRIUM_WORKER_BUILD_CAPACITY";
+/// Environment variable toggling startup/idle cleanup of stale build directories (`1`/`0`).
+pub const BUILD_CLEANUP_ENV: &str = "ATRIUM_WORKER_BUILD_CLEANUP";
 /// Environment variable holding the claim poll interval in milliseconds.
 pub const POLL_INTERVAL_ENV: &str = "ATRIUM_WORKER_POLL_INTERVAL_MS";
 /// Environment variable holding the heartbeat interval in milliseconds.
@@ -162,6 +164,7 @@ pub struct WorkerConfig {
     recommended_capacity: u32,
     capacity: u32,
     build_capacity: u32,
+    build_cleanup_enabled: bool,
     poll_interval: Duration,
     heartbeat_interval: Duration,
     lease_ttl: Duration,
@@ -200,6 +203,7 @@ impl fmt::Debug for WorkerConfig {
             .field("recommended_capacity", &self.recommended_capacity)
             .field("capacity", &self.capacity)
             .field("build_capacity", &self.build_capacity)
+            .field("build_cleanup_enabled", &self.build_cleanup_enabled)
             .field("poll_interval", &self.poll_interval)
             .field("heartbeat_interval", &self.heartbeat_interval)
             .field("lease_ttl", &self.lease_ttl)
@@ -253,6 +257,9 @@ pub enum ConfigError {
     /// An integer setting is out of range.
     #[error("{0} has an invalid value")]
     InvalidNumber(&'static str),
+    /// A boolean setting is not a recognized true/false value.
+    #[error("{0} must be 1/0, true/false, yes/no or on/off")]
+    InvalidBoolean(&'static str),
     /// Local worker key state could not be loaded or created.
     #[error("worker_key state under ATRIUM_WORKER_DATA_DIR is unavailable or malformed")]
     WorkerKeyState,
@@ -601,6 +608,14 @@ impl WorkerConfig {
                 parsed
             }
         };
+        let build_cleanup_enabled = match lookup_trimmed(&lookup, BUILD_CLEANUP_ENV)
+            .map(|value| value.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("1" | "true" | "yes" | "on") => true,
+            Some("0" | "false" | "no" | "off") => false,
+            Some(_) => return Err(ConfigError::InvalidBoolean(BUILD_CLEANUP_ENV)),
+        };
         let poll_interval = parse_millis(
             &lookup,
             POLL_INTERVAL_ENV,
@@ -635,6 +650,7 @@ impl WorkerConfig {
             recommended_capacity,
             capacity,
             build_capacity,
+            build_cleanup_enabled,
             poll_interval,
             heartbeat_interval,
             lease_ttl,
@@ -753,6 +769,19 @@ impl WorkerConfig {
     #[must_use]
     pub const fn build_capacity(&self) -> u32 {
         self.build_capacity
+    }
+
+    /// Whether startup/idle cleanup of stale run `target/` and `tmp/executor/*` dirs is enabled.
+    #[must_use]
+    pub const fn build_cleanup_enabled(&self) -> bool {
+        self.build_cleanup_enabled
+    }
+
+    /// Bounded cleanup configuration for this worker's configured roots.
+    #[must_use]
+    pub fn build_cleanup_config(&self) -> crate::cleanup::BuildCleanupConfig {
+        crate::cleanup::BuildCleanupConfig::new(&self.worktree_root, &self.tmp_root)
+            .with_enabled(self.build_cleanup_enabled)
     }
 
     /// Hardware profile measured/used for capacity derivation.

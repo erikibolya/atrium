@@ -314,6 +314,13 @@ pub(super) async fn execute(
                 CleanupRequest::new(&project_id, &task_id).with_delete_branch(true);
             match context.services.worktree().cleanup(&cleanup_request) {
                 Ok(cleanup) => {
+                    let preserved: Vec<_> = cleanup
+                        .preserved_dirty
+                        .iter()
+                        .chain(cleanup.preserved_other.iter())
+                        .cloned()
+                        .collect();
+                    let target_cleanups = context.services.cleanup_preserved_targets(&preserved);
                     events
                         .signal(
                             "info",
@@ -325,6 +332,10 @@ pub(super) async fn execute(
                                 "preserved_other": cleanup.preserved_other.len(),
                                 "removed_branch": cleanup.removed_branch,
                                 "branch_present": cleanup.branch_present,
+                                "build_targets_removed": target_cleanups
+                                    .iter()
+                                    .filter(|cleanup| cleanup.status == crate::cleanup::TargetCleanupStatus::Removed)
+                                    .count(),
                                 "scope": "task",
                             }),
                         )
@@ -357,6 +368,27 @@ pub(super) async fn execute(
                     succeeded_result(CommandResultPayload::MergeRun(result), None)
                 }
                 Err(error) => {
+                    let task_dir = context
+                        .services
+                        .worktree()
+                        .worktree_root()
+                        .join(&project_id)
+                        .join(format!("task-{task_id}"));
+                    if let Ok(entries) = std::fs::read_dir(&task_dir) {
+                        let preserved: Vec<_> = entries
+                            .filter_map(Result::ok)
+                            .map(|entry| entry.path())
+                            .filter(|path| {
+                                path.file_name().and_then(|name| name.to_str()).is_some_and(
+                                    |name| {
+                                        name.starts_with("run-")
+                                            || name.starts_with("preserved-run-")
+                                    },
+                                )
+                            })
+                            .collect();
+                        let _ = context.services.cleanup_preserved_targets(&preserved);
+                    }
                     let failure = ExecFailure::new(
                         FailureReason::WorktreeFailed,
                         "worktree_cleanup_failed",

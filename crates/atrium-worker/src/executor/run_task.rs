@@ -190,6 +190,10 @@ pub(super) async fn execute(
             .await;
         }
     };
+    let _active_worktree_guard = context
+        .services
+        .active_worktrees()
+        .register(&prepared.path);
     if context.cancellation.is_cancelled() {
         return cancelled_result(context);
     }
@@ -2193,7 +2197,30 @@ async fn cleanup_run_worktree(
     let request =
         CleanupRequest::for_run(&identity.project_id, &identity.task_id, &identity.run_id)
             .with_delete_branch(delete_branch);
-    let outcome = context.services.worktree().cleanup(&request)?;
+    let run_path = context
+        .services
+        .worktree()
+        .run_worktree_path(&identity.project_id, &identity.task_id, &identity.run_id)
+        .ok();
+    if let Some(path) = &run_path {
+        context.services.active_worktrees().unregister(path);
+    }
+    let result = context.services.worktree().cleanup(&request);
+    let mut preserved = Vec::new();
+    if let Ok(outcome) = &result {
+        preserved.extend(outcome.preserved_dirty.iter().cloned());
+        preserved.extend(outcome.preserved_other.iter().cloned());
+    }
+    // Orphaned worktrees left behind by a failed cleanup attempt are stripped of build outputs
+    // too; the worktree itself (source/dirty files) is never removed here.
+    if let Some(path) = &run_path
+        && std::fs::symlink_metadata(path).is_ok()
+        && !preserved.iter().any(|candidate| candidate == path)
+    {
+        preserved.push(path.clone());
+    }
+    let target_cleanups = context.services.cleanup_preserved_targets(&preserved);
+    let outcome = result?;
     events
         .signal(
             "info",
@@ -2204,6 +2231,10 @@ async fn cleanup_run_worktree(
                 "preserved_outside_root": outcome.preserved_outside_root.len(),
                 "preserved_other": outcome.preserved_other.len(),
                 "branch_present": outcome.branch_present,
+                "build_targets_removed": target_cleanups
+                    .iter()
+                    .filter(|cleanup| cleanup.status == crate::cleanup::TargetCleanupStatus::Removed)
+                    .count(),
                 "scope": redactor.text("run", 64),
             }),
         )

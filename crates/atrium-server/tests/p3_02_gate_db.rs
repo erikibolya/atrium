@@ -408,6 +408,8 @@ async fn claim_run_task_via_http(
         },
         capacity: WorkerCapacity {
             slots: 1,
+            recommended_slots: None,
+            build_capacity_slots: None,
             labels: vec!["wsl".to_owned()],
         },
     };

@@ -46,6 +46,12 @@ pub const WORKER_PROTOCOL_VERSION: u32 = 1;
 pub type WorkerErrorEnvelope = ApiErrorEnvelope;
 /// Default maximum worker claim long-poll wait.
 pub const DEFAULT_CLAIM_WAIT_MAX_MS: u64 = 25_000;
+/// Absolute input bound for a server-side worker capacity override.
+pub const MAX_WORKER_CAPACITY_OVERRIDE: u32 = 64;
+/// Lowest heavy build/verify/render capacity slot count.
+pub const MIN_WORKER_BUILD_CAPACITY_SLOTS: u32 = 1;
+/// Highest heavy build/verify/render capacity slot count.
+pub const MAX_WORKER_BUILD_CAPACITY_SLOTS: u32 = 12;
 
 /// Registered worker read model status.
 #[derive(
@@ -248,8 +254,14 @@ pub struct WorkerCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerCapacity {
-    /// Maximum concurrent command slots.
+    /// Effective concurrent command slots reported by the worker.
     pub slots: u32,
+    /// Hardware-recommended concurrent command slots (before operator overrides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_slots: Option<u32>,
+    /// Effective concurrent heavy build/verify/render slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_capacity_slots: Option<u32>,
     /// Free-form scheduling labels (`wsl`, `gpu-none`, ...).
     #[serde(default)]
     pub labels: Vec<String>,
@@ -259,6 +271,24 @@ impl Validate for WorkerCapacity {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
         push_bounds(&mut issues, "/slots", u64::from(self.slots), 1, 1024);
+        if let Some(recommended) = self.recommended_slots {
+            push_bounds(
+                &mut issues,
+                "/recommended_slots",
+                u64::from(recommended),
+                1,
+                u64::from(MAX_WORKER_CAPACITY_OVERRIDE),
+            );
+        }
+        if let Some(build) = self.build_capacity_slots {
+            push_bounds(
+                &mut issues,
+                "/build_capacity_slots",
+                u64::from(build),
+                u64::from(MIN_WORKER_BUILD_CAPACITY_SLOTS),
+                u64::from(MAX_WORKER_BUILD_CAPACITY_SLOTS),
+            );
+        }
         for (index, label) in self.labels.iter().enumerate() {
             if label.is_empty() || label.len() > 64 {
                 issues.push(ValidationIssue::body(
@@ -370,6 +400,12 @@ pub struct RegisterResponse {
     /// True when the worker build/adapters are stale.
     #[serde(default)]
     pub stale_build: bool,
+    /// Desired server-side capacity override; `null` means no override (clear it).
+    #[serde(default)]
+    pub capacity_override: Option<u32>,
+    /// Desired server-side build-capacity override; `null` means no override (clear it).
+    #[serde(default)]
+    pub build_capacity_override: Option<u32>,
 }
 
 /// Active lease summary in a heartbeat.
@@ -406,8 +442,14 @@ impl Validate for ActiveLease {
 pub struct WorkerLoad {
     /// Used command slots.
     pub used_slots: u32,
-    /// Total capacity slots.
+    /// Effective capacity slots reported by the worker.
     pub capacity_slots: u32,
+    /// Hardware-recommended concurrent command slots, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_capacity_slots: Option<u32>,
+    /// Effective concurrent heavy build/verify/render slots, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_capacity_slots: Option<u32>,
 }
 
 /// `POST /api/v1/worker/heartbeat` request body.
@@ -452,12 +494,25 @@ impl Validate for HeartbeatRequest {
                 "Capacity slots must be greater than 0.",
             ));
         }
-        if self.load.used_slots > self.load.capacity_slots {
-            issues.push(ValidationIssue::body(
-                "/load/used_slots",
-                "out_of_range",
-                "Used slots cannot exceed capacity slots.",
-            ));
+        // `used_slots` may exceed `capacity_slots` after a live capacity decrease: active runs
+        // finish while new claims stop, so do not reject that heartbeat.
+        if let Some(recommended) = self.load.recommended_capacity_slots {
+            push_bounds(
+                &mut issues,
+                "/load/recommended_capacity_slots",
+                u64::from(recommended),
+                1,
+                u64::from(MAX_WORKER_CAPACITY_OVERRIDE),
+            );
+        }
+        if let Some(build) = self.load.build_capacity_slots {
+            push_bounds(
+                &mut issues,
+                "/load/build_capacity_slots",
+                u64::from(build),
+                u64::from(MIN_WORKER_BUILD_CAPACITY_SLOTS),
+                u64::from(MAX_WORKER_BUILD_CAPACITY_SLOTS),
+            );
         }
         for (index, lease) in self.active_leases.iter().enumerate() {
             for mut issue in lease.validation_issues() {
@@ -495,6 +550,12 @@ pub struct HeartbeatResponse {
     /// True when the server has revoked the worker registration; the worker must stop.
     #[serde(default)]
     pub revoked: bool,
+    /// Desired server-side capacity override; `null` means no override (clear it).
+    #[serde(default)]
+    pub capacity_override: Option<u32>,
+    /// Desired server-side build-capacity override; `null` means no override (clear it).
+    #[serde(default)]
+    pub build_capacity_override: Option<u32>,
 }
 
 /// `POST /api/v1/worker/claim` request body.
