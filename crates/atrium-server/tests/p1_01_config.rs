@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use atrium_contracts::worker::{DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS};
 use atrium_server::config::{
-    BIND_ENV, ConfigError, DATABASE_URL_ENV, DEFAULT_BIND, DEFAULT_LOG_FILTER,
-    DEV_INSECURE_COOKIES_ENV, LOG_FILTER_ENV, PUBLIC_URL_ENV, ServerConfig, redact_database_url,
+    AGENT_TIMEOUT_MS_ENV, BIND_ENV, ConfigError, DATABASE_URL_ENV, DEFAULT_BIND,
+    DEFAULT_LOG_FILTER, DEV_INSECURE_COOKIES_ENV, LOG_FILTER_ENV, PUBLIC_URL_ENV, ServerConfig,
+    redact_database_url,
 };
 
 type EnvMap = HashMap<String, String>;
@@ -35,6 +37,54 @@ fn config_loads_database_url_and_applies_safe_defaults() {
     assert!(config.public_url().is_none());
     assert!(!config.dev_insecure_cookies());
     assert!(config.cookie_secure());
+}
+
+#[test]
+fn config_parses_agent_timeout_override_and_rejects_zero_or_excessive_values() {
+    const DB_URL: &str = "postgres://atrium:atrium@localhost:5432/atrium_dev";
+
+    let defaults = env_config(&[(DATABASE_URL_ENV, DB_URL)]).expect("defaults");
+    assert_eq!(defaults.agent_timeout_ms(), DEFAULT_AGENT_TIMEOUT_MS);
+    assert_eq!(defaults.agent_timeout_ms(), 1_800_000);
+    let default_limits = defaults.run_task_limits(None);
+    assert_eq!(default_limits.agent_timeout_ms, DEFAULT_AGENT_TIMEOUT_MS);
+    assert_eq!(default_limits.verify_timeout_ms, 900_000);
+    assert_eq!(default_limits.reviewer_timeout_ms, 900_000);
+    assert_eq!(
+        defaults.run_task_limits(Some(900_000)).agent_timeout_ms,
+        900_000
+    );
+    assert_eq!(
+        defaults
+            .run_task_limits(Some(MAX_AGENT_TIMEOUT_MS + 1))
+            .agent_timeout_ms,
+        DEFAULT_AGENT_TIMEOUT_MS
+    );
+
+    let overridden = env_config(&[
+        (DATABASE_URL_ENV, DB_URL),
+        (AGENT_TIMEOUT_MS_ENV, "2400000"),
+    ])
+    .expect("custom timeout");
+    assert_eq!(overridden.agent_timeout_ms(), 2_400_000);
+    assert_eq!(overridden.run_task_limits(None).agent_timeout_ms, 2_400_000);
+    assert_eq!(
+        overridden.run_task_limits(Some(1_200_000)).agent_timeout_ms,
+        1_200_000
+    );
+
+    for bad in ["0", "not-a-number"] {
+        let error = env_config(&[(DATABASE_URL_ENV, DB_URL), (AGENT_TIMEOUT_MS_ENV, bad)])
+            .expect_err("invalid timeout must fail");
+        assert_eq!(
+            error,
+            ConfigError::InvalidPositiveInteger(AGENT_TIMEOUT_MS_ENV)
+        );
+    }
+    let over = (MAX_AGENT_TIMEOUT_MS + 1).to_string();
+    let error = env_config(&[(DATABASE_URL_ENV, DB_URL), (AGENT_TIMEOUT_MS_ENV, &over)])
+        .expect_err("excessive timeout must fail");
+    assert_eq!(error, ConfigError::OutOfRange(AGENT_TIMEOUT_MS_ENV));
 }
 
 #[test]

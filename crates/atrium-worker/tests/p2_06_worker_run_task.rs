@@ -993,6 +993,21 @@ async fn agent_offline_and_timeout_are_infrastructure() {
     assert_eq!(error.code, "opencode_timeout");
     assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
     assert!(error.retryable);
+    assert!(
+        error
+            .message
+            .contains("timed out during event stream after 1000 ms"),
+        "unexpected timeout message: {}",
+        error.message
+    );
+    assert_eq!(
+        error.details.get("timeout_stage").and_then(Value::as_str),
+        Some("event stream")
+    );
+    assert_eq!(
+        error.details.get("timeout_ms").and_then(Value::as_u64),
+        Some(1000)
+    );
     let result = expect_run_result(&execution);
     let failure = result.failure.as_ref().expect("failure");
     assert_eq!(failure.reason, WireFailureReason::Timeout);

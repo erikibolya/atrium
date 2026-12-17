@@ -1048,12 +1048,14 @@ impl Validate for WorkerUpdateCommandPayload {
     }
 }
 
-/// Default agent/OpenCode wall timeout for a `run_task` command (10 minutes).
-pub const DEFAULT_AGENT_TIMEOUT_MS: u64 = 600_000;
-/// Default verify command timeout for a `run_task` command (5 minutes).
-pub const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 300_000;
-/// Default reviewer agent timeout for a `run_task` command (3 minutes).
-pub const DEFAULT_REVIEWER_TIMEOUT_MS: u64 = 180_000;
+/// Default agent/OpenCode wall timeout for a `run_task` command (30 minutes).
+pub const DEFAULT_AGENT_TIMEOUT_MS: u64 = 1_800_000;
+/// Maximum agent/OpenCode wall timeout accepted by the worker protocol (1 hour).
+pub const MAX_AGENT_TIMEOUT_MS: u64 = 3_600_000;
+/// Default verify command timeout for a `run_task` command (15 minutes).
+pub const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 900_000;
+/// Default reviewer agent timeout for a `run_task` command (15 minutes).
+pub const DEFAULT_REVIEWER_TIMEOUT_MS: u64 = 900_000;
 /// Default bounded output cap for verify/agent evidence.
 pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 1_048_576;
 /// Default reviewer evidence section cap offered to the worker prompt renderer.
@@ -1329,7 +1331,7 @@ impl Validate for RunTaskLimits {
             "/agent_timeout_ms",
             self.agent_timeout_ms,
             1,
-            3_600_000,
+            MAX_AGENT_TIMEOUT_MS,
         );
         push_bounds(
             &mut issues,

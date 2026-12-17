@@ -22,10 +22,46 @@ use crate::opencode::{
 
 use super::{ExecEvents, ExecRedactor, events_for};
 
-/// Maximum events forwarded to the event sink per session (additional events are dropped).
-const MAX_FORWARDED_EVENTS: usize = 256;
+/// Maximum events forwarded to the event sink per session.
+///
+/// Long autonomous runs emit many progress events; keep enough headroom to retain a useful trace
+/// and emit one explicit truncation notice when the cap is reached instead of silently stopping.
+const MAX_FORWARDED_EVENTS: usize = 4096;
 /// Channel depth between the runtime event callback and the async event emitter.
 const EVENT_CHANNEL_DEPTH: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForwardDecision {
+    Emit,
+    NotifyTruncation,
+    Drop,
+}
+
+struct EventForwardBudget {
+    emitted: usize,
+    truncation_notified: bool,
+}
+
+impl EventForwardBudget {
+    const fn new() -> Self {
+        Self {
+            emitted: 0,
+            truncation_notified: false,
+        }
+    }
+
+    fn next(&mut self, limit: usize) -> ForwardDecision {
+        if self.emitted < limit {
+            self.emitted = self.emitted.saturating_add(1);
+            ForwardDecision::Emit
+        } else if !self.truncation_notified {
+            self.truncation_notified = true;
+            ForwardDecision::NotifyTruncation
+        } else {
+            ForwardDecision::Drop
+        }
+    }
+}
 
 /// Request for one bounded prompt session.
 pub(super) struct SessionRequest {
@@ -195,13 +231,26 @@ async fn run_prompt_session_inner(
     let forward_redactor = redactor.clone();
     let source = request.source;
     let forward_task = tokio::spawn(async move {
-        let mut emitted = 0usize;
+        let mut budget = EventForwardBudget::new();
         while let Some(event) = event_rx.recv().await {
-            if emitted >= MAX_FORWARDED_EVENTS {
-                continue;
+            match budget.next(MAX_FORWARDED_EVENTS) {
+                ForwardDecision::Emit => {
+                    emit_open_code_event(&forward_events, &forward_redactor, source, &event).await;
+                }
+                ForwardDecision::NotifyTruncation => {
+                    forward_events
+                        .signal(
+                            "warn",
+                            &format!("{source}.events_truncated"),
+                            json!({
+                                "limit": MAX_FORWARDED_EVENTS,
+                                "message": "Further progress events are not stored for this run; the agent continues running.",
+                            }),
+                        )
+                        .await;
+                }
+                ForwardDecision::Drop => {}
             }
-            emit_open_code_event(&forward_events, &forward_redactor, source, &event).await;
-            emitted = emitted.saturating_add(1);
         }
     });
     let stream_result = {
@@ -416,4 +465,38 @@ async fn emit_open_code_event(
         }
     }
     events.signal(level, &signal, fields).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EventForwardBudget, ForwardDecision, MAX_FORWARDED_EVENTS};
+
+    #[test]
+    fn event_forward_budget_notifies_once_after_cap() {
+        let mut budget = EventForwardBudget::new();
+        for _ in 0..3 {
+            assert_eq!(budget.next(3), ForwardDecision::Emit);
+        }
+        assert_eq!(budget.next(3), ForwardDecision::NotifyTruncation);
+        assert_eq!(budget.next(3), ForwardDecision::Drop);
+        assert_eq!(budget.next(3), ForwardDecision::Drop);
+    }
+
+    #[test]
+    fn event_forward_budget_keeps_headroom_beyond_old_cap() {
+        const OLD_CAP: usize = 256;
+        let mut budget = EventForwardBudget::new();
+        for _ in 0..MAX_FORWARDED_EVENTS {
+            assert_eq!(budget.next(MAX_FORWARDED_EVENTS), ForwardDecision::Emit);
+        }
+        assert_eq!(
+            budget.next(MAX_FORWARDED_EVENTS),
+            ForwardDecision::NotifyTruncation
+        );
+        let mut old_budget = EventForwardBudget::new();
+        for _ in 0..OLD_CAP {
+            assert_eq!(old_budget.next(OLD_CAP), ForwardDecision::Emit);
+        }
+        assert_eq!(old_budget.next(OLD_CAP), ForwardDecision::NotifyTruncation);
+    }
 }

@@ -24,6 +24,7 @@ services:
       ATRIUM_OPS_UI_DIR: /app/ops
       ATRIUM_ARTIFACT_ROOT: /var/lib/atrium-server/artifacts
       ATRIUM_EXPECTED_COMMIT: ${ATRIUM_EXPECTED_COMMIT:-}
+      ATRIUM_AGENT_TIMEOUT_MS: ${ATRIUM_AGENT_TIMEOUT_MS:-1800000}
       RUST_LOG: ${RUST_LOG:-atrium_server=info}
     volumes:
       - /mnt/user/appdata/atrium/artifacts:/var/lib/atrium-server/artifacts

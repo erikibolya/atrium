@@ -967,7 +967,7 @@ async fn claim_respects_allowlist_capacity_loop_kinds_and_builds_run_merge_paylo
         "dev",
         "dotnet test",
         "human_approval",
-        json!({"password": "TEST_secret_setting_value"}),
+        json!({"password": "TEST_secret_setting_value", "agent_timeout_ms": 900000}),
     )
     .await;
     let project_b = seed_project_with(
@@ -1150,7 +1150,7 @@ async fn claim_respects_allowlist_capacity_loop_kinds_and_builds_run_merge_paylo
         Some("sig_prev_1")
     );
     assert!(payload.feedback.previous_feedback.is_some());
-    assert!(payload.limits.agent_timeout_ms > 0);
+    assert_eq!(payload.limits.agent_timeout_ms, 900_000);
     assert!(payload.limits.verify_timeout_ms > 0);
     assert!(payload.limits.max_output_bytes > 0);
 

@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use atrium_contracts::worker::{DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS, RunTaskLimits};
 use thiserror::Error;
 use url::Url;
 
@@ -35,6 +36,8 @@ pub const DEPLOY_DRAIN_TIMEOUT_MS_ENV: &str = "ATRIUM_DEPLOY_DRAIN_TIMEOUT_MS";
 pub const SUPERVISOR_BASE_PROJECT_SLOTS_ENV: &str = "ATRIUM_SUPERVISOR_BASE_PROJECT_SLOTS";
 /// Environment variable configuring the worker heartbeat staleness threshold in milliseconds.
 pub const WORKER_OFFLINE_AFTER_MS_ENV: &str = "ATRIUM_WORKER_OFFLINE_AFTER_MS";
+/// Environment variable configuring the default agent/OpenCode wall timeout in milliseconds.
+pub const AGENT_TIMEOUT_MS_ENV: &str = "ATRIUM_AGENT_TIMEOUT_MS";
 /// Environment variable overriding the built Atrium Ops static UI directory (`ATRIUM_OPS_UI_DIR`).
 pub const OPS_UI_DIR_ENV: &str = "ATRIUM_OPS_UI_DIR";
 
@@ -83,6 +86,7 @@ pub struct ServerConfig {
     deploy_drain_timeout_ms: u32,
     supervisor_base_project_slots: Option<u32>,
     worker_offline_after_ms: u64,
+    agent_timeout_ms: u64,
     ops_ui_dir: PathBuf,
 }
 
@@ -106,6 +110,7 @@ impl ServerConfig {
     ///
     /// Returns [`ConfigError`] when a required variable is missing or a value is invalid. Error
     /// messages name the variable but never echo its value.
+    #[allow(clippy::too_many_lines)]
     pub fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
@@ -171,6 +176,12 @@ impl ServerConfig {
             lookup_value(&lookup, WORKER_OFFLINE_AFTER_MS_ENV).as_deref(),
             DEFAULT_WORKER_OFFLINE_AFTER_MS,
         )?;
+        let agent_timeout_ms = parse_bounded_u64(
+            AGENT_TIMEOUT_MS_ENV,
+            lookup_value(&lookup, AGENT_TIMEOUT_MS_ENV).as_deref(),
+            DEFAULT_AGENT_TIMEOUT_MS,
+            MAX_AGENT_TIMEOUT_MS,
+        )?;
         let ops_ui_dir =
             lookup_value(&lookup, OPS_UI_DIR_ENV).map_or_else(default_ops_ui_dir, PathBuf::from);
 
@@ -187,6 +198,7 @@ impl ServerConfig {
             deploy_drain_timeout_ms,
             supervisor_base_project_slots,
             worker_offline_after_ms,
+            agent_timeout_ms,
             ops_ui_dir,
         })
     }
@@ -271,6 +283,25 @@ impl ServerConfig {
         self.worker_offline_after_ms
     }
 
+    /// Default agent/OpenCode wall timeout in milliseconds.
+    #[must_use]
+    pub const fn agent_timeout_ms(&self) -> u64 {
+        self.agent_timeout_ms
+    }
+
+    /// Builds run-task limits with the configured default agent timeout and an optional validated
+    /// per-project override.
+    #[must_use]
+    pub fn run_task_limits(&self, project_agent_timeout_ms: Option<u64>) -> RunTaskLimits {
+        let agent_timeout_ms = project_agent_timeout_ms
+            .filter(|timeout| (1..=MAX_AGENT_TIMEOUT_MS).contains(timeout))
+            .unwrap_or(self.agent_timeout_ms);
+        RunTaskLimits {
+            agent_timeout_ms,
+            ..RunTaskLimits::default()
+        }
+    }
+
     /// Configured directory holding the built Atrium Ops static UI (`apps/ops/dist` by default).
     #[must_use]
     pub fn ops_ui_dir(&self) -> &Path {
@@ -309,6 +340,7 @@ impl fmt::Debug for ServerConfig {
                 &self.supervisor_base_project_slots,
             )
             .field("worker_offline_after_ms", &self.worker_offline_after_ms)
+            .field("agent_timeout_ms", &self.agent_timeout_ms)
             .field("ops_ui_dir", &self.ops_ui_dir)
             .finish()
     }
@@ -433,6 +465,29 @@ fn parse_bounded_u32(
         Some(value) => {
             let parsed = value
                 .parse::<u32>()
+                .map_err(|_| ConfigError::InvalidPositiveInteger(name))?;
+            if parsed == 0 {
+                return Err(ConfigError::InvalidPositiveInteger(name));
+            }
+            if parsed > max {
+                return Err(ConfigError::OutOfRange(name));
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+fn parse_bounded_u64(
+    name: &'static str,
+    raw: Option<&str>,
+    default: u64,
+    max: u64,
+) -> Result<u64, ConfigError> {
+    match raw {
+        None => Ok(default),
+        Some(value) => {
+            let parsed = value
+                .parse::<u64>()
                 .map_err(|_| ConfigError::InvalidPositiveInteger(name))?;
             if parsed == 0 {
                 return Err(ConfigError::InvalidPositiveInteger(name));

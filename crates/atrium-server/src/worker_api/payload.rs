@@ -14,9 +14,9 @@ use atrium_contracts::ids::{CommandId, LeaseId, ProjectId, RunId, Sha256Hash, Ta
 use atrium_contracts::orchestrator::ORCHESTRATOR_ROLE_KEY;
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{
-    CommandEnvelope, CommandPayload, KnowledgeCitation, MergeRunPayload, ProjectRepoContext,
-    PromptCitationScope, PromptPayload, ReviewerTemplate, RunTaskAttachment, RunTaskFeedback,
-    RunTaskLimits, RunTaskPayload, RunTaskProject, RunTaskTask, WORKER_PROTOCOL_VERSION,
+    CommandEnvelope, CommandPayload, KnowledgeCitation, MAX_AGENT_TIMEOUT_MS, MergeRunPayload,
+    ProjectRepoContext, PromptCitationScope, PromptPayload, ReviewerTemplate, RunTaskAttachment,
+    RunTaskFeedback, RunTaskPayload, RunTaskProject, RunTaskTask, WORKER_PROTOCOL_VERSION,
     WorktreeSpec, is_protected_branch,
 };
 use atrium_core::prompt::{
@@ -46,6 +46,14 @@ struct ProjectContext {
     verify_command: Option<String>,
     review_policy: WireMergePolicy,
     settings: Metadata,
+    agent_timeout_ms: Option<u64>,
+}
+
+fn project_agent_timeout_ms(settings: &Value) -> Option<u64> {
+    settings
+        .get("agent_timeout_ms")
+        .and_then(Value::as_u64)
+        .filter(|timeout| (1..=MAX_AGENT_TIMEOUT_MS).contains(timeout))
 }
 
 fn parse_review_policy(raw: &str) -> ApiResult<WireMergePolicy> {
@@ -109,6 +117,7 @@ async fn load_project_context(state: &AppState, project_id: Uuid) -> ApiResult<P
     let settings: Json<Value> = row
         .try_get("settings")
         .map_err(|_| ApiError::internal_error())?;
+    let agent_timeout_ms = project_agent_timeout_ms(&settings.0);
     Ok(ProjectContext {
         name,
         default_branch,
@@ -118,6 +127,7 @@ async fn load_project_context(state: &AppState, project_id: Uuid) -> ApiResult<P
             .filter(|command| !command.is_empty()),
         review_policy: parse_review_policy(&review_policy_raw)?,
         settings: bounded_settings(&settings.0),
+        agent_timeout_ms,
     })
 }
 
@@ -314,6 +324,7 @@ async fn build_run_task_payload(
     now: OffsetDateTime,
 ) -> ApiResult<RunTaskPayload> {
     let command = &claimed.command;
+    let limits = state.config().run_task_limits(project.agent_timeout_ms);
     let task = service
         .get_task(command.task_id)
         .await
@@ -447,7 +458,7 @@ async fn build_run_task_payload(
             same_signature_streak,
             needs_attention_reason,
         },
-        limits: RunTaskLimits::default(),
+        limits,
         attachments,
     };
     // Keep the timestamp parameter in the signature for future server-side timing fields.
