@@ -19,7 +19,9 @@ use atrium_contracts::updates::{
 };
 use serde_json::Value;
 
-use crate::exec::{CommandResult, CommandRunner, CommandSpec, ExecError, OutputCaps, RunOptions};
+use crate::exec::{
+    CancelToken, CommandResult, CommandRunner, CommandSpec, ExecError, OutputCaps, RunOptions,
+};
 use crate::runtime::WorkerServices;
 use crate::worktree::WorktreeService;
 
@@ -159,6 +161,7 @@ pub struct CheckoutSyncService {
     default_branch: String,
     lock_timeout: Duration,
     lock_stale_after: Duration,
+    cancel: Option<CancelToken>,
 }
 
 impl std::fmt::Debug for CheckoutSyncService {
@@ -224,7 +227,25 @@ impl CheckoutSyncService {
             default_branch: worktree_config.default_branch,
             lock_timeout: worktree_config.lock_timeout,
             lock_stale_after: worktree_config.lock_stale_after,
+            cancel: None,
         })
+    }
+
+    /// Returns a clone bound to a cooperative cancellation token for in-flight git commands.
+    ///
+    /// Cancellation is checked before every git invocation; a cancelled git process is terminated
+    /// by the bounded runner and the sync reports a retryable infrastructure error while the
+    /// server retains lease recovery ownership.
+    #[must_use]
+    pub fn with_cancel_token(mut self, cancel: CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// True when cooperative cancellation has been requested.
+    #[must_use]
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
     }
 
     /// Returns the configured default branch.
@@ -270,18 +291,27 @@ impl CheckoutSyncService {
     }
 
     fn run_git(&self, cwd: &Path, args: &[&str]) -> Result<CommandResult, SyncError> {
+        if self.is_cancelled() {
+            return Err(SyncError::infrastructure(
+                "cancelled",
+                "Checkout sync was cancelled.",
+                true,
+            ));
+        }
         let spec = self.git_spec(cwd, args);
-        self.runner
-            .run_blocking(&spec, &RunOptions::new())
-            .map_err(|error| {
-                let retryable = !matches!(error, ExecError::ExecutableNotFound(_));
-                let _ = error;
-                SyncError::infrastructure(
-                    "git_failed",
-                    "Git command could not be executed in the isolated environment.",
-                    retryable,
-                )
-            })
+        let mut options = RunOptions::new();
+        if let Some(cancel) = &self.cancel {
+            options = options.with_cancel(cancel.clone());
+        }
+        self.runner.run_blocking(&spec, &options).map_err(|error| {
+            let retryable = !matches!(error, ExecError::ExecutableNotFound(_));
+            let _ = error;
+            SyncError::infrastructure(
+                "git_failed",
+                "Git command could not be executed in the isolated environment.",
+                retryable,
+            )
+        })
     }
 
     fn run_git_required(
@@ -544,6 +574,13 @@ impl CheckoutSyncService {
         &self,
         request: &CheckoutSyncRequest,
     ) -> Result<CheckoutSyncOutcome, SyncError> {
+        if self.is_cancelled() {
+            return Err(SyncError::infrastructure(
+                "cancelled",
+                "Checkout sync was cancelled.",
+                true,
+            ));
+        }
         validate_sync_branch(&request.target_branch, &self.default_branch)
             .map_err(|error| SyncError::needs_attention(error.code(), error.message()))?;
         let target_commit = request.target_commit.trim().to_ascii_lowercase();

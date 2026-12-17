@@ -358,6 +358,28 @@ async fn create_queued_task(
     description: &str,
     priority: i32,
 ) -> (Uuid, Uuid) {
+    create_queued_task_with_role(
+        service,
+        project_id,
+        account_id,
+        title,
+        description,
+        priority,
+        "programmer",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_queued_task_with_role(
+    service: &QueueService,
+    project_id: Uuid,
+    account_id: Uuid,
+    title: &str,
+    description: &str,
+    priority: i32,
+    role_key: &str,
+) -> (Uuid, Uuid) {
     let now = OffsetDateTime::now_utc();
     let task = service
         .create_task(&CreateTaskInput {
@@ -367,7 +389,7 @@ async fn create_queued_task(
             description: Some(description.to_owned()),
             kind: atrium_core::TaskKind::Implementation,
             priority,
-            role_key: Some("programmer".to_owned()),
+            role_key: Some(role_key.to_owned()),
             acceptance_criteria: Some("Verify passes and acceptance criteria hold.".to_owned()),
             retry_guidance: Some("Keep changes focused.".to_owned()),
             actor: QueueActor::User(account_id),
@@ -2233,5 +2255,258 @@ async fn worker_protocol_migration_adds_binding_and_stale_build_from_0003() {
         duplicate.is_err(),
         "unique worker binding must reject a second token"
     );
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn run_task_payloads_inject_project_output_language_for_task_reviewer_and_orchestrator() {
+    let Some(db) = migrated_test_db_or_skip("p202_output_language_cs").await else {
+        return;
+    };
+    let app = TestApp::new(&db, None);
+    let account = seed_account(&app.pool, "lang-cs@example.test", "owner").await;
+    let project = seed_project_with(
+        &app.pool,
+        "lang-cs",
+        account,
+        "dev",
+        "cargo test",
+        "human_approval",
+        json!({"output_language": "cs"}),
+    )
+    .await;
+    let token = seed_agent_token(&app.pool, account, &[project], ALL_WORKER_SCOPES, None).await;
+    let (worker_id, _) = register_worker(
+        &app,
+        &token.token,
+        &register_body("wk_lang_cs", "lang-worker", "abc", 2),
+    )
+    .await;
+    let service = QueueService::new(app.pool.clone());
+    let (task_id, _) = create_queued_task(
+        &service,
+        project,
+        account,
+        "Localized task",
+        "Task description",
+        5,
+    )
+    .await;
+    let (orchestrator_task_id, _) = create_queued_task_with_role(
+        &service,
+        project,
+        account,
+        "Localized goal",
+        "Goal description",
+        7,
+        "orchestrator",
+    )
+    .await;
+
+    let first = claim_command(&app, &token.token, worker_id, &[CommandKind::RunTask])
+        .await
+        .expect("first envelope");
+    let second = claim_command(&app, &token.token, worker_id, &[CommandKind::RunTask])
+        .await
+        .expect("second envelope");
+    let mut by_task = std::collections::HashMap::new();
+    for envelope in [first, second] {
+        let CommandPayload::RunTask(payload) = envelope.payload else {
+            panic!("expected run_task payload");
+        };
+        by_task.insert(payload.task.title.clone(), payload);
+    }
+
+    let programmer = by_task
+        .remove("Localized task")
+        .expect("programmer payload");
+    assert_eq!(programmer.project.settings["output_language"], "cs");
+    assert!(
+        programmer
+            .agent_prompt
+            .text
+            .contains("=== OUTPUT LANGUAGE ===")
+    );
+    assert!(programmer.agent_prompt.text.contains("in Czech (čeština)"));
+    assert!(programmer.agent_prompt.text.contains("plan summary"));
+    assert!(
+        programmer
+            .reviewer_template
+            .prompt
+            .text
+            .contains("=== OUTPUT LANGUAGE ===")
+    );
+    assert!(
+        programmer
+            .reviewer_template
+            .prompt
+            .text
+            .contains("in Czech (čeština)")
+    );
+    assert_eq!(
+        usize::try_from(programmer.agent_prompt.bytes).expect("bytes"),
+        programmer.agent_prompt.text.len()
+    );
+    let _ = (task_id, orchestrator_task_id);
+
+    let orchestrator = by_task
+        .remove("Localized goal")
+        .expect("orchestrator payload");
+    assert_eq!(orchestrator.task.role_key.as_deref(), Some("orchestrator"));
+    assert!(orchestrator.agent_prompt.text.contains("=== EVIDENCE ==="));
+    assert!(orchestrator.agent_prompt.text.contains("Available roles"));
+    assert!(
+        orchestrator
+            .agent_prompt
+            .text
+            .contains("=== OUTPUT LANGUAGE ===")
+    );
+    assert!(
+        orchestrator
+            .agent_prompt
+            .text
+            .contains("in Czech (čeština)")
+    );
+    assert!(
+        orchestrator
+            .reviewer_template
+            .prompt
+            .text
+            .contains("in Czech (čeština)")
+    );
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn run_task_payloads_preserve_unset_language_and_inject_explicit_english() {
+    let Some(db) = migrated_test_db_or_skip("p202_output_language_default").await else {
+        return;
+    };
+    let app = TestApp::new(&db, None);
+    let account = seed_account(&app.pool, "lang-default@example.test", "owner").await;
+    let unset_project = seed_project_with(
+        &app.pool,
+        "lang-unset",
+        account,
+        "dev",
+        "cargo test",
+        "human_approval",
+        json!({}),
+    )
+    .await;
+    let en_project = seed_project_with(
+        &app.pool,
+        "lang-en",
+        account,
+        "dev",
+        "cargo test",
+        "human_approval",
+        json!({"output_language": "en"}),
+    )
+    .await;
+    let token = seed_agent_token(
+        &app.pool,
+        account,
+        &[unset_project, en_project],
+        ALL_WORKER_SCOPES,
+        None,
+    )
+    .await;
+    let (worker_id, _) = register_worker(
+        &app,
+        &token.token,
+        &register_body("wk_lang_default", "lang-default-worker", "abc", 2),
+    )
+    .await;
+    let service = QueueService::new(app.pool.clone());
+    create_queued_task(
+        &service,
+        unset_project,
+        account,
+        "Unset language task",
+        "Description",
+        5,
+    )
+    .await;
+    create_queued_task(
+        &service,
+        en_project,
+        account,
+        "English language task",
+        "Description",
+        4,
+    )
+    .await;
+
+    let first = claim_command(&app, &token.token, worker_id, &[CommandKind::RunTask])
+        .await
+        .expect("first envelope");
+    let second = claim_command(&app, &token.token, worker_id, &[CommandKind::RunTask])
+        .await
+        .expect("second envelope");
+    let mut unset_payload = None;
+    let mut en_payload = None;
+    for envelope in [first, second] {
+        let CommandPayload::RunTask(payload) = envelope.payload else {
+            panic!("expected run_task payload");
+        };
+        if payload.task.title == "Unset language task" {
+            unset_payload = Some(payload);
+        } else {
+            en_payload = Some(payload);
+        }
+    }
+    let unset_payload = unset_payload.expect("unset payload");
+    assert!(
+        unset_payload
+            .project
+            .settings
+            .get("output_language")
+            .is_none()
+    );
+    assert!(
+        !unset_payload
+            .agent_prompt
+            .text
+            .contains("=== OUTPUT LANGUAGE ===")
+    );
+    assert!(
+        !unset_payload
+            .reviewer_template
+            .prompt
+            .text
+            .contains("=== OUTPUT LANGUAGE ===")
+    );
+    assert!(
+        !unset_payload
+            .agent_prompt
+            .text
+            .contains("Write every task title")
+    );
+
+    let en_payload = en_payload.expect("english payload");
+    assert!(
+        en_payload
+            .agent_prompt
+            .text
+            .contains("=== OUTPUT LANGUAGE ===")
+    );
+    assert!(en_payload.agent_prompt.text.contains("in English"));
+    assert!(
+        en_payload
+            .reviewer_template
+            .prompt
+            .text
+            .contains("=== OUTPUT LANGUAGE ===")
+    );
+    assert!(
+        en_payload
+            .reviewer_template
+            .prompt
+            .text
+            .contains("in English")
+    );
+
     db.cleanup().await.expect("cleanup");
 }

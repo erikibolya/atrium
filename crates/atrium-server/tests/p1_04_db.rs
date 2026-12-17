@@ -2390,3 +2390,127 @@ async fn worker_registration_schema_constraints_hold() {
 
     db.cleanup().await.expect("cleanup test database");
 }
+
+#[tokio::test]
+async fn project_output_language_setting_persists_and_validates_bounds() {
+    let Some(db) = migrated_test_db_or_skip("project_output_language_setting").await else {
+        return;
+    };
+    let app = TestApp::new(&db);
+    let _owner = create_account(&app, "lang-owner@example.test", "owner", "active").await;
+    let session = login(&app, "lang-owner@example.test").await;
+
+    // Create with an explicit supported language and unrelated settings preserved.
+    let created = create_project(
+        &app,
+        &session,
+        json!({
+            "name": "Localized Project",
+            "settings": { "output_language": "cs", "agent_timeout_ms": 600000 }
+        }),
+    )
+    .await;
+    let project_id = created["id"].as_str().expect("project id").to_owned();
+    assert_eq!(created["settings"]["output_language"], "cs");
+    assert_eq!(created["settings"]["agent_timeout_ms"], 600000);
+    let stored: String =
+        sqlx::query_scalar("SELECT settings->>'output_language' FROM projects WHERE id = $1")
+            .bind(Uuid::parse_str(&project_id).unwrap())
+            .fetch_one(&app.pool)
+            .await
+            .expect("stored output language");
+    assert_eq!(stored, "cs");
+    let fetched = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{project_id}"),
+        session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.text);
+    assert_eq!(fetched.body["settings"]["output_language"], "cs");
+
+    // Supported update to en persists; omitting settings leaves the setting unchanged.
+    let updated = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/projects/{project_id}"),
+        session.mutation_headers(),
+        Some(
+            &json!({
+                "settings": { "output_language": "en", "agent_timeout_ms": 600000 },
+                "expected_revision": 1
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.text);
+    assert_eq!(updated.body["settings"]["output_language"], "en");
+    let renamed = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/projects/{project_id}"),
+        session.mutation_headers(),
+        Some(&json!({"name": "Renamed"}).to_string()),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text);
+    assert_eq!(renamed.body["settings"]["output_language"], "en");
+
+    // Unsupported/malformed values are rejected on create and update without state changes.
+    for bad_settings in [
+        json!({"output_language": "de"}),
+        json!({"output_language": "cs-CZ"}),
+        json!({"output_language": "EN"}),
+        json!({"output_language": 1}),
+        json!({"output_language": "x".repeat(500)}),
+    ] {
+        let bad_create = send(
+            &app,
+            Method::POST,
+            "/api/v1/projects",
+            session.mutation_headers(),
+            Some(&json!({"name": "Bad Language", "settings": bad_settings.clone()}).to_string()),
+        )
+        .await;
+        assert_error(
+            &bad_create,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+        );
+        assert!(
+            bad_create.body["error"]["details"]["issues"]
+                .as_array()
+                .is_some_and(|issues| issues
+                    .iter()
+                    .any(|issue| { issue["path"] == "/settings/output_language" })),
+            "expected output_language validation issue: {}",
+            bad_create.text
+        );
+
+        let bad_update = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/projects/{project_id}"),
+            session.mutation_headers(),
+            Some(&json!({"settings": bad_settings}).to_string()),
+        )
+        .await;
+        assert_error(
+            &bad_update,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+        );
+    }
+    let unchanged: String =
+        sqlx::query_scalar("SELECT settings->>'output_language' FROM projects WHERE id = $1")
+            .bind(Uuid::parse_str(&project_id).unwrap())
+            .fetch_one(&app.pool)
+            .await
+            .expect("unchanged language");
+    assert_eq!(unchanged, "en");
+
+    db.cleanup().await.expect("cleanup");
+}

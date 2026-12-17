@@ -304,10 +304,16 @@ impl TestEnv {
     /// Creates a bare origin and a base repository at `<repo_root>/<project_id>` with an initial
     /// `dev` commit pushed to origin/dev.
     pub fn init_repo_with_origin(&self) -> (PathBuf, PathBuf, String) {
-        let origin = self.root.join("origin.git");
+        self.init_repo_with_origin_for(PROJECT_ID)
+    }
+
+    /// Creates a bare origin and a base repository at `<repo_root>/<project_id>` with an initial
+    /// `dev` commit pushed to origin/dev for an explicit project identifier.
+    pub fn init_repo_with_origin_for(&self, project_id: &str) -> (PathBuf, PathBuf, String) {
+        let origin = self.root.join(format!("origin-{project_id}.git"));
         fs::create_dir_all(&origin).expect("origin dir");
         self.fixture_git_ok(&origin, &["init", "--bare", "--initial-branch=dev"]);
-        let base = self.repo_root.join(PROJECT_ID);
+        let base = self.repo_root.join(project_id);
         fs::create_dir_all(&base).expect("base dir");
         self.fixture_git_ok(&base, &["init", "--initial-branch=dev"]);
         let initial = self.commit_file(&base, "README.md", "initial\n", "initial commit");

@@ -181,6 +181,7 @@ fn prompt_input(
         knowledge,
         evidence: Vec::new(),
         visual_context: Vec::new(),
+        output_language: None,
     }
 }
 

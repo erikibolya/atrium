@@ -1658,6 +1658,7 @@ async fn visual_prompt_evidence_is_bounded_delimited_redacted_and_project_scoped
         }],
         evidence: Vec::new(),
         visual_context,
+        output_language: None,
     };
     let rendered = atrium_core::prompt::render_agent_prompt(&input, &caps);
     assert_eq!(rendered.bytes, rendered.text.len());

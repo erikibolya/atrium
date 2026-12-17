@@ -390,6 +390,7 @@ fn prompt_context_conversion_is_compatible_with_renderer_caps_and_delimiters() {
             path: Some("evidence/shot.png".to_owned()),
         }],
         visual_context,
+        output_language: None,
     };
     let caps = PromptCaps::default();
     let rendered = render_agent_prompt(&input, &caps);

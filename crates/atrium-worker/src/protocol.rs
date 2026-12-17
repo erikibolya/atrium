@@ -29,11 +29,19 @@ pub const PATH_LEASE_HEARTBEAT: &str = "/api/v1/worker/leases";
 pub const PATH_COMMANDS: &str = "/api/v1/worker/commands";
 /// Update job claim endpoint path.
 pub const PATH_UPDATE_JOBS_CLAIM: &str = "/api/v1/worker/update-jobs/claim";
+/// Checkout sync job claim endpoint path.
+pub const PATH_CHECKOUT_SYNC_CLAIM: &str = "/api/v1/worker/checkout-sync/claim";
 
 /// Formats the update job state report path for one job id.
 #[must_use]
 pub fn update_job_state_path(job_id: &str) -> String {
     format!("/api/v1/worker/update-jobs/{job_id}/state")
+}
+
+/// Formats the checkout sync result report path for one job id.
+#[must_use]
+pub fn checkout_sync_result_path(job_id: &str) -> String {
+    format!("/api/v1/worker/checkout-sync/{job_id}/result")
 }
 
 /// Returns the current UTC wire timestamp truncated to milliseconds.

@@ -20,6 +20,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -48,6 +49,8 @@ use crate::exec::{CancelToken, CommandRunner, ExecPolicy};
 use crate::opencode::OpenCodeConfig;
 use crate::protocol::timestamp_now;
 use crate::update::bridge::{UpdateJobOutcome, WorkerUpdateBridge};
+use crate::update::sync::{CheckoutSyncPolicy, CheckoutSyncService};
+use crate::update::sync_bridge::{CheckoutSyncJobOutcome, WorkerCheckoutSyncBridge};
 use crate::worktree::{WorktreeConfig, WorktreeService};
 
 const EVENT_BATCH_SIZE: usize = 25;
@@ -535,9 +538,18 @@ struct ActiveCommand {
 struct SharedState {
     active: StdMutex<HashMap<CommandId, ActiveCommand>>,
     fatal: StdMutex<Option<FatalKind>>,
+    claiming_allowed: AtomicBool,
 }
 
 impl SharedState {
+    fn set_claiming_allowed(&self, allowed: bool) {
+        self.claiming_allowed.store(allowed, Ordering::SeqCst);
+    }
+
+    fn claiming_allowed(&self) -> bool {
+        self.claiming_allowed.load(Ordering::SeqCst)
+    }
+
     fn set_fatal(&self, kind: FatalKind) {
         if let Ok(mut slot) = self.fatal.lock()
             && slot.is_none()
@@ -627,6 +639,7 @@ pub struct WorkerRuntime {
     capabilities: WorkerCapabilities,
     capabilities_digest: String,
     updates: Option<Arc<WorkerUpdateBridge>>,
+    checkout_sync_policy: Option<CheckoutSyncPolicy>,
 }
 
 impl fmt::Debug for WorkerRuntime {
@@ -665,6 +678,7 @@ impl WorkerRuntime {
             capabilities,
             capabilities_digest,
             updates: None,
+            checkout_sync_policy: None,
         })
     }
 
@@ -690,6 +704,7 @@ impl WorkerRuntime {
             capabilities,
             capabilities_digest,
             updates: None,
+            checkout_sync_policy: None,
         })
     }
 
@@ -697,6 +712,17 @@ impl WorkerRuntime {
     #[must_use]
     pub fn with_updates(mut self, updates: Arc<WorkerUpdateBridge>) -> Self {
         self.updates = Some(updates);
+        self
+    }
+
+    /// Enables bounded checkout-sync job polling (`POST /api/v1/worker/checkout-sync/*`) using
+    /// the validated update/git git policy.
+    ///
+    /// When omitted, or when the sync service configuration is ineligible, the worker never
+    /// calls the checkout-sync claim endpoint.
+    #[must_use]
+    pub fn with_checkout_sync_policy(mut self, policy: CheckoutSyncPolicy) -> Self {
+        self.checkout_sync_policy = Some(policy);
         self
     }
 
@@ -790,6 +816,31 @@ impl WorkerRuntime {
                 "worker build is stale relative to the server expected commit"
             );
         }
+        state.set_claiming_allowed(claiming_allowed);
+
+        let checkout_sync_bridge = match &self.checkout_sync_policy {
+            Some(policy) => match CheckoutSyncService::new(&self.services, policy.clone()) {
+                Ok(service) => Some(Arc::new(WorkerCheckoutSyncBridge::new(service))),
+                Err(error) => {
+                    warn!(
+                        worker_id = %worker_id,
+                        error = %safe_error(&error),
+                        "checkout sync configuration is ineligible; disabling checkout sync polling"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let mut sync_task = checkout_sync_bridge.map(|bridge| {
+            let client = self.client.clone();
+            let state = Arc::clone(&state);
+            let shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                run_checkout_sync_loop(client, bridge, worker_id, state, shutdown, poll_interval)
+                    .await;
+            })
+        });
 
         let mut heartbeat_timer = tokio::time::interval(heartbeat_interval);
         heartbeat_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -899,6 +950,17 @@ impl WorkerRuntime {
         }
 
         state.cancel_all(CommandCancelReason::Shutdown);
+        shutdown.cancel(CommandCancelReason::Shutdown);
+        if let Some(mut sync_handle) = sync_task.take() {
+            if tokio::time::timeout(Duration::from_secs(5), &mut sync_handle)
+                .await
+                .is_err()
+            {
+                warn!("checkout sync task did not stop within the shutdown grace period; aborting");
+                sync_handle.abort();
+                let _ = sync_handle.await;
+            }
+        }
         let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if active_tasks.is_empty() {
@@ -1198,6 +1260,7 @@ impl WorkerRuntime {
                     );
                 }
                 *claiming_allowed = keep_claiming;
+                state.set_claiming_allowed(keep_claiming);
                 for command_id in response.cancel_requested {
                     if state.cancel_command(command_id, CommandCancelReason::ServerRequested) {
                         info!(
@@ -1224,6 +1287,106 @@ impl WorkerRuntime {
             Err(error) => {
                 warn!(error = %safe_error(&error), "heartbeat failed");
                 HeartbeatAction::Continue
+            }
+        }
+    }
+}
+
+async fn run_checkout_sync_loop(
+    client: WorkerClient,
+    bridge: Arc<WorkerCheckoutSyncBridge>,
+    worker_id: WorkerId,
+    state: Arc<SharedState>,
+    shutdown: Cancellation,
+    poll_interval: Duration,
+) {
+    let mut next_poll = tokio::time::Instant::now();
+    loop {
+        if shutdown.is_cancelled() || state.fatal().is_some() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            () = tokio::time::sleep_until(next_poll) => {}
+        }
+        if shutdown.is_cancelled() || state.fatal().is_some() {
+            break;
+        }
+        if !state.claiming_allowed() || state.active_count() != 0 {
+            next_poll = tokio::time::Instant::now() + poll_interval;
+            continue;
+        }
+        let cancel = shutdown.exec_token();
+        let outcome = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            outcome = bridge.claim_and_execute(
+                &client,
+                worker_id,
+                timestamp_now(),
+                Some(cancel),
+            ) => outcome,
+        };
+        match outcome {
+            Ok(CheckoutSyncJobOutcome::NoJob) => {
+                next_poll = tokio::time::Instant::now() + poll_interval;
+            }
+            Ok(CheckoutSyncJobOutcome::Submitted {
+                job_id,
+                result_status,
+                job_status,
+                replayed,
+            }) => {
+                info!(
+                    worker_id = %worker_id,
+                    job_id = %job_id,
+                    result_status = ?result_status,
+                    job_status = ?job_status,
+                    replayed,
+                    "worker reported checkout sync result"
+                );
+                next_poll = tokio::time::Instant::now() + poll_interval;
+            }
+            Ok(CheckoutSyncJobOutcome::Cancelled { job_id }) => {
+                info!(
+                    worker_id = %worker_id,
+                    job_id = %job_id,
+                    "checkout sync interrupted; no result submitted"
+                );
+                next_poll = tokio::time::Instant::now() + poll_interval;
+            }
+            Ok(CheckoutSyncJobOutcome::LeaseExpired { job_id }) => {
+                warn!(
+                    worker_id = %worker_id,
+                    job_id = %job_id,
+                    "checkout sync lease expired before completion; no result submitted"
+                );
+                next_poll = tokio::time::Instant::now() + poll_interval;
+            }
+            Err(error) if error.is_auth_failure() => {
+                warn!(
+                    worker_id = %worker_id,
+                    error = %safe_error(&error),
+                    "checkout sync polling is not authorized by the worker token; disabling checkout sync polling"
+                );
+                break;
+            }
+            Err(error) if error.is_protocol_unsupported() => {
+                warn!(
+                    worker_id = %worker_id,
+                    error = %safe_error(&error),
+                    "checkout sync polling rejected by server protocol; disabling checkout sync polling"
+                );
+                break;
+            }
+            Err(error) => {
+                warn!(
+                    worker_id = %worker_id,
+                    error = %safe_error(&error),
+                    "checkout sync poll failed; backing off"
+                );
+                next_poll = tokio::time::Instant::now() + poll_interval;
             }
         }
     }

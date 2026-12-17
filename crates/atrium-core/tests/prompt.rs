@@ -4,11 +4,11 @@
 use atrium_core::FailureReason;
 use atrium_core::TaskKind;
 use atrium_core::prompt::{
-    AgentPromptInput, EvidenceItem, EvidenceKind, KnowledgeEntry, KnowledgeScope, PROMPT_BEGIN,
-    PROMPT_END, PromptCaps, ReviewerPromptInput, SECTION_KNOWLEDGE, SECTION_VERDICT_CONTRACT,
-    TRUNCATION_MARKER, VisualAnnotation, VisualContext, insert_reviewer_evidence,
-    render_agent_prompt, render_agent_prompt_with_redaction, render_evidence_section,
-    render_reviewer_prompt,
+    AgentPromptInput, EvidenceItem, EvidenceKind, KnowledgeEntry, KnowledgeScope, OutputLanguage,
+    PROMPT_BEGIN, PROMPT_END, PromptCaps, ReviewerPromptInput, SECTION_KNOWLEDGE,
+    SECTION_OUTPUT_LANGUAGE, SECTION_VERDICT_CONTRACT, TRUNCATION_MARKER, VisualAnnotation,
+    VisualContext, insert_reviewer_evidence, render_agent_prompt,
+    render_agent_prompt_with_redaction, render_evidence_section, render_reviewer_prompt,
 };
 use atrium_core::redaction::RedactionConfig;
 
@@ -102,6 +102,7 @@ fn agent_input() -> AgentPromptInput {
         knowledge: knowledge(),
         evidence: evidence(),
         visual_context: visual(),
+        output_language: None,
     }
 }
 
@@ -122,6 +123,7 @@ fn reviewer_input() -> ReviewerPromptInput {
         knowledge: knowledge(),
         evidence: evidence(),
         visual_context: visual(),
+        output_language: None,
     }
 }
 
@@ -507,4 +509,51 @@ fn worker_inserts_bounded_reviewer_evidence_before_verdict_contract() {
     let inserted = insert_reviewer_evidence(&template.text, &evidence, &tiny);
     assert!(inserted.text.len() <= 200);
     assert!(inserted.text.is_char_boundary(inserted.text.len()));
+}
+
+#[test]
+fn output_language_directive_is_optional_deterministic_and_applies_to_both_prompts() {
+    assert_eq!(OutputLanguage::parse("en"), Some(OutputLanguage::En));
+    assert_eq!(OutputLanguage::parse("cs"), Some(OutputLanguage::Cs));
+    assert_eq!(OutputLanguage::parse("de"), None);
+    assert_eq!(OutputLanguage::parse("CS"), None);
+
+    let caps = PromptCaps::default();
+    let unset_agent = render_agent_prompt(&agent_input(), &caps);
+    let unset_reviewer = render_reviewer_prompt(&reviewer_input(), &caps);
+    assert!(!unset_agent.text.contains(SECTION_OUTPUT_LANGUAGE));
+    assert!(!unset_reviewer.text.contains(SECTION_OUTPUT_LANGUAGE));
+    assert!(!unset_agent.text.contains("Write every task title"));
+    assert!(!unset_reviewer.text.contains("Write every task title"));
+
+    let mut czech_agent = agent_input();
+    czech_agent.output_language = Some(OutputLanguage::Cs);
+    let czech_agent_rendered = render_agent_prompt(&czech_agent, &caps);
+    assert!(czech_agent_rendered.text.contains(SECTION_OUTPUT_LANGUAGE));
+    assert!(czech_agent_rendered.text.contains("in Czech (čeština)"));
+    assert_eq!(
+        czech_agent_rendered,
+        render_agent_prompt(&czech_agent, &caps)
+    );
+
+    let mut czech_reviewer = reviewer_input();
+    czech_reviewer.output_language = Some(OutputLanguage::Cs);
+    let czech_reviewer_rendered = render_reviewer_prompt(&czech_reviewer, &caps);
+    assert!(
+        czech_reviewer_rendered
+            .text
+            .contains(SECTION_OUTPUT_LANGUAGE)
+    );
+    assert!(czech_reviewer_rendered.text.contains("in Czech (čeština)"));
+    assert!(
+        czech_reviewer_rendered.text.find(SECTION_OUTPUT_LANGUAGE)
+            < czech_reviewer_rendered.text.find(SECTION_VERDICT_CONTRACT)
+    );
+
+    let mut english_agent = agent_input();
+    english_agent.output_language = Some(OutputLanguage::En);
+    let english_rendered = render_agent_prompt(&english_agent, &caps);
+    assert!(english_rendered.text.contains(SECTION_OUTPUT_LANGUAGE));
+    assert!(english_rendered.text.contains("in English"));
+    assert_ne!(english_rendered.text, unset_agent.text);
 }

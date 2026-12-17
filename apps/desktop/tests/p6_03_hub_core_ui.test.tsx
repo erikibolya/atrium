@@ -456,6 +456,53 @@ describe("Hub project creation, settings and lifecycle", () => {
     expect(await screen.findByText("Project deleted")).toBeInTheDocument();
   }, 20000);
 
+  it("persists the project agent output language setting while preserving other settings", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi({
+      state: {
+        projects: [
+          makeProject({
+            settings: { agent_timeout_ms: 600000, output_language: "cs" },
+          }),
+        ],
+        session: makeSession({
+          available_projects: [
+            {
+              id: PROJECT_ID,
+              name: "Checkout Revamp",
+              slug: "checkout-revamp",
+              status: "active",
+              role: "manager",
+            },
+          ],
+        }),
+      },
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    const dialog = await openProjectSettings(user);
+    const languageSelect = within(dialog).getByLabelText("Agent output language");
+    expect(languageSelect).toHaveValue("cs");
+    expect(within(languageSelect).getByRole("option", { name: "Czech (CS)" })).toBeInTheDocument();
+    expect(
+      within(languageSelect).getByRole("option", { name: "English (EN)" }),
+    ).toBeInTheDocument();
+    await user.selectOptions(languageSelect, "en");
+    await user.click(within(dialog).getByRole("button", { name: "Save project" }));
+
+    await waitFor(() =>
+      expect(within(dialog).getByText("Project settings saved")).toBeInTheDocument(),
+    );
+    const updateCall = api.calls.find((call) => call.method === "updateProject");
+    expect(updateCall?.args[1]).toMatchObject({
+      settings: { agent_timeout_ms: 600000, output_language: "en" },
+    });
+    expect(api.state.projects[0]!.settings).toMatchObject({
+      agent_timeout_ms: 600000,
+      output_language: "en",
+    });
+  }, 20000);
+
   it("tolerates unavailable restore/delete endpoints gracefully", async () => {
     const user = userEvent.setup();
     const archived = makeProject({
