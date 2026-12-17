@@ -31,6 +31,8 @@ pub const PATH_COMMANDS: &str = "/api/v1/worker/commands";
 pub const PATH_UPDATE_JOBS_CLAIM: &str = "/api/v1/worker/update-jobs/claim";
 /// Checkout sync job claim endpoint path.
 pub const PATH_CHECKOUT_SYNC_CLAIM: &str = "/api/v1/worker/checkout-sync/claim";
+/// Permanent-delete workspace cleanup claim endpoint path.
+pub const PATH_DELETE_CLEANUP_CLAIM: &str = "/api/v1/worker/delete-cleanup/claim";
 
 /// Formats the update job state report path for one job id.
 #[must_use]
@@ -42,6 +44,12 @@ pub fn update_job_state_path(job_id: &str) -> String {
 #[must_use]
 pub fn checkout_sync_result_path(job_id: &str) -> String {
     format!("/api/v1/worker/checkout-sync/{job_id}/result")
+}
+
+/// Formats the delete-cleanup result report path for one job id.
+#[must_use]
+pub fn delete_cleanup_result_path(job_id: &str) -> String {
+    format!("/api/v1/worker/delete-cleanup/{job_id}/result")
 }
 
 /// Returns the current UTC wire timestamp truncated to milliseconds.

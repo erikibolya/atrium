@@ -38,6 +38,7 @@ pub mod events;
 pub mod feedback;
 pub mod ids;
 pub mod knowledge;
+pub mod lifecycle;
 pub mod mcp;
 pub mod metrics;
 pub mod ops;
@@ -106,6 +107,14 @@ pub use ids::{
     DesignVariantId, EventId, InviteId, KnowledgeDocumentId, LeaseId, PasswordResetId, PatId,
     ProjectId, RenderRequestId, RequestId, ReviewDecisionId, RoleId, RoundId, RunId, SessionId,
     Sha256Hash, TaskId, WireIdError, WorkerId,
+};
+pub use lifecycle::{
+    DeleteCleanupInventory, DeleteCleanupJobStatus, DeleteCleanupJobView,
+    DeleteCleanupResultStatus, PermanentDeleteProjectRequest, PermanentDeleteProjectResponse,
+    PermanentDeleteSummary, PermanentDeleteTargetType, PermanentDeleteTaskRequest,
+    PermanentDeleteTaskResponse, WorkerDeleteCleanupClaimRequest, WorkerDeleteCleanupClaimResponse,
+    WorkerDeleteCleanupJobDispatch, WorkerDeleteCleanupResultRequest,
+    WorkerDeleteCleanupResultResponse,
 };
 pub use ops::{
     AuditEventPage, AuditEventView, AuditOutcome, AuditTarget, ComponentStatus, HealthChecks,

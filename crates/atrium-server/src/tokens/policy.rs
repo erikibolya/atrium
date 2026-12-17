@@ -446,7 +446,7 @@ fn project_route_requirement(method: &Method, segments: &[&str]) -> (Capability,
     let resource = segments.first().copied().unwrap_or_default();
     let last = segments.last().copied().unwrap_or_default();
     match resource {
-        "archive" => (Capability::ProjectArchive, "project:write"),
+        "archive" | "permanent-delete" => (Capability::ProjectArchive, "project:write"),
         "memberships" => {
             if read {
                 (Capability::MembershipRead, "project:read")
@@ -599,6 +599,11 @@ fn worker_required_scopes(method: &Method, path: &str) -> Option<&'static [&'sta
     }
     if path.starts_with("/api/v1/worker/commands/") && path.ends_with("/result") {
         return Some(&["worker:result"]);
+    }
+    if path == "/api/v1/worker/delete-cleanup/claim"
+        || (path.starts_with("/api/v1/worker/delete-cleanup/") && path.ends_with("/result"))
+    {
+        return Some(&["worker:execute"]);
     }
     None
 }

@@ -168,7 +168,8 @@ async fn main() -> ExitCode {
             .with_renderers(renderers)
             .with_sandbox_modes(sandbox_modes)
             .with_updates(update_bridge)
-            .with_checkout_sync_policy(checkout_sync_policy),
+            .with_checkout_sync_policy(checkout_sync_policy)
+            .with_delete_cleanup_polling(),
         Err(error) => {
             eprintln!("atrium-worker: startup error: {error}");
             return ExitCode::from(3);

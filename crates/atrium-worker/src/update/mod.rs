@@ -25,6 +25,7 @@
 //!   in `atrium_contracts::updates` and never depend on the host environment.
 
 pub mod bridge;
+pub mod delete_cleanup_bridge;
 pub mod drain;
 pub mod gate;
 pub mod install;
@@ -33,6 +34,7 @@ pub mod sync;
 pub mod sync_bridge;
 
 pub use bridge::{LatestUpdateDispatch, UpdateJobOutcome, WorkerUpdateBridge};
+pub use delete_cleanup_bridge::{DeleteCleanupJobOutcome, WorkerDeleteCleanupBridge};
 pub use drain::{
     DrainController, DrainFinish, DrainGate, DrainGateError, DrainMode, DrainObservation,
     DrainReport, ImmediateDrainGate, UnwiredDrainGate,

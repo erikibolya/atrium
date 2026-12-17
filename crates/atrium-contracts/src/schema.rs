@@ -71,6 +71,10 @@ use crate::feedback::{
     TaskFeedbackUpdatedEventPayload, TaskSplitEventPayload, TaskUnblockedEventPayload,
 };
 use crate::ids::RequestId;
+use crate::lifecycle::{
+    PermanentDeleteProjectRequest, PermanentDeleteProjectResponse, PermanentDeleteTaskRequest,
+    PermanentDeleteTaskResponse,
+};
 use crate::ops::{
     AuditEventPage, HealthLiveResponse, HealthReadyResponse, LoopActionRequest, LoopStopRequest,
     ProjectLoopView,
@@ -990,6 +994,13 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "Archive a project (soft archive)",
         "200",
     );
+    doc.add_post::<PermanentDeleteProjectRequest, PermanentDeleteProjectResponse>(
+        "/api/v1/projects/{project_id}/permanent-delete",
+        "projects_permanent_delete",
+        "projects",
+        "Permanently delete a project with exact-name confirmation",
+        "200",
+    );
     doc.add_get::<MembershipPage>(
         "/api/v1/projects/{project_id}/memberships",
         "memberships_list",
@@ -1213,6 +1224,13 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "tasks_cancel",
         "tasks",
         "Cancel a task and its active commands",
+        "200",
+    );
+    doc.add_post::<PermanentDeleteTaskRequest, PermanentDeleteTaskResponse>(
+        "/api/v1/tasks/{task_id}/permanent-delete",
+        "tasks_permanent_delete",
+        "tasks",
+        "Permanently delete a task with exact-title confirmation",
         "200",
     );
     doc.add_get::<crate::runs::RunPage>(

@@ -13,6 +13,11 @@ use std::time::Duration;
 
 use atrium_contracts::common::HEADER_ATRIUM_PROTOCOL;
 use atrium_contracts::ids::{CommandId, LeaseId, WorkerId};
+use atrium_contracts::lifecycle::{
+    WorkerDeleteCleanupClaimRequest, WorkerDeleteCleanupClaimResponse,
+    WorkerDeleteCleanupJobDispatch, WorkerDeleteCleanupResultRequest,
+    WorkerDeleteCleanupResultResponse,
+};
 use atrium_contracts::updates::{
     WorkerCheckoutSyncClaimRequest, WorkerCheckoutSyncClaimResponse, WorkerCheckoutSyncJobDispatch,
     WorkerCheckoutSyncResultRequest, WorkerCheckoutSyncResultResponse, WorkerUpdateClaimRequest,
@@ -33,9 +38,9 @@ use url::Url;
 use crate::config::{SecretToken, WorkerConfig, worker_version};
 use crate::net::{self, BoxedIo, ConnectError};
 use crate::protocol::{
-    PATH_CHECKOUT_SYNC_CLAIM, PATH_CLAIM, PATH_HEARTBEAT, PATH_REGISTER, PATH_UPDATE_JOBS_CLAIM,
-    checkout_sync_result_path, command_events_path, command_result_path, lease_heartbeat_path,
-    update_job_state_path,
+    PATH_CHECKOUT_SYNC_CLAIM, PATH_CLAIM, PATH_DELETE_CLEANUP_CLAIM, PATH_HEARTBEAT, PATH_REGISTER,
+    PATH_UPDATE_JOBS_CLAIM, checkout_sync_result_path, command_events_path, command_result_path,
+    delete_cleanup_result_path, lease_heartbeat_path, update_job_state_path,
 };
 
 /// Default TCP connect timeout for worker protocol requests.
@@ -547,6 +552,57 @@ impl WorkerClient {
         }
         let path = checkout_sync_result_path(job_id);
         post_json(self, "checkout_sync_result", &path, result).await
+    }
+
+    /// Claims the next queued permanent-delete workspace cleanup job for this worker
+    /// (`POST /api/v1/worker/delete-cleanup/claim`), or returns `None` on `204 No Content`.
+    ///
+    /// # Errors
+    ///
+    /// Returns typed [`ClientError`] for transport, auth/scope, protocol or API failures.
+    pub async fn claim_delete_cleanup(
+        &self,
+        worker_id: WorkerId,
+    ) -> Result<Option<WorkerDeleteCleanupJobDispatch>, ClientError> {
+        let request = WorkerDeleteCleanupClaimRequest { worker_id };
+        let body = serde_json::to_vec(&request).map_err(|_| ClientError::Encode)?;
+        let response = self
+            .send_raw("POST", PATH_DELETE_CLEANUP_CLAIM, Some(&body))
+            .await?;
+        if response.status == 204 {
+            return Ok(None);
+        }
+        if (200..300).contains(&response.status) {
+            let parsed = serde_json::from_slice::<WorkerDeleteCleanupClaimResponse>(&response.body)
+                .map_err(|_| ClientError::Decode)?;
+            return Ok(Some(parsed.job));
+        }
+        Err(map_api_error(&response, "delete_cleanup_claim"))
+    }
+
+    /// Reports an idempotent permanent-delete workspace cleanup result
+    /// (`POST /api/v1/worker/delete-cleanup/{job_id}/result`).
+    ///
+    /// # Errors
+    ///
+    /// Returns typed [`ClientError`] for transport, auth/scope, conflict or API failures.
+    pub async fn submit_delete_cleanup_result(
+        &self,
+        job_id: &str,
+        result: &WorkerDeleteCleanupResultRequest,
+    ) -> Result<WorkerDeleteCleanupResultResponse, ClientError> {
+        if job_id.is_empty()
+            || job_id.len() > 64
+            || !job_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return Err(ClientError::InvalidServerUrl(
+                "invalid delete cleanup job id".to_owned(),
+            ));
+        }
+        let path = delete_cleanup_result_path(job_id);
+        post_json(self, "delete_cleanup_result", &path, result).await
     }
 
     /// Downloads one intake attachment through the worker artifact endpoint.

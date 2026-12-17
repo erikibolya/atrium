@@ -42,6 +42,8 @@ import {
   type CreateTeamInput,
   type DeleteProjectResponse,
   type DeleteTaskResponse,
+  type PermanentDeleteProjectResponse,
+  type PermanentDeleteTaskResponse,
   type HubApi,
   type HubApiErrorShape,
   type HubTransport,
@@ -256,6 +258,15 @@ export function createHubApi(transport: HubTransport): HubApi {
       return data ?? undefined;
     },
 
+    async permanentlyDeleteProject(projectId, input): Promise<PermanentDeleteProjectResponse> {
+      const { data } = await send<PermanentDeleteProjectResponse>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/permanent-delete`,
+        body: input,
+      });
+      return data;
+    },
+
     async getBoard(projectId, query: BoardQueryParams): Promise<BoardSnapshotView> {
       const { data } = await send<BoardSnapshotView>(transport, {
         method: "GET",
@@ -364,6 +375,15 @@ export function createHubApi(transport: HubTransport): HubApi {
         deleted: data?.deleted ?? true,
         task_id: typeof data?.task_id === "string" ? data.task_id : taskId,
       };
+    },
+
+    async permanentlyDeleteTask(taskId, input): Promise<PermanentDeleteTaskResponse> {
+      const { data } = await send<PermanentDeleteTaskResponse>(transport, {
+        method: "POST",
+        path: `/api/v1/tasks/${encodeURIComponent(taskId)}/permanent-delete`,
+        body: input,
+      });
+      return data;
     },
 
     async getTaskFeedback(taskId): Promise<TaskFeedbackView> {

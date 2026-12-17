@@ -28,6 +28,7 @@ pub mod feedback;
 pub mod health;
 pub mod intake;
 pub mod knowledge;
+pub mod lifecycle;
 pub mod mcp;
 pub mod metrics;
 pub mod observability;
@@ -206,6 +207,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(brief_links::router())
         .merge(budgets::router())
         .merge(feedback::router())
+        .merge(lifecycle::router())
         .merge(knowledge::router())
         .merge(audit_tasks::router())
         .merge(metrics::router())
