@@ -896,6 +896,22 @@ async fn needs_attention_matches_board_snapshot_and_redacts_details() {
         .await
         .unwrap();
 
+    // A running task on its final allowed attempt is still actively executing; it must not be
+    // projected as "Attempts exhausted" until it actually blocks.
+    let running_last_attempt_task = create_task(
+        &app.pool,
+        project,
+        owner,
+        atrium_core::TaskKind::VisualTask,
+        "Running last attempt task",
+    )
+    .await;
+    sqlx::query("UPDATE tasks SET status = 'running', attempts_used = max_attempts WHERE id = $1")
+        .bind(running_last_attempt_task)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
     // Configuration failure task: queue + claim + run failed with configuration_failed.
     let config_task = create_task(
         &app.pool,
@@ -1071,6 +1087,10 @@ async fn needs_attention_matches_board_snapshot_and_redacts_details() {
         &exhausted_task.to_string(),
         "attempts_exhausted"
     ));
+    assert!(
+        !reason_for(&running_last_attempt_task.to_string(), "attempts_exhausted"),
+        "running task on its last attempt must not be marked exhausted"
+    );
     assert!(reason_for(
         &config_task.to_string(),
         "configuration_failure"

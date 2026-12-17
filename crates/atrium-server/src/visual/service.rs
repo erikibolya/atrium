@@ -2833,7 +2833,11 @@ pub async fn load_needs_attention(
         if task.last_feedback_signature.is_some() && task.same_signature_streak >= 2 {
             reasons.push(NeedsAttentionReason::RepeatedFailureSignature);
         }
-        if task.attempts_used >= task.max_attempts {
+        if matches!(
+            task.status,
+            TaskStatus::Backlog | TaskStatus::Ready | TaskStatus::Blocked
+        ) && task.attempts_used >= task.max_attempts
+        {
             reasons.push(NeedsAttentionReason::AttemptsExhausted);
         }
         if let Some((_, failure_reason)) = latest_run.get(&task.id) {
