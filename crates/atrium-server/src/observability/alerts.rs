@@ -305,6 +305,7 @@ impl AlertThresholds {
             from: Some(from),
             to: Some(now),
             bucket: Some(MetricsBucket::Hour),
+            team_id: None,
         }
     }
 }

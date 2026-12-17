@@ -471,6 +471,7 @@ async fn brief_auth_matrix_and_archived_project() {
             scopes: vec![Scope::parse("worker:claim").unwrap()],
             expires_at: None,
             project_ids: vec![project],
+            team_ids: Vec::new(),
             created_by: owner,
             created_at: OffsetDateTime::now_utc(),
         })

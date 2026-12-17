@@ -255,6 +255,13 @@ impl DbBearerTokenAuthenticator {
             .copied()
             .map(ProjectId::from_uuid)
             .collect();
+        let team_ids = record
+            .pat
+            .team_ids
+            .iter()
+            .copied()
+            .map(atrium_contracts::ids::TeamId::from_uuid)
+            .collect();
         Ok(Principal::bearer(
             PrincipalKind::Pat,
             Some(record.account.clone()),
@@ -264,7 +271,8 @@ impl DbBearerTokenAuthenticator {
             Some(PatId::from_uuid(record.pat.id)),
             None,
             None,
-        ))
+        )
+        .with_team_ids(team_ids))
     }
 
     async fn verify_agent_token(
@@ -347,6 +355,12 @@ impl DbBearerTokenAuthenticator {
             .copied()
             .map(ProjectId::from_uuid)
             .collect();
+        let team_ids = record
+            .team_ids
+            .iter()
+            .copied()
+            .map(atrium_contracts::ids::TeamId::from_uuid)
+            .collect();
         Ok(Principal::bearer(
             PrincipalKind::AgentToken,
             None,
@@ -356,7 +370,8 @@ impl DbBearerTokenAuthenticator {
             None,
             Some(AgentTokenId::from_uuid(record.id)),
             bound_worker_id.map(WorkerId::from_uuid),
-        ))
+        )
+        .with_team_ids(team_ids))
     }
 
     fn check_rate_limits(

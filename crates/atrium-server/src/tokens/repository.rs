@@ -117,8 +117,22 @@ impl TokenRepository {
             .execute(tx.as_mut())
             .await?;
         }
+        let mut team_ids = new_pat.team_ids.clone();
+        team_ids.sort_unstable();
+        for team_id in &team_ids {
+            sqlx::query(
+                "INSERT INTO personal_access_token_teams (token_id, team_id, created_at) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(new_pat.id)
+            .bind(team_id)
+            .bind(new_pat.created_at)
+            .execute(tx.as_mut())
+            .await?;
+        }
         let mut record = map_pat_row(&row)?;
         record.project_ids = project_ids;
+        record.team_ids = team_ids;
         Ok(record)
     }
 
@@ -178,8 +192,22 @@ impl TokenRepository {
             .execute(tx.as_mut())
             .await?;
         }
+        let mut team_ids = new_token.team_ids.clone();
+        team_ids.sort_unstable();
+        for team_id in &team_ids {
+            sqlx::query(
+                "INSERT INTO agent_token_teams (token_id, team_id, created_at) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(new_token.id)
+            .bind(team_id)
+            .bind(new_token.created_at)
+            .execute(tx.as_mut())
+            .await?;
+        }
         let mut record = map_agent_token_row(&row)?;
         record.project_ids = project_ids;
+        record.team_ids = team_ids;
         Ok(record)
     }
 
@@ -212,6 +240,7 @@ impl TokenRepository {
         let mut pat = map_pat_row(&row)?;
         let mut connection = self.pool.acquire().await?;
         pat.project_ids = fetch_pat_project_ids(&mut connection, pat.id).await?;
+        pat.team_ids = fetch_pat_team_ids(&mut connection, pat.id).await?;
         let account = map_account_identity(&row)?;
         Ok(Some(PatAuthRecord { pat, account }))
     }
@@ -239,6 +268,7 @@ impl TokenRepository {
         let mut record = map_agent_token_row(&row)?;
         let mut connection = self.pool.acquire().await?;
         record.project_ids = fetch_agent_project_ids(&mut connection, record.id).await?;
+        record.team_ids = fetch_agent_team_ids(&mut connection, record.id).await?;
         Ok(Some(record))
     }
 
@@ -281,6 +311,7 @@ impl TokenRepository {
         for row in rows.iter().take(page_size) {
             let mut record = map_pat_row(row)?;
             record.project_ids = fetch_pat_project_ids(&mut connection, record.id).await?;
+            record.team_ids = fetch_pat_team_ids(&mut connection, record.id).await?;
             records.push(record);
         }
         Ok((records, has_more))
@@ -338,6 +369,7 @@ impl TokenRepository {
         for row in rows.iter().take(page_size) {
             let mut record = map_agent_token_row(row)?;
             record.project_ids = fetch_agent_project_ids(&mut connection, record.id).await?;
+            record.team_ids = fetch_agent_team_ids(&mut connection, record.id).await?;
             records.push(record);
         }
         Ok((records, has_more))
@@ -368,6 +400,7 @@ impl TokenRepository {
         };
         let mut record = map_pat_row(&row)?;
         record.project_ids = fetch_pat_project_ids(tx.as_mut(), pat_id).await?;
+        record.team_ids = fetch_pat_team_ids(tx.as_mut(), pat_id).await?;
         Ok(Some(record))
     }
 
@@ -393,6 +426,7 @@ impl TokenRepository {
         };
         let mut record = map_agent_token_row(&row)?;
         record.project_ids = fetch_agent_project_ids(tx.as_mut(), token_id).await?;
+        record.team_ids = fetch_agent_team_ids(tx.as_mut(), token_id).await?;
         Ok(Some(record))
     }
 
@@ -421,6 +455,7 @@ impl TokenRepository {
         .await?;
         let mut record = map_pat_row(&row)?;
         record.project_ids = fetch_pat_project_ids(tx.as_mut(), pat_id).await?;
+        record.team_ids = fetch_pat_team_ids(tx.as_mut(), pat_id).await?;
         Ok(record)
     }
 
@@ -445,6 +480,7 @@ impl TokenRepository {
         .await?;
         let mut record = map_pat_row(&row)?;
         record.project_ids = fetch_pat_project_ids(tx.as_mut(), pat_id).await?;
+        record.team_ids = fetch_pat_team_ids(tx.as_mut(), pat_id).await?;
         Ok(record)
     }
 
@@ -473,6 +509,7 @@ impl TokenRepository {
         .await?;
         let mut record = map_agent_token_row(&row)?;
         record.project_ids = fetch_agent_project_ids(tx.as_mut(), token_id).await?;
+        record.team_ids = fetch_agent_team_ids(tx.as_mut(), token_id).await?;
         Ok(record)
     }
 
@@ -497,6 +534,7 @@ impl TokenRepository {
         .await?;
         let mut record = map_agent_token_row(&row)?;
         record.project_ids = fetch_agent_project_ids(tx.as_mut(), token_id).await?;
+        record.team_ids = fetch_agent_team_ids(tx.as_mut(), token_id).await?;
         Ok(record)
     }
 
@@ -581,6 +619,7 @@ fn map_pat_row(row: &PgRow) -> Result<PatRecord, TokenStoreError> {
             .try_get("updated_at")
             .map_err(|_| TokenStoreError::CorruptRow)?,
         project_ids: Vec::new(),
+        team_ids: Vec::new(),
     })
 }
 
@@ -620,6 +659,7 @@ fn map_agent_token_row(row: &PgRow) -> Result<AgentTokenRecord, TokenStoreError>
             .try_get("updated_at")
             .map_err(|_| TokenStoreError::CorruptRow)?,
         project_ids: Vec::new(),
+        team_ids: Vec::new(),
     })
 }
 
@@ -690,5 +730,34 @@ async fn fetch_agent_project_ids(
     .await?;
     rows.iter()
         .map(|row| row.try_get("project_id").map_err(Into::into))
+        .collect()
+}
+
+async fn fetch_pat_team_ids(
+    connection: &mut PgConnection,
+    token_id: Uuid,
+) -> Result<Vec<Uuid>, TokenStoreError> {
+    let rows = sqlx::query(
+        "SELECT team_id FROM personal_access_token_teams WHERE token_id = $1 ORDER BY team_id",
+    )
+    .bind(token_id)
+    .fetch_all(connection)
+    .await?;
+    rows.iter()
+        .map(|row| row.try_get("team_id").map_err(Into::into))
+        .collect()
+}
+
+async fn fetch_agent_team_ids(
+    connection: &mut PgConnection,
+    token_id: Uuid,
+) -> Result<Vec<Uuid>, TokenStoreError> {
+    let rows =
+        sqlx::query("SELECT team_id FROM agent_token_teams WHERE token_id = $1 ORDER BY team_id")
+            .bind(token_id)
+            .fetch_all(connection)
+            .await?;
+    rows.iter()
+        .map(|row| row.try_get("team_id").map_err(Into::into))
         .collect()
 }

@@ -217,6 +217,7 @@ pub async fn create_agent_token(
             .collect(),
         expires_at: None,
         project_ids: vec![project],
+        team_ids: Vec::new(),
         created_by,
         created_at: OffsetDateTime::now_utc(),
     };

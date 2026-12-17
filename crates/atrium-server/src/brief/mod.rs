@@ -1632,6 +1632,8 @@ async fn conversion_commit(
             let input = CreateTaskInput {
                 project_id,
                 parent_id: parent_task_id,
+                team_id: None,
+                required_capabilities: Vec::new(),
                 title: draft.title.clone(),
                 description: (!description.trim().is_empty()).then_some(description),
                 kind: draft.kind,
@@ -1837,6 +1839,8 @@ fn task_view_from_record(
         id: TaskId::from_uuid(task.id),
         project_id: ProjectId::from_uuid(task.project_id),
         parent_id: task.parent_id.map(TaskId::from_uuid),
+        team_id: task.team_id.map(atrium_contracts::ids::TeamId::from_uuid),
+        required_capabilities: task.required_capabilities.clone(),
         depends_on_task_ids: task
             .depends_on_task_ids
             .iter()

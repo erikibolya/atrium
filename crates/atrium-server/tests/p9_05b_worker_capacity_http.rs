@@ -56,6 +56,7 @@ fn worker_headers(token: &str) -> HeaderMap {
 
 fn worker_capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        labels: Vec::new(),
         command_kinds: vec![
             atrium_contracts::worker::CommandKind::RunTask,
             atrium_contracts::worker::CommandKind::MergeRun,
@@ -172,6 +173,8 @@ async fn create_queued_task(
 ) -> Uuid {
     let task = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id,
             parent_id: None,
             title: title.to_owned(),

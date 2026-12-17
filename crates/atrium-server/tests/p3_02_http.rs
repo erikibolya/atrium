@@ -47,6 +47,8 @@ async fn create_backlog_task(
 ) -> Uuid {
     QueueService::new(pool.clone())
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: title.to_owned(),
@@ -69,6 +71,8 @@ async fn create_blocked_task(pool: &PgPool, project: Uuid, owner: Uuid, title: &
     let now = OffsetDateTime::now_utc() - time::Duration::hours(2);
     let task = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: title.to_owned(),
@@ -153,6 +157,7 @@ async fn seed_agent_token(pool: &PgPool, created_by: Uuid, project: Uuid) -> Str
         scopes: vec![Scope::parse("worker:claim").expect("scope")],
         expires_at: None,
         project_ids: vec![project],
+        team_ids: Vec::new(),
         created_by,
         created_at: OffsetDateTime::now_utc(),
     };

@@ -66,6 +66,8 @@ async fn task_helpers_validate_guard_events_and_prevent_parent_cycles() {
 
     let parent = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: "Parent goal".to_owned(),
@@ -92,6 +94,8 @@ async fn task_helpers_validate_guard_events_and_prevent_parent_cycles() {
 
     let child = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: Some(parent.id),
             title: "Child task".to_owned(),
@@ -113,6 +117,8 @@ async fn task_helpers_validate_guard_events_and_prevent_parent_cycles() {
     assert!(matches!(
         service
             .create_task(&CreateTaskInput {
+                required_capabilities: Vec::new(),
+                team_id: None,
                 project_id: other_project,
                 parent_id: Some(parent.id),
                 title: "Wrong project parent".to_owned(),
@@ -132,6 +138,8 @@ async fn task_helpers_validate_guard_events_and_prevent_parent_cycles() {
     assert!(matches!(
         service
             .create_task(&CreateTaskInput {
+                required_capabilities: Vec::new(),
+                team_id: None,
                 project_id: new_id(),
                 parent_id: None,
                 title: "Missing project".to_owned(),
@@ -152,6 +160,8 @@ async fn task_helpers_validate_guard_events_and_prevent_parent_cycles() {
     // Update fields with optimistic revision guard and cycle prevention.
     let updated = service
         .update_task(&UpdateTaskInput {
+            required_capabilities: None,
+            team_id: None,
             task_id: child.id,
             expected_revision: Some(1),
             title: Some("Child task renamed".to_owned()),
@@ -174,6 +184,8 @@ async fn task_helpers_validate_guard_events_and_prevent_parent_cycles() {
     assert!(matches!(
         service
             .update_task(&UpdateTaskInput {
+                required_capabilities: None,
+                team_id: None,
                 task_id: child.id,
                 expected_revision: Some(1),
                 title: Some("Stale".to_owned()),
@@ -193,6 +205,8 @@ async fn task_helpers_validate_guard_events_and_prevent_parent_cycles() {
     assert!(matches!(
         service
             .update_task(&UpdateTaskInput {
+                required_capabilities: None,
+                team_id: None,
                 task_id: parent.id,
                 expected_revision: None,
                 title: None,
@@ -212,6 +226,8 @@ async fn task_helpers_validate_guard_events_and_prevent_parent_cycles() {
     assert!(matches!(
         service
             .update_task(&UpdateTaskInput {
+                required_capabilities: None,
+                team_id: None,
                 task_id: parent.id,
                 expected_revision: None,
                 title: None,
@@ -231,6 +247,8 @@ async fn task_helpers_validate_guard_events_and_prevent_parent_cycles() {
     assert!(matches!(
         service
             .update_task(&UpdateTaskInput {
+                required_capabilities: None,
+                team_id: None,
                 task_id: parent.id,
                 expected_revision: None,
                 title: None,
@@ -250,6 +268,7 @@ async fn task_helpers_validate_guard_events_and_prevent_parent_cycles() {
 
     let listed = service
         .list_tasks(&TaskListFilter {
+            team_id: None,
             project_id: project,
             status: Some(TaskStatus::Backlog),
             kind: None,
@@ -453,6 +472,8 @@ async fn run_helpers_persist_core_classification_evidence_redaction_and_review_d
     let (account, project) = seed_project(&pool, "state-runs").await;
     let task = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: "Run helper task".to_owned(),

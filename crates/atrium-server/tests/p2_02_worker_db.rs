@@ -283,6 +283,7 @@ async fn seed_agent_token(
             .collect(),
         expires_at,
         project_ids: project_ids.to_vec(),
+        team_ids: Vec::new(),
         created_by: account_id,
         created_at: OffsetDateTime::now_utc(),
     };
@@ -298,6 +299,7 @@ async fn seed_agent_token(
 
 fn capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        labels: Vec::new(),
         command_kinds: CommandKind::P2_KINDS.to_vec(),
         sandboxes: vec![atrium_contracts::worker::SandboxMode::Process],
         toolchains: vec![atrium_contracts::worker::ToolchainInfo {
@@ -385,6 +387,8 @@ async fn create_queued_task_with_role(
     let now = OffsetDateTime::now_utc();
     let task = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id,
             parent_id: None,
             title: title.to_owned(),

@@ -822,6 +822,40 @@ pub async fn create_task_in_tx(
     create_task_with_dependencies_in_tx(tx, input, &[]).await
 }
 
+fn validate_capability_requirements(tags: &[String]) -> Result<Vec<String>, QueueError> {
+    let (issues, normalized) =
+        atrium_contracts::capabilities::normalize_requirement_tags(Vec::new(), "", tags);
+    if issues.is_empty() {
+        Ok(normalized)
+    } else {
+        Err(QueueError::Validation(
+            "Task capability requirements are invalid.",
+        ))
+    }
+}
+
+async fn validate_task_team_scope_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    team_id: Uuid,
+) -> Result<(), QueueError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM teams WHERE id = $1 AND project_id = $2 \
+         AND archived_at IS NULL)",
+    )
+    .bind(team_id)
+    .bind(project_id)
+    .fetch_one(tx.as_mut())
+    .await?;
+    if exists {
+        Ok(())
+    } else {
+        Err(QueueError::Validation(
+            "Task team must be an active team in the same project.",
+        ))
+    }
+}
+
 /// Inserts a task in `Backlog` status together with validated dependency edges, event and audit.
 ///
 /// # Errors
@@ -856,6 +890,10 @@ pub async fn create_task_with_dependencies_in_tx(
     )?;
     validate_optional_text(input.role_key.as_deref(), 64, "Role key is too long.")?;
     validate_priority(input.priority)?;
+    let required_capabilities = validate_capability_requirements(&input.required_capabilities)?;
+    if let Some(team_id) = input.team_id {
+        validate_task_team_scope_in_tx(tx, input.project_id, team_id).await?;
+    }
 
     let project_status: Option<String> =
         sqlx::query_scalar("SELECT status FROM projects WHERE id = $1 AND deleted_at IS NULL")
@@ -882,16 +920,18 @@ pub async fn create_task_with_dependencies_in_tx(
     let id = Uuid::now_v7();
     let created_by = input.actor.account_id();
     let sql = format!(
-        "INSERT INTO tasks (id, project_id, parent_id, title, description, kind, status, \
-         priority, role_key, acceptance_criteria, retry_guidance, created_by, updated_by, \
-         created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'backlog', $7, $8, $9, $10, $11, $11, $12, $12) \
+        "INSERT INTO tasks (id, project_id, parent_id, team_id, required_capabilities, title, \
+         description, kind, status, priority, role_key, acceptance_criteria, retry_guidance, \
+         created_by, updated_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'backlog', $9, $10, $11, $12, $13, $13, $14, $14) \
          RETURNING {TASK_COLUMNS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .bind(input.project_id)
         .bind(input.parent_id)
+        .bind(input.team_id)
+        .bind(&required_capabilities)
         .bind(input.title.trim())
         .bind(input.description.as_deref().unwrap_or(""))
         .bind(input.kind.as_str())
@@ -1012,6 +1052,8 @@ pub async fn update_task_with_dependencies_in_tx(
         || input.description.is_some()
         || input.priority.is_some()
         || input.parent_id.is_some()
+        || input.team_id.is_some()
+        || input.required_capabilities.is_some()
         || input.role_key.is_some()
         || input.acceptance_criteria.is_some()
         || input.retry_guidance.is_some()
@@ -1020,6 +1062,13 @@ pub async fn update_task_with_dependencies_in_tx(
         return Err(QueueError::Validation(
             "At least one mutable field must be provided.",
         ));
+    }
+    let normalized_capabilities = match &input.required_capabilities {
+        Some(tags) => Some(validate_capability_requirements(tags)?),
+        None => None,
+    };
+    if let Some(team_id) = input.team_id {
+        validate_task_team_scope_in_tx(tx, task.project_id, team_id).await?;
     }
     if let Some(title) = input.title.as_deref() {
         validate_required_text(
@@ -1118,6 +1167,16 @@ pub async fn update_task_with_dependencies_in_tx(
     if let Some(role_key) = &input.role_key {
         changed.insert("role_key");
         builder.push(", role_key = ").push_bind(role_key.clone());
+    }
+    if let Some(team_id) = input.team_id {
+        changed.insert("team_id");
+        builder.push(", team_id = ").push_bind(team_id);
+    }
+    if let Some(required) = &normalized_capabilities {
+        changed.insert("required_capabilities");
+        builder
+            .push(", required_capabilities = ")
+            .push_bind(required.clone());
     }
     if let Some(criteria) = &input.acceptance_criteria {
         changed.insert("acceptance_criteria");

@@ -7,6 +7,7 @@
 
 use atrium_contracts::auth::{AccountStatus, GlobalRole, PrincipalKind};
 use atrium_contracts::projects::{ProjectRole, ProjectStatus};
+use atrium_contracts::validation::ValidationIssue;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
@@ -220,6 +221,34 @@ pub(crate) async fn check_agent_token_projects(
         }
     }
     Ok(outcome)
+}
+
+/// Validates that every token team allowlist id belongs to one of the token's allowed projects.
+pub(crate) async fn validate_token_team_allowlist(
+    connection: &mut PgConnection,
+    project_ids: &[Uuid],
+    team_ids: &[Uuid],
+) -> ApiResult<()> {
+    for team_id in team_ids {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM teams WHERE id = $1 AND project_id = ANY($2))",
+        )
+        .bind(team_id)
+        .bind(project_ids)
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(|error| crate::tokens::http::map_sqlx_error(&error))?;
+        if !exists {
+            return Err(crate::tokens::http::validation_failed(vec![
+                ValidationIssue::body(
+                    "/team_ids",
+                    "invalid_reference",
+                    "Every team id must belong to one of the allowed projects.",
+                ),
+            ]));
+        }
+    }
+    Ok(())
 }
 
 /// Audits a denied token creation attempt without ever including token secrets.

@@ -187,6 +187,8 @@ async fn seed_audit_run(
     let worker = seed_worker(pool, &format!("{slug}-worker")).await;
     let task = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: format!("Audit {slug}"),

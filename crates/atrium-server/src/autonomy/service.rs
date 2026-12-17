@@ -2017,6 +2017,8 @@ pub async fn approve_proposal_in_tx(
         &CreateTaskInput {
             project_id,
             parent_id: None,
+            team_id: None,
+            required_capabilities: Vec::new(),
             title: proposal.title.clone(),
             description: Some(description),
             kind: atrium_core::TaskKind::Implementation,

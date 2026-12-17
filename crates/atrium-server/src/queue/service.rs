@@ -310,6 +310,21 @@ impl QueueService {
         &self,
         context: &ClaimContext,
     ) -> Result<Option<ClaimedCommand>, QueueError> {
+        self.claim_next_with_team_allowlist(context, None).await
+    }
+
+    /// Claims the next queued command while applying an optional token team allowlist and the
+    /// worker's advertised capability tags (task + role + reviewer requirements).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueueError::NotFound`] for an unknown worker, [`QueueError::WorkerRevoked`] for a
+    /// revoked worker, or database/internal errors.
+    pub async fn claim_next_with_team_allowlist(
+        &self,
+        context: &ClaimContext,
+        allowed_team_ids: Option<&[Uuid]>,
+    ) -> Result<Option<ClaimedCommand>, QueueError> {
         if self.config.recover_expired_before_claim {
             self.recover_expired(context.now).await?;
         }
@@ -321,7 +336,7 @@ impl QueueService {
         }
         // Each stale cancellation commits in its own attempt loop; bounded to avoid spinning.
         for _ in 0..10_000 {
-            match self.claim_once(context).await? {
+            match self.claim_once(context, allowed_team_ids).await? {
                 ClaimAttempt::Claimed(claimed) => return Ok(Some(*claimed)),
                 ClaimAttempt::Empty => return Ok(None),
                 ClaimAttempt::Stale => {}
@@ -331,8 +346,13 @@ impl QueueService {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn claim_once(&self, context: &ClaimContext) -> Result<ClaimAttempt, QueueError> {
+    async fn claim_once(
+        &self,
+        context: &ClaimContext,
+        allowed_team_ids: Option<&[Uuid]>,
+    ) -> Result<ClaimAttempt, QueueError> {
         let allowed_projects = context.allowed_project_ids.clone();
+        let allowed_teams: Option<Vec<Uuid>> = allowed_team_ids.map(<[Uuid]>::to_vec);
         let supported_kinds: Vec<String> = context
             .supported_kinds
             .iter()
@@ -341,8 +361,8 @@ impl QueueService {
         let mut tx = self.pool.begin().await?;
 
         let worker_row = sqlx::query(
-            "SELECT id, capacity_slots, capacity_override, revoked_at FROM workers \
-             WHERE id = $1 FOR UPDATE",
+            "SELECT id, capacity_slots, capacity_override, capability_tags, revoked_at \
+             FROM workers WHERE id = $1 FOR UPDATE",
         )
         .bind(context.worker_id)
         .fetch_optional(tx.as_mut())
@@ -356,6 +376,7 @@ impl QueueService {
         }
         let capacity_slots: i32 = worker_row.try_get("capacity_slots")?;
         let capacity_override: Option<i32> = worker_row.try_get("capacity_override")?;
+        let worker_capability_tags: Vec<String> = worker_row.try_get("capability_tags")?;
         let capacity_limit = effective_capacity_limit(
             u32::try_from(capacity_slots).unwrap_or(0),
             capacity_override.and_then(|value| u32::try_from(value).ok()),
@@ -379,17 +400,38 @@ impl QueueService {
 
         let candidate_sql = concat!(
             "SELECT c.id FROM worker_commands c ",
+            "JOIN tasks t ON t.id = c.task_id AND t.deleted_at IS NULL ",
             "WHERE c.status = 'queued' ",
             "AND c.project_id = ANY($1) ",
             "AND c.kind = ANY($2) ",
+            "AND ($4::uuid[] IS NULL OR t.team_id = ANY($4)) ",
             "AND EXISTS (SELECT 1 FROM projects p WHERE p.id = c.project_id AND p.status = 'active' AND p.deleted_at IS NULL) ",
-            "AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = c.task_id AND t.deleted_at IS NULL) ",
             "AND COALESCE((SELECT pl.state FROM project_loops pl WHERE pl.project_id = c.project_id), 'active') = 'active' ",
             "AND NOT EXISTS (SELECT 1 FROM project_schedules ps WHERE ps.project_id = c.project_id AND ps.enabled AND NOT atrium_schedule_open(ps.timezone, ps.windows, ps.manual_override_until, $3)) ",
             // Task dependencies: every dependency must resolve to a non-deleted `done` task.
             // Missing, soft-deleted, cancelled, blocked or otherwise non-done prerequisites hold
             // the dependent task back (old AgentAtrium claim predicate semantics).
             "AND NOT EXISTS (SELECT 1 FROM task_dependencies td LEFT JOIN tasks dep ON dep.id = td.depends_on_task_id AND dep.deleted_at IS NULL WHERE td.task_id = c.task_id AND (dep.id IS NULL OR dep.status <> 'done')) ",
+            // Capability routing: run_task requires every effective tag from the task, its role
+            // and the team reviewer role to be advertised by the worker. Merge/cleanup commands
+            // stay runnable anywhere the token allows.
+            "AND (c.kind <> 'run_task' OR NOT EXISTS (",
+            "  SELECT 1 FROM unnest(",
+            "    COALESCE(t.required_capabilities, '{}'::text[])",
+            "    || COALESCE((SELECT r.required_capabilities FROM roles r ",
+            "      LEFT JOIN teams rt ON rt.id = r.team_id ",
+            "      WHERE r.project_id = t.project_id AND r.key = t.role_key AND r.status = 'active' ",
+            "        AND (r.team_id = t.team_id OR r.team_id IS NULL OR rt.is_default) ",
+            "      ORDER BY CASE WHEN r.team_id = t.team_id THEN 0 WHEN r.team_id IS NULL THEN 1 ELSE 2 END, ",
+            "               r.id ASC LIMIT 1), '{}'::text[])",
+            "    || COALESCE((SELECT r.required_capabilities FROM roles r ",
+            "      LEFT JOIN teams rt ON rt.id = r.team_id ",
+            "      WHERE r.project_id = t.project_id AND r.key = 'reviewer' AND r.status = 'active' ",
+            "        AND (r.team_id = t.team_id OR r.team_id IS NULL OR rt.is_default) ",
+            "      ORDER BY CASE WHEN r.team_id = t.team_id THEN 0 WHEN r.team_id IS NULL THEN 1 ELSE 2 END, ",
+            "               r.id ASC LIMIT 1), '{}'::text[])",
+            "  ) AS required(tag) WHERE NOT (required.tag = ANY($5::text[]))",
+            ")) ",
             "ORDER BY c.priority DESC, c.created_at ASC, c.id ASC ",
             "FOR UPDATE OF c SKIP LOCKED LIMIT 1"
         );
@@ -397,6 +439,8 @@ impl QueueService {
             .bind(&allowed_projects)
             .bind(&supported_kinds)
             .bind(context.now)
+            .bind(allowed_teams)
+            .bind(&worker_capability_tags)
             .fetch_optional(tx.as_mut())
             .await?;
         let Some(command_id) = candidate else {
@@ -1384,6 +1428,9 @@ impl QueueService {
         }
         if let Some(parent_id) = filter.parent_id {
             builder.push(" AND parent_id = ").push_bind(parent_id);
+        }
+        if let Some(team_id) = filter.team_id {
+            builder.push(" AND team_id = ").push_bind(team_id);
         }
         builder
             .push(" ORDER BY priority DESC, created_at ASC, id ASC LIMIT ")

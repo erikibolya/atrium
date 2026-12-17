@@ -335,6 +335,7 @@ impl CuratorService {
                 "SELECT {DOCUMENT_COLUMNS} FROM knowledge_documents \
                  WHERE project_id = $1 AND status = 'active' AND scope = $2 \
                    AND role_key IS NOT DISTINCT FROM $3 AND stable_key = $4 \
+                   AND team_id IS NULL \
                  FOR UPDATE"
             )))
             .bind(input.project_id)

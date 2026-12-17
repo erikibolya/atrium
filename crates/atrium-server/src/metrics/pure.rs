@@ -708,6 +708,7 @@ mod tests {
                 from: Some(Timestamp::parse("2026-12-15T10:00:00.000Z").expect("ts")),
                 to: Some(Timestamp::parse("2026-12-15T12:00:00.000Z").expect("ts")),
                 bucket: Some(MetricsBucket::Hour),
+                team_id: None,
             },
         )
         .expect("window");

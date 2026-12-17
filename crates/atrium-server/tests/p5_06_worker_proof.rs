@@ -67,6 +67,7 @@ async fn create_bound_worker_token(
                 .collect(),
             expires_at: None,
             project_ids: project_ids.to_vec(),
+            team_ids: Vec::new(),
             created_by,
             created_at: time::OffsetDateTime::now_utc(),
         })

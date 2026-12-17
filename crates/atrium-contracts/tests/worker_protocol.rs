@@ -47,6 +47,7 @@ fn sample_capabilities() -> WorkerCapabilities {
         },
         git: None,
         shell: None,
+        labels: Vec::new(),
     }
 }
 

@@ -681,6 +681,8 @@ fn task_view(task: &TaskRecord) -> Result<TaskView, McpError> {
         id: TaskId::from_uuid(task.id),
         project_id: ProjectId::from_uuid(task.project_id),
         parent_id: task.parent_id.map(TaskId::from_uuid),
+        team_id: task.team_id.map(atrium_contracts::ids::TeamId::from_uuid),
+        required_capabilities: task.required_capabilities.clone(),
         depends_on_task_ids: task
             .depends_on_task_ids
             .iter()
@@ -1612,6 +1614,7 @@ async fn knowledge_list(
             statuses: vec![DocumentStatus::Active],
             scope: input.scope.map(Into::into),
             role_key: input.role_key.clone(),
+            team_id: None,
             stable_key: input.stable_key.clone(),
             limit,
             cursor,
@@ -1802,6 +1805,8 @@ async fn task_create(
         &CreateTaskInput {
             project_id,
             parent_id: input.parent_id.map(TaskId::as_uuid),
+            team_id: None,
+            required_capabilities: Vec::new(),
             title: input.title.clone(),
             description: input.description.clone(),
             kind: input
@@ -2543,6 +2548,7 @@ async fn metrics_get(
         from,
         to: Some(to),
         bucket,
+        team_id: None,
     };
     let service = crate::metrics::MetricsService::new(state.pool().clone());
     let value = service
@@ -2617,6 +2623,7 @@ async fn knowledge_search(
                 statuses: vec![DocumentStatus::Active],
                 scope: input.scope.map(Into::into),
                 role_key: input.role_key.clone(),
+                team_id: None,
                 stable_key: None,
                 limit: input.limit.unwrap_or(DEFAULT_LIMIT),
                 cursor: None,

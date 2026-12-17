@@ -8,9 +8,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::artifacts::ArtifactView;
+use crate::capabilities::normalize_requirement_tags;
 use crate::common::CursorPage;
 use crate::domain::{TaskKind, TaskStatus};
-use crate::ids::{AccountId, ProjectId, TaskId};
+use crate::ids::{AccountId, ProjectId, TaskId, TeamId};
 use crate::time::Timestamp;
 use crate::validation::{
     Validate, ValidationIssue, push_bounds, push_bounds_i64, push_optional_text, push_required_text,
@@ -135,6 +136,12 @@ pub struct TaskView {
     /// Parent goal task when this task is a child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<TaskId>,
+    /// Owning team scope used for worker/token isolation and planner fair-share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
+    /// Worker capability tags required to run this task (in addition to its role requirements).
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
     /// Task ids that must be `done` before this task may be claimed.
     #[serde(default)]
     pub depends_on_task_ids: Vec<TaskId>,
@@ -236,6 +243,12 @@ pub struct CreateTaskRequest {
     /// Parent goal task id in the same project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<TaskId>,
+    /// Optional team scope in the same project; defaults to the project default team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
+    /// Optional worker capability tags required for this task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_capabilities: Vec<String>,
     /// Acceptance criteria text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance_criteria: Option<String>,
@@ -287,6 +300,7 @@ impl Validate for CreateTaskRequest {
             "/depends_on_task_ids",
             &self.depends_on_task_ids,
         );
+        issues.extend(validate_required_capabilities(&self.required_capabilities));
         issues
     }
 }
@@ -344,6 +358,12 @@ pub struct UpdateTaskRequest {
         deserialize_with = "crate::common::deserialize_double_option"
     )]
     pub depends_on_task_ids: Option<Option<Vec<TaskId>>>,
+    /// New team scope in the same project; omitted leaves it unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
+    /// Replacement capability requirements; omitted leaves them unchanged, an empty array clears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_capabilities: Option<Vec<String>>,
     /// Expected current revision (alternative to `If-Match`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<u64>,
@@ -394,6 +414,9 @@ impl Validate for UpdateTaskRequest {
         if let Some(Some(dependencies)) = &self.depends_on_task_ids {
             push_dependency_issues(&mut issues, "/depends_on_task_ids", dependencies);
         }
+        if let Some(required) = &self.required_capabilities {
+            issues.extend(validate_required_capabilities(required));
+        }
         let has_mutation = self.title.is_some()
             || self.description.is_some()
             || self.priority.is_some()
@@ -401,7 +424,9 @@ impl Validate for UpdateTaskRequest {
             || self.acceptance_criteria.is_some()
             || self.retry_guidance.is_some()
             || self.role_key.is_some()
-            || self.depends_on_task_ids.is_some();
+            || self.depends_on_task_ids.is_some()
+            || self.team_id.is_some()
+            || self.required_capabilities.is_some();
         if !has_mutation {
             issues.push(ValidationIssue::body(
                 "",
@@ -411,6 +436,11 @@ impl Validate for UpdateTaskRequest {
         }
         issues
     }
+}
+
+fn validate_required_capabilities(required: &[String]) -> Vec<ValidationIssue> {
+    let (issues, _) = normalize_requirement_tags(Vec::new(), "/required_capabilities", required);
+    issues
 }
 
 fn push_dependency_issues(issues: &mut Vec<ValidationIssue>, base: &str, dependencies: &[TaskId]) {
@@ -452,6 +482,9 @@ pub struct TaskListQuery {
     /// Parent goal filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<TaskId>,
+    /// Team scope filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
     /// Priority filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,

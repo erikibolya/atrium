@@ -29,6 +29,7 @@ pub mod board;
 pub mod brief;
 pub mod brief_links;
 pub mod budgets;
+pub mod capabilities;
 pub mod capture;
 pub mod common;
 pub mod design;
@@ -106,7 +107,7 @@ pub use ids::{
     AutonomyProposalId, AutonomySessionId, CaptureId, CommandId, DesignDecisionId, DesignStudyId,
     DesignVariantId, EventId, InviteId, KnowledgeDocumentId, LeaseId, PasswordResetId, PatId,
     ProjectId, RenderRequestId, RequestId, ReviewDecisionId, RoleId, RoundId, RunId, SessionId,
-    Sha256Hash, TaskId, WireIdError, WorkerId,
+    Sha256Hash, TaskId, TeamId, WireIdError, WorkerId,
 };
 pub use lifecycle::{
     DeleteCleanupInventory, DeleteCleanupJobStatus, DeleteCleanupJobView,

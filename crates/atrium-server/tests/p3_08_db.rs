@@ -37,6 +37,7 @@ fn ts(value: &str) -> Timestamp {
 
 fn query(from: &str, to: &str, bucket: MetricsBucket) -> MetricsQuery {
     MetricsQuery {
+        team_id: None,
         from: Some(ts(from)),
         to: Some(ts(to)),
         bucket: Some(bucket),

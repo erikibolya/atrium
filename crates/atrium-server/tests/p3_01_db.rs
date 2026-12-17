@@ -1501,12 +1501,15 @@ async fn archived_projects_excluded_and_pure_planner_matches_db_plan_order() {
         rotation_offset: 0,
         deploy_draining: false,
         projects: vec![PlannerProject {
+            team_boosts: BTreeMap::new(),
+            team_in_flight: BTreeMap::new(),
             project_id: active_project,
             loop_state: ProjectLoopState::Active,
             base_capacity: 1,
             boosts: Vec::new(),
         }],
         tasks: vec![PlannerTask {
+            team_id: None,
             task_id: active_task,
             project_id: active_project,
             priority: 5,

@@ -82,6 +82,8 @@ async fn create_service_task(
 ) -> atrium_server::queue::TaskRecord {
     service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: title.to_owned(),
@@ -518,6 +520,8 @@ async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_
     let dependent = service
         .create_task_with_dependencies(
             &CreateTaskInput {
+                required_capabilities: Vec::new(),
+                team_id: None,
                 project_id: project,
                 parent_id: None,
                 title: "Dependent".to_owned(),
@@ -649,6 +653,8 @@ async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_
     let blocked_dependent = service
         .create_task_with_dependencies(
             &CreateTaskInput {
+                required_capabilities: Vec::new(),
+                team_id: None,
                 project_id: project,
                 parent_id: None,
                 title: "Blocked by cancelled".to_owned(),
@@ -681,6 +687,8 @@ async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_
     let waiting = service
         .create_task_with_dependencies(
             &CreateTaskInput {
+                required_capabilities: Vec::new(),
+                team_id: None,
                 project_id: project,
                 parent_id: None,
                 title: "Waiting on deleted".to_owned(),

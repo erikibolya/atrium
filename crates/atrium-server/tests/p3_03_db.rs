@@ -663,6 +663,8 @@ async fn split_shaped_tree_projects_through_queue_service() {
     let now = OffsetDateTime::now_utc();
     let parent = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: "Split goal".to_owned(),
@@ -679,6 +681,8 @@ async fn split_shaped_tree_projects_through_queue_service() {
         .expect("create parent goal");
     let first = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: Some(parent.id),
             title: "Split child one".to_owned(),
@@ -695,6 +699,8 @@ async fn split_shaped_tree_projects_through_queue_service() {
         .expect("create child one");
     let second = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: Some(parent.id),
             title: "Split child two".to_owned(),

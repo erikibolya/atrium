@@ -14,7 +14,8 @@ use sqlx::postgres::PgRow;
 use sqlx::types::Json;
 
 pub(crate) const TASK_COLUMNS: &str = concat!(
-    "id, project_id, parent_id, title, description, kind, status, priority, role_key, ",
+    "id, project_id, parent_id, team_id, required_capabilities, title, description, kind, ",
+    "status, priority, role_key, ",
     "acceptance_criteria, retry_guidance, attempts_used, max_attempts, infra_attempts, ",
     "max_infra_attempts, last_feedback_signature, same_signature_streak, ",
     "needs_attention_reason, branch_name, autonomy_session_id, autonomy_proposal_id, ",
@@ -102,6 +103,8 @@ pub(crate) fn map_task_row(row: &PgRow) -> Result<TaskRecord, QueueError> {
         id: row.try_get("id")?,
         project_id: row.try_get("project_id")?,
         parent_id: row.try_get("parent_id")?,
+        team_id: row.try_get("team_id")?,
+        required_capabilities: row.try_get("required_capabilities")?,
         depends_on_task_ids: Vec::new(),
         title: row.try_get("title")?,
         description: row.try_get("description")?,

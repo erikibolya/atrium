@@ -406,6 +406,13 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
         .execute(pool)
         .await
         .expect("apply guideline backfill");
+    // The current service reads/writes the additive team scope added by 0033.
+    sqlx::raw_sql(include_str!(
+        "../migrations/0033_team_runtime_capabilities.sql"
+    ))
+    .execute(pool)
+    .await
+    .expect("apply current team scope migration");
 
     let empty_rows = guideline_rows(pool, empty_project).await;
     assert_eq!(empty_rows.len(), 5);
@@ -434,6 +441,7 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
     // verify every seeded document, history, event and audit id is a canonical UUIDv7.
     let service = KnowledgeService::new(pool.clone());
     let list_filter = ListKnowledgeFilter {
+        team_id: None,
         project_id: empty_project,
         account_id: account,
         manager_view: true,

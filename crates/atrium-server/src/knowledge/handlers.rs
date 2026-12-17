@@ -36,7 +36,7 @@ use crate::api::http::timestamp_from_datetime;
 use crate::api::http::{
     CursorPosition, body_validation_failed, database_error, datetime_from_micros, datetime_micros,
     decode_cursor, encode_cursor, invalid_query_value, parse_if_match, parse_path_uuid,
-    parse_query_pairs, parse_query_u32, query_validation_failed, read_json_body,
+    parse_query_pairs, parse_query_u32, parse_query_uuid, query_validation_failed, read_json_body,
     read_json_body_or_default, reject_unknown_query, revision_conflict_error, single_query_value,
     validation_failed_error,
 };
@@ -356,6 +356,7 @@ fn knowledge_list_scope(
     statuses: &[DocumentStatus],
     scope: Option<WireScope>,
     role_key: Option<&str>,
+    team_id: Option<Uuid>,
     stable_key: Option<&str>,
 ) -> String {
     let statuses: BTreeSet<&str> = statuses.iter().map(|status| status.as_str()).collect();
@@ -365,9 +366,10 @@ fn knowledge_list_scope(
         Some(WireScope::Role) => "role",
         None => "",
     };
+    let team = team_id.map_or_else(String::new, |id| id.to_string());
     format!(
         "knowledge:v1:project={project_id}:status={statuses}:scope={scope}:\
-         role={}:stable={}",
+         role={}:team={team}:stable={}",
         role_key.unwrap_or(""),
         stable_key.unwrap_or("")
     )
@@ -423,6 +425,7 @@ async fn list_knowledge_inner(
             "status",
             "scope",
             "role_key",
+            "team_id",
             "stable_key",
             "q",
             "query",
@@ -453,6 +456,12 @@ async fn list_knowledge_inner(
             "Role key must be programmer, reviewer, orchestrator or qa.",
         ));
     }
+    let team_id = parse_query_uuid(&params, "team_id")?;
+    if let Some(team_id) = team_id
+        && !actor.allows_team(Some(team_id))
+    {
+        return Err(ApiError::not_found());
+    }
     let stable_key = single_query_value(&params, "stable_key")?.map(str::to_owned);
     if let Some(stable_key) = stable_key.as_deref()
         && !is_valid_stable_key(stable_key)
@@ -469,6 +478,7 @@ async fn list_knowledge_inner(
             &statuses,
             scope,
             role_key.as_deref(),
+            team_id,
             stable_key.as_deref(),
         ),
         extra.query.as_deref().unwrap_or(""),
@@ -501,6 +511,7 @@ async fn list_knowledge_inner(
                 statuses,
                 scope: scope.map(Into::into),
                 role_key,
+                team_id,
                 stable_key,
                 limit,
                 cursor,
@@ -560,7 +571,7 @@ async fn propose_knowledge(
     let draft = body.to_core_draft();
     let service = KnowledgeService::new(state.pool().clone());
     let outcome = service
-        .propose(
+        .propose_with_team(
             &ProposalContext {
                 project_id,
                 account_id: actor.account_id,
@@ -573,6 +584,7 @@ async fn propose_knowledge(
                 request_meta: request_meta(&context),
             },
             &draft,
+            body.team_id.map(|id| id.as_uuid()),
         )
         .await
         .map_err(map_service_error)?;
@@ -767,7 +779,7 @@ async fn get_active_slice(
     )
     .await?;
     let params = parse_query_pairs(request.uri());
-    reject_unknown_query(&params, &["role_key"])?;
+    reject_unknown_query(&params, &["role_key", "team_id"])?;
     let role_key = single_query_value(&params, "role_key")?.map(str::to_owned);
     if let Some(role_key) = role_key.as_deref()
         && !is_canonical_role_key(role_key)
@@ -777,9 +789,15 @@ async fn get_active_slice(
             "Role key must be programmer, reviewer, orchestrator or qa.",
         ));
     }
+    let team_id = parse_query_uuid(&params, "team_id")?;
+    if let Some(team_id) = team_id
+        && !actor.allows_team(Some(team_id))
+    {
+        return Err(ApiError::not_found());
+    }
     let provider = ActiveKnowledgeProvider::new(state.pool().clone());
     let slice = provider
-        .load_slice_view(project_id, role_key.as_deref())
+        .load_slice_view_for_team(project_id, role_key.as_deref(), team_id)
         .await
         .map_err(map_service_error)?;
     json_ok_with_etag(&slice, None)

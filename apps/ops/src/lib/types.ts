@@ -265,6 +265,7 @@ export interface OpsWorkerDetailView extends WorkerHealthView {
   };
   toolchains?: Array<{ name: string; version: string; path_class?: string }>;
   capacity_labels?: string[];
+  capability_tags?: string[];
   project_allowlist: OpsProjectAllowlistView[];
   build_status?: {
     worker_id: string;

@@ -145,6 +145,8 @@ pub struct ListKnowledgeFilter {
     pub scope: Option<CoreScope>,
     /// Optional role key filter.
     pub role_key: Option<String>,
+    /// Optional team scope filter.
+    pub team_id: Option<Uuid>,
     /// Optional exact stable key filter.
     pub stable_key: Option<String>,
     /// Page size (1..=200).
@@ -218,10 +220,39 @@ impl KnowledgeService {
         context: &ProposalContext,
         draft: &KnowledgeDocumentDraft,
     ) -> Result<WriteOutcome<KnowledgeDocumentView>, KnowledgeServiceError> {
+        self.propose_with_team(context, draft, None).await
+    }
+
+    /// Proposes a document optionally scoped to one project team.
+    ///
+    /// # Errors
+    ///
+    /// Same validation/conflict/database errors as [`Self::propose`].
+    pub async fn propose_with_team(
+        &self,
+        context: &ProposalContext,
+        draft: &KnowledgeDocumentDraft,
+        team_id: Option<Uuid>,
+    ) -> Result<WriteOutcome<KnowledgeDocumentView>, KnowledgeServiceError> {
         let validated = validate_proposal_draft(draft, &KnowledgeCaps::default())
             .map_err(KnowledgeServiceError::Validation)?;
         let mut tx = self.pool.begin().await?;
         lock_project_for_write(&mut tx, context.project_id).await?;
+        if let Some(team_id) = team_id {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM teams WHERE id = $1 AND project_id = $2 \
+                 AND archived_at IS NULL)",
+            )
+            .bind(team_id)
+            .bind(context.project_id)
+            .fetch_one(tx.as_mut())
+            .await?;
+            if !exists {
+                return Err(KnowledgeServiceError::Conflict(
+                    "Team does not exist or is archived in this project.",
+                ));
+            }
+        }
 
         if let Some(idempotency) = context.idempotency.as_ref()
             && let Some(replayed) =
@@ -239,12 +270,12 @@ impl KnowledgeService {
             .map_err(|_| KnowledgeServiceError::Internal("content byte count"))?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO knowledge_documents ( \
-                id, project_id, stable_key, scope, role_key, status, origin, title, summary, body, \
-                citations, content_bytes, content_hash, caps, version, created_by, revision, \
-                created_at, updated_at \
+                id, project_id, stable_key, scope, role_key, team_id, status, origin, title, \
+                summary, body, citations, content_bytes, content_hash, caps, version, created_by, \
+                revision, created_at, updated_at \
              ) VALUES ( \
-                $1, $2, $3, $4, $5, 'proposed', 'proposal', $6, $7, $8, $9, $10, $11, $12, 1, \
-                $13, 1, $14, $14 \
+                $1, $2, $3, $4, $5, $6, 'proposed', 'proposal', $7, $8, $9, $10, $11, $12, $13, \
+                1, $14, 1, $15, $15 \
              ) RETURNING {DOCUMENT_COLUMNS}"
         )))
         .bind(document_id)
@@ -252,6 +283,7 @@ impl KnowledgeService {
         .bind(validated.stable_key.as_deref())
         .bind(validated.scope.as_str())
         .bind(validated.role_key.as_deref())
+        .bind(team_id)
         .bind(&validated.title)
         .bind(validated.summary.as_deref())
         .bind(&validated.body)
@@ -394,6 +426,7 @@ impl KnowledgeService {
                 context.project_id,
                 document.scope,
                 document.role_key.as_deref(),
+                document.team_id,
                 stable_key,
                 Some(document.id),
             )
@@ -827,6 +860,9 @@ impl KnowledgeService {
         if let Some(role_key) = filter.role_key.as_deref() {
             builder.push(" AND role_key = ").push_bind(role_key);
         }
+        if let Some(team_id) = filter.team_id {
+            builder.push(" AND team_id = ").push_bind(team_id);
+        }
         if let Some(stable_key) = filter.stable_key.as_deref() {
             builder.push(" AND stable_key = ").push_bind(stable_key);
         }
@@ -908,13 +944,14 @@ impl KnowledgeService {
                 let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT {DOCUMENT_COLUMNS} FROM knowledge_documents \
                  WHERE project_id = $1 AND stable_key = $2 AND scope = $3 \
-                   AND role_key IS NOT DISTINCT FROM $4 \
+                   AND role_key IS NOT DISTINCT FROM $4 AND team_id IS NOT DISTINCT FROM $5 \
                  ORDER BY created_at ASC, id ASC"
                 )))
                 .bind(project_id)
                 .bind(stable_key)
                 .bind(document.scope.as_str())
                 .bind(document.role_key.as_deref())
+                .bind(document.team_id)
                 .fetch_all(&self.pool)
                 .await?;
                 let mut visible = Vec::with_capacity(rows.len());
@@ -975,14 +1012,17 @@ pub fn can_view_document(
 pub(crate) async fn load_active_snapshots(
     pool: &PgPool,
     project_id: Uuid,
+    team_id: Option<Uuid>,
 ) -> Result<Vec<KnowledgeDocumentSnapshot>, KnowledgeServiceError> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {DOCUMENT_COLUMNS} FROM knowledge_documents \
          WHERE project_id = $1 AND status = 'active' \
            AND archived_at IS NULL AND disabled_at IS NULL \
+           AND (team_id IS NULL OR ($2::uuid IS NOT NULL AND team_id = $2)) \
          ORDER BY created_at ASC, id ASC"
     )))
     .bind(project_id)
+    .bind(team_id)
     .fetch_all(pool)
     .await?;
     let mut snapshots = Vec::with_capacity(rows.len());
@@ -1044,19 +1084,22 @@ async fn find_active_for_update(
     project_id: Uuid,
     scope: CoreScope,
     role_key: Option<&str>,
+    team_id: Option<Uuid>,
     stable_key: &str,
     exclude_id: Option<Uuid>,
 ) -> Result<Option<KnowledgeDocumentRecord>, KnowledgeServiceError> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {DOCUMENT_COLUMNS} FROM knowledge_documents \
          WHERE project_id = $1 AND status = 'active' AND scope = $2 \
-           AND role_key IS NOT DISTINCT FROM $3 AND stable_key = $4 \
-           AND ($5::uuid IS NULL OR id <> $5) \
+           AND role_key IS NOT DISTINCT FROM $3 AND team_id IS NOT DISTINCT FROM $4 \
+           AND stable_key = $5 \
+           AND ($6::uuid IS NULL OR id <> $6) \
          FOR UPDATE"
     )))
     .bind(project_id)
     .bind(scope.as_str())
     .bind(role_key)
+    .bind(team_id)
     .bind(stable_key)
     .bind(exclude_id)
     .fetch_optional(tx.as_mut())

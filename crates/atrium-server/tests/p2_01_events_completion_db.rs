@@ -80,6 +80,8 @@ async fn create_ready_task(
 ) -> (Uuid, Uuid) {
     let task = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: title.to_owned(),

@@ -47,9 +47,10 @@ use crate::worker_api::{DEFAULT_CLAIM_WAIT_MAX_MS, DEFAULT_HEARTBEAT_INTERVAL_MS
 
 const WORKER_SELECT_COLUMNS: &str = concat!(
     "id, worker_key, name, version, build_commit, opencode_version, platform, arch, ",
-    "protocol_version, capabilities, toolchains, capacity_slots, capacity_override, ",
-    "build_capacity_slots, build_capacity_override, recommended_capacity_slots, status, ",
-    "last_heartbeat_at, registered_at, updated_at, revoked_at, stale_build"
+    "protocol_version, capabilities, toolchains, capability_tags, capacity_slots, ",
+    "capacity_override, build_capacity_slots, build_capacity_override, ",
+    "recommended_capacity_slots, status, last_heartbeat_at, registered_at, updated_at, ",
+    "revoked_at, stale_build"
 );
 
 #[derive(Debug, Clone)]
@@ -276,12 +277,71 @@ fn optional_capacity_i32(value: Option<u32>) -> ApiResult<Option<i32>> {
         .transpose()
 }
 
+fn derive_register_capability_tags(body: &RegisterRequest) -> Vec<String> {
+    let mut explicit = body.capacity.labels.clone();
+    explicit.extend(body.capabilities.labels.iter().cloned());
+    let toolchains: Vec<String> = body
+        .capabilities
+        .toolchains
+        .iter()
+        .map(|toolchain| toolchain.name.clone())
+        .collect();
+    let renderers: Vec<String> = body
+        .capabilities
+        .renderers
+        .iter()
+        .map(|renderer| {
+            serde_json::to_value(renderer.name)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned())
+        })
+        .collect();
+    atrium_contracts::capabilities::derive_worker_capability_tags(
+        &explicit,
+        &toolchains,
+        &renderers,
+        Some(&body.os),
+        Some(&body.arch),
+    )
+}
+
+fn derive_capability_tags_for_refresh(
+    capabilities: &atrium_contracts::worker::WorkerCapabilities,
+    platform: &str,
+    arch: Option<&str>,
+) -> Vec<String> {
+    let toolchains: Vec<String> = capabilities
+        .toolchains
+        .iter()
+        .map(|toolchain| toolchain.name.clone())
+        .collect();
+    let renderers: Vec<String> = capabilities
+        .renderers
+        .iter()
+        .map(|renderer| {
+            serde_json::to_value(renderer.name)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned())
+        })
+        .collect();
+    atrium_contracts::capabilities::derive_worker_capability_tags(
+        &capabilities.labels,
+        &toolchains,
+        &renderers,
+        Some(platform),
+        arch,
+    )
+}
+
 async fn write_worker_registration(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     worker_id: Uuid,
     body: &RegisterRequest,
     capabilities: &Value,
     toolchains: &Value,
+    capability_tags: &[String],
     stale_build: bool,
     now: OffsetDateTime,
 ) -> ApiResult<WorkerRow> {
@@ -292,7 +352,7 @@ async fn write_worker_registration(
     let sql = format!(
         "UPDATE workers SET name = $2, version = $3, build_commit = $4, opencode_version = $5, \
          platform = $6, arch = $7, protocol_version = $8, capabilities = $9, toolchains = $10, \
-         capacity_slots = $11, recommended_capacity_slots = COALESCE($12, recommended_capacity_slots, $11), \
+         capability_tags = $16, capacity_slots = $11, recommended_capacity_slots = COALESCE($12, recommended_capacity_slots, $11), \
          build_capacity_slots = COALESCE($13, build_capacity_slots), status = 'idle', \
          last_heartbeat_at = $14, stale_build = $15, \
          updated_at = $14 WHERE id = $1 RETURNING {WORKER_SELECT_COLUMNS}"
@@ -313,6 +373,7 @@ async fn write_worker_registration(
         .bind(build_capacity_slots)
         .bind(now)
         .bind(stale_build)
+        .bind(capability_tags)
         .fetch_one(tx.as_mut())
         .await
         .map_err(|error| internal_error("worker registration update failed", &error))?;
@@ -340,6 +401,7 @@ pub(crate) async fn register(
     let toolchains_value = serde_json::to_value(&body.capabilities.toolchains)
         .map_err(|error| internal_error("worker toolchain encoding failed", &error))?;
     let toolchains = sanitize_json_value(&toolchains_value, MAX_PAYLOAD_BYTES)?;
+    let capability_tags = derive_register_capability_tags(&body);
     let expected_commit = state.config().expected_commit().map(str::to_owned);
     let stale_build = build_is_stale(&body.build_commit, expected_commit.as_deref());
 
@@ -391,6 +453,7 @@ pub(crate) async fn register(
             &body,
             &capabilities,
             &toolchains,
+            &capability_tags,
             stale_build,
             now,
         )
@@ -447,6 +510,7 @@ pub(crate) async fn register(
                 &body,
                 &capabilities,
                 &toolchains,
+                &capability_tags,
                 stale_build,
                 now,
             )
@@ -470,9 +534,9 @@ pub(crate) async fn register(
             let insert_sql = format!(
                 "INSERT INTO workers (id, worker_key, name, version, build_commit, \
                  opencode_version, platform, arch, protocol_version, capabilities, toolchains, \
-                 capacity_slots, recommended_capacity_slots, build_capacity_slots, status, \
-                 last_heartbeat_at, registered_at, updated_at, stale_build) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'idle', $15, $15, $15, $16) \
+                 capability_tags, capacity_slots, recommended_capacity_slots, build_capacity_slots, \
+                 status, last_heartbeat_at, registered_at, updated_at, stale_build) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'idle', $16, $16, $16, $17) \
                  RETURNING {WORKER_SELECT_COLUMNS}"
             );
             let insert_result = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
@@ -487,6 +551,7 @@ pub(crate) async fn register(
                 .bind(i32::try_from(WORKER_PROTOCOL_VERSION).unwrap_or(1))
                 .bind(Json(capabilities.clone()))
                 .bind(Json(toolchains.clone()))
+                .bind(&capability_tags)
                 .bind(capacity_slots)
                 .bind(recommended_capacity_slots)
                 .bind(build_capacity_slots)
@@ -719,6 +784,11 @@ pub(crate) async fn heartbeat(
                 sanitized,
                 sanitize_json_value(&toolchains_value, MAX_PAYLOAD_BYTES)?,
                 capabilities.opencode.version.trim().to_owned(),
+                derive_capability_tags_for_refresh(
+                    capabilities,
+                    &worker.platform,
+                    worker.arch.as_deref(),
+                ),
             ))
         }
         None => None,
@@ -733,6 +803,7 @@ pub(crate) async fn heartbeat(
          capabilities = COALESCE($5, capabilities), \
          toolchains = COALESCE($6, toolchains), \
          opencode_version = COALESCE($7, opencode_version), \
+         capability_tags = COALESCE($13, capability_tags), \
          capacity_slots = $10, \
          recommended_capacity_slots = COALESCE($11, recommended_capacity_slots, $10), \
          build_capacity_slots = COALESCE($12, build_capacity_slots), \
@@ -742,13 +813,16 @@ pub(crate) async fn heartbeat(
     );
     let capabilities_arg = refreshed_capabilities
         .as_ref()
-        .map(|(c, _, _)| Json(c.clone()));
+        .map(|(c, _, _, _)| Json(c.clone()));
     let toolchains_arg = refreshed_capabilities
         .as_ref()
-        .map(|(_, t, _)| Json(t.clone()));
+        .map(|(_, t, _, _)| Json(t.clone()));
     let opencode_arg = refreshed_capabilities
         .as_ref()
-        .map(|(_, _, version)| version.clone());
+        .map(|(_, _, version, _)| version.clone());
+    let capability_tags_arg = refreshed_capabilities
+        .as_ref()
+        .map(|(_, _, _, tags)| tags.clone());
     let row = sqlx::query(sqlx::AssertSqlSafe(update_sql))
         .bind(worker_id)
         .bind(new_status.as_str())
@@ -762,6 +836,7 @@ pub(crate) async fn heartbeat(
         .bind(capacity_slots)
         .bind(recommended_capacity_slots)
         .bind(build_capacity_slots)
+        .bind(capability_tags_arg)
         .fetch_optional(tx.as_mut())
         .await
         .map_err(|error| internal_error("worker heartbeat update failed", &error))?
@@ -972,14 +1047,28 @@ pub(crate) async fn claim(
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let service = QueueService::new(state.pool().clone());
+    let allowed_team_ids: Option<Vec<Uuid>> = if principal.team_ids.is_empty() {
+        None
+    } else {
+        Some(
+            principal
+                .team_ids
+                .iter()
+                .map(|team_id| team_id.as_uuid())
+                .collect(),
+        )
+    };
     let claimed = match service
-        .claim_next(&crate::queue::ClaimContext {
-            worker_id,
-            allowed_project_ids,
-            supported_kinds,
-            available_slots: body.available_slots,
-            now,
-        })
+        .claim_next_with_team_allowlist(
+            &crate::queue::ClaimContext {
+                worker_id,
+                allowed_project_ids,
+                supported_kinds,
+                available_slots: body.available_slots,
+                now,
+            },
+            allowed_team_ids.as_deref(),
+        )
         .await
     {
         Ok(Some(claimed)) => claimed,

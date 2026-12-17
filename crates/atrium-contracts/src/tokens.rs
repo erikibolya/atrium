@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::validate_scopes;
 use crate::common::CursorPage;
-use crate::ids::{AccountId, AgentTokenId, PatId, ProjectId, WorkerId};
+use crate::ids::{AccountId, AgentTokenId, PatId, ProjectId, TeamId, WorkerId};
 use crate::scopes::Scope;
 use crate::time::Timestamp;
 use crate::validation::{Validate, ValidationIssue, push_required_text};
@@ -33,6 +33,9 @@ pub struct PersonalAccessTokenView {
     pub scopes: Vec<Scope>,
     /// Project allowlist; empty means the token can access no projects.
     pub project_ids: Vec<ProjectId>,
+    /// Optional team allowlist; empty means all teams in the allowed projects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_ids: Vec<TeamId>,
     /// True when the token rejects every mutating request.
     pub read_only: bool,
     /// Optional expiry.
@@ -60,6 +63,9 @@ pub struct CreateTokenRequest {
     pub scopes: Vec<Scope>,
     /// Non-empty project allowlist.
     pub project_ids: Vec<ProjectId>,
+    /// Optional team allowlist narrowing access inside the allowed projects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_ids: Vec<TeamId>,
     /// When true, all mutating requests are rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
@@ -149,6 +155,9 @@ pub struct AgentTokenView {
     pub scopes: Vec<Scope>,
     /// Project allowlist; non-empty.
     pub project_ids: Vec<ProjectId>,
+    /// Optional team allowlist; empty means all teams in the allowed projects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_ids: Vec<TeamId>,
     /// Bound worker id when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<WorkerId>,
@@ -179,6 +188,9 @@ pub struct CreateAgentTokenRequest {
     pub scopes: Vec<Scope>,
     /// Non-empty project allowlist.
     pub project_ids: Vec<ProjectId>,
+    /// Optional team allowlist narrowing worker claims inside the allowed projects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_ids: Vec<TeamId>,
     /// Optional bound worker id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<WorkerId>,

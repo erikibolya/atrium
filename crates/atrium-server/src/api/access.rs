@@ -30,6 +30,19 @@ pub(crate) struct Actor<'a> {
 }
 
 impl Actor<'_> {
+    /// Returns true when the credential's optional team allowlist permits this team scope.
+    pub(crate) fn allows_team(&self, team_id: Option<Uuid>) -> bool {
+        if self.principal.team_ids.is_empty() {
+            return true;
+        }
+        team_id.is_some_and(|team_id| {
+            self.principal
+                .team_ids
+                .iter()
+                .any(|allowed| allowed.as_uuid() == team_id)
+        })
+    }
+
     /// Builds the audit actor including the authenticating PAT id when present.
     pub(crate) fn audit_actor(&self) -> AuditActor {
         let mut actor = AuditActor::user(self.account_id);
@@ -306,6 +319,9 @@ pub(crate) async fn load_task_authorized(
         .ok_or_else(ApiError::not_found)?;
     let status =
         authorize_project(state, actor, task.project_id, capability, required_scopes).await?;
+    if !actor.allows_team(task.team_id) {
+        return Err(ApiError::not_found());
+    }
     Ok((task, status))
 }
 
@@ -337,6 +353,9 @@ pub(crate) async fn load_run_authorized(
         .map_err(map_queue_error)?
         .ok_or_else(ApiError::not_found)?;
     authorize_project(state, actor, task.project_id, capability, required_scopes).await?;
+    if !actor.allows_team(task.team_id) {
+        return Err(ApiError::not_found());
+    }
     Ok(RunAccess { run, task })
 }
 

@@ -134,6 +134,7 @@ pub async fn create_pat_ext(
         read_only,
         expires_at,
         project_ids: project_ids.to_vec(),
+        team_ids: Vec::new(),
         created_at: OffsetDateTime::now_utc(),
     };
     TokenRepository::new(pool.clone())
@@ -153,6 +154,7 @@ pub async fn create_agent_token(pool: &PgPool, created_by: Uuid, project: Uuid) 
         scopes: vec![Scope::parse("worker:claim").expect("scope")],
         expires_at: None,
         project_ids: vec![project],
+        team_ids: Vec::new(),
         created_by,
         created_at: OffsetDateTime::now_utc(),
     };

@@ -104,6 +104,8 @@ async fn create_task(
 ) -> atrium_server::queue::TaskRecord {
     service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: title.to_owned(),
@@ -590,6 +592,8 @@ async fn enqueue_run_task_explicit_key_validation_and_active_guard() {
     assert!(matches!(
         service
             .create_task(&CreateTaskInput {
+                required_capabilities: Vec::new(),
+                team_id: None,
                 project_id: project,
                 parent_id: None,
                 title: "  ".to_owned(),
@@ -609,6 +613,8 @@ async fn enqueue_run_task_explicit_key_validation_and_active_guard() {
     assert!(matches!(
         service
             .create_task(&CreateTaskInput {
+                required_capabilities: Vec::new(),
+                team_id: None,
                 project_id: project,
                 parent_id: None,
                 title: "Bad priority".to_owned(),

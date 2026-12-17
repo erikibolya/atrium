@@ -1138,6 +1138,8 @@ pub fn task_view_from_record(task: &TaskRecord) -> ApiResult<TaskView> {
         id: TaskId::from_uuid(task.id),
         project_id: ProjectId::from_uuid(task.project_id),
         parent_id: task.parent_id.map(TaskId::from_uuid),
+        team_id: task.team_id.map(atrium_contracts::ids::TeamId::from_uuid),
+        required_capabilities: task.required_capabilities.clone(),
         depends_on_task_ids: task
             .depends_on_task_ids
             .iter()
@@ -1295,6 +1297,8 @@ pub(crate) async fn create_task_from_capture(
     let task_input = CreateTaskInput {
         project_id: capture_row.project_id,
         parent_id: None,
+        team_id: None,
+        required_capabilities: Vec::new(),
         title,
         description: Some(description),
         kind,

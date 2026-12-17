@@ -101,6 +101,8 @@ pub struct Principal {
     pub scopes: Vec<Scope>,
     /// Token project allowlist (empty for sessions).
     pub project_ids: Vec<ProjectId>,
+    /// Token team allowlist (empty means all teams in allowed projects).
+    pub team_ids: Vec<atrium_contracts::ids::TeamId>,
     /// True when the credential is read-only.
     pub read_only: bool,
     /// PAT metadata id when authenticated with a PAT.
@@ -123,6 +125,7 @@ impl Principal {
             account: Some(account.identity()),
             scopes: Vec::new(),
             project_ids: Vec::new(),
+            team_ids: Vec::new(),
             read_only: false,
             token_id: None,
             agent_token_id: None,
@@ -149,12 +152,20 @@ impl Principal {
             account,
             scopes,
             project_ids,
+            team_ids: Vec::new(),
             read_only,
             token_id,
             agent_token_id,
             worker_id,
             session: None,
         }
+    }
+
+    /// Applies an optional token team allowlist.
+    #[must_use]
+    pub fn with_team_ids(mut self, team_ids: Vec<atrium_contracts::ids::TeamId>) -> Self {
+        self.team_ids = team_ids;
+        self
     }
 
     /// Returns the owning account identity when present.

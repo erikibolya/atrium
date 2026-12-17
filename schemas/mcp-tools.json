@@ -4110,6 +4110,11 @@
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": "string"
           },
+          "TeamId": {
+            "description": "Canonical hyphenated UUID string identifier (team id).",
+            "format": "uuid",
+            "type": "string"
+          },
           "Timestamp": {
             "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
             "examples": [
@@ -4286,6 +4291,17 @@
               }
             ],
             "description": "Previous active version superseded by this version."
+          },
+          "team_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TeamId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Team scope when restricted to one team (omitted = project-wide)."
           },
           "title": {
             "description": "Document title.",
@@ -4710,6 +4726,17 @@
                 ],
                 "description": "Previous active version superseded by this version."
               },
+              "team_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TeamId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Team scope when restricted to one team (omitted = project-wide)."
+              },
               "title": {
                 "description": "Document title.",
                 "type": "string"
@@ -4760,6 +4787,11 @@
             "description": "UUIDv7 string identifier (project id)",
             "format": "uuid",
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "TeamId": {
+            "description": "Canonical hyphenated UUID string identifier (team id).",
+            "format": "uuid",
             "type": "string"
           },
           "Timestamp": {
@@ -5112,6 +5144,11 @@
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": "string"
           },
+          "TeamId": {
+            "description": "Canonical hyphenated UUID string identifier (team id).",
+            "format": "uuid",
+            "type": "string"
+          },
           "Timestamp": {
             "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
             "examples": [
@@ -5288,6 +5325,17 @@
               }
             ],
             "description": "Previous active version superseded by this version."
+          },
+          "team_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TeamId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Team scope when restricted to one team (omitted = project-wide)."
           },
           "title": {
             "description": "Document title.",
@@ -5705,6 +5753,17 @@
                 ],
                 "description": "Previous active version superseded by this version."
               },
+              "team_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TeamId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Team scope when restricted to one team (omitted = project-wide)."
+              },
               "title": {
                 "description": "Document title.",
                 "type": "string"
@@ -5755,6 +5814,11 @@
             "description": "UUIDv7 string identifier (project id)",
             "format": "uuid",
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "TeamId": {
+            "description": "Canonical hyphenated UUID string identifier (team id).",
+            "format": "uuid",
             "type": "string"
           },
           "Timestamp": {
@@ -9161,6 +9225,11 @@
               }
             ]
           },
+          "TeamId": {
+            "description": "Canonical hyphenated UUID string identifier (team id).",
+            "format": "uuid",
+            "type": "string"
+          },
           "Timestamp": {
             "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
             "examples": [
@@ -9307,6 +9376,14 @@
             "$ref": "#/$defs/ProjectId",
             "description": "Owning project."
           },
+          "required_capabilities": {
+            "default": [],
+            "description": "Worker capability tags required to run this task (in addition to its role requirements).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "retry_guidance": {
             "description": "Retry guidance carried into the next prompt.",
             "type": [
@@ -9336,6 +9413,17 @@
           "status": {
             "$ref": "#/$defs/TaskStatus",
             "description": "Lifecycle status."
+          },
+          "team_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TeamId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Owning team scope used for worker/token isolation and planner fair-share."
           },
           "title": {
             "description": "Short title.",
@@ -9699,6 +9787,14 @@
                 "$ref": "#/$defs/ProjectId",
                 "description": "Owning project."
               },
+              "required_capabilities": {
+                "default": [],
+                "description": "Worker capability tags required to run this task (in addition to its role requirements).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "retry_guidance": {
                 "description": "Retry guidance carried into the next prompt.",
                 "type": [
@@ -9728,6 +9824,17 @@
               "status": {
                 "$ref": "#/$defs/TaskStatus",
                 "description": "Lifecycle status."
+              },
+              "team_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TeamId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Owning team scope used for worker/token isolation and planner fair-share."
               },
               "title": {
                 "description": "Short title.",
@@ -9765,6 +9872,11 @@
               "updated_at"
             ],
             "type": "object"
+          },
+          "TeamId": {
+            "description": "Canonical hyphenated UUID string identifier (team id).",
+            "format": "uuid",
+            "type": "string"
           },
           "Timestamp": {
             "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
@@ -10256,6 +10368,14 @@
                 "$ref": "#/$defs/ProjectId",
                 "description": "Owning project."
               },
+              "required_capabilities": {
+                "default": [],
+                "description": "Worker capability tags required to run this task (in addition to its role requirements).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "retry_guidance": {
                 "description": "Retry guidance carried into the next prompt.",
                 "type": [
@@ -10285,6 +10405,17 @@
               "status": {
                 "$ref": "#/$defs/TaskStatus",
                 "description": "Lifecycle status."
+              },
+              "team_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TeamId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Owning team scope used for worker/token isolation and planner fair-share."
               },
               "title": {
                 "description": "Short title.",
@@ -10322,6 +10453,11 @@
               "updated_at"
             ],
             "type": "object"
+          },
+          "TeamId": {
+            "description": "Canonical hyphenated UUID string identifier (team id).",
+            "format": "uuid",
+            "type": "string"
           },
           "Timestamp": {
             "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",

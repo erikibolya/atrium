@@ -373,13 +373,15 @@ async fn apply_document_edit_in_tx(
         let conflict: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM knowledge_documents \
              WHERE project_id = $1 AND status = 'active' AND stable_key = $2 \
-               AND scope = $3 AND role_key IS NOT DISTINCT FROM $4 AND id <> $5 LIMIT 1",
+               AND scope = $3 AND role_key IS NOT DISTINCT FROM $4 \
+               AND team_id IS NOT DISTINCT FROM $6 AND id <> $5 LIMIT 1",
         )
         .bind(project_id)
         .bind(stable_key)
         .bind(validated.scope.as_str())
         .bind(validated.role_key.as_deref())
         .bind(record.id)
+        .bind(record.team_id)
         .fetch_optional(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
@@ -1115,12 +1117,12 @@ async fn supersede_knowledge(
     let version = record.version.saturating_add(1);
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO knowledge_documents ( \
-            id, project_id, stable_key, scope, role_key, status, origin, title, summary, body, \
-            citations, content_bytes, content_hash, caps, version, supersedes_id, created_by, \
-            revision, tags, review_after, updated_by, created_at, updated_at \
+            id, project_id, stable_key, scope, role_key, team_id, status, origin, title, summary, \
+            body, citations, content_bytes, content_hash, caps, version, supersedes_id, \
+            created_by, revision, tags, review_after, updated_by, created_at, updated_at \
          ) VALUES ( \
-            $1, $2, $3, $4, $5, 'proposed', 'proposal', $6, $7, $8, $9, $10, $11, $12, $13, $14, \
-            $15, 1, $16, $17, $15, $18, $18 \
+            $1, $2, $3, $4, $5, $19, 'proposed', 'proposal', $6, $7, $8, $9, $10, $11, $12, $13, \
+            $14, $15, 1, $16, $17, $15, $18, $18 \
          ) RETURNING {DOCUMENT_COLUMNS}"
     )))
     .bind(new_id)
@@ -1141,6 +1143,7 @@ async fn supersede_knowledge(
     .bind(Json(tags_json))
     .bind(review_after)
     .bind(now)
+    .bind(record.team_id)
     .fetch_one(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -1261,7 +1264,8 @@ async fn compare_knowledge_versions(
         let row = sqlx::query(
             "SELECT id FROM knowledge_documents \
              WHERE project_id = $1 AND stable_key = $2 AND scope = $3 \
-               AND role_key IS NOT DISTINCT FROM $4 AND id <> $5 \
+               AND role_key IS NOT DISTINCT FROM $4 AND team_id IS NOT DISTINCT FROM $6 \
+               AND id <> $5 \
              ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(project_id)
@@ -1269,6 +1273,7 @@ async fn compare_knowledge_versions(
         .bind(to_record.scope.as_str())
         .bind(to_record.role_key.as_deref())
         .bind(to_record.id)
+        .bind(to_record.team_id)
         .fetch_optional(state.pool())
         .await
         .map_err(|error| database_error(&error))?;

@@ -268,6 +268,7 @@ async fn seed_agent_token(pool: &sqlx::PgPool, created_by: Uuid, project: Uuid) 
         scopes: vec![Scope::parse("worker:claim").expect("scope")],
         expires_at: None,
         project_ids: vec![project],
+        team_ids: Vec::new(),
         created_by,
         created_at: OffsetDateTime::now_utc(),
     };

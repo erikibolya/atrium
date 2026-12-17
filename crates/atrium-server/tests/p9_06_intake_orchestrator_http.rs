@@ -59,7 +59,7 @@ async fn seed_roles(pool: &PgPool, project: Uuid) {
         sqlx::query(
             "INSERT INTO roles (id, project_id, key, name, description, system, status) \
              VALUES ($1, $2, $3, $4, $5, true, 'active') \
-             ON CONFLICT (project_id, key) DO NOTHING",
+             ON CONFLICT (project_id, team_id, key) DO NOTHING",
         )
         .bind(Uuid::now_v7())
         .bind(project)
@@ -245,6 +245,8 @@ async fn orchestrator_plan_creates_and_queues_child_tasks_transactionally() {
 
     let goal = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: "Build invoice export".to_owned(),
@@ -428,6 +430,8 @@ async fn orchestrator_plan_creates_and_queues_child_tasks_transactionally() {
     }
     let done_goal = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: "Already done".to_owned(),
@@ -529,6 +533,8 @@ async fn orchestrator_plan_with_dependencies_creates_edges_and_gates_claims() {
 
     let goal = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: "Build invoice export with dependencies".to_owned(),

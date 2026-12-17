@@ -400,6 +400,8 @@ impl AuditTaskService {
                 &CreateTaskInput {
                     project_id: report.project_id,
                     parent_id: draft.parent_id.map(TaskId::as_uuid),
+                    team_id: None,
+                    required_capabilities: Vec::new(),
                     title: draft.title.clone(),
                     description: Some(draft.description.clone()),
                     kind: TaskKind::Implementation,
@@ -1050,6 +1052,8 @@ fn task_view(task: &TaskRecord) -> Result<TaskView, AuditTaskError> {
         id: TaskId::from_uuid(task.id),
         project_id: atrium_contracts::ids::ProjectId::from_uuid(task.project_id),
         parent_id: task.parent_id.map(TaskId::from_uuid),
+        team_id: task.team_id.map(atrium_contracts::ids::TeamId::from_uuid),
+        required_capabilities: task.required_capabilities.clone(),
         depends_on_task_ids: task
             .depends_on_task_ids
             .iter()

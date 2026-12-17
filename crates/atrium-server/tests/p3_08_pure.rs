@@ -46,6 +46,7 @@ fn bounds_from(from: &str, to: &str, bucket: MetricsBucket) -> Vec<BucketBounds>
     resolve_metrics_window(
         0,
         &MetricsQuery {
+            team_id: None,
             from: Some(ts(from)),
             to: Some(ts(to)),
             bucket: Some(bucket),
@@ -144,6 +145,7 @@ fn default_windows_are_bounded_and_partial_bounds_resolve_deterministically() {
     let only_from = resolve_metrics_window(
         now,
         &MetricsQuery {
+            team_id: None,
             from: Some(ts("2026-12-15T11:00:00.000Z")),
             to: None,
             bucket: None,
@@ -158,6 +160,7 @@ fn default_windows_are_bounded_and_partial_bounds_resolve_deterministically() {
     let only_to = resolve_metrics_window(
         now,
         &MetricsQuery {
+            team_id: None,
             from: None,
             to: Some(ts("2026-12-15T10:00:00.000Z")),
             bucket: Some(MetricsBucket::Day),
@@ -177,6 +180,7 @@ fn explicit_windows_clip_to_utc_bucket_boundaries_and_validate_range_and_cap() {
     let unaligned = resolve_metrics_window(
         ms("2026-12-15T12:35:56.789Z"),
         &MetricsQuery {
+            team_id: None,
             from: Some(ts("2026-12-15T10:15:00.000Z")),
             to: Some(ts("2026-12-15T12:30:00.000Z")),
             bucket: Some(MetricsBucket::Hour),
@@ -192,6 +196,7 @@ fn explicit_windows_clip_to_utc_bucket_boundaries_and_validate_range_and_cap() {
     let day_cross = resolve_metrics_window(
         0,
         &MetricsQuery {
+            team_id: None,
             from: Some(ts("2026-12-15T05:00:00.000Z")),
             to: Some(ts("2026-12-16T05:00:00.000Z")),
             bucket: Some(MetricsBucket::Day),
@@ -205,6 +210,7 @@ fn explicit_windows_clip_to_utc_bucket_boundaries_and_validate_range_and_cap() {
     let reversed = resolve_metrics_window(
         0,
         &MetricsQuery {
+            team_id: None,
             from: Some(ts("2026-12-15T13:00:00.000Z")),
             to: Some(ts("2026-12-15T10:00:00.000Z")),
             bucket: None,
@@ -219,6 +225,7 @@ fn explicit_windows_clip_to_utc_bucket_boundaries_and_validate_range_and_cap() {
     let cap_plus_one = resolve_metrics_window(
         0,
         &MetricsQuery {
+            team_id: None,
             from: Some(ts("2026-12-01T00:00:00.000Z")),
             to: Some(ts("2027-01-11T17:00:00.000Z")),
             bucket: Some(MetricsBucket::Hour),

@@ -329,6 +329,8 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                             &CreateTaskInput {
                                 project_id: task.project_id,
                                 parent_id: Some(task.id),
+                                team_id: None,
+                                required_capabilities: Vec::new(),
                                 title: draft.title.trim().to_owned(),
                                 description: Some(draft.description.trim().to_owned()),
                                 kind: TaskKind::Implementation,

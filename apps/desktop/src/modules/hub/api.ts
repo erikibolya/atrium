@@ -275,6 +275,7 @@ export function createHubApi(transport: HubTransport): HubApi {
           tab: query.tab,
           q: query.q,
           priority: query.priority,
+          team_id: query.team_id,
           expanded: query.expanded,
           include_cancelled: query.include_cancelled,
           limit: query.limit,
@@ -1199,6 +1200,7 @@ export function createHubApi(transport: HubTransport): HubApi {
                 ...(query.to ? { to: query.to } : {}),
                 ...(query.bucket ? { bucket: query.bucket } : {}),
                 ...(query.role_key ? { role_key: query.role_key } : {}),
+                ...(query.team_id ? { team_id: query.team_id } : {}),
               },
             }
           : {}),

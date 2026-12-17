@@ -362,6 +362,8 @@ pub(crate) async fn create_study(
         &CreateTaskInput {
             project_id,
             parent_id: None,
+            team_id: None,
+            required_capabilities: Vec::new(),
             title: title.clone(),
             description: brief.clone(),
             kind: TaskKind::DesignStudy,
@@ -2542,6 +2544,8 @@ fn handoff_task_view(
         id: TaskId::from_uuid(task.id),
         project_id: atrium_contracts::ids::ProjectId::from_uuid(task.project_id),
         parent_id: task.parent_id.map(TaskId::from_uuid),
+        team_id: task.team_id.map(atrium_contracts::ids::TeamId::from_uuid),
+        required_capabilities: task.required_capabilities.clone(),
         depends_on_task_ids: task
             .depends_on_task_ids
             .iter()
@@ -2801,6 +2805,8 @@ pub(crate) async fn create_handoff(
         &CreateTaskInput {
             project_id,
             parent_id: None,
+            team_id: None,
+            required_capabilities: Vec::new(),
             title,
             description: Some(description),
             kind: plan.task_kind,

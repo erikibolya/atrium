@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 /// Column list for `SELECT`/`RETURNING` of knowledge document rows.
 pub(crate) const DOCUMENT_COLUMNS: &str = concat!(
-    "id, project_id, stable_key, scope, role_key, status, origin, title, summary, body, ",
+    "id, project_id, stable_key, scope, role_key, team_id, status, origin, title, summary, body, ",
     "citations, content_bytes, content_hash, caps, version, supersedes_id, superseded_by, ",
     "created_by, approved_by, approved_at, rejected_by, rejected_at, decision_note, ",
     "curation_provenance, curation_idempotency_key, revision, tags, pinned, archived_at, ",
@@ -144,6 +144,8 @@ pub struct KnowledgeDocumentRecord {
     pub scope: CoreScope,
     /// Role key for role scope.
     pub role_key: Option<String>,
+    /// Optional team scope (None = project-wide).
+    pub team_id: Option<Uuid>,
     /// Core lifecycle status.
     pub status: DocumentStatus,
     /// Origin (`proposal` or `curator`).
@@ -245,6 +247,7 @@ impl KnowledgeDocumentRecord {
             stable_key: self.stable_key.clone(),
             scope: wire_scope(self.scope),
             role_key: self.role_key.clone(),
+            team_id: self.team_id.map(atrium_contracts::ids::TeamId::from_uuid),
             status: KnowledgeDocumentStatus::from(self.status),
             origin,
             title: self.title.clone(),
@@ -397,6 +400,7 @@ pub(crate) fn map_document_row(
         stable_key: row.try_get("stable_key")?,
         scope,
         role_key: row.try_get("role_key")?,
+        team_id: row.try_get("team_id")?,
         status,
         origin: row.try_get("origin")?,
         title: row.try_get("title")?,

@@ -301,10 +301,10 @@ const TASK_AGGREGATE_SQL: &str = "SELECT \
         AS agent_attempts_total, \
     LEAST(COALESCE(SUM(infra_attempts::bigint), 0), 9223372036854775807)::bigint \
         AS infra_attempts_total \
- FROM tasks WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1)";
+ FROM tasks WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1)    AND ($2::uuid IS NULL OR team_id = $2)";
 
 const TASK_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint AS count FROM tasks \
- WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1) GROUP BY status";
+ WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1)    AND ($2::uuid IS NULL OR team_id = $2) GROUP BY status";
 
 const REVIEW_SQL: &str = "SELECT \
     COUNT(*)::bigint AS total_decisions, \
@@ -431,22 +431,28 @@ impl MetricsService {
             return Err(ApiError::not_found());
         }
         let as_of_seq = project_seq_in_tx(tx.as_mut(), project_id).await?;
-        let runs = load_run_metrics_in_tx(tx.as_mut(), Some(project_id), from_dt, to_dt).await?;
+        let team_id = query.team_id.map(atrium_contracts::ids::TeamId::as_uuid);
+        let runs =
+            load_run_metrics_in_tx(tx.as_mut(), Some(project_id), team_id, from_dt, to_dt).await?;
         let throughput = load_throughput_in_tx(
             tx.as_mut(),
             Some(project_id),
+            team_id,
             from_dt,
             to_dt,
             bucket,
             &resolved.buckets,
         )
         .await?;
-        let tasks = load_task_metrics_in_tx(tx.as_mut(), Some(project_id)).await?;
-        let failures = load_failures_in_tx(tx.as_mut(), Some(project_id), from_dt, to_dt).await?;
-        let reviews = load_reviews_in_tx(tx.as_mut(), Some(project_id), from_dt, to_dt).await?;
+        let tasks = load_task_metrics_in_tx(tx.as_mut(), Some(project_id), team_id).await?;
+        let failures =
+            load_failures_in_tx(tx.as_mut(), Some(project_id), team_id, from_dt, to_dt).await?;
+        let reviews =
+            load_reviews_in_tx(tx.as_mut(), Some(project_id), team_id, from_dt, to_dt).await?;
         let cost = load_cost_in_tx(
             tx.as_mut(),
             Some(project_id),
+            team_id,
             from_dt,
             to_dt,
             bucket,
@@ -681,15 +687,30 @@ impl MetricsService {
         let to_dt = datetime_from_timestamp(resolved.window.to)?;
         let bucket = resolved.window.bucket;
         let as_of_seq = global_seq_in_tx(tx.as_mut()).await?;
-        let runs = load_run_metrics_in_tx(tx.as_mut(), None, from_dt, to_dt).await?;
-        let throughput =
-            load_throughput_in_tx(tx.as_mut(), None, from_dt, to_dt, bucket, &resolved.buckets)
-                .await?;
-        let tasks = load_task_metrics_in_tx(tx.as_mut(), None).await?;
-        let failures = load_failures_in_tx(tx.as_mut(), None, from_dt, to_dt).await?;
-        let reviews = load_reviews_in_tx(tx.as_mut(), None, from_dt, to_dt).await?;
-        let cost =
-            load_cost_in_tx(tx.as_mut(), None, from_dt, to_dt, bucket, &resolved.buckets).await?;
+        let runs = load_run_metrics_in_tx(tx.as_mut(), None, None, from_dt, to_dt).await?;
+        let throughput = load_throughput_in_tx(
+            tx.as_mut(),
+            None,
+            None,
+            from_dt,
+            to_dt,
+            bucket,
+            &resolved.buckets,
+        )
+        .await?;
+        let tasks = load_task_metrics_in_tx(tx.as_mut(), None, None).await?;
+        let failures = load_failures_in_tx(tx.as_mut(), None, None, from_dt, to_dt).await?;
+        let reviews = load_reviews_in_tx(tx.as_mut(), None, None, from_dt, to_dt).await?;
+        let cost = load_cost_in_tx(
+            tx.as_mut(),
+            None,
+            None,
+            from_dt,
+            to_dt,
+            bucket,
+            &resolved.buckets,
+        )
+        .await?;
         let (_, workers, _) = self.load_workers_in_tx(tx.as_mut(), now_ms).await?;
         let queue = load_queue_health_in_tx(tx.as_mut(), now_ms, now, &tasks.by_status).await?;
         let projects = load_project_summaries_in_tx(tx.as_mut()).await?;
@@ -772,7 +793,7 @@ impl MetricsService {
         let now_ms = clock_millis(now);
         let server_time = timestamp_from_millis(now_ms)?;
         let as_of_seq = global_seq_in_tx(tx.as_mut()).await?;
-        let tasks = load_task_metrics_in_tx(tx.as_mut(), None).await?;
+        let tasks = load_task_metrics_in_tx(tx.as_mut(), None, None).await?;
         let health = load_queue_health_in_tx(tx.as_mut(), now_ms, now, &tasks.by_status).await?;
         let projects = load_project_summaries_in_tx(tx.as_mut()).await?;
         Ok(OpsQueueView {
@@ -1030,6 +1051,7 @@ async fn project_seq_in_tx(conn: &mut PgConnection, project_id: Uuid) -> ApiResu
 async fn load_run_metrics_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
+    team_id: Option<Uuid>,
     from: OffsetDateTime,
     to: OffsetDateTime,
 ) -> ApiResult<RunMetricsView> {
@@ -1037,6 +1059,7 @@ async fn load_run_metrics_in_tx(
         .bind(project_id)
         .bind(from)
         .bind(to)
+        .bind(team_id)
         .fetch_one(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1058,6 +1081,7 @@ async fn load_run_metrics_in_tx(
         .bind(project_id)
         .bind(from)
         .bind(to)
+        .bind(team_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1116,6 +1140,7 @@ async fn load_run_metrics_in_tx(
 async fn load_throughput_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
+    team_id: Option<Uuid>,
     from: OffsetDateTime,
     to: OffsetDateTime,
     bucket: MetricsBucket,
@@ -1128,12 +1153,14 @@ async fn load_throughput_in_tx(
          FROM runs r JOIN tasks t ON t.id = r.task_id \
          WHERE ($1::uuid IS NULL OR t.project_id = $1) \
            AND r.started_at >= $2 AND r.started_at < $3 \
+           AND ($4::uuid IS NULL OR t.team_id = $4) \
          GROUP BY 1 ORDER BY 1"
     );
     let started_rows = sqlx::query(sqlx::AssertSqlSafe(started_sql))
         .bind(project_id)
         .bind(from)
         .bind(to)
+        .bind(team_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1153,12 +1180,14 @@ async fn load_throughput_in_tx(
          FROM runs r JOIN tasks t ON t.id = r.task_id \
          WHERE ($1::uuid IS NULL OR t.project_id = $1) \
            AND r.finished_at >= $2 AND r.finished_at < $3 \
+           AND ($4::uuid IS NULL OR t.team_id = $4) \
          GROUP BY 1, 2 ORDER BY 1, 2"
     );
     let finished_rows = sqlx::query(sqlx::AssertSqlSafe(finished_sql))
         .bind(project_id)
         .bind(from)
         .bind(to)
+        .bind(team_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1184,9 +1213,11 @@ async fn load_throughput_in_tx(
 async fn load_task_metrics_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
+    team_id: Option<Uuid>,
 ) -> ApiResult<TaskMetricsView> {
     let row = sqlx::query(TASK_AGGREGATE_SQL)
         .bind(project_id)
+        .bind(team_id)
         .fetch_one(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1201,6 +1232,7 @@ async fn load_task_metrics_in_tx(
     let mut by_status = TaskStatusCountsView::default();
     let status_rows = sqlx::query(TASK_STATUS_SQL)
         .bind(project_id)
+        .bind(team_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1238,6 +1270,7 @@ async fn load_task_metrics_in_tx(
 async fn load_failures_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
+    team_id: Option<Uuid>,
     from: OffsetDateTime,
     to: OffsetDateTime,
 ) -> ApiResult<FailureMetricsView> {
@@ -1245,6 +1278,7 @@ async fn load_failures_in_tx(
         .bind(project_id)
         .bind(from)
         .bind(to)
+        .bind(team_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1274,6 +1308,7 @@ async fn load_failures_in_tx(
 async fn load_reviews_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
+    team_id: Option<Uuid>,
     from: OffsetDateTime,
     to: OffsetDateTime,
 ) -> ApiResult<ReviewMetricsView> {
@@ -1281,6 +1316,7 @@ async fn load_reviews_in_tx(
         .bind(project_id)
         .bind(from)
         .bind(to)
+        .bind(team_id)
         .fetch_one(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1301,6 +1337,7 @@ async fn load_reviews_in_tx(
 async fn load_cost_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
+    team_id: Option<Uuid>,
     from: OffsetDateTime,
     to: OffsetDateTime,
     bucket: MetricsBucket,
@@ -1320,15 +1357,17 @@ async fn load_cost_in_tx(
                 COUNT(*) FILTER (WHERE NOT s.cost_known)::bigint AS unknown_cost_entries, \
                 COUNT(*) FILTER (WHERE s.tokens_known)::bigint AS known_token_entries, \
                 COUNT(*) FILTER (WHERE NOT s.tokens_known)::bigint AS unknown_token_entries \
-         FROM spend_ledger s \
+         FROM spend_ledger s JOIN tasks t ON t.id = s.task_id \
          WHERE ($1::uuid IS NULL OR s.project_id = $1) \
            AND s.occurred_at >= $2 AND s.occurred_at < $3 \
+           AND ($4::uuid IS NULL OR t.team_id = $4) \
          GROUP BY 1 ORDER BY 1"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
         .bind(from)
         .bind(to)
+        .bind(team_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;

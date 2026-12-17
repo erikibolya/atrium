@@ -1132,6 +1132,9 @@ pub struct OpsWorkerDetailView {
     /// Advertised capacity labels (redacted and bounded).
     #[serde(default)]
     pub capacity_labels: Vec<String>,
+    /// Effective capability/team tags used for task/role routing.
+    #[serde(default)]
+    pub capability_tags: Vec<String>,
     /// Project allowlist from the bound agent token, sorted by project id.
     #[serde(default)]
     pub project_allowlist: Vec<OpsProjectAllowlistView>,

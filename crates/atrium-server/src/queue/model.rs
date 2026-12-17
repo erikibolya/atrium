@@ -403,6 +403,10 @@ pub struct TaskRecord {
     pub project_id: Uuid,
     /// Parent goal task UUID, if any.
     pub parent_id: Option<Uuid>,
+    /// Owning team scope (defaults to project default team).
+    pub team_id: Option<Uuid>,
+    /// Worker capability tags required for this task.
+    pub required_capabilities: Vec<String>,
     /// Direct task dependencies that must be `done` before this task can be claimed.
     pub depends_on_task_ids: Vec<Uuid>,
     /// Task title.
@@ -1248,6 +1252,10 @@ pub struct CreateTaskInput {
     pub project_id: Uuid,
     /// Optional parent goal task in the same project.
     pub parent_id: Option<Uuid>,
+    /// Optional team scope in the same project (default team when omitted).
+    pub team_id: Option<Uuid>,
+    /// Worker capability tags required for this task.
+    pub required_capabilities: Vec<String>,
     /// Task title.
     pub title: String,
     /// Optional description.
@@ -1283,6 +1291,10 @@ pub struct UpdateTaskInput {
     pub priority: Option<i32>,
     /// New parent goal; `Some(None)` clears it.
     pub parent_id: Option<Option<Uuid>>,
+    /// New team scope.
+    pub team_id: Option<Uuid>,
+    /// Replacement capability requirements.
+    pub required_capabilities: Option<Vec<String>>,
     /// New role key; `Some(None)` clears it.
     pub role_key: Option<Option<String>>,
     /// New acceptance criteria; `Some(None)` clears it.
@@ -1306,6 +1318,8 @@ pub struct TaskListFilter {
     pub kind: Option<TaskKind>,
     /// Optional parent id filter.
     pub parent_id: Option<Uuid>,
+    /// Optional team scope filter.
+    pub team_id: Option<Uuid>,
     /// Maximum rows (1..=200, default 50).
     pub limit: Option<u32>,
 }

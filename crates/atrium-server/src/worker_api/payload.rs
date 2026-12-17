@@ -229,16 +229,59 @@ async fn load_task_attachments(
     Ok(attachments)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedRole {
+    pub key: String,
+}
+
+/// Resolves an active role for a task team, preferring the team's role with the same key and
+/// falling back to a project-wide role (or the default team's canonical role).
+pub(crate) async fn resolve_role_for_task(
+    state: &AppState,
+    project_id: Uuid,
+    team_id: Option<Uuid>,
+    role_key: Option<&str>,
+) -> ApiResult<Option<ResolvedRole>> {
+    let Some(role_key) = role_key.map(str::trim).filter(|key| !key.is_empty()) else {
+        return Ok(None);
+    };
+    let row = sqlx::query(
+        "SELECT r.key FROM roles r \
+         LEFT JOIN teams t ON t.id = r.team_id \
+         WHERE r.project_id = $1 AND r.key = $2 AND r.status = 'active' \
+           AND (r.team_id = $3 OR r.team_id IS NULL OR t.is_default) \
+         ORDER BY (r.team_id = $3) DESC NULLS LAST, (r.team_id IS NULL) DESC, \
+                  COALESCE(t.is_default, false) DESC, r.id ASC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(role_key)
+    .bind(team_id)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(|error| internal_error("worker role lookup failed", &error))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(ResolvedRole {
+        key: row.try_get("key").map_err(|_| ApiError::internal_error())?,
+    }))
+}
+
 async fn orchestrator_evidence(
     state: &AppState,
     project_id: Uuid,
+    team_id: Option<Uuid>,
     task_id: Uuid,
 ) -> ApiResult<Vec<EvidenceItem>> {
     let roles = sqlx::query(
-        "SELECT key, name, description FROM roles \
-         WHERE project_id = $1 AND status = 'active' ORDER BY key ASC",
+        "SELECT r.key, r.name, r.description FROM roles r \
+         LEFT JOIN teams t ON t.id = r.team_id \
+         WHERE r.project_id = $1 AND r.status = 'active' \
+           AND ($2::uuid IS NULL OR r.team_id = $2 OR r.team_id IS NULL OR t.is_default) \
+         ORDER BY r.key ASC, r.id ASC",
     )
     .bind(project_id)
+    .bind(team_id)
     .fetch_all(state.pool())
     .await
     .map_err(|error| internal_error("worker role lookup failed", &error))?;
@@ -358,17 +401,22 @@ async fn build_run_task_payload(
         crate::visual_proof::load_prompt_visual_context(state, task.id, &caps).await?;
     let attachments = load_task_attachments(state, task.project_id, task.id).await?;
     let evidence = if task.role_key.as_deref() == Some(ORCHESTRATOR_ROLE_KEY) {
-        orchestrator_evidence(state, task.project_id, task.id).await?
+        orchestrator_evidence(state, task.project_id, task.team_id, task.id).await?
     } else {
         Vec::new()
     };
     let knowledge_provider = ActiveKnowledgeProvider::new(state.pool().clone());
     let agent_knowledge = knowledge_provider
-        .load_prompt_entries(task.project_id, task.role_key.as_deref())
+        .load_prompt_entries_for_team(task.project_id, task.role_key.as_deref(), task.team_id)
         .await
         .map_err(|error| internal_error("worker knowledge lookup failed", &error))?;
+    let reviewer_role =
+        resolve_role_for_task(state, task.project_id, task.team_id, Some("reviewer")).await?;
+    let reviewer_role_key = reviewer_role
+        .as_ref()
+        .map_or_else(|| "reviewer".to_owned(), |role| role.key.clone());
     let reviewer_knowledge = knowledge_provider
-        .load_prompt_entries(task.project_id, Some("reviewer"))
+        .load_prompt_entries_for_team(task.project_id, Some(&reviewer_role_key), task.team_id)
         .await
         .map_err(|error| internal_error("worker knowledge lookup failed", &error))?;
 
@@ -395,7 +443,7 @@ async fn build_run_task_payload(
 
     let reviewer_input = ReviewerPromptInput {
         project_name: project.name.clone(),
-        reviewer_role_key: Some("reviewer".to_owned()),
+        reviewer_role_key: Some(reviewer_role_key),
         default_branch: project.default_branch.clone(),
         task_title: task.title.clone(),
         task_description: task.description.clone(),

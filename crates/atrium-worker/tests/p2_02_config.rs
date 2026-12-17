@@ -9,9 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use atrium_worker::capacity::{DEFAULT_BUILD_CAPACITY, HARD_CEILING_SESSIONS, HardwareProfile};
 use atrium_worker::config::{
-    BUILD_CAPACITY_ENV, BUILD_CLEANUP_ENV, CAPACITY_ENV, ConfigError, DATA_DIR_ENV,
-    DEFAULT_OPENCODE_ACCEPTED_VERSIONS, HEARTBEAT_INTERVAL_ENV, LEASE_TTL_ENV, LOG_FILTER_ENV,
-    OPENCODE_ACCEPTED_VERSIONS_ENV, OPENCODE_BIN_ENV, OPENCODE_CONFIG_DIR_ENV,
+    BUILD_CAPACITY_ENV, BUILD_CLEANUP_ENV, CAPABILITY_TAGS_ENV, CAPACITY_ENV, ConfigError,
+    DATA_DIR_ENV, DEFAULT_OPENCODE_ACCEPTED_VERSIONS, HEARTBEAT_INTERVAL_ENV, LEASE_TTL_ENV,
+    LOG_FILTER_ENV, OPENCODE_ACCEPTED_VERSIONS_ENV, OPENCODE_BIN_ENV, OPENCODE_CONFIG_DIR_ENV,
     OPENCODE_SECRET_ENV_ENV, POLL_INTERVAL_ENV, REPO_ROOT_ENV, RUNTIME_ENV, SERVER_URL_ENV,
     TMP_ROOT_ENV, TOKEN_FILE_ENV, TOOLCHAIN_PATH_ENV, WORKER_KEY_FILE_NAME, WORKER_NAME_ENV,
     WORKTREE_ROOT_ENV, WorkerConfig, WorkerRuntimeKind, build_commit, token_mode_is_secure,
@@ -630,4 +630,29 @@ fn worker_binary_help_version_and_check_config_exit_codes() {
 
     let unknown = Command::new(binary).arg("--bogus").output().expect("bogus");
     assert_eq!(unknown.status.code(), Some(2));
+}
+
+#[test]
+fn config_parses_capability_tags_normalizes_dedupes_and_rejects_invalid() {
+    let fixture = TempFixture::new("capability-tags");
+    let mut env = fixture.base_env("http://127.0.0.1:8080");
+    env.insert(
+        CAPABILITY_TAGS_ENV.to_owned(),
+        "Playwright, team:e2e, OS:LINUX, playwright".to_owned(),
+    );
+    let config = load(&env).expect("valid capability tags");
+    assert_eq!(
+        config.capability_tags(),
+        &[
+            "playwright".to_owned(),
+            "team:e2e".to_owned(),
+            "os:linux".to_owned()
+        ]
+    );
+    assert!(format!("{config:?}").contains("playwright"));
+
+    env.insert(CAPABILITY_TAGS_ENV.to_owned(), "bad!tag".to_owned());
+    assert_eq!(load_err(&env), ConfigError::InvalidCapabilityTags);
+    env.insert(CAPABILITY_TAGS_ENV.to_owned(), "_leading".to_owned());
+    assert_eq!(load_err(&env), ConfigError::InvalidCapabilityTags);
 }

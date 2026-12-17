@@ -339,6 +339,7 @@ pub async fn create_pat(
         read_only,
         expires_at: None,
         project_ids: project_ids.to_vec(),
+        team_ids: Vec::new(),
         created_at: OffsetDateTime::now_utc(),
     };
     TokenRepository::new(pool.clone())

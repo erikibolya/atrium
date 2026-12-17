@@ -50,6 +50,10 @@ pub struct PlannerProject {
     pub base_capacity: u32,
     /// Unreleased temporary boost snapshots loaded through the P3-04 boost service.
     pub boosts: Vec<BoostSnapshot>,
+    /// Team-scoped boost snapshots keyed by team id (used for team-level caps/fair-share).
+    pub team_boosts: BTreeMap<Uuid, Vec<BoostSnapshot>>,
+    /// Active lanes per team at snapshot time.
+    pub team_in_flight: BTreeMap<Uuid, u32>,
 }
 
 /// One Ready task snapshot for the pure planner.
@@ -59,6 +63,8 @@ pub struct PlannerTask {
     pub task_id: Uuid,
     /// Owning project.
     pub project_id: Uuid,
+    /// Owning team scope when known (team-level caps/fair-share).
+    pub team_id: Option<Uuid>,
     /// Task priority (higher first within a project).
     pub priority: i32,
     /// Creation timestamp (older first within a project on priority ties).
@@ -289,6 +295,80 @@ pub fn compute_plan(input: &PlannerInput) -> PlannerOutput {
         }
     }
 
+    // Team-level caps: when a project has more than one active team, each team may only use its
+    // fair base share plus its own team-scoped boosts. Team boosts never inflate another team's
+    // allowance, and team-in-flight lanes are accounted separately.
+    let mut team_limits: BTreeMap<(Uuid, Uuid), u32> = BTreeMap::new();
+    let mut team_active: BTreeMap<(Uuid, Uuid), u32> = BTreeMap::new();
+    for project in &input.projects {
+        let project_id = project.project_id;
+        let Some(share) = shares_by_project.get(&project_id).copied() else {
+            continue;
+        };
+        let mut active_teams: BTreeSet<Uuid> = BTreeSet::new();
+        if let Some(tasks) = tasks_by_project.get(&project_id) {
+            for task in tasks {
+                if let Some(team_id) = task.team_id {
+                    active_teams.insert(team_id);
+                }
+            }
+        }
+        for team_id in project.team_in_flight.keys() {
+            active_teams.insert(*team_id);
+        }
+        if active_teams.len() <= 1 {
+            continue;
+        }
+        let ordered_teams: Vec<CoreProjectId> = active_teams
+            .iter()
+            .copied()
+            .map(CoreProjectId::from)
+            .collect();
+        let count = u32::try_from(ordered_teams.len()).unwrap_or(u32::MAX);
+        let base_each = project.base_capacity / count;
+        let mut remainder = project.base_capacity % count;
+        let mut caps: BTreeMap<CoreProjectId, u32> = BTreeMap::new();
+        let mut team_in_flight_core: BTreeMap<CoreProjectId, u32> = BTreeMap::new();
+        for team_id in &ordered_teams {
+            let base_share = if remainder > 0 {
+                remainder -= 1;
+                base_each.saturating_add(1)
+            } else {
+                base_each
+            };
+            let boost_slots = project
+                .team_boosts
+                .get(&team_id.as_uuid())
+                .map_or(0, |boosts| {
+                    combine_boost_capacity(0, u32::MAX, boosts, input.now_unix_millis)
+                        .total_capacity
+                });
+            caps.insert(*team_id, base_share.saturating_add(boost_slots));
+            let active = project
+                .team_in_flight
+                .get(&team_id.as_uuid())
+                .copied()
+                .unwrap_or(0);
+            if active > 0 {
+                team_in_flight_core.insert(*team_id, active);
+            }
+            team_active.insert((project_id, team_id.as_uuid()), active);
+        }
+        let team_shares = allocate(
+            &ordered_teams,
+            share.slots,
+            &team_in_flight_core,
+            0,
+            Some(&caps),
+        );
+        for team_share in team_shares {
+            team_limits.insert(
+                (project_id, to_uuid(team_share.project_id)),
+                team_share.slots,
+            );
+        }
+    }
+
     // Allocate new slots one at a time via core::choose_next and advance rotation with
     // core::next_rotation. Projects whose candidate queue empties leave the eligible subset.
     let mut selected_set: BTreeSet<Uuid> = BTreeSet::new();
@@ -317,11 +397,37 @@ pub fn compute_plan(input: &PlannerInput) -> PlannerOutput {
         let Some(queue) = candidate_queues.get_mut(&chosen_uuid) else {
             break;
         };
-        let Some(task) = queue.pop_front() else {
+        let task_index = queue.iter().position(|task| match task.team_id {
+            Some(team_id) => {
+                let limit = team_limits.get(&(chosen_uuid, team_id)).copied();
+                match limit {
+                    Some(limit) => {
+                        let active = team_active
+                            .get(&(chosen_uuid, team_id))
+                            .copied()
+                            .unwrap_or(0);
+                        active < limit
+                    }
+                    None => true,
+                }
+            }
+            None => true,
+        });
+        let Some(task_index) = task_index else {
+            current_ordered.retain(|project_id| *project_id != chosen);
+            continue;
+        };
+        let Some(task) = queue.remove(task_index) else {
             break;
         };
         selected_set.insert(task.task_id);
         scheduled_new.push(task.task_id);
+        if let Some(team_id) = task.team_id
+            && team_limits.contains_key(&(chosen_uuid, team_id))
+        {
+            let active = team_active.entry((chosen_uuid, team_id)).or_insert(0);
+            *active = active.saturating_add(1);
+        }
         *in_flight_core.entry(chosen).or_insert(0) = in_flight_core
             .get(&chosen)
             .copied()
@@ -527,6 +633,8 @@ mod tests {
             loop_state: ProjectLoopState::Active,
             base_capacity: base,
             boosts,
+            team_boosts: BTreeMap::new(),
+            team_in_flight: BTreeMap::new(),
         }
     }
 
@@ -534,6 +642,7 @@ mod tests {
         PlannerTask {
             task_id: id(seed),
             project_id: id(project),
+            team_id: None,
             priority,
             created_at: fixed(created),
             kind: TaskKind::Implementation,
@@ -762,5 +871,60 @@ mod tests {
         assert_eq!(out.scheduled_new.len(), 0);
         assert_eq!(out.rotation_after, 2);
         assert_eq!(out.entries[0].decision, PlanDecision::DeployDraining);
+    }
+
+    #[test]
+    fn team_boosts_do_not_expand_another_teams_fair_share() {
+        let now_ms = 1_800_000_000_000;
+        let team_a = id(501);
+        let team_b = id(502);
+        let boost = BoostSnapshot {
+            slots: 2,
+            starts_at_ms: now_ms - 1_000,
+            expires_at_ms: now_ms + 60_000,
+            revoked_at_ms: None,
+            released_at_ms: None,
+            released_reason: None,
+        };
+        let mut project_a = project(1, 2, vec![boost]);
+        project_a.team_boosts = BTreeMap::from([(team_a, vec![boost])]);
+        let mut tasks: Vec<PlannerTask> = Vec::new();
+        for (seed, team, priority) in [
+            (11, team_a, 10),
+            (12, team_a, 9),
+            (13, team_a, 8),
+            (21, team_b, 7),
+            (22, team_b, 6),
+        ] {
+            let mut t = task(seed, 1, priority, seed as i64);
+            t.team_id = Some(team);
+            tasks.push(t);
+        }
+        let input = PlannerInput {
+            now_unix_millis: now_ms,
+            pool_capacity: 4,
+            rotation_offset: 0,
+            deploy_draining: false,
+            projects: vec![project_a],
+            tasks,
+            in_flight_by_project: BTreeMap::new(),
+        };
+        let out = compute_plan(&input);
+        let scheduled_a = out
+            .scheduled_new
+            .iter()
+            .filter(|task_id| [id(11), id(12), id(13)].contains(task_id))
+            .count();
+        let scheduled_b = out
+            .scheduled_new
+            .iter()
+            .filter(|task_id| [id(21), id(22)].contains(task_id))
+            .count();
+        assert_eq!(scheduled_a, 3);
+        assert_eq!(
+            scheduled_b, 1,
+            "team A's boost must not expand team B beyond base share"
+        );
+        assert_eq!(out.scheduled_new.len(), 4);
     }
 }

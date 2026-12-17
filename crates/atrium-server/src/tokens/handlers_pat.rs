@@ -26,6 +26,7 @@ use crate::auth::{Principal, RequestContext};
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::tokens::access::{
     TokenActor, ensure_projects_visible, record_creation_denied, require_token_manager,
+    validate_token_team_allowlist,
 };
 use crate::tokens::http::{
     CursorPosition, audit_with_context, conflict, decode_cursor, encode_cursor, forbidden,
@@ -74,6 +75,7 @@ async fn create_pat(
     validate_contract(&body)?;
     let name = ensure_name_not_blank(&body.name)?;
     let project_ids: Vec<Uuid> = body.project_ids.iter().map(|id| id.as_uuid()).collect();
+    let team_ids: Vec<Uuid> = body.team_ids.iter().map(|id| id.as_uuid()).collect();
     let expires_at = body.expires_at.map(datetime_from_timestamp).transpose()?;
 
     if !actor.is_global_admin()
@@ -143,6 +145,9 @@ async fn create_pat(
         .await
         .map_err(|error| map_sqlx_error(&error))?;
     let visibility = ensure_projects_visible(&mut connection, &actor, &project_ids).await;
+    if visibility.is_ok() {
+        validate_token_team_allowlist(&mut connection, &project_ids, &team_ids).await?;
+    }
     drop(connection);
     if let Err(error) = visibility {
         if error.code() == ErrorCode::NotFound {
@@ -172,6 +177,7 @@ async fn create_pat(
         read_only: body.read_only.unwrap_or(false),
         expires_at,
         project_ids: project_ids.clone(),
+        team_ids: team_ids.clone(),
         created_at: now,
     };
 

@@ -472,6 +472,7 @@ impl ObservabilityService {
             capabilities: parse_capabilities(&extra.capabilities),
             toolchains: parse_toolchains(&extra.toolchains, &extra.capabilities),
             capacity_labels: parse_capacity_labels(&extra.capabilities),
+            capability_tags: extra.capability_tags,
             project_allowlist: allowlist,
             build_status,
         })
@@ -1051,6 +1052,7 @@ struct WorkerExtraRow {
     protocol_version: u32,
     capabilities: Value,
     toolchains: Value,
+    capability_tags: Vec<String>,
 }
 
 async fn load_worker_extra_in_tx(
@@ -1058,7 +1060,8 @@ async fn load_worker_extra_in_tx(
     worker_id: Uuid,
 ) -> ApiResult<WorkerExtraRow> {
     let row = sqlx::query(
-        "SELECT status, protocol_version, capabilities, toolchains FROM workers WHERE id = $1",
+        "SELECT status, protocol_version, capabilities, toolchains, capability_tags \
+         FROM workers WHERE id = $1",
     )
     .bind(worker_id)
     .fetch_optional(conn)
@@ -1078,11 +1081,15 @@ async fn load_worker_extra_in_tx(
     let toolchains: Json<Value> = row
         .try_get("toolchains")
         .map_err(|error| database_error(&error))?;
+    let capability_tags: Vec<String> = row
+        .try_get("capability_tags")
+        .map_err(|error| database_error(&error))?;
     Ok(WorkerExtraRow {
         stored_status,
         protocol_version,
         capabilities: capabilities.0,
         toolchains: toolchains.0,
+        capability_tags,
     })
 }
 

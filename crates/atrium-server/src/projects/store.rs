@@ -31,7 +31,8 @@ pub const PROJECT_COLUMNS: &str = concat!(
 /// Active role columns used by all role queries (table alias `r`).
 pub const ROLE_COLUMNS: &str = concat!(
     "r.id, r.project_id, r.key, r.name, r.description, r.system, r.status, ",
-    "r.team_id, r.agent_name, r.model, r.prompt, r.permissions, r.created_at, r.updated_at"
+    "r.team_id, r.required_capabilities, r.agent_name, r.model, r.prompt, r.permissions, ",
+    "r.created_at, r.updated_at"
 );
 
 /// Agent instance columns used by all agent queries (table alias `a`).
@@ -176,6 +177,7 @@ pub struct RoleRow {
     pub system: bool,
     pub status: String,
     pub team_id: Option<Uuid>,
+    pub required_capabilities: Vec<String>,
     pub agent_name: String,
     pub model: Option<String>,
     pub prompt: String,
@@ -378,6 +380,7 @@ pub fn role_from_row(row: &PgRow) -> Result<RoleRow, StoreError> {
         system: row.try_get("system")?,
         status: row.try_get("status")?,
         team_id: row.try_get("team_id")?,
+        required_capabilities: row.try_get("required_capabilities")?,
         agent_name: row.try_get("agent_name")?,
         model: row.try_get("model")?,
         prompt: row.try_get("prompt")?,

@@ -204,6 +204,7 @@ fn metrics_query_is_strict_and_validates_window_order() {
         from: Some(ts("2026-12-15T13:00:00.000Z")),
         to: Some(ts("2026-12-15T10:00:00.000Z")),
         bucket: None,
+        team_id: None,
     };
     let issues = reversed.validate().expect_err("reversed window");
     assert_eq!(issues.len(), 1);
@@ -215,6 +216,7 @@ fn metrics_query_is_strict_and_validates_window_order() {
         from: Some(ts("2026-12-15T10:00:00.000Z")),
         to: Some(ts("2026-12-15T10:00:00.000Z")),
         bucket: Some(MetricsBucket::Hour),
+        team_id: None,
     };
     assert!(equal.validate().is_err());
     assert_eq!(MetricsBucket::Hour.step_ms(), HOUR_BUCKET_MS);

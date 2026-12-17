@@ -85,6 +85,8 @@ pub(crate) fn task_view(task: &TaskRecord) -> ApiResult<TaskView> {
         id: TaskId::from_uuid(task.id),
         project_id: ProjectId::from_uuid(task.project_id),
         parent_id: task.parent_id.map(TaskId::from_uuid),
+        team_id: task.team_id.map(atrium_contracts::ids::TeamId::from_uuid),
+        required_capabilities: task.required_capabilities.clone(),
         depends_on_task_ids: task
             .depends_on_task_ids
             .iter()
@@ -241,6 +243,7 @@ fn parse_task_list_query(uri: &axum::http::Uri) -> ApiResult<(TaskListQuery, Tas
             "status",
             "kind",
             "parent_id",
+            "team_id",
             "priority",
             "q",
             "sort",
@@ -272,6 +275,8 @@ fn parse_task_list_query(uri: &axum::http::Uri) -> ApiResult<(TaskListQuery, Tas
         status: statuses,
         kind: kinds,
         parent_id: parse_query_uuid(&params, "parent_id")?.map(TaskId::from_uuid),
+        team_id: parse_query_uuid(&params, "team_id")?
+            .map(atrium_contracts::ids::TeamId::from_uuid),
         priority,
         q: single_query_value(&params, "q")?.map(str::to_owned),
         sort: single_query_value(&params, "sort")?.map(str::to_owned),
@@ -292,6 +297,9 @@ fn task_list_scope(project_id: Uuid, query: &TaskListQuery, sort: TaskSort) -> S
     let parent = query
         .parent_id
         .map_or_else(String::new, |id| id.as_uuid().to_string());
+    let team = query
+        .team_id
+        .map_or_else(String::new, |id| id.as_uuid().to_string());
     let priority = query
         .priority
         .map_or_else(String::new, |value| value.to_string());
@@ -303,7 +311,7 @@ fn task_list_scope(project_id: Uuid, query: &TaskListQuery, sort: TaskSort) -> S
         .map_or_else(String::new, |value| value.to_string());
     format!(
         "tasks:v1:project={project_id}:status={statuses}:kind={kinds}:parent={parent}:\
-         priority={priority}:q={q}:sort={}:after={after}:before={before}",
+         team={team}:priority={priority}:q={q}:sort={}:after={after}:before={before}",
         sort.token()
     )
 }
@@ -363,6 +371,24 @@ async fn list_tasks(
         builder
             .push(" AND parent_id = ")
             .push_bind(parent_id.as_uuid());
+    }
+    if let Some(team_id) = query.team_id {
+        if !actor.allows_team(Some(team_id.as_uuid())) {
+            return Err(ApiError::not_found());
+        }
+        builder.push(" AND team_id = ").push_bind(team_id.as_uuid());
+    }
+    if !actor.principal.team_ids.is_empty() {
+        let allowed: Vec<Uuid> = actor
+            .principal
+            .team_ids
+            .iter()
+            .map(|team_id| team_id.as_uuid())
+            .collect();
+        builder
+            .push(" AND team_id = ANY(")
+            .push_bind(allowed)
+            .push(")");
     }
     if let Some(priority) = query.priority {
         builder.push(" AND priority = ").push_bind(priority);
@@ -541,6 +567,8 @@ async fn create_task(
     let input = CreateTaskInput {
         project_id,
         parent_id: body.parent_id.map(TaskId::as_uuid),
+        team_id: body.team_id.map(atrium_contracts::ids::TeamId::as_uuid),
+        required_capabilities: body.required_capabilities,
         title: body.title,
         description: body.description,
         kind: body
@@ -609,6 +637,9 @@ async fn update_task(
         &["task:write"],
     )
     .await?;
+    if !actor.allows_team(task.team_id) {
+        return Err(ApiError::not_found());
+    }
     let body: UpdateTaskRequest = read_json_body(request).await?;
     validate_body(&body)?;
     check_expected_revision(body.expected_revision, if_match, task.revision)?;
@@ -626,6 +657,8 @@ async fn update_task(
         description: body.description,
         priority: body.priority,
         parent_id: body.parent_id.map(|value| value.map(TaskId::as_uuid)),
+        team_id: body.team_id.map(atrium_contracts::ids::TeamId::as_uuid),
+        required_capabilities: body.required_capabilities,
         role_key: body.role_key,
         acceptance_criteria: body.acceptance_criteria,
         retry_guidance: body.retry_guidance,

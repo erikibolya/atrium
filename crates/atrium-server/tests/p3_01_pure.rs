@@ -30,6 +30,8 @@ fn pid(seed: u128) -> Uuid {
 
 fn project(seed: u128, base: u32, boosts: Vec<BoostSnapshot>) -> PlannerProject {
     PlannerProject {
+        team_boosts: BTreeMap::new(),
+        team_in_flight: BTreeMap::new(),
         project_id: pid(seed),
         loop_state: ProjectLoopState::Active,
         base_capacity: base,
@@ -39,6 +41,7 @@ fn project(seed: u128, base: u32, boosts: Vec<BoostSnapshot>) -> PlannerProject 
 
 fn task(seed: u128, project_seed: u128, priority: i32, created_seconds: i64) -> PlannerTask {
     PlannerTask {
+        team_id: None,
         task_id: pid(seed),
         project_id: pid(project_seed),
         priority,

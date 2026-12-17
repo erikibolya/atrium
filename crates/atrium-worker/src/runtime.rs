@@ -1255,7 +1255,11 @@ impl WorkerRuntime {
                     slots: snapshot.capacity_sessions,
                     recommended_slots: Some(snapshot.recommended_sessions),
                     build_capacity_slots: Some(snapshot.build_capacity),
-                    labels: vec!["worker".to_owned()],
+                    labels: {
+                        let mut labels = vec!["worker".to_owned()];
+                        labels.extend(self.config.capability_tags().iter().cloned());
+                        labels
+                    },
                 },
             };
             if let Err(issues) = request.validate() {
@@ -2321,6 +2325,7 @@ fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
             version: Some(version),
         }),
         shell: Some(if cfg!(windows) { "cmd" } else { "sh" }.to_owned()),
+        labels: config.capability_tags().to_vec(),
     }
 }
 

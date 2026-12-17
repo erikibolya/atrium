@@ -436,6 +436,7 @@ async fn reject_lifecycle_visibility_and_list_filters() {
 
     let default_page = service
         .list(&ListKnowledgeFilter {
+            team_id: None,
             project_id: project,
             account_id: proposer,
             manager_view: false,
@@ -452,6 +453,7 @@ async fn reject_lifecycle_visibility_and_list_filters() {
 
     let proposer_page = service
         .list(&ListKnowledgeFilter {
+            team_id: None,
             project_id: project,
             account_id: proposer,
             manager_view: false,
@@ -469,6 +471,7 @@ async fn reject_lifecycle_visibility_and_list_filters() {
 
     let other_page = service
         .list(&ListKnowledgeFilter {
+            team_id: None,
             project_id: project,
             account_id: other,
             manager_view: false,
@@ -485,6 +488,7 @@ async fn reject_lifecycle_visibility_and_list_filters() {
 
     let manager_page = service
         .list(&ListKnowledgeFilter {
+            team_id: None,
             project_id: project,
             account_id: other,
             manager_view: true,
@@ -759,6 +763,7 @@ async fn project_isolation_active_only_and_pagination() {
     // Keyset pagination default newest-first (active rows only).
     let page_one = service
         .list(&ListKnowledgeFilter {
+            team_id: None,
             project_id: project_a,
             account_id: account,
             manager_view: true,
@@ -775,6 +780,7 @@ async fn project_isolation_active_only_and_pagination() {
     assert!(page_one.next_cursor.is_some());
     let page_two = service
         .list(&ListKnowledgeFilter {
+            team_id: None,
             project_id: project_a,
             account_id: account,
             manager_view: true,
@@ -802,6 +808,7 @@ async fn project_isolation_active_only_and_pagination() {
 
     let filtered = service
         .list(&ListKnowledgeFilter {
+            team_id: None,
             project_id: project_a,
             account_id: account,
             manager_view: true,
@@ -991,6 +998,7 @@ async fn validation_caps_secrets_reserved_keys_revision_and_archived_projects() 
     assert!(service.get(project, doc_id, account, true).await.is_ok());
     let page = service
         .list(&ListKnowledgeFilter {
+            team_id: None,
             project_id: project,
             account_id: account,
             manager_view: true,

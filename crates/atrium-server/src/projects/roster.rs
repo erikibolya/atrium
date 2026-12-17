@@ -61,6 +61,7 @@ async fn ensure_default_team(
 async fn ensure_canonical_roles(
     conn: &mut PgConnection,
     project_id: Uuid,
+    team_id: Uuid,
     now: OffsetDateTime,
 ) -> ApiResult<()> {
     for role in &CANONICAL_ROLES {
@@ -69,10 +70,10 @@ async fn ensure_canonical_roles(
             serde_json::to_value(permissions).map_err(|_| ApiError::internal_error())?;
         sqlx::query(
             "INSERT INTO roles \
-             (id, project_id, key, name, description, system, status, agent_name, model, prompt, \
-              permissions, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, true, 'active', $6, NULL, $7, $8, $9, $9) \
-             ON CONFLICT (project_id, key) DO NOTHING",
+             (id, project_id, key, name, description, system, status, team_id, agent_name, model, \
+              prompt, permissions, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, true, 'active', $10, $6, NULL, $7, $8, $9, $9) \
+             ON CONFLICT (project_id, team_id, key) DO NOTHING",
         )
         .bind(Uuid::now_v7())
         .bind(project_id)
@@ -83,6 +84,7 @@ async fn ensure_canonical_roles(
         .bind(role.prompt_template)
         .bind(sqlx::types::Json(permissions_value))
         .bind(now)
+        .bind(team_id)
         .execute(&mut *conn)
         .await
         .map_err(|error| database_error_from(&error))?;
@@ -93,13 +95,17 @@ async fn ensure_canonical_roles(
 async fn role_id_for_key(
     conn: &mut PgConnection,
     project_id: Uuid,
+    team_id: Uuid,
     role_key: &str,
 ) -> ApiResult<Option<Uuid>> {
     let id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM roles WHERE project_id = $1 AND key = $2 AND status = 'active' LIMIT 1",
+        "SELECT id FROM roles WHERE project_id = $1 AND key = $2 AND status = 'active' \
+         AND (team_id = $3 OR team_id IS NULL) \
+         ORDER BY (team_id = $3) DESC NULLS LAST LIMIT 1",
     )
     .bind(project_id)
     .bind(role_key)
+    .bind(team_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(|error| database_error_from(&error))?;
@@ -122,7 +128,7 @@ pub async fn ensure_default_project_roster(
     now: OffsetDateTime,
 ) -> ApiResult<()> {
     let default_team_id = ensure_default_team(conn, project_id, now).await?;
-    ensure_canonical_roles(conn, project_id, now).await?;
+    ensure_canonical_roles(conn, project_id, default_team_id, now).await?;
 
     let bootstrapped: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM project_roster_bootstraps WHERE project_id = $1)",
@@ -140,7 +146,9 @@ pub async fn ensure_default_project_roster(
 
     if !bootstrapped && existing_agents == 0 {
         for agent in &DEFAULT_ROSTER {
-            let Some(role_id) = role_id_for_key(conn, project_id, agent.role_key).await? else {
+            let Some(role_id) =
+                role_id_for_key(conn, project_id, default_team_id, agent.role_key).await?
+            else {
                 continue;
             };
             sqlx::query(

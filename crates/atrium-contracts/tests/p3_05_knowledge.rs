@@ -234,11 +234,13 @@ fn decision_history_active_slice_and_list_query_contracts() {
     let slice = KnowledgeActiveSliceView {
         project_id: id(PROJECT_ID),
         role_key: Some("programmer".to_owned()),
+        team_id: None,
         documents: vec![KnowledgeActiveDocumentView {
             document_id: id(KNOWLEDGE_DOC_ID),
             stable_key: Some("role-guidelines-programmer".to_owned()),
             scope: KnowledgeScope::Role,
             role_key: Some("programmer".to_owned()),
+            team_id: None,
             title: "Programmer guidelines".to_owned(),
             summary: None,
             body: "Keep changes small.".to_owned(),

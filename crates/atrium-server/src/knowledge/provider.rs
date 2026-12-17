@@ -50,7 +50,22 @@ impl ActiveKnowledgeProvider {
         project_id: Uuid,
         role_key: Option<&str>,
     ) -> Result<ActiveKnowledgeSlice, KnowledgeServiceError> {
-        let snapshots = load_active_snapshots(&self.pool, project_id).await?;
+        self.load_slice_for_team(project_id, role_key, None).await
+    }
+
+    /// Loads the bounded active slice for a project/role, optionally including one team's scoped
+    /// knowledge in addition to project-wide entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database or corrupt-row error.
+    pub async fn load_slice_for_team(
+        &self,
+        project_id: Uuid,
+        role_key: Option<&str>,
+        team_id: Option<Uuid>,
+    ) -> Result<ActiveKnowledgeSlice, KnowledgeServiceError> {
+        let snapshots = load_active_snapshots(&self.pool, project_id, team_id).await?;
         let project_id_string = project_id.to_string();
         Ok(build_active_slice(
             &snapshots,
@@ -75,6 +90,23 @@ impl ActiveKnowledgeProvider {
         Ok(slice.to_prompt_entries())
     }
 
+    /// Loads team-scoped active knowledge converted to prompt renderer entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database or corrupt-row error.
+    pub async fn load_prompt_entries_for_team(
+        &self,
+        project_id: Uuid,
+        role_key: Option<&str>,
+        team_id: Option<Uuid>,
+    ) -> Result<Vec<KnowledgeEntry>, KnowledgeServiceError> {
+        let slice = self
+            .load_slice_for_team(project_id, role_key, team_id)
+            .await?;
+        Ok(slice.to_prompt_entries())
+    }
+
     /// Loads the active slice as the public wire read model.
     ///
     /// # Errors
@@ -85,8 +117,25 @@ impl ActiveKnowledgeProvider {
         project_id: Uuid,
         role_key: Option<&str>,
     ) -> Result<KnowledgeActiveSliceView, KnowledgeServiceError> {
-        let slice = self.load_slice(project_id, role_key).await?;
-        active_slice_to_view(&slice, project_id)
+        self.load_slice_view_for_team(project_id, role_key, None)
+            .await
+    }
+
+    /// Loads the team-scoped active slice as the public wire read model.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database, corrupt-row or internal conversion error.
+    pub async fn load_slice_view_for_team(
+        &self,
+        project_id: Uuid,
+        role_key: Option<&str>,
+        team_id: Option<Uuid>,
+    ) -> Result<KnowledgeActiveSliceView, KnowledgeServiceError> {
+        let slice = self
+            .load_slice_for_team(project_id, role_key, team_id)
+            .await?;
+        active_slice_to_view(&slice, project_id, team_id)
     }
 }
 
@@ -98,6 +147,7 @@ impl ActiveKnowledgeProvider {
 pub fn active_slice_to_view(
     slice: &ActiveKnowledgeSlice,
     project_id: Uuid,
+    team_id: Option<Uuid>,
 ) -> Result<KnowledgeActiveSliceView, KnowledgeServiceError> {
     let mut documents = Vec::with_capacity(slice.documents.len());
     for document in &slice.documents {
@@ -108,6 +158,7 @@ pub fn active_slice_to_view(
             stable_key: document.stable_key.clone(),
             scope: WireScope::from(document.scope),
             role_key: document.role_key.clone(),
+            team_id: None,
             title: document.title.clone(),
             summary: document.summary.clone(),
             body: document.body.clone(),
@@ -119,6 +170,7 @@ pub fn active_slice_to_view(
     Ok(KnowledgeActiveSliceView {
         project_id: ProjectId::from_uuid(project_id),
         role_key: slice.role_key.clone(),
+        team_id: team_id.map(atrium_contracts::ids::TeamId::from_uuid),
         documents,
         total_bytes: slice.total_bytes,
         truncated: slice.truncated,

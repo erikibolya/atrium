@@ -47,6 +47,8 @@ async fn create_parent_task(
 ) -> Uuid {
     QueueService::new(pool.clone())
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: title.to_owned(),
@@ -74,6 +76,8 @@ async fn create_blocked_task(
     let service = QueueService::new(pool.clone());
     let task = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: title.to_owned(),
@@ -207,6 +211,8 @@ async fn split_service_persists_ordered_children_idempotent_replay_and_conflicts
     let parent_id = create_parent_task(&pool, project, owner, "Parent goal", 5, at(0)).await;
     let existing_child = QueueService::new(pool.clone())
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: Some(parent_id),
             title: "Existing child".to_owned(),

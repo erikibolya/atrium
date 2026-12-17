@@ -163,6 +163,8 @@ async fn create_queued_task(
 ) -> (Uuid, Uuid) {
     let task = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: title.to_owned(),
@@ -263,6 +265,8 @@ async fn concurrent_blocked_task(
     let service = QueueService::new(pool.clone());
     let task = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: title.to_owned(),
@@ -353,6 +357,7 @@ async fn seed_agent_token(pool: &PgPool, created_by: Uuid, project: Uuid) -> Str
             .collect(),
         expires_at: None,
         project_ids: vec![project],
+        team_ids: Vec::new(),
         created_by,
         created_at: OffsetDateTime::now_utc(),
     };
@@ -392,6 +397,7 @@ async fn claim_run_task_via_http(
         os: "linux".to_owned(),
         arch: "x86_64".to_owned(),
         capabilities: WorkerCapabilities {
+            labels: Vec::new(),
             command_kinds: vec![WireCommandKind::RunTask, WireCommandKind::MergeRun],
             sandboxes: vec![SandboxMode::Process],
             toolchains: vec![ToolchainInfo {

@@ -480,6 +480,13 @@
             },
             "type": "array"
           },
+          "team_ids": {
+            "description": "Optional team allowlist; empty means all teams in the allowed projects.",
+            "items": {
+              "$ref": "#/components/schemas/TeamId"
+            },
+            "type": "array"
+          },
           "token_prefix": {
             "description": "Non-secret display prefix.",
             "type": "string"
@@ -2030,6 +2037,13 @@
             },
             "type": "array"
           },
+          "team_ids": {
+            "description": "Optional team allowlist narrowing worker claims inside the allowed projects.",
+            "items": {
+              "$ref": "#/components/schemas/TeamId"
+            },
+            "type": "array"
+          },
           "worker_id": {
             "anyOf": [
               {
@@ -2296,6 +2310,13 @@
               "null"
             ]
           },
+          "required_capabilities": {
+            "description": "Optional worker capability tags required for this task.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "retry_guidance": {
             "description": "Retry guidance text.",
             "type": [
@@ -2309,6 +2330,17 @@
               "string",
               "null"
             ]
+          },
+          "team_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TeamId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional team scope in the same project; defaults to the project default team."
           },
           "title": {
             "description": "Task title.",
@@ -2357,6 +2389,13 @@
             "description": "Requested scopes; must be non-empty known non-worker scopes.",
             "items": {
               "$ref": "#/components/schemas/Scope"
+            },
+            "type": "array"
+          },
+          "team_ids": {
+            "description": "Optional team allowlist narrowing access inside the allowed projects.",
+            "items": {
+              "$ref": "#/components/schemas/TeamId"
             },
             "type": "array"
           }
@@ -5492,6 +5531,13 @@
             },
             "type": "array"
           },
+          "team_ids": {
+            "description": "Optional team allowlist; empty means all teams in the allowed projects.",
+            "items": {
+              "$ref": "#/components/schemas/TeamId"
+            },
+            "type": "array"
+          },
           "token_prefix": {
             "description": "Non-secret display prefix.",
             "type": "string"
@@ -8348,6 +8394,14 @@
             "$ref": "#/components/schemas/ProjectId",
             "description": "Owning project."
           },
+          "required_capabilities": {
+            "default": [],
+            "description": "Worker capability tags required to run this task (in addition to its role requirements).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "retry_guidance": {
             "description": "Retry guidance carried into the next prompt.",
             "type": [
@@ -8377,6 +8431,17 @@
           "status": {
             "$ref": "#/components/schemas/TaskStatus",
             "description": "Lifecycle status."
+          },
+          "team_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TeamId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Owning team scope used for worker/token isolation and planner fair-share."
           },
           "title": {
             "description": "Short title.",
@@ -8414,6 +8479,11 @@
           "updated_at"
         ],
         "type": "object"
+      },
+      "TeamId": {
+        "description": "Canonical hyphenated UUID string identifier (team id).",
+        "format": "uuid",
+        "type": "string"
       },
       "Timestamp": {
         "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",
@@ -8784,6 +8854,16 @@
               "null"
             ]
           },
+          "required_capabilities": {
+            "description": "Replacement capability requirements; omitted leaves them unchanged, an empty array clears.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "retry_guidance": {
             "description": "New retry guidance; `Some(None)` clears it with explicit `null`.",
             "type": [
@@ -8797,6 +8877,17 @@
               "string",
               "null"
             ]
+          },
+          "team_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TeamId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New team scope in the same project; omitted leaves it unchanged."
           },
           "title": {
             "description": "New title.",
@@ -9040,6 +9131,13 @@
               }
             ],
             "description": "Optional git capability."
+          },
+          "labels": {
+            "description": "Explicit capability/team labels advertised by the worker (e.g. `playwright`, `team:e2e`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "opencode": {
             "$ref": "#/components/schemas/OpencodeCapability",

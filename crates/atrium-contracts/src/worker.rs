@@ -248,6 +248,9 @@ pub struct WorkerCapabilities {
     /// Optional shell capability description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
+    /// Explicit capability/team labels advertised by the worker (e.g. `playwright`, `team:e2e`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 /// Worker capacity announcement.
@@ -289,15 +292,9 @@ impl Validate for WorkerCapacity {
                 u64::from(MAX_WORKER_BUILD_CAPACITY_SLOTS),
             );
         }
-        for (index, label) in self.labels.iter().enumerate() {
-            if label.is_empty() || label.len() > 64 {
-                issues.push(ValidationIssue::body(
-                    format!("/labels/{index}"),
-                    "invalid_format",
-                    "Capacity labels must be 1..=64 characters.",
-                ));
-            }
-        }
+        let (label_issues, _) =
+            crate::capabilities::normalize_requirement_tags(Vec::new(), "/labels", &self.labels);
+        issues.extend(label_issues);
         issues
     }
 }
@@ -372,6 +369,12 @@ impl Validate for RegisterRequest {
                 "OpenCode version is required.",
             ));
         }
+        let (label_issues, _) = crate::capabilities::normalize_requirement_tags(
+            Vec::new(),
+            "/capabilities/labels",
+            &self.capabilities.labels,
+        );
+        issues.extend(label_issues);
         for mut issue in self.capacity.validation_issues() {
             issue.path = format!("/capacity{}", issue.path);
             issues.push(issue);

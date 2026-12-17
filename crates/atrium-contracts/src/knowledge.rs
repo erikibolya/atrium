@@ -20,7 +20,7 @@ use atrium_core::knowledge::{
 };
 
 use crate::common::{ActorRef, CursorPage, Metadata};
-use crate::ids::{AccountId, KnowledgeDocumentId, ProjectId};
+use crate::ids::{AccountId, KnowledgeDocumentId, ProjectId, TeamId};
 use crate::time::Timestamp;
 use crate::validation::{Validate, ValidationIssue};
 
@@ -334,6 +334,9 @@ pub struct ProposeKnowledgeRequest {
     /// Canonical role key (`programmer`, `reviewer`, `orchestrator`, `qa`) for role scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
+    /// Optional team scope restricting the document to one team (omitted = project-wide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
     /// Optional stable key for supersede chains; curator keys are reserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_key: Option<String>,
@@ -401,6 +404,9 @@ pub struct KnowledgeListQuery {
     /// Optional role key filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
+    /// Optional team scope filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
     /// Optional exact stable key filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_key: Option<String>,
@@ -477,6 +483,9 @@ pub struct KnowledgeDocumentView {
     /// Canonical role key for role-scoped documents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
+    /// Team scope when restricted to one team (omitted = project-wide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
     /// Lifecycle status.
     pub status: KnowledgeDocumentStatus,
     /// Origin of this version (`proposal` or `curator`).
@@ -665,6 +674,9 @@ pub struct KnowledgeActiveDocumentView {
     /// Role key for role-scoped entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
+    /// Team scope when restricted to one team (omitted = project-wide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
     /// Bounded redacted title.
     pub title: String,
     /// Bounded redacted summary.
@@ -689,6 +701,9 @@ pub struct KnowledgeActiveSliceView {
     /// Role key requested (`None` selects project-scoped guidance only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
+    /// Team scope requested (`None` selects project-wide guidance only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
     /// Ordered bounded active entries.
     #[serde(default)]
     pub documents: Vec<KnowledgeActiveDocumentView>,

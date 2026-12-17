@@ -167,6 +167,7 @@ export interface BoardQueryParams {
   tab?: BoardTab;
   q?: string;
   priority?: number;
+  team_id?: string;
   expanded?: string[];
   include_cancelled?: boolean;
   limit?: number;
@@ -183,6 +184,8 @@ export interface TaskView {
   kind: TaskKind;
   status: TaskStatus;
   priority: number;
+  team_id?: string;
+  required_capabilities?: string[];
   role_key?: string;
   acceptance_criteria?: string;
   retry_guidance?: string;
@@ -296,6 +299,8 @@ export interface CreateTaskInput {
   kind?: TaskKind;
   priority?: number;
   parent_id?: string;
+  team_id?: string;
+  required_capabilities?: string[];
   acceptance_criteria?: string;
   retry_guidance?: string;
   role_key?: string;
@@ -337,6 +342,8 @@ export interface UpdateTaskInput {
   description?: string | null;
   priority?: number;
   parent_id?: string | null;
+  team_id?: string;
+  required_capabilities?: string[];
   acceptance_criteria?: string | null;
   retry_guidance?: string | null;
   role_key?: string | null;
@@ -718,6 +725,7 @@ export interface ProjectMetricsQuery {
   to?: string;
   bucket?: "hour" | "day";
   role_key?: string;
+  team_id?: string;
 }
 
 export interface RoleCapacityMetricsView {
@@ -846,6 +854,7 @@ export interface RoleView {
   status: string;
   team_id?: string;
   team_name?: string;
+  required_capabilities?: string[];
   agent_name: string;
   model?: string;
   prompt: string;
@@ -873,6 +882,7 @@ export interface CreateRoleInput {
   name: string;
   description?: string;
   team_id?: string;
+  required_capabilities?: string[];
   agent_name?: string;
   model?: string;
   prompt?: string;

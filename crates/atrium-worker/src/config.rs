@@ -57,6 +57,8 @@ pub const CAPACITY_ENV: &str = "ATRIUM_WORKER_CAPACITY";
 pub const BUILD_CAPACITY_ENV: &str = "ATRIUM_WORKER_BUILD_CAPACITY";
 /// Environment variable toggling startup/idle cleanup of stale build directories (`1`/`0`).
 pub const BUILD_CLEANUP_ENV: &str = "ATRIUM_WORKER_BUILD_CLEANUP";
+/// Environment variable holding comma-separated explicit capability/team labels.
+pub const CAPABILITY_TAGS_ENV: &str = "ATRIUM_WORKER_CAPABILITY_TAGS";
 /// Environment variable holding the claim poll interval in milliseconds.
 pub const POLL_INTERVAL_ENV: &str = "ATRIUM_WORKER_POLL_INTERVAL_MS";
 /// Environment variable holding the heartbeat interval in milliseconds.
@@ -165,6 +167,7 @@ pub struct WorkerConfig {
     capacity: u32,
     build_capacity: u32,
     build_cleanup_enabled: bool,
+    capability_tags: Vec<String>,
     poll_interval: Duration,
     heartbeat_interval: Duration,
     lease_ttl: Duration,
@@ -204,6 +207,7 @@ impl fmt::Debug for WorkerConfig {
             .field("capacity", &self.capacity)
             .field("build_capacity", &self.build_capacity)
             .field("build_cleanup_enabled", &self.build_cleanup_enabled)
+            .field("capability_tags", &self.capability_tags)
             .field("poll_interval", &self.poll_interval)
             .field("heartbeat_interval", &self.heartbeat_interval)
             .field("lease_ttl", &self.lease_ttl)
@@ -260,6 +264,9 @@ pub enum ConfigError {
     /// A boolean setting is not a recognized true/false value.
     #[error("{0} must be 1/0, true/false, yes/no or on/off")]
     InvalidBoolean(&'static str),
+    /// Capability tags setting is malformed.
+    #[error("ATRIUM_WORKER_CAPABILITY_TAGS contains an invalid tag")]
+    InvalidCapabilityTags,
     /// Local worker key state could not be loaded or created.
     #[error("worker_key state under ATRIUM_WORKER_DATA_DIR is unavailable or malformed")]
     WorkerKeyState,
@@ -616,6 +623,22 @@ impl WorkerConfig {
             Some("0" | "false" | "no" | "off") => false,
             Some(_) => return Err(ConfigError::InvalidBoolean(BUILD_CLEANUP_ENV)),
         };
+        let mut capability_tags = Vec::new();
+        if let Some(raw) = lookup_trimmed(&lookup, CAPABILITY_TAGS_ENV) {
+            for raw_tag in raw
+                .split(|character: char| character == ',' || character.is_whitespace())
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+            {
+                let Some(tag) = atrium_contracts::capabilities::normalize_capability_tag(raw_tag)
+                else {
+                    return Err(ConfigError::InvalidCapabilityTags);
+                };
+                if !capability_tags.iter().any(|existing| existing == &tag) {
+                    capability_tags.push(tag);
+                }
+            }
+        }
         let poll_interval = parse_millis(
             &lookup,
             POLL_INTERVAL_ENV,
@@ -651,6 +674,7 @@ impl WorkerConfig {
             capacity,
             build_capacity,
             build_cleanup_enabled,
+            capability_tags,
             poll_interval,
             heartbeat_interval,
             lease_ttl,
@@ -704,6 +728,12 @@ impl WorkerConfig {
     #[must_use]
     pub fn tmp_root(&self) -> &Path {
         &self.tmp_root
+    }
+
+    /// Explicit capability/team labels advertised at register/heartbeat.
+    #[must_use]
+    pub fn capability_tags(&self) -> &[String] {
+        &self.capability_tags
     }
 
     /// Allowlisted toolchain directories.

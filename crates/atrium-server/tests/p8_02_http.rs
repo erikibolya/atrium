@@ -453,6 +453,7 @@ async fn brief_links_respect_project_and_knowledge_lifecycle() {
             scopes: vec![Scope::parse("worker:claim").unwrap()],
             expires_at: None,
             project_ids: vec![project],
+            team_ids: Vec::new(),
             created_by: owner,
             created_at: OffsetDateTime::now_utc(),
         })

@@ -330,6 +330,8 @@ impl FeedbackService {
                 description: None,
                 priority: None,
                 parent_id: None,
+                team_id: None,
+                required_capabilities: None,
                 role_key: None,
                 acceptance_criteria: None,
                 retry_guidance: Some(validated.clone()),
@@ -785,6 +787,8 @@ impl FeedbackService {
                 &CreateTaskInput {
                     project_id: task.project_id,
                     parent_id: Some(task.id),
+                    team_id: task.team_id,
+                    required_capabilities: task.required_capabilities.clone(),
                     title: child.title.clone(),
                     description: child.description.clone(),
                     kind: child.kind,
@@ -963,6 +967,8 @@ pub fn task_view_from_record(task: &TaskRecord) -> Result<TaskView, FeedbackErro
         id: TaskId::from_uuid(task.id),
         project_id: ProjectId::from_uuid(task.project_id),
         parent_id: task.parent_id.map(TaskId::from_uuid),
+        team_id: task.team_id.map(atrium_contracts::ids::TeamId::from_uuid),
+        required_capabilities: task.required_capabilities.clone(),
         depends_on_task_ids: task
             .depends_on_task_ids
             .iter()

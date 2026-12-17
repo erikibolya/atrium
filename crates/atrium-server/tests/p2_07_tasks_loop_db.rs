@@ -756,6 +756,8 @@ async fn task_queue_trigger_cancel_and_project_loop_claim_gating() {
     let service = QueueService::new(app.pool.clone());
     let ready_task = service
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id: project,
             parent_id: None,
             title: "Direct ready trigger".to_owned(),

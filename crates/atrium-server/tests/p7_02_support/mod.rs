@@ -348,6 +348,7 @@ pub async fn create_pat_record(
         read_only,
         expires_at,
         project_ids: project_ids.to_vec(),
+        team_ids: Vec::new(),
         created_at,
     };
     TokenRepository::new(pool.clone())
@@ -397,6 +398,7 @@ pub async fn create_agent_token_record(
             .collect(),
         expires_at,
         project_ids: project_ids.to_vec(),
+        team_ids: Vec::new(),
         created_by,
         created_at,
     };

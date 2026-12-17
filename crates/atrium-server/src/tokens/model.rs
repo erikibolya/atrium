@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use atrium_contracts::ids::{AccountId, AgentTokenId, PatId, ProjectId};
+use atrium_contracts::ids::{AccountId, AgentTokenId, PatId, ProjectId, TeamId};
 use atrium_contracts::scopes::Scope;
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::tokens::{AgentTokenView, PersonalAccessTokenView};
@@ -54,6 +54,8 @@ pub struct PatRecord {
     pub updated_at: OffsetDateTime,
     /// Project allowlist.
     pub project_ids: Vec<Uuid>,
+    /// Team allowlist (empty means all teams in allowed projects).
+    pub team_ids: Vec<Uuid>,
 }
 
 impl fmt::Debug for PatRecord {
@@ -73,6 +75,7 @@ impl fmt::Debug for PatRecord {
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .field("project_ids", &self.project_ids)
+            .field("team_ids", &self.team_ids)
             .finish()
     }
 }
@@ -95,6 +98,12 @@ impl PatRecord {
                 .iter()
                 .copied()
                 .map(ProjectId::from_uuid)
+                .collect(),
+            team_ids: self
+                .team_ids
+                .iter()
+                .copied()
+                .map(TeamId::from_uuid)
                 .collect(),
             read_only: self.read_only,
             expires_at: self.expires_at.map(timestamp_from_datetime).transpose()?,
@@ -127,6 +136,8 @@ pub struct NewPat {
     pub expires_at: Option<OffsetDateTime>,
     /// Project allowlist (non-empty).
     pub project_ids: Vec<Uuid>,
+    /// Team allowlist (empty means all teams in allowed projects).
+    pub team_ids: Vec<Uuid>,
     /// Creation timestamp.
     pub created_at: OffsetDateTime,
 }
@@ -144,6 +155,7 @@ impl fmt::Debug for NewPat {
             .field("read_only", &self.read_only)
             .field("expires_at", &self.expires_at)
             .field("project_ids", &self.project_ids)
+            .field("team_ids", &self.team_ids)
             .field("created_at", &self.created_at)
             .finish()
     }
@@ -176,6 +188,8 @@ pub struct AgentTokenRecord {
     pub updated_at: OffsetDateTime,
     /// Project allowlist.
     pub project_ids: Vec<Uuid>,
+    /// Team allowlist (empty means all teams in allowed projects).
+    pub team_ids: Vec<Uuid>,
 }
 
 impl fmt::Debug for AgentTokenRecord {
@@ -194,6 +208,7 @@ impl fmt::Debug for AgentTokenRecord {
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .field("project_ids", &self.project_ids)
+            .field("team_ids", &self.team_ids)
             .finish()
     }
 }
@@ -218,6 +233,12 @@ impl AgentTokenRecord {
                 .iter()
                 .copied()
                 .map(ProjectId::from_uuid)
+                .collect(),
+            team_ids: self
+                .team_ids
+                .iter()
+                .copied()
+                .map(TeamId::from_uuid)
                 .collect(),
             worker_id: None,
             expires_at: self.expires_at.map(timestamp_from_datetime).transpose()?,
@@ -247,6 +268,8 @@ pub struct NewAgentToken {
     pub expires_at: Option<OffsetDateTime>,
     /// Project allowlist (non-empty).
     pub project_ids: Vec<Uuid>,
+    /// Team allowlist (empty means all teams in allowed projects).
+    pub team_ids: Vec<Uuid>,
     /// Account that creates the token.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -264,6 +287,7 @@ impl fmt::Debug for NewAgentToken {
             .field("scopes", &self.scopes)
             .field("expires_at", &self.expires_at)
             .field("project_ids", &self.project_ids)
+            .field("team_ids", &self.team_ids)
             .field("created_by", &self.created_by)
             .field("created_at", &self.created_at)
             .finish()

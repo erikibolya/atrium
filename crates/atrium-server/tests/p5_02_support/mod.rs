@@ -359,6 +359,7 @@ pub async fn create_agent_token(pool: &PgPool, created_by: Uuid, project_ids: &[
         scopes: vec![Scope::parse("worker:claim").expect("scope")],
         expires_at: None,
         project_ids: project_ids.to_vec(),
+        team_ids: Vec::new(),
         created_by,
         created_at: OffsetDateTime::now_utc(),
     };
@@ -378,6 +379,8 @@ pub async fn create_task(
 ) -> Uuid {
     QueueService::new(pool.clone())
         .create_task(&CreateTaskInput {
+            required_capabilities: Vec::new(),
+            team_id: None,
             project_id,
             parent_id: None,
             title: title.to_owned(),

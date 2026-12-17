@@ -266,6 +266,8 @@ async fn create_intake(
         &CreateTaskInput {
             project_id,
             parent_id: None,
+            team_id: None,
+            required_capabilities: Vec::new(),
             title,
             description: Some(description),
             kind,

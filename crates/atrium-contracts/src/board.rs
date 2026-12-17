@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::MAX_PAGE_LIMIT;
 use crate::domain::{TaskKind, TaskStatus};
-use crate::ids::{ProjectId, TaskId};
+use crate::ids::{ProjectId, TaskId, TeamId};
 use crate::time::Timestamp;
 use crate::validation::{Validate, ValidationIssue, push_bounds, push_bounds_i64};
 
@@ -280,6 +280,9 @@ pub struct BoardQuery {
     /// Root priority exact-match filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
+    /// Optional team scope filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
     /// Optional literal case-insensitive search text (trimmed, max 200 chars).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q: Option<String>,

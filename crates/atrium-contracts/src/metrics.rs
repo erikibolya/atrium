@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::FailureReason;
-use crate::ids::{CommandId, ProjectId, WorkerId};
+use crate::ids::{CommandId, ProjectId, TeamId, WorkerId};
 use crate::ops::ProjectLoopState;
 use crate::projects::ProjectStatus;
 use crate::time::Timestamp;
@@ -103,6 +103,9 @@ pub struct MetricsQuery {
     /// UTC bucket size (`hour` or `day`); defaults to `hour`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<MetricsBucket>,
+    /// Optional team scope filter for project metrics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
 }
 
 impl Validate for MetricsQuery {

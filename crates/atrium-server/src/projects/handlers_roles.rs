@@ -60,6 +60,9 @@ pub struct RoleExtView {
     /// Team scope (`None` = shared role library).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team_id: Option<Uuid>,
+    /// Worker capability tags required for this role (and its reviewer when used for review).
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
     /// Resolved team display name when team-scoped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team_name: Option<String>,
@@ -105,9 +108,12 @@ pub struct CreateRoleBody {
     /// Optional description.
     #[serde(default)]
     pub description: Option<String>,
-    /// Optional team scope (omitted = shared role).
+    /// Optional team scope (omitted = project default team).
     #[serde(default)]
     pub team_id: Option<Uuid>,
+    /// Optional worker capability requirement tags.
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
     /// Optional agent name.
     #[serde(default)]
     pub agent_name: Option<String>,
@@ -135,6 +141,9 @@ pub struct UpdateRoleBody {
     /// Optional team scope acknowledgement; changing it is rejected as immutable.
     #[serde(default)]
     pub team_id: Option<Uuid>,
+    /// Replacement worker capability requirement tags.
+    #[serde(default)]
+    pub required_capabilities: Option<Vec<String>>,
     /// New agent name.
     #[serde(default)]
     pub agent_name: Option<String>,
@@ -314,6 +323,7 @@ async fn role_ext_view(conn: &mut PgConnection, role: &RoleRow) -> ApiResult<Rol
         is_system: base.is_system,
         status: role.status.clone(),
         team_id: role.team_id,
+        required_capabilities: role.required_capabilities.clone(),
         team_name,
         agent_name: role.agent_name.clone(),
         model: role.model.clone(),
@@ -480,13 +490,29 @@ async fn create_role(
         body.permissions.as_ref(),
         &mut issues,
     );
+    let (mut tag_issues, required_capabilities) =
+        atrium_contracts::capabilities::normalize_requirement_tags(
+            Vec::new(),
+            "/required_capabilities",
+            &body.required_capabilities,
+        );
+    issues.append(&mut tag_issues);
     if !issues.is_empty() {
         return Err(body_validation_failed(issues));
     }
-    if let Some(team_id) = body.team_id {
-        teams::validate_team_in_project_in_tx(&mut tx, project_id, Some(team_id), true, "/team_id")
-            .await?;
-    }
+    let team_id = match body.team_id {
+        Some(team_id) => {
+            teams::validate_team_in_project_in_tx(
+                &mut tx,
+                project_id,
+                Some(team_id),
+                true,
+                "/team_id",
+            )
+            .await?
+        }
+        None => Some(teams::default_team_id_in_tx(&mut tx, project_id).await?),
+    };
     let now = state.auth().now();
     let role_id = Uuid::now_v7();
     let description = body.description.clone().unwrap_or_default();
@@ -506,16 +532,17 @@ async fn create_role(
     let permissions = body.permissions.clone().unwrap_or_default();
     sqlx::query(
         "INSERT INTO roles \
-         (id, project_id, key, name, description, system, status, team_id, agent_name, model, \
-          prompt, permissions, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, false, 'active', $6, $7, $8, $9, $10, $11, $11)",
+         (id, project_id, key, name, description, system, status, team_id, required_capabilities, \
+          agent_name, model, prompt, permissions, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, false, 'active', $6, $7, $8, $9, $10, $11, $12, $12)",
     )
     .bind(role_id)
     .bind(project_id)
     .bind(&body.key)
     .bind(body.name.trim())
     .bind(&description)
-    .bind(body.team_id)
+    .bind(team_id)
+    .bind(&required_capabilities)
     .bind(&agent_name)
     .bind(model.as_deref())
     .bind(&prompt)
@@ -523,7 +550,7 @@ async fn create_role(
     .bind(now)
     .execute(tx.as_mut())
     .await
-    .map_err(|error| write_error(&error, "Role key already exists in this project."))?;
+    .map_err(|error| write_error(&error, "Role key already exists in this team."))?;
     let role = store::fetch_role(tx.as_mut(), project_id, role_id)
         .await?
         .ok_or_else(ApiError::internal_error)?;
@@ -595,12 +622,26 @@ async fn update_role(
         body.permissions.as_ref(),
         &mut issues,
     );
+    let normalized_capabilities = match &body.required_capabilities {
+        Some(tags) => {
+            let (mut tag_issues, normalized) =
+                atrium_contracts::capabilities::normalize_requirement_tags(
+                    Vec::new(),
+                    "/required_capabilities",
+                    tags,
+                );
+            issues.append(&mut tag_issues);
+            Some(normalized)
+        }
+        None => None,
+    };
     let has_mutation = body.name.is_some()
         || body.description.is_some()
         || body.agent_name.is_some()
         || body.model.is_some()
         || body.prompt.is_some()
-        || body.permissions.is_some();
+        || body.permissions.is_some()
+        || body.required_capabilities.is_some();
     if !has_mutation {
         issues.push(ValidationIssue::body(
             "",
@@ -633,6 +674,9 @@ async fn update_role(
     if has_permissions {
         changed_fields.push("permissions");
     }
+    if body.required_capabilities.is_some() {
+        changed_fields.push("required_capabilities");
+    }
     let name = body
         .name
         .as_deref()
@@ -658,10 +702,13 @@ async fn update_role(
         .permissions
         .clone()
         .unwrap_or_else(|| role.permissions.clone());
+    let required_capabilities = normalized_capabilities
+        .clone()
+        .unwrap_or_else(|| role.required_capabilities.clone());
     let now = state.auth().now();
     sqlx::query(
         "UPDATE roles SET name = $3, description = $4, agent_name = $5, model = $6, \
-         prompt = $7, permissions = $8, updated_at = $9 \
+         prompt = $7, permissions = $8, required_capabilities = $10, updated_at = $9 \
          WHERE project_id = $1 AND id = $2 AND status = 'active'",
     )
     .bind(project_id)
@@ -673,6 +720,7 @@ async fn update_role(
     .bind(&prompt)
     .bind(Json(serde_json::Value::Object(permissions)))
     .bind(now)
+    .bind(&required_capabilities)
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;

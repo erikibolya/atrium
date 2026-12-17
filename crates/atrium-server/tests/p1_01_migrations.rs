@@ -288,6 +288,8 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "model",
             "prompt",
             "permissions",
+            // Added additively by forward migration 0033_team_runtime_capabilities.sql (P9-05).
+            "required_capabilities",
         ]),
     );
     tables.insert(
@@ -336,6 +338,8 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "build_capacity_slots",
             "build_capacity_override",
             "recommended_capacity_slots",
+            // Added additively by forward migration 0033_team_runtime_capabilities.sql (P9-05).
+            "capability_tags",
         ]),
     );
     tables.insert(
@@ -496,8 +500,8 @@ async fn assert_schema_indexes(pool: &PgPool) {
         "agent_token_projects_project_id_idx",
         "project_memberships_account_id_idx",
         "project_memberships_created_by_idx",
-        "roles_project_key_key",
         "roles_project_status_idx",
+        "roles_project_team_key_key",
         "agent_instances_project_id_idx",
         "agent_instances_role_id_idx",
         "workers_worker_key_key",

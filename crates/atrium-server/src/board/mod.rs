@@ -51,6 +51,7 @@ const BOARD_QUERY_PARAMS: &[&str] = &[
     "status",
     "kind",
     "priority",
+    "team_id",
     "q",
     "expanded",
     "include_cancelled",
@@ -93,6 +94,11 @@ async fn get_board(
     )
     .await?;
     let query = parse_board_query(request.uri())?;
+    if let Some(team_id) = query.team_id
+        && !actor.allows_team(Some(team_id.as_uuid()))
+    {
+        return Err(ApiError::not_found());
+    }
     let server_time = timestamp_from_datetime(state.auth().now())?;
     let snapshot =
         service::load_board_snapshot_in_tx(&mut tx, project_id, &query, server_time).await?;
@@ -191,6 +197,8 @@ fn parse_board_query(uri: &axum::http::Uri) -> ApiResult<BoardQuery> {
     let priority = single_query_value(&params, "priority")?
         .map(|raw| parse_i32_query(raw, "priority"))
         .transpose()?;
+    let team_id = crate::api::http::parse_query_uuid(&params, "team_id")?
+        .map(atrium_contracts::ids::TeamId::from_uuid);
     let q = match single_query_value(&params, "q")? {
         Some(raw) if !raw.trim().is_empty() => Some(raw.to_owned()),
         _ => None,
@@ -223,6 +231,7 @@ fn parse_board_query(uri: &axum::http::Uri) -> ApiResult<BoardQuery> {
         status,
         kind,
         priority,
+        team_id,
         q,
         expanded,
         include_cancelled,

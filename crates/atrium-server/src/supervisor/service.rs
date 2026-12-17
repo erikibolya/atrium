@@ -72,6 +72,7 @@ struct StateRow {
 struct ReadyTaskRow {
     task_id: Uuid,
     project_id: Uuid,
+    team_id: Option<Uuid>,
     priority: i32,
     created_at: OffsetDateTime,
     kind: TaskKind,
@@ -83,6 +84,8 @@ struct PlannerProjectRow {
     loop_state: ProjectLoopState,
     base_capacity: u32,
     boosts: Vec<BoostSnapshot>,
+    team_boosts: BTreeMap<Uuid, Vec<BoostSnapshot>>,
+    team_in_flight: BTreeMap<Uuid, u32>,
 }
 
 /// PostgreSQL-backed supervisor service.
@@ -180,12 +183,21 @@ impl SupervisorService {
             load_worker_capacity_in_tx(&mut tx, now, self.config.worker_offline_after).await?;
         let pool_capacity = worker_snapshot.capacity;
 
-        let projects =
+        let mut projects =
             load_planner_projects_in_tx(&mut tx, now, &self.config, pool_capacity).await?;
         let active_project_ids: Vec<Uuid> =
             projects.iter().map(|project| project.project_id).collect();
-        let (ready_tasks, in_flight_by_project, existing_commands) =
+        let (ready_tasks, in_flight_by_project, in_flight_by_team, existing_commands) =
             load_ready_snapshot_locked_in_tx(&mut tx, &active_project_ids).await?;
+        for project in &mut projects {
+            project.team_in_flight = in_flight_by_team
+                .iter()
+                .filter_map(|((project_id, team_id), active)| {
+                    (*project_id == project.project_id && *active > 0)
+                        .then_some((*team_id, *active))
+                })
+                .collect();
+        }
         let ready_by_id: BTreeMap<Uuid, &ReadyTaskRow> = ready_tasks
             .iter()
             .map(|task| (task.task_id, task))
@@ -215,6 +227,8 @@ impl SupervisorService {
                     loop_state: project.loop_state,
                     base_capacity: project.base_capacity,
                     boosts: project.boosts.clone(),
+                    team_boosts: project.team_boosts.clone(),
+                    team_in_flight: project.team_in_flight.clone(),
                 })
                 .collect();
             let planner_tasks: Vec<PlannerTask> = ready_tasks
@@ -224,6 +238,7 @@ impl SupervisorService {
                     PlannerTask {
                         task_id: task.task_id,
                         project_id: task.project_id,
+                        team_id: task.team_id,
                         priority: task.priority,
                         created_at: task.created_at,
                         kind: task.kind,
@@ -1713,11 +1728,22 @@ async fn load_planner_projects_in_tx(
             .iter()
             .map(crate::budgets::boosts::BoostRecord::snapshot)
             .collect();
+        let mut team_boosts: BTreeMap<Uuid, Vec<BoostSnapshot>> = BTreeMap::new();
+        for record in &records {
+            if let Some(team_id) = record.team_id {
+                team_boosts
+                    .entry(team_id)
+                    .or_default()
+                    .push(record.snapshot());
+            }
+        }
         projects.push(PlannerProjectRow {
             project_id,
             loop_state,
             base_capacity,
             boosts,
+            team_boosts,
+            team_in_flight: BTreeMap::new(),
         });
     }
     Ok(projects)
@@ -1737,13 +1763,21 @@ fn project_base_capacity(settings: &Value, fallback: u32) -> u32 {
 async fn load_ready_snapshot_locked_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     active_project_ids: &[Uuid],
-) -> Result<(Vec<ReadyTaskRow>, BTreeMap<Uuid, u32>, BTreeMap<Uuid, Uuid>), SupervisorError> {
+) -> Result<
+    (
+        Vec<ReadyTaskRow>,
+        BTreeMap<Uuid, u32>,
+        BTreeMap<(Uuid, Uuid), u32>,
+        BTreeMap<Uuid, Uuid>,
+    ),
+    SupervisorError,
+> {
     for _ in 0..SNAPSHOT_RETRY_LIMIT {
         let task_rows = if active_project_ids.is_empty() {
             Vec::new()
         } else {
             sqlx::query(
-                "SELECT id, project_id, kind, priority, created_at FROM tasks \
+                "SELECT id, project_id, team_id, kind, priority, created_at FROM tasks \
                  WHERE status = 'ready' AND deleted_at IS NULL AND project_id = ANY($1) \
                    AND NOT EXISTS ( \
                        SELECT 1 FROM task_dependencies td \
@@ -1762,6 +1796,7 @@ async fn load_ready_snapshot_locked_in_tx(
         for row in &task_rows {
             let task_id: Uuid = row.try_get("id")?;
             let project_id: Uuid = row.try_get("project_id")?;
+            let team_id: Option<Uuid> = row.try_get("team_id")?;
             let kind_raw: String = row.try_get("kind")?;
             let kind = parse_task_kind(&kind_raw).ok_or(SupervisorError::CorruptRow)?;
             let priority: i32 = row.try_get("priority")?;
@@ -1770,6 +1805,7 @@ async fn load_ready_snapshot_locked_in_tx(
             ready_tasks.push(ReadyTaskRow {
                 task_id,
                 project_id,
+                team_id,
                 priority,
                 created_at,
                 kind,
@@ -1871,7 +1907,42 @@ async fn load_ready_snapshot_locked_in_tx(
                 in_flight.insert(project_id, active);
             }
         }
-        return Ok((ready_tasks, in_flight, existing_commands));
+        let team_in_flight_rows = if active_project_ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query(
+                "SELECT t.project_id, t.team_id, COUNT(*)::bigint AS active FROM ( \
+                    SELECT wc.id AS lane_id, wc.task_id \
+                    FROM worker_commands wc \
+                    WHERE wc.status IN ('queued', 'claimed', 'running') \
+                    UNION ALL \
+                    SELECT r.id AS lane_id, r.task_id \
+                    FROM runs r \
+                    WHERE r.status IN ('starting', 'running', 'waiting_for_approval') \
+                      AND NOT EXISTS ( \
+                        SELECT 1 FROM worker_commands wc2 \
+                        WHERE wc2.run_id = r.id AND wc2.status IN ('queued', 'claimed', 'running') \
+                      ) \
+                 ) lanes JOIN tasks t ON t.id = lanes.task_id \
+                 WHERE t.team_id IS NOT NULL AND t.project_id = ANY($1) \
+                   AND t.deleted_at IS NULL \
+                 GROUP BY t.project_id, t.team_id ORDER BY t.project_id, t.team_id",
+            )
+            .bind(active_project_ids)
+            .fetch_all(tx.as_mut())
+            .await?
+        };
+        let mut in_flight_by_team = BTreeMap::new();
+        for row in &team_in_flight_rows {
+            let project_id: Uuid = row.try_get("project_id")?;
+            let team_id: Uuid = row.try_get("team_id")?;
+            let active: i64 = row.try_get("active")?;
+            let active = u32::try_from(active.max(0)).unwrap_or(u32::MAX);
+            if active > 0 {
+                in_flight_by_team.insert((project_id, team_id), active);
+            }
+        }
+        return Ok((ready_tasks, in_flight, in_flight_by_team, existing_commands));
     }
     Err(SupervisorError::Internal(
         "could not lock a consistent ready snapshot",

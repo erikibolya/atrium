@@ -54,7 +54,7 @@ pub const PROJECT_METRICS_READ_SCOPES: &[&str] = &["project:read", "run:read"];
 pub const OPS_METRICS_READ_SCOPES: &[&str] = &["ops:read", "ops:admin"];
 
 const METRICS_QUERY_PARAMS: &[&str] = &["from", "to", "bucket"];
-const PROJECT_METRICS_QUERY_PARAMS: &[&str] = &["from", "to", "bucket", "role_key"];
+const PROJECT_METRICS_QUERY_PARAMS: &[&str] = &["from", "to", "bucket", "role_key", "team_id"];
 
 /// Returns the metrics router merged by [`crate::build_router`].
 pub fn router() -> Router<AppState> {
@@ -98,6 +98,11 @@ async fn get_project_metrics(
     )
     .await?;
     let (query, role_key) = parse_metrics_query_with_role(request.uri(), true)?;
+    if let Some(team_id) = query.team_id
+        && !actor.allows_team(Some(team_id.as_uuid()))
+    {
+        return Err(ApiError::not_found());
+    }
     let now = state.auth().now();
     let service = metrics_service_for(&state);
     let view = service
@@ -198,6 +203,12 @@ fn parse_metrics_query_with_role(
     let bucket = single_query_value(&params, "bucket")?
         .map(parse_bucket_query)
         .transpose()?;
+    let team_id = if allow_role_key {
+        crate::api::http::parse_query_uuid(&params, "team_id")?
+            .map(atrium_contracts::ids::TeamId::from_uuid)
+    } else {
+        None
+    };
     let role_key = if allow_role_key {
         let raw = single_query_value(&params, "role_key")?;
         match raw {
@@ -217,7 +228,12 @@ fn parse_metrics_query_with_role(
     } else {
         None
     };
-    let query = MetricsQuery { from, to, bucket };
+    let query = MetricsQuery {
+        from,
+        to,
+        bucket,
+        team_id,
+    };
     query.validate().map_err(query_validation_failed)?;
     Ok((query, role_key))
 }

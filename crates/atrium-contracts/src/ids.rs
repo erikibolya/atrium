@@ -210,6 +210,102 @@ define_id!(
     TaskId,
     "task id"
 );
+/// Stable identifier of a project team.
+///
+/// Team rows predate the UUIDv7 convention (project bootstrap uses `gen_random_uuid()`), so this
+/// wire id accepts any canonical hyphenated UUID while still serializing as a string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TeamId(Uuid);
+
+impl TeamId {
+    /// Creates a team id from a UUID value.
+    #[must_use]
+    pub const fn from_uuid(value: Uuid) -> Self {
+        Self(value)
+    }
+
+    /// Creates a team id from a UUID value.
+    #[must_use]
+    pub const fn new(value: Uuid) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying UUID.
+    #[must_use]
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+
+    /// Parses a canonical hyphenated UUID string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WireIdError::InvalidFormat`] when the string is not a canonical UUID.
+    pub fn parse(value: &str) -> Result<Self, WireIdError> {
+        Uuid::parse_str(value)
+            .map(Self)
+            .map_err(|_| WireIdError::InvalidFormat)
+    }
+}
+
+impl From<Uuid> for TeamId {
+    fn from(value: Uuid) -> Self {
+        Self(value)
+    }
+}
+
+impl From<TeamId> for Uuid {
+    fn from(value: TeamId) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for TeamId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0.hyphenated())
+    }
+}
+
+impl FromStr for TeamId {
+    type Err = WireIdError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for TeamId {
+    type Error = WireIdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<TeamId> for String {
+    fn from(value: TeamId) -> Self {
+        value.to_string()
+    }
+}
+
+impl JsonSchema for TeamId {
+    fn schema_name() -> Cow<'static, str> {
+        "TeamId".into()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        concat!(module_path!(), "::TeamId").into()
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "format": "uuid",
+            "description": "Canonical hyphenated UUID string identifier (team id).",
+        })
+    }
+}
 define_id!(
     /// Stable identifier of one run attempt.
     RunId,

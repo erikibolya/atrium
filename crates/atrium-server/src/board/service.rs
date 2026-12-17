@@ -71,12 +71,22 @@ pub async fn load_board_snapshot_in_tx(
         .transpose()?;
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
 
-    let sql = format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
-         ORDER BY id ASC"
-    );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(project_id)
+    let sql = if query.team_id.is_some() {
+        format!(
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
+             AND team_id = $2 ORDER BY id ASC"
+        )
+    } else {
+        format!(
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
+             ORDER BY id ASC"
+        )
+    };
+    let mut sql_query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(project_id);
+    if let Some(team_id) = query.team_id {
+        sql_query = sql_query.bind(team_id.as_uuid());
+    }
+    let rows = sql_query
         .fetch_all(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
@@ -256,9 +266,12 @@ fn board_scope(project_id: Uuid, query: &BoardQuery) -> String {
         .priority
         .map_or_else(String::new, |value| value.to_string());
     let q = query.q.as_deref().map_or("", str::trim);
+    let team = query
+        .team_id
+        .map_or_else(String::new, |id| id.as_uuid().to_string());
     format!(
         "board:v1:project={project_id}:tab={tab}:status={statuses}:kind={kinds}:\
-         priority={priority}:q={q}:expanded={expanded}:include_cancelled={}",
+         priority={priority}:team={team}:q={q}:expanded={expanded}:include_cancelled={}",
         query.include_cancelled
     )
 }
