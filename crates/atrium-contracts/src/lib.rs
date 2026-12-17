@@ -101,10 +101,11 @@ pub use events::{
     format_sse_keepalive, format_sse_retry, parse_sse_frames,
 };
 pub use ids::{
-    AccountId, AgentInstanceId, AgentTokenId, AnnotationId, ArtifactId, AuditEventId, CaptureId,
-    CommandId, DesignDecisionId, DesignStudyId, DesignVariantId, EventId, InviteId,
-    KnowledgeDocumentId, LeaseId, PasswordResetId, PatId, ProjectId, RenderRequestId, RequestId,
-    ReviewDecisionId, RoleId, RoundId, RunId, SessionId, Sha256Hash, TaskId, WireIdError, WorkerId,
+    AccountId, AgentInstanceId, AgentTokenId, AnnotationId, ArtifactId, AuditEventId,
+    AutonomyProposalId, AutonomySessionId, CaptureId, CommandId, DesignDecisionId, DesignStudyId,
+    DesignVariantId, EventId, InviteId, KnowledgeDocumentId, LeaseId, PasswordResetId, PatId,
+    ProjectId, RenderRequestId, RequestId, ReviewDecisionId, RoleId, RoundId, RunId, SessionId,
+    Sha256Hash, TaskId, WireIdError, WorkerId,
 };
 pub use ops::{
     AuditEventPage, AuditEventView, AuditOutcome, AuditTarget, ComponentStatus, HealthChecks,

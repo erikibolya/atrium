@@ -17,12 +17,14 @@ use crate::api::http::{
     reject_unknown_query, single_query_value,
 };
 use crate::auth::Principal;
+use crate::auth::RequestContext;
 use crate::authz::Capability;
 use crate::autonomy::model::{
-    CreateAutonomyScheduleRequest, ListView, RejectProposalRequest, ReviewReportRequest,
-    ScheduleActionRequest, StopSessionRequest, UpdateAutonomyScheduleRequest,
+    CreateAutonomyScheduleRequest, FeatureDecisionRequest, ListView, RejectProposalRequest,
+    ReviewReportRequest, ScheduleActionRequest, StopSessionRequest, UpdateAutonomyScheduleRequest,
 };
 use crate::autonomy::service;
+use crate::review::ReviewService;
 
 pub(crate) fn deserialize_double_string<'de, D>(
     deserializer: D,
@@ -97,6 +99,18 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/projects/{project_id}/autonomy/sessions/{session_id}/report/reviewed",
             post(mark_report_reviewed),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/autonomy/sessions/{session_id}/report/regenerate",
+            post(regenerate_report),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/autonomy/sessions/{session_id}/features",
+            get(list_features),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/autonomy/sessions/{session_id}/features/{task_id}/decision",
+            post(decide_feature),
         )
         .route(
             "/api/v1/projects/{project_id}/autonomy/proposals",
@@ -474,7 +488,91 @@ async fn get_session(
     let row = service::fetch_session(&mut conn, project_id, session_id)
         .await?
         .ok_or_else(crate::error::ApiError::not_found)?;
-    json_ok(&service::session_view(&row)?, None)
+    let mut view = service::session_view(&row)?;
+    view.features = Some(service::list_features_in_conn(&mut conn, project_id, session_id).await?);
+    json_ok(&view, None)
+}
+
+async fn list_features(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((project_id, session_id)): Path<(String, String)>,
+) -> crate::error::ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let session_id = parse_path_uuid(&session_id)?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::ProjectRead,
+        &["project:read"],
+    )
+    .await?;
+    let mut conn = state
+        .pool()
+        .acquire()
+        .await
+        .map_err(|error| database_error(&error))?;
+    if service::fetch_session(&mut conn, project_id, session_id)
+        .await?
+        .is_none()
+    {
+        return Err(crate::error::ApiError::not_found());
+    }
+    let items = service::list_features_in_conn(&mut conn, project_id, session_id).await?;
+    json_ok(&ListView { items }, None)
+}
+
+async fn decide_feature(
+    State(state): State<AppState>,
+    principal: Principal,
+    context: RequestContext,
+    Path((project_id, session_id, task_id)): Path<(String, String, String)>,
+    request: Request,
+) -> crate::error::ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let session_id = parse_path_uuid(&session_id)?;
+    let task_id = parse_path_uuid(&task_id)?;
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    lock_and_authorize_project(
+        tx.as_mut(),
+        &actor,
+        project_id,
+        Capability::TaskReview,
+        &["task:review"],
+    )
+    .await?;
+    let body: FeatureDecisionRequest = read_json_body(request).await?;
+    let now = state.auth().now();
+    let review_service = ReviewService::new(state.pool().clone());
+    let response = service::decide_feature_in_tx(
+        &mut tx,
+        &review_service,
+        project_id,
+        session_id,
+        task_id,
+        actor.account_id,
+        &body,
+        crate::review::HumanReviewContext {
+            request_id: Some(context.request_id),
+            ip_address: context.ip_address.clone(),
+            user_agent: context.user_agent.clone(),
+            token_id: actor
+                .principal
+                .token_id
+                .map(atrium_contracts::PatId::as_uuid),
+        },
+        now,
+    )
+    .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    json_ok(&response, None)
 }
 
 async fn stop_session(
@@ -541,6 +639,48 @@ async fn get_report(
     let row = service::fetch_report(&mut conn, project_id, session_id, version)
         .await?
         .ok_or_else(crate::error::ApiError::not_found)?;
+    let payload_valid = row.report.get("schema").and_then(|value| value.as_str())
+        == Some("autonomy-report/v1")
+        && row
+            .report
+            .get("session_id")
+            .and_then(|value| value.as_str())
+            == Some(row.session_id.to_string().as_str());
+    if !payload_valid {
+        return Err(crate::error::ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            "Stored autonomy report payload is invalid; regenerate it.",
+        ));
+    }
+    json_ok(&service::report_view(&row)?, None)
+}
+
+async fn regenerate_report(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((project_id, session_id)): Path<(String, String)>,
+) -> crate::error::ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let session_id = parse_path_uuid(&session_id)?;
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    lock_and_authorize_project(
+        tx.as_mut(),
+        &actor,
+        project_id,
+        Capability::ProjectLoopManage,
+        &["project:write"],
+    )
+    .await?;
+    let now = state.auth().now();
+    let row =
+        service::regenerate_report_in_tx(&mut tx, project_id, session_id, actor.account_id, now)
+            .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
     json_ok(&service::report_view(&row)?, None)
 }
 

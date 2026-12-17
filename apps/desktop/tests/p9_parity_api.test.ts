@@ -16,6 +16,7 @@ import {
   makeAgent,
   makeAuditReport,
   makeAutonomyDecision,
+  makeAutonomyFeature,
   makeAutonomyProposal,
   makeAutonomyReport,
   makeAutonomySchedule,
@@ -344,6 +345,7 @@ describe("P9 parity HubApi client (teams, roles, agents, budgets, boosts, schedu
   it("builds autonomy, knowledge, audit, metrics, runs and artifact routes", async () => {
     const schedule = makeAutonomySchedule();
     const session = makeAutonomySession();
+    const feature = makeAutonomyFeature();
     const report = makeAutonomyReport();
     const proposal = makeAutonomyProposal();
     const decision = makeAutonomyDecision();
@@ -368,9 +370,44 @@ describe("P9 parity HubApi client (teams, roles, agents, budgets, boosts, schedu
       if (path.endsWith(`/autonomy/sessions/${SESSION_ID}/stop`)) {
         return { ...session, state: "stopped" };
       }
+      if (path.endsWith(`/autonomy/sessions/${SESSION_ID}/report/regenerate`)) {
+        return { ...report, id: "report-v2", version: 2, trigger: "on_demand" };
+      }
       if (path.endsWith(`/autonomy/sessions/${SESSION_ID}/report`)) return report;
       if (path.endsWith(`/autonomy/sessions/${SESSION_ID}/report/reviewed`)) {
         return { ...report, reviewed_at: "2026-12-16T11:00:00.000Z" };
+      }
+      if (path.endsWith(`/autonomy/sessions/${SESSION_ID}/features`)) {
+        return { items: [feature] };
+      }
+      if (path.endsWith(`/autonomy/sessions/${SESSION_ID}/features/${TASK_ID}/decision`)) {
+        const body = call.body as { decision: string; note?: string; run_id: string };
+        return {
+          session_id: SESSION_ID,
+          task_id: TASK_ID,
+          run_id: body.run_id,
+          decision: body.decision,
+          note: body.note,
+          task_status: "review",
+          run_status: "running",
+          merged: body.decision === "approve",
+          merge_command_id: body.decision === "approve" ? "merge-cmd" : undefined,
+          replayed: false,
+          feature: {
+            ...feature,
+            can_decide: false,
+            can_request_changes: false,
+            decision: {
+              decision: body.decision,
+              actor: "human",
+              note: body.note,
+              task_status: "review",
+              run_status: "running",
+              merged: body.decision === "approve",
+              decided_at: "2026-12-16T12:15:00.000Z",
+            },
+          },
+        };
       }
       if (path.endsWith("/autonomy/proposals") && call.method === "GET") {
         return { items: [proposal] };
@@ -476,6 +513,35 @@ describe("P9 parity HubApi client (teams, roles, agents, budgets, boosts, schedu
     expect(calls.at(-1)).toMatchObject({ method: "POST", body: { note: "Looks good" } });
     expect(calls.at(-1)?.url.pathname).toBe(
       `/api/v1/projects/${PROJECT_ID}/autonomy/sessions/${SESSION_ID}/report/reviewed`,
+    );
+    const regenerated = await api.regenerateAutonomyReport(PROJECT_ID, SESSION_ID);
+    expect(regenerated.version).toBe(2);
+    expect(regenerated.trigger).toBe("on_demand");
+    expect(calls.at(-1)).toMatchObject({
+      method: "POST",
+      body: {},
+      url: expect.objectContaining({
+        pathname: `/api/v1/projects/${PROJECT_ID}/autonomy/sessions/${SESSION_ID}/report/regenerate`,
+      }),
+    });
+    const features = await api.listAutonomySessionFeatures(PROJECT_ID, SESSION_ID);
+    expect(features).toHaveLength(1);
+    expect(calls.at(-1)?.url.pathname).toBe(
+      `/api/v1/projects/${PROJECT_ID}/autonomy/sessions/${SESSION_ID}/features`,
+    );
+    const decided = await api.decideAutonomyFeature(PROJECT_ID, SESSION_ID, TASK_ID, {
+      decision: "request_changes",
+      note: "Add a test first",
+      run_id: feature.run_id!,
+    });
+    expect(decided.decision).toBe("request_changes");
+    expect(decided.feature.decision?.note).toBe("Add a test first");
+    expect(calls.at(-1)).toMatchObject({
+      method: "POST",
+      body: { decision: "request_changes", note: "Add a test first", run_id: feature.run_id },
+    });
+    expect(calls.at(-1)?.url.pathname).toBe(
+      `/api/v1/projects/${PROJECT_ID}/autonomy/sessions/${SESSION_ID}/features/${TASK_ID}/decision`,
     );
     await api.listAutonomyProposals(PROJECT_ID, { state: "proposed" });
     expect(calls.at(-1)?.url.searchParams.get("state")).toBe("proposed");

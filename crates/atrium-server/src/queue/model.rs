@@ -437,6 +437,12 @@ pub struct TaskRecord {
     pub needs_attention_reason: Option<String>,
     /// Task branch name when prepared.
     pub branch_name: Option<String>,
+    /// Autonomy session that introduced this task, when autonomy-origin.
+    pub autonomy_session_id: Option<Uuid>,
+    /// Autonomy proposal promoted into this task, when autonomy-origin.
+    pub autonomy_proposal_id: Option<Uuid>,
+    /// Immutable autonomy provenance scope (`autonomy:<scheduleId>`), when autonomy-origin.
+    pub autonomy_scope: Option<String>,
     /// Monotonic queue epoch used for `run_task` idempotency keys.
     pub queue_epoch: i64,
     /// Optimistic concurrency revision.

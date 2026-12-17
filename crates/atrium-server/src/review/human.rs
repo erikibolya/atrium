@@ -144,17 +144,48 @@ impl ReviewService {
             .request
             .validate()
             .map_err(|_| QueueError::Validation("Review request failed validation."))?;
+        self.submit_with_surface(request, false).await
+    }
+
+    /// Applies one human decision from the autonomy session review surface inside the caller's
+    /// transaction. The service still requires the task to be linked to the autonomy session
+    /// (checked by the autonomy caller) and persists through the same single decision path.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::submit_human_review`].
+    pub async fn submit_autonomy_review_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        request: HumanReviewRequest,
+    ) -> Result<HumanReviewOutcome, QueueError> {
+        request
+            .request
+            .validate()
+            .map_err(|_| QueueError::Validation("Review request failed validation."))?;
+        self.submit_human_review_with_surface_in_tx(tx, request, true)
+            .await
+    }
+
+    async fn submit_with_surface(
+        &self,
+        request: HumanReviewRequest,
+        allow_autonomy_linked: bool,
+    ) -> Result<HumanReviewOutcome, QueueError> {
         let mut tx = self.pool.begin().await?;
-        let outcome = self.submit_human_review_in_tx(&mut tx, request).await?;
+        let outcome = self
+            .submit_human_review_with_surface_in_tx(&mut tx, request, allow_autonomy_linked)
+            .await?;
         tx.commit().await?;
         Ok(outcome)
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn submit_human_review_in_tx(
+    async fn submit_human_review_with_surface_in_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         request: HumanReviewRequest,
+        allow_autonomy_linked: bool,
     ) -> Result<HumanReviewOutcome, QueueError> {
         let task_id: Option<Uuid> = sqlx::query_scalar("SELECT task_id FROM runs WHERE id = $1")
             .bind(request.run_id)
@@ -164,6 +195,11 @@ impl ReviewService {
         let task = lock_task_in_tx(tx, task_id)
             .await?
             .ok_or(QueueError::NotFound("task"))?;
+        if task.autonomy_session_id.is_some() && !allow_autonomy_linked {
+            return Err(QueueError::Conflict(
+                "Autonomy-linked runs must be decided on the autonomy session review surface.",
+            ));
+        }
         let run = lock_run_in_tx(tx, request.run_id)
             .await?
             .ok_or(QueueError::NotFound("run"))?;
@@ -228,6 +264,8 @@ impl ReviewService {
                     "source": "human",
                     "default_branch": project.default_branch.trim(),
                     "merges": human_approval_merges(task.kind),
+                    "autonomy_linked": task.autonomy_session_id.is_some(),
+                    "autonomy_session_id": task.autonomy_session_id,
                 });
                 let decision = insert_review_decision_in_tx(
                     tx,
@@ -470,6 +508,8 @@ impl ReviewService {
                             "decision": decision_verdict.as_str(),
                             "source": "human",
                             "default_branch": project.default_branch.trim(),
+                            "autonomy_linked": task.autonomy_session_id.is_some(),
+                            "autonomy_session_id": task.autonomy_session_id,
                         }),
                         limits: self.config.feedback_limits,
                         actor,

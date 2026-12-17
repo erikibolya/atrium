@@ -7,6 +7,7 @@
 
 pub mod handlers;
 pub mod model;
+pub mod proposals;
 pub mod service;
 
 use axum::Router;
@@ -14,10 +15,11 @@ use axum::Router;
 use crate::AppState;
 
 pub use model::{
-    AutonomyCadence, AutonomyProposalView, AutonomyReportView, AutonomyScheduleState,
-    AutonomyScheduleView, AutonomySessionView, CreateAutonomyScheduleRequest,
-    HUMAN_REVIEW_REQUIRED_MESSAGE, ListView, RejectProposalRequest, ReviewReportRequest,
-    ScheduleActionRequest, StopSessionRequest, UpdateAutonomyScheduleRequest,
+    AutonomyCadence, AutonomyFeatureDecisionView, AutonomyFeatureView, AutonomyProposalView,
+    AutonomyReportView, AutonomyScheduleState, AutonomyScheduleView, AutonomySessionView,
+    CreateAutonomyScheduleRequest, FeatureDecision, FeatureDecisionRequest,
+    FeatureDecisionResponse, HUMAN_REVIEW_REQUIRED_MESSAGE, ListView, RejectProposalRequest,
+    ReviewReportRequest, ScheduleActionRequest, StopSessionRequest, UpdateAutonomyScheduleRequest,
 };
 pub use service::{apply_autonomy_in_tx, tick};
 

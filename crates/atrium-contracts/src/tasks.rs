@@ -175,6 +175,15 @@ pub struct TaskView {
     /// Task branch name when prepared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_name: Option<String>,
+    /// Autonomy session that introduced this task, when autonomy-origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_session_id: Option<crate::ids::AutonomySessionId>,
+    /// Autonomy proposal promoted into this task, when autonomy-origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_proposal_id: Option<crate::ids::AutonomyProposalId>,
+    /// Immutable autonomy provenance scope (`autonomy:<scheduleId>`), when autonomy-origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_scope: Option<String>,
     /// Creating account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<AccountId>,
