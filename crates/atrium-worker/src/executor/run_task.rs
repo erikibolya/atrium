@@ -606,6 +606,9 @@ pub(super) async fn execute(
 
     // 4. Execute the project verify command through the bounded P2-04 runner.
     events.phase("verify").await;
+    let Some(build_permit) = context.acquire_build_slot().await else {
+        return cancelled_result(context);
+    };
     let verify_command = payload
         .project
         .verify_command
@@ -640,6 +643,7 @@ pub(super) async fn execute(
             RunOptions::new().with_cancel(context.exec_cancel_token()),
         )
         .await;
+    drop(build_permit);
     if context.cancellation.is_cancelled() {
         return cancelled_result(context);
     }

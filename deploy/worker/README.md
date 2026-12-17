@@ -9,6 +9,9 @@ binary per run; OpenCode and provider credentials are never baked into the image
 - `/etc/atrium-worker/worker.env` (`--env-file` or bind mount): non-secret settings from
   `deploy/wsl/worker.env.example`. Set `ATRIUM_SERVER_URL=https://...` for Holly; TLS verifies
   public roots with the compiled-in Mozilla CA store (custom private CAs are not supported yet).
+  Worker capacity is derived from visible cores/RAM (`ATRIUM_WORKER_CAPACITY` may only lower the
+  `1..=12` recommendation); `ATRIUM_WORKER_BUILD_CAPACITY` (default 2, `1..=12`) independently
+  caps concurrent heavy verify/build and design.render stages.
 - `/etc/atrium-worker/worker.token`: mode `0600` agent token file (`atr_agt_...`).
 - `/etc/atrium-worker/opencode`: owner-managed OpenCode config/auth directory. It can be a flat
   directory (config files plus `auth.json`/`opencode.db*`) or an XDG-layout root with

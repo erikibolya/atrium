@@ -38,7 +38,7 @@ use atrium_contracts::worker::{
 };
 use atrium_core::redaction::RedactionConfig;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
@@ -152,6 +152,7 @@ pub struct WorkerServices {
     runner: CommandRunner,
     worktree: WorktreeService,
     opencode_config: OpenCodeConfig,
+    build_semaphore: Arc<Semaphore>,
 }
 
 impl fmt::Debug for WorkerServices {
@@ -159,6 +160,7 @@ impl fmt::Debug for WorkerServices {
         formatter
             .debug_struct("WorkerServices")
             .field("config", &self.config)
+            .field("build_capacity", &self.config.build_capacity())
             .finish_non_exhaustive()
     }
 }
@@ -230,11 +232,13 @@ impl WorkerServices {
                 .process_secret_env
                 .push((key.clone(), value.clone()));
         }
+        let build_slots = usize::try_from(config.build_capacity()).unwrap_or(1).max(1);
         Ok(Self {
             config,
             runner,
             worktree,
             opencode_config,
+            build_semaphore: Arc::new(Semaphore::new(build_slots)),
         })
     }
 
@@ -260,6 +264,12 @@ impl WorkerServices {
     #[must_use]
     pub const fn opencode_config(&self) -> &OpenCodeConfig {
         &self.opencode_config
+    }
+
+    /// Shared semaphore limiting concurrent heavy build/verify/render stages.
+    #[must_use]
+    pub fn build_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.build_semaphore)
     }
 }
 
@@ -363,6 +373,30 @@ impl CommandContext {
     #[must_use]
     pub fn exec_cancel_token(&self) -> CancelToken {
         self.cancellation.exec_token()
+    }
+
+    /// Waits for a shared heavy build/verify/render slot, respecting command cancellation.
+    ///
+    /// Returns `None` when the command was cancelled while waiting or the semaphore is closed.
+    #[must_use]
+    pub async fn acquire_build_slot(&self) -> Option<OwnedSemaphorePermit> {
+        let semaphore = self.services.build_semaphore();
+        match semaphore.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(TryAcquireError::Closed) => None,
+            Err(TryAcquireError::NoPermits) => {
+                self.events
+                    .emit_log("info", "Waiting for a free build/verify slot.")
+                    .await;
+                let acquire = semaphore.acquire_owned();
+                tokio::pin!(acquire);
+                tokio::select! {
+                    biased;
+                    () = self.cancellation.cancelled() => None,
+                    permit = &mut acquire => permit.ok(),
+                }
+            }
+        }
     }
 }
 

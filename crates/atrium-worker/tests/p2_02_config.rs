@@ -7,13 +7,15 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use atrium_worker::capacity::{DEFAULT_BUILD_CAPACITY, HARD_CEILING_SESSIONS, HardwareProfile};
 use atrium_worker::config::{
-    CAPACITY_ENV, ConfigError, DATA_DIR_ENV, DEFAULT_OPENCODE_ACCEPTED_VERSIONS,
-    HEARTBEAT_INTERVAL_ENV, LEASE_TTL_ENV, LOG_FILTER_ENV, OPENCODE_ACCEPTED_VERSIONS_ENV,
-    OPENCODE_BIN_ENV, OPENCODE_CONFIG_DIR_ENV, OPENCODE_SECRET_ENV_ENV, POLL_INTERVAL_ENV,
-    REPO_ROOT_ENV, RUNTIME_ENV, SERVER_URL_ENV, TMP_ROOT_ENV, TOKEN_FILE_ENV, TOOLCHAIN_PATH_ENV,
-    WORKER_KEY_FILE_NAME, WORKER_NAME_ENV, WORKTREE_ROOT_ENV, WorkerConfig, WorkerRuntimeKind,
-    build_commit, token_mode_is_secure, validate_token_mode, worker_version,
+    BUILD_CAPACITY_ENV, CAPACITY_ENV, ConfigError, DATA_DIR_ENV,
+    DEFAULT_OPENCODE_ACCEPTED_VERSIONS, HEARTBEAT_INTERVAL_ENV, LEASE_TTL_ENV, LOG_FILTER_ENV,
+    OPENCODE_ACCEPTED_VERSIONS_ENV, OPENCODE_BIN_ENV, OPENCODE_CONFIG_DIR_ENV,
+    OPENCODE_SECRET_ENV_ENV, POLL_INTERVAL_ENV, REPO_ROOT_ENV, RUNTIME_ENV, SERVER_URL_ENV,
+    TMP_ROOT_ENV, TOKEN_FILE_ENV, TOOLCHAIN_PATH_ENV, WORKER_KEY_FILE_NAME, WORKER_NAME_ENV,
+    WORKTREE_ROOT_ENV, WorkerConfig, WorkerRuntimeKind, build_commit, token_mode_is_secure,
+    validate_token_mode, worker_version,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -129,8 +131,20 @@ fn set_private_mode(path: &Path) {
 #[cfg(not(unix))]
 fn set_private_mode(_path: &Path) {}
 
+fn test_hardware_profile() -> HardwareProfile {
+    HardwareProfile {
+        logical_cores: 16,
+        physical_cores: Some(8),
+        total_ram_bytes: 32 * 1024 * 1024 * 1024,
+        available_ram_bytes: Some(32 * 1024 * 1024 * 1024),
+    }
+}
+
 fn load(env: &HashMap<String, String>) -> Result<WorkerConfig, ConfigError> {
-    WorkerConfig::from_lookup(|name| env.get(name).cloned())
+    WorkerConfig::from_lookup_with_hardware_profile(
+        |name| env.get(name).cloned(),
+        test_hardware_profile(),
+    )
 }
 
 fn load_err(env: &HashMap<String, String>) -> ConfigError {
@@ -162,7 +176,9 @@ fn config_loads_documented_env_keys_and_persists_stable_worker_key() {
         Some(fixture.root.join("opencode-config").as_path())
     );
     assert_eq!(config.runtime(), WorkerRuntimeKind::Fake);
+    assert_eq!(config.recommended_capacity(), HARD_CEILING_SESSIONS);
     assert_eq!(config.capacity(), 3);
+    assert_eq!(config.build_capacity(), DEFAULT_BUILD_CAPACITY);
     assert_eq!(
         config.poll_interval(),
         std::time::Duration::from_millis(123)
@@ -233,12 +249,55 @@ fn config_loads_documented_env_keys_and_persists_stable_worker_key() {
         expected_default_versions.as_slice()
     );
     assert_eq!(defaults.opencode_secret_env().len(), 0);
-    assert_eq!(defaults.capacity(), 1);
+    assert_eq!(defaults.recommended_capacity(), HARD_CEILING_SESSIONS);
+    assert_eq!(defaults.capacity(), HARD_CEILING_SESSIONS);
+    assert_eq!(defaults.build_capacity(), DEFAULT_BUILD_CAPACITY);
     assert_eq!(
         defaults.detected_opencode_version(),
         "unknown",
         "missing OpenCode binary reports unknown instead of a fabricated version"
     );
+}
+
+#[test]
+fn config_derives_capacity_from_hardware_clamps_overrides_and_keeps_build_capacity_separate() {
+    let fixture = TempFixture::new("capacity");
+    let mut env = fixture.base_env("http://127.0.0.1:8080");
+    env.remove(CAPACITY_ENV);
+    let profile = HardwareProfile {
+        logical_cores: 16,
+        physical_cores: Some(8),
+        total_ram_bytes: 64 * 1024 * 1024 * 1024,
+        available_ram_bytes: Some(10 * 1024 * 1024 * 1024),
+    };
+    let load_with_profile = |env: &HashMap<String, String>| {
+        WorkerConfig::from_lookup_with_hardware_profile(
+            |name| env.get(name).cloned(),
+            profile.clone(),
+        )
+        .expect("valid config")
+    };
+
+    let derived = load_with_profile(&env);
+    assert_eq!(derived.recommended_capacity(), 6);
+    assert_eq!(derived.capacity(), 6);
+    assert_eq!(derived.build_capacity(), DEFAULT_BUILD_CAPACITY);
+
+    env.insert(CAPACITY_ENV.to_owned(), "20".to_owned());
+    let widened = load_with_profile(&env);
+    assert_eq!(widened.recommended_capacity(), 6);
+    assert_eq!(
+        widened.capacity(),
+        6,
+        "override must never widen past the hardware recommendation"
+    );
+
+    env.insert(CAPACITY_ENV.to_owned(), "2".to_owned());
+    env.insert(BUILD_CAPACITY_ENV.to_owned(), "4".to_owned());
+    let narrowed = load_with_profile(&env);
+    assert_eq!(narrowed.capacity(), 2);
+    assert_eq!(narrowed.build_capacity(), 4);
+    assert_eq!(narrowed.recommended_capacity(), 6);
 }
 
 #[test]
@@ -362,12 +421,20 @@ fn config_validation_rejects_missing_and_invalid_values_without_echoing_inputs()
         ConfigError::InvalidOpencodeSecretEnv
     );
 
-    for value in ["0", "1025", "not-a-number"] {
+    for value in ["0", "65", "1025", "not-a-number"] {
         let mut capacity = env.clone();
         capacity.insert(CAPACITY_ENV.to_owned(), value.to_owned());
         assert_eq!(
             load_err(&capacity),
             ConfigError::InvalidNumber(CAPACITY_ENV)
+        );
+    }
+    for value in ["0", "13", "not-a-number"] {
+        let mut build_capacity = env.clone();
+        build_capacity.insert(BUILD_CAPACITY_ENV.to_owned(), value.to_owned());
+        assert_eq!(
+            load_err(&build_capacity),
+            ConfigError::InvalidNumber(BUILD_CAPACITY_ENV)
         );
     }
     let mut poll = env.clone();
@@ -519,6 +586,8 @@ fn worker_binary_help_version_and_check_config_exit_codes() {
     );
     let stdout = String::from_utf8_lossy(&checked.stdout);
     assert!(stdout.contains("configuration ok"));
+    assert!(stdout.contains("capacity="));
+    assert!(stdout.contains("build_capacity="));
     assert!(!stdout.contains(TEST_TOKEN));
     assert!(!String::from_utf8_lossy(&checked.stderr).contains(TEST_TOKEN));
 

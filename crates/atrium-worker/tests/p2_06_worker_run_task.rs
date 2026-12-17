@@ -265,6 +265,90 @@ async fn full_run_task_success_commits_verifies_reviews_and_cleans_worktree() {
 }
 
 #[tokio::test]
+async fn build_capacity_limits_concurrent_verify_stages_and_releases_the_slot() {
+    let env = TestEnv::new("build-capacity");
+    let _repo = env.init_repo(PROJECT_ID);
+    let command = if cfg!(windows) {
+        "ping -n 3 127.0.0.1 >NUL"
+    } else {
+        "sleep 2"
+    };
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        FakeScript::success("Implemented the feature.")
+            .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n"),
+        FakeScript::success(approve_json()),
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services_with_build_capacity(1);
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(command))),
+        Cancellation::new(),
+    );
+    let semaphore = services.build_semaphore();
+    assert_eq!(semaphore.available_permits(), 1);
+    let run = tokio::spawn(async move {
+        run_context(
+            AtriumExecutor::with_runtime(runtime),
+            context,
+            &mut receiver,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while semaphore.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("verify stage should acquire the single build slot");
+    assert!(
+        semaphore.clone().try_acquire_owned().is_err(),
+        "second heavy stage must wait while verify holds the build slot"
+    );
+    let (execution, events) = tokio::time::timeout(Duration::from_secs(15), run)
+        .await
+        .expect("run should finish")
+        .expect("join");
+    assert_eq!(execution.status, CommandResultStatus::Succeeded);
+    assert!(has_signal(&events, "verify.finished"));
+    assert_eq!(
+        semaphore.available_permits(),
+        1,
+        "verify must release the build slot when it finishes"
+    );
+}
+
+#[tokio::test]
+async fn build_slot_wait_is_cancellable() {
+    let env = TestEnv::new("build-cancel");
+    let _repo = env.init_repo(PROJECT_ID);
+    let services = env.services_with_build_capacity(1);
+    let held = services
+        .build_semaphore()
+        .acquire_owned()
+        .await
+        .expect("hold the only build slot");
+    let cancellation = Cancellation::new();
+    let (context, _receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        cancellation.clone(),
+    );
+    let waiting = tokio::spawn(async move { context.acquire_build_slot().await.is_some() });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished(), "the second stage must wait");
+    cancellation.cancel(CommandCancelReason::ServerRequested);
+    let acquired = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("cancelled wait should finish promptly")
+        .expect("join");
+    assert!(!acquired, "cancelled wait must not acquire a slot");
+    drop(held);
+    assert_eq!(services.build_semaphore().available_permits(), 1);
+}
+
+#[tokio::test]
 async fn verify_failure_is_task_attributable_and_skips_reviewer() {
     let env = TestEnv::new("verify-fail");
     let _repo = env.init_repo(PROJECT_ID);

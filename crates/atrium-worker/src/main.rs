@@ -37,7 +37,8 @@ ENVIRONMENT (see deploy/wsl/worker.env.example):
   ATRIUM_WORKER_DATA_DIR, ATRIUM_WORKER_REPO_ROOT, ATRIUM_WORKER_WORKTREE_ROOT,
   ATRIUM_WORKER_TMP_ROOT, ATRIUM_WORKER_TOOLCHAIN_PATH, ATRIUM_WORKER_OPENCODE_BIN,
   ATRIUM_WORKER_OPENCODE_CONFIG_DIR, ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS,
-  ATRIUM_WORKER_OPENCODE_SECRET_ENV, ATRIUM_WORKER_RUNTIME, ATRIUM_WORKER_CAPACITY,
+  ATRIUM_WORKER_OPENCODE_SECRET_ENV, ATRIUM_WORKER_RUNTIME,
+  ATRIUM_WORKER_CAPACITY, ATRIUM_WORKER_BUILD_CAPACITY,
   ATRIUM_WORKER_POLL_INTERVAL_MS, ATRIUM_WORKER_HEARTBEAT_INTERVAL_MS,
   ATRIUM_WORKER_LEASE_TTL_MS, ATRIUM_WORKER_UPDATE_*, RUST_LOG
 
@@ -76,12 +77,20 @@ async fn main() -> ExitCode {
         }
     };
     init_tracing(config.log_filter());
+    tracing::info!(
+        capacity = config.capacity(),
+        recommended_capacity = config.recommended_capacity(),
+        build_capacity = config.build_capacity(),
+        "worker capacity configured"
+    );
     if check_only {
         println!(
-            "atrium-worker configuration ok: name={} server={} capacity={} runtime={} token_file={}",
+            "atrium-worker configuration ok: name={} server={} capacity={} recommended_capacity={} build_capacity={} runtime={} token_file={}",
             config.worker_name(),
             config.server_url(),
             config.capacity(),
+            config.recommended_capacity(),
+            config.build_capacity(),
             config.runtime().as_str(),
             config.token_file().display()
         );

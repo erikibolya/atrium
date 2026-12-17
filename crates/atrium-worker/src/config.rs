@@ -1,5 +1,9 @@
 //! Worker configuration loading, token-file security checks and stable local worker key state.
 //!
+//! Capacity is hardware-derived at startup via [`crate::capacity`] (optional
+//! `ATRIUM_WORKER_CAPACITY` may only lower it), with a separate
+//! `ATRIUM_WORKER_BUILD_CAPACITY` cap for heavy build/verify/render stages.
+//!
 //! Environment keys align with `deploy/wsl/worker.env.example`. The scoped agent token is read
 //! from `ATRIUM_WORKER_TOKEN_FILE`; on Unix the file must be a regular, non-symlink file with no
 //! group/other permission bits (`0600`/`0400`). Secrets are held in [`SecretToken`] whose
@@ -47,8 +51,10 @@ pub const OPENCODE_ACCEPTED_VERSIONS_ENV: &str = "ATRIUM_WORKER_OPENCODE_ACCEPTE
 pub const OPENCODE_SECRET_ENV_ENV: &str = "ATRIUM_WORKER_OPENCODE_SECRET_ENV";
 /// Environment variable selecting the runtime (`opencode` or CI-only `fake`).
 pub const RUNTIME_ENV: &str = "ATRIUM_WORKER_RUNTIME";
-/// Environment variable holding the worker capacity in concurrent command slots.
+/// Environment variable optionally lowering the hardware-derived worker capacity.
 pub const CAPACITY_ENV: &str = "ATRIUM_WORKER_CAPACITY";
+/// Environment variable holding the separate concurrent build/verify/render capacity.
+pub const BUILD_CAPACITY_ENV: &str = "ATRIUM_WORKER_BUILD_CAPACITY";
 /// Environment variable holding the claim poll interval in milliseconds.
 pub const POLL_INTERVAL_ENV: &str = "ATRIUM_WORKER_POLL_INTERVAL_MS";
 /// Environment variable holding the heartbeat interval in milliseconds.
@@ -62,16 +68,16 @@ pub const LOG_FILTER_ENV: &str = "RUST_LOG";
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
 /// Default worker display name.
 pub const DEFAULT_WORKER_NAME: &str = "atrium-worker";
-/// Default capacity (one concurrent command).
-pub const DEFAULT_CAPACITY: u32 = 1;
+/// Default capacity used only when no hardware profile can be measured.
+pub const DEFAULT_CAPACITY: u32 = crate::capacity::DEFAULT_WITHOUT_PROFILE_SESSIONS;
 /// Default claim poll interval (2 seconds).
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
 /// Default heartbeat interval (10 seconds).
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 10_000;
 /// Default lease TTL hint (120 seconds).
 pub const DEFAULT_LEASE_TTL_MS: u64 = 120_000;
-/// Maximum supported worker capacity.
-pub const MAX_CAPACITY: u32 = 1024;
+/// Maximum accepted operator capacity override before clamping to the hardware recommendation.
+pub const MAX_CAPACITY: u32 = crate::capacity::MAX_OVERRIDE_SESSIONS;
 /// Default log filter.
 pub const DEFAULT_LOG_FILTER: &str = "atrium_worker=info";
 /// Default accepted `OpenCode` version prefixes (current v2.x and the legacy 0.15 adapter surface).
@@ -152,7 +158,10 @@ pub struct WorkerConfig {
     opencode_accepted_versions: Vec<String>,
     opencode_secret_env: Vec<(String, SecretValue)>,
     runtime: WorkerRuntimeKind,
+    hardware_profile: crate::capacity::HardwareProfile,
+    recommended_capacity: u32,
     capacity: u32,
+    build_capacity: u32,
     poll_interval: Duration,
     heartbeat_interval: Duration,
     lease_ttl: Duration,
@@ -187,7 +196,10 @@ impl fmt::Debug for WorkerConfig {
                     .collect::<Vec<_>>(),
             )
             .field("runtime", &self.runtime)
+            .field("hardware_profile", &self.hardware_profile)
+            .field("recommended_capacity", &self.recommended_capacity)
             .field("capacity", &self.capacity)
+            .field("build_capacity", &self.build_capacity)
             .field("poll_interval", &self.poll_interval)
             .field("heartbeat_interval", &self.heartbeat_interval)
             .field("lease_ttl", &self.lease_ttl)
@@ -471,16 +483,39 @@ impl WorkerConfig {
     /// Returns a fixed, secret-free [`ConfigError`] when required settings are missing/invalid or
     /// the token file fails permission/format checks.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        Self::from_lookup_with_hardware_profile(
+            |name| std::env::var(name).ok(),
+            crate::capacity::HardwareProfile::detect(),
+        )
     }
 
     /// Loads and validates configuration from a caller-provided lookup function and token file.
+    ///
+    /// Capacity is derived from the detected hardware profile; provide an explicit profile with
+    /// [`Self::from_lookup_with_hardware_profile`] for deterministic tests/embedding.
     ///
     /// # Errors
     ///
     /// Returns a fixed, secret-free [`ConfigError`] when settings are missing/invalid or the token
     /// file fails permission/format checks.
     pub fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_lookup_with_hardware_profile(lookup, crate::capacity::HardwareProfile::detect())
+    }
+
+    /// Loads and validates configuration with an explicit hardware profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed, secret-free [`ConfigError`] when settings are missing/invalid or the token
+    /// file fails permission/format checks.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_lookup_with_hardware_profile<F>(
+        lookup: F,
+        hardware_profile: crate::capacity::HardwareProfile,
+    ) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -537,14 +572,31 @@ impl WorkerConfig {
             Some("fake") => WorkerRuntimeKind::Fake,
             Some(_) => return Err(ConfigError::InvalidRuntime),
         };
-        let capacity = match lookup_trimmed(&lookup, CAPACITY_ENV) {
-            None => DEFAULT_CAPACITY,
+        let capacity_override = match lookup_trimmed(&lookup, CAPACITY_ENV) {
+            None => None,
             Some(value) => {
                 let parsed = value
                     .parse::<u32>()
                     .map_err(|_| ConfigError::InvalidNumber(CAPACITY_ENV))?;
                 if parsed == 0 || parsed > MAX_CAPACITY {
                     return Err(ConfigError::InvalidNumber(CAPACITY_ENV));
+                }
+                Some(parsed)
+            }
+        };
+        let recommendation = crate::capacity::recommend(&hardware_profile, capacity_override);
+        let recommended_capacity = recommendation.recommended_sessions;
+        let capacity = recommendation.effective_sessions;
+        let build_capacity = match lookup_trimmed(&lookup, BUILD_CAPACITY_ENV) {
+            None => crate::capacity::DEFAULT_BUILD_CAPACITY,
+            Some(value) => {
+                let parsed = value
+                    .parse::<u32>()
+                    .map_err(|_| ConfigError::InvalidNumber(BUILD_CAPACITY_ENV))?;
+                if !(crate::capacity::MIN_BUILD_CAPACITY..=crate::capacity::MAX_BUILD_CAPACITY)
+                    .contains(&parsed)
+                {
+                    return Err(ConfigError::InvalidNumber(BUILD_CAPACITY_ENV));
                 }
                 parsed
             }
@@ -579,7 +631,10 @@ impl WorkerConfig {
             opencode_accepted_versions,
             opencode_secret_env,
             runtime,
+            hardware_profile,
+            recommended_capacity,
             capacity,
+            build_capacity,
             poll_interval,
             heartbeat_interval,
             lease_ttl,
@@ -682,10 +737,28 @@ impl WorkerConfig {
         self.runtime
     }
 
-    /// Configured concurrency capacity.
+    /// Hardware-derived worker capacity recommendation before an operator override.
+    #[must_use]
+    pub const fn recommended_capacity(&self) -> u32 {
+        self.recommended_capacity
+    }
+
+    /// Effective concurrency capacity advertised to the server and enforced by the claim loop.
     #[must_use]
     pub const fn capacity(&self) -> u32 {
         self.capacity
+    }
+
+    /// Separate concurrency cap for heavy build/verify/render stages.
+    #[must_use]
+    pub const fn build_capacity(&self) -> u32 {
+        self.build_capacity
+    }
+
+    /// Hardware profile measured/used for capacity derivation.
+    #[must_use]
+    pub const fn hardware_profile(&self) -> &crate::capacity::HardwareProfile {
+        &self.hardware_profile
     }
 
     /// Configured claim poll interval.

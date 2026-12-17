@@ -384,8 +384,10 @@ loader (keep `worker.env.example`, `smoke.sh`, and this runbook synchronized):
   roots verified with the compiled-in Mozilla CA store), worker name, token file path (0600),
   data/repo/worktree/tmp roots, toolchain PATH allowlist, OpenCode binary/config dir, accepted
   OpenCode versions (`ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS`, default `2,0.15`), optional
-  allowlisted secret env names (`ATRIUM_WORKER_OPENCODE_SECRET_ENV`), capacity, poll/heartbeat/lease
-  hints, update env keys (`ATRIUM_WORKER_UPDATE_*`), `RUST_LOG`.
+  allowlisted secret env names (`ATRIUM_WORKER_OPENCODE_SECRET_ENV`), hardware-derived capacity
+  (optional `ATRIUM_WORKER_CAPACITY` override may only lower the `1..=12` recommendation) and a
+  separate heavy build/verify cap (`ATRIUM_WORKER_BUILD_CAPACITY`, default 2, `1..=12`), poll/
+  heartbeat/lease hints, update env keys (`ATRIUM_WORKER_UPDATE_*`), `RUST_LOG`.
 - The worker persists a stable local `worker_key` under `data/`; re-registration with the same
   token+`worker_key` is idempotent and returns the same `worker_id`.
 - Project repository mapping: project `repository_url` (for local smoke, a `file:///...` git repo

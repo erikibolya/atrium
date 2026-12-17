@@ -20,8 +20,8 @@ use atrium_contracts::worker::{
 use atrium_core::prompt::SECTION_VERDICT_CONTRACT;
 use atrium_core::redaction::RedactionConfig;
 use atrium_worker::config::{
-    DATA_DIR_ENV, OPENCODE_BIN_ENV, REPO_ROOT_ENV, RUNTIME_ENV, SERVER_URL_ENV, TMP_ROOT_ENV,
-    TOKEN_FILE_ENV, TOOLCHAIN_PATH_ENV, WORKTREE_ROOT_ENV, WorkerConfig,
+    BUILD_CAPACITY_ENV, DATA_DIR_ENV, OPENCODE_BIN_ENV, REPO_ROOT_ENV, RUNTIME_ENV, SERVER_URL_ENV,
+    TMP_ROOT_ENV, TOKEN_FILE_ENV, TOOLCHAIN_PATH_ENV, WORKTREE_ROOT_ENV, WorkerConfig,
 };
 use atrium_worker::executor::AtriumExecutor;
 use atrium_worker::protocol::timestamp_now;
@@ -202,7 +202,11 @@ impl TestEnv {
     }
 
     pub fn config(&self) -> WorkerConfig {
-        let env = HashMap::from([
+        self.config_with_extra_env(&[])
+    }
+
+    pub fn config_with_extra_env(&self, extra: &[(&str, &str)]) -> WorkerConfig {
+        let mut env = HashMap::from([
             (SERVER_URL_ENV.to_owned(), "http://127.0.0.1:9".to_owned()),
             (
                 TOKEN_FILE_ENV.to_owned(),
@@ -228,11 +232,26 @@ impl TestEnv {
             (OPENCODE_BIN_ENV.to_owned(), "missing-opencode".to_owned()),
             (RUNTIME_ENV.to_owned(), "opencode".to_owned()),
         ]);
+        for (key, value) in extra {
+            env.insert((*key).to_owned(), (*value).to_owned());
+        }
         WorkerConfig::from_lookup(|name| env.get(name).cloned()).expect("worker config")
     }
 
     pub fn services(&self) -> Arc<WorkerServices> {
-        Arc::new(WorkerServices::build(Arc::new(self.config())).expect("worker services"))
+        self.services_with_extra_env(&[])
+    }
+
+    pub fn services_with_extra_env(&self, extra: &[(&str, &str)]) -> Arc<WorkerServices> {
+        Arc::new(
+            WorkerServices::build(Arc::new(self.config_with_extra_env(extra)))
+                .expect("worker services"),
+        )
+    }
+
+    pub fn services_with_build_capacity(&self, build_capacity: u32) -> Arc<WorkerServices> {
+        let value = build_capacity.to_string();
+        self.services_with_extra_env(&[(BUILD_CAPACITY_ENV, value.as_str())])
     }
 
     pub fn worktree_service(&self) -> WorktreeService {

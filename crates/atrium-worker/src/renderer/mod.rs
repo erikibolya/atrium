@@ -337,6 +337,14 @@ impl RendererDispatchHandler {
             ));
         };
 
+        let Some(_build_permit) = context.acquire_build_slot().await else {
+            return cancelled_result(
+                self,
+                &context,
+                "render cancelled while waiting for build slot",
+            )
+            .await;
+        };
         context.events.emit_phase("render").await;
         context
             .events
