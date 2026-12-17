@@ -240,6 +240,30 @@ export function makeRunDetail(overrides: Partial<RunDetailView> = {}): RunDetail
       head_commit: "abcdef1234567890",
       changed_files: ["src/receipt.ts", "tests/receipt.test.ts"],
       diff_stat: "2 files changed, 48 insertions(+), 3 deletions(-)",
+      summary: "Implemented deterministic receipt export.",
+      reviewer_summary: "Reviewer approved deterministic export.",
+      prompt: {
+        agent_prompt_sha256: `sha256:${"a".repeat(64)}`,
+        agent_prompt_excerpt: "Agent prompt excerpt with [K1] project guidance.",
+        agent_citations: [
+          {
+            marker: "[K1]",
+            document_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e80",
+            scope: "project",
+            title: "Project guideline",
+          },
+        ],
+        reviewer_prompt_sha256: `sha256:${"b".repeat(64)}`,
+        reviewer_prompt_excerpt: "Reviewer prompt excerpt with [K1].",
+        reviewer_citations: [
+          {
+            marker: "[K1]",
+            document_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e80",
+            scope: "project",
+            title: "Project guideline",
+          },
+        ],
+      },
       verify: {
         command: "npm test -- receipt",
         exit_code: 0,

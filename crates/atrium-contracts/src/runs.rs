@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::artifacts::ArtifactView;
 use crate::common::{ActorRef, CursorPage, TokenUsage};
 use crate::domain::{FailureClass, FailureReason, RunStatus};
-use crate::events::EventType;
+use crate::events::{EventType, KnowledgeScope};
 use crate::ids::{EventId, ProjectId, RunId, TaskId, WorkerId};
 use crate::reviews::ReviewSummaryView;
 use crate::time::Timestamp;
@@ -112,6 +112,42 @@ pub struct FailureSummaryView {
     pub message: Option<String>,
 }
 
+/// Knowledge citation included in a rendered run prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunPromptCitationView {
+    /// Stable citation marker (`[K1]`, ...).
+    pub marker: String,
+    /// Cited knowledge document id.
+    pub document_id: String,
+    /// Document scope.
+    pub scope: KnowledgeScope,
+    /// Redacted, bounded document title.
+    pub title: String,
+}
+
+/// Prompt metadata and citations captured when the task command was rendered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunPromptEvidenceView {
+    /// Agent prompt hash when captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_prompt_sha256: Option<String>,
+    /// Bounded, redacted agent prompt excerpt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_prompt_excerpt: Option<String>,
+    /// Knowledge citations included in the agent prompt.
+    #[serde(default)]
+    pub agent_citations: Vec<RunPromptCitationView>,
+    /// Reviewer prompt hash when captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_prompt_sha256: Option<String>,
+    /// Bounded, redacted reviewer prompt excerpt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_prompt_excerpt: Option<String>,
+    /// Knowledge citations included in the reviewer prompt.
+    #[serde(default)]
+    pub reviewer_citations: Vec<RunPromptCitationView>,
+}
+
 /// Detailed run evidence read model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunEvidenceView {
@@ -142,6 +178,15 @@ pub struct RunEvidenceView {
     /// Bounded diff stat summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_stat: Option<String>,
+    /// Bounded, redacted agent run summary when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Bounded, redacted reviewer summary when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_summary: Option<String>,
+    /// Prompt hashes, excerpts and knowledge citations captured at claim time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<RunPromptEvidenceView>,
     /// Verify result when executed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify: Option<VerifyResultView>,

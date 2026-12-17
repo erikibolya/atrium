@@ -1626,6 +1626,67 @@ function RunEvidencePanel({
           </div>
         ) : null}
 
+        {evidence.summary ? (
+          <div className="mt-2" data-run-summary="agent">
+            <h4 className="mb-1 text-xs font-semibold text-secondary">{t("runs.summary")}</h4>
+            <p className="whitespace-pre-wrap text-xs text-primary">{evidence.summary}</p>
+          </div>
+        ) : null}
+        {evidence.reviewer_summary ? (
+          <div className="mt-2" data-run-summary="reviewer">
+            <h4 className="mb-1 text-xs font-semibold text-secondary">
+              {t("runs.reviewerSummary")}
+            </h4>
+            <p className="whitespace-pre-wrap text-xs text-primary">
+              {evidence.reviewer_summary}
+            </p>
+          </div>
+        ) : null}
+        {evidence.prompt ? (
+          <div className="mt-3 grid gap-2" data-run-prompt-evidence="true">
+            <h4 className="text-xs font-semibold text-secondary">
+              {t("runs.promptEvidence")}
+            </h4>
+            {evidence.prompt.agent_prompt_excerpt ? (
+              <div data-run-prompt="agent">
+                <h5 className="text-[10px] uppercase tracking-wide text-muted">
+                  {t("runs.agentPrompt")}
+                </h5>
+                <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[11px] text-primary">
+                  {evidence.prompt.agent_prompt_excerpt}
+                </pre>
+              </div>
+            ) : null}
+            {evidence.prompt.reviewer_prompt_excerpt ? (
+              <div data-run-prompt="reviewer">
+                <h5 className="text-[10px] uppercase tracking-wide text-muted">
+                  {t("runs.reviewerPrompt")}
+                </h5>
+                <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[11px] text-primary">
+                  {evidence.prompt.reviewer_prompt_excerpt}
+                </pre>
+              </div>
+            ) : null}
+            {evidence.prompt.agent_citations.length > 0 ||
+            evidence.prompt.reviewer_citations.length > 0 ? (
+              <div data-run-citations="true">
+                <h5 className="text-[10px] uppercase tracking-wide text-muted">
+                  {t("runs.knowledgeCitations")}
+                </h5>
+                <ul className="list-disc pl-4 text-[11px] text-primary">
+                  {[
+                    ...evidence.prompt.agent_citations,
+                    ...evidence.prompt.reviewer_citations,
+                  ].map((citation) => (
+                    <li key={`${citation.marker}-${citation.document_id}`}>
+                      <span className="font-mono">{citation.marker}</span> {citation.title}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         {evidence.diff_stat || evidence.changed_files.length > 0 ? (
           <div className="mt-3 grid gap-2">
             {evidence.diff_stat ? (

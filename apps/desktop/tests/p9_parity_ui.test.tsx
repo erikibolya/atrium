@@ -1476,6 +1476,10 @@ describe("P9 runs, metrics and artifact metadata", () => {
     expect(within(panel).getByText("src/receipt.ts")).toBeInTheDocument();
     expect(within(panel).getByText("run.started")).toBeInTheDocument();
     expect(within(panel).getByText("receipt.pdf")).toBeInTheDocument();
+    expect(within(panel).getByText("Implemented deterministic receipt export.")).toBeInTheDocument();
+    expect(within(panel).getByText("Reviewer approved deterministic export.")).toBeInTheDocument();
+    expect(within(panel).getByText(/Agent prompt excerpt with \[K1\]/)).toBeInTheDocument();
+    expect(within(panel).getAllByText("Project guideline").length).toBeGreaterThan(0);
     await user.click(panel.querySelector("[data-run-detail-open-task]") as HTMLElement);
     const detail = await screen.findByRole("region", { name: "Overview" });
     expect(within(detail).getByRole("heading", { name: "Add receipt PDF export" })).toBeInTheDocument();

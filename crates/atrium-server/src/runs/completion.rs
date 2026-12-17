@@ -380,6 +380,15 @@ impl RunsCompletionHook {
                 json!({ "run_id": run.id, "task_kind": "audit" }),
             )
             .await?;
+            let _ = crate::knowledge::learning::propose_run_learning_in_tx(
+                tx,
+                &task,
+                run.id,
+                run.attempt_number,
+                result,
+                now,
+            )
+            .await?;
             return Ok(());
         }
         if let Some(reviewer) = result.reviewer.as_ref() {
@@ -647,6 +656,15 @@ impl RunsCompletionHook {
                 actor,
                 now,
             },
+        )
+        .await?;
+        let _ = crate::knowledge::learning::propose_run_learning_in_tx(
+            tx,
+            task,
+            run.id,
+            run.attempt_number,
+            result,
+            now,
         )
         .await?;
         // S-3: autonomy-linked work is never auto-approved, even if the project is currently in

@@ -35,6 +35,7 @@
 mod curation;
 mod curator;
 mod handlers;
+pub(crate) mod learning;
 mod model;
 mod provider;
 mod service;
@@ -56,6 +57,7 @@ pub use service::{
     KnowledgeListResult, KnowledgeRequestMeta, KnowledgeService, ListKnowledgeExtra,
     ListKnowledgeFilter, ProposalContext, WriteOutcome, can_view_document, request_fingerprint,
 };
+pub(crate) use service::{HistoryInsert, insert_history};
 
 /// Returns the knowledge router merged by [`crate::build_router`].
 pub fn router() -> Router<AppState> {

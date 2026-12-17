@@ -136,6 +136,69 @@ async fn load_project_context(state: &AppState, project_id: Uuid) -> ApiResult<P
     })
 }
 
+fn prompt_citations_json(rendered: &RenderedPrompt) -> Value {
+    Value::Array(
+        rendered
+            .citations
+            .iter()
+            .map(|citation| {
+                json!({
+                    "marker": citation.marker,
+                    "document_id": citation.document_id,
+                    "scope": citation.scope.as_str(),
+                    "title": citation.title,
+                })
+            })
+            .collect(),
+    )
+}
+
+async fn persist_run_prompt_evidence(
+    state: &AppState,
+    run_id: Uuid,
+    rendered_agent: &RenderedPrompt,
+    reviewer: Option<&RenderedPrompt>,
+) -> ApiResult<()> {
+    let agent_excerpt = crate::runs::evidence::redact_bounded(&rendered_agent.text, 4_000);
+    let citations = prompt_citations_json(rendered_agent);
+    if let Some(reviewer) = reviewer {
+        persist_reviewer_prompt_evidence(state, run_id, reviewer).await?;
+    }
+    sqlx::query(
+        "UPDATE runs SET agent_prompt_sha256 = $2, agent_prompt_excerpt = $3, \
+         agent_prompt_citations = $4, updated_at = updated_at WHERE id = $1",
+    )
+    .bind(run_id)
+    .bind(rendered_agent.sha256_prefixed())
+    .bind(agent_excerpt)
+    .bind(Json(citations))
+    .execute(state.pool())
+    .await
+    .map_err(|error| internal_error("run prompt evidence update failed", &error))?;
+    Ok(())
+}
+
+async fn persist_reviewer_prompt_evidence(
+    state: &AppState,
+    run_id: Uuid,
+    rendered_reviewer: &RenderedPrompt,
+) -> ApiResult<()> {
+    let reviewer_excerpt = crate::runs::evidence::redact_bounded(&rendered_reviewer.text, 4_000);
+    let citations = prompt_citations_json(rendered_reviewer);
+    sqlx::query(
+        "UPDATE runs SET reviewer_prompt_sha256 = $2, reviewer_prompt_excerpt = $3, \
+         reviewer_prompt_citations = $4 WHERE id = $1",
+    )
+    .bind(run_id)
+    .bind(rendered_reviewer.sha256_prefixed())
+    .bind(reviewer_excerpt)
+    .bind(Json(citations))
+    .execute(state.pool())
+    .await
+    .map_err(|error| internal_error("reviewer prompt evidence update failed", &error))?;
+    Ok(())
+}
+
 fn rendered_prompt_payload(rendered: &RenderedPrompt) -> ApiResult<PromptPayload> {
     let sha256 = Sha256Hash::parse(&rendered.sha256_prefixed())
         .map_err(|_| internal_error("rendered prompt hash is invalid", &"sha256"))?;
@@ -440,6 +503,13 @@ async fn build_run_task_payload(
         output_language: project.output_language,
     };
     let rendered_agent = render_agent_prompt(&agent_input, &caps);
+    if let Err(error) = persist_run_prompt_evidence(state, run.id, &rendered_agent, None).await {
+        tracing::warn!(
+            error = %crate::audit::redact_log_message(&error.to_string()),
+            run_id = %run.id,
+            "failed to persist agent prompt evidence"
+        );
+    }
 
     let reviewer_input = ReviewerPromptInput {
         project_name: project.name.clone(),
@@ -460,6 +530,13 @@ async fn build_run_task_payload(
         output_language: project.output_language,
     };
     let rendered_reviewer = render_reviewer_prompt(&reviewer_input, &caps);
+    if let Err(error) = persist_reviewer_prompt_evidence(state, run.id, &rendered_reviewer).await {
+        tracing::warn!(
+            error = %crate::audit::redact_log_message(&error.to_string()),
+            run_id = %run.id,
+            "failed to persist reviewer prompt evidence"
+        );
+    }
 
     let worktree = WorktreeSpec {
         worktree_key: format!(

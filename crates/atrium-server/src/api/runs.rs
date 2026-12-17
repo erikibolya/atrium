@@ -31,7 +31,8 @@ use atrium_contracts::reviews::{
 };
 use atrium_contracts::runs::{
     FailureSummaryView, RunCancelRequest, RunCancelResponse, RunDetailView, RunEventListQuery,
-    RunEventPage, RunEventView, RunEvidenceView, RunPage, RunView, VerifyResultView,
+    RunEventPage, RunEventView, RunEvidenceView, RunPage, RunPromptCitationView,
+    RunPromptEvidenceView, RunView, VerifyResultView,
 };
 use atrium_contracts::validation::Validate;
 use axum::Router;
@@ -60,7 +61,7 @@ use crate::queue::{
     QueueService, ReviewDecisionRecord, ReviewDecisionSource, ReviewDecisionVerdict, RunRecord,
     RunTransitionInput, lock_run_in_tx, parse_run_status, transition_run_in_tx,
 };
-use sqlx::{Postgres, QueryBuilder};
+use sqlx::{Postgres, QueryBuilder, Row};
 
 const RUN_LIST_LIMIT_DEFAULT: u32 = 50;
 
@@ -199,10 +200,106 @@ fn run_event_view(
     })
 }
 
+fn find_task_result_value(value: &Value) -> Option<&Value> {
+    if value.get("changed_files").is_some()
+        || value.get("summary").is_some()
+        || value.get("reviewer").is_some()
+    {
+        return Some(value);
+    }
+    for key in ["result", "run_task", "payload"] {
+        if let Some(found) = value.get(key).and_then(find_task_result_value) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn extract_run_summaries(result: &Value) -> (Option<String>, Option<String>) {
+    let Some(inner) = find_task_result_value(result) else {
+        return (None, None);
+    };
+    let summary = inner
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(4_000).collect());
+    let reviewer_summary = inner
+        .get("reviewer")
+        .and_then(|reviewer| reviewer.get("summary"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(4_000).collect());
+    (summary, reviewer_summary)
+}
+
+fn parse_prompt_citations(raw: Option<&str>) -> Vec<RunPromptCitationView> {
+    raw.and_then(|text| serde_json::from_str::<Vec<RunPromptCitationView>>(text).ok())
+        .unwrap_or_default()
+}
+
+async fn load_prompt_evidence(
+    state: &AppState,
+    run_id: Uuid,
+) -> ApiResult<Option<RunPromptEvidenceView>> {
+    let row = sqlx::query(
+        "SELECT agent_prompt_sha256, agent_prompt_excerpt, agent_prompt_citations::text \
+                AS agent_citations, reviewer_prompt_sha256, reviewer_prompt_excerpt, \
+                reviewer_prompt_citations::text AS reviewer_citations \
+         FROM runs WHERE id = $1",
+    )
+    .bind(run_id)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let agent_prompt_sha256: Option<String> = row
+        .try_get("agent_prompt_sha256")
+        .map_err(|_| ApiError::internal_error())?;
+    let agent_prompt_excerpt: Option<String> = row
+        .try_get("agent_prompt_excerpt")
+        .map_err(|_| ApiError::internal_error())?;
+    let agent_citations: Option<String> = row
+        .try_get("agent_citations")
+        .map_err(|_| ApiError::internal_error())?;
+    let reviewer_prompt_sha256: Option<String> = row
+        .try_get("reviewer_prompt_sha256")
+        .map_err(|_| ApiError::internal_error())?;
+    let reviewer_prompt_excerpt: Option<String> = row
+        .try_get("reviewer_prompt_excerpt")
+        .map_err(|_| ApiError::internal_error())?;
+    let reviewer_citations: Option<String> = row
+        .try_get("reviewer_citations")
+        .map_err(|_| ApiError::internal_error())?;
+    let agent_citations = parse_prompt_citations(agent_citations.as_deref());
+    let reviewer_citations = parse_prompt_citations(reviewer_citations.as_deref());
+    if agent_prompt_sha256.is_none()
+        && agent_prompt_excerpt.is_none()
+        && agent_citations.is_empty()
+        && reviewer_prompt_sha256.is_none()
+        && reviewer_prompt_excerpt.is_none()
+        && reviewer_citations.is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(RunPromptEvidenceView {
+        agent_prompt_sha256,
+        agent_prompt_excerpt,
+        agent_citations,
+        reviewer_prompt_sha256,
+        reviewer_prompt_excerpt,
+        reviewer_citations,
+    }))
+}
+
 fn extract_latest_result_fields(
     result: &Value,
 ) -> (Vec<String>, Option<String>, bool, Option<u64>) {
-    let inner = result.get("result").unwrap_or(result);
+    let inner = find_task_result_value(result).unwrap_or(result);
     let changed_files = inner
         .get("changed_files")
         .and_then(Value::as_array)
@@ -254,6 +351,10 @@ async fn build_run_detail(
         (Vec::new(), None, false, None),
         extract_latest_result_fields,
     );
+    let (summary, reviewer_summary) = latest_result_row
+        .as_ref()
+        .map_or((None, None), extract_run_summaries);
+    let prompt = load_prompt_evidence(state, run.id).await?;
 
     let verify = (run.verify_command.is_some()
         || run.verify_exit_code.is_some()
@@ -328,6 +429,9 @@ async fn build_run_detail(
         merge_commit: run.merge_commit.clone(),
         changed_files,
         diff_stat,
+        summary,
+        reviewer_summary,
+        prompt,
         verify,
         review,
         usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),

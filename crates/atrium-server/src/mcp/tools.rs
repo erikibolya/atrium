@@ -1527,6 +1527,18 @@ async fn run_evidence_get(
         }),
         _ => None,
     };
+    let result_inner = latest_result_row
+        .as_ref()
+        .and_then(|value| value.get("result").or(Some(value)));
+    let summary = result_inner
+        .and_then(|inner| inner.get("summary"))
+        .and_then(Value::as_str)
+        .map(|text| redact_bound(text, MAX_EVIDENCE_TEXT_CHARS));
+    let reviewer_summary = result_inner
+        .and_then(|inner| inner.get("reviewer"))
+        .and_then(|reviewer| reviewer.get("summary"))
+        .and_then(Value::as_str)
+        .map(|text| redact_bound(text, MAX_EVIDENCE_TEXT_CHARS));
     let artifacts = list_artifacts_for_run(state.pool(), run.id).await?;
     let evidence = RunEvidenceView {
         run_id: RunId::from_uuid(run.id),
@@ -1539,6 +1551,11 @@ async fn run_evidence_get(
         merge_commit: run.merge_commit.clone(),
         changed_files,
         diff_stat,
+        summary: summary
+            .or_else(|| reviewer_summary.clone())
+            .map(|text| text.trim().chars().take(4_000).collect()),
+        reviewer_summary: reviewer_summary.map(|text| text.trim().chars().take(4_000).collect()),
+        prompt: None,
         verify,
         review,
         usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),

@@ -965,6 +965,21 @@ fn run_review_artifact_loop_audit_health_dtos() {
         merge_commit: None,
         changed_files: vec!["src/lib.rs".to_owned()],
         diff_stat: Some("1 file changed".to_owned()),
+        summary: Some("Implemented the feature.".to_owned()),
+        reviewer_summary: Some("Looks good.".to_owned()),
+        prompt: Some(RunPromptEvidenceView {
+            agent_prompt_sha256: Some(format!("sha256:{}", "a".repeat(64))),
+            agent_prompt_excerpt: Some("Prompt excerpt".to_owned()),
+            agent_citations: vec![RunPromptCitationView {
+                marker: "[K1]".to_owned(),
+                document_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00".to_owned(),
+                scope: atrium_contracts::events::KnowledgeScope::Project,
+                title: "Guidelines".to_owned(),
+            }],
+            reviewer_prompt_sha256: None,
+            reviewer_prompt_excerpt: None,
+            reviewer_citations: Vec::new(),
+        }),
         verify: Some(VerifyResultView {
             command: Some("cargo test".to_owned()),
             exit_code: Some(0),

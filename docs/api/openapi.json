@@ -4351,6 +4351,21 @@
         ],
         "type": "object"
       },
+      "KnowledgeScope": {
+        "description": "Knowledge scope kind.",
+        "oneOf": [
+          {
+            "const": "project",
+            "description": "Project-wide knowledge document.",
+            "type": "string"
+          },
+          {
+            "const": "role",
+            "description": "Role-scoped knowledge document.",
+            "type": "string"
+          }
+        ]
+      },
       "LeaseExtendRequest": {
         "additionalProperties": false,
         "description": "`POST /api/v1/worker/leases/{lease_id}/extend` request body.",
@@ -7337,6 +7352,17 @@
             "$ref": "#/components/schemas/ProjectId",
             "description": "Project id."
           },
+          "prompt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunPromptEvidenceView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Prompt hashes, excerpts and knowledge citations captured at claim time."
+          },
           "review": {
             "anyOf": [
               {
@@ -7348,9 +7374,23 @@
             ],
             "description": "Review summary."
           },
+          "reviewer_summary": {
+            "description": "Bounded, redacted reviewer summary when reported.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "$ref": "#/components/schemas/RunId",
             "description": "Run id."
+          },
+          "summary": {
+            "description": "Bounded, redacted agent run summary when reported.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "task_id": {
             "$ref": "#/components/schemas/TaskId",
@@ -7391,6 +7431,84 @@
         "format": "uuid",
         "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         "type": "string"
+      },
+      "RunPromptCitationView": {
+        "description": "Knowledge citation included in a rendered run prompt.",
+        "properties": {
+          "document_id": {
+            "description": "Cited knowledge document id.",
+            "type": "string"
+          },
+          "marker": {
+            "description": "Stable citation marker (`[K1]`, ...).",
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/KnowledgeScope",
+            "description": "Document scope."
+          },
+          "title": {
+            "description": "Redacted, bounded document title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document_id",
+          "marker",
+          "scope",
+          "title"
+        ],
+        "type": "object"
+      },
+      "RunPromptEvidenceView": {
+        "description": "Prompt metadata and citations captured when the task command was rendered.",
+        "properties": {
+          "agent_citations": {
+            "default": [],
+            "description": "Knowledge citations included in the agent prompt.",
+            "items": {
+              "$ref": "#/components/schemas/RunPromptCitationView"
+            },
+            "type": "array"
+          },
+          "agent_prompt_excerpt": {
+            "description": "Bounded, redacted agent prompt excerpt.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agent_prompt_sha256": {
+            "description": "Agent prompt hash when captured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewer_citations": {
+            "default": [],
+            "description": "Knowledge citations included in the reviewer prompt.",
+            "items": {
+              "$ref": "#/components/schemas/RunPromptCitationView"
+            },
+            "type": "array"
+          },
+          "reviewer_prompt_excerpt": {
+            "description": "Bounded, redacted reviewer prompt excerpt.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewer_prompt_sha256": {
+            "description": "Reviewer prompt hash when captured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "RunStatus": {
         "description": "Lifecycle status of one run attempt.",

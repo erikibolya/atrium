@@ -25,7 +25,8 @@ pub(crate) const DOCUMENT_COLUMNS: &str = concat!(
     "citations, content_bytes, content_hash, caps, version, supersedes_id, superseded_by, ",
     "created_by, approved_by, approved_at, rejected_by, rejected_at, decision_note, ",
     "curation_provenance, curation_idempotency_key, revision, tags, pinned, archived_at, ",
-    "disabled_at, review_after, updated_by, created_at, updated_at"
+    "disabled_at, review_after, updated_by, source_run_id, source_design_decision_id, ",
+    "created_at, updated_at"
 );
 
 /// Column list for history rows.
@@ -146,6 +147,10 @@ pub struct KnowledgeDocumentRecord {
     pub role_key: Option<String>,
     /// Optional team scope (None = project-wide).
     pub team_id: Option<Uuid>,
+    /// Source run when extracted from run evidence.
+    pub source_run_id: Option<Uuid>,
+    /// Source design decision when proposed from design approval.
+    pub source_design_decision_id: Option<Uuid>,
     /// Core lifecycle status.
     pub status: DocumentStatus,
     /// Origin (`proposal` or `curator`).
@@ -248,6 +253,12 @@ impl KnowledgeDocumentRecord {
             scope: wire_scope(self.scope),
             role_key: self.role_key.clone(),
             team_id: self.team_id.map(atrium_contracts::ids::TeamId::from_uuid),
+            source_run_id: self
+                .source_run_id
+                .map(atrium_contracts::ids::RunId::from_uuid),
+            source_design_decision_id: self
+                .source_design_decision_id
+                .map(atrium_contracts::ids::DesignDecisionId::from_uuid),
             status: KnowledgeDocumentStatus::from(self.status),
             origin,
             title: self.title.clone(),
@@ -401,6 +412,8 @@ pub(crate) fn map_document_row(
         scope,
         role_key: row.try_get("role_key")?,
         team_id: row.try_get("team_id")?,
+        source_run_id: row.try_get("source_run_id")?,
+        source_design_decision_id: row.try_get("source_design_decision_id")?,
         status,
         origin: row.try_get("origin")?,
         title: row.try_get("title")?,

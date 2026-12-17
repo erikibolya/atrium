@@ -545,6 +545,22 @@ export interface ArtifactView {
   created_at: string;
 }
 
+export interface RunPromptCitationView {
+  marker: string;
+  document_id: string;
+  scope: KnowledgeScope;
+  title: string;
+}
+
+export interface RunPromptEvidenceView {
+  agent_prompt_sha256?: string;
+  agent_prompt_excerpt?: string;
+  agent_citations: RunPromptCitationView[];
+  reviewer_prompt_sha256?: string;
+  reviewer_prompt_excerpt?: string;
+  reviewer_citations: RunPromptCitationView[];
+}
+
 export interface RunEvidenceView {
   run_id: string;
   task_id: string;
@@ -556,6 +572,9 @@ export interface RunEvidenceView {
   merge_commit?: string;
   changed_files: string[];
   diff_stat?: string;
+  summary?: string;
+  reviewer_summary?: string;
+  prompt?: RunPromptEvidenceView;
   verify?: VerifyResultView;
   review?: ReviewSummaryView;
   usage?: TokenUsage;
@@ -611,6 +630,8 @@ export interface KnowledgeDocumentView {
   stable_key?: string;
   scope: KnowledgeScope;
   role_key?: string;
+  source_run_id?: string;
+  source_design_decision_id?: string;
   status: KnowledgeStatus;
   origin: "proposal" | "curator";
   title: string;

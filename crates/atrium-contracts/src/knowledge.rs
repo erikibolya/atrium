@@ -20,7 +20,7 @@ use atrium_core::knowledge::{
 };
 
 use crate::common::{ActorRef, CursorPage, Metadata};
-use crate::ids::{AccountId, KnowledgeDocumentId, ProjectId, TeamId};
+use crate::ids::{AccountId, DesignDecisionId, KnowledgeDocumentId, ProjectId, RunId, TeamId};
 use crate::time::Timestamp;
 use crate::validation::{Validate, ValidationIssue};
 
@@ -486,6 +486,12 @@ pub struct KnowledgeDocumentView {
     /// Team scope when restricted to one team (omitted = project-wide).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_id: Option<TeamId>,
+    /// Run that produced this proposal when extracted from run evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run_id: Option<RunId>,
+    /// Design decision that produced this proposal when proposed from a design approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_design_decision_id: Option<DesignDecisionId>,
     /// Lifecycle status.
     pub status: KnowledgeDocumentStatus,
     /// Origin of this version (`proposal` or `curator`).

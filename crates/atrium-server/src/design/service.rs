@@ -1424,6 +1424,29 @@ pub(crate) async fn record_decision(
         }),
     )
     .await?;
+    if matches!(
+        action,
+        DesignDecisionAction::ApproveBrief | DesignDecisionAction::ApproveVariant
+    ) {
+        let variant_label = updated_variant
+            .as_ref()
+            .map(|variant| format!("{} ({})", variant.name.trim(), variant.variant_key.trim()));
+        crate::knowledge::learning::propose_design_learning_in_tx(
+            &mut tx,
+            project_id,
+            updated_study.task_id,
+            decision_id,
+            action.as_str(),
+            &updated_study.title,
+            updated_study.brief.as_deref(),
+            variant_label.as_deref(),
+            feedback_clean.as_deref(),
+            actor.account_id,
+            now,
+        )
+        .await
+        .map_err(map_queue_error)?;
+    }
     tx.commit().await.map_err(|error| database_error(&error))?;
 
     let variant_view = updated_variant.as_ref().map(variant_view).transpose()?;
