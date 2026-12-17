@@ -247,7 +247,7 @@ async fn capacity_migration_defaults_preserves_workers_and_checks_bounds() {
 
     // Re-applying the migration is idempotent.
     sqlx::raw_sql(include_str!(
-        "../migrations/0029_worker_capacity_control.sql"
+        "../migrations/0032_worker_capacity_control.sql"
     ))
     .execute(&app.pool)
     .await

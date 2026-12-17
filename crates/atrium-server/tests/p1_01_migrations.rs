@@ -212,6 +212,8 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "updated_at",
             // Added additively by forward migration 0019_lifecycle.sql (soft-delete lifecycle).
             "deleted_at",
+            // Added additively by forward migration 0031_permanent_delete_lifecycle.sql (P9-08).
+            "permanently_deleted_at",
         ]),
     );
     tables.insert(
@@ -329,7 +331,7 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "revoked_at",
             // Added additively by forward migration 0004_worker_protocol.sql (P2-02).
             "stale_build",
-            // Added additively by forward migration 0029_worker_capacity_control.sql (P9-05b).
+            // Added additively by forward migration 0032_worker_capacity_control.sql (P9-05b).
             "capacity_override",
             "build_capacity_slots",
             "build_capacity_override",

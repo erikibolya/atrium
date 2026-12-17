@@ -224,9 +224,11 @@ Full task specs and waves live in `docs/tasks/P9.md`. Wave 1 (safe parallel auto
 - [x] **P9-02 Supervisor loop safety gates & stopped lifecycle** (no-progress gate documented as not yet ported)
 - [x] **P9-03 Checkout sync worker wiring**
 - [x] **P9-04 Output language directive**
-Wave 2 (teams/routing): P9-05 teams as runtime scope + worker capability routing; P9-06 autonomy
-safeguards. Wave 3 (lifecycle/learning): P9-07 audit controls; [x] P9-08 permanent delete cleanup;
-P9-09 run evidence & knowledge learning; P9-10 design preview/metrics; P9-11 temporary boost modes.
+Wave 2 (teams/routing): P9-05 teams as runtime scope + worker capability routing; [x] P9-05b worker
+capacity control plane (no-restart overrides + cleanup); [x] P9-06 autonomy safeguards.
+Wave 3 (lifecycle/learning): [~] P9-07 audit controls (dismiss/restore shipped; creation controls
+deferred); [x] P9-08 permanent delete cleanup; P9-09 run evidence & knowledge learning; P9-10 design
+preview/metrics; P9-11 temporary boost modes.
 Deferred: P9-12 Pixel Office/live roster UI; P9-13 optional runtime/UX extras. See P9.md.
 
 ## Cross-cutting workstreams (run throughout)
