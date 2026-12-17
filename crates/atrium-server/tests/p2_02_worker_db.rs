@@ -329,6 +329,8 @@ fn register_body(worker_key: &str, name: &str, build_commit: &str, slots: u32) -
         capabilities: capabilities(),
         capacity: WorkerCapacity {
             slots,
+            recommended_slots: None,
+            build_capacity_slots: None,
             labels: vec!["wsl".to_owned()],
         },
     })
@@ -788,6 +790,8 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
         load: WorkerLoad {
             used_slots: 0,
             capacity_slots: 2,
+            recommended_capacity_slots: None,
+            build_capacity_slots: None,
         },
         version: "0.2.0".to_owned(),
         build_commit: "newsha123".to_owned(),
@@ -844,6 +848,8 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
         load: WorkerLoad {
             used_slots: 0,
             capacity_slots: 2,
+            recommended_capacity_slots: None,
+            build_capacity_slots: None,
         },
         version: "0.2.0".to_owned(),
         build_commit: "oldsha000".to_owned(),
@@ -914,6 +920,8 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
         load: WorkerLoad {
             used_slots: 1,
             capacity_slots: 2,
+            recommended_capacity_slots: None,
+            build_capacity_slots: None,
         },
         version: "0.2.0".to_owned(),
         build_commit: "newsha123".to_owned(),

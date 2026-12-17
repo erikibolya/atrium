@@ -3415,6 +3415,16 @@
       "HeartbeatResponse": {
         "description": "Heartbeat response from the server.",
         "properties": {
+          "build_capacity_override": {
+            "default": null,
+            "description": "Desired server-side build-capacity override; `null` means no override (clear it).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "cancel_requested": {
             "default": [],
             "description": "Commands the worker should cancel.",
@@ -3422,6 +3432,16 @@
               "$ref": "#/components/schemas/CommandId"
             },
             "type": "array"
+          },
+          "capacity_override": {
+            "default": null,
+            "description": "Desired server-side capacity override; `null` means no override (clear it).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "claim_wait_max_ms": {
             "default": 0,
@@ -5306,6 +5326,26 @@
       "RegisterResponse": {
         "description": "Registration response from the server.",
         "properties": {
+          "build_capacity_override": {
+            "default": null,
+            "description": "Desired server-side build-capacity override; `null` means no override (clear it).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "capacity_override": {
+            "default": null,
+            "description": "Desired server-side capacity override; `null` means no override (clear it).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "claim_wait_max_ms": {
             "description": "Maximum claim long-poll wait.",
             "format": "uint64",
@@ -8161,6 +8201,15 @@
         "additionalProperties": false,
         "description": "Worker capacity announcement.",
         "properties": {
+          "build_capacity_slots": {
+            "description": "Effective concurrent heavy build/verify/render slots.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "labels": {
             "default": [],
             "description": "Free-form scheduling labels (`wsl`, `gpu-none`, ...).",
@@ -8169,8 +8218,17 @@
             },
             "type": "array"
           },
+          "recommended_slots": {
+            "description": "Hardware-recommended concurrent command slots (before operator overrides).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "slots": {
-            "description": "Maximum concurrent command slots.",
+            "description": "Effective concurrent command slots reported by the worker.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -8263,11 +8321,29 @@
         "additionalProperties": false,
         "description": "Worker slot usage in a heartbeat.",
         "properties": {
+          "build_capacity_slots": {
+            "description": "Effective concurrent heavy build/verify/render slots, when reported.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "capacity_slots": {
-            "description": "Total capacity slots.",
+            "description": "Effective capacity slots reported by the worker.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "recommended_capacity_slots": {
+            "description": "Hardware-recommended concurrent command slots, when reported.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "used_slots": {
             "description": "Used command slots.",

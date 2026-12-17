@@ -22,6 +22,7 @@
 //! - `POST /actions/loops/{project_id}/pause|resume|drain`;
 //! - `POST /actions/runs/{run_id}/recover|retry`;
 //! - `POST /actions/workers/{worker_id}/revoke`;
+//! - `POST /actions/workers/{worker_id}/capacity`;
 //! - `POST /actions/pat-tokens/{token_id}/revoke`;
 //! - `POST /actions/agent-tokens/{token_id}/revoke`;
 //! - `POST /actions/sessions/{session_id}/revoke`;
@@ -33,9 +34,9 @@
 //! PATs are denied mutations; agent tokens and non-admin accounts are denied with the standard
 //! error envelope. Audit action keys are additive custom keys: `ops.loop_paused`,
 //! `ops.loop_resumed`, `ops.loop_drained`, `ops.run_recovered`, `ops.run_retried`,
-//! `ops.worker_revoked`, `ops.pat_revoked`, `ops.agent_token_revoked`, `ops.session_revoked`,
-//! `ops.account_sessions_revoked`, `ops.backup_verified`, `ops.restore_drill_planned` and
-//! `ops.action_denied`.
+//! `ops.worker_revoked`, `ops.worker_capacity_updated`, `ops.pat_revoked`,
+//! `ops.agent_token_revoked`, `ops.session_revoked`, `ops.account_sessions_revoked`,
+//! `ops.backup_verified`, `ops.restore_drill_planned` and `ops.action_denied`.
 
 mod backup;
 mod drain;
@@ -43,6 +44,7 @@ mod http;
 mod loop_actions;
 mod revocations;
 mod run_actions;
+mod worker_capacity;
 
 use axum::Router;
 
@@ -58,6 +60,7 @@ pub fn router() -> Router<AppState> {
         .merge(loop_actions::router())
         .merge(run_actions::router())
         .merge(revocations::router())
+        .merge(worker_capacity::router())
         .merge(backup::router())
         .merge(drain::router())
         .layer(axum::middleware::from_fn(

@@ -481,11 +481,91 @@ fn table_counts_mismatch_helpers_report_stable_fields() {
 }
 
 #[test]
+fn worker_capacity_override_contract_is_three_state_strict_and_bounded() {
+    let set: OpsWorkerCapacityRequest = serde_json::from_value(json!({
+        "reason_code": "maintenance",
+        "capacity_override": 2,
+        "build_capacity_override": 4
+    }))
+    .expect("capacity set request");
+    assert_eq!(set.capacity_override, Some(Some(2)));
+    assert_eq!(set.build_capacity_override, Some(Some(4)));
+    assert!(set.validate().is_ok());
+    assert_roundtrip(&set);
+
+    let clear: OpsWorkerCapacityRequest = serde_json::from_value(json!({
+        "reason_code": "other",
+        "capacity_override": null,
+        "build_capacity_override": null
+    }))
+    .expect("capacity clear request");
+    assert_eq!(clear.capacity_override, Some(None));
+    assert_eq!(clear.build_capacity_override, Some(None));
+    assert!(clear.validate().is_ok());
+    assert_roundtrip(&clear);
+
+    let unchanged_build: OpsWorkerCapacityRequest = serde_json::from_value(json!({
+        "reason_code": "maintenance",
+        "capacity_override": 3
+    }))
+    .expect("partial update");
+    assert_eq!(unchanged_build.capacity_override, Some(Some(3)));
+    assert_eq!(unchanged_build.build_capacity_override, None);
+    assert!(unchanged_build.validate().is_ok());
+
+    for invalid in [
+        json!({ "reason_code": "maintenance" }),
+        json!({ "reason_code": "maintenance", "capacity_override": 0 }),
+        json!({ "reason_code": "maintenance", "capacity_override": 65 }),
+        json!({ "reason_code": "maintenance", "build_capacity_override": 0 }),
+        json!({ "reason_code": "maintenance", "build_capacity_override": 13 }),
+    ] {
+        let request: OpsWorkerCapacityRequest =
+            serde_json::from_value(invalid.clone()).expect("valid request shape");
+        assert!(
+            request.validate().is_err(),
+            "expected semantic rejection: {invalid}"
+        );
+    }
+    assert!(
+        serde_json::from_value::<OpsWorkerCapacityRequest>(json!({
+            "reason_code": "maintenance",
+            "capacity_override": "2"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<OpsWorkerCapacityRequest>(json!({
+            "reason_code": "maintenance",
+            "capacity_override": 2,
+            "unexpected": true
+        }))
+        .is_err()
+    );
+
+    let response = OpsWorkerCapacityResponse {
+        worker_id: atrium_contracts::ids::WorkerId::parse("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10")
+            .expect("worker"),
+        capacity_slots: 2,
+        recommended_capacity_slots: 4,
+        build_capacity_slots: 3,
+        capacity_override: Some(2),
+        build_capacity_override: Some(3),
+        changed: true,
+        updated_at: ts("2026-12-16T10:00:00.000Z"),
+        replayed: false,
+    };
+    assert_roundtrip(&response);
+}
+
+#[test]
 fn ops_action_and_backup_dtos_generate_json_schemas() {
     let schemas = [
         serde_json::to_value(schemars::schema_for!(OpsLoopActionRequest)).unwrap(),
         serde_json::to_value(schemars::schema_for!(OpsRunActionRequest)).unwrap(),
         serde_json::to_value(schemars::schema_for!(OpsReasonedActionRequest)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(OpsWorkerCapacityRequest)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(OpsWorkerCapacityResponse)).unwrap(),
         serde_json::to_value(schemars::schema_for!(OpsBackupManifest)).unwrap(),
         serde_json::to_value(schemars::schema_for!(OpsBackupVerifyResult)).unwrap(),
         serde_json::to_value(schemars::schema_for!(OpsRestoreDrillPlanView)).unwrap(),

@@ -57,6 +57,8 @@ import type {
   OpsVersionView,
   OpsWorkersView,
   OpsWorkerDetailView,
+  OpsWorkerCapacityRequest,
+  OpsWorkerCapacityResponse,
   OpsWorkerRevokeResponse,
   PasswordResetCreateRequest,
   PasswordResetCreatedResponse,
@@ -670,6 +672,18 @@ export function createOpsApi(transport: OpsTransport): OpsApi {
       return postOpsAction<OpsWorkerRevokeResponse>(
         transport,
         `/api/v1/ops/actions/workers/${encodeURIComponent(workerId)}/revoke`,
+        { ...body },
+        options,
+      );
+    },
+    async updateWorkerCapacity(
+      workerId: string,
+      body: OpsWorkerCapacityRequest,
+      options,
+    ) {
+      return postOpsAction<OpsWorkerCapacityResponse>(
+        transport,
+        `/api/v1/ops/actions/workers/${encodeURIComponent(workerId)}/capacity`,
         { ...body },
         options,
       );

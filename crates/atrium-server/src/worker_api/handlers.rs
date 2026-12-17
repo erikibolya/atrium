@@ -47,8 +47,9 @@ use crate::worker_api::{DEFAULT_CLAIM_WAIT_MAX_MS, DEFAULT_HEARTBEAT_INTERVAL_MS
 
 const WORKER_SELECT_COLUMNS: &str = concat!(
     "id, worker_key, name, version, build_commit, opencode_version, platform, arch, ",
-    "protocol_version, capabilities, toolchains, capacity_slots, status, last_heartbeat_at, ",
-    "registered_at, updated_at, revoked_at, stale_build"
+    "protocol_version, capabilities, toolchains, capacity_slots, capacity_override, ",
+    "build_capacity_slots, build_capacity_override, recommended_capacity_slots, status, ",
+    "last_heartbeat_at, registered_at, updated_at, revoked_at, stale_build"
 );
 
 #[derive(Debug, Clone)]
@@ -63,6 +64,10 @@ struct WorkerRow {
     protocol_version: i32,
     capabilities: Value,
     capacity_slots: i32,
+    capacity_override: Option<i32>,
+    build_capacity_slots: i32,
+    build_capacity_override: Option<i32>,
+    recommended_capacity_slots: Option<i32>,
     status: WorkerStatus,
     revoked_at: Option<OffsetDateTime>,
     stale_build: bool,
@@ -102,6 +107,18 @@ fn map_worker_row(row: &sqlx::postgres::PgRow) -> ApiResult<WorkerRow> {
         capabilities: capabilities.0,
         capacity_slots: row
             .try_get("capacity_slots")
+            .map_err(|_| ApiError::internal_error())?,
+        capacity_override: row
+            .try_get("capacity_override")
+            .map_err(|_| ApiError::internal_error())?,
+        build_capacity_slots: row
+            .try_get("build_capacity_slots")
+            .map_err(|_| ApiError::internal_error())?,
+        build_capacity_override: row
+            .try_get("build_capacity_override")
+            .map_err(|_| ApiError::internal_error())?,
+        recommended_capacity_slots: row
+            .try_get("recommended_capacity_slots")
             .map_err(|_| ApiError::internal_error())?,
         status,
         revoked_at: row
@@ -250,6 +267,15 @@ fn resolve_worker_key(
     Ok(format!("token:{}", agent_token_id.as_uuid()))
 }
 
+fn optional_capacity_i32(value: Option<u32>) -> ApiResult<Option<i32>> {
+    value
+        .map(|slots| {
+            i32::try_from(slots)
+                .map_err(|_| internal_error("worker capacity overflowed", &"capacity"))
+        })
+        .transpose()
+}
+
 async fn write_worker_registration(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     worker_id: Uuid,
@@ -261,11 +287,15 @@ async fn write_worker_registration(
 ) -> ApiResult<WorkerRow> {
     let capacity_slots = i32::try_from(body.capacity.slots)
         .map_err(|_| internal_error("worker capacity overflowed", &"capacity"))?;
+    let recommended_capacity_slots = optional_capacity_i32(body.capacity.recommended_slots)?;
+    let build_capacity_slots = optional_capacity_i32(body.capacity.build_capacity_slots)?;
     let sql = format!(
         "UPDATE workers SET name = $2, version = $3, build_commit = $4, opencode_version = $5, \
          platform = $6, arch = $7, protocol_version = $8, capabilities = $9, toolchains = $10, \
-         capacity_slots = $11, status = 'idle', last_heartbeat_at = $12, stale_build = $13, \
-         updated_at = $12 WHERE id = $1 RETURNING {WORKER_SELECT_COLUMNS}"
+         capacity_slots = $11, recommended_capacity_slots = COALESCE($12, recommended_capacity_slots, $11), \
+         build_capacity_slots = COALESCE($13, build_capacity_slots), status = 'idle', \
+         last_heartbeat_at = $14, stale_build = $15, \
+         updated_at = $14 WHERE id = $1 RETURNING {WORKER_SELECT_COLUMNS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(worker_id)
@@ -279,6 +309,8 @@ async fn write_worker_registration(
         .bind(Json(capabilities.clone()))
         .bind(Json(toolchains.clone()))
         .bind(capacity_slots)
+        .bind(recommended_capacity_slots)
+        .bind(build_capacity_slots)
         .bind(now)
         .bind(stale_build)
         .fetch_one(tx.as_mut())
@@ -431,11 +463,16 @@ pub(crate) async fn register(
             let worker_id = Uuid::now_v7();
             let capacity_slots = i32::try_from(body.capacity.slots)
                 .map_err(|_| internal_error("worker capacity overflowed", &"capacity"))?;
+            let recommended_capacity_slots =
+                optional_capacity_i32(body.capacity.recommended_slots)?;
+            let build_capacity_slots =
+                optional_capacity_i32(body.capacity.build_capacity_slots)?.unwrap_or(2);
             let insert_sql = format!(
                 "INSERT INTO workers (id, worker_key, name, version, build_commit, \
                  opencode_version, platform, arch, protocol_version, capabilities, toolchains, \
-                 capacity_slots, status, last_heartbeat_at, registered_at, updated_at, stale_build) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'idle', $13, $13, $13, $14) \
+                 capacity_slots, recommended_capacity_slots, build_capacity_slots, status, \
+                 last_heartbeat_at, registered_at, updated_at, stale_build) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'idle', $15, $15, $15, $16) \
                  RETURNING {WORKER_SELECT_COLUMNS}"
             );
             let insert_result = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
@@ -451,6 +488,8 @@ pub(crate) async fn register(
                 .bind(Json(capabilities.clone()))
                 .bind(Json(toolchains.clone()))
                 .bind(capacity_slots)
+                .bind(recommended_capacity_slots)
+                .bind(build_capacity_slots)
                 .bind(now)
                 .bind(stale_build)
                 .fetch_one(tx.as_mut())
@@ -511,6 +550,12 @@ pub(crate) async fn register(
             "arch": worker.arch,
             "protocol_version": worker.protocol_version,
             "capacity_slots": worker.capacity_slots,
+            "recommended_capacity_slots": worker
+                .recommended_capacity_slots
+                .unwrap_or(worker.capacity_slots),
+            "build_capacity_slots": worker.build_capacity_slots,
+            "capacity_override": worker.capacity_override,
+            "build_capacity_override": worker.build_capacity_override,
             "stale_build": worker.stale_build,
         }),
         now,
@@ -579,6 +624,12 @@ pub(crate) async fn register(
         claim_wait_max_ms: DEFAULT_CLAIM_WAIT_MAX_MS,
         desired_state: desired_state_for(worker.status, false, deploy_draining),
         stale_build: worker.stale_build,
+        capacity_override: worker
+            .capacity_override
+            .and_then(|value| u32::try_from(value).ok()),
+        build_capacity_override: worker
+            .build_capacity_override
+            .and_then(|value| u32::try_from(value).ok()),
     };
     Ok(json_response(StatusCode::OK, &response))
 }
@@ -647,6 +698,12 @@ pub(crate) async fn heartbeat(
             protocol_version: WORKER_PROTOCOL_VERSION,
             stale_build: worker.stale_build,
             revoked: true,
+            capacity_override: worker
+                .capacity_override
+                .and_then(|value| u32::try_from(value).ok()),
+            build_capacity_override: worker
+                .build_capacity_override
+                .and_then(|value| u32::try_from(value).ok()),
         };
         return Ok(json_response(StatusCode::OK, &response));
     }
@@ -666,12 +723,19 @@ pub(crate) async fn heartbeat(
         }
         None => None,
     };
+    let capacity_slots = i32::try_from(body.load.capacity_slots)
+        .map_err(|_| internal_error("worker capacity overflowed", &"capacity"))?;
+    let recommended_capacity_slots = optional_capacity_i32(body.load.recommended_capacity_slots)?;
+    let build_capacity_slots = optional_capacity_i32(body.load.build_capacity_slots)?;
     let update_sql = format!(
         "UPDATE workers SET status = $2, version = COALESCE(NULLIF($3, ''), version), \
          build_commit = COALESCE(NULLIF($4, ''), build_commit), \
          capabilities = COALESCE($5, capabilities), \
          toolchains = COALESCE($6, toolchains), \
          opencode_version = COALESCE($7, opencode_version), \
+         capacity_slots = $10, \
+         recommended_capacity_slots = COALESCE($11, recommended_capacity_slots, $10), \
+         build_capacity_slots = COALESCE($12, build_capacity_slots), \
          last_heartbeat_at = $8, stale_build = $9, updated_at = $8 \
          WHERE id = $1 AND revoked_at IS NULL \
          RETURNING {WORKER_SELECT_COLUMNS}"
@@ -695,6 +759,9 @@ pub(crate) async fn heartbeat(
         .bind(opencode_arg)
         .bind(now)
         .bind(stale_build)
+        .bind(capacity_slots)
+        .bind(recommended_capacity_slots)
+        .bind(build_capacity_slots)
         .fetch_optional(tx.as_mut())
         .await
         .map_err(|error| internal_error("worker heartbeat update failed", &error))?
@@ -720,7 +787,11 @@ pub(crate) async fn heartbeat(
                 "from_status": worker.status.as_str(),
                 "to_status": updated.status.as_str(),
                 "used_slots": body.load.used_slots,
-                "capacity_slots": body.load.capacity_slots,
+                "capacity_slots": updated.capacity_slots,
+                "recommended_capacity_slots": updated
+                    .recommended_capacity_slots
+                    .unwrap_or(updated.capacity_slots),
+                "build_capacity_slots": updated.build_capacity_slots,
                 "capabilities_digest": body.capabilities_digest,
             }),
             now,
@@ -787,6 +858,12 @@ pub(crate) async fn heartbeat(
         protocol_version: WORKER_PROTOCOL_VERSION,
         stale_build: updated.stale_build,
         revoked: false,
+        capacity_override: updated
+            .capacity_override
+            .and_then(|value| u32::try_from(value).ok()),
+        build_capacity_override: updated
+            .build_capacity_override
+            .and_then(|value| u32::try_from(value).ok()),
     };
     Ok(json_response(StatusCode::OK, &response))
 }

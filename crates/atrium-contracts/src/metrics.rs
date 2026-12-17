@@ -550,8 +550,18 @@ pub struct WorkerHealthView {
     /// Revocation timestamp when revoked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<Timestamp>,
-    /// Advertised capacity slots.
+    /// Effective reported capacity slots.
     pub capacity_slots: u64,
+    /// Hardware-recommended capacity slots (falls back to `capacity_slots` when unreported).
+    pub recommended_capacity_slots: u64,
+    /// Effective reported heavy build/verify/render capacity slots.
+    pub build_capacity_slots: u64,
+    /// Desired server-side capacity override (applied on the worker's next heartbeat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_override: Option<u32>,
+    /// Desired server-side build-capacity override (applied on the worker's next heartbeat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_capacity_override: Option<u32>,
     /// Active (unexpired) lease slots used by this worker.
     pub used_slots: u64,
     /// Number of active (unexpired) leases owned by this worker.

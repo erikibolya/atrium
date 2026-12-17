@@ -10,7 +10,9 @@ binary per run; OpenCode and provider credentials are never baked into the image
   `deploy/wsl/worker.env.example`. Set `ATRIUM_SERVER_URL=https://...` for Holly; TLS verifies
   public roots with the compiled-in Mozilla CA store (custom private CAs are not supported yet).
   Worker capacity is derived from visible cores/RAM (`ATRIUM_WORKER_CAPACITY` may only lower the
-  `1..=12` recommendation); `ATRIUM_WORKER_BUILD_CAPACITY` (default 2, `1..=12`) independently
+  `1..=12` recommendation; server-side Ops capacity/build-capacity overrides apply on the next
+  heartbeat without restart); `ATRIUM_WORKER_BUILD_CLEANUP` (default enabled) bounds startup/idle
+  cleanup of stale run `target/` and `tmp/executor/*` dirs; `ATRIUM_WORKER_BUILD_CAPACITY` (default 2, `1..=12`) independently
   caps concurrent heavy verify/build and design.render stages.
 - `/etc/atrium-worker/worker.token`: mode `0600` agent token file (`atr_agt_...`).
 - `/etc/atrium-worker/opencode`: owner-managed OpenCode config/auth directory. It can be a flat

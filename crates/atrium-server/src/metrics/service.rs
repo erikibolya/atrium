@@ -323,8 +323,9 @@ const REVIEW_SQL: &str = "SELECT \
    AND d.created_at >= $2 AND d.created_at < $3";
 
 const WORKER_ROWS_SQL: &str = "SELECT id, worker_key, name, version, build_commit, \
-    opencode_version, platform, arch, capacity_slots, status, last_heartbeat_at, registered_at, \
-    updated_at, revoked_at, stale_build \
+    opencode_version, platform, arch, capacity_slots, capacity_override, build_capacity_slots, \
+    build_capacity_override, recommended_capacity_slots, status, last_heartbeat_at, \
+    registered_at, updated_at, revoked_at, stale_build \
  FROM workers ORDER BY id ASC";
 
 /// PostgreSQL-backed metrics and Ops read-model service.
@@ -856,6 +857,26 @@ impl MetricsService {
                 .try_get("capacity_slots")
                 .map_err(|error| database_error(&error))?;
             let capacity_slots = u64::try_from(capacity_raw).unwrap_or(0);
+            let capacity_override_raw: Option<i32> = row
+                .try_get("capacity_override")
+                .map_err(|error| database_error(&error))?;
+            let capacity_override =
+                capacity_override_raw.and_then(|value| u32::try_from(value).ok());
+            let build_capacity_raw: i32 = row
+                .try_get("build_capacity_slots")
+                .map_err(|error| database_error(&error))?;
+            let build_capacity_slots = u64::try_from(build_capacity_raw).unwrap_or(0);
+            let build_capacity_override_raw: Option<i32> =
+                row.try_get("build_capacity_override")
+                    .map_err(|error| database_error(&error))?;
+            let build_capacity_override =
+                build_capacity_override_raw.and_then(|value| u32::try_from(value).ok());
+            let recommended_capacity_raw: Option<i32> = row
+                .try_get("recommended_capacity_slots")
+                .map_err(|error| database_error(&error))?;
+            let recommended_capacity_slots = recommended_capacity_raw
+                .and_then(|value| u32::try_from(value).ok())
+                .map_or(capacity_slots, u64::from);
             let active_leases = active_by_worker.get(&id).copied().unwrap_or(0);
             let fact = WorkerHealthFact {
                 status: stored_status,
@@ -910,6 +931,10 @@ impl MetricsService {
                 updated_at: timestamp_from_datetime(updated_at)?,
                 revoked_at: revoked_at.map(timestamp_from_datetime).transpose()?,
                 capacity_slots,
+                recommended_capacity_slots,
+                build_capacity_slots,
+                capacity_override,
+                build_capacity_override,
                 used_slots: active_leases,
                 active_leases,
             };

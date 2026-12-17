@@ -157,6 +157,14 @@ fn worker_registration_fixture_and_validation() {
     extra["unknown_field"] = json!(true);
     assert!(serde_json::from_value::<RegisterRequest>(extra).is_err());
 
+    let mut capacity_with_recommendation = request.capacity.clone();
+    capacity_with_recommendation.recommended_slots = Some(24);
+    capacity_with_recommendation.build_capacity_slots = Some(4);
+    assert!(capacity_with_recommendation.validate().is_ok());
+    roundtrip(&capacity_with_recommendation);
+    let mut bad_capacity = capacity_with_recommendation.clone();
+    bad_capacity.build_capacity_slots = Some(13);
+    assert!(bad_capacity.validate().is_err());
     let response = RegisterResponse {
         worker_id: id(WORKER_ID),
         protocol_version: 1,
@@ -166,6 +174,8 @@ fn worker_registration_fixture_and_validation() {
         claim_wait_max_ms: 25_000,
         desired_state: WorkerDesiredState::Run,
         stale_build: false,
+        capacity_override: Some(2),
+        build_capacity_override: None,
     };
     roundtrip(&response);
     assert_eq!(
@@ -188,6 +198,8 @@ fn heartbeat_claim_lease_and_worker_view_dtos() {
         load: WorkerLoad {
             used_slots: 1,
             capacity_slots: 2,
+            recommended_capacity_slots: Some(4),
+            build_capacity_slots: Some(2),
         },
         version: "0.1.0".to_owned(),
         build_commit: "9f2c1ab".to_owned(),
@@ -202,6 +214,8 @@ fn heartbeat_claim_lease_and_worker_view_dtos() {
     bad_heartbeat.load = WorkerLoad {
         used_slots: 3,
         capacity_slots: 2,
+        recommended_capacity_slots: None,
+        build_capacity_slots: Some(0),
     };
     let issues = bad_heartbeat.validate().unwrap_err();
     assert!(
@@ -209,7 +223,13 @@ fn heartbeat_claim_lease_and_worker_view_dtos() {
             .iter()
             .any(|issue| issue.path == "/active_leases/0/progress")
     );
-    assert!(issues.iter().any(|issue| issue.path == "/load/used_slots"));
+    // Used slots may exceed a lowered capacity while active runs finish.
+    assert!(!issues.iter().any(|issue| issue.path == "/load/used_slots"));
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.path == "/load/build_capacity_slots")
+    );
     let mut extra_heartbeat = serde_json::to_value(&heartbeat).unwrap();
     extra_heartbeat["extra"] = json!(1);
     assert!(serde_json::from_value::<HeartbeatRequest>(extra_heartbeat).is_err());
@@ -224,6 +244,8 @@ fn heartbeat_claim_lease_and_worker_view_dtos() {
         protocol_version: 1,
         stale_build: true,
         revoked: false,
+        capacity_override: None,
+        build_capacity_override: Some(3),
     };
     roundtrip(&response);
 

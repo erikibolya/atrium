@@ -74,7 +74,7 @@ pub use model::{
 };
 pub use service::{
     DEFAULT_LEASE_TTL, DEFAULT_WORKER_OFFLINE_AFTER, MAX_LEASE_EXTEND, QueueConfig, QueueService,
-    recover_run_in_tx, revoke_worker_in_tx,
+    effective_capacity_limit, recover_run_in_tx, revoke_worker_in_tx,
 };
 pub use tx::{
     NewEvent, append_event_in_tx, apply_project_loop_transition_in_tx, cancel_command_in_tx,

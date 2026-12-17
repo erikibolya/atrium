@@ -3,10 +3,13 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { OpsApp } from "../src/app/OpsApp";
 import {
+  WORKER_ID,
   createFakeApi,
   createPreferencesCache,
   fixtureOverview,
+  fixtureWorkerCapacityResponse,
   fixtureWorkerDetail,
+  makePatSession,
   networkError,
 } from "./fakes";
 
@@ -116,6 +119,111 @@ describe("Ops overview and workers views", () => {
     expect(within(detail).getByText("node 22.11.0")).toBeInTheDocument();
     expect(within(detail).getByText("P702 Project")).toBeInTheDocument();
     expect(within(detail).getByText("fresh")).toBeInTheDocument();
+  });
+
+  it("shows capacity projection and sets/clears overrides from the worker detail", async () => {
+    const user = userEvent.setup();
+    const detail = fixtureWorkerDetail();
+    detail.capacity_override = 2;
+    detail.build_capacity_override = 3;
+    const updateWorkerCapacity = vi.fn(
+      async (workerId: string, body: Parameters<ReturnType<typeof createFakeApi>["updateWorkerCapacity"]>[1]) => ({
+        data: fixtureWorkerCapacityResponse(workerId, body),
+        idempotentReplay: false,
+        requestId: "req-capacity-ui",
+      }),
+    );
+    const api = createFakeApi({
+      getWorkerDetail: vi.fn().mockResolvedValue(detail),
+      updateWorkerCapacity,
+    });
+    renderView(api, "workers");
+    expect(await screen.findByText("wsl-worker-1")).toBeInTheDocument();
+    // Table shows effective/recommended/build capacity.
+    const row = screen.getByText("wsl-worker-1").closest("tr");
+    expect(row).not.toBeNull();
+    expect(within(row!).getByText(/Recommended capacity 4/)).toBeInTheDocument();
+    expect(within(row!).getByText(/Build capacity 2/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Inspect worker: wsl-worker-1" }));
+    const detailPanel = await screen.findByTestId("worker-detail");
+    const capacity = within(detailPanel).getByTestId("worker-capacity-controls");
+    expect(within(capacity).getByText("Recommended capacity")).toBeInTheDocument();
+    expect(within(capacity).getByText("Build capacity")).toBeInTheDocument();
+    const capacityInput = within(capacity).getByLabelText("Capacity override");
+    const buildInput = within(capacity).getByLabelText("Build capacity override");
+    expect(capacityInput).toHaveValue(2);
+    expect(buildInput).toHaveValue(3);
+
+    // Set capacity override with a selected typed reason.
+    await user.clear(capacityInput);
+    await user.type(capacityInput, "1");
+    await user.selectOptions(
+      within(capacity).getByLabelText("Capacity control Reason"),
+      "deploy",
+    );
+    const setButton = within(capacity).getByTestId("worker-capacity-set");
+    expect(setButton).toBeEnabled();
+    expect(capacityInput).toHaveValue(1);
+    await user.click(setButton);
+    await waitFor(() => expect(updateWorkerCapacity).toHaveBeenCalledTimes(1));
+    expect(updateWorkerCapacity.mock.calls[0]?.[0]).toBe(WORKER_ID);
+    expect(updateWorkerCapacity.mock.calls[0]?.[1]).toEqual({
+      reason_code: "deploy",
+      capacity_override: 1,
+    });
+    expect(await within(capacity).findByRole("status")).toHaveTextContent(
+      "Capacity overrides saved",
+    );
+
+    // Clear capacity override.
+    await user.click(within(capacity).getByTestId("worker-capacity-clear"));
+    await waitFor(() => expect(updateWorkerCapacity).toHaveBeenCalledTimes(2));
+    expect(updateWorkerCapacity.mock.calls[1]?.[1]).toEqual({
+      reason_code: "deploy",
+      capacity_override: null,
+    });
+
+    // Set and clear build override independently.
+    await user.clear(buildInput);
+    await user.type(buildInput, "4");
+    await user.click(within(capacity).getByTestId("worker-build-capacity-set"));
+    await waitFor(() => expect(updateWorkerCapacity).toHaveBeenCalledTimes(3));
+    expect(updateWorkerCapacity.mock.calls[2]?.[1]).toEqual({
+      reason_code: "deploy",
+      build_capacity_override: 4,
+    });
+    await user.click(within(capacity).getByTestId("worker-build-capacity-clear"));
+    await waitFor(() => expect(updateWorkerCapacity).toHaveBeenCalledTimes(4));
+    expect(updateWorkerCapacity.mock.calls[3]?.[1]).toEqual({
+      reason_code: "deploy",
+      build_capacity_override: null,
+    });
+  });
+
+  it("disables capacity override controls for read-only and out-of-range input", async () => {
+    const user = userEvent.setup();
+    const api = createFakeApi({
+      getSession: vi.fn().mockResolvedValue(
+        makePatSession({ readOnly: true, scopes: ["ops:read"] }),
+      ),
+      getWorkerDetail: vi.fn().mockResolvedValue(fixtureWorkerDetail()),
+    });
+    render(
+      <OpsApp
+        api={api}
+        initialView="workers"
+        preferencesCache={createPreferencesCache()}
+      />,
+    );
+    await screen.findByText("wsl-worker-1");
+    await user.click(screen.getByRole("button", { name: "Inspect worker: wsl-worker-1" }));
+    const detailPanel = await screen.findByTestId("worker-detail");
+    const capacity = within(detailPanel).getByTestId("worker-capacity-controls");
+    expect(within(capacity).getByLabelText("Capacity override")).toBeDisabled();
+    expect(within(capacity).getByTestId("worker-capacity-set")).toBeDisabled();
+    expect(within(capacity).getByTestId("worker-capacity-clear")).toBeDisabled();
+    expect(within(capacity).getByTestId("worker-build-capacity-set")).toBeDisabled();
   });
 
   it("injects P7-03 action slots only when a renderer is supplied and respects permissions", async () => {

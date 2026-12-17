@@ -503,6 +503,29 @@ impl WorktreeService {
         Ok(canonical)
     }
 
+    /// Returns whether the worktree's direct `target/` directory contains git-tracked files.
+    ///
+    /// Returns `Some(true)` when tracked files exist under `target/` (callers must preserve it),
+    /// `Some(false)` when git confirms none are tracked, or `None` when the path is not a git
+    /// worktree/git is unavailable (callers decide the safety policy). Used by build-artifact
+    /// cleanup to avoid ever deleting tracked source files inside a directory named `target`.
+    #[must_use]
+    pub fn target_has_tracked_files(&self, worktree: &Path) -> Option<bool> {
+        let git_marker = worktree.join(".git");
+        let marker = fs::symlink_metadata(&git_marker).ok()?;
+        if marker.file_type().is_symlink() {
+            return None;
+        }
+        let git = self.git();
+        let result = git
+            .run(worktree, &["ls-files", "-z", "--", "target"], false)
+            .ok()?;
+        if !result.success() {
+            return None;
+        }
+        Some(!result.stdout.text.is_empty())
+    }
+
     /// Returns the canonical existing base repository path for a project after verifying git.
     ///
     /// # Errors

@@ -323,6 +323,10 @@ struct FakeState {
     heartbeat_cancel: Mutex<Vec<CommandId>>,
     register_override: Mutex<Option<FakeReply>>,
     heartbeat_override: Mutex<Option<FakeReply>>,
+    register_capacity_override: Mutex<Option<u32>>,
+    register_build_capacity_override: Mutex<Option<u32>>,
+    heartbeat_capacity_override: Mutex<Option<u32>>,
+    heartbeat_build_capacity_override: Mutex<Option<u32>>,
 }
 
 impl FakeState {
@@ -345,6 +349,10 @@ impl FakeState {
             heartbeat_cancel: Mutex::new(Vec::new()),
             register_override: Mutex::new(None),
             heartbeat_override: Mutex::new(None),
+            register_capacity_override: Mutex::new(None),
+            register_build_capacity_override: Mutex::new(None),
+            heartbeat_capacity_override: Mutex::new(None),
+            heartbeat_build_capacity_override: Mutex::new(None),
         }
     }
 
@@ -372,6 +380,16 @@ impl FakeState {
                     claim_wait_max_ms: 0,
                     desired_state: WorkerDesiredState::Run,
                     stale_build: false,
+                    capacity_override: self
+                        .register_capacity_override
+                        .lock()
+                        .ok()
+                        .and_then(|slot| *slot),
+                    build_capacity_override: self
+                        .register_build_capacity_override
+                        .lock()
+                        .ok()
+                        .and_then(|slot| *slot),
                 },
             );
         }
@@ -400,6 +418,16 @@ impl FakeState {
                     protocol_version: WORKER_PROTOCOL_VERSION,
                     stale_build: self.heartbeat_stale.load(Ordering::SeqCst),
                     revoked: self.heartbeat_revoked.load(Ordering::SeqCst),
+                    capacity_override: self
+                        .heartbeat_capacity_override
+                        .lock()
+                        .ok()
+                        .and_then(|slot| *slot),
+                    build_capacity_override: self
+                        .heartbeat_build_capacity_override
+                        .lock()
+                        .ok()
+                        .and_then(|slot| *slot),
                 },
             );
         }
@@ -629,6 +657,40 @@ impl FakeWorkerServer {
             .expect("register override") = Some(reply);
     }
 
+    fn set_register_capacity_overrides(
+        &self,
+        capacity_override: Option<u32>,
+        build_capacity_override: Option<u32>,
+    ) {
+        *self
+            .state
+            .register_capacity_override
+            .lock()
+            .expect("register capacity override") = capacity_override;
+        *self
+            .state
+            .register_build_capacity_override
+            .lock()
+            .expect("register build override") = build_capacity_override;
+    }
+
+    fn set_heartbeat_capacity_overrides(
+        &self,
+        capacity_override: Option<u32>,
+        build_capacity_override: Option<u32>,
+    ) {
+        *self
+            .state
+            .heartbeat_capacity_override
+            .lock()
+            .expect("heartbeat capacity override") = capacity_override;
+        *self
+            .state
+            .heartbeat_build_capacity_override
+            .lock()
+            .expect("heartbeat build override") = build_capacity_override;
+    }
+
     fn requests(&self) -> Vec<RecordedRequest> {
         self.state.requests.lock().expect("requests").clone()
     }
@@ -801,8 +863,8 @@ impl RuntimeFixture {
         }
     }
 
-    fn config(&self, server_url: &str) -> WorkerConfig {
-        let env = HashMap::from([
+    fn env(&self, server_url: &str) -> HashMap<String, String> {
+        HashMap::from([
             (SERVER_URL_ENV.to_owned(), server_url.to_owned()),
             (
                 TOKEN_FILE_ENV.to_owned(),
@@ -834,7 +896,11 @@ impl RuntimeFixture {
             (POLL_INTERVAL_ENV.to_owned(), "15".to_owned()),
             (HEARTBEAT_INTERVAL_ENV.to_owned(), "25".to_owned()),
             (LEASE_TTL_ENV.to_owned(), "400".to_owned()),
-        ]);
+        ])
+    }
+
+    fn config(&self, server_url: &str) -> WorkerConfig {
+        let env = self.env(server_url);
         WorkerConfig::from_lookup(|name| env.get(name).cloned()).expect("runtime config")
     }
 }
@@ -1253,6 +1319,232 @@ async fn register_protocol_mismatch_and_revoked_worker_stop_cleanly() {
     ));
 }
 
+fn latest_heartbeat_load(state: &FakeState) -> Option<(u32, Option<u32>, Option<u32>)> {
+    let requests = state.requests.lock().ok()?;
+    requests
+        .iter()
+        .rev()
+        .find(|request| request.path == "/api/v1/worker/heartbeat")
+        .and_then(|request| serde_json::from_str::<HeartbeatRequest>(&request.body).ok())
+        .map(|heartbeat| {
+            (
+                heartbeat.load.capacity_slots,
+                heartbeat.load.recommended_capacity_slots,
+                heartbeat.load.build_capacity_slots,
+            )
+        })
+}
+
+#[tokio::test]
+async fn runtime_applies_live_capacity_overrides_without_restart_and_enforces_claim_capacity() {
+    let server = FakeWorkerServer::start().await;
+    let fixture = RuntimeFixture::new("capacity-live");
+    let profile = atrium_worker::capacity::HardwareProfile {
+        logical_cores: 16,
+        physical_cores: Some(3),
+        total_ram_bytes: 64 * 1024 * 1024 * 1024,
+        available_ram_bytes: Some(64 * 1024 * 1024 * 1024),
+    };
+    let mut env = fixture.env(server.base_url());
+    env.insert(CAPACITY_ENV.to_owned(), "2".to_owned());
+    let config =
+        WorkerConfig::from_lookup_with_hardware_profile(|name| env.get(name).cloned(), profile)
+            .expect("runtime config");
+    assert_eq!(config.recommended_capacity(), 4);
+    assert_eq!(config.capacity(), 2);
+    // Registration response carries desired overrides: capacity lowered to 1 and build raised to 3.
+    // Heartbeats keep carrying the same persisted server overrides until changed.
+    server.set_register_capacity_overrides(Some(1), Some(3));
+    server.set_heartbeat_capacity_overrides(Some(1), Some(3));
+    for index in 0..4_u8 {
+        let command_id = id_command(0x40 + index);
+        let lease_id = id_lease(0x40 + index);
+        server.push_command(sample_envelope(command_id, lease_id, 2_000));
+    }
+    let handler =
+        Arc::new(ScriptedHandler::new(success_result()).with_delay(Duration::from_millis(450)));
+    let runtime = WorkerRuntime::new(config, handler).expect("runtime");
+    let shutdown = Cancellation::new();
+    let shutdown_for_run = shutdown.clone();
+    let runtime_task =
+        tokio::spawn(async move { runtime.run_with_shutdown(shutdown_for_run).await });
+
+    // Register override applied immediately: first heartbeat reports capacity 1, recommended 4,
+    // build capacity 3.
+    assert!(
+        server
+            .wait_for(Duration::from_secs(3), |state| {
+                latest_heartbeat_load(state) == Some((1, Some(4), Some(3)))
+            })
+            .await,
+        "register capacity/build override must apply on startup: {:?}",
+        latest_heartbeat_load(&server.state)
+    );
+    // Only one command may be claimed while effective capacity is 1.
+    assert!(
+        server
+            .wait_for(Duration::from_secs(2), |state| {
+                state
+                    .commands
+                    .lock()
+                    .is_ok_and(|commands| commands.len() == 3)
+            })
+            .await,
+        "requests={:?}",
+        server
+            .requests()
+            .iter()
+            .map(|request| request.path.clone())
+            .collect::<Vec<_>>()
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        server
+            .state
+            .commands
+            .lock()
+            .is_ok_and(|commands| commands.len() == 3),
+        "capacity 1 must not claim more than one active command"
+    );
+
+    // Raise capacity via heartbeat override: new slots become available immediately.
+    server.set_heartbeat_capacity_overrides(Some(3), Some(2));
+    assert!(
+        server
+            .wait_for(Duration::from_secs(3), |state| {
+                latest_heartbeat_load(state) == Some((3, Some(4), Some(2)))
+            })
+            .await
+    );
+    assert!(
+        server
+            .wait_for(Duration::from_secs(3), |state| {
+                state
+                    .commands
+                    .lock()
+                    .is_ok_and(|commands| commands.len() == 1)
+            })
+            .await,
+        "raising capacity must add claim slots while commands are active"
+    );
+
+    // Lower capacity below the active run count: active runs continue, no new claims start.
+    server.set_heartbeat_capacity_overrides(Some(1), Some(1));
+    assert!(
+        server
+            .wait_for(Duration::from_secs(3), |state| {
+                latest_heartbeat_load(state) == Some((1, Some(4), Some(1)))
+            })
+            .await
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        server
+            .state
+            .commands
+            .lock()
+            .is_ok_and(|commands| commands.len() == 1),
+        "lowered capacity must hold the remaining command while active runs finish"
+    );
+
+    // Once active runs finish, the remaining command is claimed under the lowered capacity.
+    assert!(
+        server
+            .wait_for(Duration::from_secs(5), |state| {
+                state.results.lock().is_ok_and(|results| results.len() == 4)
+            })
+            .await,
+        "expected all four commands to complete; results={}",
+        server.results().len()
+    );
+
+    // An override above the hardware recommendation is clamped to the recommendation.
+    server.set_heartbeat_capacity_overrides(Some(99), None);
+    assert!(
+        server
+            .wait_for(Duration::from_secs(3), |state| {
+                latest_heartbeat_load(state) == Some((4, Some(4), Some(2)))
+            })
+            .await,
+        "override above recommendation must clamp to 4 and clear build override to baseline"
+    );
+
+    shutdown.cancel(CommandCancelReason::Shutdown);
+    let outcome = tokio::time::timeout(Duration::from_secs(3), runtime_task)
+        .await
+        .expect("join")
+        .expect("task");
+    assert!(outcome.is_ok(), "runtime stopped cleanly: {outcome:?}");
+    assert!(server.results().len() == 4);
+    assert!(!server.requests().iter().any(|request| {
+        request
+            .body
+            .contains("atr_agt_TEST_p202_runtime_token_0001")
+    }));
+}
+
+#[tokio::test]
+async fn runtime_startup_cleans_stale_run_targets_and_orphaned_executor_dirs() {
+    let server = FakeWorkerServer::start().await;
+    let fixture = RuntimeFixture::new("startup-cleanup");
+    let run_dir = fixture
+        .worktree_root
+        .join("project-1")
+        .join("task-task-1")
+        .join("run-run-1");
+    fs::create_dir_all(run_dir.join("target/debug")).expect("run target");
+    fs::create_dir_all(run_dir.join("src")).expect("run source");
+    fs::write(run_dir.join("target/debug/output.bin"), "artifact").expect("target file");
+    fs::write(run_dir.join("src/lib.rs"), "pub fn keep() {}\n").expect("source file");
+    let preserved_dir = fixture
+        .worktree_root
+        .join("project-1")
+        .join("task-task-1")
+        .join("preserved-run-run-0");
+    fs::create_dir_all(preserved_dir.join("target")).expect("preserved target");
+    fs::write(preserved_dir.join("target/out.bin"), "artifact").expect("preserved file");
+    fs::write(preserved_dir.join("dirty.txt"), "keep dirty").expect("dirty file");
+    let executor_dir = fixture.tmp_root.join("executor").join("agent-run-orphan");
+    fs::create_dir_all(executor_dir.join("nested")).expect("executor dir");
+    fs::write(executor_dir.join("nested/file"), "tmp").expect("executor file");
+
+    let config = fixture.config(server.base_url());
+    let runtime = WorkerRuntime::new(config, Arc::new(ScriptedHandler::new(success_result())))
+        .expect("runtime");
+    let shutdown = Cancellation::new();
+    let shutdown_for_run = shutdown.clone();
+    let runtime_task =
+        tokio::spawn(async move { runtime.run_with_shutdown(shutdown_for_run).await });
+    assert!(
+        server
+            .wait_for(Duration::from_secs(3), |state| {
+                state.requests.lock().is_ok_and(|requests| {
+                    requests
+                        .iter()
+                        .any(|request| request.path == "/api/v1/worker/register")
+                })
+            })
+            .await
+    );
+    assert!(!run_dir.join("target").exists(), "stale run target removed");
+    assert!(run_dir.join("src/lib.rs").is_file(), "source preserved");
+    assert!(
+        !preserved_dir.join("target").exists(),
+        "stale preserved-run target removed"
+    );
+    assert!(
+        preserved_dir.join("dirty.txt").is_file(),
+        "dirty file preserved"
+    );
+    assert!(!executor_dir.exists(), "orphaned executor tmp dir removed");
+    shutdown.cancel(CommandCancelReason::Shutdown);
+    let outcome = tokio::time::timeout(Duration::from_secs(3), runtime_task)
+        .await
+        .expect("join")
+        .expect("task");
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
 async fn one_shot_server(
     status: u16,
     body: String,
@@ -1290,6 +1582,8 @@ fn sample_heartbeat_request() -> HeartbeatRequest {
         load: WorkerLoad {
             used_slots: 0,
             capacity_slots: 1,
+            recommended_capacity_slots: None,
+            build_capacity_slots: None,
         },
         version: "0.1.0".to_owned(),
         build_commit: "abc".to_owned(),

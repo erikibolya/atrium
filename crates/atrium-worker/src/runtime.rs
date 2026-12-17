@@ -39,10 +39,15 @@ use atrium_contracts::worker::{
 };
 use atrium_core::redaction::RedactionConfig;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
+use crate::capacity::{BuildLimiter, BuildPermit, CapacityChange, CapacityControl};
+use crate::cleanup::{
+    ActiveWorktrees, BuildCleanupReport, DEFAULT_CLEANUP_MAX_ENTRIES, TargetCleanup,
+    TargetCleanupStatus,
+};
 use crate::client::WorkerClient;
 use crate::config::{ConfigError, WorkerConfig, WorkerRuntimeKind, build_commit, worker_version};
 use crate::exec::{CancelToken, CommandRunner, ExecPolicy};
@@ -155,7 +160,8 @@ pub struct WorkerServices {
     runner: CommandRunner,
     worktree: WorktreeService,
     opencode_config: OpenCodeConfig,
-    build_semaphore: Arc<Semaphore>,
+    capacity: Arc<CapacityControl>,
+    active_worktrees: Arc<ActiveWorktrees>,
 }
 
 impl fmt::Debug for WorkerServices {
@@ -163,7 +169,7 @@ impl fmt::Debug for WorkerServices {
         formatter
             .debug_struct("WorkerServices")
             .field("config", &self.config)
-            .field("build_capacity", &self.config.build_capacity())
+            .field("capacity", &self.capacity.snapshot())
             .finish_non_exhaustive()
     }
 }
@@ -235,13 +241,18 @@ impl WorkerServices {
                 .process_secret_env
                 .push((key.clone(), value.clone()));
         }
-        let build_slots = usize::try_from(config.build_capacity()).unwrap_or(1).max(1);
+        let capacity = CapacityControl::new(
+            config.recommended_capacity(),
+            config.capacity(),
+            config.build_capacity(),
+        );
         Ok(Self {
             config,
             runner,
             worktree,
             opencode_config,
-            build_semaphore: Arc::new(Semaphore::new(build_slots)),
+            capacity,
+            active_worktrees: ActiveWorktrees::new(),
         })
     }
 
@@ -269,10 +280,157 @@ impl WorkerServices {
         &self.opencode_config
     }
 
-    /// Shared semaphore limiting concurrent heavy build/verify/render stages.
+    /// Runtime capacity controller (claim capacity + resizable build limiter).
     #[must_use]
-    pub fn build_semaphore(&self) -> Arc<Semaphore> {
-        Arc::clone(&self.build_semaphore)
+    pub fn capacity_control(&self) -> &Arc<CapacityControl> {
+        &self.capacity
+    }
+
+    /// Shared resizable limiter for concurrent heavy build/verify/render stages.
+    #[must_use]
+    pub fn build_limiter(&self) -> Arc<BuildLimiter> {
+        self.capacity.build_limiter()
+    }
+
+    /// Registry of run worktrees active in this worker process (cleanup safety).
+    #[must_use]
+    pub fn active_worktrees(&self) -> &Arc<ActiveWorktrees> {
+        &self.active_worktrees
+    }
+
+    fn cleanup_target_tracked(&self, path: &std::path::Path) -> Option<bool> {
+        self.worktree.target_has_tracked_files(path)
+    }
+
+    /// Runs the startup sweep for stale run `target/` dirs and orphaned executor tmp dirs.
+    #[must_use]
+    pub fn cleanup_stale_artifacts_on_startup(&self) -> BuildCleanupReport {
+        if !self.config.build_cleanup_enabled() {
+            return BuildCleanupReport::default();
+        }
+        let config = self.config.build_cleanup_config();
+        let report = crate::cleanup::cleanup_stale_build_artifacts(
+            &config,
+            &self.active_worktrees,
+            &|path| self.cleanup_target_tracked(path),
+        );
+        log_build_cleanup_report("startup", &report);
+        report
+    }
+
+    /// Runs the startup/idle sweep when no commands are active (executor tmp dirs + target dirs).
+    #[must_use]
+    pub fn cleanup_idle_artifacts(&self) -> BuildCleanupReport {
+        if !self.config.build_cleanup_enabled() {
+            return BuildCleanupReport::default();
+        }
+        let config = self.config.build_cleanup_config();
+        let report = crate::cleanup::cleanup_stale_build_artifacts(
+            &config,
+            &self.active_worktrees,
+            &|path| self.cleanup_target_tracked(path),
+        );
+        log_build_cleanup_report("idle", &report);
+        report
+    }
+
+    /// Strips only `target/` from preserved/orphaned run worktrees after a command finishes.
+    #[must_use]
+    pub fn cleanup_preserved_targets(
+        &self,
+        worktrees: &[std::path::PathBuf],
+    ) -> Vec<TargetCleanup> {
+        if !self.config.build_cleanup_enabled() || worktrees.is_empty() {
+            return Vec::new();
+        }
+        worktrees
+            .iter()
+            .map(|worktree| {
+                let cleanup = crate::cleanup::cleanup_preserved_worktree_target(
+                    self.config.worktree_root(),
+                    worktree,
+                    &self.active_worktrees,
+                    &|path| self.cleanup_target_tracked(path),
+                    DEFAULT_CLEANUP_MAX_ENTRIES,
+                );
+                log_target_cleanup("post_command", &cleanup);
+                cleanup
+            })
+            .collect()
+    }
+}
+
+fn log_build_cleanup_report(operation: &'static str, report: &BuildCleanupReport) {
+    if report.is_empty() {
+        return;
+    }
+    if !report.removed_targets.is_empty() || !report.removed_executor_dirs.is_empty() {
+        info!(
+            operation,
+            removed_targets = report.removed_targets.len(),
+            removed_executor_dirs = report.removed_executor_dirs.len(),
+            removed_entries = report.removed_entries,
+            bytes_freed = report.bytes_freed,
+            skipped_active = report.skipped_active.len(),
+            skipped_tracked = report.skipped_tracked.len(),
+            skipped_unsafe = report.skipped_unsafe.len(),
+            failed = report.failed.len(),
+            truncated = report.truncated,
+            "worker build cleanup completed"
+        );
+    }
+    for (path, error) in &report.failed {
+        warn!(
+            operation,
+            path = %path.display(),
+            error = %error,
+            "worker build cleanup skipped a path after an error"
+        );
+    }
+    if report.truncated {
+        warn!(
+            operation,
+            "worker build cleanup hit its entry budget and stopped early"
+        );
+    }
+}
+
+fn log_target_cleanup(operation: &'static str, cleanup: &TargetCleanup) {
+    match &cleanup.status {
+        TargetCleanupStatus::Removed => info!(
+            operation,
+            worktree = %cleanup.worktree.display(),
+            removed_entries = cleanup.removed_entries,
+            bytes_freed = cleanup.bytes_freed,
+            "removed preserved run worktree target directory"
+        ),
+        TargetCleanupStatus::SkippedTracked => info!(
+            operation,
+            worktree = %cleanup.worktree.display(),
+            "preserved target directory contains tracked files; left untouched"
+        ),
+        TargetCleanupStatus::SkippedActive => debug!(
+            operation,
+            worktree = %cleanup.worktree.display(),
+            "preserved target directory belongs to an active run; left untouched"
+        ),
+        TargetCleanupStatus::SkippedSymlink | TargetCleanupStatus::SkippedUnsafe => warn!(
+            operation,
+            worktree = %cleanup.worktree.display(),
+            "skipped unsafe or symlinked path during build cleanup"
+        ),
+        TargetCleanupStatus::Failed(error) => warn!(
+            operation,
+            worktree = %cleanup.worktree.display(),
+            error = %error,
+            "build cleanup failed for preserved worktree"
+        ),
+        TargetCleanupStatus::Truncated => warn!(
+            operation,
+            worktree = %cleanup.worktree.display(),
+            "build cleanup hit its entry budget for preserved worktree"
+        ),
+        TargetCleanupStatus::Missing => {}
     }
 }
 
@@ -380,25 +538,23 @@ impl CommandContext {
 
     /// Waits for a shared heavy build/verify/render slot, respecting command cancellation.
     ///
-    /// Returns `None` when the command was cancelled while waiting or the semaphore is closed.
+    /// The limiter is resizable at runtime: active builds keep their permits when capacity is
+    /// lowered, and waits are cancelled cleanly on lease loss/shutdown without acquiring.
     #[must_use]
-    pub async fn acquire_build_slot(&self) -> Option<OwnedSemaphorePermit> {
-        let semaphore = self.services.build_semaphore();
-        match semaphore.clone().try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(TryAcquireError::Closed) => None,
-            Err(TryAcquireError::NoPermits) => {
-                self.events
-                    .emit_log("info", "Waiting for a free build/verify slot.")
-                    .await;
-                let acquire = semaphore.acquire_owned();
-                tokio::pin!(acquire);
-                tokio::select! {
-                    biased;
-                    () = self.cancellation.cancelled() => None,
-                    permit = &mut acquire => permit.ok(),
-                }
-            }
+    pub async fn acquire_build_slot(&self) -> Option<BuildPermit> {
+        let limiter = self.services.capacity_control().build_limiter();
+        if let Some(permit) = limiter.try_acquire() {
+            return Some(permit);
+        }
+        self.events
+            .emit_log("info", "Waiting for a free build/verify slot.")
+            .await;
+        let acquire = limiter.acquire();
+        tokio::pin!(acquire);
+        tokio::select! {
+            biased;
+            () = self.cancellation.cancelled() => None,
+            permit = &mut acquire => Some(permit),
         }
     }
 }
@@ -788,9 +944,16 @@ impl WorkerRuntime {
     #[allow(clippy::too_many_lines)]
     pub async fn run_with_shutdown(self, shutdown: Cancellation) -> Result<(), RuntimeError> {
         let worker_key = self.config.load_or_create_worker_key()?;
+        let _ = self.services.cleanup_stale_artifacts_on_startup();
         let state = Arc::new(SharedState::default());
         let registration = self.register_with_backoff(&worker_key, &shutdown).await?;
         let worker_id = registration.worker_id;
+        let registration_change = self.services.capacity_control().apply_overrides(
+            registration.capacity_override,
+            registration.build_capacity_override,
+        );
+        log_capacity_change(worker_id, &registration_change);
+        let mut capacity_receiver = self.services.capacity_control().subscribe();
         let lease_ttl_ms = registration.lease_ttl_ms.max(1);
         let heartbeat_interval = if registration.heartbeat_interval_ms > 0 {
             Duration::from_millis(registration.heartbeat_interval_ms)
@@ -896,7 +1059,7 @@ impl WorkerRuntime {
             }
             let claim_enabled = claiming_allowed
                 && shutdown.reason() != Some(CommandCancelReason::Shutdown)
-                && active_count < self.config.capacity() as usize;
+                && active_count < self.services.capacity_control().effective_capacity() as usize;
             if claim_enabled && tokio::time::Instant::now() >= next_claim {
                 match self
                     .claim_once(
@@ -926,7 +1089,8 @@ impl WorkerRuntime {
             }
             let claim_enabled = claiming_allowed
                 && shutdown.reason() != Some(CommandCancelReason::Shutdown)
-                && state.active_count() < self.config.capacity() as usize;
+                && state.active_count()
+                    < self.services.capacity_control().effective_capacity() as usize;
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
@@ -934,6 +1098,12 @@ impl WorkerRuntime {
                     if let Some(Err(error)) = joined {
                         warn!(error = %safe_error(&error), "worker command task joined with error");
                     }
+                    next_claim = tokio::time::Instant::now();
+                    if state.active_count() == 0 {
+                        let _ = self.services.cleanup_idle_artifacts();
+                    }
+                }
+                _ = capacity_receiver.changed() => {
                     next_claim = tokio::time::Instant::now();
                 }
                 _ = heartbeat_timer.tick() => {
@@ -1034,6 +1204,7 @@ impl WorkerRuntime {
                     "shutdown before registration".to_owned(),
                 ));
             }
+            let snapshot = self.services.capacity_control().snapshot();
             let request = RegisterRequest {
                 protocol_version: WORKER_PROTOCOL_VERSION,
                 worker_id: None,
@@ -1045,7 +1216,9 @@ impl WorkerRuntime {
                 arch: std::env::consts::ARCH.to_owned(),
                 capabilities: self.capabilities.clone(),
                 capacity: atrium_contracts::worker::WorkerCapacity {
-                    slots: self.config.capacity(),
+                    slots: snapshot.capacity_sessions,
+                    recommended_slots: Some(snapshot.recommended_sessions),
+                    build_capacity_slots: Some(snapshot.build_capacity),
                     labels: vec!["worker".to_owned()],
                 },
             };
@@ -1101,7 +1274,7 @@ impl WorkerRuntime {
         shutdown: &Cancellation,
         lease_ttl_ms: u64,
     ) -> ClaimLoopAction {
-        let capacity = self.config.capacity() as usize;
+        let capacity = self.services.capacity_control().effective_capacity() as usize;
         let available_slots = u32::try_from(capacity.saturating_sub(active_count))
             .unwrap_or(1)
             .max(1);
@@ -1225,13 +1398,16 @@ impl WorkerRuntime {
         } else {
             WorkerRuntimeStatus::Busy
         };
+        let snapshot = self.services.capacity_control().snapshot();
         let request = HeartbeatRequest {
             worker_id,
             status,
             active_leases,
             load: WorkerLoad {
                 used_slots,
-                capacity_slots: self.config.capacity(),
+                capacity_slots: snapshot.capacity_sessions,
+                recommended_capacity_slots: Some(snapshot.recommended_sessions),
+                build_capacity_slots: Some(snapshot.build_capacity),
             },
             version: worker_version().to_owned(),
             build_commit: build_commit(),
@@ -1261,6 +1437,22 @@ impl WorkerRuntime {
                 }
                 *claiming_allowed = keep_claiming;
                 state.set_claiming_allowed(keep_claiming);
+                let change = self
+                    .services
+                    .capacity_control()
+                    .apply_overrides(response.capacity_override, response.build_capacity_override);
+                log_capacity_change(worker_id, &change);
+                if change.capacity_changed
+                    && change.current.capacity_sessions < change.previous.capacity_sessions
+                {
+                    info!(
+                        worker_id = %worker_id,
+                        previous_capacity = change.previous.capacity_sessions,
+                        capacity = change.current.capacity_sessions,
+                        active_commands = state.active_count(),
+                        "worker capacity lowered; no new claims while active runs finish"
+                    );
+                }
                 for command_id in response.cancel_requested {
                     if state.cancel_command(command_id, CommandCancelReason::ServerRequested) {
                         info!(
@@ -1289,6 +1481,39 @@ impl WorkerRuntime {
                 HeartbeatAction::Continue
             }
         }
+    }
+}
+
+fn log_capacity_change(worker_id: WorkerId, change: &CapacityChange) {
+    if !change.changed() {
+        return;
+    }
+    info!(
+        worker_id = %worker_id,
+        previous_capacity = change.previous.capacity_sessions,
+        capacity = change.current.capacity_sessions,
+        recommended_capacity = change.current.recommended_sessions,
+        capacity_override = ?change.current.capacity_override,
+        previous_build_capacity = change.previous.build_capacity,
+        build_capacity = change.current.build_capacity,
+        build_capacity_override = ?change.current.build_capacity_override,
+        capacity_changed = change.capacity_changed,
+        build_capacity_changed = change.build_capacity_changed,
+        override_changed = change.override_changed,
+        "worker capacity updated from server override"
+    );
+    if change
+        .current
+        .capacity_override
+        .is_some_and(|value| value >= change.current.recommended_sessions)
+        && change.capacity_changed
+    {
+        debug!(
+            worker_id = %worker_id,
+            recommended_capacity = change.current.recommended_sessions,
+            capacity = change.current.capacity_sessions,
+            "worker capacity override was clamped to the hardware recommendation"
+        );
     }
 }
 

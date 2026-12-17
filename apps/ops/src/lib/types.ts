@@ -210,6 +210,10 @@ export interface WorkerHealthView {
   updated_at: string;
   revoked_at?: string;
   capacity_slots: number;
+  recommended_capacity_slots: number;
+  build_capacity_slots: number;
+  capacity_override?: number;
+  build_capacity_override?: number;
   used_slots: number;
   active_leases: number;
 }
@@ -1140,6 +1144,25 @@ export interface OpsWorkerRevokeResponse {
   replayed: boolean;
 }
 
+export interface OpsWorkerCapacityRequest extends OpsActionReasonedRequest {
+  /** Omitted = unchanged, null = clear, value = set. */
+  capacity_override?: number | null;
+  /** Omitted = unchanged, null = clear, value = set. */
+  build_capacity_override?: number | null;
+}
+
+export interface OpsWorkerCapacityResponse {
+  worker_id: string;
+  capacity_slots: number;
+  recommended_capacity_slots: number;
+  build_capacity_slots: number;
+  capacity_override?: number;
+  build_capacity_override?: number;
+  changed: boolean;
+  updated_at: string;
+  replayed: boolean;
+}
+
 export interface OpsPatRevokeResponse {
   token_id: string;
   account_id: string;
@@ -1390,6 +1413,11 @@ export interface OpsApi {
     body: OpsActionReasonedRequest,
     options?: OpsActionOptions,
   ): Promise<OpsActionCall<OpsWorkerRevokeResponse>>;
+  updateWorkerCapacity(
+    workerId: string,
+    body: OpsWorkerCapacityRequest,
+    options?: OpsActionOptions,
+  ): Promise<OpsActionCall<OpsWorkerCapacityResponse>>;
   revokePat(
     tokenId: string,
     body: OpsActionReasonedRequest,

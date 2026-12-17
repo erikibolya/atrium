@@ -10,6 +10,10 @@
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::fs;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{Notify, watch};
 
 /// Lowest worker capacity.
 pub const MIN_SESSIONS: u32 = 1;
@@ -244,6 +248,347 @@ pub fn clamp_build_capacity(value: u32) -> u32 {
     value.clamp(MIN_BUILD_CAPACITY, MAX_BUILD_CAPACITY)
 }
 
+/// Computes effective worker capacity from the hardware recommendation, the configured baseline
+/// (hardware formula with optional `ATRIUM_WORKER_CAPACITY`) and a desirable server override.
+///
+/// A server override may only lower the hardware recommendation; invalid/zero values are
+/// defensively clamped to [`MIN_SESSIONS`]. Clearing the override returns to the configured
+/// baseline.
+#[must_use]
+pub fn effective_sessions_for_override(
+    recommended_sessions: u32,
+    baseline_sessions: u32,
+    override_sessions: Option<u32>,
+) -> u32 {
+    let recommended = recommended_sessions.max(MIN_SESSIONS);
+    let baseline = baseline_sessions.clamp(MIN_SESSIONS, recommended);
+    match override_sessions {
+        Some(requested) => requested
+            .min(MAX_OVERRIDE_SESSIONS)
+            .min(recommended)
+            .max(MIN_SESSIONS),
+        None => baseline,
+    }
+}
+
+/// Computes effective build capacity from the configured baseline and a desired server override.
+/// The override is clamped independently to [`MIN_BUILD_CAPACITY`]..=[`MAX_BUILD_CAPACITY`].
+#[must_use]
+pub fn effective_build_capacity_for_override(
+    baseline_build_capacity: u32,
+    override_slots: Option<u32>,
+) -> u32 {
+    match override_slots {
+        Some(requested) => clamp_build_capacity(requested),
+        None => clamp_build_capacity(baseline_build_capacity),
+    }
+}
+
+#[derive(Debug)]
+struct BuildLimiterState {
+    capacity: u32,
+    in_use: u32,
+}
+
+/// Live snapshot of worker capacity reported to the server and applied by the runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapacitySnapshot {
+    /// Hardware-recommended concurrent command slots.
+    pub recommended_sessions: u32,
+    /// Effective concurrent command slots.
+    pub capacity_sessions: u32,
+    /// Applied server capacity override, when present.
+    pub capacity_override: Option<u32>,
+    /// Effective concurrent build/verify/render slots.
+    pub build_capacity: u32,
+    /// Applied server build-capacity override, when present.
+    pub build_capacity_override: Option<u32>,
+}
+
+/// Result of applying a capacity override update from the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapacityChange {
+    /// Snapshot before applying the overrides.
+    pub previous: CapacitySnapshot,
+    /// Snapshot after applying the overrides.
+    pub current: CapacitySnapshot,
+    /// True when the desired override values changed.
+    pub override_changed: bool,
+    /// True when effective command capacity changed.
+    pub capacity_changed: bool,
+    /// True when effective build capacity changed.
+    pub build_capacity_changed: bool,
+}
+
+impl CapacityChange {
+    /// True when any observable capacity state changed.
+    #[must_use]
+    pub const fn changed(&self) -> bool {
+        self.override_changed || self.capacity_changed || self.build_capacity_changed
+    }
+}
+
+/// Resizable heavy build/verify/render limiter.
+///
+/// Growing capacity releases waiters immediately. Shrinking capacity never interrupts active
+/// builds: in-use permits are kept until released, and new acquisitions wait until active builds
+/// drop below the new capacity. The limiter is fair enough via [`Notify::notify_waiters`] plus a
+/// re-check loop (no lost wake: `Notified::enable` registers before the state check).
+#[derive(Debug)]
+pub struct BuildLimiter {
+    state: Mutex<BuildLimiterState>,
+    notify: Notify,
+}
+
+/// Owned permit for one active build/verify/render stage.
+#[derive(Debug)]
+pub struct BuildPermit {
+    limiter: Arc<BuildLimiter>,
+}
+
+impl Drop for BuildPermit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.limiter.state.lock() {
+            state.in_use = state.in_use.saturating_sub(1);
+        }
+        self.limiter.notify.notify_waiters();
+    }
+}
+
+impl BuildLimiter {
+    /// Creates a limiter with the clamped initial build capacity.
+    #[must_use]
+    pub fn new(capacity: u32) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(BuildLimiterState {
+                capacity: clamp_build_capacity(capacity),
+                in_use: 0,
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    /// Current configured build capacity.
+    #[must_use]
+    pub fn capacity(&self) -> u32 {
+        self.state
+            .lock()
+            .map_or(MIN_BUILD_CAPACITY, |state| state.capacity)
+    }
+
+    /// Number of active build/verify/render permits.
+    #[must_use]
+    pub fn in_use(&self) -> u32 {
+        self.state.lock().map_or(0, |state| state.in_use)
+    }
+
+    /// Free build slots right now (`capacity - in_use`, saturating at 0).
+    #[must_use]
+    pub fn available_slots(&self) -> u32 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.capacity.saturating_sub(state.in_use))
+    }
+
+    /// Resizes the limiter safely, returning `(previous, current)` effective capacities.
+    pub fn set_capacity(&self, capacity: u32) -> (u32, u32) {
+        let next = clamp_build_capacity(capacity);
+        let previous = if let Ok(mut state) = self.state.lock() {
+            let previous = state.capacity;
+            state.capacity = next;
+            previous
+        } else {
+            next
+        };
+        if next > previous {
+            self.notify.notify_waiters();
+        }
+        (previous, next)
+    }
+
+    /// Non-blocking acquisition of one build slot.
+    #[must_use]
+    pub fn try_acquire(self: &Arc<Self>) -> Option<BuildPermit> {
+        let mut state = self.state.lock().ok()?;
+        if state.in_use < state.capacity {
+            state.in_use = state.in_use.saturating_add(1);
+            drop(state);
+            Some(BuildPermit {
+                limiter: Arc::clone(self),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Waits for one build slot to become available (resizable/cancellation-friendly via
+    /// `tokio::select!` at the call site).
+    pub async fn acquire(self: &Arc<Self>) -> BuildPermit {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(permit) = self.try_acquire() {
+                return permit;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Runtime capacity controller: atomically exposes effective capacity and applies server
+/// overrides from heartbeat/registration responses to claim gating and the resizable build
+/// limiter. A `watch` channel notifies observers of changes.
+#[derive(Debug)]
+pub struct CapacityControl {
+    recommended_sessions: u32,
+    baseline_sessions: u32,
+    baseline_build_capacity: u32,
+    capacity_sessions: AtomicU32,
+    capacity_override: AtomicU32,
+    build_capacity: AtomicU32,
+    build_capacity_override: AtomicU32,
+    build_limiter: Arc<BuildLimiter>,
+    sender: watch::Sender<CapacitySnapshot>,
+}
+
+impl CapacityControl {
+    /// Creates a controller from the configured hardware recommendation, baseline effective
+    /// command capacity and baseline build capacity.
+    #[must_use]
+    pub fn new(
+        recommended_sessions: u32,
+        baseline_sessions: u32,
+        baseline_build_capacity: u32,
+    ) -> Arc<Self> {
+        let recommended = recommended_sessions.max(MIN_SESSIONS);
+        let baseline_capacity =
+            effective_sessions_for_override(recommended, baseline_sessions, None);
+        let baseline_build = clamp_build_capacity(baseline_build_capacity);
+        let build_limiter = BuildLimiter::new(baseline_build);
+        let initial = CapacitySnapshot {
+            recommended_sessions: recommended,
+            capacity_sessions: baseline_capacity,
+            capacity_override: None,
+            build_capacity: baseline_build,
+            build_capacity_override: None,
+        };
+        let (sender, _receiver) = watch::channel(initial);
+        Arc::new(Self {
+            recommended_sessions: recommended,
+            baseline_sessions: baseline_capacity,
+            baseline_build_capacity: baseline_build,
+            capacity_sessions: AtomicU32::new(baseline_capacity),
+            capacity_override: AtomicU32::new(0),
+            build_capacity: AtomicU32::new(baseline_build),
+            build_capacity_override: AtomicU32::new(0),
+            build_limiter,
+            sender,
+        })
+    }
+
+    /// Hardware-recommended capacity slots.
+    #[must_use]
+    pub const fn recommended_sessions(&self) -> u32 {
+        self.recommended_sessions
+    }
+
+    /// Effective command capacity right now.
+    #[must_use]
+    pub fn effective_capacity(&self) -> u32 {
+        self.capacity_sessions.load(Ordering::SeqCst)
+    }
+
+    /// Effective build capacity right now.
+    #[must_use]
+    pub fn effective_build_capacity(&self) -> u32 {
+        self.build_capacity.load(Ordering::SeqCst)
+    }
+
+    /// Shared resizable build/verify/render limiter.
+    #[must_use]
+    pub fn build_limiter(&self) -> Arc<BuildLimiter> {
+        Arc::clone(&self.build_limiter)
+    }
+
+    /// Current capacity snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> CapacitySnapshot {
+        let capacity_override = match self.capacity_override.load(Ordering::SeqCst) {
+            0 => None,
+            value => Some(value),
+        };
+        let build_capacity_override = match self.build_capacity_override.load(Ordering::SeqCst) {
+            0 => None,
+            value => Some(value),
+        };
+        CapacitySnapshot {
+            recommended_sessions: self.recommended_sessions,
+            capacity_sessions: self.capacity_sessions.load(Ordering::SeqCst),
+            capacity_override,
+            build_capacity: self.build_capacity.load(Ordering::SeqCst),
+            build_capacity_override,
+        }
+    }
+
+    /// Subscribes to capacity snapshots (returns the current value immediately).
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<CapacitySnapshot> {
+        self.sender.subscribe()
+    }
+
+    /// Applies desired server overrides and updates the build limiter atomically.
+    ///
+    /// Lowering command capacity stops new claims on the next loop iteration while active runs
+    /// continue; raising it makes slots available immediately. Build limiter changes never kill
+    /// active builds.
+    pub fn apply_overrides(
+        &self,
+        capacity_override: Option<u32>,
+        build_capacity_override: Option<u32>,
+    ) -> CapacityChange {
+        let previous = self.snapshot();
+        let capacity_override = capacity_override.filter(|value| *value > 0);
+        let build_capacity_override = build_capacity_override.filter(|value| *value > 0);
+        let next_capacity = effective_sessions_for_override(
+            self.recommended_sessions,
+            self.baseline_sessions,
+            capacity_override,
+        );
+        let next_build = effective_build_capacity_for_override(
+            self.baseline_build_capacity,
+            build_capacity_override,
+        );
+        let effective_capacity_override = capacity_override.map(|value| {
+            value
+                .min(MAX_OVERRIDE_SESSIONS)
+                .min(self.recommended_sessions)
+                .max(MIN_SESSIONS)
+        });
+        let effective_build_override = build_capacity_override.map(clamp_build_capacity);
+        self.capacity_sessions
+            .store(next_capacity, Ordering::SeqCst);
+        self.build_capacity.store(next_build, Ordering::SeqCst);
+        self.capacity_override
+            .store(effective_capacity_override.unwrap_or(0), Ordering::SeqCst);
+        self.build_capacity_override
+            .store(effective_build_override.unwrap_or(0), Ordering::SeqCst);
+        let _ = self.build_limiter.set_capacity(next_build);
+        let current = self.snapshot();
+        if current != previous {
+            self.sender.send_replace(current);
+        }
+        CapacityChange {
+            previous,
+            current,
+            override_changed: previous.capacity_override != current.capacity_override
+                || previous.build_capacity_override != current.build_capacity_override,
+            capacity_changed: previous.capacity_sessions != current.capacity_sessions,
+            build_capacity_changed: previous.build_capacity != current.build_capacity,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +709,104 @@ MemAvailable:   13816416 kB
         assert_eq!(clamp_build_capacity(0), MIN_BUILD_CAPACITY);
         assert_eq!(clamp_build_capacity(4), 4);
         assert_eq!(clamp_build_capacity(99), MAX_BUILD_CAPACITY);
+    }
+
+    #[test]
+    fn server_override_lowers_within_recommendation_and_clear_returns_to_baseline() {
+        assert_eq!(effective_sessions_for_override(6, 6, Some(2)), 2);
+        assert_eq!(
+            effective_sessions_for_override(6, 4, Some(20)),
+            6,
+            "override never widens past the hardware recommendation"
+        );
+        assert_eq!(
+            effective_sessions_for_override(6, 3, None),
+            3,
+            "clearing the override returns to the configured baseline"
+        );
+        assert_eq!(effective_sessions_for_override(6, 6, Some(0)), MIN_SESSIONS);
+        assert_eq!(effective_build_capacity_for_override(2, Some(4)), 4);
+        assert_eq!(effective_build_capacity_for_override(2, Some(0)), 1);
+        assert_eq!(effective_build_capacity_for_override(3, None), 3);
+    }
+
+    #[tokio::test]
+    async fn resizable_build_limiter_grows_and_shrinks_without_killing_active_builds() {
+        let limiter = BuildLimiter::new(1);
+        let first = limiter.try_acquire().expect("first slot");
+        assert!(limiter.try_acquire().is_none());
+        assert_eq!(limiter.available_slots(), 0);
+
+        // Raising capacity adds slots immediately.
+        let (previous, current) = limiter.set_capacity(3);
+        assert_eq!((previous, current), (1, 3));
+        assert_eq!(limiter.available_slots(), 2);
+        let second = limiter.try_acquire().expect("second slot");
+        let third = limiter.try_acquire().expect("third slot");
+        assert!(limiter.try_acquire().is_none());
+
+        // Lowering capacity while 3 builds are active does not revoke their permits.
+        assert_eq!(limiter.set_capacity(1), (3, 1));
+        assert_eq!(limiter.in_use(), 3);
+        assert_eq!(limiter.available_slots(), 0);
+        let mut waiter = {
+            let limiter = Arc::clone(&limiter);
+            tokio::spawn(async move { limiter.acquire().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            !waiter.is_finished(),
+            "no new build while 3 active > capacity 1"
+        );
+        drop(first);
+        drop(second);
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            !waiter.is_finished(),
+            "still 1 active build at capacity 1; waiter must not acquire"
+        );
+        drop(third);
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(1), &mut waiter)
+            .await
+            .expect("waiter wakes when active builds drop")
+            .expect("join");
+        assert_eq!(limiter.in_use(), 1);
+        drop(permit);
+        assert_eq!(limiter.available_slots(), 1);
+    }
+
+    #[test]
+    fn capacity_control_applies_overrides_atomically_and_notifies_watch_observers() {
+        let control = CapacityControl::new(6, 4, 2);
+        let initial = control.snapshot();
+        assert_eq!(initial.capacity_sessions, 4);
+        assert_eq!(initial.build_capacity, 2);
+        assert_eq!(initial.recommended_sessions, 6);
+        let receiver = control.subscribe();
+        let change = control.apply_overrides(Some(2), Some(4));
+        assert!(change.changed());
+        assert!(change.capacity_changed);
+        assert!(change.build_capacity_changed);
+        assert!(change.override_changed);
+        assert_eq!(change.previous.capacity_sessions, 4);
+        assert_eq!(change.current.capacity_sessions, 2);
+        assert_eq!(change.current.build_capacity, 4);
+        assert_eq!(control.effective_capacity(), 2);
+        assert_eq!(control.effective_build_capacity(), 4);
+        assert_eq!(control.build_limiter().capacity(), 4);
+        assert!(receiver.has_changed().expect("watch changed"));
+        assert_eq!(receiver.borrow().capacity_sessions, 2);
+
+        let clamped = control.apply_overrides(Some(12), Some(9));
+        assert_eq!(clamped.current.capacity_sessions, 6);
+        assert_eq!(clamped.current.build_capacity, 9_u32.clamp(1, 12));
+        let cleared = control.apply_overrides(None, None);
+        assert_eq!(cleared.current.capacity_sessions, 4);
+        assert_eq!(cleared.current.capacity_override, None);
+        assert_eq!(cleared.current.build_capacity, 2);
+        assert_eq!(cleared.current.build_capacity_override, None);
+        assert_eq!(control.build_limiter().capacity(), 2);
+        let noop = control.apply_overrides(None, None);
+        assert!(!noop.changed());
     }
 }

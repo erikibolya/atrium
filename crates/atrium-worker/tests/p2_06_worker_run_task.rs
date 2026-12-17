@@ -285,8 +285,8 @@ async fn build_capacity_limits_concurrent_verify_stages_and_releases_the_slot() 
         CommandPayload::RunTask(run_task_payload(Some(command))),
         Cancellation::new(),
     );
-    let semaphore = services.build_semaphore();
-    assert_eq!(semaphore.available_permits(), 1);
+    let limiter = services.build_limiter();
+    assert_eq!(limiter.available_slots(), 1);
     let run = tokio::spawn(async move {
         run_context(
             AtriumExecutor::with_runtime(runtime),
@@ -296,14 +296,14 @@ async fn build_capacity_limits_concurrent_verify_stages_and_releases_the_slot() 
         .await
     });
     tokio::time::timeout(Duration::from_secs(10), async {
-        while semaphore.available_permits() > 0 {
+        while limiter.available_slots() > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("verify stage should acquire the single build slot");
     assert!(
-        semaphore.clone().try_acquire_owned().is_err(),
+        limiter.try_acquire().is_none(),
         "second heavy stage must wait while verify holds the build slot"
     );
     let (execution, events) = tokio::time::timeout(Duration::from_secs(15), run)
@@ -313,7 +313,7 @@ async fn build_capacity_limits_concurrent_verify_stages_and_releases_the_slot() 
     assert_eq!(execution.status, CommandResultStatus::Succeeded);
     assert!(has_signal(&events, "verify.finished"));
     assert_eq!(
-        semaphore.available_permits(),
+        limiter.available_slots(),
         1,
         "verify must release the build slot when it finishes"
     );
@@ -325,9 +325,8 @@ async fn build_slot_wait_is_cancellable() {
     let _repo = env.init_repo(PROJECT_ID);
     let services = env.services_with_build_capacity(1);
     let held = services
-        .build_semaphore()
-        .acquire_owned()
-        .await
+        .build_limiter()
+        .try_acquire()
         .expect("hold the only build slot");
     let cancellation = Cancellation::new();
     let (context, _receiver) = context_for(
@@ -345,7 +344,7 @@ async fn build_slot_wait_is_cancellable() {
         .expect("join");
     assert!(!acquired, "cancelled wait must not acquire a slot");
     drop(held);
-    assert_eq!(services.build_semaphore().available_permits(), 1);
+    assert_eq!(services.build_limiter().available_slots(), 1);
 }
 
 #[tokio::test]
@@ -652,6 +651,57 @@ async fn verify_dirty_tree_is_task_attributable_and_preserves_worktree() {
     assert!(worktree.join("build-artifact.txt").exists());
     assert!(!env.status_porcelain(&worktree).is_empty());
     assert!(has_signal(&events, "failure"));
+}
+
+#[tokio::test]
+async fn verify_dirty_preserves_worktree_but_strips_preserved_build_target() {
+    let env = TestEnv::new("verify-dirty-target");
+    let _repo = env.init_repo(PROJECT_ID);
+    let command = if cfg!(windows) {
+        "mkdir target & echo x>target\\out.bin & echo dirty>build-artifact.txt".to_owned()
+    } else {
+        "mkdir -p target && echo x > target/out.bin && echo dirty > build-artifact.txt".to_owned()
+    };
+    let agent_script = FakeScript::success("Implemented the feature.")
+        .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        agent_script,
+        FakeScript::success(approve_json()),
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&command))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "verify_dirty_tree");
+    let worktree = env.worktree_path();
+    assert!(worktree.exists(), "dirty worktree must be preserved");
+    assert!(
+        !worktree.join("target").exists(),
+        "preserved worktree target/ must be cleaned"
+    );
+    assert!(worktree.join("build-artifact.txt").exists());
+    assert!(worktree.join("src/lib.rs").exists());
+    let cleanup_event = events
+        .iter()
+        .find(|event| {
+            event.event_type == WorkerRunEventType::RunLog
+                && event.payload.get("signal").and_then(Value::as_str) == Some("cleanup")
+        })
+        .expect("cleanup signal");
+    assert_eq!(cleanup_event.payload["build_targets_removed"], 1);
+    assert!(!env.status_porcelain(&worktree).is_empty());
 }
 
 #[tokio::test]

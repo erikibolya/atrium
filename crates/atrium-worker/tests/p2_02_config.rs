@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use atrium_worker::capacity::{DEFAULT_BUILD_CAPACITY, HARD_CEILING_SESSIONS, HardwareProfile};
 use atrium_worker::config::{
-    BUILD_CAPACITY_ENV, CAPACITY_ENV, ConfigError, DATA_DIR_ENV,
+    BUILD_CAPACITY_ENV, BUILD_CLEANUP_ENV, CAPACITY_ENV, ConfigError, DATA_DIR_ENV,
     DEFAULT_OPENCODE_ACCEPTED_VERSIONS, HEARTBEAT_INTERVAL_ENV, LEASE_TTL_ENV, LOG_FILTER_ENV,
     OPENCODE_ACCEPTED_VERSIONS_ENV, OPENCODE_BIN_ENV, OPENCODE_CONFIG_DIR_ENV,
     OPENCODE_SECRET_ENV_ENV, POLL_INTERVAL_ENV, REPO_ROOT_ENV, RUNTIME_ENV, SERVER_URL_ENV,
@@ -298,6 +298,43 @@ fn config_derives_capacity_from_hardware_clamps_overrides_and_keeps_build_capaci
     assert_eq!(narrowed.capacity(), 2);
     assert_eq!(narrowed.build_capacity(), 4);
     assert_eq!(narrowed.recommended_capacity(), 6);
+}
+
+#[test]
+fn config_parses_build_cleanup_toggle_with_safe_default_and_rejects_invalid_values() {
+    let fixture = TempFixture::new("cleanup-config");
+    let mut env = fixture.base_env("http://127.0.0.1:8080");
+    env.remove(BUILD_CLEANUP_ENV);
+    assert!(load(&env).expect("default config").build_cleanup_enabled());
+    for value in ["0", "false", "no", "OFF"] {
+        env.insert(BUILD_CLEANUP_ENV.to_owned(), value.to_owned());
+        assert!(
+            !load(&env).expect("disabled config").build_cleanup_enabled(),
+            "{value}"
+        );
+    }
+    for value in ["1", "true", "YES", "on"] {
+        env.insert(BUILD_CLEANUP_ENV.to_owned(), value.to_owned());
+        assert!(
+            load(&env).expect("enabled config").build_cleanup_enabled(),
+            "{value}"
+        );
+    }
+    env.insert(BUILD_CLEANUP_ENV.to_owned(), "maybe".to_owned());
+    assert_eq!(
+        load_err(&env),
+        ConfigError::InvalidBoolean(BUILD_CLEANUP_ENV)
+    );
+    let config = load(&{
+        let mut env = fixture.base_env("http://127.0.0.1:8080");
+        env.remove(BUILD_CLEANUP_ENV);
+        env
+    })
+    .expect("config");
+    let cleanup = config.build_cleanup_config();
+    assert!(cleanup.enabled);
+    assert_eq!(cleanup.worktree_root, fixture.worktree_root);
+    assert_eq!(cleanup.tmp_root, fixture.tmp_root);
 }
 
 #[test]
