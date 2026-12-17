@@ -21,6 +21,112 @@ use crate::validation::{
 pub const MAX_PROJECT_NAME_CHARS: usize = 120;
 /// Maximum project description length.
 pub const MAX_PROJECT_DESCRIPTION_CHARS: usize = 4000;
+/// Project settings key storing the configured agent output language.
+pub const OUTPUT_LANGUAGE_SETTING_KEY: &str = "output_language";
+
+/// Supported output languages for agent-authored prose stored in project settings.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputLanguage {
+    /// English (default).
+    #[default]
+    En,
+    /// Czech.
+    Cs,
+}
+
+impl OutputLanguage {
+    /// Stable lowercase wire/configuration code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Cs => "cs",
+        }
+    }
+
+    /// Parses a persisted/wire output language code.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "en" => Some(Self::En),
+            "cs" => Some(Self::Cs),
+            _ => None,
+        }
+    }
+
+    /// Converts to the pure prompt-renderer language enum.
+    #[must_use]
+    pub const fn to_prompt_language(self) -> atrium_core::prompt::OutputLanguage {
+        match self {
+            Self::En => atrium_core::prompt::OutputLanguage::En,
+            Self::Cs => atrium_core::prompt::OutputLanguage::Cs,
+        }
+    }
+}
+
+impl std::fmt::Display for OutputLanguage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Reads the validated project output-language setting, or `None` when unset/invalid.
+///
+/// An unset setting preserves the pre-output-language prompt behaviour. Invalid persisted values
+/// are ignored on read so old rows never break claim/prompt generation; API writes are rejected
+/// by [`validate_project_settings`].
+#[must_use]
+pub fn output_language_from_settings(settings: &Metadata) -> Option<OutputLanguage> {
+    settings
+        .get(OUTPUT_LANGUAGE_SETTING_KEY)
+        .and_then(serde_json::Value::as_str)
+        .and_then(OutputLanguage::parse)
+}
+
+/// Reads the output-language setting from a raw JSON project settings object.
+#[must_use]
+pub fn output_language_from_settings_value(settings: &serde_json::Value) -> Option<OutputLanguage> {
+    settings
+        .get(OUTPUT_LANGUAGE_SETTING_KEY)
+        .and_then(serde_json::Value::as_str)
+        .and_then(OutputLanguage::parse)
+}
+
+/// Validates project settings fields owned by the contract (currently `output_language`).
+#[must_use]
+pub fn validate_project_settings(settings: &Metadata) -> Vec<ValidationIssue> {
+    let mut issues = Vec::new();
+    if let Some(value) = settings.get(OUTPUT_LANGUAGE_SETTING_KEY) {
+        match value.as_str() {
+            Some(raw) if OutputLanguage::parse(raw).is_some() => {}
+            Some(_) => issues.push(ValidationIssue::body(
+                format!("/settings/{OUTPUT_LANGUAGE_SETTING_KEY}"),
+                "invalid_value",
+                "Supported output languages are en and cs.",
+            )),
+            None => issues.push(ValidationIssue::body(
+                format!("/settings/{OUTPUT_LANGUAGE_SETTING_KEY}"),
+                "invalid_type",
+                "Output language must be a string (en or cs).",
+            )),
+        }
+    }
+    issues
+}
 
 /// Project lifecycle status.
 #[derive(
@@ -156,6 +262,9 @@ impl Validate for CreateProjectRequest {
             self.repository_url.as_deref(),
             self.verify_command.as_deref(),
         );
+        if let Some(settings) = &self.settings {
+            issues.extend(validate_project_settings(settings));
+        }
         issues
     }
 }
@@ -256,6 +365,9 @@ impl Validate for UpdateProjectRequest {
                 "required",
                 "Must not be empty when provided.",
             ));
+        }
+        if let Some(settings) = &self.settings {
+            issues.extend(validate_project_settings(settings));
         }
         let has_mutation = self.name.is_some()
             || self.slug.is_some()

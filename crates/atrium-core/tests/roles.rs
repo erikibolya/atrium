@@ -105,6 +105,7 @@ fn qa_role_scoped_knowledge_and_prompt_template_are_accepted() {
         ],
         evidence: Vec::new(),
         visual_context: Vec::new(),
+        output_language: None,
     };
     let rendered = render_agent_prompt(&input, &PromptCaps::default());
     assert!(rendered.text.contains(SECTION_ROLE_TEMPLATE));

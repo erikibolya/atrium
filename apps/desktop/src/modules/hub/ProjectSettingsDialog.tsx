@@ -84,6 +84,7 @@ export function ProjectSettingsDialog({
   const [reviewPolicy, setReviewPolicy] = React.useState<"human_approval" | "full_autonomy">(
     "human_approval",
   );
+  const [outputLanguage, setOutputLanguage] = React.useState<"en" | "cs">("en");
   const [pending, setPending] = React.useState<string | null>(null);
   const [error, setError] = React.useState<unknown>(null);
   const [notice, setNotice] = React.useState<SettingsNotice | null>(null);
@@ -99,6 +100,7 @@ export function ProjectSettingsDialog({
     setReviewPolicy(
       source.review_policy === "full_autonomy" ? "full_autonomy" : "human_approval",
     );
+    setOutputLanguage(source.settings?.output_language === "cs" ? "cs" : "en");
   }, []);
 
   React.useEffect(() => {
@@ -147,6 +149,7 @@ export function ProjectSettingsDialog({
         default_branch: defaultBranch.trim(),
         verify_command: verifyCommand.trim() ? verifyCommand.trim() : null,
         review_policy: reviewPolicy,
+        settings: { ...current.settings, output_language: outputLanguage },
         expected_revision: current.revision,
       })
       .then((updated) => {
@@ -371,6 +374,22 @@ export function ProjectSettingsDialog({
                     value={verifyCommand}
                     onChange={(event) => setVerifyCommand(event.target.value)}
                   />
+                </label>
+                <label
+                  className="grid gap-1 text-xs text-secondary"
+                  htmlFor="hub-project-settings-output-language"
+                >
+                  {t("hub.projects.outputLanguage")}
+                  <Select
+                    id="hub-project-settings-output-language"
+                    value={outputLanguage}
+                    onChange={(event) =>
+                      setOutputLanguage(event.target.value === "cs" ? "cs" : "en")
+                    }
+                  >
+                    <option value="en">{t("hub.projects.outputLanguage.en")}</option>
+                    <option value="cs">{t("hub.projects.outputLanguage.cs")}</option>
+                  </Select>
                 </label>
                 {notice ? (
                   <p

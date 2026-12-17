@@ -5,9 +5,11 @@
 //! previous run failure reason). This helper exposes that read path to orchestrator hooks and
 //! tests so the next attempt's prompt can be verified without executing a worker.
 
+use atrium_contracts::projects::{OutputLanguage, output_language_from_settings_value};
 use atrium_core::FailureReason;
 use atrium_core::prompt::{AgentPromptInput, PromptCaps, RenderedPrompt, render_agent_prompt};
 use atrium_core::redaction::{RedactionConfig, bound_text};
+use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -69,6 +71,7 @@ pub async fn load_next_prompt_context(
         "SELECT t.title, t.description, t.kind, t.priority, t.role_key, \
                 t.acceptance_criteria, t.retry_guidance, \
                 p.name AS project_name, p.default_branch, p.verify_command, \
+                p.settings AS project_settings, \
                 (COALESCE((SELECT MAX(attempt_number) FROM runs WHERE task_id = t.id), 0) + 1) \
                     ::bigint AS next_attempt \
          FROM tasks t JOIN projects p ON p.id = t.project_id \
@@ -91,6 +94,9 @@ pub async fn load_next_prompt_context(
     let project_name: String = row.try_get("project_name")?;
     let default_branch: String = row.try_get("default_branch")?;
     let verify_command: Option<String> = row.try_get("verify_command")?;
+    let project_settings: Json<serde_json::Value> = row.try_get("project_settings")?;
+    let output_language = output_language_from_settings_value(&project_settings.0)
+        .map(OutputLanguage::to_prompt_language);
     let next_attempt_raw: i64 = row.try_get("next_attempt")?;
     let next_attempt = u32::try_from(next_attempt_raw.max(1)).unwrap_or(1);
 
@@ -116,6 +122,7 @@ pub async fn load_next_prompt_context(
         knowledge: Vec::new(),
         evidence: Vec::new(),
         visual_context: Vec::new(),
+        output_language,
     };
     let rendered_prompt = render_agent_prompt(&input, &PromptCaps::default());
     Ok(Some(NextPromptContext {

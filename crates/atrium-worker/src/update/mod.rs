@@ -30,6 +30,7 @@ pub mod gate;
 pub mod install;
 pub mod policy;
 pub mod sync;
+pub mod sync_bridge;
 
 pub use bridge::{LatestUpdateDispatch, UpdateJobOutcome, WorkerUpdateBridge};
 pub use drain::{
@@ -56,3 +57,4 @@ pub use policy::{
 pub use sync::{
     CheckoutSyncOutcome, CheckoutSyncPolicy, CheckoutSyncRequest, CheckoutSyncService, SyncError,
 };
+pub use sync_bridge::{CheckoutSyncJobOutcome, WorkerCheckoutSyncBridge};

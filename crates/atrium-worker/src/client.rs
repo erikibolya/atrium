@@ -14,8 +14,10 @@ use std::time::Duration;
 use atrium_contracts::common::HEADER_ATRIUM_PROTOCOL;
 use atrium_contracts::ids::{CommandId, LeaseId, WorkerId};
 use atrium_contracts::updates::{
-    WorkerUpdateClaimRequest, WorkerUpdateJobDispatch, WorkerUpdateJobResponse,
-    WorkerUpdateStateReport, WorkerUpdateStateResponse,
+    WorkerCheckoutSyncClaimRequest, WorkerCheckoutSyncClaimResponse, WorkerCheckoutSyncJobDispatch,
+    WorkerCheckoutSyncResultRequest, WorkerCheckoutSyncResultResponse, WorkerUpdateClaimRequest,
+    WorkerUpdateJobDispatch, WorkerUpdateJobResponse, WorkerUpdateStateReport,
+    WorkerUpdateStateResponse,
 };
 use atrium_contracts::worker::{
     ClaimRequest, ClaimResponse, CommandResultRequest, CommandResultResponse, HeartbeatRequest,
@@ -31,8 +33,9 @@ use url::Url;
 use crate::config::{SecretToken, WorkerConfig, worker_version};
 use crate::net::{self, BoxedIo, ConnectError};
 use crate::protocol::{
-    PATH_CLAIM, PATH_HEARTBEAT, PATH_REGISTER, PATH_UPDATE_JOBS_CLAIM, command_events_path,
-    command_result_path, lease_heartbeat_path, update_job_state_path,
+    PATH_CHECKOUT_SYNC_CLAIM, PATH_CLAIM, PATH_HEARTBEAT, PATH_REGISTER, PATH_UPDATE_JOBS_CLAIM,
+    checkout_sync_result_path, command_events_path, command_result_path, lease_heartbeat_path,
+    update_job_state_path,
 };
 
 /// Default TCP connect timeout for worker protocol requests.
@@ -493,6 +496,57 @@ impl WorkerClient {
         }
         let path = update_job_state_path(job_id);
         post_json(self, "update_job_state", &path, report).await
+    }
+
+    /// Claims the next eligible checkout sync job for this worker's allowed projects
+    /// (`POST /api/v1/worker/checkout-sync/claim`), or returns `None` on `204 No Content`.
+    ///
+    /// # Errors
+    ///
+    /// Returns typed [`ClientError`] for transport, auth/scope, protocol or API failures.
+    pub async fn claim_checkout_sync(
+        &self,
+        worker_id: WorkerId,
+    ) -> Result<Option<WorkerCheckoutSyncJobDispatch>, ClientError> {
+        let request = WorkerCheckoutSyncClaimRequest { worker_id };
+        let body = serde_json::to_vec(&request).map_err(|_| ClientError::Encode)?;
+        let response = self
+            .send_raw("POST", PATH_CHECKOUT_SYNC_CLAIM, Some(&body))
+            .await?;
+        if response.status == 204 {
+            return Ok(None);
+        }
+        if (200..300).contains(&response.status) {
+            let parsed = serde_json::from_slice::<WorkerCheckoutSyncClaimResponse>(&response.body)
+                .map_err(|_| ClientError::Decode)?;
+            return Ok(Some(parsed.job));
+        }
+        Err(map_api_error(&response, "checkout_sync_claim"))
+    }
+
+    /// Reports an idempotent typed checkout sync result
+    /// (`POST /api/v1/worker/checkout-sync/{job_id}/result`).
+    ///
+    /// # Errors
+    ///
+    /// Returns typed [`ClientError`] for transport, auth/scope, conflict or API failures.
+    pub async fn submit_checkout_sync_result(
+        &self,
+        job_id: &str,
+        result: &WorkerCheckoutSyncResultRequest,
+    ) -> Result<WorkerCheckoutSyncResultResponse, ClientError> {
+        if job_id.is_empty()
+            || job_id.len() > 64
+            || !job_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return Err(ClientError::InvalidServerUrl(
+                "invalid checkout sync job id".to_owned(),
+            ));
+        }
+        let path = checkout_sync_result_path(job_id);
+        post_json(self, "checkout_sync_result", &path, result).await
     }
 
     /// Downloads one intake attachment through the worker artifact endpoint.

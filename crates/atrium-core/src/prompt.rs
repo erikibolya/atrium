@@ -65,6 +65,8 @@ pub const SECTION_EVIDENCE: &str = "=== EVIDENCE ===";
 pub const SECTION_VERDICT_CONTRACT: &str = "=== VERDICT CONTRACT ===";
 /// Section marker for the canonical role prompt template.
 pub const SECTION_ROLE_TEMPLATE: &str = "=== ROLE TEMPLATE ===";
+/// Section marker for the configured agent output language directive.
+pub const SECTION_OUTPUT_LANGUAGE: &str = "=== OUTPUT LANGUAGE ===";
 
 /// Default maximum UTF-8 bytes of one rendered prompt.
 pub const DEFAULT_TOTAL_BYTES: usize = 16 * 1024;
@@ -336,6 +338,60 @@ pub struct VisualContext {
     pub annotations: Vec<VisualAnnotation>,
 }
 
+/// Supported output languages for agent-authored prose.
+///
+/// A `None` language keeps prompts byte-identical to the pre-output-language renderer; an
+/// explicit language adds one deterministic instruction telling agents which language to use for
+/// human-readable summaries, feedback, plan content and task fields while leaving code,
+/// identifiers, log lines, commands and paths unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OutputLanguage {
+    /// English.
+    En,
+    /// Czech.
+    Cs,
+}
+
+impl OutputLanguage {
+    /// Stable lowercase wire/configuration code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Cs => "cs",
+        }
+    }
+
+    /// Parses a persisted/wire output language code.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "en" => Some(Self::En),
+            "cs" => Some(Self::Cs),
+            _ => None,
+        }
+    }
+
+    /// Returns the deterministic prompt directive for this language.
+    #[must_use]
+    pub const fn directive(self) -> &'static str {
+        match self {
+            Self::En => {
+                "- Write every task title, description, acceptance criteria, plan summary, review summary, findings, feedback and run summary in English. Write code, identifiers, log lines, commands and file paths unchanged."
+            }
+            Self::Cs => {
+                "- Write every task title, description, acceptance criteria, plan summary, review summary, findings, feedback and run summary in Czech (čeština). Write code, identifiers, log lines, commands and file paths unchanged."
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for OutputLanguage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// Plain input for rendering one agent/builder task prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPromptInput {
@@ -371,6 +427,8 @@ pub struct AgentPromptInput {
     pub evidence: Vec<EvidenceItem>,
     /// Visual intake/proof capture contexts with annotations.
     pub visual_context: Vec<VisualContext>,
+    /// Optional configured output language for agent-authored prose.
+    pub output_language: Option<OutputLanguage>,
 }
 
 /// Plain input for rendering the reviewer prompt template and its knowledge context.
@@ -409,6 +467,8 @@ pub struct ReviewerPromptInput {
     pub evidence: Vec<EvidenceItem>,
     /// Visual intake/proof capture contexts.
     pub visual_context: Vec<VisualContext>,
+    /// Optional configured output language for reviewer-authored prose.
+    pub output_language: Option<OutputLanguage>,
 }
 
 /// Result of a deterministic prompt rendering.
@@ -482,6 +542,9 @@ pub fn render_agent_prompt_with_redaction(
     let mut truncated = false;
 
     sections.push(render_policy_section(PromptPolicyRole::Agent));
+    if let Some(output_language) = render_output_language_section(input.output_language) {
+        sections.push(output_language);
+    }
     sections.push(render_project_section(
         &[
             ("project", input.project_name.as_str()),
@@ -647,6 +710,9 @@ pub fn render_reviewer_prompt_with_redaction(
     let mut truncated = false;
 
     sections.push(render_policy_section(PromptPolicyRole::Reviewer));
+    if let Some(output_language) = render_output_language_section(input.output_language) {
+        sections.push(output_language);
+    }
     sections.push(render_project_section(
         &[
             ("project", input.project_name.as_str()),
@@ -877,6 +943,10 @@ fn render_policy_section(role: PromptPolicyRole) -> String {
         ]
         .join("\n"),
     }
+}
+
+fn render_output_language_section(output_language: Option<OutputLanguage>) -> Option<String> {
+    output_language.map(|language| format!("{SECTION_OUTPUT_LANGUAGE}\n{}", language.directive()))
 }
 
 fn render_project_section(fields: &[(&str, &str)], redaction: &RedactionConfig) -> String {

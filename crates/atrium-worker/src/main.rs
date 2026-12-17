@@ -18,6 +18,7 @@ use atrium_worker::runtime::{RuntimeError, WorkerRuntime};
 use atrium_worker::update::bridge::WorkerUpdateBridge;
 use atrium_worker::update::gate::UpdateAwareExecutor;
 use atrium_worker::update::policy::WorkerBuildProfile;
+use atrium_worker::update::sync::CheckoutSyncPolicy;
 
 const HELP: &str = "\
 atrium-worker — Atrium headless worker (worker protocol v1)
@@ -135,12 +136,17 @@ async fn main() -> ExitCode {
     ];
     let renderers = renderer_handler.registrations();
     let sandbox_modes = renderer_handler.sandbox_modes();
-    let update_bridge = match WorkerUpdateBridge::production(&config, &renderers) {
-        Ok(bridge) => Arc::new(bridge),
-        Err(error) => {
-            eprintln!("atrium-worker: update configuration error: {error}");
-            return ExitCode::from(3);
-        }
+    let (update_bridge, update_config) =
+        match WorkerUpdateBridge::production_with_config(&config, &renderers) {
+            Ok((bridge, update_config)) => (Arc::new(bridge), update_config),
+            Err(error) => {
+                eprintln!("atrium-worker: update configuration error: {error}");
+                return ExitCode::from(3);
+            }
+        };
+    let checkout_sync_policy = CheckoutSyncPolicy {
+        allow_local_remote: update_config.allow_local_remote,
+        credential_helper: update_config.credential_helper.clone(),
     };
     let update_dispatcher = update_bridge.dispatcher();
     let update_executor = update_bridge.executor();
@@ -161,7 +167,8 @@ async fn main() -> ExitCode {
             .with_command_kinds(command_kinds)
             .with_renderers(renderers)
             .with_sandbox_modes(sandbox_modes)
-            .with_updates(update_bridge),
+            .with_updates(update_bridge)
+            .with_checkout_sync_policy(checkout_sync_policy),
         Err(error) => {
             eprintln!("atrium-worker: startup error: {error}");
             return ExitCode::from(3);

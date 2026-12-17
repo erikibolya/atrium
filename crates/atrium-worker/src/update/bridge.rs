@@ -106,19 +106,34 @@ impl WorkerUpdateBridge {
     /// Returns a fixed configuration error when the update environment settings are malformed.
     pub fn production(
         worker: &WorkerConfig,
-        _renderers: &[RendererRegistration],
+        renderers: &[RendererRegistration],
     ) -> Result<Self, String> {
+        let (bridge, _) = Self::production_with_config(worker, renderers)?;
+        Ok(bridge)
+    }
+
+    /// Creates the production bridge and returns the validated update/git configuration so the
+    /// runtime can also wire the checkout-sync policy from the same settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed configuration error when the update environment settings are malformed.
+    pub fn production_with_config(
+        worker: &WorkerConfig,
+        _renderers: &[RendererRegistration],
+    ) -> Result<(Self, WorkerUpdateConfig), String> {
         let update_config =
             WorkerUpdateConfig::from_lookup(worker.data_dir(), worker.tmp_root(), |name| {
                 std::env::var(name).ok()
             })
             .map_err(|error| error.to_string())?;
-        Ok(Self::new(
-            update_config,
+        let bridge = Self::new(
+            update_config.clone(),
             Arc::new(UnavailableArtifactFetcher),
             Arc::new(ImmediateDrainGate),
             Arc::new(ExitForRestartRequester::default()),
-        ))
+        );
+        Ok((bridge, update_config))
     }
 
     /// Creates a bridge with explicit update configuration and injectable adapters.

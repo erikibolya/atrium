@@ -12,6 +12,7 @@ use atrium_contracts::domain::{
 };
 use atrium_contracts::ids::{CommandId, LeaseId, ProjectId, RunId, Sha256Hash, TaskId};
 use atrium_contracts::orchestrator::ORCHESTRATOR_ROLE_KEY;
+use atrium_contracts::projects::{OutputLanguage, output_language_from_settings_value};
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{
     CommandEnvelope, CommandPayload, KnowledgeCitation, MAX_AGENT_TIMEOUT_MS, MergeRunPayload,
@@ -47,6 +48,7 @@ struct ProjectContext {
     review_policy: WireMergePolicy,
     settings: Metadata,
     agent_timeout_ms: Option<u64>,
+    output_language: Option<atrium_core::prompt::OutputLanguage>,
 }
 
 fn project_agent_timeout_ms(settings: &Value) -> Option<u64> {
@@ -118,6 +120,8 @@ async fn load_project_context(state: &AppState, project_id: Uuid) -> ApiResult<P
         .try_get("settings")
         .map_err(|_| ApiError::internal_error())?;
     let agent_timeout_ms = project_agent_timeout_ms(&settings.0);
+    let output_language =
+        output_language_from_settings_value(&settings.0).map(OutputLanguage::to_prompt_language);
     Ok(ProjectContext {
         name,
         default_branch,
@@ -128,6 +132,7 @@ async fn load_project_context(state: &AppState, project_id: Uuid) -> ApiResult<P
         review_policy: parse_review_policy(&review_policy_raw)?,
         settings: bounded_settings(&settings.0),
         agent_timeout_ms,
+        output_language,
     })
 }
 
@@ -384,6 +389,7 @@ async fn build_run_task_payload(
         knowledge: agent_knowledge,
         evidence,
         visual_context: visual_context.clone(),
+        output_language: project.output_language,
     };
     let rendered_agent = render_agent_prompt(&agent_input, &caps);
 
@@ -403,6 +409,7 @@ async fn build_run_task_payload(
         knowledge: reviewer_knowledge,
         evidence: Vec::new(),
         visual_context,
+        output_language: project.output_language,
     };
     let rendered_reviewer = render_reviewer_prompt(&reviewer_input, &caps);
 
