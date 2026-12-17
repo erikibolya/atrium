@@ -133,6 +133,7 @@ export function toneForStatus(status: string): BadgeVariant {
     case "draining":
     case "updating":
     case "paused":
+    case "stopped":
     case "info":
       return "info";
     default:
@@ -151,6 +152,7 @@ export function StateIcon({ state }: { state: string }) {
       "draining",
       "updating",
       "paused",
+      "stopped",
       "waiting_for_approval",
       "requested",
       "pending",
@@ -206,6 +208,7 @@ const STATUS_KEYS: Record<string, OpsMessageKey> = {
   active: "status.active",
   paused: "status.paused",
   draining: "status.draining",
+  stopped: "status.stopped",
   idle: "status.idle",
   busy: "status.busy",
   updating: "status.updating",

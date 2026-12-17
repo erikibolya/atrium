@@ -23,11 +23,12 @@ use crate::queue::error::{QueueError, is_unique_violation};
 use crate::queue::model::{
     CancelTaskRequest, CommandKind, CommandStatus, CreateTaskInput, EnqueueMergeRunRequest,
     EnqueueOutcome, EnqueueRunTaskRequest, EventRecord, InsertReviewDecisionInput,
-    MAX_PAYLOAD_BYTES, MAX_TASK_TEXT_CHARS, MAX_TASK_TITLE_CHARS, ProjectLoopRecord, QueueActor,
-    ReviewDecisionRecord, RunRecord, RunTransitionInput, TaskRecord, TaskReviewStateInput,
-    TaskTransitionInput, UpdateRunInput, UpdateTaskInput, WorkerCommandRecord,
-    normalize_object_payload, normalize_reason, normalize_verify_output, parse_task_kind,
-    parse_task_status, validate_optional_text, validate_priority, validate_required_text,
+    MAX_PAYLOAD_BYTES, MAX_TASK_TEXT_CHARS, MAX_TASK_TITLE_CHARS, ProjectLoopRecord,
+    ProjectLoopState, ProjectLoopStopReason, QueueActor, ReviewDecisionRecord, RunRecord,
+    RunTransitionInput, TaskRecord, TaskReviewStateInput, TaskTransitionInput, UpdateRunInput,
+    UpdateTaskInput, WorkerCommandRecord, normalize_object_payload, normalize_reason,
+    normalize_verify_output, parse_task_kind, parse_task_status, validate_optional_text,
+    validate_priority, validate_required_text,
 };
 use crate::queue::rows::{
     COMMAND_COLUMNS, EVENT_COLUMNS, LOOP_COLUMNS, REVIEW_COLUMNS, RUN_COLUMNS, TASK_COLUMNS,
@@ -1972,8 +1973,50 @@ pub async fn set_project_loop_state_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     request: &crate::queue::model::SetProjectLoopStateRequest,
 ) -> Result<ProjectLoopRecord, QueueError> {
-    let current = ensure_project_loop_in_tx(tx, request.project_id, request.now).await?;
-    if let Some(expected) = request.expected_revision
+    apply_project_loop_transition_in_tx(
+        tx,
+        request.project_id,
+        request.state,
+        request.expected_revision,
+        request.actor_account_id,
+        request.now,
+        &crate::queue::model::ProjectLoopTransitionOptions::default(),
+    )
+    .await
+}
+
+/// Formats a database timestamp as the canonical wire timestamp string for event/audit payloads.
+fn loop_timestamp_payload(value: OffsetDateTime) -> Option<String> {
+    let millis = i64::try_from(value.unix_timestamp_nanos() / 1_000_000).ok()?;
+    atrium_contracts::time::Timestamp::from_unix_millis(millis)
+        .ok()
+        .map(|timestamp| timestamp.to_string())
+}
+
+/// Persists a project loop transition with optional stop metadata and deadline semantics.
+///
+/// `stopped` writes `stop_reason`/`stop_detail`/`stopped_at`/`stopped_by` (default reason
+/// `stopped_by_human`) and keeps the deadline as history. Any non-stopped transition clears the
+/// stop metadata. Transitioning to `active` sets the repeated-failure streak scope (`started_at`)
+/// when coming from a non-active state, applies an explicit `deadline_at` when supplied, and
+/// otherwise preserves a still-future deadline (shifted by the paused duration for `paused`) while
+/// clearing an elapsed deadline so a resume never immediately re-trips the deadline gate.
+///
+/// # Errors
+///
+/// Returns [`QueueError::NotFound`], [`QueueError::RevisionConflict`] or database errors.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn apply_project_loop_transition_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    state: ProjectLoopState,
+    expected_revision: Option<u64>,
+    actor_account_id: Option<Uuid>,
+    now: OffsetDateTime,
+    options: &crate::queue::model::ProjectLoopTransitionOptions,
+) -> Result<ProjectLoopRecord, QueueError> {
+    let current = ensure_project_loop_in_tx(tx, project_id, now).await?;
+    if let Some(expected) = expected_revision
         && expected != current.revision
     {
         return Err(QueueError::RevisionConflict {
@@ -1983,30 +2026,95 @@ pub async fn set_project_loop_state_in_tx(
     let locked_sql =
         format!("SELECT {LOOP_COLUMNS} FROM project_loops WHERE project_id = $1 FOR UPDATE");
     let row = sqlx::query(sqlx::AssertSqlSafe(locked_sql))
-        .bind(request.project_id)
+        .bind(project_id)
         .fetch_optional(tx.as_mut())
         .await?
         .ok_or(QueueError::NotFound("project loop"))?;
     let locked = map_loop_row(&row)?;
-    if let Some(expected) = request.expected_revision
+    if let Some(expected) = expected_revision
         && expected != locked.revision
     {
         return Err(QueueError::RevisionConflict {
             current: locked.revision,
         });
     }
+
+    let (next_stop_reason, next_stop_detail, next_stopped_at, next_stopped_by) = if state
+        == ProjectLoopState::Stopped
+    {
+        let reason = options
+            .stop_reason
+            .unwrap_or(crate::queue::model::ProjectLoopStopReason::StoppedByHuman);
+        let detail = options
+            .stop_detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| {
+                let redacted = atrium_core::redaction::RedactionConfig::default().redact_text(text);
+                atrium_core::redaction::bound_text(
+                    &redacted,
+                    atrium_contracts::ops::MAX_LOOP_STOP_DETAIL_CHARS,
+                )
+            });
+        (Some(reason), detail, Some(now), actor_account_id)
+    } else {
+        (None, None, None, None)
+    };
+
+    let next_deadline_at = match state {
+        ProjectLoopState::Stopped | ProjectLoopState::Paused | ProjectLoopState::Draining => {
+            locked.deadline_at
+        }
+        ProjectLoopState::Active => {
+            if let Some(explicit) = options.deadline_at {
+                Some(explicit)
+            } else {
+                let candidate = match locked.state {
+                    ProjectLoopState::Paused => locked.deadline_at.map(|deadline| {
+                        let paused_for = now - locked.updated_at;
+                        if paused_for.is_positive() {
+                            deadline + paused_for
+                        } else {
+                            deadline
+                        }
+                    }),
+                    ProjectLoopState::Active | ProjectLoopState::Draining => locked.deadline_at,
+                    ProjectLoopState::Stopped => None,
+                };
+                candidate.filter(|deadline| *deadline > now)
+            }
+        }
+    };
+
+    let next_started_at =
+        if state == ProjectLoopState::Active && locked.state != ProjectLoopState::Active {
+            Some(now)
+        } else {
+            locked.started_at
+        };
+
+    let locking_revision =
+        i64::try_from(locked.revision).map_err(|_| QueueError::Internal("revision"))?;
     let update_sql = format!(
         "UPDATE project_loops SET state = $1, revision = revision + 1, updated_by = $2, \
-         paused_by_schedule = false, updated_at = $3 \
-         WHERE project_id = $4 AND revision = $5 \
+         paused_by_schedule = false, stop_reason = $3, stop_detail = $4, stopped_at = $5, \
+         stopped_by = $6, deadline_at = $7, started_at = $8, updated_at = $9 \
+         WHERE project_id = $10 AND revision = $11 \
          RETURNING {LOOP_COLUMNS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(update_sql))
-        .bind(request.state.as_str())
-        .bind(request.actor_account_id)
-        .bind(request.now)
-        .bind(request.project_id)
-        .bind(i64::try_from(locked.revision).map_err(|_| QueueError::Internal("revision"))?)
+        .bind(state.as_str())
+        .bind(actor_account_id)
+        .bind(next_stop_reason.map(ProjectLoopStopReason::as_str))
+        .bind(next_stop_detail.as_deref())
+        .bind(next_stopped_at)
+        .bind(next_stopped_by)
+        .bind(next_deadline_at)
+        .bind(next_started_at)
+        .bind(now)
+        .bind(project_id)
+        .bind(locking_revision)
         .fetch_optional(tx.as_mut())
         .await?;
     let Some(row) = row else {
@@ -2015,24 +2123,47 @@ pub async fn set_project_loop_state_in_tx(
         });
     };
     let updated = map_loop_row(&row)?;
-    let actor = request
-        .actor_account_id
-        .map_or(QueueActor::System, QueueActor::User);
-    let mut payload = json!({ "state": updated.state.as_str() });
-    if let Some(account_id) = updated.updated_by
-        && let Some(object) = payload.as_object_mut()
-    {
-        object.insert(
-            "updated_by".to_owned(),
-            Value::String(account_id.to_string()),
-        );
+    let actor = actor_account_id.map_or(QueueActor::System, QueueActor::User);
+    let mut payload = json!({
+        "state": updated.state.as_str(),
+        "previous_state": locked.state.as_str(),
+        "revision": updated.revision,
+    });
+    if let Some(object) = payload.as_object_mut() {
+        if let Some(account_id) = updated.updated_by {
+            object.insert(
+                "updated_by".to_owned(),
+                Value::String(account_id.to_string()),
+            );
+        }
+        if let Some(reason) = updated.stop_reason {
+            object.insert(
+                "stop_reason".to_owned(),
+                Value::String(reason.as_str().to_owned()),
+            );
+        }
+        if let Some(detail) = updated.stop_detail.as_deref() {
+            object.insert("stop_detail".to_owned(), Value::String(detail.to_owned()));
+        }
+        if let Some(stopped_at) = updated.stopped_at.and_then(loop_timestamp_payload) {
+            object.insert("stopped_at".to_owned(), Value::String(stopped_at));
+        }
+        if let Some(stopped_by) = updated.stopped_by {
+            object.insert(
+                "stopped_by".to_owned(),
+                Value::String(stopped_by.to_string()),
+            );
+        }
+        if let Some(deadline_at) = updated.deadline_at.and_then(loop_timestamp_payload) {
+            object.insert("deadline_at".to_owned(), Value::String(deadline_at));
+        }
     }
     let event = NewEvent::new(
         "loop.updated",
         Some(updated.project_id),
         actor,
-        payload,
-        request.now,
+        payload.clone(),
+        now,
     )
     .with_resource(
         "project_loop",
@@ -2040,6 +2171,25 @@ pub async fn set_project_loop_state_in_tx(
         Some(updated.revision),
     );
     append_event_in_tx(tx, &event).await?;
+    let mut audit_metadata = json!({
+        "state": updated.state.as_str(),
+        "previous_state": locked.state.as_str(),
+        "revision": updated.revision,
+    });
+    if let Some(object) = audit_metadata.as_object_mut() {
+        if let Some(reason) = updated.stop_reason {
+            object.insert(
+                "stop_reason".to_owned(),
+                Value::String(reason.as_str().to_owned()),
+            );
+        }
+        if let Some(detail) = updated.stop_detail.as_deref() {
+            object.insert("stop_detail".to_owned(), Value::String(detail.to_owned()));
+        }
+        if let Some(deadline_at) = updated.deadline_at.and_then(loop_timestamp_payload) {
+            object.insert("deadline_at".to_owned(), Value::String(deadline_at));
+        }
+    }
     record_audit_in_tx(
         tx,
         actor,
@@ -2047,7 +2197,7 @@ pub async fn set_project_loop_state_in_tx(
         Some(updated.project_id),
         "project_loop",
         updated.project_id,
-        json!({ "state": updated.state.as_str(), "revision": updated.revision }),
+        audit_metadata,
     )
     .await?;
     Ok(updated)

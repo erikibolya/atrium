@@ -355,6 +355,11 @@ pub fn compute_plan(input: &PlannerInput) -> PlannerOutput {
                     "project_draining".to_owned(),
                     None,
                 ),
+                ProjectLoopState::Stopped => (
+                    PlanDecision::ProjectStopped,
+                    "project_stopped".to_owned(),
+                    None,
+                ),
                 ProjectLoopState::Active => {
                     if input.deploy_draining {
                         (

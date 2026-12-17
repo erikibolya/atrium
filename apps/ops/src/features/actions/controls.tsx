@@ -135,6 +135,8 @@ function loopStateLabel(t: OpsI18n["t"], state: OpsLoopState | string): string {
       return t("queue.loop.paused");
     case "draining":
       return t("queue.loop.draining");
+    case "stopped":
+      return t("queue.loop.stopped");
     default:
       return String(state);
   }

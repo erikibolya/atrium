@@ -2353,7 +2353,7 @@ async fn loop_get(
     .fetch_one(state.pool())
     .await
     .map_err(|error| database_error(&error))?;
-    Ok(ToolOutcome::applied(json!({
+    let mut payload = json!({
         "project_id": project_id,
         "state": record.state.as_str(),
         "revision": record.revision,
@@ -2365,7 +2365,31 @@ async fn loop_get(
             "blocked": row_count(&counts, "blocked")?,
             "queued_commands": row_count(&counts, "queued")?,
         },
-    })))
+    });
+    if let Some(object) = payload.as_object_mut() {
+        if let Some(reason) = record.stop_reason {
+            object.insert(
+                "stop_reason".to_owned(),
+                Value::String(reason.as_str().to_owned()),
+            );
+        }
+        if let Some(detail) = record.stop_detail.as_deref() {
+            object.insert("stop_detail".to_owned(), Value::String(detail.to_owned()));
+        }
+        if let Some(stopped_at) = record.stopped_at {
+            object.insert(
+                "stopped_at".to_owned(),
+                json!(timestamp_from_datetime(stopped_at)?),
+            );
+        }
+        if let Some(deadline_at) = record.deadline_at {
+            object.insert(
+                "deadline_at".to_owned(),
+                json!(timestamp_from_datetime(deadline_at)?),
+            );
+        }
+    }
+    Ok(ToolOutcome::applied(payload))
 }
 
 async fn metrics_get(

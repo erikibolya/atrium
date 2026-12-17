@@ -236,7 +236,8 @@ describe("Hub metrics summary panel", () => {
     expect(within(panel).getByText("2.50")).toBeInTheDocument();
     expect(within(panel).getByText("7,000")).toBeInTheDocument();
     expect(within(panel).getByText("verify_failed")).toBeInTheDocument();
-    expect(within(panel).getByText("active")).toBeInTheDocument();
+    const loopSection = within(panel).getByRole("region", { name: "Loop" });
+    expect(within(loopSection).getByText("Active")).toBeInTheDocument();
 
     // Throughput accessible chart + table geometry.
     const throughputChart = within(panel).getByRole("img", {
@@ -263,6 +264,32 @@ describe("Hub metrics summary panel", () => {
 
     await user.click(within(panel).getByRole("button", { name: "Open Atrium Ops" }));
     expect(onOpenModule).toHaveBeenCalledWith("ops", { projectId: PROJECT_ID });
+  });
+
+  it("renders a stopped loop with localized state, stop reason, detail and deadline", async () => {
+    const user = userEvent.setup();
+    const base = makeMetrics();
+    const metrics = makeMetrics({
+      loop_summary: {
+        ...base.loop_summary,
+        state: "stopped",
+        stop_reason: "deadline",
+        stop_detail: "The loop deadline was reached at 10:30.",
+        deadline_at: "2026-12-16T10:30:00.000Z",
+      },
+    });
+    const api = createFakeHubApi({ state: { metrics } });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("tab", { name: /Metrics/ }));
+    const panel = await screen.findByRole("region", { name: "Metrics summary" });
+    await waitFor(() => expect(within(panel).getByText("Stopped")).toBeInTheDocument());
+    expect(within(panel).getByText("Deadline reached")).toBeInTheDocument();
+    expect(within(panel).getByText("The loop deadline was reached at 10:30.")).toBeInTheDocument();
+    expect(within(panel).getByText("Deadline")).toBeInTheDocument();
+    const cs = createHubI18n("cs");
+    expect(cs.t("metrics.loopState.stopped")).toBe("Zastavená");
+    expect(cs.t("metrics.loopStopReason.deadline")).toBe("Dosažen termín");
   });
 
   it("shows loading, error with retry, and empty metrics states", async () => {

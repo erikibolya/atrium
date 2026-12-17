@@ -649,7 +649,7 @@ pub async fn apply_schedules_in_tx(
                 .await?;
                 transitions = transitions.saturating_add(1);
             }
-            // A human-paused or draining loop is left untouched.
+            // A human-paused, draining or stopped loop is left untouched.
         } else if state == ProjectLoopState::Paused && paused_by_schedule {
             // Inside window, disabled schedule, or manual override active: release only our pause.
             let _ = set_project_loop_state_in_tx(

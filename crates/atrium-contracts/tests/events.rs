@@ -288,6 +288,18 @@ fn stream_reset_and_payload_families_roundtrip() {
     roundtrip(&LoopUpdatedPayload {
         state: ProjectLoopState::Paused,
         updated_by: Some(id(ACCOUNT_ID)),
+        stop_reason: None,
+        stop_detail: None,
+        stopped_at: None,
+        deadline_at: None,
+    });
+    roundtrip(&LoopUpdatedPayload {
+        state: ProjectLoopState::Stopped,
+        updated_by: None,
+        stop_reason: Some(atrium_contracts::ops::ProjectLoopStopReason::Deadline),
+        stop_detail: Some("deadline reached".to_owned()),
+        stopped_at: Some(ts(CREATED_AT)),
+        deadline_at: Some(ts(CREATED_AT)),
     });
     roundtrip(&CaptureEventPayload {
         capture_id: id(CAPTURE_ID),

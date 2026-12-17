@@ -109,7 +109,7 @@ pub use ids::{
 pub use ops::{
     AuditEventPage, AuditEventView, AuditOutcome, AuditTarget, ComponentStatus, HealthChecks,
     HealthLiveResponse, HealthReadyResponse, LivenessStatus, LoopActionRequest, LoopCounts,
-    ProjectLoopState, ProjectLoopView, ReadinessStatus,
+    LoopStopRequest, ProjectLoopState, ProjectLoopStopReason, ProjectLoopView, ReadinessStatus,
 };
 pub use orchestrator::{
     MAX_ORCHESTRATOR_PLAN_INPUT_BYTES, MAX_ORCHESTRATOR_TASKS, ORCHESTRATOR_PLAN_PROMPT_CONTRACT,

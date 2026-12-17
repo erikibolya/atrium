@@ -1361,9 +1361,49 @@
     "LoopUpdatedPayload": {
       "description": "Project loop state updated payload.",
       "properties": {
+        "deadline_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional wall-clock loop deadline."
+        },
         "state": {
           "$ref": "#/$defs/ProjectLoopState",
           "description": "New loop state."
+        },
+        "stop_detail": {
+          "description": "Bounded human-readable stop/pause detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stop_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectLoopStopReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Typed stop or pause reason, when present."
+        },
+        "stopped_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the loop was stopped."
         },
         "updated_by": {
           "anyOf": [
@@ -1470,7 +1510,7 @@
       "type": "string"
     },
     "ProjectLoopState": {
-      "description": "Minimal persisted project loop state (claim eligibility in P2; full supervisor is P3).",
+      "description": "Persisted project loop state (claim eligibility and stopped lifecycle).",
       "oneOf": [
         {
           "const": "active",
@@ -1485,6 +1525,76 @@
         {
           "const": "draining",
           "description": "Claim eligibility is draining; active runs finish.",
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "Claim eligibility is stopped, usually by a human or a deterministic safety gate.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectLoopStopReason": {
+      "description": "Typed reason why a project loop stopped or paused.",
+      "oneOf": [
+        {
+          "const": "stopped_by_human",
+          "description": "Explicit human stop (the default for `POST /loop/stop`).",
+          "type": "string"
+        },
+        {
+          "const": "queue_empty",
+          "description": "The queue had no claimable work (legacy/parity reason).",
+          "type": "string"
+        },
+        {
+          "const": "budget_exhausted",
+          "description": "A project or daily budget limit was exceeded.",
+          "type": "string"
+        },
+        {
+          "const": "deadline",
+          "description": "The persisted loop deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "repeated_failure",
+          "description": "The last terminal runs were task-attributable failures.",
+          "type": "string"
+        },
+        {
+          "const": "no_progress",
+          "description": "No task reached done inside the no-progress window.",
+          "type": "string"
+        },
+        {
+          "const": "paused_by_human",
+          "description": "Human pause reason.",
+          "type": "string"
+        },
+        {
+          "const": "paused_by_schedule",
+          "description": "Working-hours schedule pause.",
+          "type": "string"
+        },
+        {
+          "const": "paused_for_deploy",
+          "description": "Deploy drain pause.",
+          "type": "string"
+        },
+        {
+          "const": "opencode_unavailable",
+          "description": "`OpenCode` was unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "max_attempts",
+          "description": "Agent attempts were exhausted.",
+          "type": "string"
+        },
+        {
+          "const": "unexpected_error",
+          "description": "Unexpected supervisor error.",
           "type": "string"
         }
       ]

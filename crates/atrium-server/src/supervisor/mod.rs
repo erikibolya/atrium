@@ -32,6 +32,7 @@
 pub mod broker;
 pub mod config;
 pub mod error;
+pub mod gates;
 pub mod model;
 pub mod planner;
 pub mod runner;
@@ -49,9 +50,9 @@ pub use model::{
 pub use planner::{PlannerInput, PlannerOutput, PlannerProject, PlannerTask, compute_plan};
 pub use runner::spawn_supervisor_loop;
 pub use service::{
-    SupervisorService, cancel_queued_commands_for_tasks_in_tx, deploy_drain_active,
-    deploy_draining_in_tx, evaluate_project_drains_in_tx, set_project_loop_state,
-    set_project_loop_state_in_tx,
+    SupervisorService, apply_project_loop_transition_in_tx, cancel_queued_commands_for_tasks_in_tx,
+    deploy_drain_active, deploy_draining_in_tx, evaluate_project_drains_in_tx,
+    set_project_loop_state, set_project_loop_state_in_tx,
 };
 
 /// Convenience alias for the supervisor wake helper used by small handler hooks.

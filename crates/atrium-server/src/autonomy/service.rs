@@ -2908,6 +2908,8 @@ pub async fn apply_autonomy_in_tx(
                 ))
             } else if loop_state == ProjectLoopState::Draining.as_str() {
                 Some(("supervisor_draining", "Project loop is draining."))
+            } else if loop_state == ProjectLoopState::Stopped.as_str() {
+                Some(("supervisor_stopped", "Project loop is stopped."))
             } else if now >= ends_at {
                 Some(("window_elapsed", "Session window elapsed before start."))
             } else {

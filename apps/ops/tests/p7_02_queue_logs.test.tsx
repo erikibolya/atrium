@@ -7,6 +7,7 @@ import {
   createFakeApi,
   createPreferencesCache,
   fixtureLogs,
+  fixtureQueue,
   fixtureRuns,
   networkError,
 } from "./fakes";
@@ -87,6 +88,25 @@ describe("Queue and run monitor", () => {
     expect(await screen.findByText("Second page run")).toBeInTheDocument();
     expect(getRuns.mock.calls.some(([query]) => query.cursor === "cursor-runs-2")).toBe(true);
     await waitFor(() => expect(screen.queryByRole("button", { name: "Load older runs" })).toBeNull());
+  });
+
+  it("renders a stopped project loop with localized stop reason and detail", async () => {
+    const queue = fixtureQueue();
+    queue.health.loops = { active: 0, paused: 0, draining: 0, stopped: 1, total: 1 };
+    queue.projects[0] = {
+      ...queue.projects[0]!,
+      loop_state: "stopped",
+      loop_stop_reason: "repeated_failure",
+      loop_stop_detail: "The last 3 task-attributable terminal runs all failed.",
+      loop_stopped_at: "2026-12-15T12:30:00.000Z",
+    };
+    const api = createFakeApi({ getQueue: vi.fn().mockResolvedValue(queue) });
+    renderView(api, "queue");
+    await screen.findByTestId("queue-health");
+    expect(screen.getAllByText("Stopped").length).toBeGreaterThan(0);
+    const detail = await screen.findByTestId("loop-stop-detail");
+    expect(detail).toHaveTextContent("Stop reason: Repeated failure");
+    expect(detail).toHaveTextContent("The last 3 task-attributable terminal runs all failed.");
   });
 
   it("shows empty and error states for runs", async () => {

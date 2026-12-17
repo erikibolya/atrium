@@ -1067,6 +1067,18 @@ pub struct LoopUpdatedPayload {
     /// Account that changed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<AccountId>,
+    /// Typed stop or pause reason, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<crate::ops::ProjectLoopStopReason>,
+    /// Bounded human-readable stop/pause detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_detail: Option<String>,
+    /// When the loop was stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<Timestamp>,
+    /// Optional wall-clock loop deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<Timestamp>,
 }
 
 /// Capture created/updated payload.

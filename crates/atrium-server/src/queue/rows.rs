@@ -3,9 +3,9 @@
 use crate::queue::error::QueueError;
 use crate::queue::model::{
     CommandKind, CommandStatus, EventRecord, ProjectLoopRecord, ProjectLoopState,
-    ReviewDecisionRecord, ReviewDecisionSource, ReviewDecisionVerdict, RunRecord, TaskRecord,
-    WorkerCommandRecord, WorkerRecord, WorkerStatus, parse_failure_class, parse_failure_reason,
-    parse_run_status, parse_task_kind, parse_task_status,
+    ProjectLoopStopReason, ReviewDecisionRecord, ReviewDecisionSource, ReviewDecisionVerdict,
+    RunRecord, TaskRecord, WorkerCommandRecord, WorkerRecord, WorkerStatus, parse_failure_class,
+    parse_failure_reason, parse_run_status, parse_task_kind, parse_task_status,
 };
 use atrium_core::{FailureClass, FailureReason, RunStatus, TaskKind, TaskStatus};
 use serde_json::Value;
@@ -41,7 +41,10 @@ pub(crate) const EVENT_COLUMNS: &str = concat!(
     "resource_revision, payload, dedupe_key, occurred_at, created_at"
 );
 
-pub(crate) const LOOP_COLUMNS: &str = "project_id, state, revision, updated_by, updated_at";
+pub(crate) const LOOP_COLUMNS: &str = concat!(
+    "project_id, state, revision, updated_by, updated_at, stop_reason, stop_detail, ",
+    "stopped_at, stopped_by, deadline_at, started_at"
+);
 
 pub(crate) const WORKER_COLUMNS: &str = concat!(
     "id, worker_key, name, version, build_commit, opencode_version, platform, arch, ",
@@ -224,12 +227,23 @@ pub(crate) fn map_event_row(row: &PgRow) -> Result<EventRecord, QueueError> {
 /// Maps a project loop row selected with [`LOOP_COLUMNS`].
 pub(crate) fn map_loop_row(row: &PgRow) -> Result<ProjectLoopRecord, QueueError> {
     let state: String = row.try_get("state")?;
+    let stop_reason_raw: Option<String> = row.try_get("stop_reason")?;
+    let stop_reason = stop_reason_raw
+        .as_deref()
+        .map(|raw| ProjectLoopStopReason::parse(raw).ok_or(QueueError::CorruptRow(message())))
+        .transpose()?;
     Ok(ProjectLoopRecord {
         project_id: row.try_get("project_id")?,
         state: ProjectLoopState::parse(&state).ok_or(QueueError::CorruptRow(message()))?,
         revision: parse_revision(row.try_get("revision")?, "loop revision")?,
         updated_by: row.try_get("updated_by")?,
         updated_at: row.try_get("updated_at")?,
+        stop_reason,
+        stop_detail: row.try_get("stop_detail")?,
+        stopped_at: row.try_get("stopped_at")?,
+        stopped_by: row.try_get("stopped_by")?,
+        deadline_at: row.try_get("deadline_at")?,
+        started_at: row.try_get("started_at")?,
     })
 }
 

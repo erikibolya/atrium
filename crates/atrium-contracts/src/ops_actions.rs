@@ -15,7 +15,7 @@ use crate::ids::{
     AccountId, AgentTokenId, CommandId, PatId, ProjectId, RunId, SessionId, Sha256Hash, TaskId,
     WorkerId,
 };
-use crate::ops::{LoopCounts, OpsBackupVerificationView, ProjectLoopState};
+use crate::ops::{LoopCounts, OpsBackupVerificationView, ProjectLoopState, ProjectLoopStopReason};
 use crate::projects::ProjectStatus;
 use crate::time::Timestamp;
 use crate::validation::{Validate, ValidationIssue, push_bounds, push_optional_text};
@@ -312,6 +312,18 @@ pub struct OpsLoopItemView {
     pub updated_by: Option<AccountId>,
     /// Last loop update timestamp.
     pub updated_at: Timestamp,
+    /// Typed stop or pause reason, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<ProjectLoopStopReason>,
+    /// Bounded human-readable stop/pause detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_detail: Option<String>,
+    /// When the loop was stopped, if stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<Timestamp>,
+    /// Optional wall-clock loop deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<Timestamp>,
 }
 
 /// Response for `GET /api/v1/ops/loops`.

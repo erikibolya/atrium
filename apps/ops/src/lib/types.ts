@@ -300,6 +300,7 @@ export interface LoopStateCountsView {
   active: number;
   paused: number;
   draining: number;
+  stopped: number;
   total: number;
 }
 
@@ -320,7 +321,7 @@ export interface ProjectQueueSummaryView {
   project_id: string;
   project_name: string;
   project_status: "active" | "archived";
-  loop_state: "active" | "paused" | "draining";
+  loop_state: "active" | "paused" | "draining" | "stopped";
   loop_revision: number;
   ready_tasks: number;
   running_tasks: number;
@@ -329,6 +330,10 @@ export interface ProjectQueueSummaryView {
   queued_commands: number;
   active_commands: number;
   active_runs: number;
+  loop_stop_reason?: string;
+  loop_stop_detail?: string;
+  loop_stopped_at?: string;
+  loop_deadline_at?: string;
 }
 
 export interface OpsQueueView {
@@ -1057,7 +1062,7 @@ export type OpsActionReasonCode =
 
 export type OpsLoopActionKind = "pause" | "resume" | "drain";
 export type OpsRunActionKind = "recover" | "retry";
-export type OpsLoopState = "active" | "paused" | "draining";
+export type OpsLoopState = "active" | "paused" | "draining" | "stopped";
 
 export interface OpsActionReasonedRequest {
   reason_code: OpsActionReasonCode;
@@ -1089,6 +1094,10 @@ export interface OpsLoopItemView {
   revision: number;
   updated_by?: string;
   updated_at: string;
+  stop_reason?: string;
+  stop_detail?: string;
+  stopped_at?: string;
+  deadline_at?: string;
 }
 
 export interface OpsLoopListView {

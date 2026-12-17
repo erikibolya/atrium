@@ -987,11 +987,58 @@ fn run_review_artifact_loop_audit_health_dtos() {
         updated_by: Some(id(ACCOUNT_ID)),
         updated_at: ts(UPDATED_AT),
         revision: 1,
+        stop_reason: None,
+        stop_detail: None,
+        stopped_at: None,
+        stopped_by: None,
+        deadline_at: None,
     };
     assert_roundtrip(&loop_view);
+    let stopped_loop_view = ProjectLoopView {
+        project_id: id(PROJECT_ID),
+        state: ProjectLoopState::Stopped,
+        counts: loop_view.counts,
+        updated_by: Some(id(ACCOUNT_ID)),
+        updated_at: ts(UPDATED_AT),
+        revision: 2,
+        stop_reason: Some(ProjectLoopStopReason::RepeatedFailure),
+        stop_detail: Some("The last 3 task-attributable runs failed.".to_owned()),
+        stopped_at: Some(ts(UPDATED_AT)),
+        stopped_by: None,
+        deadline_at: Some(ts("2026-12-15T20:00:00.000Z")),
+    };
+    assert_roundtrip(&stopped_loop_view);
     assert_roundtrip(&LoopActionRequest {
         expected_revision: Some(1),
+        deadline_at: Some(ts("2026-12-15T20:00:00.000Z")),
     });
+    let stop_request = LoopStopRequest {
+        expected_revision: Some(2),
+        reason: Some(ProjectLoopStopReason::StoppedByHuman),
+        detail: Some("Maintenance window".to_owned()),
+    };
+    assert_roundtrip(&stop_request);
+    let parsed_stop: LoopStopRequest = serde_json::from_value(json!({
+        "stop_reason": "deadline",
+        "stop_detail": "expired"
+    }))
+    .expect("stop aliases");
+    assert_eq!(parsed_stop.reason, Some(ProjectLoopStopReason::Deadline));
+    assert_eq!(parsed_stop.detail.as_deref(), Some("expired"));
+    let parsed_action: LoopActionRequest = serde_json::from_value(json!({
+        "deadline": "2026-12-15T20:00:00.000Z"
+    }))
+    .expect("deadline alias");
+    assert_eq!(
+        parsed_action.deadline_at,
+        Some(ts("2026-12-15T20:00:00.000Z"))
+    );
+    let too_long_stop = LoopStopRequest {
+        expected_revision: None,
+        reason: None,
+        detail: Some("x".repeat(atrium_contracts::ops::MAX_LOOP_STOP_DETAIL_CHARS + 1)),
+    };
+    assert!(too_long_stop.validate().is_err());
 
     let audit = AuditEventView {
         id: id(AUDIT_ID),

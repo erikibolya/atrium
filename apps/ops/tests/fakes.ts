@@ -187,7 +187,7 @@ export function fixtureOverview(): OpsOverviewView {
       pending_recovery: 1,
       oldest_queued_age_ms: 900_000,
       stuck_runs: 1,
-      loops: { active: 2, paused: 0, draining: 1, total: 3 },
+      loops: { active: 2, paused: 0, draining: 1, stopped: 0, total: 3 },
     },
     runs: {
       active: 2,

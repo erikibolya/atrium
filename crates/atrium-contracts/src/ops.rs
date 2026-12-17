@@ -10,7 +10,10 @@ use crate::validation::{
     Validate, ValidationIssue, push_bounds, push_optional_text, push_required_text,
 };
 
-/// Minimal persisted project loop state (claim eligibility in P2; full supervisor is P3).
+/// Maximum characters accepted in a persisted/requested loop stop detail.
+pub const MAX_LOOP_STOP_DETAIL_CHARS: usize = 4_000;
+
+/// Persisted project loop state (claim eligibility and stopped lifecycle).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -22,6 +25,110 @@ pub enum ProjectLoopState {
     Paused,
     /// Claim eligibility is draining; active runs finish.
     Draining,
+    /// Claim eligibility is stopped, usually by a human or a deterministic safety gate.
+    Stopped,
+}
+
+impl ProjectLoopState {
+    /// Returns the stable `snake_case` wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Draining => "draining",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// Parses a persisted/wire state name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            "draining" => Some(Self::Draining),
+            "stopped" => Some(Self::Stopped),
+            _ => None,
+        }
+    }
+}
+
+/// Typed reason why a project loop stopped or paused.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectLoopStopReason {
+    /// Explicit human stop (the default for `POST /loop/stop`).
+    StoppedByHuman,
+    /// The queue had no claimable work (legacy/parity reason).
+    QueueEmpty,
+    /// A project or daily budget limit was exceeded.
+    BudgetExhausted,
+    /// The persisted loop deadline elapsed.
+    Deadline,
+    /// The last terminal runs were task-attributable failures.
+    RepeatedFailure,
+    /// No task reached done inside the no-progress window.
+    NoProgress,
+    /// Human pause reason.
+    PausedByHuman,
+    /// Working-hours schedule pause.
+    PausedBySchedule,
+    /// Deploy drain pause.
+    PausedForDeploy,
+    /// `OpenCode` was unavailable.
+    OpencodeUnavailable,
+    /// Agent attempts were exhausted.
+    MaxAttempts,
+    /// Unexpected supervisor error.
+    UnexpectedError,
+}
+
+impl ProjectLoopStopReason {
+    /// All reason values in declaration order.
+    pub const ALL: [Self; 12] = [
+        Self::StoppedByHuman,
+        Self::QueueEmpty,
+        Self::BudgetExhausted,
+        Self::Deadline,
+        Self::RepeatedFailure,
+        Self::NoProgress,
+        Self::PausedByHuman,
+        Self::PausedBySchedule,
+        Self::PausedForDeploy,
+        Self::OpencodeUnavailable,
+        Self::MaxAttempts,
+        Self::UnexpectedError,
+    ];
+
+    /// Returns the stable `snake_case` wire/DB name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StoppedByHuman => "stopped_by_human",
+            Self::QueueEmpty => "queue_empty",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::Deadline => "deadline",
+            Self::RepeatedFailure => "repeated_failure",
+            Self::NoProgress => "no_progress",
+            Self::PausedByHuman => "paused_by_human",
+            Self::PausedBySchedule => "paused_by_schedule",
+            Self::PausedForDeploy => "paused_for_deploy",
+            Self::OpencodeUnavailable => "opencode_unavailable",
+            Self::MaxAttempts => "max_attempts",
+            Self::UnexpectedError => "unexpected_error",
+        }
+    }
+
+    /// Parses a persisted/wire reason name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|reason| reason.as_str() == value)
+    }
 }
 
 /// Task/queue counts for a project loop snapshot.
@@ -53,15 +160,78 @@ pub struct ProjectLoopView {
     pub updated_at: Timestamp,
     /// Optimistic concurrency revision.
     pub revision: u64,
+    /// Typed stop or pause reason, when the loop is stopped/paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<ProjectLoopStopReason>,
+    /// Bounded human-readable stop/pause detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_detail: Option<String>,
+    /// When the loop was stopped (cleared on resume/start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<Timestamp>,
+    /// Account that stopped the loop, when human-initiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<AccountId>,
+    /// Optional wall-clock deadline for the active loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<Timestamp>,
 }
 
-/// `POST /api/v1/projects/{project_id}/loop/pause|resume|drain` request body.
+/// `POST /api/v1/projects/{project_id}/loop/pause|resume|drain|start` request body.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LoopActionRequest {
     /// Expected current revision (alternative to `If-Match`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<u64>,
+    /// Optional deadline applied by resume/start (`deadline` accepted as an alias).
+    #[serde(default, alias = "deadline", skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<Timestamp>,
+}
+
+/// `POST /api/v1/projects/{project_id}/loop/stop` request body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoopStopRequest {
+    /// Expected current revision (alternative to `If-Match`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    /// Typed stop reason (defaults to `stopped_by_human`).
+    #[serde(
+        default,
+        alias = "stop_reason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<ProjectLoopStopReason>,
+    /// Bounded human-readable detail (redacted before persistence).
+    #[serde(
+        default,
+        alias = "stop_detail",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub detail: Option<String>,
+}
+
+impl Validate for LoopStopRequest {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_optional_text(
+            &mut issues,
+            "/detail",
+            self.detail.as_deref(),
+            MAX_LOOP_STOP_DETAIL_CHARS,
+        );
+        if let Some(detail) = self.detail.as_deref()
+            && detail.chars().any(char::is_control)
+        {
+            issues.push(ValidationIssue::body(
+                "/detail",
+                "invalid_format",
+                "Must not contain control characters.",
+            ));
+        }
+        issues
+    }
 }
 
 /// Outcome of an audited security/administrative action.

@@ -56,8 +56,9 @@ use crate::metrics::pure::{
     resolve_metrics_window, summarize_failures, summarize_worker_health,
 };
 use crate::queue::{
-    CommandStatus, DEFAULT_WORKER_OFFLINE_AFTER, ProjectLoopState as QueueLoopState, WorkerStatus,
-    parse_failure_class, parse_failure_reason, parse_run_status, parse_task_status,
+    CommandStatus, DEFAULT_WORKER_OFFLINE_AFTER, ProjectLoopState as QueueLoopState,
+    ProjectLoopStopReason, WorkerStatus, parse_failure_class, parse_failure_reason,
+    parse_run_status, parse_task_status,
 };
 
 /// Per-role capacity, utilization, queue/run breakdown and hiring projection row.
@@ -1331,6 +1332,7 @@ fn wire_loop_state(state: QueueLoopState) -> WireProjectLoopState {
         QueueLoopState::Active => WireProjectLoopState::Active,
         QueueLoopState::Paused => WireProjectLoopState::Paused,
         QueueLoopState::Draining => WireProjectLoopState::Draining,
+        QueueLoopState::Stopped => WireProjectLoopState::Stopped,
     }
 }
 
@@ -1341,28 +1343,63 @@ async fn load_project_loop_summary_in_tx(
     tasks: &TaskMetricsView,
     fallback_updated_at: Timestamp,
 ) -> ApiResult<ProjectLoopSummaryView> {
-    let loop_row =
-        sqlx::query("SELECT state, revision, updated_at FROM project_loops WHERE project_id = $1")
-            .bind(project_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|error| database_error(&error))?;
-    let (state, revision, updated_at) = if let Some(row) = &loop_row {
-        let state_raw: String = row
-            .try_get("state")
-            .map_err(|error| database_error(&error))?;
-        let state = QueueLoopState::parse(&state_raw).ok_or_else(ApiError::internal_error)?;
-        let revision: i64 = row
-            .try_get("revision")
-            .map_err(|error| database_error(&error))?;
-        let revision = u64::try_from(revision).map_err(|_| ApiError::internal_error())?;
-        let updated_raw: OffsetDateTime = row
-            .try_get("updated_at")
-            .map_err(|error| database_error(&error))?;
-        (state, revision, timestamp_from_datetime(updated_raw)?)
-    } else {
-        (QueueLoopState::Active, 0, fallback_updated_at)
-    };
+    let loop_row = sqlx::query(
+        "SELECT state, revision, updated_at, stop_reason, stop_detail, stopped_at, deadline_at \
+         FROM project_loops WHERE project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let (state, revision, updated_at, stop_reason, stop_detail, stopped_at, deadline_at) =
+        if let Some(row) = &loop_row {
+            let state_raw: String = row
+                .try_get("state")
+                .map_err(|error| database_error(&error))?;
+            let state = QueueLoopState::parse(&state_raw).ok_or_else(ApiError::internal_error)?;
+            let revision: i64 = row
+                .try_get("revision")
+                .map_err(|error| database_error(&error))?;
+            let revision = u64::try_from(revision).map_err(|_| ApiError::internal_error())?;
+            let updated_raw: OffsetDateTime = row
+                .try_get("updated_at")
+                .map_err(|error| database_error(&error))?;
+            let stop_reason_raw: Option<String> = row
+                .try_get("stop_reason")
+                .map_err(|error| database_error(&error))?;
+            let stop_reason = stop_reason_raw
+                .as_deref()
+                .map(|raw| ProjectLoopStopReason::parse(raw).ok_or_else(ApiError::internal_error))
+                .transpose()?;
+            let stop_detail: Option<String> = row
+                .try_get("stop_detail")
+                .map_err(|error| database_error(&error))?;
+            let stopped_at_raw: Option<OffsetDateTime> = row
+                .try_get("stopped_at")
+                .map_err(|error| database_error(&error))?;
+            let deadline_raw: Option<OffsetDateTime> = row
+                .try_get("deadline_at")
+                .map_err(|error| database_error(&error))?;
+            (
+                state,
+                revision,
+                timestamp_from_datetime(updated_raw)?,
+                stop_reason,
+                stop_detail,
+                stopped_at_raw.map(timestamp_from_datetime).transpose()?,
+                deadline_raw.map(timestamp_from_datetime).transpose()?,
+            )
+        } else {
+            (
+                QueueLoopState::Active,
+                0,
+                fallback_updated_at,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
     let command_row = sqlx::query(
         "SELECT \
             COUNT(*) FILTER (WHERE status = 'queued')::bigint AS queued_commands, \
@@ -1383,6 +1420,10 @@ async fn load_project_loop_summary_in_tx(
         needs_attention_tasks: tasks.needs_attention_tasks,
         queued_commands: row_u64(&command_row, "queued_commands")?,
         active_commands: row_u64(&command_row, "active_commands")?,
+        stop_reason,
+        stop_detail,
+        stopped_at,
+        deadline_at,
     })
 }
 
@@ -1482,6 +1523,7 @@ async fn load_queue_health_in_tx(
             QueueLoopState::Active => loops.active = add_u64(loops.active, count),
             QueueLoopState::Paused => loops.paused = add_u64(loops.paused, count),
             QueueLoopState::Draining => loops.draining = add_u64(loops.draining, count),
+            QueueLoopState::Stopped => loops.stopped = add_u64(loops.stopped, count),
         }
         loops.total = add_u64(loops.total, count);
     }
@@ -1528,6 +1570,8 @@ async fn load_project_summaries_in_tx(
         ) \
         SELECT p.id, p.name, p.status, COALESCE(l.state, 'active') AS loop_state, \
             COALESCE(l.revision, 1)::bigint AS loop_revision, \
+            l.stop_reason AS loop_stop_reason, l.stop_detail AS loop_stop_detail, \
+            l.stopped_at AS loop_stopped_at, l.deadline_at AS loop_deadline_at, \
             COALESCE(tc.ready_tasks, 0)::bigint AS ready_tasks, \
             COALESCE(tc.running_tasks, 0)::bigint AS running_tasks, \
             COALESCE(tc.blocked_tasks, 0)::bigint AS blocked_tasks, \
@@ -1568,6 +1612,22 @@ async fn load_project_summaries_in_tx(
             .try_get("loop_revision")
             .map_err(|error| database_error(&error))?;
         let loop_revision = u64::try_from(loop_revision).map_err(|_| ApiError::internal_error())?;
+        let loop_stop_reason_raw: Option<String> = row
+            .try_get("loop_stop_reason")
+            .map_err(|error| database_error(&error))?;
+        let loop_stop_reason = loop_stop_reason_raw
+            .as_deref()
+            .map(|raw| ProjectLoopStopReason::parse(raw).ok_or_else(ApiError::internal_error))
+            .transpose()?;
+        let loop_stop_detail: Option<String> = row
+            .try_get("loop_stop_detail")
+            .map_err(|error| database_error(&error))?;
+        let loop_stopped_at: Option<OffsetDateTime> = row
+            .try_get("loop_stopped_at")
+            .map_err(|error| database_error(&error))?;
+        let loop_deadline_at: Option<OffsetDateTime> = row
+            .try_get("loop_deadline_at")
+            .map_err(|error| database_error(&error))?;
         projects.push(ProjectQueueSummaryView {
             project_id: ProjectId::from_uuid(id),
             project_name: redact_bounded(&name, 200),
@@ -1581,6 +1641,10 @@ async fn load_project_summaries_in_tx(
             queued_commands: row_u64(row, "queued_commands")?,
             active_commands: row_u64(row, "active_commands")?,
             active_runs: row_u64(row, "active_runs")?,
+            loop_stop_reason,
+            loop_stop_detail,
+            loop_stopped_at: loop_stopped_at.map(timestamp_from_datetime).transpose()?,
+            loop_deadline_at: loop_deadline_at.map(timestamp_from_datetime).transpose()?,
         });
     }
     Ok(projects)
