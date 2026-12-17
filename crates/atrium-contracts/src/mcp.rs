@@ -1007,6 +1007,9 @@ pub struct TaskCreateInput {
     /// Optional role key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
+    /// Task ids in the same project that must be `done` before this task can be claimed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on_task_ids: Vec<TaskId>,
 }
 
 impl TaskCreateInput {
@@ -1022,6 +1025,7 @@ impl TaskCreateInput {
             acceptance_criteria: self.acceptance_criteria.clone(),
             retry_guidance: self.retry_guidance.clone(),
             role_key: self.role_key.clone(),
+            depends_on_task_ids: self.depends_on_task_ids.clone(),
         }
     }
 }

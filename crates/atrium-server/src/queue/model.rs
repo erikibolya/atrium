@@ -396,6 +396,8 @@ pub struct TaskRecord {
     pub project_id: Uuid,
     /// Parent goal task UUID, if any.
     pub parent_id: Option<Uuid>,
+    /// Direct task dependencies that must be `done` before this task can be claimed.
+    pub depends_on_task_ids: Vec<Uuid>,
     /// Task title.
     pub title: String,
     /// Optional description (empty string when absent).

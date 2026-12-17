@@ -338,6 +338,16 @@ fn mcp_input_contracts_are_strict_and_roundtrip() {
     let parsed: TaskCreateInput = serde_json::from_value(task_create.clone()).expect("parse");
     assert!(parsed.validate().is_ok());
     assert_eq!(serde_json::to_value(&parsed).unwrap(), task_create);
+    let with_dependencies = json!({
+        "project_id": project_id,
+        "title": "Dependent task",
+        "depends_on_task_ids": [task_id]
+    });
+    let parsed: TaskCreateInput =
+        serde_json::from_value(with_dependencies.clone()).expect("parse dependency task");
+    assert!(parsed.validate().is_ok());
+    assert_eq!(parsed.to_create_request().depends_on_task_ids.len(), 1);
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), with_dependencies);
     let mut unknown = task_create.clone();
     unknown["status"] = json!("ready");
     assert!(serde_json::from_value::<TaskCreateInput>(unknown).is_err());

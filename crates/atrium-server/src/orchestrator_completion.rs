@@ -20,9 +20,9 @@ use crate::audit_tasks::AuditReportCompletionHook;
 use crate::queue::{
     CommandCompletionHook, CommandCompletionStatus, CommandKind, CompletionContext,
     CompletionHookFuture, CreateTaskInput, EnqueueRunTaskRequest, NewEvent, QueueActor, QueueError,
-    RunTransitionInput, TaskTransitionInput, append_event_in_tx, create_task_in_tx,
-    enqueue_run_task_in_tx, lock_run_in_tx, lock_task_in_tx, record_audit_in_tx,
-    transition_run_in_tx, transition_task_in_tx,
+    RunTransitionInput, TaskTransitionInput, append_event_in_tx,
+    create_task_with_dependencies_in_tx, enqueue_run_task_in_tx, lock_run_in_tx, lock_task_in_tx,
+    record_audit_in_tx, transition_run_in_tx, transition_task_in_tx,
 };
 use crate::runs::evidence::{
     append_run_event_in_tx, persist_run_task_evidence_in_tx, redact_bounded,
@@ -306,11 +306,25 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
             .await?;
 
             let mut child_ids: Vec<Value> = Vec::new();
+            let mut created_child_ids: Vec<Uuid> = Vec::new();
+            let mut dependency_edge_count = 0_usize;
             let mut parent_task = task.clone();
             match plan.disposition {
                 OrchestratorDisposition::Work => {
                     for (role_key, draft) in &resolved_tasks {
-                        let mut child = create_task_in_tx(
+                        let dependencies = draft
+                            .depends_on
+                            .iter()
+                            .map(|index| {
+                                created_child_ids.get(*index).copied().ok_or(
+                                    QueueError::Validation(
+                                        "Orchestrator dependency index is out of range.",
+                                    ),
+                                )
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        dependency_edge_count += dependencies.len();
+                        let mut child = create_task_with_dependencies_in_tx(
                             tx,
                             &CreateTaskInput {
                                 project_id: task.project_id,
@@ -327,8 +341,10 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                                 actor,
                                 now,
                             },
+                            &dependencies,
                         )
                         .await?;
+                        created_child_ids.push(child.id);
                         if draft.max_attempts != child.max_attempts {
                             let row = sqlx::query(
                                 "UPDATE tasks SET max_attempts = $2, revision = revision + 1, \
@@ -411,6 +427,7 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                             "summary": redact_bounded(&plan.summary, 2_000),
                             "child_count": child_ids.len(),
                             "child_task_ids": &child_ids,
+                            "dependency_edge_count": dependency_edge_count,
                         }),
                         now,
                     )
@@ -432,6 +449,7 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                             "run_id": run.id,
                             "disposition": "work",
                             "child_count": child_ids.len(),
+                            "dependency_edge_count": dependency_edge_count,
                         }),
                     )
                     .await?;

@@ -19,6 +19,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::audit::{AuditRecord, AuditRepository};
+use crate::queue::dependencies::{
+    hydrate_task_dependency, sync_task_dependencies_in_tx, validate_task_dependency_ids,
+};
 use crate::queue::error::{QueueError, is_unique_violation};
 use crate::queue::model::{
     CancelTaskRequest, CommandKind, CommandStatus, CreateTaskInput, EnqueueMergeRunRequest,
@@ -306,7 +309,12 @@ pub async fn load_task_in_tx(
         .bind(task_id)
         .fetch_optional(tx.as_mut())
         .await?;
-    row.as_ref().map(map_task_row).transpose()
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let mut task = map_task_row(&row)?;
+    hydrate_task_dependency(tx.as_mut(), &mut task).await?;
+    Ok(Some(task))
 }
 
 /// Locks and loads a task row inside a transaction.
@@ -324,7 +332,12 @@ pub async fn lock_task_in_tx(
         .bind(task_id)
         .fetch_optional(tx.as_mut())
         .await?;
-    row.as_ref().map(map_task_row).transpose()
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let mut task = map_task_row(&row)?;
+    hydrate_task_dependency(tx.as_mut(), &mut task).await?;
+    Ok(Some(task))
 }
 
 /// Locks and loads a run row inside a transaction.
@@ -486,7 +499,8 @@ pub async fn transition_task_in_tx(
             current: task.revision,
         });
     };
-    let updated = map_task_row(&row)?;
+    let mut updated = map_task_row(&row)?;
+    hydrate_task_dependency(tx.as_mut(), &mut updated).await?;
 
     let mut payload = json!({
         "from_status": task.status.as_str(),
@@ -800,10 +814,24 @@ pub async fn update_run_in_tx(
 ///
 /// Returns validation errors, [`QueueError::NotFound`] for an unknown project, or
 /// [`QueueError::Conflict`] when the project is archived.
-#[allow(clippy::too_many_lines)]
 pub async fn create_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &CreateTaskInput,
+) -> Result<TaskRecord, QueueError> {
+    create_task_with_dependencies_in_tx(tx, input, &[]).await
+}
+
+/// Inserts a task in `Backlog` status together with validated dependency edges, event and audit.
+///
+/// # Errors
+///
+/// Returns validation/not-found/conflict errors or database errors; dependency validation and
+/// insertion share the caller's transaction so a rejected edge never leaves a partial task.
+#[allow(clippy::too_many_lines)]
+pub async fn create_task_with_dependencies_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &CreateTaskInput,
+    depends_on_task_ids: &[Uuid],
 ) -> Result<TaskRecord, QueueError> {
     validate_required_text(
         &input.title,
@@ -881,13 +909,24 @@ pub async fn create_task_in_tx(
                 QueueError::Database(error)
             }
         })?;
-    let task = map_task_row(&row)?;
+    let mut task = map_task_row(&row)?;
+    task.depends_on_task_ids =
+        sync_task_dependencies_in_tx(tx, task.id, task.project_id, depends_on_task_ids, input.now)
+            .await?;
     let mut payload = json!({
         "title": task.title.clone(),
         "kind": task.kind.as_str(),
         "status": task.status.as_str(),
         "priority": task.priority,
     });
+    if !task.depends_on_task_ids.is_empty()
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert(
+            "depends_on_task_ids".to_owned(),
+            json!(task.depends_on_task_ids),
+        );
+    }
     if let Some(parent_id) = task.parent_id
         && let Some(object) = payload.as_object_mut()
     {
@@ -910,7 +949,11 @@ pub async fn create_task_in_tx(
         Some(task.project_id),
         "task",
         task.id,
-        json!({ "kind": task.kind.as_str(), "priority": task.priority }),
+        json!({
+            "kind": task.kind.as_str(),
+            "priority": task.priority,
+            "depends_on_task_ids": task.depends_on_task_ids,
+        }),
     )
     .await?;
     Ok(task)
@@ -922,10 +965,26 @@ pub async fn create_task_in_tx(
 ///
 /// Returns validation errors, [`QueueError::NotFound`], [`QueueError::RevisionConflict`] or
 /// [`QueueError::Conflict`] for archived projects/invalid parent changes.
-#[allow(clippy::too_many_lines)]
 pub async fn update_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &UpdateTaskInput,
+) -> Result<TaskRecord, QueueError> {
+    update_task_with_dependencies_in_tx(tx, input, None).await
+}
+
+/// Updates mutable task fields (optionally replacing dependencies) with validation, cycle
+/// prevention and a revision guard.
+///
+/// # Errors
+///
+/// Returns validation errors, [`QueueError::NotFound`], [`QueueError::RevisionConflict`],
+/// [`QueueError::Conflict`] for archived projects/invalid parent changes/dependency cycles, or
+/// database errors.
+#[allow(clippy::too_many_lines)]
+pub async fn update_task_with_dependencies_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &UpdateTaskInput,
+    depends_on_task_ids: Option<Vec<Uuid>>,
 ) -> Result<TaskRecord, QueueError> {
     let task = lock_task_in_tx(tx, input.task_id)
         .await?
@@ -954,7 +1013,8 @@ pub async fn update_task_in_tx(
         || input.parent_id.is_some()
         || input.role_key.is_some()
         || input.acceptance_criteria.is_some()
-        || input.retry_guidance.is_some();
+        || input.retry_guidance.is_some()
+        || depends_on_task_ids.is_some();
     if !has_mutation {
         return Err(QueueError::Validation(
             "At least one mutable field must be provided.",
@@ -1026,6 +1086,10 @@ pub async fn update_task_in_tx(
             return Err(QueueError::Conflict("Parent change would create a cycle."));
         }
     }
+    if let Some(dependencies) = depends_on_task_ids.as_deref() {
+        validate_task_dependency_ids(tx.as_mut(), task.project_id, Some(task.id), dependencies)
+            .await?;
+    }
 
     let mut changed = BTreeSet::new();
     let mut builder = QueryBuilder::<Postgres>::new("UPDATE tasks SET updated_at = ");
@@ -1080,7 +1144,15 @@ pub async fn update_task_in_tx(
             current: task.revision,
         });
     };
-    let updated = map_task_row(&row)?;
+    let mut updated = map_task_row(&row)?;
+    if let Some(dependencies) = depends_on_task_ids.as_deref() {
+        changed.insert("depends_on_task_ids");
+        updated.depends_on_task_ids =
+            sync_task_dependencies_in_tx(tx, task.id, task.project_id, dependencies, input.now)
+                .await?;
+    } else {
+        hydrate_task_dependency(tx.as_mut(), &mut updated).await?;
+    }
     let changed_fields: Vec<Value> = changed
         .iter()
         .map(|field| Value::String((*field).to_owned()))
@@ -1093,6 +1165,7 @@ pub async fn update_task_in_tx(
             "title": updated.title.clone(),
             "priority": updated.priority,
             "changed_fields": changed_fields.clone(),
+            "depends_on_task_ids": updated.depends_on_task_ids,
         }),
         input.now,
     )
@@ -1106,7 +1179,10 @@ pub async fn update_task_in_tx(
         Some(task.project_id),
         "task",
         task.id,
-        json!({ "changed_fields": changed_fields }),
+        json!({
+            "changed_fields": changed_fields,
+            "depends_on_task_ids": updated.depends_on_task_ids,
+        }),
     )
     .await?;
     Ok(updated)
@@ -1214,7 +1290,8 @@ pub async fn update_task_review_state_in_tx(
             current: task.revision,
         });
     };
-    let updated = map_task_row(&row)?;
+    let mut updated = map_task_row(&row)?;
+    hydrate_task_dependency(tx.as_mut(), &mut updated).await?;
     let changed_fields: Vec<Value> = changed
         .iter()
         .map(|field| Value::String((*field).to_owned()))
@@ -1296,7 +1373,8 @@ pub async fn cancel_task_in_tx(
             current: task.revision,
         });
     };
-    let updated_task = map_task_row(&row)?;
+    let mut updated_task = map_task_row(&row)?;
+    hydrate_task_dependency(tx.as_mut(), &mut updated_task).await?;
 
     let active_command_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM worker_commands \

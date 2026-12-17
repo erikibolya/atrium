@@ -7042,6 +7042,13 @@
               "null"
             ]
           },
+          "depends_on_task_ids": {
+            "description": "Task ids in the same project that must be `done` before this task can be claimed.",
+            "items": {
+              "$ref": "#/$defs/TaskId"
+            },
+            "type": "array"
+          },
           "description": {
             "description": "Optional description.",
             "type": [
@@ -7249,6 +7256,14 @@
               }
             ],
             "description": "Creating account."
+          },
+          "depends_on_task_ids": {
+            "default": [],
+            "description": "Task ids that must be `done` before this task may be claimed.",
+            "items": {
+              "$ref": "#/$defs/TaskId"
+            },
+            "type": "array"
           },
           "description": {
             "description": "Optional description.",
@@ -7592,6 +7607,14 @@
                   }
                 ],
                 "description": "Creating account."
+              },
+              "depends_on_task_ids": {
+                "default": [],
+                "description": "Task ids that must be `done` before this task may be claimed.",
+                "items": {
+                  "$ref": "#/$defs/TaskId"
+                },
+                "type": "array"
               },
               "description": {
                 "description": "Optional description.",
@@ -8100,6 +8123,14 @@
                   }
                 ],
                 "description": "Creating account."
+              },
+              "depends_on_task_ids": {
+                "default": [],
+                "description": "Task ids that must be `done` before this task may be claimed.",
+                "items": {
+                  "$ref": "#/$defs/TaskId"
+                },
+                "type": "array"
               },
               "description": {
                 "description": "Optional description.",

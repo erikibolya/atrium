@@ -47,6 +47,7 @@ import {
   type TaskFeedbackView,
   type TaskStatus,
   type TaskView,
+  type UpdateTaskInput,
 } from "./types";
 
 export interface TaskDetailProps {
@@ -120,7 +121,12 @@ export function TaskDetail({
     queryKey: ["hub", "task-artifacts", projectId, taskId] as const,
     queryFn: () => api.listProjectArtifacts(projectId, { task_id: taskId, limit: 100 }),
   });
+  const projectTasksQuery = useQuery({
+    queryKey: ["hub", "project-tasks", projectId] as const,
+    queryFn: () => api.listProjectTasks(projectId),
+  });
   const taskArtifacts = artifactsQuery.data?.items ?? [];
+  const projectTasks = projectTasksQuery.data ?? [];
   const task: TaskView | null = taskQuery.data ?? null;
   const feedback: TaskFeedbackView | null = feedbackQuery.data ?? null;
   const runs: RunView[] = runsQuery.data ?? [];
@@ -164,6 +170,7 @@ export function TaskDetail({
   const [editAcceptance, setEditAcceptance] = React.useState("");
   const [editPriority, setEditPriority] = React.useState("0");
   const [editRoleKey, setEditRoleKey] = React.useState("");
+  const [editDependencies, setEditDependencies] = React.useState<string[]>([]);
   const [editError, setEditError] = React.useState<unknown>(null);
   const [retryOpen, setRetryOpen] = React.useState(false);
   const [retryInput, setRetryInput] = React.useState("");
@@ -311,6 +318,18 @@ export function TaskDetail({
     activeRun &&
     ["starting", "running", "waiting_for_approval"].includes(activeRun.status);
   const working = pendingAction !== null;
+  const taskDependencies = task.depends_on_task_ids ?? [];
+  const dependencyCandidates = projectTasks.filter(
+    (candidate) => candidate.id !== task.id,
+  );
+
+  const toggleEditDependency = (id: string) => {
+    setEditDependencies((previous) =>
+      previous.includes(id)
+        ? previous.filter((item) => item !== id)
+        : [...previous, id],
+    );
+  };
 
   const handleQueue = () => {
     void runAction("queue", async () => {
@@ -415,6 +434,7 @@ export function TaskDetail({
     setEditAcceptance(task.acceptance_criteria ?? "");
     setEditPriority(String(task.priority));
     setEditRoleKey(task.role_key ?? "");
+    setEditDependencies(task.depends_on_task_ids ?? []);
     setEditOpen(true);
   };
 
@@ -437,17 +457,27 @@ export function TaskDetail({
     }
     void runAction("edit", async () => {
       setEditError(null);
-      const updated = await api.updateTask(task.id, {
+      const payload: UpdateTaskInput = {
         title: editTitle.trim(),
         description: editDescription.trim() ? editDescription : null,
         acceptance_criteria: editAcceptance.trim() ? editAcceptance : null,
         priority: parsedPriority,
         role_key: editRoleKey.trim() ? editRoleKey.trim() : null,
         expected_revision: task.revision,
-      });
+      };
+      const currentDependencies = [...(task.depends_on_task_ids ?? [])].sort();
+      const nextDependencies = [...editDependencies].sort();
+      const dependenciesChanged =
+        currentDependencies.length !== nextDependencies.length ||
+        currentDependencies.some((id, index) => id !== nextDependencies[index]);
+      if (dependenciesChanged) {
+        payload.depends_on_task_ids = [...editDependencies];
+      }
+      const updated = await api.updateTask(task.id, payload);
       setTaskCache(updated);
       setEditOpen(false);
       setNotice({ key: "task.editDone" });
+      void queryClient.invalidateQueries({ queryKey: ["hub", "project-tasks", projectId] });
       invalidateTaskData();
     });
   };
@@ -678,6 +708,47 @@ export function TaskDetail({
                 </Button>
               ) : null}
             </div>
+          </PanelSection>
+
+          <PanelSection title={t("task.section.dependencies")}>
+            {taskDependencies.length === 0 ? (
+              <p className="text-xs text-muted">{t("task.noDependencies")}</p>
+            ) : (
+              <ul className="grid gap-1.5" data-task-dependencies="true">
+                {taskDependencies.map((dependencyId) => {
+                  const dependency = projectTasks.find(
+                    (candidate) => candidate.id === dependencyId,
+                  );
+                  const done = dependency?.status === "done";
+                  return (
+                    <li
+                      key={dependencyId}
+                      data-task-dependency={dependencyId}
+                      data-dependency-state={done ? "done" : "pending"}
+                      className="flex flex-wrap items-center gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-xs"
+                    >
+                      <span className="min-w-0 break-all text-primary">
+                        {dependency?.title ?? t("task.dependency.unknown", { id: dependencyId })}
+                      </span>
+                      <span className="font-mono text-[10px] text-muted">{dependencyId}</span>
+                      {dependency ? (
+                        <Badge variant={taskStatusTone[dependency.status]}>
+                          {t(`status.${dependency.status}`)}
+                        </Badge>
+                      ) : null}
+                      <span
+                        className={cn(
+                          "ml-auto text-[11px]",
+                          done ? "text-success" : "text-warning",
+                        )}
+                      >
+                        {done ? t("task.dependency.done") : t("task.dependency.pending")}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </PanelSection>
 
           <div className="grid gap-3 lg:grid-cols-2">
@@ -1186,6 +1257,41 @@ export function TaskDetail({
                 />
               </label>
             </div>
+            <fieldset
+              className="grid gap-1 rounded-sm border border-subtle p-2"
+              data-edit-task-dependencies="true"
+            >
+              <legend className="px-1 text-xs font-semibold text-secondary">
+                {t("task.editDependencies")}
+              </legend>
+              <p className="text-[11px] text-muted">{t("task.editDependenciesHint")}</p>
+              {dependencyCandidates.length === 0 ? (
+                <p className="text-xs text-muted">{t("task.editDependenciesEmpty")}</p>
+              ) : (
+                <div className="max-h-40 overflow-auto">
+                  <div className="grid gap-1">
+                    {dependencyCandidates.map((candidate) => (
+                      <label
+                        key={candidate.id}
+                        data-task-dependency-option={candidate.id}
+                        className="flex items-center gap-1.5 text-xs text-primary"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={editDependencies.includes(candidate.id)}
+                          onChange={() => toggleEditDependency(candidate.id)}
+                          className="size-3.5 accent-[var(--atrium-brand)]"
+                        />
+                        <span className="min-w-0 flex-1 break-words">{candidate.title}</span>
+                        <Badge variant={taskStatusTone[candidate.status]}>
+                          {t(`status.${candidate.status}`)}
+                        </Badge>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </fieldset>
             {editError ?? actionError ? (
               <p role="alert" className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger">
                 {localizedError(i18n, editError ?? actionError)}

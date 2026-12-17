@@ -1656,6 +1656,12 @@ async fn load_ready_snapshot_locked_in_tx(
             sqlx::query(
                 "SELECT id, project_id, kind, priority, created_at FROM tasks \
                  WHERE status = 'ready' AND deleted_at IS NULL AND project_id = ANY($1) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM task_dependencies td \
+                       LEFT JOIN tasks dep ON dep.id = td.depends_on_task_id AND dep.deleted_at IS NULL \
+                       WHERE td.task_id = tasks.id \
+                         AND (dep.id IS NULL OR dep.status <> 'done') \
+                   ) \
                  ORDER BY id",
             )
             .bind(active_project_ids)

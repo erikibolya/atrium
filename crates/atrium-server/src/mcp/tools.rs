@@ -77,10 +77,11 @@ use crate::mcp::{
     McpError, ToolOutcome, audit_actor, audit_denial, authorize_project_mcp, denial_reason,
     enforce_tool_access, lock_and_authorize_project_mcp,
 };
+use crate::queue::dependencies::hydrate_task_dependencies;
 use crate::queue::rows::{RUN_COLUMNS, TASK_COLUMNS, map_run_row, map_task_row};
 use crate::queue::{
     CreateTaskInput, NewEvent, QueueActor, QueueError, QueueService, TaskRecord,
-    append_event_in_tx, create_task_in_tx, load_task_in_tx, parse_task_status,
+    append_event_in_tx, create_task_with_dependencies_in_tx, load_task_in_tx, parse_task_status,
 };
 
 const DEFAULT_LIMIT: u32 = 50;
@@ -633,6 +634,12 @@ fn task_view(task: &TaskRecord) -> Result<TaskView, McpError> {
         id: TaskId::from_uuid(task.id),
         project_id: ProjectId::from_uuid(task.project_id),
         parent_id: task.parent_id.map(TaskId::from_uuid),
+        depends_on_task_ids: task
+            .depends_on_task_ids
+            .iter()
+            .copied()
+            .map(TaskId::from_uuid)
+            .collect(),
         title: task.title.clone(),
         description: (!task.description.is_empty()).then(|| task.description.clone()),
         kind: WireTaskKind::from(task.kind),
@@ -903,10 +910,23 @@ async fn task_list(
     let page_size =
         usize::try_from(limit).map_err(|_| McpError::Http(ApiError::internal_error()))?;
     let has_more = rows.len() > page_size;
-    let mut items = Vec::with_capacity(rows.len().min(page_size));
+    let mut page_tasks = rows
+        .iter()
+        .take(page_size)
+        .map(|row| map_task_row(row).map_err(map_queue_error))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut conn = state
+        .pool()
+        .acquire()
+        .await
+        .map_err(|error| database_error(&error))?;
+    hydrate_task_dependencies(&mut conn, &mut page_tasks)
+        .await
+        .map_err(map_queue_error)?;
+    drop(conn);
+    let mut items = Vec::with_capacity(page_tasks.len());
     let mut last_cursor = None;
-    for row in rows.iter().take(page_size) {
-        let task = map_task_row(row).map_err(map_queue_error)?;
+    for task in page_tasks {
         let key = match sort.field {
             TaskSortField::CreatedAt => datetime_micros(task.created_at)?,
             TaskSortField::UpdatedAt => datetime_micros(task.updated_at)?,
@@ -944,7 +964,17 @@ async fn task_get(
         .await
         .map_err(|error| database_error(&error))?
         .ok_or_else(|| McpError::Http(ApiError::not_found()))?;
-    let task = map_task_row(&task_row).map_err(map_queue_error)?;
+    let mut task = map_task_row(&task_row).map_err(map_queue_error)?;
+    {
+        let mut conn = state
+            .pool()
+            .acquire()
+            .await
+            .map_err(|error| database_error(&error))?;
+        hydrate_task_dependencies(&mut conn, std::slice::from_mut(&mut task))
+            .await
+            .map_err(map_queue_error)?;
+    }
     authorize_project_mcp(
         state,
         actor,
@@ -969,9 +999,23 @@ async fn task_get(
         .map_err(|error| database_error(&error))?;
     let page_size =
         usize::try_from(limit).map_err(|_| McpError::Http(ApiError::internal_error()))?;
-    let mut children = Vec::with_capacity(child_rows.len().min(page_size));
-    for row in child_rows.iter().take(page_size) {
-        let child = map_task_row(row).map_err(map_queue_error)?;
+    let mut child_records = child_rows
+        .iter()
+        .take(page_size)
+        .map(|row| map_task_row(row).map_err(map_queue_error))
+        .collect::<Result<Vec<_>, _>>()?;
+    {
+        let mut conn = state
+            .pool()
+            .acquire()
+            .await
+            .map_err(|error| database_error(&error))?;
+        hydrate_task_dependencies(&mut conn, &mut child_records)
+            .await
+            .map_err(map_queue_error)?;
+    }
+    let mut children = Vec::with_capacity(child_records.len());
+    for child in child_records {
         children.push(task_view(&child)?);
     }
     let status_rows: Vec<String> = sqlx::query_scalar(
@@ -1020,11 +1064,21 @@ async fn task_get(
             .fetch_optional(state.pool())
             .await
             .map_err(|error| database_error(&error))?;
-        row.map(|row| {
-            let record = map_task_row(&row).map_err(map_queue_error)?;
-            task_view(&record)
-        })
-        .transpose()?
+        match row {
+            Some(row) => {
+                let mut record = map_task_row(&row).map_err(map_queue_error)?;
+                let mut conn = state
+                    .pool()
+                    .acquire()
+                    .await
+                    .map_err(|error| database_error(&error))?;
+                hydrate_task_dependencies(&mut conn, std::slice::from_mut(&mut record))
+                    .await
+                    .map_err(map_queue_error)?;
+                Some(task_view(&record)?)
+            }
+            None => None,
+        }
     } else {
         None
     };
@@ -1684,7 +1738,12 @@ async fn task_create(
             ClaimOutcome::Proceed => {}
         }
     }
-    let task = create_task_in_tx(
+    let dependencies: Vec<Uuid> = input
+        .depends_on_task_ids
+        .iter()
+        .map(|id| id.as_uuid())
+        .collect();
+    let task = create_task_with_dependencies_in_tx(
         &mut tx,
         &CreateTaskInput {
             project_id,
@@ -1701,6 +1760,7 @@ async fn task_create(
             actor: QueueActor::User(actor.account_id),
             now,
         },
+        &dependencies,
     )
     .await
     .map_err(map_queue_error)?;

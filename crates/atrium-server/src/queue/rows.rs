@@ -98,6 +98,7 @@ pub(crate) fn map_task_row(row: &PgRow) -> Result<TaskRecord, QueueError> {
         id: row.try_get("id")?,
         project_id: row.try_get("project_id")?,
         parent_id: row.try_get("parent_id")?,
+        depends_on_task_ids: Vec::new(),
         title: row.try_get("title")?,
         description: row.try_get("description")?,
         kind: parse_task_kind_column(&kind)?,

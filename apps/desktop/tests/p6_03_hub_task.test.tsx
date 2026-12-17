@@ -15,6 +15,7 @@ import {
   makeSession,
   makeTask,
   PROJECT_ID,
+  SECOND_TASK_ID,
   TASK_ID,
 } from "./p6_03_fakes";
 
@@ -443,5 +444,80 @@ describe("Hub task detail, evidence and human review", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(await screen.findByText("Run cancellation requested")).toBeInTheDocument();
     expect(api.calls.find((call) => call.method === "cancelRun")?.args[1]).toBe("Operator stopped it.");
+  });
+
+  it("shows task dependencies with status and edits them in the task dialog", async () => {
+    const user = userEvent.setup();
+    const pendingDependencyId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e46";
+    const doneDependency = makeTask({
+      id: SECOND_TASK_ID,
+      title: "Prepare receipt data",
+      status: "done",
+      depends_on_task_ids: [],
+    });
+    const pendingDependency = makeTask({
+      id: pendingDependencyId,
+      title: "Verify tax totals",
+      status: "ready",
+      depends_on_task_ids: [],
+    });
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({
+          depends_on_task_ids: [SECOND_TASK_ID, pendingDependencyId],
+        }),
+        projectTasks: [
+          makeTask({ depends_on_task_ids: [SECOND_TASK_ID, pendingDependencyId] }),
+          doneDependency,
+          pendingDependency,
+        ],
+      },
+    });
+    const detail = await openTask(api, user);
+    const dependencies = await waitFor(() => {
+      const list = detail.querySelector("[data-task-dependencies]") as HTMLElement | null;
+      expect(list).not.toBeNull();
+      return list as HTMLElement;
+    });
+    const doneRow = dependencies.querySelector(
+      `[data-task-dependency="${SECOND_TASK_ID}"]`,
+    ) as HTMLElement;
+    expect(doneRow).toHaveAttribute("data-dependency-state", "done");
+    expect(within(doneRow).getByText("Prepare receipt data")).toBeInTheDocument();
+    expect(within(doneRow).getAllByText("Done").length).toBeGreaterThan(0);
+    const pendingRow = dependencies.querySelector(
+      `[data-task-dependency="${pendingDependencyId}"]`,
+    ) as HTMLElement;
+    expect(pendingRow).toHaveAttribute("data-dependency-state", "pending");
+    expect(within(pendingRow).getByText("Verify tax totals")).toBeInTheDocument();
+    expect(within(pendingRow).getByText("Pending")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Edit task" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Dependencies")).toBeInTheDocument();
+    const doneCheckbox = within(dialog).getByRole("checkbox", {
+      name: /Prepare receipt data/,
+    }) as HTMLInputElement;
+    const pendingCheckbox = within(dialog).getByRole("checkbox", {
+      name: /Verify tax totals/,
+    }) as HTMLInputElement;
+    expect(doneCheckbox).toBeChecked();
+    expect(pendingCheckbox).toBeChecked();
+    expect(within(dialog).queryByRole("checkbox", { name: /Add receipt PDF export/ })).toBeNull();
+    await user.click(pendingCheckbox);
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByText("Task updated")).toBeInTheDocument();
+    const updateCall = api.calls.find((call) => call.method === "updateTask");
+    expect(updateCall?.args[1]).toMatchObject({
+      depends_on_task_ids: [SECOND_TASK_ID],
+    });
+    await waitFor(() => {
+      const updatedList = detail.querySelector("[data-task-dependencies]") as HTMLElement;
+      expect(updatedList.querySelectorAll("[data-task-dependency]")).toHaveLength(1);
+      expect(
+        updatedList.querySelector(`[data-task-dependency="${SECOND_TASK_ID}"]`),
+      ).not.toBeNull();
+    });
   });
 });

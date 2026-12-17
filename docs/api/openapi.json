@@ -1905,6 +1905,13 @@
               "null"
             ]
           },
+          "depends_on_task_ids": {
+            "description": "Task ids in the same project that must be `done` before this task can be claimed.",
+            "items": {
+              "$ref": "#/components/schemas/TaskId"
+            },
+            "type": "array"
+          },
           "description": {
             "description": "Optional description.",
             "type": [
@@ -4264,6 +4271,15 @@
           "acceptance_criteria": {
             "description": "Child task acceptance criteria.",
             "type": "string"
+          },
+          "depends_on": {
+            "description": "Zero-based indices of earlier sibling tasks that must finish before this task can run.",
+            "items": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
           },
           "description": {
             "description": "Child task description.",
@@ -7171,6 +7187,14 @@
             ],
             "description": "Creating account."
           },
+          "depends_on_task_ids": {
+            "default": [],
+            "description": "Task ids that must be `done` before this task may be claimed.",
+            "items": {
+              "$ref": "#/components/schemas/TaskId"
+            },
+            "type": "array"
+          },
           "description": {
             "description": "Optional description.",
             "type": [
@@ -7620,6 +7644,16 @@
             "description": "New acceptance criteria; `Some(None)` clears it with explicit `null`.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "depends_on_task_ids": {
+            "description": "New dependencies; omitted leaves them unchanged, `null` clears them, an array replaces\nthem (an empty array also clears).",
+            "items": {
+              "$ref": "#/components/schemas/TaskId"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },

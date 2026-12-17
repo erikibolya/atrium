@@ -61,6 +61,7 @@ export function loadBoardFixture(): BoardSnapshotView {
 export const DEFAULT_TEAM_COLOR = ["#", "38bdf8"].join("");
 export const PROJECT_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00";
 export const TASK_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e44";
+export const SECOND_TASK_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e45";
 export const GOAL_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e40";
 export const RUN_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e70";
 export const TEAM_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f01";
@@ -140,6 +141,7 @@ export function makeTask(overrides: Partial<TaskView> = {}): TaskView {
   return {
     id: TASK_ID,
     project_id: PROJECT_ID,
+    depends_on_task_ids: [],
     title: "Add receipt PDF export",
     description: "Export a receipt as PDF with <script>alert(1)</script> markup kept as text.",
     kind: "implementation",
@@ -823,6 +825,7 @@ export interface FakeState {
   board: BoardSnapshotView;
   needsAttention: NeedsAttentionResult;
   task: TaskView;
+  projectTasks: TaskView[];
   feedback: TaskFeedbackView;
   comments: CommentView[];
   runs: RunView[];
@@ -902,6 +905,23 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     board: initialBoard,
     needsAttention: options.state?.needsAttention ?? deriveNeedsAttention(initialBoard),
     task: options.state?.task ?? makeTask(),
+    projectTasks:
+      options.state?.projectTasks ??
+      [
+        options.state?.task ?? makeTask(),
+        makeTask({
+          id: SECOND_TASK_ID,
+          title: "Prepare receipt data",
+          status: "done",
+          depends_on_task_ids: [],
+          attempts_used: 0,
+          max_attempts: 3,
+          infrastructure_attempts: 0,
+          same_signature_streak: 0,
+          branch_name: undefined,
+          retry_guidance: undefined,
+        }),
+      ],
     feedback: options.state?.feedback ?? makeFeedback(),
     comments: options.state?.comments ?? [],
     runs: options.state?.runs ?? [makeRun()],
@@ -1257,6 +1277,10 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       const limit = query?.limit ?? 50;
       return { items: clone(items.slice(0, limit)), has_more: items.length > limit };
     },
+    async listProjectTasks(projectId) {
+      calls.push({ method: "listProjectTasks", args: [projectId] });
+      return clone(state.projectTasks.filter((task) => task.project_id === projectId));
+    },
     async getTask(taskId) {
       calls.push({ method: "getTask", args: [taskId] });
       if (state.task.id === taskId) return clone(state.task);
@@ -1300,10 +1324,16 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
           ? { retry_guidance: input.retry_guidance ?? undefined }
           : {}),
         ...(input.role_key !== undefined ? { role_key: input.role_key ?? undefined } : {}),
+        ...(input.depends_on_task_ids !== undefined
+          ? { depends_on_task_ids: input.depends_on_task_ids ?? [] }
+          : {}),
         revision: state.task.revision + 1,
         updated_at: "2026-12-15T13:15:00.000Z",
       };
       state.task = next;
+      state.projectTasks = state.projectTasks.map((item) =>
+        item.id === taskId ? clone(next) : item,
+      );
       state.board = {
         ...state.board,
         items: state.board.items.map((item) =>

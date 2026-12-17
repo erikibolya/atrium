@@ -23,13 +23,14 @@ You are the Orchestrator (Aria). Decompose this goal into small, independently e
 This is a read-only planning session. Do not edit, create or delete files; do not run builds or verify commands; do not commit, merge, push or change git state. The worker verifies that the worktree and repository remain unchanged.
 Read the task description, acceptance criteria and any attachment paths listed above. Use only role keys listed in the Available roles evidence. Never assign the orchestrator or reviewer role.
 Return exactly one JSON object and nothing else (no markdown fences, no commentary):
-{"schema_version":1,"disposition":"work","summary":"One short sentence about the split.","evidence":"","tasks":[{"role":"programmer","title":"Actionable title","description":"What to do and which files or areas matter.","acceptance_criteria":"How the reviewer proves it is done.","priority":2,"max_attempts":5}]}
+{"schema_version":1,"disposition":"work","summary":"One short sentence about the split.","evidence":"","tasks":[{"role":"programmer","title":"Actionable title","description":"What to do and which files or areas matter.","acceptance_criteria":"How the reviewer proves it is done.","priority":2,"max_attempts":5,"depends_on":[]}]}
 Rules:
 - disposition is one of: work, already_done, duplicate, blocked.
 - A non-work disposition must return tasks [] and a non-empty evidence string naming files, tests or existing work that proves the decision.
 - A work plan creates 1 to 5 tasks. Prefer one specialist when one role can own the whole request; split only when the work is genuinely separable. Keep tasks small enough for one review cycle; set max_attempts 5-6 for substantial implementation tasks.
 - role must be an active project role key from the Available roles evidence and never orchestrator or reviewer.
 - title is 1..=200 chars; description and acceptance_criteria are required and non-empty; priority is an integer 0..=10 (higher runs sooner); max_attempts is 1..=10 (default 5).
+- depends_on is an optional array of zero-based indices of earlier tasks in this same plan (default []). Use it only when a task needs an earlier task's output; indices must be unique, earlier than the task's own index, and cannot reference the task itself or later tasks. The server creates dependency edges and will not claim a dependent task until every dependency is done.
 - Keep the JSON compact (under 24 KiB). Do not include credentials, tokens or absolute host paths.
 - Do not assign a reviewer task: the deterministic reviewer runs automatically for every task."#;
 
@@ -78,6 +79,9 @@ pub struct OrchestratorTaskDraft {
     /// Maximum normal agent attempts for the child task.
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
+    /// Zero-based indices of earlier sibling tasks that must finish before this task can run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<usize>,
 }
 
 const fn default_max_attempts() -> u32 {
@@ -117,6 +121,16 @@ impl Validate for OrchestratorTaskDraft {
                 "out_of_range",
                 "Must be between 1 and 10.",
             ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, dependency) in self.depends_on.iter().enumerate() {
+            if !seen.insert(*dependency) {
+                issues.push(ValidationIssue::body(
+                    format!("/depends_on/{index}"),
+                    "duplicate",
+                    "Dependency indices must be unique.",
+                ));
+            }
         }
         issues
     }
@@ -192,6 +206,15 @@ impl Validate for OrchestratorPlanPayload {
             for mut issue in task.validation_issues() {
                 issue.path = format!("/tasks/{index}{}", issue.path);
                 issues.push(issue);
+            }
+            for (dep_index, dependency) in task.depends_on.iter().enumerate() {
+                if *dependency >= index {
+                    issues.push(ValidationIssue::body(
+                        format!("/tasks/{index}/depends_on/{dep_index}"),
+                        "invalid_reference",
+                        "Dependencies must reference an earlier sibling task (never self or a later task).",
+                    ));
+                }
             }
         }
         issues

@@ -12,14 +12,15 @@ use atrium_contracts::orchestrator::{
     OrchestratorDisposition, OrchestratorPlanPayload, OrchestratorTaskDraft,
 };
 use atrium_contracts::worker::{RunTaskResult, WORKER_PROTOCOL_VERSION};
-use atrium_core::TaskKind;
+use atrium_core::{TaskKind, TaskStatus};
 use atrium_server::queue::{
     ClaimContext, CommandCompletionStatus, CommandKind, CompleteCommandRequest, CreateTaskInput,
-    QueueActor, QueueService, QueueTaskRequest,
+    QueueActor, QueueService, QueueTaskRequest, TaskTransitionInput, lock_task_in_tx,
+    transition_task_in_tx,
 };
 use axum::http::{Method, StatusCode};
 use base64::Engine;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -296,6 +297,7 @@ async fn orchestrator_plan_creates_and_queues_child_tasks_transactionally() {
                 acceptance_criteria: "Tests cover totals and tax lines.".to_owned(),
                 priority: 4,
                 max_attempts: 5,
+                depends_on: Vec::new(),
             },
             OrchestratorTaskDraft {
                 role: "designer".to_owned(),
@@ -304,6 +306,7 @@ async fn orchestrator_plan_creates_and_queues_child_tasks_transactionally() {
                 acceptance_criteria: "Layout matches the invoice design.".to_owned(),
                 priority: 3,
                 max_attempts: 3,
+                depends_on: Vec::new(),
             },
         ],
     };
@@ -508,4 +511,243 @@ async fn orchestrator_plan_creates_and_queues_child_tasks_transactionally() {
         .expect("child count");
     assert_eq!(child_count, 0);
     let _ = WORKER_PROTOCOL_VERSION;
+}
+
+#[tokio::test]
+async fn orchestrator_plan_with_dependencies_creates_edges_and_gates_claims() {
+    let Some(db) = migrated_test_db_or_skip("p906_orchestrator_plan_dependencies").await else {
+        return;
+    };
+    let now = dt("2026-12-16T13:00:00.000Z");
+    let app = TestApp::new(&db, now);
+    let owner = seed_account(&app.pool, "p906-deps@example.test", "owner").await;
+    let project = seed_project(&app.pool, "p906-deps", "Orchestrator Dependencies", owner).await;
+    add_membership(&app.pool, project, owner, "manager", owner).await;
+    seed_roles(&app.pool, project).await;
+    let worker = seed_worker(&app.pool, "p906-deps-worker").await;
+    let service = QueueService::new(app.pool.clone());
+
+    let goal = service
+        .create_task(&CreateTaskInput {
+            project_id: project,
+            parent_id: None,
+            title: "Build invoice export with dependencies".to_owned(),
+            description: Some("Export invoices and review their layout.".to_owned()),
+            kind: TaskKind::Implementation,
+            priority: 1,
+            role_key: Some("orchestrator".to_owned()),
+            acceptance_criteria: Some("Export and layout are verified.".to_owned()),
+            retry_guidance: None,
+            actor: QueueActor::User(owner),
+            now,
+        })
+        .await
+        .expect("create goal");
+    service
+        .queue_task(&QueueTaskRequest {
+            task_id: goal.id,
+            expected_revision: None,
+            payload: Some(json!({})),
+            priority: None,
+            actor: QueueActor::User(owner),
+            now,
+        })
+        .await
+        .expect("queue goal");
+    let claimed = service
+        .claim_next(&ClaimContext {
+            worker_id: worker,
+            allowed_project_ids: vec![project],
+            supported_kinds: vec![CommandKind::RunTask],
+            available_slots: 1,
+            now: dt("2026-12-16T13:00:05.000Z"),
+        })
+        .await
+        .expect("claim")
+        .expect("claimed goal command");
+    let plan = OrchestratorPlanPayload {
+        schema_version: 1,
+        disposition: OrchestratorDisposition::Work,
+        summary: "Implement export first, then review layout.".to_owned(),
+        evidence: String::new(),
+        tasks: vec![
+            OrchestratorTaskDraft {
+                role: "programmer".to_owned(),
+                title: "Implement PDF export".to_owned(),
+                description: "Add PDF export with totals.".to_owned(),
+                acceptance_criteria: "Tests cover PDF totals.".to_owned(),
+                priority: 1,
+                max_attempts: 5,
+                depends_on: Vec::new(),
+            },
+            OrchestratorTaskDraft {
+                role: "designer".to_owned(),
+                title: "Review PDF layout".to_owned(),
+                description: "Polish the PDF layout.".to_owned(),
+                acceptance_criteria: "Layout matches the design.".to_owned(),
+                priority: 10,
+                max_attempts: 3,
+                depends_on: vec![0],
+            },
+        ],
+    };
+    let result = RunTaskResult {
+        branch_name: None,
+        base_branch: None,
+        base_commit: None,
+        head_commit: None,
+        commits: Vec::new(),
+        changed_files: Vec::new(),
+        diff_stat: None,
+        diff_summary: None,
+        verify: None,
+        agent: None,
+        reviewer: None,
+        failure: None,
+        dirty_tree: false,
+        summary: Some(plan.summary.clone()),
+        audit_report: None,
+        orchestrator_plan: Some(plan),
+        artifacts: Vec::new(),
+    };
+    let completion_time = dt("2026-12-16T13:00:20.000Z");
+    service
+        .complete_command(
+            &CompleteCommandRequest {
+                command_id: claimed.command.id,
+                worker_id: worker,
+                lease_id: claimed.lease_id,
+                lease_token: claimed.lease_token.clone(),
+                idempotency_key: Some(claimed.command.idempotency_key.clone()),
+                status: CommandCompletionStatus::Succeeded,
+                result: Some(serde_json::to_value(&result).expect("result json")),
+                error: None,
+                usage: None,
+                artifacts: Vec::new(),
+                started_at: claimed.command.started_at.or(Some(now)),
+                finished_at: Some(completion_time),
+                now: completion_time,
+            },
+            app.state.worker_completion_hook(),
+        )
+        .await
+        .expect("complete orchestrator run");
+
+    let implement_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE parent_id = $1 AND title = 'Implement PDF export'",
+    )
+    .bind(goal.id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("implement child");
+    let review_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE parent_id = $1 AND title = 'Review PDF layout'",
+    )
+    .bind(goal.id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("review child");
+    let edges = sqlx::query(
+        "SELECT task_id, depends_on_task_id FROM task_dependencies \
+         WHERE task_id = ANY($1) OR depends_on_task_id = ANY($1)",
+    )
+    .bind(vec![implement_id, review_id])
+    .fetch_all(&app.pool)
+    .await
+    .expect("dependency edges");
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].get::<Uuid, _>("task_id"), review_id);
+    assert_eq!(edges[0].get::<Uuid, _>("depends_on_task_id"), implement_id);
+
+    // Both children are Ready and queued, but only the prerequisite can be claimed even though
+    // the dependent has a higher priority.
+    let first = service
+        .claim_next(&ClaimContext {
+            worker_id: worker,
+            allowed_project_ids: vec![project],
+            supported_kinds: vec![CommandKind::RunTask],
+            available_slots: 1,
+            now: dt("2026-12-16T13:00:25.000Z"),
+        })
+        .await
+        .expect("claim child")
+        .expect("first child claimable");
+    assert_eq!(first.command.task_id, implement_id);
+    let blocked = service
+        .claim_next(&ClaimContext {
+            worker_id: worker,
+            allowed_project_ids: vec![project],
+            supported_kinds: vec![CommandKind::RunTask],
+            available_slots: 1,
+            now: dt("2026-12-16T13:00:26.000Z"),
+        })
+        .await
+        .expect("claim dependent child");
+    assert!(
+        blocked.is_none(),
+        "dependent orchestrator child was claimed before its prerequisite finished"
+    );
+
+    // Finish the prerequisite, then the dependent becomes claimable.
+    let mut tx = app.pool.begin().await.expect("tx");
+    let running = lock_task_in_tx(&mut tx, implement_id)
+        .await
+        .expect("lock prerequisite")
+        .expect("prerequisite exists");
+    let review = transition_task_in_tx(
+        &mut tx,
+        &TaskTransitionInput {
+            task_id: implement_id,
+            expected_status: Some(TaskStatus::Running),
+            expected_revision: Some(running.revision),
+            to: TaskStatus::Review,
+            reason: Some("completed".to_owned()),
+            attempt_budget: None,
+            actor: QueueActor::Worker(worker),
+            now: dt("2026-12-16T13:00:30.000Z"),
+        },
+    )
+    .await
+    .expect("prerequisite to review");
+    transition_task_in_tx(
+        &mut tx,
+        &TaskTransitionInput {
+            task_id: implement_id,
+            expected_status: Some(TaskStatus::Review),
+            expected_revision: Some(review.revision),
+            to: TaskStatus::Done,
+            reason: Some("approved".to_owned()),
+            attempt_budget: None,
+            actor: QueueActor::System,
+            now: dt("2026-12-16T13:00:31.000Z"),
+        },
+    )
+    .await
+    .expect("prerequisite to done");
+    tx.commit().await.expect("commit done");
+    let second = service
+        .claim_next(&ClaimContext {
+            worker_id: worker,
+            allowed_project_ids: vec![project],
+            supported_kinds: vec![CommandKind::RunTask],
+            available_slots: 1,
+            now: dt("2026-12-16T13:00:32.000Z"),
+        })
+        .await
+        .expect("claim after prerequisite done")
+        .expect("dependent child claimable after prerequisite done");
+    assert_eq!(second.command.task_id, review_id);
+
+    let dependency_edge_event: Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE type = 'task.orchestrator_planned' AND task_id = $1",
+    )
+    .bind(goal.id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("orchestrator event");
+    assert_eq!(dependency_edge_event["dependency_edge_count"], 1);
+
+    drop(service);
+    drop(app);
+    db.cleanup().await.expect("cleanup");
 }
