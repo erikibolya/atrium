@@ -364,6 +364,49 @@ async fn verify_failure_with_msb_lock_marker_is_proposed_infrastructure() {
 }
 
 #[tokio::test]
+async fn verify_missing_executable_is_configuration_not_task_attributable() {
+    let env = TestEnv::new("verify-missing-exe");
+    let _repo = env.init_repo(PROJECT_ID);
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        FakeScript::success("agent finished")
+            .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n"),
+        FakeScript::success(approve_json()),
+    ]));
+    let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
+    let services = env.services();
+    let command = if cfg!(windows) {
+        "echo cargo: command not found & exit /b 1"
+    } else {
+        "echo 'sh: 1: cargo: not found'; exit 127"
+    };
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(command))),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("error");
+    assert_eq!(error.code, "verify_command_unavailable");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    assert!(!error.retryable);
+    let result = expect_run_result(&execution);
+    let failure = result.failure.as_ref().expect("failure");
+    assert_eq!(failure.reason, WireFailureReason::ConfigurationFailed);
+    assert_eq!(failure.classification, ProtocolFailureClass::Infrastructure);
+    assert!(result.verify.is_some());
+    assert!(result.reviewer.is_none());
+    assert_eq!(fake.recorded().sessions.len(), 1);
+    assert!(!has_signal(&events, "reviewer.started"));
+    assert!(has_signal(&events, "verify.finished"));
+}
+
+#[tokio::test]
 async fn missing_verify_command_is_configuration_failure_without_running_agent() {
     let env = TestEnv::new("missing-verify");
     let repo = env.init_repo(PROJECT_ID);

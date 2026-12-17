@@ -24,6 +24,7 @@ use atrium_core::{
     AttemptBudget, BlockReason, FailureClass, FailureReason, ReviewFeedbackAction,
     ReviewFeedbackInput, ReviewFeedbackLimits, ReviewFeedbackPolicy, ReviewFeedbackReason,
     ReviewResolution, ReviewVerdict, RunFailureClassifier, RunStatus, TaskStatus,
+    progressing_review_extension_max_attempts,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -146,9 +147,21 @@ pub fn evaluate_feedback_gate(input: &FeedbackGateEvaluationInput) -> FeedbackGa
             }
         }
         FailureClass::TaskAttributable | FailureClass::ReviewRejection => {
-            let budget_resolution = input
-                .budget
-                .apply_failure(input.failure_reason, classifier_text);
+            let mut effective_budget = input.budget;
+            if input.failure_reason == FailureReason::ReviewRejected
+                && let Some(extended) = progressing_review_extension_max_attempts(
+                    input.budget.agent_attempts,
+                    input.budget.max_attempts,
+                    input.review.same_signature_repeat,
+                    input.review.distinct_signatures,
+                    input.review.independent_blockers,
+                    &input.limits,
+                )
+            {
+                effective_budget.max_attempts = extended;
+            }
+            let budget_resolution =
+                effective_budget.apply_failure(input.failure_reason, classifier_text);
             let feedback_input = ReviewFeedbackInput {
                 signature: input.review.signature.clone(),
                 same_signature_repeat: input.review.same_signature_repeat,

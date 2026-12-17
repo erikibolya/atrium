@@ -49,16 +49,19 @@ pub use attempts::{
 pub use budget::{BudgetEvaluation, evaluate_budget};
 pub use failure::{
     FailureClass, FailureReason, MSB3026, MSB3027, RunFailureClassifier, classify_failure,
-    contains_msb_lock_marker, is_infrastructure, is_task_attributable_failure,
+    contains_missing_toolchain_marker, contains_msb_lock_marker, is_infrastructure,
+    is_task_attributable_failure,
 };
 pub use fair_share::{ProjectShare, allocate, choose_next, next_rotation};
 pub use goal::ParentGoalStatusRule;
 pub use ids::{ProjectId, RunId, TaskId};
 pub use model::{MergePolicy, RunStatus, TaskKind, TaskStatus};
 pub use review::{
-    ReviewEvidence, ReviewFeedbackAction, ReviewFeedbackHistory, ReviewFeedbackInput,
-    ReviewFeedbackLimits, ReviewFeedbackPolicy, ReviewFeedbackReason, ReviewFeedbackSignature,
-    ReviewFinding, ReviewFindingSeverity, ReviewResolution, ReviewVerdict,
+    REVIEW_PROGRESS_EXTENSION_CAP, REVIEW_PROGRESS_EXTENSION_STEP, ReviewEvidence,
+    ReviewFeedbackAction, ReviewFeedbackHistory, ReviewFeedbackInput, ReviewFeedbackLimits,
+    ReviewFeedbackPolicy, ReviewFeedbackReason, ReviewFeedbackSignature, ReviewFinding,
+    ReviewFindingSeverity, ReviewResolution, ReviewVerdict,
+    progressing_review_extension_max_attempts,
 };
 pub use roles::{
     CANONICAL_ROLE_KEYS, CANONICAL_ROLES, DEFAULT_ROSTER, DEFAULT_ROSTER_TEMPLATE_VERSION,

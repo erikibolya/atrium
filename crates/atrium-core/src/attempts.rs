@@ -19,7 +19,7 @@ use crate::failure::{FailureClass, FailureReason, classify_failure, is_infrastru
 use crate::model::TaskStatus;
 
 /// Default agent attempt budget used when a task has no explicit maximum.
-pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
 /// Default infrastructure attempt budget (matches `AgentAtrium`'s `MaxInfrastructureFailures`).
 pub const DEFAULT_MAX_INFRASTRUCTURE_ATTEMPTS: u32 = 5;
 

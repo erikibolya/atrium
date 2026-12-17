@@ -286,6 +286,25 @@ export function TaskDetail({
   const activeRun = runDetail?.run;
   const review = runDetail?.evidence.review;
   const reviewAwaiting = review?.awaiting_human ?? false;
+  const normalizedAttentionReason = (task.needs_attention_reason ?? "").trim().toLowerCase();
+  const blockedAgentBudget =
+    task.status === "blocked" &&
+    ["agent_budget", "max_attempts", "attempts_exhausted"].includes(normalizedAttentionReason);
+  const suggestedContinueAttempts = blockedAgentBudget ? 2 : 0;
+  const latestDecision = decisions[0];
+  const latestFeedbackText =
+    latestDecision &&
+    latestDecision.verdict !== "approve" &&
+    (latestDecision.feedback?.trim() || latestDecision.findings[0]?.message?.trim());
+  const latestReviewerFeedback = latestFeedbackText
+    ? latestFeedbackText.length > 500
+      ? `${latestFeedbackText.slice(0, 500)}…`
+      : latestFeedbackText
+    : undefined;
+  const continueAttempts = Number.parseInt(unblockExtra, 10);
+  const continueAttemptsCount = Number.isFinite(continueAttempts)
+    ? Math.min(25, Math.max(0, continueAttempts))
+    : suggestedContinueAttempts;
   const canStopRun =
     !readOnlyNotice &&
     permissions.canStopRun &&
@@ -579,12 +598,21 @@ export function TaskDetail({
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => setUnblockOpen(true)}
+                  onClick={() => {
+                    setUnblockExtra(String(suggestedContinueAttempts));
+                    setUnblockReason("");
+                    setUnblockResetStreak(false);
+                    setUnblockOpen(true);
+                  }}
                   disabled={working}
                   className="motion-reduce:transition-none"
                 >
                   <Unlock className="size-3.5" aria-hidden="true" />
-                  {t("task.action.unblock")}
+                  {blockedAgentBudget
+                    ? t("task.action.continueWithAttempts", {
+                        count: suggestedContinueAttempts,
+                      })
+                    : t("task.action.unblock")}
                 </Button>
               ) : null}
               {canSplit ? (
@@ -904,6 +932,21 @@ export function TaskDetail({
             <DialogTitle>{t("task.action.unblockTitle")}</DialogTitle>
             <DialogDescription>{t("task.action.unblockDesc")}</DialogDescription>
           </DialogHeader>
+          {blockedAgentBudget ? (
+            <div
+              data-unblock-agent-budget="true"
+              className="rounded-sm border border-warning-border bg-warning-bg px-2 py-1.5 text-xs text-warning"
+            >
+              <p>{t("task.action.continueWithAttemptsHint")}</p>
+              {latestReviewerFeedback ? (
+                <p className="mt-1 whitespace-pre-wrap break-words" data-unblock-reviewer-feedback="true">
+                  {t("task.action.lastReviewerFeedback", {
+                    feedback: latestReviewerFeedback,
+                  })}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
           <div className="grid gap-2">
             <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-unblock-reason">
               {t("task.action.unblockReason")}
@@ -939,7 +982,13 @@ export function TaskDetail({
               {t("common.cancel")}
             </Button>
             <Button variant="primary" onClick={handleUnblock} disabled={working}>
-              {pendingAction === "unblock" ? t("task.action.working") : t("task.action.unblock")}
+              {pendingAction === "unblock"
+                ? t("task.action.working")
+                : blockedAgentBudget
+                  ? t("task.action.continueWithAttempts", {
+                      count: continueAttemptsCount,
+                    })
+                  : t("task.action.unblock")}
             </Button>
           </DialogFooter>
         </DialogContent>

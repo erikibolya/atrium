@@ -376,6 +376,56 @@ impl Default for ReviewFeedbackLimits {
     }
 }
 
+/// Extra agent attempts automatically granted for a progressing review rejection.
+pub const REVIEW_PROGRESS_EXTENSION_STEP: u32 = 2;
+/// Hard cap for automatic review-progress attempt extensions.
+pub const REVIEW_PROGRESS_EXTENSION_CAP: u32 = 10;
+
+/// Returns the extended `max_attempts` when a new, progressing reviewer rejection has exhausted
+/// the agent budget and remains within the same-signature, blocker and distinct-signature limits.
+///
+/// Returns `None` when the budget is not exhausted, the task is already at the cap, the rejection
+/// repeats a signature, has too many independent blockers or exceeds the distinct-signature limit.
+#[must_use]
+pub fn progressing_review_extension_max_attempts(
+    attempts_used: u32,
+    max_attempts: u32,
+    same_signature_repeat: u32,
+    distinct_signatures: u32,
+    independent_blockers: u32,
+    limits: &ReviewFeedbackLimits,
+) -> Option<u32> {
+    if max_attempts == 0
+        || attempts_used < max_attempts
+        || max_attempts >= REVIEW_PROGRESS_EXTENSION_CAP
+    {
+        return None;
+    }
+    if same_signature_repeat != 1 {
+        return None;
+    }
+    if limits.same_signature_limit >= 0
+        && i64::from(same_signature_repeat) > i64::from(limits.same_signature_limit)
+    {
+        return None;
+    }
+    if limits.multiple_blocker_limit > 0
+        && i64::from(independent_blockers) >= i64::from(limits.multiple_blocker_limit)
+    {
+        return None;
+    }
+    if limits.max_distinct_attempts > 0
+        && i64::from(distinct_signatures) > i64::from(limits.max_distinct_attempts)
+    {
+        return None;
+    }
+    Some(
+        max_attempts
+            .saturating_add(REVIEW_PROGRESS_EXTENSION_STEP)
+            .min(REVIEW_PROGRESS_EXTENSION_CAP),
+    )
+}
+
 /// What the deterministic review-feedback policy does with a rejection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

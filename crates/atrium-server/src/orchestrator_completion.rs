@@ -335,7 +335,7 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                                  updated_at = $3 WHERE id = $1 RETURNING max_attempts",
                             )
                             .bind(child.id)
-                            .bind(i32::try_from(draft.max_attempts).unwrap_or(3))
+                            .bind(i32::try_from(draft.max_attempts).unwrap_or(5))
                             .bind(now)
                             .fetch_one(tx.as_mut())
                             .await?;

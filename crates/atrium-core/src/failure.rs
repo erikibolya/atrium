@@ -217,6 +217,34 @@ pub fn contains_msb_lock_marker(output: &str) -> bool {
     contains_ignore_ascii_case(output, MSB3026) || contains_ignore_ascii_case(output, MSB3027)
 }
 
+/// True when verify output/diagnostics indicates a missing executable or toolchain (for example
+/// shell exit 127 / "command not found"). This is an environment/configuration failure, never a
+/// task-attributable verify failure.
+#[must_use]
+pub fn contains_missing_toolchain_marker(output: &str) -> bool {
+    const PHRASES: [&str; 5] = [
+        "command not found",
+        "executable file not found",
+        "is not recognized as an internal or external command",
+        "cannot execute binary file",
+        "no such file or directory (os error 2)",
+    ];
+    let lower = output.to_ascii_lowercase();
+    let shell_not_found = lower.lines().any(|line| {
+        (line.contains("sh:") || line.contains("bash:") || line.contains("zsh:"))
+            && line.contains("not found")
+    });
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
+        || shell_not_found
+        || lower.contains("\"exit_code\":127")
+        || lower.contains("\"exit_code\": 127")
+        || lower.contains("exit code some(127)")
+        || lower.contains("exit code 127")
+        || lower.contains("exit code: 127")
+        || lower.contains("exit status 127")
+        || lower.contains("exit status: 127")
+}
+
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     let needle = needle.as_bytes();
     if needle.is_empty() || haystack.len() < needle.len() {
@@ -231,12 +259,16 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 
 /// Classifies a failure reason together with optional feedback.
 ///
-/// A `VerifyFailed` reason whose feedback contains an `MSB3026`/`MSB3027` marker (case-insensitive)
-/// is infrastructure: a stale test host held a worktree DLL, so the task never got a real verify
-/// attempt. Every other reason keeps its base [`FailureReason::class`].
+/// A `VerifyFailed` reason whose feedback contains an `MSB3026`/`MSB3027` lock marker or a
+/// missing-executable/toolchain marker (case-insensitive) is infrastructure: the task never got a
+/// fair verify attempt. Every other reason keeps its base [`FailureReason::class`].
 #[must_use]
 pub fn classify_failure(reason: FailureReason, feedback: Option<&str>) -> FailureClass {
-    if reason == FailureReason::VerifyFailed && feedback.is_some_and(contains_msb_lock_marker) {
+    if reason == FailureReason::VerifyFailed
+        && feedback.is_some_and(|text| {
+            contains_msb_lock_marker(text) || contains_missing_toolchain_marker(text)
+        })
+    {
         FailureClass::Infrastructure
     } else {
         reason.class()
@@ -288,5 +320,11 @@ impl RunFailureClassifier {
     #[must_use]
     pub fn contains_lock_marker(output: &str) -> bool {
         contains_msb_lock_marker(output)
+    }
+
+    /// True when feedback indicates a missing executable/toolchain (exit 127 / command not found).
+    #[must_use]
+    pub fn contains_missing_toolchain_marker(output: &str) -> bool {
+        contains_missing_toolchain_marker(output)
     }
 }

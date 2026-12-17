@@ -604,8 +604,26 @@ fn feedback_gate_pure_matrix_covers_progress_block_infra_and_config_policy() {
         max_attempts: 3,
         ..budget
     };
-    let agent_budget = evaluate_feedback_gate(&FeedbackGateEvaluationInput {
+    let auto_extended = evaluate_feedback_gate(&FeedbackGateEvaluationInput {
         budget: exhausted_budget,
+        ..input.clone()
+    });
+    assert_eq!(auto_extended.action, ReviewFeedbackAction::Retry);
+    assert_eq!(
+        auto_extended.reason,
+        Some(ReviewFeedbackReason::NewFeedback)
+    );
+    assert_eq!(auto_extended.next_status, TaskStatus::Ready);
+    assert_eq!(auto_extended.budget.agent_attempts, 3);
+    assert_eq!(auto_extended.budget.max_attempts, 5);
+
+    let capped_budget = AttemptBudget {
+        agent_attempts: 10,
+        max_attempts: 10,
+        ..budget
+    };
+    let agent_budget = evaluate_feedback_gate(&FeedbackGateEvaluationInput {
+        budget: capped_budget,
         ..input.clone()
     });
     assert_eq!(agent_budget.action, ReviewFeedbackAction::Block);
@@ -615,6 +633,21 @@ fn feedback_gate_pure_matrix_covers_progress_block_infra_and_config_policy() {
         agent_budget.needs_attention_reason.as_deref(),
         Some("agent_budget")
     );
+
+    let repeated_exhausted = evaluate_feedback_gate(&FeedbackGateEvaluationInput {
+        budget: exhausted_budget,
+        review: ReviewFeedbackInput {
+            same_signature_repeat: 2,
+            ..input.review.clone()
+        },
+        ..input.clone()
+    });
+    assert_eq!(repeated_exhausted.action, ReviewFeedbackAction::Split);
+    assert_eq!(
+        repeated_exhausted.reason,
+        Some(ReviewFeedbackReason::SameSignature)
+    );
+    assert_eq!(repeated_exhausted.budget.max_attempts, 3);
 
     let budget_exhausted = evaluate_feedback_gate(&FeedbackGateEvaluationInput {
         review: ReviewFeedbackInput {
@@ -641,6 +674,18 @@ fn feedback_gate_pure_matrix_covers_progress_block_infra_and_config_policy() {
     );
     assert_eq!(task_retry.action, ReviewFeedbackAction::Retry);
     assert_eq!(task_retry.next_status, TaskStatus::Ready);
+    let task_budget_blocked = evaluate_feedback_gate(&FeedbackGateEvaluationInput {
+        failure_reason: FailureReason::VerifyFailed,
+        feedback: Some("assertion failed".to_owned()),
+        budget: exhausted_budget,
+        ..input.clone()
+    });
+    assert_eq!(task_budget_blocked.action, ReviewFeedbackAction::Block);
+    assert_eq!(
+        task_budget_blocked.reason,
+        Some(ReviewFeedbackReason::AgentBudget)
+    );
+    assert_eq!(task_budget_blocked.budget.max_attempts, 3);
     let task_same = evaluate_feedback_gate(&FeedbackGateEvaluationInput {
         failure_reason: FailureReason::VerifyFailed,
         feedback: Some("assertion failed".to_owned()),
@@ -1061,6 +1106,126 @@ async fn progressing_rejection_returns_ready_and_carries_feedback_into_next_prom
     assert_eq!(queued_command_count(&pool, task_id).await, 1);
     assert_no_secret_anywhere(&pool, review_secret).await;
     assert_no_secret_anywhere(&pool, finding_secret).await;
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn progressing_review_rejection_auto_extends_attempt_budget_but_repeat_still_blocks() {
+    let Some(db) = migrated_test_db_or_skip("p302_auto_extend_progressing_rejection").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let pool = app.pool.clone();
+    let owner = seed_account(&pool, "p302-extend-owner@example.test", "owner").await;
+    let project = seed_project(&pool, "p302-extend", owner).await;
+    configure_project(&pool, project, "verify.sh").await;
+    let worker = seed_worker(&pool, "p302-extend-worker").await;
+    let service = QueueService::new(pool.clone());
+    let hook = atrium_server::runs::RunsCompletionHook::new();
+    let (task_id, _) = create_queued_task(
+        &service,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Auto extend on progressing rejection",
+        at(0),
+    )
+    .await;
+    set_task_limits(&pool, task_id, 1, 5).await;
+    let branch = format!("atrium/task-{task_id}");
+    let findings = vec![WireFinding {
+        file: "src/lib.rs".to_owned(),
+        line: Some(12),
+        severity: WireSeverity::Major,
+        message: "missing error handling".to_owned(),
+    }];
+
+    let first = claim_next(&service, worker, project, at(1)).await;
+    complete_run_task(
+        &service,
+        &hook,
+        &first,
+        CommandCompletionStatus::Succeeded,
+        Some(reviewer_reject_result(
+            &branch,
+            "verify.sh",
+            findings.clone(),
+            "Please add error handling",
+        )),
+        None,
+        at(2),
+    )
+    .await
+    .expect("first rejection");
+    let extended = service
+        .get_task(task_id)
+        .await
+        .expect("task")
+        .expect("exists");
+    assert_eq!(extended.status, TaskStatus::Ready);
+    assert_eq!(extended.attempts_used, 1);
+    assert_eq!(extended.max_attempts, 3, "granted +2 attempts");
+    assert_eq!(extended.same_signature_streak, 1);
+    assert_eq!(extended.needs_attention_reason, None);
+    assert_eq!(extended.branch_name.as_deref(), Some(branch.as_str()));
+    assert_eq!(queued_command_count(&pool, task_id).await, 1);
+    let event_text: String = sqlx::query_scalar(
+        "SELECT payload::text FROM events WHERE task_id = $1 AND type = 'run.event' \
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .fetch_one(&pool)
+    .await
+    .expect("policy event");
+    let event: serde_json::Value = serde_json::from_str(&event_text).expect("event json");
+    assert_eq!(event["action"], "retry");
+    assert_eq!(event["reason"], "new_feedback");
+    assert_eq!(event["auto_extended_attempts"], 2);
+    assert_eq!(event["max_attempts_after"], 3);
+    let audit_text: String = sqlx::query_scalar(
+        "SELECT metadata::text FROM audit_events WHERE action = 'review.policy_decided' \
+         AND metadata->>'task_id' = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(task_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("policy audit");
+    let audit: serde_json::Value = serde_json::from_str(&audit_text).expect("audit json");
+    assert_eq!(audit["auto_extended_attempts"], 2);
+    assert_eq!(audit["max_attempts_after"], 3);
+
+    // Repeating the same signature does not extend again and blocks as stalled.
+    let second = claim_next(&service, worker, project, at(3)).await;
+    complete_run_task(
+        &service,
+        &hook,
+        &second,
+        CommandCompletionStatus::Succeeded,
+        Some(reviewer_reject_result(
+            &branch,
+            "verify.sh",
+            findings,
+            "Please add error handling",
+        )),
+        None,
+        at(4),
+    )
+    .await
+    .expect("second rejection");
+    let blocked = service
+        .get_task(task_id)
+        .await
+        .expect("task")
+        .expect("exists");
+    assert_eq!(blocked.status, TaskStatus::Blocked);
+    assert_eq!(blocked.attempts_used, 2);
+    assert_eq!(blocked.max_attempts, 3);
+    assert_eq!(blocked.same_signature_streak, 2);
+    assert_eq!(
+        blocked.needs_attention_reason.as_deref(),
+        Some("same_signature")
+    );
+    assert_eq!(queued_command_count(&pool, task_id).await, 0);
     db.cleanup().await.expect("cleanup");
 }
 

@@ -254,6 +254,63 @@ describe("Hub task detail, evidence and human review", () => {
     );
   });
 
+  it("prefills a continue-with-attempts action for agent-budget blocks", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({
+          status: "blocked",
+          revision: 9,
+          attempts_used: 3,
+          max_attempts: 3,
+          needs_attention_reason: "agent_budget",
+        }),
+        feedback: makeFeedback({
+          task_status: "blocked",
+          task_revision: 9,
+          attempts_used: 3,
+          max_attempts: 3,
+          decisions: {
+            items: [
+              {
+                id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e82",
+                run_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e91",
+                task_id: TASK_ID,
+                source: "reviewer_agent",
+                verdict: "reject",
+                feedback: "Fix cancelled jobs being counted as failed and add a test.",
+                feedback_signature: "sig-review",
+                findings: [],
+                policy_snapshot: {},
+                created_at: "2026-12-15T11:40:00.000Z",
+              },
+            ],
+            has_more: false,
+          },
+        }),
+        runs: [],
+      },
+    });
+    await openTask(api, user);
+    const button = screen.getByRole("button", { name: "Continue with +2 attempts" });
+    await user.click(button);
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.querySelector("[data-unblock-agent-budget]")).not.toBeNull();
+    expect(within(dialog).getByText(/attempt budget is exhausted/i)).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/Fix cancelled jobs being counted as failed and add a test\./),
+    ).toBeInTheDocument();
+    const extra = within(dialog).getByLabelText("Grant extra attempts") as HTMLInputElement;
+    expect(extra.value).toBe("2");
+    await user.click(within(dialog).getByRole("button", { name: "Continue with +2 attempts" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    const unblockCall = api.calls.find((call) => call.method === "unblockTask");
+    expect(unblockCall?.args[1]).toMatchObject({
+      grant_extra_attempts: 2,
+      expected_revision: 9,
+    });
+  });
+
   it("hides or disables role-restricted and human-only controls", async () => {
     const user = userEvent.setup();
     // Viewer cannot mutate tasks or review.

@@ -550,6 +550,54 @@ fn policy_enforces_invariants_across_input_matrix() {
 }
 
 #[test]
+fn progressing_review_extension_is_bounded_and_skips_stalled_or_exhausted_limits() {
+    let limits = ReviewFeedbackLimits::DEFAULT;
+    assert_eq!(
+        atrium_core::progressing_review_extension_max_attempts(3, 3, 1, 1, 0, &limits),
+        Some(5)
+    );
+    assert_eq!(
+        atrium_core::progressing_review_extension_max_attempts(4, 4, 1, 2, 0, &limits),
+        Some(6)
+    );
+    // Cap at 10, including partial final step.
+    assert_eq!(
+        atrium_core::progressing_review_extension_max_attempts(9, 9, 1, 1, 0, &limits),
+        Some(10)
+    );
+    assert_eq!(
+        atrium_core::progressing_review_extension_max_attempts(10, 10, 1, 1, 0, &limits),
+        None
+    );
+    // Only exhausted budgets extend.
+    assert_eq!(
+        atrium_core::progressing_review_extension_max_attempts(2, 3, 1, 1, 0, &limits),
+        None
+    );
+    // Repeated signature, independent blockers and distinct-signature churn stay blocked/split.
+    assert_eq!(
+        atrium_core::progressing_review_extension_max_attempts(3, 3, 2, 1, 0, &limits),
+        None
+    );
+    assert_eq!(
+        atrium_core::progressing_review_extension_max_attempts(3, 3, 1, 1, 2, &limits),
+        None
+    );
+    assert_eq!(
+        atrium_core::progressing_review_extension_max_attempts(3, 3, 1, 5, 0, &limits),
+        None
+    );
+    let zero_repeat_limit = ReviewFeedbackLimits {
+        same_signature_limit: 0,
+        ..limits
+    };
+    assert_eq!(
+        atrium_core::progressing_review_extension_max_attempts(3, 3, 1, 1, 0, &zero_repeat_limit),
+        None
+    );
+}
+
+#[test]
 fn review_types_round_trip_through_serde() {
     let evidence = sample_evidence();
     let json = serde_json::to_string(&evidence).expect("serialize evidence");

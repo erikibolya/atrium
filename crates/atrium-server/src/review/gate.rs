@@ -13,6 +13,7 @@ use atrium_core::{
     FailureReason, ReviewFeedbackHistory, ReviewFeedbackInput, ReviewFeedbackLimits,
     ReviewFeedbackPolicy, ReviewFeedbackSignature, ReviewFinding, ReviewFindingSeverity,
     ReviewResolution, ReviewVerdict, RunStatus, TaskStatus,
+    progressing_review_extension_max_attempts,
 };
 use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
@@ -24,12 +25,14 @@ use crate::queue::model::{
     ReviewDecisionSource, ReviewDecisionVerdict, RunRecord, RunTransitionInput, TaskRecord,
     TaskReviewStateInput, TaskTransitionInput,
 };
+use crate::queue::rows::{TASK_COLUMNS, map_task_row};
 use crate::queue::tx::{
     append_event_in_tx, enqueue_run_task_in_tx, insert_review_decision_in_tx, lock_run_in_tx,
     lock_task_in_tx, record_audit_in_tx, transition_run_in_tx, transition_task_in_tx,
     update_task_review_state_in_tx,
 };
 use crate::queue::{NewEvent, QueueError};
+use crate::runs::evidence::bound_identifier;
 
 /// Structured evidence fields that feed the canonical feedback signature.
 #[derive(Debug, Clone)]
@@ -213,6 +216,21 @@ pub(crate) async fn apply_rejection_gate_in_tx(
     let distinct_signatures = history.distinct_signature_count(signature.as_deref());
     let independent_blockers = count_independent_blockers(&context.findings);
 
+    let auto_extension_max_attempts = if context.failure_reason == FailureReason::ReviewRejected {
+        progressing_review_extension_max_attempts(
+            task.attempts_used,
+            task.max_attempts,
+            same_signature_repeat,
+            distinct_signatures,
+            independent_blockers,
+            &context.limits,
+        )
+    } else {
+        None
+    };
+    let auto_extended_attempts = auto_extension_max_attempts
+        .map_or(0, |extended| extended.saturating_sub(task.max_attempts));
+
     let mut policy_snapshot = context.policy_snapshot;
     if !policy_snapshot.is_object() {
         policy_snapshot = json!({});
@@ -246,6 +264,13 @@ pub(crate) async fn apply_rejection_gate_in_tx(
             "independent_blockers".to_owned(),
             Value::from(independent_blockers),
         );
+        object.insert(
+            "auto_extended_attempts".to_owned(),
+            Value::from(auto_extended_attempts),
+        );
+        if let Some(extended) = auto_extension_max_attempts {
+            object.insert("max_attempts_after".to_owned(), Value::from(extended));
+        }
         if let Some(signature) = &signature {
             object.insert(
                 "feedback_signature".to_owned(),
@@ -280,7 +305,19 @@ pub(crate) async fn apply_rejection_gate_in_tx(
         .failure_feedback
         .as_deref()
         .or(context.feedback.as_deref());
-    let budget_resolution = task
+    let mut current = task.clone();
+    if let Some(extended) = auto_extension_max_attempts {
+        current = update_task_auto_extension_in_tx(
+            tx,
+            &current,
+            extended,
+            auto_extended_attempts,
+            context.actor,
+            context.now,
+        )
+        .await?;
+    }
+    let budget_resolution = current
         .attempt_budget()
         .apply_failure(context.failure_reason, classifier_feedback);
     let feedback_input = ReviewFeedbackInput {
@@ -294,15 +331,23 @@ pub(crate) async fn apply_rejection_gate_in_tx(
     };
     let resolution = ReviewFeedbackPolicy::evaluate(&feedback_input, &context.limits);
 
+    let preserved_branch = run
+        .branch_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+        .map(|branch| bound_identifier(branch, 256))
+        .filter(|branch| !branch.is_empty())
+        .map(Some);
     let review_state = update_task_review_state_in_tx(
         tx,
         &TaskReviewStateInput {
-            task_id: task.id,
-            expected_revision: Some(task.revision),
+            task_id: current.id,
+            expected_revision: Some(current.revision),
             last_feedback_signature: Some(signature.clone()),
             same_signature_streak: Some(resolution.same_signature_repeat),
             needs_attention_reason: None,
-            branch_name: None,
+            branch_name: preserved_branch,
             retry_guidance: None,
             actor: context.actor,
             now: context.now,
@@ -383,6 +428,8 @@ pub(crate) async fn apply_rejection_gate_in_tx(
             "same_signature_repeat": resolution.same_signature_repeat,
             "distinct_signatures": resolution.distinct_signatures,
             "independent_blockers": resolution.independent_blockers,
+            "auto_extended_attempts": auto_extended_attempts,
+            "max_attempts_after": updated_task.max_attempts,
             "next_command_id": next_command_id,
         }),
         context.now,
@@ -408,6 +455,8 @@ pub(crate) async fn apply_rejection_gate_in_tx(
             "same_signature_repeat": resolution.same_signature_repeat,
             "distinct_signatures": resolution.distinct_signatures,
             "independent_blockers": resolution.independent_blockers,
+            "auto_extended_attempts": auto_extended_attempts,
+            "max_attempts_after": updated_task.max_attempts,
             "next_command_id": next_command_id,
         }),
     )
@@ -421,4 +470,49 @@ pub(crate) async fn apply_rejection_gate_in_tx(
         signature,
         next_command_id,
     })
+}
+
+async fn update_task_auto_extension_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    task: &TaskRecord,
+    max_attempts: u32,
+    granted: u32,
+    actor: QueueActor,
+    now: OffsetDateTime,
+) -> Result<TaskRecord, QueueError> {
+    let max_attempts_i32 =
+        i32::try_from(max_attempts).map_err(|_| QueueError::Internal("max attempts overflow"))?;
+    let sql = format!(
+        "UPDATE tasks SET max_attempts = $1, revision = revision + 1, \
+         updated_by = COALESCE($2, updated_by), updated_at = $3 \
+         WHERE id = $4 AND revision = $5 RETURNING {TASK_COLUMNS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(max_attempts_i32)
+        .bind(actor.account_id())
+        .bind(now)
+        .bind(task.id)
+        .bind(i64::try_from(task.revision).map_err(|_| QueueError::Internal("revision overflow"))?)
+        .fetch_optional(tx.as_mut())
+        .await?
+        .ok_or(QueueError::RevisionConflict {
+            current: task.revision,
+        })?;
+    let updated = map_task_row(&row)?;
+    let event = NewEvent::new(
+        "task.updated",
+        Some(task.project_id),
+        actor,
+        json!({
+            "changed_fields": ["max_attempts"],
+            "max_attempts": updated.max_attempts,
+            "auto_extended_attempts": granted,
+            "reason": "review_progress_extension",
+        }),
+        now,
+    )
+    .with_links(Some(task.id), None, None)
+    .with_resource("task", task.id.to_string(), Some(updated.revision));
+    append_event_in_tx(tx, &event).await?;
+    Ok(updated)
 }

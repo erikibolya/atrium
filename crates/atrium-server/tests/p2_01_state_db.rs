@@ -84,7 +84,8 @@ async fn task_helpers_validate_guard_events_and_prevent_parent_cycles() {
     assert_eq!(parent.status, TaskStatus::Backlog);
     assert_eq!(parent.priority, 5);
     assert_eq!(parent.attempts_used, 0);
-    assert_eq!(parent.max_attempts, 3);
+    assert_eq!(parent.max_attempts, atrium_core::DEFAULT_MAX_ATTEMPTS);
+    assert_eq!(parent.max_attempts, 5);
     assert_eq!(parent.infra_attempts, 0);
     assert_eq!(parent.revision, 1);
     assert_eq!(parent.created_by, Some(account));

@@ -195,6 +195,50 @@ fn verify_failed_with_lock_feedback_is_reclassified_as_infrastructure() {
 }
 
 #[test]
+fn verify_failed_with_missing_toolchain_marker_is_reclassified_as_infrastructure() {
+    for feedback in [
+        "Verify command failed with exit code Some(127).",
+        "{\"exit_code\":127,\"stage\":\"verify\"}",
+        "bash: line 1: cargo: command not found",
+        "sh: 1: dotnet: not found",
+        "'dotnet' is not recognized as an internal or external command, operable program or batch file.",
+        "exit status 127",
+    ] {
+        assert_eq!(
+            classify_failure(FailureReason::VerifyFailed, Some(feedback)),
+            FailureClass::Infrastructure,
+            "{feedback}"
+        );
+        assert!(is_infrastructure(
+            FailureReason::VerifyFailed,
+            Some(feedback)
+        ));
+        assert!(!is_task_attributable_failure(
+            FailureReason::VerifyFailed,
+            Some(feedback)
+        ));
+    }
+    assert!(!atrium_core::contains_missing_toolchain_marker(
+        "assertion failed: expected 200, got 404"
+    ));
+    assert_eq!(
+        classify_failure(
+            FailureReason::VerifyFailed,
+            Some("assertion failed: expected 200, got 404")
+        ),
+        FailureClass::TaskAttributable
+    );
+    // Only legacy VerifyFailed rows are reclassified by feedback text.
+    assert_eq!(
+        classify_failure(
+            FailureReason::ConfigurationFailed,
+            Some("exit code Some(127)")
+        ),
+        FailureClass::Configuration
+    );
+}
+
+#[test]
 fn attempt_budget_defaults_and_exhaustion() {
     let budget = AttemptBudget::default();
     assert_eq!(budget.agent_attempts, 0);

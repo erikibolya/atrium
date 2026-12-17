@@ -225,6 +225,10 @@ const en = {
   "task.action.queue": "Queue task",
   "task.action.cancel": "Cancel task",
   "task.action.unblock": "Unblock task",
+  "task.action.continueWithAttempts": "Continue with +{count} attempts",
+  "task.action.continueWithAttemptsHint":
+    "The agent attempt budget is exhausted. Continuing grants extra attempts so the builder can address the latest reviewer feedback.",
+  "task.action.lastReviewerFeedback": "Latest reviewer feedback: {feedback}",
   "task.action.split": "Split task",
   "task.action.working": "Working…",
   "task.action.error": "Action failed.",
@@ -1296,6 +1300,10 @@ const cs: Record<HubMessageKey, string> = {
   "task.action.queue": "Zařadit úkol",
   "task.action.cancel": "Zrušit úkol",
   "task.action.unblock": "Odblokovat úkol",
+  "task.action.continueWithAttempts": "Pokračovat s +{count} pokusy",
+  "task.action.continueWithAttemptsHint":
+    "Agent vyčerpal pokusy. Pokračování přidá další pokusy, aby mohl builder opravit poslední připomínky reviewera.",
+  "task.action.lastReviewerFeedback": "Poslední připomínka reviewera: {feedback}",
   "task.action.split": "Rozdělit úkol",
   "task.action.working": "Pracuji…",
   "task.action.error": "Akce selhala.",

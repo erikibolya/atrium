@@ -23,13 +23,13 @@ You are the Orchestrator (Aria). Decompose this goal into small, independently e
 This is a read-only planning session. Do not edit, create or delete files; do not run builds or verify commands; do not commit, merge, push or change git state. The worker verifies that the worktree and repository remain unchanged.
 Read the task description, acceptance criteria and any attachment paths listed above. Use only role keys listed in the Available roles evidence. Never assign the orchestrator or reviewer role.
 Return exactly one JSON object and nothing else (no markdown fences, no commentary):
-{"schema_version":1,"disposition":"work","summary":"One short sentence about the split.","evidence":"","tasks":[{"role":"programmer","title":"Actionable title","description":"What to do and which files or areas matter.","acceptance_criteria":"How the reviewer proves it is done.","priority":2,"max_attempts":3}]}
+{"schema_version":1,"disposition":"work","summary":"One short sentence about the split.","evidence":"","tasks":[{"role":"programmer","title":"Actionable title","description":"What to do and which files or areas matter.","acceptance_criteria":"How the reviewer proves it is done.","priority":2,"max_attempts":5}]}
 Rules:
 - disposition is one of: work, already_done, duplicate, blocked.
 - A non-work disposition must return tasks [] and a non-empty evidence string naming files, tests or existing work that proves the decision.
-- A work plan creates 1 to 5 tasks. Prefer one specialist when one role can own the whole request; split only when the work is genuinely separable.
+- A work plan creates 1 to 5 tasks. Prefer one specialist when one role can own the whole request; split only when the work is genuinely separable. Keep tasks small enough for one review cycle; set max_attempts 5-6 for substantial implementation tasks.
 - role must be an active project role key from the Available roles evidence and never orchestrator or reviewer.
-- title is 1..=200 chars; description and acceptance_criteria are required and non-empty; priority is an integer 0..=10 (higher runs sooner); max_attempts is 1..=10 (default 3).
+- title is 1..=200 chars; description and acceptance_criteria are required and non-empty; priority is an integer 0..=10 (higher runs sooner); max_attempts is 1..=10 (default 5).
 - Keep the JSON compact (under 24 KiB). Do not include credentials, tokens or absolute host paths.
 - Do not assign a reviewer task: the deterministic reviewer runs automatically for every task."#;
 
@@ -81,7 +81,7 @@ pub struct OrchestratorTaskDraft {
 }
 
 const fn default_max_attempts() -> u32 {
-    3
+    5
 }
 
 impl Validate for OrchestratorTaskDraft {

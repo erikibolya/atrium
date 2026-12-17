@@ -742,21 +742,38 @@ pub(super) async fn execute(
                 .await;
             }
             if !result.success() {
-                let mut failure = ExecFailure::new(
-                    FailureReason::VerifyFailed,
-                    "verify_failed",
-                    false,
-                    "Project verify command failed.",
-                    &redactor,
-                )
-                .with_feedback(Some(&output))
-                .with_diagnostic("stage", json!("verify"), &redactor)
-                .with_diagnostic("exit_code", json!(result.exit.code), &redactor)
-                .with_diagnostic(
-                    "output_summary",
-                    json!(redactor.text(&output, 1000)),
-                    &redactor,
-                );
+                let missing_toolchain = result.exit.code == Some(127)
+                    || atrium_core::contains_missing_toolchain_marker(&output);
+                let (reason, code, message) = if missing_toolchain {
+                    (
+                        FailureReason::ConfigurationFailed,
+                        "verify_command_unavailable",
+                        format!(
+                            "Project verify command could not find a required executable or toolchain (exit code {}).",
+                            result
+                                .exit
+                                .code
+                                .map_or_else(|| "unknown".to_owned(), |code| code.to_string())
+                        ),
+                    )
+                } else {
+                    (
+                        FailureReason::VerifyFailed,
+                        "verify_failed",
+                        "Project verify command failed.".to_owned(),
+                    )
+                };
+                let mut failure = ExecFailure::new(reason, code, false, message, &redactor)
+                    .with_diagnostic("stage", json!("verify"), &redactor)
+                    .with_diagnostic("exit_code", json!(result.exit.code), &redactor)
+                    .with_diagnostic(
+                        "output_summary",
+                        json!(redactor.text(&output, 1000)),
+                        &redactor,
+                    );
+                if !missing_toolchain {
+                    failure = failure.with_feedback(Some(&output));
+                }
                 acc.dirty_tree = context
                     .services
                     .worktree()

@@ -4270,7 +4270,7 @@
             "type": "string"
           },
           "max_attempts": {
-            "default": 3,
+            "default": 5,
             "description": "Maximum normal agent attempts for the child task.",
             "format": "uint32",
             "minimum": 0,
