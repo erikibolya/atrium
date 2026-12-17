@@ -34,6 +34,7 @@ import type { HubMessageKey, TranslateParams } from "./catalog";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
 import type { HubPermissions } from "./permissions";
+import { PermanentDeleteDialog } from "./PermanentDeleteDialog";
 import { TaskComments } from "./TaskComments";
 import {
   HubApiError,
@@ -177,6 +178,8 @@ export function TaskDetail({
   const [retryError, setRetryError] = React.useState<unknown>(null);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deleteError, setDeleteError] = React.useState<unknown>(null);
+  const [permanentDeleteOpen, setPermanentDeleteOpen] = React.useState(false);
+  const [permanentDeleteError, setPermanentDeleteError] = React.useState<unknown>(null);
 
   React.useEffect(() => {
     setSelectedRunId(undefined);
@@ -522,6 +525,33 @@ export function TaskDetail({
     });
   };
 
+  const handlePermanentDeleteTask = (confirmation: string) => {
+    if (pendingAction) return;
+    setPendingAction("permanent-delete");
+    setPermanentDeleteError(null);
+    setActionError(null);
+    api
+      .permanentlyDeleteTask(task.id, {
+        confirmation,
+        expected_revision: task.revision,
+      })
+      .then(() => {
+        setPermanentDeleteOpen(false);
+        queryClient.removeQueries({ queryKey: queryKeys.task(taskId) });
+        queryClient.removeQueries({ queryKey: queryKeys.taskFeedback(taskId) });
+        queryClient.removeQueries({ queryKey: queryKeys.taskComments(taskId) });
+        queryClient.removeQueries({ queryKey: queryKeys.taskRuns(taskId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
+        if (onDeleted) onDeleted();
+        else onBack();
+      })
+      .catch((caught: unknown) => {
+        setPermanentDeleteError(caught);
+      })
+      .finally(() => setPendingAction(null));
+  };
+
   return (
     <section
       data-hub-view="task"
@@ -694,6 +724,22 @@ export function TaskDetail({
                 >
                   <Trash2 className="size-3.5" aria-hidden="true" />
                   {t("task.delete")}
+                </Button>
+              ) : null}
+              {canDelete ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setPermanentDeleteError(null);
+                    setPermanentDeleteOpen(true);
+                  }}
+                  disabled={working}
+                  className="text-danger motion-reduce:transition-none"
+                  data-testid="task-permanent-delete"
+                >
+                  <Trash2 className="size-3.5" aria-hidden="true" />
+                  {t("task.permanentDelete")}
                 </Button>
               ) : null}
               {onOpenModule ? (
@@ -1359,6 +1405,41 @@ export function TaskDetail({
         tone="destructive"
         loading={pendingAction === "delete"}
         onConfirm={handleDeleteTask}
+      />
+
+      <PermanentDeleteDialog
+        open={permanentDeleteOpen}
+        onOpenChange={(next) => {
+          setPermanentDeleteOpen(next);
+          if (!next) setPermanentDeleteError(null);
+        }}
+        title={t("task.permanentDeleteTitle")}
+        description={t("task.permanentDeleteDesc")}
+        consequences={[
+          t("task.permanentDeleteConsequence1"),
+          t("task.permanentDeleteConsequence2"),
+          t("task.permanentDeleteConsequence3"),
+        ]}
+        nameLabel={t("permanentDelete.taskNameLabel")}
+        nameHint={t("permanentDelete.hint")}
+        mismatchLabel={t("permanentDelete.mismatch")}
+        expectedName={task.title}
+        confirmLabel={t("task.permanentDelete")}
+        workingLabel={t("task.action.working")}
+        cancelLabel={t("common.cancel")}
+        loading={pendingAction === "permanent-delete"}
+        error={
+          permanentDeleteError ? (
+            <p
+              role="alert"
+              data-testid="permanent-delete-error"
+              className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
+            >
+              {localizedError(i18n, permanentDeleteError)}
+            </p>
+          ) : null
+        }
+        onConfirm={handlePermanentDeleteTask}
       />
     </section>
   );

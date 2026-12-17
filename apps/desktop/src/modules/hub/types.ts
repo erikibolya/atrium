@@ -351,6 +351,80 @@ export interface DeleteTaskResponse {
   task_id: string;
 }
 
+export interface PermanentDeleteProjectInput {
+  confirmation: string;
+  replacement_project_id?: string;
+  expected_revision?: number;
+}
+
+export interface PermanentDeleteTaskInput {
+  confirmation: string;
+  expected_revision?: number;
+}
+
+export interface DeleteCleanupInventory {
+  task_ids: string[];
+  run_ids: string[];
+  branches: string[];
+  evidence_directories: string[];
+  intake_directories: string[];
+  repository_untouched: boolean;
+}
+
+export interface PermanentDeleteSummary {
+  tasks_tombstoned: number;
+  dependency_edges_removed: number;
+  brief_links_removed: number;
+  visual_links_removed: number;
+  notifications_removed: number;
+  budgets_removed: number;
+  artifacts_marked_deleted: number;
+  comments_scrubbed: number;
+  membership_links_removed: number;
+  proposals_removed: number;
+}
+
+export interface DeleteCleanupJobView {
+  id: string;
+  receipt_id: string;
+  target_type: "project" | "task";
+  target_id: string;
+  project_id: string;
+  kind: string;
+  status: "queued" | "running" | "succeeded" | "partial" | "failed" | "cancelled";
+  inventory: DeleteCleanupInventory;
+  attempts: number;
+  created_at: string;
+  updated_at: string;
+  started_at?: string;
+  finished_at?: string;
+  last_error_code?: string;
+}
+
+export interface PermanentDeleteProjectResponse {
+  deleted: boolean;
+  already_deleted: boolean;
+  target_type: "project";
+  project_id: string;
+  receipt_id: string;
+  replacement_project_id?: string;
+  repository_untouched: boolean;
+  summary: PermanentDeleteSummary;
+  cleanup_job: DeleteCleanupJobView;
+}
+
+export interface PermanentDeleteTaskResponse {
+  deleted: boolean;
+  already_deleted: boolean;
+  target_type: "task";
+  task_id: string;
+  project_id: string;
+  receipt_id: string;
+  repository_untouched: boolean;
+  summary: PermanentDeleteSummary;
+  cleanup_job: DeleteCleanupJobView;
+}
+
 export interface UpdateProjectInput {
   name?: string;
   slug?: string;
@@ -1489,6 +1563,10 @@ export interface HubApi {
   archiveProject(projectId: string, expectedRevision: number): Promise<ProjectView>;
   restoreProject(projectId: string, expectedRevision?: number): Promise<ProjectView>;
   deleteProject(projectId: string): Promise<DeleteProjectResponse | void>;
+  permanentlyDeleteProject(
+    projectId: string,
+    input: PermanentDeleteProjectInput,
+  ): Promise<PermanentDeleteProjectResponse>;
   getBoard(projectId: string, query: BoardQueryParams): Promise<BoardSnapshotView>;
   /** Server project-scoped needs-attention projection shared by the board and status bar. */
   getNeedsAttention(projectId: string): Promise<NeedsAttentionResult>;
@@ -1503,6 +1581,10 @@ export interface HubApi {
   updateTask(taskId: string, input: UpdateTaskInput): Promise<TaskView>;
   updateRetryGuidance(taskId: string, input: UpdateRetryGuidanceInput): Promise<TaskView>;
   deleteTask(taskId: string): Promise<DeleteTaskResponse>;
+  permanentlyDeleteTask(
+    taskId: string,
+    input: PermanentDeleteTaskInput,
+  ): Promise<PermanentDeleteTaskResponse>;
   getTaskFeedback(taskId: string): Promise<TaskFeedbackView>;
   listTaskComments(taskId: string): Promise<CommentView[]>;
   createTaskComment(taskId: string, input: CreateCommentInput): Promise<CommentView>;

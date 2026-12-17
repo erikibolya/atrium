@@ -24,6 +24,7 @@ import type { HubMessageKey } from "./catalog";
 import { localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
 import type { HubPermissions } from "./permissions";
+import { PermanentDeleteDialog } from "./PermanentDeleteDialog";
 import { BudgetBoostsTab } from "./settings/BudgetBoostsTab";
 import { MembersTab } from "./settings/MembersTab";
 import { RolesAgentsTab } from "./settings/RolesAgentsTab";
@@ -90,6 +91,10 @@ export function ProjectSettingsDialog({
   const [notice, setNotice] = React.useState<SettingsNotice | null>(null);
   const [archiveOpen, setArchiveOpen] = React.useState(false);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
+  const [permanentDeleteOpen, setPermanentDeleteOpen] = React.useState(false);
+  const [permanentDeleteError, setPermanentDeleteError] = React.useState<unknown>(null);
+  const [replacementId, setReplacementId] = React.useState("");
+  const [replacementOptions, setReplacementOptions] = React.useState<ProjectView[]>([]);
 
   const applyForm = React.useCallback((source: ProjectView) => {
     setName(source.name);
@@ -253,6 +258,45 @@ export function ProjectSettingsDialog({
         } else {
           setError(caught);
         }
+      })
+      .finally(() => setPending(null));
+  };
+
+  const openPermanentDelete = () => {
+    if (!current || pending) return;
+    setPermanentDeleteError(null);
+    setReplacementId("");
+    setPermanentDeleteOpen(true);
+    void api
+      .listProjects()
+      .then((items) => {
+        setReplacementOptions(items.filter((item) => item.id !== current.id));
+      })
+      .catch(() => setReplacementOptions([]));
+  };
+
+  const handlePermanentDelete = (confirmation: string) => {
+    if (!current || pending) return;
+    setPending("permanent-delete");
+    setPermanentDeleteError(null);
+    setNotice(null);
+    const replacement = replacementId.trim();
+    api
+      .permanentlyDeleteProject(current.id, {
+        confirmation,
+        ...(replacement ? { replacement_project_id: replacement } : {}),
+      })
+      .then(() => {
+        const deletedId = current.id;
+        setPermanentDeleteOpen(false);
+        updateProjectsCache(null, deletedId);
+        queryClient.removeQueries({ queryKey: queryKeys.board(deletedId) });
+        queryClient.removeQueries({ queryKey: queryKeys.needsAttention(deletedId) });
+        onOpenChange(false);
+        onDeleted?.(deletedId);
+      })
+      .catch((caught: unknown) => {
+        setPermanentDeleteError(caught);
       })
       .finally(() => setPending(null));
   };
@@ -444,6 +488,17 @@ export function ProjectSettingsDialog({
                   <Trash2 className="size-3.5" aria-hidden="true" />
                   {t("hub.projects.delete")}
                 </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={openPermanentDelete}
+                  disabled={pending !== null}
+                  className="motion-reduce:transition-none"
+                  data-testid="project-permanent-delete"
+                >
+                  <Trash2 className="size-3.5" aria-hidden="true" />
+                  {t("hub.projects.permanentDelete")}
+                </Button>
               </div>
               <DialogFooter>
                 <Button
@@ -513,6 +568,65 @@ export function ProjectSettingsDialog({
         tone="destructive"
         loading={pending === "delete"}
         onConfirm={handleDelete}
+      />
+
+      <PermanentDeleteDialog
+        open={permanentDeleteOpen}
+        onOpenChange={(next) => {
+          setPermanentDeleteOpen(next);
+          if (!next) setPermanentDeleteError(null);
+        }}
+        title={t("hub.projects.permanentDeleteTitle")}
+        description={t("hub.projects.permanentDeleteDesc")}
+        consequences={[
+          t("hub.projects.permanentDeleteConsequence1"),
+          t("hub.projects.permanentDeleteConsequence2"),
+          t("hub.projects.permanentDeleteConsequence3"),
+        ]}
+        nameLabel={t("permanentDelete.nameLabel")}
+        nameHint={t("permanentDelete.hint")}
+        mismatchLabel={t("permanentDelete.mismatch")}
+        expectedName={activeProject.name}
+        confirmLabel={t("hub.projects.permanentDelete")}
+        workingLabel={t("common.working")}
+        cancelLabel={t("common.cancel")}
+        loading={pending === "permanent-delete"}
+        error={
+          permanentDeleteError ? (
+            <p
+              role="alert"
+              data-testid="permanent-delete-error"
+              className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
+            >
+              {localizedError(i18n, permanentDeleteError)}
+            </p>
+          ) : null
+        }
+        extra={
+          replacementOptions.length > 0 ? (
+            <label
+              className="grid gap-1 text-xs text-secondary"
+              htmlFor="hub-project-permanent-replacement"
+            >
+              {t("hub.projects.permanentDeleteReplacement")}
+              <Select
+                id="hub-project-permanent-replacement"
+                value={replacementId}
+                onChange={(event) => setReplacementId(event.target.value)}
+                disabled={pending === "permanent-delete"}
+              >
+                <option value="">{t("hub.projects.permanentDeleteNoReplacement")}</option>
+                {replacementOptions.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.name}
+                    {option.status === "archived" ? ` (${t("hub.projects.archived")})` : ""}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          ) : null
+        }
+        onConfirm={handlePermanentDelete}
       />
     </>
   );

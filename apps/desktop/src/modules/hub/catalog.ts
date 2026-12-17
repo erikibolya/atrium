@@ -81,6 +81,20 @@ const en = {
   "hub.projects.deleteConsequence2": "Members lose access to the project immediately.",
   "hub.projects.deleteConsequence3": "This action cannot be undone from the Hub.",
   "hub.projects.deleted": "Project deleted",
+  "hub.projects.permanentDelete": "Delete permanently",
+  "hub.projects.permanentDeleteTitle": "Permanently delete this project?",
+  "hub.projects.permanentDeleteDesc":
+    "This permanently deletes the project and its owned records. The repository checkout is never deleted.",
+  "hub.projects.permanentDeleteConsequence1":
+    "Tasks are tombstoned and dependency, brief, visual and notification links are cleaned.",
+  "hub.projects.permanentDeleteConsequence2":
+    "Artifact metadata is marked deleted and recorded worktrees, task branches, evidence and intake folders are queued for worker cleanup.",
+  "hub.projects.permanentDeleteConsequence3":
+    "The repository checkout and user files outside owned records are kept untouched.",
+  "hub.projects.permanentDeleteReplacement":
+    "Replacement project (required when deleting the last active project)",
+  "hub.projects.permanentDeleteNoReplacement": "No replacement selected",
+  "hub.projects.permanentlyDeleted": "Project permanently deleted",
   "hub.projects.actionUnavailable": "This action is not available on this server version.",
   "hub.session.revokedTitle": "Access revoked",
   "hub.session.revokedBody":
@@ -303,6 +317,21 @@ const en = {
   "task.deleteConsequence2": "Related runs and feedback history are no longer reachable.",
   "task.deleteConsequence3": "This action cannot be undone from the Hub.",
   "task.deleted": "Task deleted",
+  "task.permanentDelete": "Delete permanently",
+  "task.permanentDeleteTitle": "Permanently delete this task?",
+  "task.permanentDeleteDesc":
+    "This permanently deletes the task and its owned records. The repository checkout is never deleted.",
+  "task.permanentDeleteConsequence1":
+    "The task is tombstoned and dependency, brief, visual and notification links are cleaned.",
+  "task.permanentDeleteConsequence2":
+    "Artifact metadata is marked deleted and the recorded worktree, branch, evidence and intake folder are queued for worker cleanup.",
+  "task.permanentDeleteConsequence3":
+    "The repository checkout and user files outside owned records are kept untouched.",
+  "task.permanentlyDeleted": "Task permanently deleted",
+  "permanentDelete.nameLabel": "Type the exact name to confirm",
+  "permanentDelete.taskNameLabel": "Type the exact task title to confirm",
+  "permanentDelete.hint": "Case, punctuation and spaces must match exactly.",
+  "permanentDelete.mismatch": "The name does not match.",
 
   "comments.loading": "Loading comments…",
   "comments.error": "Could not load comments.",
@@ -1186,6 +1215,20 @@ const cs: Record<HubMessageKey, string> = {
   "hub.projects.deleteConsequence2": "Členové okamžitě ztratí přístup k projektu.",
   "hub.projects.deleteConsequence3": "Tuto akci nelze v Hubu vrátit zpět.",
   "hub.projects.deleted": "Projekt smazán",
+  "hub.projects.permanentDelete": "Smazat trvale",
+  "hub.projects.permanentDeleteTitle": "Trvale smazat tento projekt?",
+  "hub.projects.permanentDeleteDesc":
+    "Tím se projekt a jeho vlastněné záznamy trvale smažou. Repozitář se nikdy nemaže.",
+  "hub.projects.permanentDeleteConsequence1":
+    "Úkoly budou označeny jako trvale smazané a vazby závislostí, briefů, vizuálů a oznámení se uklidí.",
+  "hub.projects.permanentDeleteConsequence2":
+    "Metadata artefaktů budou označena jako smazaná a zaznamenané worktrees, větve úkolů, evidence a intake složky se zařadí k úklidu workerem.",
+  "hub.projects.permanentDeleteConsequence3":
+    "Repozitář a uživatelské soubory mimo vlastněné záznamy zůstanou nedotčené.",
+  "hub.projects.permanentDeleteReplacement":
+    "Náhradní projekt (povinný při mazání posledního aktivního projektu)",
+  "hub.projects.permanentDeleteNoReplacement": "Nevybrán náhradní projekt",
+  "hub.projects.permanentlyDeleted": "Projekt trvale smazán",
   "hub.projects.actionUnavailable": "Tato akce není v této verzi serveru dostupná.",
   "hub.session.revokedTitle": "Přístup odvolán",
   "hub.session.revokedBody":
@@ -1408,6 +1451,21 @@ const cs: Record<HubMessageKey, string> = {
   "task.deleteConsequence2": "Související běhy a historie zpětné vazby nebudou dostupné.",
   "task.deleteConsequence3": "Tuto akci nelze v Hubu vrátit zpět.",
   "task.deleted": "Úkol smazán",
+  "task.permanentDelete": "Smazat trvale",
+  "task.permanentDeleteTitle": "Trvale smazat tento úkol?",
+  "task.permanentDeleteDesc":
+    "Tím se úkol a jeho vlastněné záznamy trvale smažou. Repozitář se nikdy nemaže.",
+  "task.permanentDeleteConsequence1":
+    "Úkol bude označen jako trvale smazaný a vazby závislostí, briefů, vizuálů a oznámení se uklidí.",
+  "task.permanentDeleteConsequence2":
+    "Metadata artefaktů budou označena jako smazaná a zaznamenaný worktree, větev, evidence a intake složka se zařadí k úklidu workerem.",
+  "task.permanentDeleteConsequence3":
+    "Repozitář a uživatelské soubory mimo vlastněné záznamy zůstanou nedotčené.",
+  "task.permanentlyDeleted": "Úkol trvale smazán",
+  "permanentDelete.nameLabel": "Napište přesný název pro potvrzení",
+  "permanentDelete.taskNameLabel": "Napište přesný název úkolu pro potvrzení",
+  "permanentDelete.hint": "Velikost písmen, interpunkce a mezery musí přesně odpovídat.",
+  "permanentDelete.mismatch": "Název neodpovídá.",
 
   "comments.loading": "Načítání komentářů…",
   "comments.error": "Komentáře se nepodařilo načíst.",

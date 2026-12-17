@@ -49,6 +49,7 @@ use crate::exec::{CancelToken, CommandRunner, ExecPolicy};
 use crate::opencode::OpenCodeConfig;
 use crate::protocol::timestamp_now;
 use crate::update::bridge::{UpdateJobOutcome, WorkerUpdateBridge};
+use crate::update::delete_cleanup_bridge::{DeleteCleanupJobOutcome, WorkerDeleteCleanupBridge};
 use crate::update::sync::{CheckoutSyncPolicy, CheckoutSyncService};
 use crate::update::sync_bridge::{CheckoutSyncJobOutcome, WorkerCheckoutSyncBridge};
 use crate::worktree::{WorktreeConfig, WorktreeService};
@@ -640,6 +641,7 @@ pub struct WorkerRuntime {
     capabilities_digest: String,
     updates: Option<Arc<WorkerUpdateBridge>>,
     checkout_sync_policy: Option<CheckoutSyncPolicy>,
+    delete_cleanup_polling: bool,
 }
 
 impl fmt::Debug for WorkerRuntime {
@@ -679,6 +681,7 @@ impl WorkerRuntime {
             capabilities_digest,
             updates: None,
             checkout_sync_policy: None,
+            delete_cleanup_polling: false,
         })
     }
 
@@ -705,7 +708,16 @@ impl WorkerRuntime {
             capabilities_digest,
             updates: None,
             checkout_sync_policy: None,
+            delete_cleanup_polling: false,
         })
+    }
+
+    /// Enables bounded permanent-delete workspace cleanup job polling
+    /// (`POST /api/v1/worker/delete-cleanup/*`) using the worker's worktree service.
+    #[must_use]
+    pub const fn with_delete_cleanup_polling(mut self) -> Self {
+        self.delete_cleanup_polling = true;
+        self
     }
 
     /// Enables signed update-job polling/state reporting (`POST /api/v1/worker/update-jobs/*`).
@@ -841,6 +853,18 @@ impl WorkerRuntime {
                     .await;
             })
         });
+        let mut cleanup_task = self.delete_cleanup_polling.then(|| {
+            let bridge = Arc::new(WorkerDeleteCleanupBridge::new(
+                self.services.worktree().clone(),
+            ));
+            let client = self.client.clone();
+            let state = Arc::clone(&state);
+            let shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                run_delete_cleanup_loop(client, bridge, worker_id, state, shutdown, poll_interval)
+                    .await;
+            })
+        });
 
         let mut heartbeat_timer = tokio::time::interval(heartbeat_interval);
         heartbeat_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -959,6 +983,18 @@ impl WorkerRuntime {
                 warn!("checkout sync task did not stop within the shutdown grace period; aborting");
                 sync_handle.abort();
                 let _ = sync_handle.await;
+            }
+        }
+        if let Some(mut cleanup_handle) = cleanup_task.take() {
+            if tokio::time::timeout(Duration::from_secs(5), &mut cleanup_handle)
+                .await
+                .is_err()
+            {
+                warn!(
+                    "delete cleanup task did not stop within the shutdown grace period; aborting"
+                );
+                cleanup_handle.abort();
+                let _ = cleanup_handle.await;
             }
         }
         let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1385,6 +1421,107 @@ async fn run_checkout_sync_loop(
                     worker_id = %worker_id,
                     error = %safe_error(&error),
                     "checkout sync poll failed; backing off"
+                );
+                next_poll = tokio::time::Instant::now() + poll_interval;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_delete_cleanup_loop(
+    client: WorkerClient,
+    bridge: Arc<WorkerDeleteCleanupBridge>,
+    worker_id: WorkerId,
+    state: Arc<SharedState>,
+    shutdown: Cancellation,
+    poll_interval: Duration,
+) {
+    let mut next_poll = tokio::time::Instant::now();
+    loop {
+        if shutdown.is_cancelled() || state.fatal().is_some() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            () = tokio::time::sleep_until(next_poll) => {}
+        }
+        if shutdown.is_cancelled() || state.fatal().is_some() {
+            break;
+        }
+        if !state.claiming_allowed() || state.active_count() != 0 {
+            next_poll = tokio::time::Instant::now() + poll_interval;
+            continue;
+        }
+        let cancel = shutdown.exec_token();
+        let outcome = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            outcome = bridge.claim_and_execute(
+                &client,
+                worker_id,
+                timestamp_now(),
+                Some(cancel),
+            ) => outcome,
+        };
+        match outcome {
+            Ok(DeleteCleanupJobOutcome::NoJob) => {
+                next_poll = tokio::time::Instant::now() + poll_interval;
+            }
+            Ok(DeleteCleanupJobOutcome::Submitted {
+                job_id,
+                result_status,
+                job_status,
+                replayed,
+            }) => {
+                info!(
+                    worker_id = %worker_id,
+                    job_id = %job_id,
+                    result_status = ?result_status,
+                    job_status = ?job_status,
+                    replayed,
+                    "worker reported permanent-delete cleanup result"
+                );
+                next_poll = tokio::time::Instant::now() + poll_interval;
+            }
+            Ok(DeleteCleanupJobOutcome::Cancelled { job_id }) => {
+                info!(
+                    worker_id = %worker_id,
+                    job_id = %job_id,
+                    "delete cleanup interrupted; no result submitted"
+                );
+                next_poll = tokio::time::Instant::now() + poll_interval;
+            }
+            Ok(DeleteCleanupJobOutcome::LeaseExpired { job_id }) => {
+                warn!(
+                    worker_id = %worker_id,
+                    job_id = %job_id,
+                    "delete cleanup lease expired before completion; no result submitted"
+                );
+                next_poll = tokio::time::Instant::now() + poll_interval;
+            }
+            Err(error) if error.is_auth_failure() => {
+                warn!(
+                    worker_id = %worker_id,
+                    error = %safe_error(&error),
+                    "delete cleanup polling is not authorized by the worker token; disabling delete cleanup polling"
+                );
+                break;
+            }
+            Err(error) if error.is_protocol_unsupported() => {
+                warn!(
+                    worker_id = %worker_id,
+                    error = %safe_error(&error),
+                    "delete cleanup polling rejected by server protocol; disabling delete cleanup polling"
+                );
+                break;
+            }
+            Err(error) => {
+                warn!(
+                    worker_id = %worker_id,
+                    error = %safe_error(&error),
+                    "delete cleanup poll failed; backing off"
                 );
                 next_poll = tokio::time::Instant::now() + poll_interval;
             }

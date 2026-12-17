@@ -1067,6 +1067,66 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       state.projects.splice(index, 1);
       return { deleted: true, project_id: projectId };
     },
+    async permanentlyDeleteProject(projectId, input) {
+      calls.push({ method: "permanentlyDeleteProject", args: [projectId, clone(input)] });
+      const index = state.projects.findIndex((item) => item.id === projectId);
+      if (index === -1) {
+        throw new HubApiError(404, { code: "not_found", message: "Project not found." });
+      }
+      const project = state.projects[index]!;
+      if (input.confirmation.trim() !== project.name) {
+        throw new HubApiError(409, {
+          code: "conflict",
+          message: "Project name confirmation does not match.",
+          details: { reason: "confirmation_mismatch" },
+        });
+      }
+      state.projects.splice(index, 1);
+      const receiptId = `0193b7a2-5c1e-7f30-9a44-2b8f1c6da0${String(api.calls.length).padStart(2, "0")}`;
+      return {
+        deleted: true,
+        already_deleted: false,
+        target_type: "project",
+        project_id: projectId,
+        receipt_id: receiptId,
+        ...(input.replacement_project_id
+          ? { replacement_project_id: input.replacement_project_id }
+          : {}),
+        repository_untouched: true,
+        summary: {
+          tasks_tombstoned: 0,
+          dependency_edges_removed: 0,
+          brief_links_removed: 0,
+          visual_links_removed: 0,
+          notifications_removed: 0,
+          budgets_removed: 0,
+          artifacts_marked_deleted: 0,
+          comments_scrubbed: 0,
+          membership_links_removed: 0,
+          proposals_removed: 0,
+        },
+        cleanup_job: {
+          id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6da1${String(api.calls.length).padStart(2, "0")}`,
+          receipt_id: receiptId,
+          target_type: "project",
+          target_id: projectId,
+          project_id: projectId,
+          kind: "workspace_artifacts",
+          status: "queued",
+          inventory: {
+            task_ids: [],
+            run_ids: [],
+            branches: [],
+            evidence_directories: [],
+            intake_directories: [],
+            repository_untouched: true,
+          },
+          attempts: 0,
+          created_at: "2026-12-15T13:20:00.000Z",
+          updated_at: "2026-12-15T13:20:00.000Z",
+        },
+      };
+    },
     async getBoard(projectId: string, query: BoardQueryParams) {
       calls.push({ method: "getBoard", args: [projectId, clone(query)] });
       api.boardCallCount += 1;
@@ -1375,6 +1435,62 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         items: state.board.items.filter((item) => item.id !== taskId),
       };
       return { deleted: true, task_id: taskId };
+    },
+    async permanentlyDeleteTask(taskId, input) {
+      calls.push({ method: "permanentlyDeleteTask", args: [taskId, clone(input)] });
+      if (input.confirmation.trim() !== state.task.title) {
+        throw new HubApiError(409, {
+          code: "conflict",
+          message: "Task title confirmation does not match.",
+          details: { reason: "confirmation_mismatch" },
+        });
+      }
+      state.board = {
+        ...state.board,
+        items: state.board.items.filter((item) => item.id !== taskId),
+      };
+      const receiptId = `0193b7a2-5c1e-7f30-9a44-2b8f1c6da2${String(api.calls.length).padStart(2, "0")}`;
+      return {
+        deleted: true,
+        already_deleted: false,
+        target_type: "task",
+        task_id: taskId,
+        project_id: state.task.project_id,
+        receipt_id: receiptId,
+        repository_untouched: true,
+        summary: {
+          tasks_tombstoned: 1,
+          dependency_edges_removed: 1,
+          brief_links_removed: 0,
+          visual_links_removed: 0,
+          notifications_removed: 0,
+          budgets_removed: 0,
+          artifacts_marked_deleted: 0,
+          comments_scrubbed: 0,
+          membership_links_removed: 0,
+          proposals_removed: 0,
+        },
+        cleanup_job: {
+          id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6da3${String(api.calls.length).padStart(2, "0")}`,
+          receipt_id: receiptId,
+          target_type: "task",
+          target_id: taskId,
+          project_id: state.task.project_id,
+          kind: "workspace_artifacts",
+          status: "queued",
+          inventory: {
+            task_ids: [taskId],
+            run_ids: [],
+            branches: [`atrium/task-${taskId}`],
+            evidence_directories: [],
+            intake_directories: [`.atrium/intake/${taskId}`],
+            repository_untouched: true,
+          },
+          attempts: 0,
+          created_at: "2026-12-15T13:20:00.000Z",
+          updated_at: "2026-12-15T13:20:00.000Z",
+        },
+      };
     },
     async getTaskFeedback(taskId) {
       calls.push({ method: "getTaskFeedback", args: [taskId] });

@@ -2385,6 +2385,188 @@
         ],
         "type": "object"
       },
+      "DeleteCleanupInventory": {
+        "description": "Recorded workspace artifact inventory captured before rows are tombstoned.\n\nThe base repository checkout is never listed here; cleanup jobs only identify recorded task\nworktrees/branches and `.atrium/evidence` / `.atrium/intake` child folders.",
+        "properties": {
+          "branches": {
+            "default": [],
+            "description": "Safe recorded task branches (`atrium/task-<taskId>` variants) to remove after worktrees.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "evidence_directories": {
+            "default": [],
+            "description": "Recorded evidence directory references (`.atrium/evidence/<runId>`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "intake_directories": {
+            "default": [],
+            "description": "Recorded intake directory references (`.atrium/intake/<taskId>`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "repository_untouched": {
+            "description": "Always true: the base repository checkout is never a cleanup target.",
+            "type": "boolean"
+          },
+          "run_ids": {
+            "default": [],
+            "description": "Run ids whose evidence folders are recorded.",
+            "items": {
+              "$ref": "#/components/schemas/RunId"
+            },
+            "type": "array"
+          },
+          "task_ids": {
+            "default": [],
+            "description": "Task ids whose worktrees/branches and intake folders are recorded.",
+            "items": {
+              "$ref": "#/components/schemas/TaskId"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repository_untouched"
+        ],
+        "type": "object"
+      },
+      "DeleteCleanupJobStatus": {
+        "description": "Status of a durable workspace cleanup job.",
+        "oneOf": [
+          {
+            "const": "queued",
+            "description": "Waiting for a worker.",
+            "type": "string"
+          },
+          {
+            "const": "running",
+            "description": "Claimed by a worker with an active lease.",
+            "type": "string"
+          },
+          {
+            "const": "succeeded",
+            "description": "All safe cleanup steps completed.",
+            "type": "string"
+          },
+          {
+            "const": "partial",
+            "description": "Cleanup completed with preserved/unsafe entries reported.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "Cleanup failed; details in the job result/error.",
+            "type": "string"
+          },
+          {
+            "const": "cancelled",
+            "description": "Job cancelled or skipped by a worker.",
+            "type": "string"
+          }
+        ]
+      },
+      "DeleteCleanupJobView": {
+        "description": "Durable workspace cleanup job view.",
+        "properties": {
+          "attempts": {
+            "description": "Attempts claimed by workers.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Creation timestamp."
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Completion timestamp for terminal jobs."
+          },
+          "id": {
+            "description": "Cleanup job id.",
+            "type": "string"
+          },
+          "inventory": {
+            "$ref": "#/components/schemas/DeleteCleanupInventory",
+            "description": "Recorded workspace artifact inventory."
+          },
+          "kind": {
+            "description": "Cleanup job kind (`workspace_artifacts`).",
+            "type": "string"
+          },
+          "last_error_code": {
+            "description": "Last bounded error code for failed/partial jobs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project id."
+          },
+          "receipt_id": {
+            "description": "Immutable delete receipt id.",
+            "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "First claim timestamp when running/finished."
+          },
+          "status": {
+            "$ref": "#/components/schemas/DeleteCleanupJobStatus",
+            "description": "Current job status."
+          },
+          "target_id": {
+            "description": "Target id (project or task).",
+            "type": "string"
+          },
+          "target_type": {
+            "$ref": "#/components/schemas/PermanentDeleteTargetType",
+            "description": "Target type."
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Last update timestamp."
+          }
+        },
+        "required": [
+          "attempts",
+          "created_at",
+          "id",
+          "inventory",
+          "kind",
+          "project_id",
+          "receipt_id",
+          "status",
+          "target_id",
+          "target_type",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "DesignRenderCommandPayload": {
         "additionalProperties": false,
         "description": "Payload for `kind = design.render`.",
@@ -4562,6 +4744,268 @@
         },
         "required": [
           "pat"
+        ],
+        "type": "object"
+      },
+      "PermanentDeleteProjectRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/projects/{project_id}/permanent-delete` request body.",
+        "properties": {
+          "confirmation": {
+            "description": "Exact project name (trimmed, case-sensitive).",
+            "type": "string"
+          },
+          "expected_revision": {
+            "description": "Optional expected project revision (`If-Match` alternative).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "replacement_project_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Replacement project when deleting the last active project."
+          }
+        },
+        "required": [
+          "confirmation"
+        ],
+        "type": "object"
+      },
+      "PermanentDeleteProjectResponse": {
+        "description": "`POST /api/v1/projects/{project_id}/permanent-delete` response.",
+        "properties": {
+          "already_deleted": {
+            "description": "True when the target was already permanently deleted and this is an idempotent replay.",
+            "type": "boolean"
+          },
+          "cleanup_job": {
+            "$ref": "#/components/schemas/DeleteCleanupJobView",
+            "description": "Durable workspace cleanup job for workers."
+          },
+          "deleted": {
+            "description": "Always true for a successful permanent delete (first call or idempotent replay).",
+            "type": "boolean"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Permanently deleted project id."
+          },
+          "receipt_id": {
+            "description": "Immutable receipt id.",
+            "type": "string"
+          },
+          "replacement_project_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Replacement project restored/kept active when the target was the last active project."
+          },
+          "repository_untouched": {
+            "description": "Always true: the repository checkout is never deleted by permanent delete.",
+            "type": "boolean"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/PermanentDeleteSummary",
+            "description": "Owned-row cleanup counts."
+          },
+          "target_type": {
+            "$ref": "#/components/schemas/PermanentDeleteTargetType",
+            "description": "Target type (`project`)."
+          }
+        },
+        "required": [
+          "already_deleted",
+          "cleanup_job",
+          "deleted",
+          "project_id",
+          "receipt_id",
+          "repository_untouched",
+          "summary",
+          "target_type"
+        ],
+        "type": "object"
+      },
+      "PermanentDeleteSummary": {
+        "description": "Counts of mutable owned rows cleaned/retained by a permanent delete.",
+        "properties": {
+          "artifacts_marked_deleted": {
+            "description": "Artifact metadata rows marked deleted (blob GC follows the normal retention/grace path).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "brief_links_removed": {
+            "description": "Brief node links removed because they referenced a deleted task.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "budgets_removed": {
+            "description": "Task-scoped budget limits/reservations/waits removed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "comments_scrubbed": {
+            "description": "Visual comments scrubbed (tombstoned with empty body) for the deleted target.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dependency_edges_removed": {
+            "description": "Dependency edges removed because they referenced a deleted task.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "membership_links_removed": {
+            "description": "Membership/token/quotas links removed (project target only).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "notifications_removed": {
+            "description": "Notifications removed for the deleted target/tasks/runs.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "proposals_removed": {
+            "description": "Capture proposals detached/removed for deleted tasks/runs.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tasks_tombstoned": {
+            "description": "Tasks tombstoned permanently (1 for task delete, all project tasks for project delete).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "visual_links_removed": {
+            "description": "Visual capture-to-task links removed because they referenced a deleted task.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "artifacts_marked_deleted",
+          "brief_links_removed",
+          "budgets_removed",
+          "comments_scrubbed",
+          "dependency_edges_removed",
+          "membership_links_removed",
+          "notifications_removed",
+          "proposals_removed",
+          "tasks_tombstoned",
+          "visual_links_removed"
+        ],
+        "type": "object"
+      },
+      "PermanentDeleteTargetType": {
+        "description": "Target type of a permanent delete receipt/job.",
+        "oneOf": [
+          {
+            "const": "project",
+            "description": "Project target.",
+            "type": "string"
+          },
+          {
+            "const": "task",
+            "description": "Task target.",
+            "type": "string"
+          }
+        ]
+      },
+      "PermanentDeleteTaskRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/tasks/{task_id}/permanent-delete` request body.",
+        "properties": {
+          "confirmation": {
+            "description": "Exact task title (trimmed, case-sensitive).",
+            "type": "string"
+          },
+          "expected_revision": {
+            "description": "Optional expected task revision (`If-Match` alternative).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "confirmation"
+        ],
+        "type": "object"
+      },
+      "PermanentDeleteTaskResponse": {
+        "description": "`POST /api/v1/tasks/{task_id}/permanent-delete` response.",
+        "properties": {
+          "already_deleted": {
+            "description": "True when the target was already permanently deleted and this is an idempotent replay.",
+            "type": "boolean"
+          },
+          "cleanup_job": {
+            "$ref": "#/components/schemas/DeleteCleanupJobView",
+            "description": "Durable workspace cleanup job for workers."
+          },
+          "deleted": {
+            "description": "Always true for a successful permanent delete (first call or idempotent replay).",
+            "type": "boolean"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "Owning project id."
+          },
+          "receipt_id": {
+            "description": "Immutable receipt id.",
+            "type": "string"
+          },
+          "repository_untouched": {
+            "description": "Always true: the repository checkout is never deleted by permanent delete.",
+            "type": "boolean"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/PermanentDeleteSummary",
+            "description": "Owned-row cleanup counts."
+          },
+          "target_type": {
+            "$ref": "#/components/schemas/PermanentDeleteTargetType",
+            "description": "Target type (`task`)."
+          },
+          "task_id": {
+            "$ref": "#/components/schemas/TaskId",
+            "description": "Permanently deleted task id."
+          }
+        },
+        "required": [
+          "already_deleted",
+          "cleanup_job",
+          "deleted",
+          "project_id",
+          "receipt_id",
+          "repository_untouched",
+          "summary",
+          "target_type",
+          "task_id"
         ],
         "type": "object"
       },
@@ -10304,6 +10748,50 @@
         ]
       }
     },
+    "/api/v1/projects/{project_id}/permanent-delete": {
+      "post": {
+        "operationId": "projects_permanent_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PermanentDeleteProjectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PermanentDeleteProjectResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Permanently delete a project with exact-name confirmation",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/api/v1/projects/{project_id}/roles": {
       "get": {
         "operationId": "roles_list",
@@ -10892,6 +11380,50 @@
           }
         },
         "summary": "Cancel a task and its active commands",
+        "tags": [
+          "tasks"
+        ]
+      }
+    },
+    "/api/v1/tasks/{task_id}/permanent-delete": {
+      "post": {
+        "operationId": "tasks_permanent_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PermanentDeleteTaskRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PermanentDeleteTaskResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Permanently delete a task with exact-title confirmation",
         "tags": [
           "tasks"
         ]
