@@ -153,6 +153,10 @@ fn ops_workers_and_queue_views_round_trip_and_optional_fields_are_omitted() {
             queued_commands: 0,
             active_commands: 0,
             active_runs: 0,
+            loop_stop_reason: None,
+            loop_stop_detail: None,
+            loop_stopped_at: None,
+            loop_deadline_at: None,
         }],
     };
     let value = serde_json::to_value(&queue).expect("queue");
@@ -283,6 +287,10 @@ fn metrics_dto_schemas_are_derivable_without_float_money() {
             needs_attention_tasks: 0,
             queued_commands: 0,
             active_commands: 0,
+            stop_reason: None,
+            stop_detail: None,
+            stopped_at: None,
+            deadline_at: None,
         },
     );
 }

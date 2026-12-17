@@ -6,6 +6,7 @@ import { useOpsI18n } from "../../lib/i18n";
 import { useOpsQuery } from "../../lib/use-query";
 import { OpsActionSlot } from "../../features/action-slot";
 import { isBuiltInOpsActionRenderer } from "../../features/actions";
+import type { OpsI18n } from "../../lib/catalog";
 import type { OpsRunCategory, OpsRunView, OpsRunSummaryView } from "../../lib/types";
 import type { OpsViewProps } from "../view-types";
 import {
@@ -26,6 +27,37 @@ const CATEGORIES: Array<OpsRunCategory | "all"> = [
   "awaiting_review",
   "recent_failed",
 ];
+
+function loopStopReasonLabel(t: OpsI18n["t"], reason: string): string {
+  switch (reason) {
+    case "stopped_by_human":
+      return t("queue.loopStopReason.stopped_by_human");
+    case "queue_empty":
+      return t("queue.loopStopReason.queue_empty");
+    case "budget_exhausted":
+      return t("queue.loopStopReason.budget_exhausted");
+    case "deadline":
+      return t("queue.loopStopReason.deadline");
+    case "repeated_failure":
+      return t("queue.loopStopReason.repeated_failure");
+    case "no_progress":
+      return t("queue.loopStopReason.no_progress");
+    case "paused_by_human":
+      return t("queue.loopStopReason.paused_by_human");
+    case "paused_by_schedule":
+      return t("queue.loopStopReason.paused_by_schedule");
+    case "paused_for_deploy":
+      return t("queue.loopStopReason.paused_for_deploy");
+    case "opencode_unavailable":
+      return t("queue.loopStopReason.opencode_unavailable");
+    case "max_attempts":
+      return t("queue.loopStopReason.max_attempts");
+    case "unexpected_error":
+      return t("queue.loopStopReason.unexpected_error");
+    default:
+      return reason;
+  }
+}
 
 interface RunsState {
   items: OpsRunView[];
@@ -181,6 +213,7 @@ export function QueueRunsView({
                   active: queueQuery.data.health.loops.active,
                   paused: queueQuery.data.health.loops.paused,
                   draining: queueQuery.data.health.loops.draining,
+                  stopped: queueQuery.data.health.loops.stopped,
                 })}
               />
             </div>
@@ -214,6 +247,25 @@ export function QueueRunsView({
                           state={project.loop_state}
                           label={t(`queue.loop.${project.loop_state}`)}
                         />
+                        {project.loop_stop_reason || project.loop_stop_detail ? (
+                          <div
+                            data-testid="loop-stop-detail"
+                            className="mt-0.5 max-w-xs text-[10px] text-muted"
+                          >
+                            {project.loop_stop_reason ? (
+                              <span>
+                                {t("queue.loopStopReason")}:{" "}
+                                {loopStopReasonLabel(t, project.loop_stop_reason)}
+                              </span>
+                            ) : null}
+                            {project.loop_stop_detail ? (
+                              <span>
+                                {project.loop_stop_reason ? " · " : null}
+                                {project.loop_stop_detail}
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : null}
                       </td>
                       <td>{formatNumber(project.ready_tasks)}</td>
                       <td>{formatNumber(project.running_tasks)}</td>

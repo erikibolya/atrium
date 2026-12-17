@@ -271,6 +271,7 @@ export function OverviewView({
                     active: query.data.queue.loops.active,
                     paused: query.data.queue.loops.paused,
                     draining: query.data.queue.loops.draining,
+                    stopped: query.data.queue.loops.stopped,
                   })}
                 />
               </div>

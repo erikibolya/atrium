@@ -64,6 +64,7 @@ fn wire_loop_state(state: ProjectLoopState) -> WireProjectLoopState {
         ProjectLoopState::Active => WireProjectLoopState::Active,
         ProjectLoopState::Paused => WireProjectLoopState::Paused,
         ProjectLoopState::Draining => WireProjectLoopState::Draining,
+        ProjectLoopState::Stopped => WireProjectLoopState::Stopped,
     }
 }
 
@@ -118,6 +119,7 @@ async fn load_loop_counts(conn: &mut PgConnection, project_id: Uuid) -> ApiResul
     })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn list_loops(
     State(state): State<AppState>,
     principal: Principal,
@@ -141,6 +143,7 @@ async fn list_loops(
         "SELECT p.id, p.name, p.status, COALESCE(pl.state, 'active') AS loop_state, \
                 COALESCE(pl.revision, 1) AS revision, pl.updated_by, \
                 COALESCE(pl.updated_at, p.created_at) AS updated_at, \
+                pl.stop_reason, pl.stop_detail, pl.stopped_at, pl.deadline_at, \
             (SELECT count(DISTINCT wc.task_id) FROM worker_commands wc \
              JOIN tasks t ON t.id = wc.task_id \
              WHERE wc.project_id = p.id AND wc.kind = 'run_task' AND wc.status = 'queued' \
@@ -174,6 +177,24 @@ async fn list_loops(
         let updated_at: OffsetDateTime = row
             .try_get("updated_at")
             .map_err(|error| row_error(&error))?;
+        let stop_reason_raw: Option<String> = row
+            .try_get("stop_reason")
+            .map_err(|error| row_error(&error))?;
+        let stop_reason = stop_reason_raw
+            .as_deref()
+            .map(|raw| {
+                crate::queue::ProjectLoopStopReason::parse(raw).ok_or_else(ApiError::internal_error)
+            })
+            .transpose()?;
+        let stop_detail: Option<String> = row
+            .try_get("stop_detail")
+            .map_err(|error| row_error(&error))?;
+        let stopped_at: Option<OffsetDateTime> = row
+            .try_get("stopped_at")
+            .map_err(|error| row_error(&error))?;
+        let deadline_at: Option<OffsetDateTime> = row
+            .try_get("deadline_at")
+            .map_err(|error| row_error(&error))?;
         let queued: i64 = row.try_get("queued").map_err(|error| row_error(&error))?;
         let ready: i64 = row.try_get("ready").map_err(|error| row_error(&error))?;
         let running: i64 = row.try_get("running").map_err(|error| row_error(&error))?;
@@ -193,6 +214,10 @@ async fn list_loops(
             revision: u64::try_from(revision).unwrap_or(1),
             updated_by: updated_by.map(AccountId::from_uuid),
             updated_at: timestamp_from_datetime(updated_at)?,
+            stop_reason,
+            stop_detail,
+            stopped_at: stopped_at.map(timestamp_from_datetime).transpose()?,
+            deadline_at: deadline_at.map(timestamp_from_datetime).transpose()?,
         });
     }
     let next_cursor = if has_more {

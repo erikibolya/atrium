@@ -14,6 +14,8 @@ pub const DEFAULT_DEPLOY_DRAIN_TIMEOUT_MS: u32 = 60_000;
 pub const DEFAULT_WORKER_OFFLINE_AFTER_MS: u64 = 300_000;
 /// Maximum deploy drain timeout accepted from configuration (24 hours).
 pub const MAX_DEPLOY_DRAIN_TIMEOUT_MS: u32 = 86_400_000;
+/// Default repeated-failure safety gate threshold (parity with the legacy supervisor default).
+pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
 
 /// Normalized supervisor runtime configuration used by [`crate::supervisor::SupervisorService`]
 /// and the background runner.
@@ -32,6 +34,9 @@ pub struct SupervisorConfig {
     pub base_project_capacity: Option<u32>,
     /// Worker heartbeat staleness threshold used by capacity snapshots.
     pub worker_offline_after: Duration,
+    /// Number of consecutive task-attributable terminal run failures that stops a project loop.
+    /// Zero disables the repeated-failure gate.
+    pub max_consecutive_failures: u32,
 }
 
 impl Default for SupervisorConfig {
@@ -43,6 +48,7 @@ impl Default for SupervisorConfig {
             deploy_drain_timeout: Duration::from_millis(u64::from(DEFAULT_DEPLOY_DRAIN_TIMEOUT_MS)),
             base_project_capacity: None,
             worker_offline_after: Duration::from_millis(DEFAULT_WORKER_OFFLINE_AFTER_MS),
+            max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
         }
     }
 }
@@ -60,6 +66,7 @@ impl SupervisorConfig {
             )),
             base_project_capacity: config.supervisor_base_project_slots(),
             worker_offline_after: Duration::from_millis(config.worker_offline_after_ms()),
+            max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
         }
     }
 

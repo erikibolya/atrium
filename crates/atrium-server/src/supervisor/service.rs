@@ -18,16 +18,19 @@ use crate::budgets::BudgetActor;
 use crate::budgets::boosts::active_boosts_in_tx;
 use crate::budgets::gate::{GateOutcome, GateRequest, gate_and_reserve_in_tx};
 use crate::queue::tx::{
-    NewEvent, append_event_in_tx, enqueue_run_task_in_tx, record_audit_in_tx,
+    NewEvent, append_event_in_tx,
+    apply_project_loop_transition_in_tx as queue_apply_loop_transition_in_tx,
+    enqueue_run_task_in_tx, record_audit_in_tx,
     set_project_loop_state_in_tx as queue_set_project_loop_state_in_tx,
 };
 use crate::queue::{
-    EnqueueRunTaskRequest, ProjectLoopRecord, ProjectLoopState, QueueActor, QueueError,
-    SetProjectLoopStateRequest, parse_task_kind,
+    EnqueueRunTaskRequest, ProjectLoopRecord, ProjectLoopState, ProjectLoopTransitionOptions,
+    QueueActor, QueueError, SetProjectLoopStateRequest, parse_task_kind,
 };
 use crate::supervisor::broker::{WakeReason, wake_supervisor};
 use crate::supervisor::config::{MAX_DEPLOY_DRAIN_TIMEOUT_MS, SupervisorConfig};
 use crate::supervisor::error::SupervisorError;
+use crate::supervisor::gates::evaluate_loop_safety_gates_in_tx;
 use crate::supervisor::model::{
     DeployDrainStatus, PlanDecision, PlanEntry, PlanSnapshot, PlanSummary, ProjectDrainCompletion,
     SupervisorQueueState, SupervisorStateSnapshot, TickOutcome,
@@ -143,6 +146,35 @@ impl SupervisorService {
         crate::autonomy::apply_autonomy_in_tx(&mut tx, now)
             .await
             .map_err(|_| SupervisorError::Internal("autonomy scheduler tick failed"))?;
+
+        // Evaluate deterministic loop safety gates (deadline, budget, repeated task-attributable
+        // failures) before building the plan so a stopped loop cannot be scheduled in the same
+        // tick. Each stop is a conditional update guarded by the observed loop revision; a
+        // concurrent human action wins and is never overwritten.
+        let gate_stops =
+            evaluate_loop_safety_gates_in_tx(&mut tx, now, self.config.max_consecutive_failures)
+                .await?;
+        for stop in gate_stops {
+            match super::service::apply_project_loop_transition_in_tx(
+                &mut tx,
+                stop.project_id,
+                ProjectLoopState::Stopped,
+                Some(stop.revision),
+                None,
+                now,
+                &ProjectLoopTransitionOptions {
+                    stop_reason: Some(stop.reason),
+                    stop_detail: Some(stop.detail),
+                    deadline_at: None,
+                },
+            )
+            .await
+            {
+                // A concurrent human/writer conflict wins; never overwrite it.
+                Ok(_) | Err(SupervisorError::Queue(QueueError::RevisionConflict { .. })) => {}
+                Err(error) => return Err(error),
+            }
+        }
 
         let worker_snapshot =
             load_worker_capacity_in_tx(&mut tx, now, self.config.worker_offline_after).await?;
@@ -1050,6 +1082,64 @@ pub async fn set_project_loop_state_in_tx(
         },
     )
     .await?;
+    sync_supervisor_project_drain_in_tx(
+        tx,
+        project_id,
+        target,
+        record.revision,
+        actor_account_id,
+        now,
+    )
+    .await?;
+    Ok(record)
+}
+
+/// Transitions a project loop with optional stop/deadline metadata inside an existing
+/// transaction, updates one-shot drain bookkeeping and returns the persisted row.
+///
+/// # Errors
+///
+/// Returns not-found, revision-conflict, queue or storage errors.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_project_loop_transition_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    target: ProjectLoopState,
+    expected_revision: Option<u64>,
+    actor_account_id: Option<Uuid>,
+    now: OffsetDateTime,
+    options: &ProjectLoopTransitionOptions,
+) -> Result<ProjectLoopRecord, SupervisorError> {
+    let record = queue_apply_loop_transition_in_tx(
+        tx,
+        project_id,
+        target,
+        expected_revision,
+        actor_account_id,
+        now,
+        options,
+    )
+    .await?;
+    sync_supervisor_project_drain_in_tx(
+        tx,
+        project_id,
+        target,
+        record.revision,
+        actor_account_id,
+        now,
+    )
+    .await?;
+    Ok(record)
+}
+
+async fn sync_supervisor_project_drain_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    target: ProjectLoopState,
+    revision: u64,
+    actor_account_id: Option<Uuid>,
+    now: OffsetDateTime,
+) -> Result<(), SupervisorError> {
     let actor = actor_account_id.map_or(QueueActor::System, QueueActor::User);
     if target == ProjectLoopState::Draining {
         let active_leases = count_active_leases_in_tx(tx, Some(project_id), now).await?;
@@ -1066,8 +1156,7 @@ pub async fn set_project_loop_state_in_tx(
         .execute(tx.as_mut())
         .await?;
         if active_leases == 0 {
-            let _ =
-                evaluate_project_drain_in_tx(tx, project_id, record.revision, now, actor).await?;
+            let _ = evaluate_project_drain_in_tx(tx, project_id, revision, now, actor).await?;
         }
     } else {
         sqlx::query("DELETE FROM supervisor_project_drains WHERE project_id = $1")
@@ -1075,7 +1164,7 @@ pub async fn set_project_loop_state_in_tx(
             .execute(tx.as_mut())
             .await?;
     }
-    Ok(record)
+    Ok(())
 }
 
 /// Transitions a project loop state in a new transaction and wakes the supervisor.

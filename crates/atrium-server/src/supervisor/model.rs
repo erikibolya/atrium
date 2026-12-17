@@ -48,6 +48,8 @@ pub enum PlanDecision {
     ProjectPaused,
     /// Owning project loop is draining.
     ProjectDraining,
+    /// Owning project loop is stopped by a human or a safety gate.
+    ProjectStopped,
     /// Deploy-wide drain is active; no new work is scheduled or claimed.
     DeployDraining,
 }
@@ -63,6 +65,7 @@ impl PlanDecision {
             Self::NoCapacity => "no_capacity",
             Self::ProjectPaused => "project_paused",
             Self::ProjectDraining => "project_draining",
+            Self::ProjectStopped => "project_stopped",
             Self::DeployDraining => "deploy_draining",
         }
     }
@@ -77,6 +80,7 @@ impl PlanDecision {
             "no_capacity" => Some(Self::NoCapacity),
             "project_paused" => Some(Self::ProjectPaused),
             "project_draining" => Some(Self::ProjectDraining),
+            "project_stopped" => Some(Self::ProjectStopped),
             "deploy_draining" => Some(Self::DeployDraining),
             _ => None,
         }

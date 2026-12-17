@@ -680,9 +680,15 @@ async fn runtime_schema_columns_constraints_indexes_and_triggers_exist() {
         "23514",
     );
 
-    // Project loop checks and seeding.
+    // Project loop checks and seeding: `stopped` is a valid lifecycle state; unknown values are
+    // rejected by the check constraint.
+    sqlx::query("UPDATE project_loops SET state = 'stopped' WHERE project_id = $1")
+        .bind(project)
+        .execute(pool)
+        .await
+        .expect("stopped loop state accepted");
     assert_db_error(
-        sqlx::query("UPDATE project_loops SET state = 'stopped' WHERE project_id = $1")
+        sqlx::query("UPDATE project_loops SET state = 'bogus' WHERE project_id = $1")
             .bind(project)
             .execute(pool)
             .await,
@@ -694,7 +700,7 @@ async fn runtime_schema_columns_constraints_indexes_and_triggers_exist() {
             .fetch_one(pool)
             .await
             .expect("seeded loop row");
-    assert_eq!(loop_state, "active");
+    assert_eq!(loop_state, "stopped");
 
     // Run timestamp CHECK rejects finished before started.
     assert_db_error(

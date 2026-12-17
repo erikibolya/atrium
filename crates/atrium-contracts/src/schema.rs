@@ -68,7 +68,8 @@ use crate::feedback::{
 };
 use crate::ids::RequestId;
 use crate::ops::{
-    AuditEventPage, HealthLiveResponse, HealthReadyResponse, LoopActionRequest, ProjectLoopView,
+    AuditEventPage, HealthLiveResponse, HealthReadyResponse, LoopActionRequest, LoopStopRequest,
+    ProjectLoopView,
 };
 use crate::orchestrator::{OrchestratorPlanPayload, OrchestratorTaskDraft};
 use crate::projects::{
@@ -1287,6 +1288,20 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "loop_drain",
         "loop",
         "Drain a project loop",
+        "200",
+    );
+    doc.add_post::<LoopActionRequest, ProjectLoopView>(
+        "/api/v1/projects/{project_id}/loop/start",
+        "loop_start",
+        "loop",
+        "Start or restart a project loop",
+        "200",
+    );
+    doc.add_post::<LoopStopRequest, ProjectLoopView>(
+        "/api/v1/projects/{project_id}/loop/stop",
+        "loop_stop",
+        "loop",
+        "Stop a project loop with a typed reason and detail",
         "200",
     );
 

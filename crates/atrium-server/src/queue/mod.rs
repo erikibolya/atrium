@@ -63,13 +63,13 @@ pub use model::{
     InsertReviewDecisionInput, LeaseRenewal, MAX_EVENT_BATCH_SIZE, MAX_EVENT_FETCH_LIMIT,
     MAX_PAYLOAD_BYTES, MAX_REASON_CHARS, MAX_RESULT_BYTES, MAX_TASK_TEXT_CHARS,
     MAX_TASK_TITLE_CHARS, MAX_VERIFY_OUTPUT_CHARS, NoopCompletionHook, ProjectLoopRecord,
-    ProjectLoopState, QueueActor, QueueTaskOutcome, QueueTaskRequest, RecoveredCommand,
-    RecoveryReport, ReleaseLeaseRequest, RenewLeaseRequest, ReviewDecisionRecord,
-    ReviewDecisionSource, ReviewDecisionVerdict, RunRecord, RunRecoveryOutcome, RunTransitionInput,
-    SetProjectLoopStateRequest, TaskCancelOutcome, TaskListFilter, TaskRecord,
-    TaskReviewStateInput, TaskTransitionInput, UpdateRunInput, UpdateTaskInput,
-    WorkerCommandRecord, WorkerEventInput, WorkerHeartbeatUpdate, WorkerRecord,
-    WorkerRevocationOutcome, WorkerStatus, parse_failure_class, parse_failure_reason,
+    ProjectLoopState, ProjectLoopStopReason, ProjectLoopTransitionOptions, QueueActor,
+    QueueTaskOutcome, QueueTaskRequest, RecoveredCommand, RecoveryReport, ReleaseLeaseRequest,
+    RenewLeaseRequest, ReviewDecisionRecord, ReviewDecisionSource, ReviewDecisionVerdict,
+    RunRecord, RunRecoveryOutcome, RunTransitionInput, SetProjectLoopStateRequest,
+    TaskCancelOutcome, TaskListFilter, TaskRecord, TaskReviewStateInput, TaskTransitionInput,
+    UpdateRunInput, UpdateTaskInput, WorkerCommandRecord, WorkerEventInput, WorkerHeartbeatUpdate,
+    WorkerRecord, WorkerRevocationOutcome, WorkerStatus, parse_failure_class, parse_failure_reason,
     parse_run_status, parse_task_kind, parse_task_status,
 };
 pub use service::{
@@ -77,10 +77,10 @@ pub use service::{
     recover_run_in_tx, revoke_worker_in_tx,
 };
 pub use tx::{
-    NewEvent, append_event_in_tx, cancel_command_in_tx, cancel_task_in_tx, create_task_in_tx,
-    create_task_with_dependencies_in_tx, enqueue_merge_run_in_tx, enqueue_run_task_in_tx,
-    insert_review_decision_in_tx, load_run_in_tx, load_task_in_tx, lock_run_in_tx, lock_task_in_tx,
-    record_audit_in_tx, set_project_loop_state_in_tx, transition_run_in_tx, transition_task_in_tx,
-    update_run_in_tx, update_task_in_tx, update_task_review_state_in_tx,
-    update_task_with_dependencies_in_tx,
+    NewEvent, append_event_in_tx, apply_project_loop_transition_in_tx, cancel_command_in_tx,
+    cancel_task_in_tx, create_task_in_tx, create_task_with_dependencies_in_tx,
+    enqueue_merge_run_in_tx, enqueue_run_task_in_tx, insert_review_decision_in_tx, load_run_in_tx,
+    load_task_in_tx, lock_run_in_tx, lock_task_in_tx, record_audit_in_tx,
+    set_project_loop_state_in_tx, transition_run_in_tx, transition_task_in_tx, update_run_in_tx,
+    update_task_in_tx, update_task_review_state_in_tx, update_task_with_dependencies_in_tx,
 };

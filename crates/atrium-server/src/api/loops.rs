@@ -1,14 +1,16 @@
 //! Minimal persisted project loop endpoints (`/api/v1/projects/{project_id}/loop*`).
 //!
-//! P2 loop state is claim eligibility only (`active`, `paused`, `draining`); the P2-01 queue claim
-//! honors these states. Full supervisor orchestration (fair-share scheduling, drain lifecycle,
-//! budgets) is P3-01. `POST .../loop/pause|resume|drain` (and the `start` alias for `resume`) are
+//! Loop state is claim eligibility (`active`, `paused`, `draining`, `stopped`); the queue claim
+//! path honors these states and the supervisor safety gates persist `stopped` with a typed reason
+//! and detail. `POST .../loop/pause|resume|drain|stop` (and the `start` alias for `resume`) are
 //! manager/owner/admin actions (`Capability::ProjectLoopManage`, PAT `project:write`), persist
-//! through `project_loops`, emit `loop.updated`, and write audit rows.
+//! through `project_loops`, emit `loop.updated`, and write audit rows. Resume/start clears stop
+//! metadata and accepts an optional `deadline_at`.
 
 use atrium_contracts::ids::{AccountId, ProjectId};
 use atrium_contracts::ops::{
-    LoopActionRequest, LoopCounts, ProjectLoopState as WireProjectLoopState, ProjectLoopView,
+    LoopActionRequest, LoopCounts, LoopStopRequest, ProjectLoopState as WireProjectLoopState,
+    ProjectLoopStopReason, ProjectLoopView,
 };
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -22,13 +24,16 @@ use crate::api::access::{
     authorize_project, lock_and_authorize_project, map_queue_error, require_actor,
 };
 use crate::api::http::{
-    check_expected_revision, database_error, json_ok, parse_if_match, parse_path_uuid,
-    read_json_body_or_default, revision_conflict_error, timestamp_from_datetime,
+    check_expected_revision, database_error, datetime_from_timestamp, json_ok, parse_if_match,
+    parse_path_uuid, read_json_body_or_default, revision_conflict_error, timestamp_from_datetime,
+    validate_body,
 };
 use crate::auth::Principal;
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult};
-use crate::queue::{ProjectLoopRecord, ProjectLoopState, QueueService};
+use crate::queue::{
+    ProjectLoopRecord, ProjectLoopState, ProjectLoopTransitionOptions, QueueService,
+};
 
 /// Returns the loop router merged by [`crate::api::router`].
 pub(crate) fn router() -> Router<AppState> {
@@ -44,6 +49,7 @@ pub(crate) fn router() -> Router<AppState> {
             post(resume_loop),
         )
         .route("/api/v1/projects/{project_id}/loop/drain", post(drain_loop))
+        .route("/api/v1/projects/{project_id}/loop/stop", post(stop_loop))
 }
 
 fn loop_state_view(state: ProjectLoopState) -> WireProjectLoopState {
@@ -51,6 +57,7 @@ fn loop_state_view(state: ProjectLoopState) -> WireProjectLoopState {
         ProjectLoopState::Active => WireProjectLoopState::Active,
         ProjectLoopState::Paused => WireProjectLoopState::Paused,
         ProjectLoopState::Draining => WireProjectLoopState::Draining,
+        ProjectLoopState::Stopped => WireProjectLoopState::Stopped,
     }
 }
 
@@ -89,6 +96,12 @@ async fn load_loop_counts(state: &AppState, project_id: Uuid) -> ApiResult<LoopC
     })
 }
 
+fn optional_timestamp(
+    value: Option<time::OffsetDateTime>,
+) -> ApiResult<Option<atrium_contracts::time::Timestamp>> {
+    value.map(timestamp_from_datetime).transpose()
+}
+
 fn loop_view(record: &ProjectLoopRecord, counts: LoopCounts) -> ApiResult<ProjectLoopView> {
     Ok(ProjectLoopView {
         project_id: ProjectId::from_uuid(record.project_id),
@@ -97,6 +110,11 @@ fn loop_view(record: &ProjectLoopRecord, counts: LoopCounts) -> ApiResult<Projec
         updated_by: record.updated_by.map(AccountId::from_uuid),
         updated_at: timestamp_from_datetime(record.updated_at)?,
         revision: record.revision,
+        stop_reason: record.stop_reason,
+        stop_detail: record.stop_detail.clone(),
+        stopped_at: optional_timestamp(record.stopped_at)?,
+        stopped_by: record.stopped_by.map(AccountId::from_uuid),
+        deadline_at: optional_timestamp(record.deadline_at)?,
     })
 }
 
@@ -166,13 +184,23 @@ async fn set_loop_state(
     {
         return Err(revision_conflict_error(current.revision));
     }
-    let updated = crate::supervisor::set_project_loop_state_in_tx(
+    let deadline_at = match (target, body.deadline_at) {
+        (ProjectLoopState::Active, Some(value)) => Some(datetime_from_timestamp(value)?),
+        _ => None,
+    };
+    let options = ProjectLoopTransitionOptions {
+        stop_reason: None,
+        stop_detail: None,
+        deadline_at,
+    };
+    let updated = crate::supervisor::apply_project_loop_transition_in_tx(
         &mut tx,
         project_id,
         target,
         expected,
         Some(actor.account_id),
         now,
+        &options,
     )
     .await
     .map_err(ApiError::from)?;
@@ -228,4 +256,61 @@ async fn drain_loop(
         ProjectLoopState::Draining,
     )
     .await
+}
+
+async fn stop_loop(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project_id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let if_match = parse_if_match(request.headers())?;
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    lock_and_authorize_project(
+        tx.as_mut(),
+        &actor,
+        project_id,
+        Capability::ProjectLoopManage,
+        &["project:write"],
+    )
+    .await?;
+    let body: LoopStopRequest = read_json_body_or_default(request).await?;
+    validate_body(&body)?;
+    let now = state.auth().now();
+    let current = crate::queue::tx::ensure_project_loop_in_tx(&mut tx, project_id, now)
+        .await
+        .map_err(map_queue_error)?;
+    check_expected_revision(body.expected_revision, if_match, current.revision)?;
+    let expected = body.expected_revision.or(if_match);
+    if let Some(expected) = expected
+        && expected != current.revision
+    {
+        return Err(revision_conflict_error(current.revision));
+    }
+    let options = ProjectLoopTransitionOptions {
+        stop_reason: Some(body.reason.unwrap_or(ProjectLoopStopReason::StoppedByHuman)),
+        stop_detail: body.detail,
+        deadline_at: None,
+    };
+    let updated = crate::supervisor::apply_project_loop_transition_in_tx(
+        &mut tx,
+        project_id,
+        ProjectLoopState::Stopped,
+        expected,
+        Some(actor.account_id),
+        now,
+        &options,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    crate::supervisor::wake(crate::supervisor::WakeReason::LoopChanged);
+    let counts = load_loop_counts(&state, project_id).await?;
+    json_ok(&loop_view(&updated, counts)?, Some(updated.revision))
 }

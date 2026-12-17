@@ -180,7 +180,7 @@ impl CommandCompletionStatus {
     }
 }
 
-/// Minimal project loop claim-gating state (`active`, `paused`, `draining`).
+/// Minimal project loop claim-gating state (`active`, `paused`, `draining`, `stopped`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectLoopState {
@@ -190,6 +190,8 @@ pub enum ProjectLoopState {
     Paused,
     /// Claim eligibility is draining; existing leases finish.
     Draining,
+    /// Claim eligibility is stopped; existing leases finish and a human/restart is required.
+    Stopped,
 }
 
 impl ProjectLoopState {
@@ -200,6 +202,7 @@ impl ProjectLoopState {
             Self::Active => "active",
             Self::Paused => "paused",
             Self::Draining => "draining",
+            Self::Stopped => "stopped",
         }
     }
 
@@ -210,10 +213,14 @@ impl ProjectLoopState {
             "active" => Some(Self::Active),
             "paused" => Some(Self::Paused),
             "draining" => Some(Self::Draining),
+            "stopped" => Some(Self::Stopped),
             _ => None,
         }
     }
 }
+
+/// Typed loop stop reason persisted alongside `project_loops.stop_reason`.
+pub use atrium_contracts::ops::ProjectLoopStopReason;
 
 /// Source of a recorded review decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -636,6 +643,18 @@ pub struct ProjectLoopRecord {
     pub updated_by: Option<Uuid>,
     /// Last update timestamp.
     pub updated_at: OffsetDateTime,
+    /// Typed stop or pause reason, when present.
+    pub stop_reason: Option<ProjectLoopStopReason>,
+    /// Bounded human-readable stop or pause detail.
+    pub stop_detail: Option<String>,
+    /// When the loop was stopped.
+    pub stopped_at: Option<OffsetDateTime>,
+    /// Account that stopped the loop, when human-initiated.
+    pub stopped_by: Option<Uuid>,
+    /// Wall-clock deadline for the active loop.
+    pub deadline_at: Option<OffsetDateTime>,
+    /// Start of the current loop run (scopes repeated-failure streak after resume).
+    pub started_at: Option<OffsetDateTime>,
 }
 
 /// Persisted worker registration row.
@@ -1203,6 +1222,17 @@ pub struct SetProjectLoopStateRequest {
     pub actor_account_id: Option<Uuid>,
     /// Explicit server timestamp.
     pub now: OffsetDateTime,
+}
+
+/// Optional stop/deadline metadata attached to a project loop transition.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectLoopTransitionOptions {
+    /// Typed stop reason (defaults to `stopped_by_human` when targeting `stopped`).
+    pub stop_reason: Option<ProjectLoopStopReason>,
+    /// Bounded human-readable stop detail.
+    pub stop_detail: Option<String>,
+    /// Explicit new deadline when transitioning to `active`.
+    pub deadline_at: Option<OffsetDateTime>,
 }
 
 /// Input for creating a task through the queue/task persistence helper.

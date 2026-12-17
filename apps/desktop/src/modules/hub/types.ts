@@ -1367,7 +1367,7 @@ export interface ProjectMetricsView {
     }>;
   };
   loop_summary: {
-    state: "active" | "paused" | "draining" | string;
+    state: "active" | "paused" | "draining" | "stopped" | string;
     revision: number;
     ready_tasks: number;
     running_tasks: number;
@@ -1375,6 +1375,10 @@ export interface ProjectMetricsView {
     needs_attention_tasks: number;
     queued_commands: number;
     active_commands: number;
+    stop_reason?: string;
+    stop_detail?: string;
+    stopped_at?: string;
+    deadline_at?: string;
   };
   /** Per-role capacity/queue/run metrics and hiring projection (P9 additive). */
   role_metrics?: RoleMetricsView[];

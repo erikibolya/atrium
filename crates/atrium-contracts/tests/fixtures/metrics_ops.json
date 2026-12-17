@@ -216,6 +216,7 @@
       "active": 1,
       "paused": 1,
       "draining": 1,
+      "stopped": 0,
       "total": 3
     }
   },

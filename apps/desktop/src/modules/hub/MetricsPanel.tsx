@@ -3,9 +3,43 @@ import { BarChart3, ExternalLink, RefreshCw } from "lucide-react";
 import { Badge, Button, Input, Select } from "@atrium/ui";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
+import type { HubI18n, HubMessageKey } from "./catalog";
 import type { HubApi, ProjectMetricsQuery, ProjectMetricsView } from "./types";
 
 const UTC_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
+
+const LOOP_STATE_KEYS: Record<string, HubMessageKey> = {
+  active: "metrics.loopState.active",
+  paused: "metrics.loopState.paused",
+  draining: "metrics.loopState.draining",
+  stopped: "metrics.loopState.stopped",
+};
+
+function loopStateLabel(t: HubI18n["t"], state: string): string {
+  const key = LOOP_STATE_KEYS[state];
+  return key ? t(key) : state;
+}
+
+function stopReasonLabel(t: HubI18n["t"], reason: string | undefined): string {
+  if (!reason) return "";
+  const key = `metrics.loopStopReason.${reason}` as HubMessageKey;
+  return key in LOOP_STOP_REASON_KEYS ? t(key) : reason;
+}
+
+const LOOP_STOP_REASON_KEYS: Record<string, true> = {
+  "metrics.loopStopReason.stopped_by_human": true,
+  "metrics.loopStopReason.queue_empty": true,
+  "metrics.loopStopReason.budget_exhausted": true,
+  "metrics.loopStopReason.deadline": true,
+  "metrics.loopStopReason.repeated_failure": true,
+  "metrics.loopStopReason.no_progress": true,
+  "metrics.loopStopReason.paused_by_human": true,
+  "metrics.loopStopReason.paused_by_schedule": true,
+  "metrics.loopStopReason.paused_for_deploy": true,
+  "metrics.loopStopReason.opencode_unavailable": true,
+  "metrics.loopStopReason.max_attempts": true,
+  "metrics.loopStopReason.unexpected_error": true,
+};
 
 export interface MetricsPanelProps {
   api: HubApi;
@@ -615,7 +649,28 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
                     {t("metrics.loop")}
                   </h3>
                   <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
-                    <StatRow label={t("metrics.loopState")} value={metrics.loop_summary.state} />
+                    <StatRow
+                      label={t("metrics.loopState")}
+                      value={loopStateLabel(t, metrics.loop_summary.state)}
+                    />
+                    {metrics.loop_summary.stop_reason ? (
+                      <StatRow
+                        label={t("metrics.stopReason")}
+                        value={stopReasonLabel(t, metrics.loop_summary.stop_reason)}
+                      />
+                    ) : null}
+                    {metrics.loop_summary.stop_detail ? (
+                      <StatRow
+                        label={t("metrics.stopDetail")}
+                        value={metrics.loop_summary.stop_detail}
+                      />
+                    ) : null}
+                    {metrics.loop_summary.deadline_at ? (
+                      <StatRow
+                        label={t("metrics.deadline")}
+                        value={i18n.formatDate(metrics.loop_summary.deadline_at)}
+                      />
+                    ) : null}
                     <StatRow
                       label={t("metrics.readyTasks")}
                       value={i18n.formatNumber(metrics.loop_summary.ready_tasks)}

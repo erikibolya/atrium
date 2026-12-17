@@ -395,9 +395,9 @@ pub struct CostMetricsView {
 }
 
 /// Project loop state and current work counters from the same snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectLoopSummaryView {
-    /// Persisted loop state (`active`, `paused`, `draining`).
+    /// Persisted loop state (`active`, `paused`, `draining`, `stopped`).
     pub state: ProjectLoopState,
     /// Optimistic concurrency revision of the loop row.
     pub revision: u64,
@@ -415,6 +415,18 @@ pub struct ProjectLoopSummaryView {
     pub queued_commands: u64,
     /// `worker_commands` currently `claimed` or `running`.
     pub active_commands: u64,
+    /// Typed stop or pause reason, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<crate::ops::ProjectLoopStopReason>,
+    /// Bounded human-readable stop/pause detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_detail: Option<String>,
+    /// When the loop was stopped, if stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<Timestamp>,
+    /// Optional wall-clock loop deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<Timestamp>,
 }
 
 /// Response for `GET /api/v1/projects/{project_id}/metrics`.
@@ -637,6 +649,8 @@ pub struct LoopStateCountsView {
     pub paused: u64,
     /// Projects with loop `draining`.
     pub draining: u64,
+    /// Projects with loop `stopped`.
+    pub stopped: u64,
     /// Total project loops.
     pub total: u64,
 }
@@ -696,6 +710,18 @@ pub struct ProjectQueueSummaryView {
     pub active_commands: u64,
     /// Active runs (`starting`/`running`/`waiting_for_approval`).
     pub active_runs: u64,
+    /// Typed loop stop or pause reason, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_stop_reason: Option<crate::ops::ProjectLoopStopReason>,
+    /// Bounded human-readable loop stop/pause detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_stop_detail: Option<String>,
+    /// When the loop was stopped, if stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_stopped_at: Option<Timestamp>,
+    /// Optional wall-clock loop deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_deadline_at: Option<Timestamp>,
 }
 
 /// Response for `GET /api/v1/ops/queue`.

@@ -922,28 +922,23 @@ async fn budget_wait_keeps_task_ready_cancels_queued_command_and_clears_on_raise
         )
         .await
         .expect("limits");
-    let mut tx = pool.begin().await.expect("tx");
-    append_spend_entry_in_tx(
-        &mut tx,
-        &NewSpendEntry {
-            project_id: project,
-            task_id: task,
-            run_id: None,
-            attempt: None,
-            source: "test_adjustment".to_owned(),
-            idempotency_key: format!("p301-spend-{task}"),
-            cost_micros: 10,
-            tokens_in: 0,
-            tokens_out: 0,
-            cost_known: true,
-            tokens_known: true,
-            occurred_at: fixed(0),
-            created_at: fixed(0),
-        },
+    // A temporary active reservation keeps the task in budget *wait* (recorded spend is zero, so
+    // the durable budget hard-stop gate does not stop the loop).
+    sqlx::query(
+        "INSERT INTO budget_reservations \
+         (id, project_id, task_id, reservation_key, cost_micros, tokens, status, expires_at, \
+          created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 10, 0, 'active', $5, $6, $6)",
     )
+    .bind(Uuid::now_v7())
+    .bind(project)
+    .bind(task)
+    .bind(format!("p301-wait-{task}"))
+    .bind(fixed(3_600))
+    .bind(fixed(0))
+    .execute(pool)
     .await
-    .expect("spend");
-    tx.commit().await.expect("commit spend");
+    .expect("reservation");
 
     let service = SupervisorService::new(pool.clone());
     let waited = service.tick(fixed(1)).await.expect("wait tick");
