@@ -256,4 +256,32 @@ impl OpenCodeError {
             Self::Timeout { stage, .. } | Self::Cancelled { stage } => stage,
         }
     }
+
+    /// Complete redacted diagnostic including operation, HTTP status or timeout stage when present.
+    #[must_use]
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Config { message } => format!("configuration error: {message}"),
+            Self::Offline { operation, message } => {
+                format!("unavailable during {operation}: {message}")
+            }
+            Self::HttpStatus {
+                operation,
+                status,
+                message,
+            } => format!("{operation} returned HTTP {status}: {message}"),
+            Self::Protocol { operation, message } => {
+                format!("protocol error during {operation}: {message}")
+            }
+            Self::VersionMismatch { expected, actual } => {
+                format!("version {actual} is not supported (expected one of: {expected:?})")
+            }
+            Self::Timeout { stage, timeout_ms } => {
+                format!("timed out during {stage} after {timeout_ms} ms")
+            }
+            Self::Cancelled { stage } => format!("cancelled during {stage}"),
+            Self::Interrupted { message } => format!("session was interrupted: {message}"),
+            Self::AgentFailed { message, .. } => format!("agent failed: {message}"),
+        }
+    }
 }

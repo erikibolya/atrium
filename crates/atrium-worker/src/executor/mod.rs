@@ -690,18 +690,11 @@ pub(super) fn open_code_failure(
     stage: &str,
 ) -> ExecFailure {
     let reason = error.failure_reason();
-    let detail = match error {
-        OpenCodeError::Timeout {
-            stage: timeout_stage,
-            timeout_ms,
-        } => format!("timed out during {timeout_stage} after {timeout_ms} ms"),
-        _ => error.message().to_owned(),
-    };
     let mut failure = ExecFailure::new(
         reason,
         error.code(),
         error.retryable(),
-        format!("OpenCode {stage} failed: {detail}"),
+        format!("OpenCode {stage} failed: {}", error.detail()),
         redactor,
     )
     .with_class(error.failure_class());

@@ -969,9 +969,11 @@ impl OpenCodeClient {
                 }
                 match self.health().await {
                     Ok(health) => return Ok(health),
-                    Err(OpenCodeError::Offline { .. })
-                        if TokioInstant::now() < startup_deadline =>
-                    {
+                    Err(error) if startup_health_error_is_retryable(&error) => {
+                        if TokioInstant::now() >= startup_deadline {
+                            let _ = self.stop_runtime().await;
+                            return Err(OpenCodeError::timeout("startup", process.startup_timeout));
+                        }
                         let remaining =
                             startup_deadline.saturating_duration_since(TokioInstant::now());
                         let wait = process.startup_poll_interval.min(remaining);
@@ -979,10 +981,6 @@ impl OpenCodeClient {
                             return Err(OpenCodeError::timeout("startup", process.startup_timeout));
                         }
                         tokio::time::sleep(wait).await;
-                    }
-                    Err(OpenCodeError::Offline { .. }) => {
-                        let _ = self.stop_runtime().await;
-                        return Err(OpenCodeError::timeout("startup", process.startup_timeout));
                     }
                     Err(error) => {
                         let _ = self.stop_runtime().await;
@@ -1325,5 +1323,50 @@ async fn wait_cancelled(cancel: &CancelToken) {
         if cancel.is_cancelled() {
             return;
         }
+    }
+}
+
+fn startup_health_error_is_retryable(error: &OpenCodeError) -> bool {
+    matches!(error, OpenCodeError::Offline { .. })
+        || matches!(
+            error,
+            OpenCodeError::HttpStatus { status, .. }
+                if *status == 408 || *status == 429 || (500..=599).contains(status)
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::startup_health_error_is_retryable;
+    use crate::opencode::OpenCodeError;
+
+    #[test]
+    fn startup_health_retries_only_transient_offline_and_http_statuses() {
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert!(
+                startup_health_error_is_retryable(&OpenCodeError::http_status(
+                    "health",
+                    status,
+                    "temporary"
+                )),
+                "HTTP {status} should be retried during startup"
+            );
+        }
+        for status in [400, 401, 403, 404, 405] {
+            assert!(
+                !startup_health_error_is_retryable(&OpenCodeError::http_status(
+                    "health",
+                    status,
+                    "permanent"
+                )),
+                "HTTP {status} should fail startup immediately"
+            );
+        }
+        assert!(startup_health_error_is_retryable(&OpenCodeError::offline(
+            "health", "starting"
+        )));
+        assert!(!startup_health_error_is_retryable(
+            &OpenCodeError::protocol("health", "malformed")
+        ));
     }
 }

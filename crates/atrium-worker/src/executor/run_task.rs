@@ -1998,7 +1998,7 @@ fn failure_agent_stats(failure: &SessionFailure, redactor: &ExecRedactor) -> Opt
 fn reviewer_failure_from_session(failure: &SessionFailure, redactor: &ExecRedactor) -> ExecFailure {
     let mut exec_failure = reviewer_config_failure(
         "reviewer_config_failed",
-        format!("Reviewer was unavailable: {}", failure.error.message()),
+        format!("Reviewer was unavailable: {}", failure.error.detail()),
         redactor,
     )
     .with_diagnostic("stage", json!("reviewer"), redactor)
