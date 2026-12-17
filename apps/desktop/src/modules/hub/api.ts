@@ -316,6 +316,15 @@ export function createHubApi(transport: HubTransport): HubApi {
       return data;
     },
 
+    async listProjectTasks(projectId): Promise<TaskView[]> {
+      return collectPages<TaskView>(
+        transport,
+        `/api/v1/projects/${encodeURIComponent(projectId)}/tasks`,
+        { limit: 200 },
+        (body) => body as { items: TaskView[]; has_more?: boolean; next_cursor?: string },
+      );
+    },
+
     async getTask(taskId): Promise<TaskView> {
       const { data } = await send<TaskView>(transport, {
         method: "GET",

@@ -177,6 +177,7 @@ export interface TaskView {
   id: string;
   project_id: string;
   parent_id?: string;
+  depends_on_task_ids?: string[];
   title: string;
   description?: string;
   kind: TaskKind;
@@ -295,6 +296,7 @@ export interface CreateTaskInput {
   acceptance_criteria?: string;
   retry_guidance?: string;
   role_key?: string;
+  depends_on_task_ids?: string[];
 }
 
 export interface IntakeAttachmentInput {
@@ -335,6 +337,7 @@ export interface UpdateTaskInput {
   acceptance_criteria?: string | null;
   retry_guidance?: string | null;
   role_key?: string | null;
+  depends_on_task_ids?: string[] | null;
   expected_revision?: number;
 }
 
@@ -1491,6 +1494,7 @@ export interface HubApi {
     projectId: string,
     query?: ProjectArtifactsQuery,
   ): Promise<ArtifactPage>;
+  listProjectTasks(projectId: string): Promise<TaskView[]>;
   getTask(taskId: string): Promise<TaskView>;
   updateTask(taskId: string, input: UpdateTaskInput): Promise<TaskView>;
   updateRetryGuidance(taskId: string, input: UpdateRetryGuidanceInput): Promise<TaskView>;

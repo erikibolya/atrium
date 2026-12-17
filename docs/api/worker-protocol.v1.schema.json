@@ -2009,6 +2009,15 @@
           "description": "Child task acceptance criteria.",
           "type": "string"
         },
+        "depends_on": {
+          "description": "Zero-based indices of earlier sibling tasks that must finish before this task can run.",
+          "items": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
         "description": {
           "description": "Child task description.",
           "type": "string"

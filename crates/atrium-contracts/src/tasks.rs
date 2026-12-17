@@ -18,6 +18,8 @@ use crate::validation::{
 
 /// Maximum task title length.
 pub const MAX_TASK_TITLE_CHARS: usize = 200;
+/// Maximum number of direct task dependencies per task.
+pub const MAX_TASK_DEPENDENCIES: usize = 100;
 /// Maximum task description/acceptance/retry-guidance length.
 pub const MAX_TASK_TEXT_CHARS: usize = 16_000;
 /// Maximum intake message length.
@@ -133,6 +135,9 @@ pub struct TaskView {
     /// Parent goal task when this task is a child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<TaskId>,
+    /// Task ids that must be `done` before this task may be claimed.
+    #[serde(default)]
+    pub depends_on_task_ids: Vec<TaskId>,
     /// Short title.
     pub title: String,
     /// Optional description.
@@ -231,6 +236,9 @@ pub struct CreateTaskRequest {
     /// Optional role key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
+    /// Task ids in the same project that must be `done` before this task can be claimed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on_task_ids: Vec<TaskId>,
 }
 
 impl Validate for CreateTaskRequest {
@@ -265,6 +273,11 @@ impl Validate for CreateTaskRequest {
                 1_000_000,
             );
         }
+        push_dependency_issues(
+            &mut issues,
+            "/depends_on_task_ids",
+            &self.depends_on_task_ids,
+        );
         issues
     }
 }
@@ -314,6 +327,14 @@ pub struct UpdateTaskRequest {
         deserialize_with = "crate::common::deserialize_double_option"
     )]
     pub role_key: Option<Option<String>>,
+    /// New dependencies; omitted leaves them unchanged, `null` clears them, an array replaces
+    /// them (an empty array also clears).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::deserialize_double_option"
+    )]
+    pub depends_on_task_ids: Option<Option<Vec<TaskId>>>,
     /// Expected current revision (alternative to `If-Match`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<u64>,
@@ -361,13 +382,17 @@ impl Validate for UpdateTaskRequest {
                 1_000_000,
             );
         }
+        if let Some(Some(dependencies)) = &self.depends_on_task_ids {
+            push_dependency_issues(&mut issues, "/depends_on_task_ids", dependencies);
+        }
         let has_mutation = self.title.is_some()
             || self.description.is_some()
             || self.priority.is_some()
             || self.parent_id.is_some()
             || self.acceptance_criteria.is_some()
             || self.retry_guidance.is_some()
-            || self.role_key.is_some();
+            || self.role_key.is_some()
+            || self.depends_on_task_ids.is_some();
         if !has_mutation {
             issues.push(ValidationIssue::body(
                 "",
@@ -376,6 +401,26 @@ impl Validate for UpdateTaskRequest {
             ));
         }
         issues
+    }
+}
+
+fn push_dependency_issues(issues: &mut Vec<ValidationIssue>, base: &str, dependencies: &[TaskId]) {
+    if dependencies.len() > MAX_TASK_DEPENDENCIES {
+        issues.push(ValidationIssue::body(
+            base,
+            "too_long",
+            format!("At most {MAX_TASK_DEPENDENCIES} task dependencies are allowed."),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, dependency) in dependencies.iter().enumerate() {
+        if !seen.insert(*dependency) {
+            issues.push(ValidationIssue::body(
+                format!("{base}/{index}"),
+                "duplicate",
+                "Task dependency ids must be unique.",
+            ));
+        }
     }
 }
 

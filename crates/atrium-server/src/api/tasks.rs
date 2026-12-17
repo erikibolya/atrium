@@ -53,11 +53,12 @@ use crate::audit::AuditRecord;
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult};
+use crate::queue::dependencies::{hydrate_task_dependencies, remove_task_dependency_edges_in_tx};
 use crate::queue::rows::{TASK_COLUMNS, map_run_row, map_task_row};
 use crate::queue::{
     CancelTaskRequest, CreateTaskInput, NewEvent, QueueActor, QueueService, QueueTaskRequest,
-    TaskRecord, UpdateTaskInput, append_event_in_tx, create_task_in_tx, load_task_in_tx,
-    lock_task_in_tx, update_task_in_tx,
+    TaskRecord, UpdateTaskInput, append_event_in_tx, create_task_with_dependencies_in_tx,
+    load_task_in_tx, lock_task_in_tx, update_task_with_dependencies_in_tx,
 };
 
 const TASK_LIST_LIMIT_DEFAULT: u32 = 50;
@@ -84,6 +85,12 @@ pub(crate) fn task_view(task: &TaskRecord) -> ApiResult<TaskView> {
         id: TaskId::from_uuid(task.id),
         project_id: ProjectId::from_uuid(task.project_id),
         parent_id: task.parent_id.map(TaskId::from_uuid),
+        depends_on_task_ids: task
+            .depends_on_task_ids
+            .iter()
+            .copied()
+            .map(TaskId::from_uuid)
+            .collect(),
         title: task.title.clone(),
         description: (!task.description.is_empty()).then(|| task.description.clone()),
         kind: WireTaskKind::from(task.kind),
@@ -453,10 +460,22 @@ async fn list_tasks(
         .map_err(|error| database_error(&error))?;
     let page_size = usize::try_from(limit).map_err(|_| ApiError::internal_error())?;
     let has_more = rows.len() > page_size;
-    let mut items = Vec::with_capacity(rows.len().min(page_size));
+    let mut page_tasks = rows
+        .iter()
+        .take(page_size)
+        .map(|row| map_task_row(row).map_err(map_queue_error))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let mut conn = state
+        .pool()
+        .acquire()
+        .await
+        .map_err(|error| database_error(&error))?;
+    hydrate_task_dependencies(&mut conn, &mut page_tasks)
+        .await
+        .map_err(map_queue_error)?;
+    let mut items = Vec::with_capacity(page_tasks.len());
     let mut last_cursor = None;
-    for row in rows.iter().take(page_size) {
-        let task = map_task_row(row).map_err(map_queue_error)?;
+    for task in page_tasks {
         let key = match sort.field {
             TaskSortField::CreatedAt => datetime_micros(task.created_at)?,
             TaskSortField::UpdatedAt => datetime_micros(task.updated_at)?,
@@ -527,7 +546,12 @@ async fn create_task(
         actor: actor.queue_actor(),
         now,
     };
-    let task = create_task_in_tx(&mut tx, &input)
+    let dependencies: Vec<Uuid> = body
+        .depends_on_task_ids
+        .iter()
+        .map(|id| id.as_uuid())
+        .collect();
+    let task = create_task_with_dependencies_in_tx(&mut tx, &input, &dependencies)
         .await
         .map_err(map_queue_error)?;
     tx.commit().await.map_err(|error| database_error(&error))?;
@@ -581,6 +605,13 @@ async fn update_task(
     let body: UpdateTaskRequest = read_json_body(request).await?;
     validate_body(&body)?;
     check_expected_revision(body.expected_revision, if_match, task.revision)?;
+    let dependencies = body.depends_on_task_ids.map(|value| {
+        value
+            .unwrap_or_default()
+            .into_iter()
+            .map(TaskId::as_uuid)
+            .collect::<Vec<_>>()
+    });
     let input = UpdateTaskInput {
         task_id,
         expected_revision: body.expected_revision.or(if_match),
@@ -594,7 +625,7 @@ async fn update_task(
         actor: actor.queue_actor(),
         now: state.auth().now(),
     };
-    let updated = update_task_in_tx(&mut tx, &input)
+    let updated = update_task_with_dependencies_in_tx(&mut tx, &input, dependencies)
         .await
         .map_err(map_queue_error)?;
     tx.commit().await.map_err(|error| database_error(&error))?;
@@ -696,6 +727,9 @@ async fn delete_task(
     .await
     .map_err(|error| database_error(&error))?
     .rows_affected();
+    let removed_dependency_edges = remove_task_dependency_edges_in_tx(&mut tx, task.id)
+        .await
+        .map_err(map_queue_error)?;
 
     let event = NewEvent::new(
         "task.deleted",
@@ -707,6 +741,7 @@ async fn delete_task(
             "status": task.status.as_str(),
             "deleted": true,
             "soft_deleted_artifacts": soft_deleted_artifacts,
+            "removed_dependency_edges": removed_dependency_edges,
         }),
         now,
     )
@@ -727,6 +762,7 @@ async fn delete_task(
             "status": task.status.as_str(),
             "deleted": true,
             "soft_deleted_artifacts": soft_deleted_artifacts,
+            "removed_dependency_edges": removed_dependency_edges,
         }));
     record_audit_in_tx(&mut tx, &context, audit).await?;
 

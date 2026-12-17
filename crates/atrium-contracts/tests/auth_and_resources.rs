@@ -651,6 +651,7 @@ fn task_dtos_and_goal_summary() {
         id: id(TASK_ID),
         project_id: id(PROJECT_ID),
         parent_id: None,
+        depends_on_task_ids: vec![],
         title: "Implement contracts".to_owned(),
         description: Some("Fixture task".to_owned()),
         kind: TaskKind::Implementation,
@@ -683,6 +684,7 @@ fn task_dtos_and_goal_summary() {
         acceptance_criteria: Some("Visible proof".to_owned()),
         retry_guidance: None,
         role_key: Some("programmer".to_owned()),
+        depends_on_task_ids: vec![],
     };
     assert!(create.validate().is_ok());
     assert_roundtrip(&create);
@@ -702,11 +704,40 @@ fn task_dtos_and_goal_summary() {
         acceptance_criteria: None,
         retry_guidance: None,
         role_key: Some("x".repeat(65)),
+        depends_on_task_ids: vec![],
     };
     let issues = bad_create.validate().unwrap_err();
     assert!(issues.iter().any(|issue| issue.path == "/title"));
     assert!(issues.iter().any(|issue| issue.path == "/description"));
     assert!(issues.iter().any(|issue| issue.path == "/priority"));
+
+    let dependency = id(TASK_ID);
+    let mut with_dependency = create.clone();
+    with_dependency.depends_on_task_ids = vec![dependency];
+    assert!(with_dependency.validate().is_ok());
+    let roundtripped: CreateTaskRequest =
+        serde_json::from_value(serde_json::to_value(&with_dependency).unwrap()).unwrap();
+    assert_eq!(roundtripped.depends_on_task_ids, vec![dependency]);
+    let missing_default: CreateTaskRequest =
+        serde_json::from_value(json!({"title": "No deps"})).unwrap();
+    assert!(missing_default.depends_on_task_ids.is_empty());
+    let duplicate_dependencies = CreateTaskRequest {
+        depends_on_task_ids: vec![dependency, dependency],
+        ..create.clone()
+    };
+    let issues = duplicate_dependencies.validate().unwrap_err();
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.path == "/depends_on_task_ids/1" && issue.code == "duplicate")
+    );
+    let too_many_dependencies = CreateTaskRequest {
+        depends_on_task_ids: (0..=atrium_contracts::tasks::MAX_TASK_DEPENDENCIES)
+            .map(|_| dependency)
+            .collect(),
+        ..create.clone()
+    };
+    assert!(too_many_dependencies.validate().is_err());
 
     let update = UpdateTaskRequest {
         title: Some("Renamed".to_owned()),
@@ -716,6 +747,7 @@ fn task_dtos_and_goal_summary() {
         acceptance_criteria: None,
         retry_guidance: None,
         role_key: Some(None),
+        depends_on_task_ids: None,
         expected_revision: Some(4),
     };
     assert!(update.validate().is_ok());
@@ -723,7 +755,24 @@ fn task_dtos_and_goal_summary() {
     let value = serde_json::to_value(&update).unwrap();
     assert_eq!(value["description"], serde_json::Value::Null);
     assert!(value.get("parent_id").is_none());
+    assert!(value.get("depends_on_task_ids").is_none());
     assert!(UpdateTaskRequest::default().validate().is_err());
+    let clear_dependencies: UpdateTaskRequest =
+        serde_json::from_value(json!({"depends_on_task_ids": null})).unwrap();
+    assert_eq!(clear_dependencies.depends_on_task_ids, Some(None));
+    assert!(clear_dependencies.validate().is_ok());
+    let set_dependencies: UpdateTaskRequest =
+        serde_json::from_value(json!({"depends_on_task_ids": [dependency]})).unwrap();
+    assert_eq!(
+        set_dependencies.depends_on_task_ids,
+        Some(Some(vec![dependency]))
+    );
+    assert!(set_dependencies.validate().is_ok());
+    let duplicate_update = UpdateTaskRequest {
+        depends_on_task_ids: Some(Some(vec![dependency, dependency])),
+        ..UpdateTaskRequest::default()
+    };
+    assert!(duplicate_update.validate().is_err());
 
     let query = TaskListQuery {
         limit: Some(50),
@@ -795,6 +844,7 @@ impl TaskFixture for TaskView {
             id: id(TASK_ID),
             project_id: id(PROJECT_ID),
             parent_id: None,
+            depends_on_task_ids: vec![],
             title: "Implement contracts".to_owned(),
             description: None,
             kind: TaskKind::Implementation,

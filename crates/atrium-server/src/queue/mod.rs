@@ -41,12 +41,18 @@
 //!   are deterministic and never sleep. Production callers pass the server clock; worker-supplied
 //!   timestamps never decide expiry.
 
+pub mod dependencies;
 pub mod error;
 pub mod model;
 pub mod rows;
 pub mod service;
 pub mod tx;
 
+pub use dependencies::{
+    MAX_TASK_DEPENDENCIES, hydrate_task_dependencies, load_task_dependency_ids,
+    load_task_dependency_map, remove_task_dependency_edges_in_tx, sync_task_dependencies_in_tx,
+    task_dependencies_satisfied, validate_task_dependency_ids,
+};
 pub use error::QueueError;
 pub use model::{
     AppendWorkerEventsRequest, CancelCommandRequest, CancelTaskRequest, ClaimContext,
@@ -72,8 +78,9 @@ pub use service::{
 };
 pub use tx::{
     NewEvent, append_event_in_tx, cancel_command_in_tx, cancel_task_in_tx, create_task_in_tx,
-    enqueue_merge_run_in_tx, enqueue_run_task_in_tx, insert_review_decision_in_tx, load_run_in_tx,
-    load_task_in_tx, lock_run_in_tx, lock_task_in_tx, record_audit_in_tx,
-    set_project_loop_state_in_tx, transition_run_in_tx, transition_task_in_tx, update_run_in_tx,
-    update_task_in_tx, update_task_review_state_in_tx,
+    create_task_with_dependencies_in_tx, enqueue_merge_run_in_tx, enqueue_run_task_in_tx,
+    insert_review_decision_in_tx, load_run_in_tx, load_task_in_tx, lock_run_in_tx, lock_task_in_tx,
+    record_audit_in_tx, set_project_loop_state_in_tx, transition_run_in_tx, transition_task_in_tx,
+    update_run_in_tx, update_task_in_tx, update_task_review_state_in_tx,
+    update_task_with_dependencies_in_tx,
 };

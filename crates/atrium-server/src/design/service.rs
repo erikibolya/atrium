@@ -2542,6 +2542,12 @@ fn handoff_task_view(
         id: TaskId::from_uuid(task.id),
         project_id: atrium_contracts::ids::ProjectId::from_uuid(task.project_id),
         parent_id: task.parent_id.map(TaskId::from_uuid),
+        depends_on_task_ids: task
+            .depends_on_task_ids
+            .iter()
+            .copied()
+            .map(TaskId::from_uuid)
+            .collect(),
         title: task.title.clone(),
         description: (!task.description.is_empty()).then(|| task.description.clone()),
         kind: atrium_contracts::domain::TaskKind::from(task.kind),

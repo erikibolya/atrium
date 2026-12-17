@@ -1138,6 +1138,12 @@ pub fn task_view_from_record(task: &TaskRecord) -> ApiResult<TaskView> {
         id: TaskId::from_uuid(task.id),
         project_id: ProjectId::from_uuid(task.project_id),
         parent_id: task.parent_id.map(TaskId::from_uuid),
+        depends_on_task_ids: task
+            .depends_on_task_ids
+            .iter()
+            .copied()
+            .map(TaskId::from_uuid)
+            .collect(),
         title: task.title.clone(),
         description: (!task.description.is_empty()).then(|| task.description.clone()),
         kind: WireTaskKind::from(task.kind),

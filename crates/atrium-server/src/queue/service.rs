@@ -24,6 +24,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::auth::{generate_session_token, hash_secret, verify_hashed_secret};
+use crate::queue::dependencies::hydrate_task_dependencies;
 use crate::queue::error::QueueError;
 use crate::queue::model::{
     AppendWorkerEventsRequest, CancelCommandRequest, CancelTaskRequest, ClaimContext,
@@ -368,6 +369,10 @@ impl QueueService {
             "AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = c.task_id AND t.deleted_at IS NULL) ",
             "AND COALESCE((SELECT pl.state FROM project_loops pl WHERE pl.project_id = c.project_id), 'active') = 'active' ",
             "AND NOT EXISTS (SELECT 1 FROM project_schedules ps WHERE ps.project_id = c.project_id AND ps.enabled AND NOT atrium_schedule_open(ps.timezone, ps.windows, ps.manual_override_until, $3)) ",
+            // Task dependencies: every dependency must resolve to a non-deleted `done` task.
+            // Missing, soft-deleted, cancelled, blocked or otherwise non-done prerequisites hold
+            // the dependent task back (old AgentAtrium claim predicate semantics).
+            "AND NOT EXISTS (SELECT 1 FROM task_dependencies td LEFT JOIN tasks dep ON dep.id = td.depends_on_task_id AND dep.deleted_at IS NULL WHERE td.task_id = c.task_id AND (dep.id IS NULL OR dep.status <> 'done')) ",
             "ORDER BY c.priority DESC, c.created_at ASC, c.id ASC ",
             "FOR UPDATE OF c SKIP LOCKED LIMIT 1"
         );
@@ -422,6 +427,10 @@ impl QueueService {
             .await
             .map_err(|_| QueueError::Internal("schedule gate evaluation"))?
         {
+            tx.rollback().await?;
+            return Ok(ClaimAttempt::Empty);
+        }
+        if !crate::queue::dependencies::task_dependencies_satisfied(tx.as_mut(), task.id).await? {
             tx.rollback().await?;
             return Ok(ClaimAttempt::Empty);
         }
@@ -1294,6 +1303,27 @@ impl QueueService {
         Ok(task)
     }
 
+    /// Creates a task with validated dependency edges in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation/not-found/conflict or database errors.
+    pub async fn create_task_with_dependencies(
+        &self,
+        input: &CreateTaskInput,
+        depends_on_task_ids: &[Uuid],
+    ) -> Result<TaskRecord, QueueError> {
+        let mut tx = self.pool.begin().await?;
+        let task = crate::queue::tx::create_task_with_dependencies_in_tx(
+            &mut tx,
+            input,
+            depends_on_task_ids,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
     /// Loads one task by id.
     ///
     /// # Errors
@@ -1305,7 +1335,13 @@ impl QueueService {
             .bind(task_id)
             .fetch_optional(&self.pool)
             .await?;
-        row.as_ref().map(map_task_row).transpose()
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut tasks = vec![map_task_row(&row)?];
+        let mut conn = self.pool.acquire().await?;
+        hydrate_task_dependencies(&mut conn, &mut tasks).await?;
+        Ok(tasks.pop())
     }
 
     /// Lists tasks for one project with simple filters (P2-07 read model support).
@@ -1336,7 +1372,13 @@ impl QueueService {
             .push(" ORDER BY priority DESC, created_at ASC, id ASC LIMIT ")
             .push_bind(i64::from(limit));
         let rows = builder.build().fetch_all(&self.pool).await?;
-        rows.iter().map(map_task_row).collect()
+        let mut tasks = rows
+            .iter()
+            .map(map_task_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut conn = self.pool.acquire().await?;
+        hydrate_task_dependencies(&mut conn, &mut tasks).await?;
+        Ok(tasks)
     }
 
     /// Updates mutable task fields with validation and revision guard.
@@ -1347,6 +1389,27 @@ impl QueueService {
     pub async fn update_task(&self, input: &UpdateTaskInput) -> Result<TaskRecord, QueueError> {
         let mut tx = self.pool.begin().await?;
         let task = update_task_in_tx(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    /// Updates mutable task fields and optionally replaces dependency edges transactionally.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation/not-found/revision/conflict or database errors.
+    pub async fn update_task_with_dependencies(
+        &self,
+        input: &UpdateTaskInput,
+        depends_on_task_ids: Option<Vec<Uuid>>,
+    ) -> Result<TaskRecord, QueueError> {
+        let mut tx = self.pool.begin().await?;
+        let task = crate::queue::tx::update_task_with_dependencies_in_tx(
+            &mut tx,
+            input,
+            depends_on_task_ids,
+        )
+        .await?;
         tx.commit().await?;
         Ok(task)
     }
