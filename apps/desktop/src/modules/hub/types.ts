@@ -193,6 +193,9 @@ export interface TaskView {
   same_signature_streak: number;
   needs_attention_reason?: string;
   branch_name?: string;
+  autonomy_session_id?: string;
+  autonomy_proposal_id?: string;
+  autonomy_scope?: string;
   created_by?: string;
   updated_by?: string;
   revision: number;
@@ -1072,6 +1075,70 @@ export interface AutonomySessionView {
   report_error?: string;
   created_at: string;
   updated_at: string;
+  features?: AutonomyFeatureView[];
+}
+
+export interface AutonomyFeatureDecisionView {
+  decision: string;
+  actor: string;
+  actor_account_id?: string;
+  note?: string;
+  review_decision_id?: string;
+  task_status: string;
+  run_status: string;
+  merged: boolean;
+  merge_command_id?: string;
+  next_run_command_id?: string;
+  decided_at: string;
+}
+
+export interface AutonomyFeatureView {
+  task_id: string;
+  session_id: string;
+  proposal_id?: string;
+  title: string;
+  description?: string;
+  acceptance_criteria?: string;
+  status: string;
+  run_id?: string;
+  run_status?: string;
+  attempt_number?: number;
+  branch_name?: string;
+  commit_sha?: string;
+  merge_commit?: string;
+  verify_command?: string;
+  verify_exit_code?: number;
+  verify_output?: string;
+  reviewer_verdict?: string;
+  reviewer_feedback?: string;
+  reviewer_findings?: unknown[];
+  decision?: AutonomyFeatureDecisionView;
+  can_decide: boolean;
+  can_request_changes: boolean;
+}
+
+export type AutonomyFeatureDecision = "approve" | "request_changes" | "reject";
+
+export interface AutonomyFeatureDecisionInput {
+  decision: AutonomyFeatureDecision;
+  note?: string;
+  run_id: string;
+}
+
+export interface AutonomyFeatureDecisionResponse {
+  session_id: string;
+  task_id: string;
+  run_id: string;
+  decision: AutonomyFeatureDecision;
+  note?: string;
+  review_decision_id?: string;
+  task_status: string;
+  run_status: string;
+  merged: boolean;
+  merge_command_id?: string;
+  next_run_command_id?: string;
+  replayed: boolean;
+  feature: AutonomyFeatureView;
 }
 
 export interface AutonomyReportView {
@@ -1660,6 +1727,20 @@ export interface HubApi {
     sessionId: string,
     note?: string,
   ): Promise<AutonomyReportView>;
+  regenerateAutonomyReport(
+    projectId: string,
+    sessionId: string,
+  ): Promise<AutonomyReportView>;
+  listAutonomySessionFeatures(
+    projectId: string,
+    sessionId: string,
+  ): Promise<AutonomyFeatureView[]>;
+  decideAutonomyFeature(
+    projectId: string,
+    sessionId: string,
+    taskId: string,
+    input: AutonomyFeatureDecisionInput,
+  ): Promise<AutonomyFeatureDecisionResponse>;
   listAutonomyProposals(
     projectId: string,
     query?: { session_id?: string; state?: string },

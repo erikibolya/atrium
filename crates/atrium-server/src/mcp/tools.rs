@@ -702,6 +702,13 @@ fn task_view(task: &TaskRecord) -> Result<TaskView, McpError> {
         same_signature_streak: task.same_signature_streak,
         needs_attention_reason: task.needs_attention_reason.clone(),
         branch_name: task.branch_name.clone(),
+        autonomy_session_id: task
+            .autonomy_session_id
+            .map(atrium_contracts::ids::AutonomySessionId::from_uuid),
+        autonomy_proposal_id: task
+            .autonomy_proposal_id
+            .map(atrium_contracts::ids::AutonomyProposalId::from_uuid),
+        autonomy_scope: task.autonomy_scope.clone(),
         created_by: task.created_by.map(AccountId::from_uuid),
         updated_by: task.updated_by.map(AccountId::from_uuid),
         revision: task.revision,

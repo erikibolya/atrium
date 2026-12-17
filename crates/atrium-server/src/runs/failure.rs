@@ -5,13 +5,14 @@
 //! this module persists the resulting statuses with the P2-01 guarded transaction helpers and
 //! emits events/audit atomically.
 
-use atrium_core::{AttemptBudget, FailureReason, RunStatus, TaskStatus};
+use atrium_core::{AttemptBudget, FailureReason, RunFailureClassifier, RunStatus, TaskStatus};
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::queue::QueueActor;
+use crate::queue::parse_failure_reason;
 use crate::queue::rows::{TASK_COLUMNS, map_task_row};
 use crate::queue::tx::{
     enqueue_run_task_in_tx, lock_run_in_tx, lock_task_in_tx, record_audit_in_tx,
@@ -22,6 +23,31 @@ use crate::queue::{
     TaskTransitionInput, append_event_in_tx,
 };
 use crate::runs::evidence::{append_run_event_in_tx, redact_bounded};
+
+/// Classifies a persisted failed/timed-out/cancelled run using the shared core classifier.
+///
+/// Infrastructure-shaped failures (worker/OpenCode offline, worktree repair, locked worktree DLL
+/// verify copies `MSB3026`/`MSB3027`, timeouts, lease expiry/loss) are excluded from the repeated
+/// failure streak in both the supervisor loop and autonomy mid-session gates. A persisted
+/// `failure_class = infrastructure` marker always wins; unknown legacy reasons are not
+/// infrastructure.
+#[must_use]
+pub(crate) fn persisted_run_is_task_attributable(
+    failure_reason: Option<&str>,
+    failure_class: Option<&str>,
+    feedback: Option<&str>,
+) -> bool {
+    if failure_class == Some(atrium_core::FailureClass::Infrastructure.as_str()) {
+        return false;
+    }
+    match failure_reason {
+        Some(raw) => match parse_failure_reason(raw) {
+            Some(reason) => RunFailureClassifier::is_task_attributable(reason, feedback),
+            None => true,
+        },
+        None => true,
+    }
+}
 
 /// Blocks a task/run for a configuration failure without consuming the claimed agent attempt.
 ///

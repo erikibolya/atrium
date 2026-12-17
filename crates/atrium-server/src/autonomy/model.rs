@@ -3,7 +3,7 @@
 #![allow(missing_docs)]
 
 use atrium_contracts::time::Timestamp;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -331,6 +331,9 @@ pub struct AutonomySessionView {
     pub report_error: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// Feature cards for the session review surface (present on session detail reads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<AutonomyFeatureView>>,
 }
 
 /// `POST .../sessions/{session_id}/stop` optional request body.
@@ -466,6 +469,206 @@ pub struct AutonomyDecisionView {
     pub feedback: Option<String>,
     pub payload: Value,
     pub created_at: Timestamp,
+}
+
+/// Human decision on one autonomy-linked feature run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureDecision {
+    /// Approve the feature; the shared review service enqueues the merge when permitted.
+    Approve,
+    /// Request changes with a required note; the shared feedback gate requeues the task.
+    RequestChanges,
+    /// Reject the feature with a required note; the task is blocked and the branch kept.
+    Reject,
+}
+
+impl FeatureDecision {
+    /// Stable wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::RequestChanges => "request_changes",
+            Self::Reject => "reject",
+        }
+    }
+
+    /// Human review-decision verdict persisted in `review_decisions.verdict`.
+    #[must_use]
+    pub const fn review_verdict(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::RequestChanges => "request_changes",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FeatureDecision {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "approve" | "approved" => Ok(Self::Approve),
+            "reject" | "rejected" => Ok(Self::Reject),
+            "request_changes" | "requestchanges" | "changes" | "request_change" => {
+                Ok(Self::RequestChanges)
+            }
+            _ => Err(serde::de::Error::custom(
+                "decision must be approve, request_changes or reject",
+            )),
+        }
+    }
+}
+
+/// `POST .../sessions/{session_id}/features/{task_id}/decision` request body.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureDecisionRequest {
+    /// Approve, request changes or reject.
+    pub decision: FeatureDecision,
+    /// Optional note for approve; required non-empty note for request changes and reject.
+    #[serde(default, alias = "feedback")]
+    pub note: Option<String>,
+    /// Expected run id so a stale review page can never decide a newer run.
+    #[serde(alias = "runId")]
+    pub run_id: Uuid,
+}
+
+/// Persisted human decision on one feature run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomyFeatureDecisionView {
+    /// Decision label (`approve`, `request_changes`, `reject`).
+    pub decision: String,
+    /// Always `human` for this surface.
+    pub actor: String,
+    /// Deciding account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_account_id: Option<Uuid>,
+    /// Human note/feedback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Persisted review decision id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_decision_id: Option<Uuid>,
+    /// Task status after the decision.
+    pub task_status: String,
+    /// Run status after the decision.
+    pub run_status: String,
+    /// True when an approve authorized a merge command.
+    pub merged: bool,
+    /// Merge command id when authorized.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_command_id: Option<Uuid>,
+    /// Replacement run command id when the task returned to Ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run_command_id: Option<Uuid>,
+    /// When the decision was recorded.
+    pub decided_at: Timestamp,
+}
+
+/// Feature review card for an autonomy-linked task and its latest run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomyFeatureView {
+    /// Task id.
+    pub task_id: Uuid,
+    /// Owning autonomy session.
+    pub session_id: Uuid,
+    /// Proposal that created this task, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<Uuid>,
+    /// Task title.
+    pub title: String,
+    /// Task description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Task acceptance criteria.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance_criteria: Option<String>,
+    /// Persisted task status.
+    pub status: String,
+    /// Latest run id, when a run exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<Uuid>,
+    /// Latest run status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_status: Option<String>,
+    /// Latest run attempt number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_number: Option<u32>,
+    /// Latest run branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    /// Latest run head commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    /// Latest run merge commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_commit: Option<String>,
+    /// Verify command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
+    /// Verify exit code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_exit_code: Option<i32>,
+    /// Bounded verify output excerpt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_output: Option<String>,
+    /// Latest reviewer-agent verdict (`approve`/`reject`/`error`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer_verdict: Option<String>,
+    /// Latest reviewer-agent feedback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer_feedback: Option<String>,
+    /// Latest reviewer-agent findings array.
+    #[serde(default)]
+    pub reviewer_findings: Value,
+    /// Persisted human decision, when made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<AutonomyFeatureDecisionView>,
+    /// True when a human decision can be applied to the latest run now.
+    pub can_decide: bool,
+    /// True when `request_changes` may requeue the task (session still active).
+    pub can_request_changes: bool,
+}
+
+/// Response for one per-feature autonomy review decision.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureDecisionResponse {
+    /// Owning autonomy session.
+    pub session_id: Uuid,
+    /// Decided task.
+    pub task_id: Uuid,
+    /// Decided run.
+    pub run_id: Uuid,
+    /// Applied decision.
+    pub decision: FeatureDecision,
+    /// Human note/feedback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Persisted human review decision id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_decision_id: Option<Uuid>,
+    /// Task status after applying the decision.
+    pub task_status: String,
+    /// Run status after applying the decision.
+    pub run_status: String,
+    /// True when approve authorized a merge command.
+    pub merged: bool,
+    /// Merge command id when authorized.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_command_id: Option<Uuid>,
+    /// Replacement `run_task` command id when the task returned to Ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run_command_id: Option<Uuid>,
+    /// True when the same decision was already persisted and returned idempotently.
+    pub replayed: bool,
+    /// Re-read feature card after the decision.
+    pub feature: AutonomyFeatureView,
 }
 
 /// Generic list response for autonomy collections.

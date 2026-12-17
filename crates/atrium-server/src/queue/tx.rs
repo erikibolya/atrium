@@ -2177,7 +2177,9 @@ pub async fn apply_project_loop_transition_in_tx(
     let update_sql = format!(
         "UPDATE project_loops SET state = $1, revision = revision + 1, updated_by = $2, \
          paused_by_schedule = false, stop_reason = $3, stop_detail = $4, stopped_at = $5, \
-         stopped_by = $6, deadline_at = $7, started_at = $8, updated_at = $9 \
+         stopped_by = $6, deadline_at = $7, started_at = $8, updated_at = $9, \
+         active_autonomy_session_id = CASE WHEN $1 = 'active' \
+             THEN active_autonomy_session_id ELSE NULL END \
          WHERE project_id = $10 AND revision = $11 \
          RETURNING {LOOP_COLUMNS}"
     );

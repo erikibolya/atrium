@@ -23,6 +23,7 @@ import {
   makeAgent,
   makeAuditReport,
   makeAutonomyDecision,
+  makeAutonomyFeature,
   makeAutonomyProposal,
   makeAutonomyReport,
   makeAutonomySchedule,
@@ -985,11 +986,20 @@ describe("P9 autonomy and audits tabs", () => {
       id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f19",
       title: "Reject me",
     });
+    const requestFeature = makeAutonomyFeature({
+      task_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f99",
+      title: "Request changes feature",
+    });
+    const rejectFeature = makeAutonomyFeature({
+      task_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f98",
+      title: "Reject feature",
+    });
     const api = createFakeHubApi({
       state: {
         session: managerSession(),
         autonomySchedules: [draft],
         autonomySessions: [makeAutonomySession()],
+        autonomyFeatures: [makeAutonomyFeature(), requestFeature, rejectFeature],
         autonomyReports: [makeAutonomyReport()],
         autonomyProposals: [makeAutonomyProposal(), secondProposal],
         autonomyDecisions: [makeAutonomyDecision()],
@@ -1140,6 +1150,85 @@ describe("P9 autonomy and audits tabs", () => {
       expect(sessionDialog.querySelector('[data-autonomy-report-reviewed="true"]')).not.toBeNull(),
     );
     expect(api.state.autonomyReports[0]?.reviewed_at).toBeTruthy();
+
+    // Report regeneration appends an immutable on-demand version and re-reads it.
+    await user.click(sessionDialog.querySelector("[data-autonomy-regenerate-report]") as HTMLElement);
+    await waitFor(() =>
+      expect(api.calls.some((call) => call.method === "regenerateAutonomyReport")).toBe(true),
+    );
+    expect(await screen.findByText("Report regenerated")).toBeInTheDocument();
+    expect(within(sessionDialog).getByText("v2")).toBeInTheDocument();
+
+    // Per-feature review decisions: approve, request changes (note required) and reject.
+    expect(sessionDialog.querySelector(`[data-autonomy-feature="${TASK_ID}"]`)).not.toBeNull();
+    await user.click(
+      sessionDialog.querySelector(`[data-autonomy-feature-approve="${TASK_ID}"]`) as HTMLElement,
+    );
+    let featureDialog = await screen.findByRole("dialog", { name: "Decide feature" });
+    await user.click(featureDialog.querySelector("[data-autonomy-feature-decision-confirm]") as HTMLElement);
+    await waitFor(() =>
+      expect(
+        api.calls.find((call) => call.method === "decideAutonomyFeature")?.args,
+      ).toEqual([
+        PROJECT_ID,
+        SESSION_ID,
+        TASK_ID,
+        { decision: "approve", run_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e70" },
+      ]),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Decide feature" })).not.toBeInTheDocument());
+    expect(await screen.findByText("Feature approved")).toBeInTheDocument();
+
+    const requestId = requestFeature.task_id;
+    await user.click(
+      sessionDialog.querySelector(`[data-autonomy-feature-request-changes="${requestId}"]`) as HTMLElement,
+    );
+    featureDialog = await screen.findByRole("dialog", { name: "Decide feature" });
+    await user.click(featureDialog.querySelector("[data-autonomy-feature-decision-confirm]") as HTMLElement);
+    expect(within(featureDialog).getByRole("alert")).toHaveTextContent(
+      "Request changes and reject require a note.",
+    );
+    await user.type(within(featureDialog).getByLabelText("Decision note"), "Add a regression test");
+    await user.click(featureDialog.querySelector("[data-autonomy-feature-decision-confirm]") as HTMLElement);
+    await waitFor(() =>
+      expect(
+        api.calls.find(
+          (call) =>
+            call.method === "decideAutonomyFeature" &&
+            (call.args[2] as string) === requestId,
+        )?.args[3],
+      ).toMatchObject({ decision: "request_changes", note: "Add a regression test" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Decide feature" })).not.toBeInTheDocument());
+    expect(
+      sessionDialog.querySelector(
+        `[data-autonomy-feature="${requestId}"] [data-feature-decision="request_changes"]`,
+      ),
+    ).not.toBeNull();
+
+    const rejectId = rejectFeature.task_id;
+    await user.click(
+      sessionDialog.querySelector(`[data-autonomy-feature-reject="${rejectId}"]`) as HTMLElement,
+    );
+    featureDialog = await screen.findByRole("dialog", { name: "Decide feature" });
+    await user.type(within(featureDialog).getByLabelText("Decision note"), "Does not meet criteria");
+    await user.click(featureDialog.querySelector("[data-autonomy-feature-decision-confirm]") as HTMLElement);
+    await waitFor(() =>
+      expect(
+        api.calls.find(
+          (call) =>
+            call.method === "decideAutonomyFeature" &&
+            (call.args[2] as string) === rejectId,
+        )?.args[3],
+      ).toMatchObject({ decision: "reject", note: "Does not meet criteria" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Decide feature" })).not.toBeInTheDocument());
+    expect(
+      sessionDialog.querySelector(
+        `[data-autonomy-feature="${rejectId}"] [data-feature-decision="reject"]`,
+      ),
+    ).not.toBeNull();
+
     await user.click(sessionDialog.querySelector("[data-autonomy-stop-session]") as HTMLElement);
     const stopDetail = within(sessionDialog).getByLabelText("Stop detail (optional)");
     await user.type(stopDetail, "operator stop");

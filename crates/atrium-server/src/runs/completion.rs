@@ -649,7 +649,11 @@ impl RunsCompletionHook {
             },
         )
         .await?;
-        let auto_merge = auto_merge_permitted(task.kind, project.review_policy, true, true, false);
+        // S-3: autonomy-linked work is never auto-approved, even if the project is currently in
+        // full-autonomy review mode. It waits for a human decision on the autonomy review surface.
+        let autonomy_linked = task.autonomy_session_id.is_some();
+        let auto_merge = !autonomy_linked
+            && auto_merge_permitted(task.kind, project.review_policy, true, true, false);
         if auto_merge {
             if !merge_target_permitted(&project.default_branch) {
                 apply_configuration_block_in_tx(
@@ -772,6 +776,7 @@ impl RunsCompletionHook {
                     "task_kind": task.kind.as_str(),
                     "task_status": updated_task.status.as_str(),
                     "run_status": waiting_run.status.as_str(),
+                    "autonomy_linked": autonomy_linked,
                 }),
                 actor,
                 now,
@@ -790,6 +795,7 @@ impl RunsCompletionHook {
                     "decision_id": decision.id,
                     "task_kind": task.kind.as_str(),
                     "review_policy": merge_policy_label(project.review_policy),
+                    "autonomy_linked": autonomy_linked,
                 }),
             )
             .await?;

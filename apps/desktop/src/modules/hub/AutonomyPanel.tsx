@@ -20,6 +20,8 @@ import type { HubPermissions } from "./permissions";
 import type {
   AutonomyCadence,
   AutonomyDecisionView,
+  AutonomyFeatureDecision,
+  AutonomyFeatureView,
   AutonomyProposalView,
   AutonomyReportView,
   AutonomyScheduleView,
@@ -143,6 +145,13 @@ export function AutonomyPanel({
   const [rejectProposal, setRejectProposal] = React.useState<AutonomyProposalView | null>(null);
   const [rejectFeedback, setRejectFeedback] = React.useState("");
   const [rejectError, setRejectError] = React.useState<string | null>(null);
+
+  const [featureDecision, setFeatureDecision] = React.useState<{
+    feature: AutonomyFeatureView;
+    decision: AutonomyFeatureDecision;
+  } | null>(null);
+  const [featureNote, setFeatureNote] = React.useState("");
+  const [featureError, setFeatureError] = React.useState<string | null>(null);
 
   const canManage = permissions.canManageAutonomy;
 
@@ -351,7 +360,15 @@ export function AutonomyPanel({
     setSessionLoading(true);
     api
       .getAutonomySession(projectId, sessionId)
-      .then((session) => setSessionDetail(session))
+      .then(async (session) => {
+        let features = session.features;
+        if (!features) {
+          features = await api
+            .listAutonomySessionFeatures(projectId, sessionId)
+            .catch(() => []);
+        }
+        setSessionDetail({ ...session, features: features ?? [] });
+      })
       .catch((caught: unknown) => setSessionError(caught))
       .finally(() => setSessionLoading(false));
   };
@@ -365,6 +382,95 @@ export function AutonomyPanel({
       .then((result) => setReport(result))
       .catch((caught: unknown) => setReportError(caught))
       .finally(() => setReportLoading(false));
+  };
+
+  const regenerateReport = () => {
+    if (!activeSessionId || !canManage || pending) return;
+    setPending("regenerate-report");
+    setActionError(null);
+    setNotice(null);
+    setReportError(null);
+    api
+      .regenerateAutonomyReport(projectId, activeSessionId)
+      .then((updated) => {
+        setReport(updated);
+        setSessionDetail((previous) =>
+          previous
+            ? {
+                ...previous,
+                report_version: updated.version,
+                report_generated_at: updated.generated_at,
+              }
+            : previous,
+        );
+        setSessions((previous) =>
+          previous.map((session) =>
+            session.id === updated.session_id
+              ? {
+                  ...session,
+                  report_version: updated.version,
+                  report_generated_at: updated.generated_at,
+                }
+              : session,
+          ),
+        );
+        setNotice({ key: "autonomy.reportRegenerated" });
+      })
+      .catch((caught: unknown) => setReportError(caught))
+      .finally(() => setPending(null));
+  };
+
+  const openFeatureDecision = (
+    feature: AutonomyFeatureView,
+    decision: AutonomyFeatureDecision,
+  ) => {
+    setFeatureDecision({ feature, decision });
+    setFeatureNote("");
+    setFeatureError(null);
+  };
+
+  const handleFeatureDecision = () => {
+    if (!featureDecision || !activeSessionId || !canManage || pending) return;
+    const { feature, decision } = featureDecision;
+    if (!feature.run_id) return;
+    const note = featureNote.trim();
+    if (decision !== "approve" && !note) {
+      setFeatureError(t("autonomy.featureNoteRequired"));
+      return;
+    }
+    setFeatureError(null);
+    setPending(`feature-${decision}-${feature.task_id}`);
+    setActionError(null);
+    setNotice(null);
+    const doneKey: HubMessageKey =
+      decision === "approve"
+        ? "autonomy.featureApproved"
+        : decision === "request_changes"
+          ? "autonomy.featureChangesRequested"
+          : "autonomy.featureRejected";
+    api
+      .decideAutonomyFeature(projectId, activeSessionId, feature.task_id, {
+        decision,
+        ...(note ? { note } : {}),
+        run_id: feature.run_id,
+      })
+      .then((result) => {
+        setSessionDetail((previous) =>
+          previous
+            ? {
+                ...previous,
+                features: (previous.features ?? []).map((item) =>
+                  item.task_id === result.task_id ? result.feature : item,
+                ),
+              }
+            : previous,
+        );
+        setFeatureDecision(null);
+        setFeatureNote("");
+        setNotice({ key: doneKey });
+      })
+      .catch((caught: unknown) => setFeatureError(localizedError(i18n, caught)))
+      .finally(() => setPending(null));
   };
 
   const markReviewed = () => {
@@ -838,16 +944,26 @@ export function AutonomyPanel({
                           {proposal.feedback}
                         </p>
                       ) : null}
-                      {proposal.task_id ? (
+                      <div className="flex flex-wrap gap-1.5">
                         <Button
-                          variant="secondary"
+                          variant="ghost"
                           size="xs"
-                          data-autonomy-proposal-task={proposal.task_id}
-                          onClick={() => onSelectTask?.(proposal.task_id as string)}
+                          data-autonomy-proposal-session={proposal.session_id}
+                          onClick={() => openSession(proposal.session_id)}
                         >
-                          {t("runs.openTask")}
+                          {t("autonomy.openSession")}
                         </Button>
-                      ) : null}
+                        {proposal.task_id ? (
+                          <Button
+                            variant="secondary"
+                            size="xs"
+                            data-autonomy-proposal-task={proposal.task_id}
+                            onClick={() => onSelectTask?.(proposal.task_id as string)}
+                          >
+                            {t("runs.openTask")}
+                          </Button>
+                        ) : null}
+                      </div>
                       {proposal.state === "proposed" && canManage ? (
                         <div className="flex flex-wrap gap-1.5">
                           <Button
@@ -1135,6 +1251,19 @@ export function AutonomyPanel({
                 >
                   {reportLoading ? t("common.loading") : t("autonomy.loadReport")}
                 </Button>
+                {canManage ? (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    data-autonomy-regenerate-report="true"
+                    onClick={regenerateReport}
+                    disabled={pending !== null || reportLoading}
+                  >
+                    {pending === "regenerate-report"
+                      ? t("common.working")
+                      : t("autonomy.regenerateReport")}
+                  </Button>
+                ) : null}
                 {canManage && !TERMINAL_SESSION_STATES.has(sessionDetail.state) ? (
                   <Button
                     variant="danger"
@@ -1195,6 +1324,104 @@ export function AutonomyPanel({
                   </div>
                 </div>
               ) : null}
+
+              <div className="grid gap-1.5" data-autonomy-features="true">
+                <h4 className="text-xs font-semibold text-secondary">
+                  {t("autonomy.features")}
+                </h4>
+                {(sessionDetail.features ?? []).length === 0 ? (
+                  <p className="text-muted">{t("autonomy.featureEmpty")}</p>
+                ) : (
+                  (sessionDetail.features ?? []).map((feature) => (
+                    <div
+                      key={feature.task_id}
+                      data-autonomy-feature={feature.task_id}
+                      data-feature-status={feature.status}
+                      className="grid gap-1 rounded-sm border border-subtle bg-panel-raised p-2"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-primary">{feature.title}</span>
+                        <Badge variant="outline">{feature.status}</Badge>
+                        {feature.run_status ? (
+                          <Badge variant="outline">
+                            {feature.run_status}
+                          </Badge>
+                        ) : null}
+                        {feature.attempt_number ? (
+                          <span className="text-muted">
+                            {t("autonomy.featureRun", {
+                              status: feature.run_status ?? "missing",
+                              attempt: feature.attempt_number,
+                            })}
+                          </span>
+                        ) : null}
+                      </div>
+                      {feature.branch_name || feature.commit_sha ? (
+                        <p className="break-all font-mono text-[10px] text-muted">
+                          {feature.branch_name ?? ""}
+                          {feature.commit_sha ? ` · ${feature.commit_sha}` : ""}
+                        </p>
+                      ) : null}
+                      {feature.reviewer_verdict || feature.reviewer_feedback ? (
+                        <p className="text-secondary">
+                          {feature.reviewer_verdict
+                            ? `${t("review.agentVerdict")}: ${feature.reviewer_verdict}`
+                            : ""}
+                          {feature.reviewer_feedback ? ` — ${feature.reviewer_feedback}` : ""}
+                        </p>
+                      ) : null}
+                      {feature.decision ? (
+                        <p
+                          data-feature-decision={feature.decision.decision}
+                          className="rounded-sm border border-subtle bg-panel px-2 py-1 text-secondary"
+                        >
+                          {t(
+                            feature.decision.decision === "approve"
+                              ? "autonomy.featureDecision.approve"
+                              : feature.decision.decision === "request_changes"
+                                ? "autonomy.featureDecision.request_changes"
+                                : "autonomy.featureDecision.reject",
+                          )}
+                          {feature.decision.note ? ` — ${feature.decision.note}` : ""}
+                        </p>
+                      ) : null}
+                      {feature.can_decide && canManage ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          <Button
+                            variant="primary"
+                            size="xs"
+                            data-autonomy-feature-approve={feature.task_id}
+                            onClick={() => openFeatureDecision(feature, "approve")}
+                            disabled={pending !== null}
+                          >
+                            {t("autonomy.approveFeature")}
+                          </Button>
+                          {feature.can_request_changes ? (
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              data-autonomy-feature-request-changes={feature.task_id}
+                              onClick={() => openFeatureDecision(feature, "request_changes")}
+                              disabled={pending !== null}
+                            >
+                              {t("autonomy.requestChangesFeature")}
+                            </Button>
+                          ) : null}
+                          <Button
+                            variant="danger"
+                            size="xs"
+                            data-autonomy-feature-reject={feature.task_id}
+                            onClick={() => openFeatureDecision(feature, "reject")}
+                            disabled={pending !== null}
+                          >
+                            {t("autonomy.rejectFeature")}
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ))
+                )}
+              </div>
 
               {reportError ? (
                 <p role="alert" className="text-danger">
@@ -1257,6 +1484,67 @@ export function AutonomyPanel({
               ) : null}
             </div>
           ) : null}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={featureDecision !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setFeatureDecision(null);
+            setFeatureNote("");
+            setFeatureError(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t("autonomy.featureDecisionTitle")}</DialogTitle>
+            <DialogDescription>{featureDecision?.feature.title ?? ""}</DialogDescription>
+          </DialogHeader>
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-autonomy-feature-note">
+            {t("autonomy.featureNote")}
+            <Textarea
+              id="hub-autonomy-feature-note"
+              rows={3}
+              value={featureNote}
+              onChange={(event) => setFeatureNote(event.target.value)}
+            />
+          </label>
+          {featureError ? (
+            <p role="alert" className="text-xs text-danger">
+              {featureError}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button
+              variant="secondary"
+              onClick={() => setFeatureDecision(null)}
+              disabled={pending !== null}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant={
+                featureDecision?.decision === "approve"
+                  ? "primary"
+                  : featureDecision?.decision === "reject"
+                    ? "danger"
+                    : "secondary"
+              }
+              onClick={handleFeatureDecision}
+              disabled={pending !== null}
+              data-autonomy-feature-decision-confirm="true"
+            >
+              {pending?.startsWith("feature-")
+                ? t("common.working")
+                : featureDecision?.decision === "approve"
+                  ? t("autonomy.approveFeature")
+                  : featureDecision?.decision === "reject"
+                    ? t("autonomy.rejectFeature")
+                    : t("autonomy.requestChangesFeature")}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

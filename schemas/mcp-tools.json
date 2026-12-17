@@ -9072,6 +9072,18 @@
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": "string"
           },
+          "AutonomyProposalId": {
+            "description": "UUIDv7 string identifier (autonomy proposal id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "AutonomySessionId": {
+            "description": "UUIDv7 string identifier (autonomy session id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
           "ProjectId": {
             "description": "UUIDv7 string identifier (project id)",
             "format": "uuid",
@@ -9174,6 +9186,35 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "autonomy_proposal_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AutonomyProposalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Autonomy proposal promoted into this task, when autonomy-origin."
+          },
+          "autonomy_scope": {
+            "description": "Immutable autonomy provenance scope (`autonomy:<scheduleId>`), when autonomy-origin.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "autonomy_session_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AutonomySessionId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Autonomy session that introduced this task, when autonomy-origin."
           },
           "branch_name": {
             "description": "Task branch name when prepared.",
@@ -9384,6 +9425,18 @@
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": "string"
           },
+          "AutonomyProposalId": {
+            "description": "UUIDv7 string identifier (autonomy proposal id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "AutonomySessionId": {
+            "description": "UUIDv7 string identifier (autonomy session id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
           "GoalSummaryView": {
             "description": "Goal summary used by board/goal projections; counts come from the same snapshot query as the\nchild cards.",
             "properties": {
@@ -9525,6 +9578,35 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "autonomy_proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AutonomyProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Autonomy proposal promoted into this task, when autonomy-origin."
+              },
+              "autonomy_scope": {
+                "description": "Immutable autonomy provenance scope (`autonomy:<scheduleId>`), when autonomy-origin.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "autonomy_session_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AutonomySessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Autonomy session that introduced this task, when autonomy-origin."
               },
               "branch_name": {
                 "description": "Task branch name when prepared.",
@@ -9949,6 +10031,18 @@
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": "string"
           },
+          "AutonomyProposalId": {
+            "description": "UUIDv7 string identifier (autonomy proposal id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "AutonomySessionId": {
+            "description": "UUIDv7 string identifier (autonomy session id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
           "ProjectId": {
             "description": "UUIDv7 string identifier (project id)",
             "format": "uuid",
@@ -10041,6 +10135,35 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "autonomy_proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AutonomyProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Autonomy proposal promoted into this task, when autonomy-origin."
+              },
+              "autonomy_scope": {
+                "description": "Immutable autonomy provenance scope (`autonomy:<scheduleId>`), when autonomy-origin.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "autonomy_session_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AutonomySessionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Autonomy session that introduced this task, when autonomy-origin."
               },
               "branch_name": {
                 "description": "Task branch name when prepared.",

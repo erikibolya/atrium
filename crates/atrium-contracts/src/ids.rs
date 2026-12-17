@@ -330,6 +330,16 @@ define_id!(
     RenderRequestId,
     "renderer request id"
 );
+define_id!(
+    /// Stable identifier of a scheduled autonomy session.
+    AutonomySessionId,
+    "autonomy session id"
+);
+define_id!(
+    /// Stable identifier of an autonomy proposal.
+    AutonomyProposalId,
+    "autonomy proposal id"
+);
 
 impl From<atrium_core::ProjectId> for ProjectId {
     fn from(value: atrium_core::ProjectId) -> Self {

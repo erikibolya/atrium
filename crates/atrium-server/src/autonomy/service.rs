@@ -15,20 +15,38 @@ use crate::api::http::{
 };
 use crate::audit::redact_log_message;
 use crate::autonomy::model::{
-    AutonomyCadence, AutonomyProposalRow, AutonomyProposalView, AutonomyReportRow,
-    AutonomyReportView, AutonomyScheduleRow, AutonomyScheduleState, AutonomyScheduleView,
-    AutonomySessionRow, AutonomySessionView, CreateAutonomyScheduleRequest,
-    HUMAN_REVIEW_REQUIRED_MESSAGE, MAX_CONSECUTIVE_SKIPPED, MAX_DURATION_MINUTES,
-    MAX_INTERVAL_MINUTES, MAX_PROPOSALS, MAX_SESSION_BUDGET_MICROS, MIN_DURATION_MINUTES,
-    MIN_INTERVAL_MINUTES, UpdateAutonomyScheduleRequest,
+    AutonomyCadence, AutonomyFeatureDecisionView, AutonomyFeatureView, AutonomyProposalRow,
+    AutonomyProposalView, AutonomyReportRow, AutonomyReportView, AutonomyScheduleRow,
+    AutonomyScheduleState, AutonomyScheduleView, AutonomySessionRow, AutonomySessionView,
+    CreateAutonomyScheduleRequest, FeatureDecision, FeatureDecisionRequest,
+    FeatureDecisionResponse, HUMAN_REVIEW_REQUIRED_MESSAGE, MAX_CONSECUTIVE_SKIPPED,
+    MAX_DURATION_MINUTES, MAX_INTERVAL_MINUTES, MAX_PROPOSALS, MAX_SESSION_BUDGET_MICROS,
+    MIN_DURATION_MINUTES, MIN_INTERVAL_MINUTES, UpdateAutonomyScheduleRequest,
+};
+use crate::autonomy::proposals::{
+    MAX_OPEN_PROPOSALS_PER_PROJECT, MIN_PROPOSAL_PASS_BUDGET_MICROS, ProposalDraft,
+    select_proposal_drafts,
 };
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::rows::TASK_COLUMNS;
+use crate::queue::tx::insert_review_decision_in_tx;
 use crate::queue::tx::{NewEvent, append_event_in_tx, create_task_in_tx, record_audit_in_tx};
 use crate::queue::{CreateTaskInput, ProjectLoopState, QueueActor};
+use crate::queue::{
+    InsertReviewDecisionInput, ReviewDecisionSource, ReviewDecisionVerdict, RunTransitionInput,
+    TaskTransitionInput, transition_run_in_tx, transition_task_in_tx,
+};
+use crate::review::{ReviewService, review_decision_view};
+use crate::runs::failure::persisted_run_is_task_attributable;
+use atrium_contracts::reviews::{
+    ReviewDecisionVerdict as WireReviewDecisionVerdict, ReviewSubmitRequest,
+};
+use atrium_core::{FailureReason, RunStatus, TaskStatus};
 
 /// Fixed advisory transaction lock key for deterministic autonomy scheduler ticks.
 const AUTONOMY_ADVISORY_LOCK_KEY: i64 = 7_301_041_091_702;
+/// Maximum consecutive task-attributable failures inside one session before it stops.
+const MAX_SESSION_CONSECUTIVE_FAILURES: u32 = 3;
 
 const SCHEDULE_COLUMNS: &str = concat!(
     "id, project_id, name, state, cadence, timezone, starts_at, local_time, days_of_week, ",
@@ -403,6 +421,7 @@ pub fn session_view(row: &AutonomySessionRow) -> ApiResult<AutonomySessionView> 
         report_error: row.report_error.clone(),
         created_at: timestamp_from_datetime(row.created_at)?,
         updated_at: timestamp_from_datetime(row.updated_at)?,
+        features: None,
     })
 }
 
@@ -1974,6 +1993,15 @@ pub async fn approve_proposal_in_tx(
     if proposal.state != "proposed" {
         return Err(conflict_error("Proposal has already been decided."));
     }
+    let session_schedule_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT schedule_id FROM autonomy_sessions WHERE id = $1 AND project_id = $2",
+    )
+    .bind(proposal.session_id)
+    .bind(project_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let autonomy_scope = session_schedule_id.map(|schedule_id| format!("autonomy:{schedule_id}"));
     let mut description = proposal.description.clone();
     if !proposal.rationale.is_empty() {
         if !description.is_empty() {
@@ -2003,6 +2031,20 @@ pub async fn approve_proposal_in_tx(
     .await
     .map_err(ApiError::from)?;
     sqlx::query(
+        "UPDATE tasks SET autonomy_session_id = $3, autonomy_proposal_id = $4, \
+         autonomy_scope = $5, revision = revision + 1, updated_at = $6 \
+         WHERE id = $1 AND project_id = $2",
+    )
+    .bind(task.id)
+    .bind(project_id)
+    .bind(proposal.session_id)
+    .bind(proposal_id)
+    .bind(autonomy_scope.as_deref())
+    .bind(now)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    sqlx::query(
         "UPDATE autonomy_proposals SET state = 'promoted', task_id = $3, decided_by = $4, \
          decided_at = $5, updated_at = $5 WHERE id = $1 AND project_id = $2",
     )
@@ -2028,6 +2070,8 @@ pub async fn approve_proposal_in_tx(
             "previous_state": "proposed",
             "state": "promoted",
             "task_id": task.id,
+            "session_id": proposal.session_id,
+            "autonomy_scope": autonomy_scope,
         }),
         format!("autonomy:decision:proposal.approved:{proposal_id}"),
         now,
@@ -2040,7 +2084,11 @@ pub async fn approve_proposal_in_tx(
         project_id,
         "autonomy_proposal",
         proposal_id,
-        json!({ "task_id": task.id, "session_id": proposal.session_id }),
+        json!({
+            "task_id": task.id,
+            "session_id": proposal.session_id,
+            "autonomy_scope": autonomy_scope,
+        }),
     )
     .await?;
     append_autonomy_event(
@@ -2048,7 +2096,12 @@ pub async fn approve_proposal_in_tx(
         "autonomy.proposal_approved",
         project_id,
         QueueActor::User(account_id),
-        json!({ "proposal_id": proposal_id, "session_id": proposal.session_id, "task_id": task.id }),
+        json!({
+            "proposal_id": proposal_id,
+            "session_id": proposal.session_id,
+            "task_id": task.id,
+            "autonomy_scope": autonomy_scope,
+        }),
         "autonomy_proposal",
         proposal_id,
         None,
@@ -2168,161 +2221,945 @@ pub async fn reject_proposal_in_tx(
         .ok_or_else(ApiError::internal_error)
 }
 
-/// Finalizes a session at window end/stop/budget, writes an immutable versioned report and
-/// deterministic proposals derived from persisted tasks/runs.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn finalize_session_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    session: &AutonomySessionRow,
-    terminal_state: &str,
-    stop_reason: &str,
-    stop_detail: Option<&str>,
-    trigger: &str,
-    now: OffsetDateTime,
-    actor_account: Option<Uuid>,
-    _actor_kind: Option<&str>,
-) -> ApiResult<AutonomySessionRow> {
-    let window_start = session.started_at.unwrap_or(session.occurrence_at);
-    let window_end = session.ends_at.unwrap_or(now).min(now.max(window_start));
-    let effective_end = if window_end < window_start {
-        window_start
-    } else {
-        window_end
-    };
-
-    // Deterministic proposal generation (only once per session).
-    let existing_proposals: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM autonomy_proposals WHERE session_id = $1")
-            .bind(session.id)
-            .fetch_one(tx.as_mut())
+/// Loads the feature review cards for one autonomy session.
+///
+/// Each card joins the autonomy-linked task to its latest run, latest reviewer-agent decision
+/// and latest human decision. The latest card state is always re-read from persisted rows; there
+/// is no optimistic UI state. Returns an empty list when the session has no linked tasks (the
+/// caller checks session existence).
+pub async fn list_features_in_conn(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    session_id: Uuid,
+) -> ApiResult<Vec<AutonomyFeatureView>> {
+    let session_state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM autonomy_sessions WHERE project_id = $1 AND id = $2")
+            .bind(project_id)
+            .bind(session_id)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(|error| database_error(&error))?;
-    let schedule_max_proposals =
-        sqlx::query_scalar::<_, i32>("SELECT max_proposals FROM autonomy_schedules WHERE id = $1")
-            .bind(session.schedule_id)
+    let Some(session_state) = session_state else {
+        return Ok(Vec::new());
+    };
+    let session_active = !is_terminal_state(&session_state);
+    let tasks = sqlx::query(
+        "SELECT id, title, description, acceptance_criteria, status, autonomy_proposal_id \
+         FROM tasks WHERE project_id = $1 AND autonomy_session_id = $2 AND deleted_at IS NULL \
+         ORDER BY created_at ASC, id ASC LIMIT 200",
+    )
+    .bind(project_id)
+    .bind(session_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let mut features = Vec::with_capacity(tasks.len());
+    for task in &tasks {
+        let task_id: Uuid = task.try_get("id").map_err(|_| ApiError::internal_error())?;
+        let title: String = task
+            .try_get("title")
+            .map_err(|_| ApiError::internal_error())?;
+        let description: String = task
+            .try_get("description")
+            .map_err(|_| ApiError::internal_error())?;
+        let acceptance_criteria: Option<String> = task
+            .try_get("acceptance_criteria")
+            .map_err(|_| ApiError::internal_error())?;
+        let status: String = task
+            .try_get("status")
+            .map_err(|_| ApiError::internal_error())?;
+        let proposal_id: Option<Uuid> = task
+            .try_get("autonomy_proposal_id")
+            .map_err(|_| ApiError::internal_error())?;
+        let run_row = sqlx::query(
+            "SELECT id, status, attempt_number, branch_name, head_commit, merge_commit, \
+                    verify_command, verify_exit_code, verify_output \
+             FROM runs WHERE task_id = $1 \
+             ORDER BY attempt_number DESC, created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| database_error(&error))?;
+        let mut view = AutonomyFeatureView {
+            task_id,
+            session_id,
+            proposal_id,
+            title,
+            description: (!description.is_empty()).then_some(description),
+            acceptance_criteria,
+            status: status.clone(),
+            run_id: None,
+            run_status: None,
+            attempt_number: None,
+            branch_name: None,
+            commit_sha: None,
+            merge_commit: None,
+            verify_command: None,
+            verify_exit_code: None,
+            verify_output: None,
+            reviewer_verdict: None,
+            reviewer_feedback: None,
+            reviewer_findings: json!([]),
+            decision: None,
+            can_decide: false,
+            can_request_changes: false,
+        };
+        if let Some(run) = run_row {
+            let run_id: Uuid = run.try_get("id").map_err(|_| ApiError::internal_error())?;
+            let run_status: String = run
+                .try_get("status")
+                .map_err(|_| ApiError::internal_error())?;
+            let attempt_number: i32 = run
+                .try_get("attempt_number")
+                .map_err(|_| ApiError::internal_error())?;
+            view.run_id = Some(run_id);
+            view.run_status = Some(run_status.clone());
+            view.attempt_number = u32::try_from(attempt_number).ok();
+            view.branch_name = run
+                .try_get("branch_name")
+                .map_err(|_| ApiError::internal_error())?;
+            view.commit_sha = run
+                .try_get("head_commit")
+                .map_err(|_| ApiError::internal_error())?;
+            view.merge_commit = run
+                .try_get("merge_commit")
+                .map_err(|_| ApiError::internal_error())?;
+            view.verify_command = run
+                .try_get("verify_command")
+                .map_err(|_| ApiError::internal_error())?;
+            view.verify_exit_code = run
+                .try_get("verify_exit_code")
+                .map_err(|_| ApiError::internal_error())?;
+            view.verify_output = run
+                .try_get("verify_output")
+                .map_err(|_| ApiError::internal_error())?;
+            let decisions = sqlx::query(
+                "SELECT id, source, actor_account_id, verdict, feedback, findings, created_at \
+                 FROM review_decisions WHERE run_id = $1 \
+                 ORDER BY created_at DESC, id DESC LIMIT 50",
+            )
+            .bind(run_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|error| database_error(&error))?;
+            let reviewer = decisions.iter().find(|row| {
+                row.try_get::<String, _>("source").ok().as_deref() == Some("reviewer_agent")
+            });
+            if let Some(reviewer) = reviewer {
+                view.reviewer_verdict = reviewer
+                    .try_get("verdict")
+                    .map_err(|_| ApiError::internal_error())?;
+                view.reviewer_feedback = reviewer
+                    .try_get("feedback")
+                    .map_err(|_| ApiError::internal_error())?;
+                view.reviewer_findings = reviewer
+                    .try_get::<Value, _>("findings")
+                    .map_err(|_| ApiError::internal_error())?;
+            }
+            let human = decisions
+                .iter()
+                .find(|row| row.try_get::<String, _>("source").ok().as_deref() == Some("human"));
+            let merge_command_id: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM worker_commands WHERE run_id = $1 AND kind = 'merge_run' \
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+            )
+            .bind(run_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|error| database_error(&error))?;
+            if let Some(human) = human {
+                let verdict: String = human
+                    .try_get("verdict")
+                    .map_err(|_| ApiError::internal_error())?;
+                let feedback: Option<String> = human
+                    .try_get("feedback")
+                    .map_err(|_| ApiError::internal_error())?;
+                let created_at: OffsetDateTime = human
+                    .try_get("created_at")
+                    .map_err(|_| ApiError::internal_error())?;
+                view.decision = Some(AutonomyFeatureDecisionView {
+                    decision: match verdict.as_str() {
+                        "approve" => "approve".to_owned(),
+                        "reject" => "reject".to_owned(),
+                        _ => "request_changes".to_owned(),
+                    },
+                    actor: "human".to_owned(),
+                    actor_account_id: human
+                        .try_get("actor_account_id")
+                        .map_err(|_| ApiError::internal_error())?,
+                    note: feedback,
+                    review_decision_id: human
+                        .try_get("id")
+                        .map_err(|_| ApiError::internal_error())?,
+                    task_status: status.clone(),
+                    run_status: run_status.clone(),
+                    merged: merge_command_id.is_some(),
+                    merge_command_id,
+                    next_run_command_id: None,
+                    decided_at: timestamp_from_datetime(created_at)?,
+                });
+            }
+            view.can_decide =
+                status == "review" && run_status == "waiting_for_approval" && human.is_none();
+            view.can_request_changes = view.can_decide && session_active;
+        }
+        features.push(view);
+    }
+    Ok(features)
+}
+
+/// Applies one per-feature autonomy review decision through the shared human review service.
+///
+/// Approve and request-changes delegate to [`ReviewService::submit_autonomy_review_in_tx`] (the
+/// same transactional decision path used by generic run review); reject records a human review
+/// decision and blocks the task while keeping its branch/worktree. Every decision is also
+/// persisted as an `autonomy_decisions` row with audit and event evidence.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn decide_feature_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    review_service: &ReviewService,
+    project_id: Uuid,
+    session_id: Uuid,
+    task_id: Uuid,
+    account_id: Uuid,
+    request: &FeatureDecisionRequest,
+    review_context: crate::review::HumanReviewContext,
+    now: OffsetDateTime,
+) -> ApiResult<FeatureDecisionResponse> {
+    let session_row = sqlx::query(
+        "SELECT schedule_id, state FROM autonomy_sessions \
+         WHERE project_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(project_id)
+    .bind(session_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?
+    .ok_or_else(ApiError::not_found)?;
+    let schedule_id: Uuid = session_row
+        .try_get("schedule_id")
+        .map_err(|_| ApiError::internal_error())?;
+    let session_state: String = session_row
+        .try_get("state")
+        .map_err(|_| ApiError::internal_error())?;
+    let task_row = sqlx::query(
+        "SELECT id, status, revision, autonomy_session_id, autonomy_proposal_id \
+         FROM tasks WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(task_id)
+    .bind(project_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let Some(task_row) = task_row else {
+        return Err(ApiError::new(ErrorCode::NotFound, "Feature not found."));
+    };
+    let linked_session: Option<Uuid> = task_row
+        .try_get("autonomy_session_id")
+        .map_err(|_| ApiError::internal_error())?;
+    if linked_session != Some(session_id) {
+        return Err(ApiError::new(ErrorCode::NotFound, "Feature not found."));
+    }
+    let task_status: String = task_row
+        .try_get("status")
+        .map_err(|_| ApiError::internal_error())?;
+    let task_revision: i64 = task_row
+        .try_get("revision")
+        .map_err(|_| ApiError::internal_error())?;
+    let proposal_id: Option<Uuid> = task_row
+        .try_get("autonomy_proposal_id")
+        .map_err(|_| ApiError::internal_error())?;
+    let latest_run = sqlx::query(
+        "SELECT id, status, revision FROM runs WHERE task_id = $1 \
+         ORDER BY attempt_number DESC, created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let Some(latest_run) = latest_run else {
+        return Err(conflict_error(
+            "Feature has no run yet; there is nothing to decide.",
+        ));
+    };
+    let latest_run_id: Uuid = latest_run
+        .try_get("id")
+        .map_err(|_| ApiError::internal_error())?;
+    if latest_run_id != request.run_id {
+        return Err(conflict_error(
+            "A newer run exists for this feature; only the latest run can be decided.",
+        ));
+    }
+    let run_status: String = latest_run
+        .try_get("status")
+        .map_err(|_| ApiError::internal_error())?;
+    let run_revision: i64 = latest_run
+        .try_get("revision")
+        .map_err(|_| ApiError::internal_error())?;
+    let human_existing = sqlx::query(
+        "SELECT id, verdict, feedback FROM review_decisions \
+         WHERE run_id = $1 AND source = 'human' \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(latest_run_id)
+    .fetch_optional(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    if let Some(existing) = human_existing {
+        let existing_verdict: String = existing
+            .try_get("verdict")
+            .map_err(|_| ApiError::internal_error())?;
+        if existing_verdict == request.decision.review_verdict() {
+            let features = list_features_in_conn(tx.as_mut(), project_id, session_id).await?;
+            let feature = features
+                .into_iter()
+                .find(|feature| feature.task_id == task_id)
+                .ok_or_else(ApiError::internal_error)?;
+            let merge_command_id: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM worker_commands WHERE run_id = $1 AND kind = 'merge_run' \
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+            )
+            .bind(latest_run_id)
             .fetch_optional(tx.as_mut())
             .await
-            .map_err(|error| database_error(&error))?
-            .unwrap_or(0)
-            .max(0) as u32;
-    if existing_proposals == 0 && schedule_max_proposals > 0 {
-        let failed_tasks = sqlx::query(
-            "SELECT DISTINCT t.id, t.title, t.status, t.role_key, t.needs_attention_reason \
-             FROM tasks t \
-             WHERE t.project_id = $1 AND t.deleted_at IS NULL AND ( \
-                t.status = 'blocked' \
-                OR (t.needs_attention_reason IS NOT NULL AND btrim(t.needs_attention_reason) <> '') \
-                OR EXISTS (SELECT 1 FROM runs r WHERE r.task_id = t.id AND r.status = 'failed' \
-                    AND r.created_at >= $2 AND r.created_at <= $3) \
-             ) AND (t.created_at <= $3 AND t.updated_at >= $2) \
-             ORDER BY t.id ASC LIMIT $4",
+            .map_err(|error| database_error(&error))?;
+            return Ok(FeatureDecisionResponse {
+                session_id,
+                task_id,
+                run_id: latest_run_id,
+                decision: request.decision,
+                note: existing
+                    .try_get("feedback")
+                    .map_err(|_| ApiError::internal_error())?,
+                review_decision_id: Some(
+                    existing
+                        .try_get("id")
+                        .map_err(|_| ApiError::internal_error())?,
+                ),
+                task_status: feature.status.clone(),
+                run_status: feature
+                    .run_status
+                    .clone()
+                    .unwrap_or_else(|| "failed".to_owned()),
+                merged: merge_command_id.is_some(),
+                merge_command_id,
+                next_run_command_id: None,
+                replayed: true,
+                feature,
+            });
+        }
+        return Err(conflict_error("Run already has a human review decision."));
+    }
+
+    let note = request
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            let redacted = crate::audit::redact_log_message(value);
+            atrium_core::redaction::bound_text(&redacted, 4000)
+                .trim()
+                .to_owned()
+        });
+    if let Some(value) = note.as_deref()
+        && value.chars().count() > 4000
+    {
+        return Err(body_validation_failed(vec![ValidationIssue::body(
+            "/note",
+            "too_long",
+            "Note must be at most 4000 characters.",
+        )]));
+    }
+    if request.decision != FeatureDecision::Approve && note.is_none() {
+        return Err(body_validation_failed(vec![ValidationIssue::body(
+            "/note",
+            "required",
+            "Request changes and reject decisions require a note.",
+        )]));
+    }
+    if request.decision == FeatureDecision::RequestChanges && is_terminal_state(&session_state) {
+        return Err(conflict_error(
+            "The autonomy session has ended; requesting changes would requeue this feature outside the session.",
+        ));
+    }
+    if task_status != "review" || run_status != "waiting_for_approval" {
+        return Err(conflict_error("Feature is not awaiting human review."));
+    }
+
+    let actor = QueueActor::User(account_id);
+    let review_decision_view_row;
+    let (task_status_after, run_status_after, merge_command_id, next_run_command_id) =
+        match request.decision {
+            FeatureDecision::Approve | FeatureDecision::RequestChanges => {
+                let wire_decision = if request.decision == FeatureDecision::Approve {
+                    WireReviewDecisionVerdict::Approve
+                } else {
+                    WireReviewDecisionVerdict::RequestChanges
+                };
+                let outcome = review_service
+                    .submit_autonomy_review_in_tx(
+                        tx,
+                        crate::review::HumanReviewRequest {
+                            run_id: latest_run_id,
+                            actor_account_id: account_id,
+                            request: ReviewSubmitRequest {
+                                decision: wire_decision,
+                                feedback: note.clone(),
+                                findings: Vec::new(),
+                            },
+                            expected_revision: None,
+                            context: review_context,
+                            now,
+                        },
+                    )
+                    .await
+                    .map_err(ApiError::from)?;
+                review_decision_view_row = outcome.decision.clone();
+                (
+                    outcome.task.status.as_str().to_owned(),
+                    outcome.run.status.as_str().to_owned(),
+                    outcome.merge_command_id,
+                    outcome.next_run_command_id,
+                )
+            }
+            FeatureDecision::Reject => {
+                let note_text = note.clone().unwrap_or_default();
+                let decision = insert_review_decision_in_tx(
+                    tx,
+                    &InsertReviewDecisionInput {
+                        run_id: latest_run_id,
+                        task_id,
+                        source: ReviewDecisionSource::Human,
+                        actor_account_id: Some(account_id),
+                        verdict: ReviewDecisionVerdict::Reject,
+                        feedback: Some(note_text.clone()),
+                        feedback_signature: None,
+                        findings: json!([]),
+                        policy_snapshot: json!({
+                            "decision": "reject",
+                            "source": "human",
+                            "autonomy_linked": true,
+                            "autonomy_session_id": session_id,
+                            "task_kind": "implementation",
+                        }),
+                        actor,
+                        now,
+                    },
+                )
+                .await
+                .map_err(ApiError::from)?;
+                let updated_task = transition_task_in_tx(
+                    tx,
+                    &TaskTransitionInput {
+                        task_id,
+                        expected_status: Some(TaskStatus::Review),
+                        expected_revision: u64::try_from(task_revision).ok(),
+                        to: TaskStatus::Blocked,
+                        reason: Some("human_rejected".to_owned()),
+                        attempt_budget: None,
+                        actor,
+                        now,
+                    },
+                )
+                .await
+                .map_err(ApiError::from)?;
+                let updated_run = transition_run_in_tx(
+                    tx,
+                    &RunTransitionInput {
+                        run_id: latest_run_id,
+                        expected_status: Some(RunStatus::WaitingForApproval),
+                        expected_revision: u64::try_from(run_revision).ok(),
+                        to: RunStatus::Failed,
+                        failure_reason: Some(FailureReason::ReviewRejected),
+                        failure_feedback: Some(note_text),
+                        failure_message: Some(
+                            "Rejected by a human on the autonomy review surface.".to_owned(),
+                        ),
+                        actor,
+                        now,
+                    },
+                )
+                .await
+                .map_err(ApiError::from)?;
+                let event = NewEvent::new(
+                    "run.event",
+                    Some(project_id),
+                    actor,
+                    json!({
+                        "event_type": "autonomy.review.rejected",
+                        "session_id": session_id,
+                        "task_id": task_id,
+                        "run_id": latest_run_id,
+                        "decision_id": decision.id,
+                        "verdict": "reject",
+                        "source": "human",
+                    }),
+                    now,
+                )
+                .with_links(Some(task_id), Some(latest_run_id), None)
+                .with_resource(
+                    "run",
+                    latest_run_id.to_string(),
+                    Some(updated_run.revision),
+                );
+                append_event_in_tx(tx, &event)
+                    .await
+                    .map_err(ApiError::from)?;
+                review_decision_view_row = decision;
+                (
+                    updated_task.status.as_str().to_owned(),
+                    updated_run.status.as_str().to_owned(),
+                    None,
+                    None,
+                )
+            }
+        };
+    let review_decision_id = review_decision_view_row.id;
+    let _ = review_decision_view(&review_decision_view_row)?;
+    let kind = match request.decision {
+        FeatureDecision::Approve => "feature.approved",
+        FeatureDecision::RequestChanges => "feature.changes_requested",
+        FeatureDecision::Reject => "feature.rejected",
+    };
+    insert_decision(
+        tx,
+        project_id,
+        Some(schedule_id),
+        Some(session_id),
+        proposal_id,
+        kind,
+        "human",
+        Some(account_id),
+        note.as_deref(),
+        json!({
+            "schema": "autonomy-decision/v1",
+            "session_id": session_id,
+            "task_id": task_id,
+            "run_id": latest_run_id,
+            "decision": request.decision.as_str(),
+            "actor": "human",
+            "note": note,
+            "task_status": task_status_after,
+            "run_status": run_status_after,
+            "merged": merge_command_id.is_some(),
+            "merge_command_id": merge_command_id,
+            "next_run_command_id": next_run_command_id,
+            "review_decision_id": review_decision_id,
+        }),
+        format!(
+            "autonomy:decision:feature:{}:{}:{}",
+            request.decision.as_str(),
+            task_id,
+            latest_run_id
+        ),
+        now,
+    )
+    .await?;
+    record_autonomy_audit(
+        tx,
+        actor,
+        "autonomy.feature.decided",
+        project_id,
+        "task",
+        task_id,
+        json!({
+            "session_id": session_id,
+            "run_id": latest_run_id,
+            "decision": request.decision.as_str(),
+            "task_status": task_status_after,
+            "run_status": run_status_after,
+            "merge_command_id": merge_command_id,
+            "review_decision_id": review_decision_id,
+        }),
+    )
+    .await?;
+    append_autonomy_event(
+        tx,
+        "autonomy.feature_decided",
+        project_id,
+        actor,
+        json!({
+            "session_id": session_id,
+            "task_id": task_id,
+            "run_id": latest_run_id,
+            "decision": request.decision.as_str(),
+            "task_status": task_status_after,
+            "run_status": run_status_after,
+            "merge_command_id": merge_command_id,
+        }),
+        "autonomy_session",
+        session_id,
+        None,
+        now,
+    )
+    .await?;
+    let features = list_features_in_conn(tx.as_mut(), project_id, session_id).await?;
+    let feature = features
+        .into_iter()
+        .find(|feature| feature.task_id == task_id)
+        .ok_or_else(ApiError::internal_error)?;
+    Ok(FeatureDecisionResponse {
+        session_id,
+        task_id,
+        run_id: latest_run_id,
+        decision: request.decision,
+        note,
+        review_decision_id: Some(review_decision_id),
+        task_status: task_status_after,
+        run_status: run_status_after,
+        merged: merge_command_id.is_some(),
+        merge_command_id,
+        next_run_command_id,
+        replayed: false,
+        feature,
+    })
+}
+
+/// Snapshot of the D-2 proposal gate evaluated before the deterministic proposal pass.
+#[derive(Debug, Clone)]
+struct ProposalGateSnapshot {
+    human_queue_depth: u32,
+    human_queue_blocked: u32,
+    human_queue_backlog: u32,
+    open_proposals: u32,
+    max_proposals: u32,
+    max_open_proposals: u32,
+    remaining_budget_micros: u64,
+    suppression_reason: Option<&'static str>,
+}
+
+impl ProposalGateSnapshot {
+    fn to_json(&self) -> Value {
+        json!({
+            "human_queue_depth": self.human_queue_depth,
+            "human_queue_blocked": self.human_queue_blocked,
+            "human_queue_backlog": self.human_queue_backlog,
+            "open_proposals": self.open_proposals,
+            "max_proposals": self.max_proposals,
+            "max_open_proposals": self.max_open_proposals,
+            "remaining_budget_micros": self.remaining_budget_micros,
+            "suppression_reason": self.suppression_reason,
+        })
+    }
+}
+
+async fn proposal_gate_snapshot_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    session: &AutonomySessionRow,
+    max_proposals: u32,
+) -> ApiResult<ProposalGateSnapshot> {
+    let row = sqlx::query(
+        "SELECT \
+           count(*) FILTER (WHERE t.autonomy_session_id IS NULL \
+             AND t.status IN ('ready', 'running', 'review'))::bigint AS human_queue_depth, \
+           count(*) FILTER (WHERE t.autonomy_session_id IS NULL \
+             AND t.status = 'blocked')::bigint AS human_queue_blocked, \
+           count(*) FILTER (WHERE t.autonomy_session_id IS NULL \
+             AND t.status = 'backlog')::bigint AS human_queue_backlog \
+         FROM tasks t WHERE t.project_id = $1 AND t.deleted_at IS NULL",
+    )
+    .bind(session.project_id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let depth = u32::try_from(
+        row.try_get::<i64, _>("human_queue_depth")
+            .map_err(|_| ApiError::internal_error())?
+            .max(0),
+    )
+    .unwrap_or(u32::MAX);
+    let blocked = u32::try_from(
+        row.try_get::<i64, _>("human_queue_blocked")
+            .map_err(|_| ApiError::internal_error())?
+            .max(0),
+    )
+    .unwrap_or(u32::MAX);
+    let backlog = u32::try_from(
+        row.try_get::<i64, _>("human_queue_backlog")
+            .map_err(|_| ApiError::internal_error())?
+            .max(0),
+    )
+    .unwrap_or(u32::MAX);
+    let open_proposals_i64: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM autonomy_proposals \
+         WHERE project_id = $1 AND state = 'proposed'",
+    )
+    .bind(session.project_id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let open_proposals = u32::try_from(open_proposals_i64.max(0)).unwrap_or(u32::MAX);
+    let remaining_budget_micros = session.budget_cap_micros.saturating_sub(
+        session
+            .spend_micros
+            .saturating_add(session.proposal_spend_micros),
+    );
+    let suppression_reason = if max_proposals == 0 {
+        Some("max_proposals_zero")
+    } else if depth > 0 {
+        Some("human_queue_not_empty")
+    } else if open_proposals >= MAX_OPEN_PROPOSALS_PER_PROJECT {
+        Some("open_proposal_cap")
+    } else if remaining_budget_micros < MIN_PROPOSAL_PASS_BUDGET_MICROS {
+        Some("budget_exhausted")
+    } else {
+        None
+    };
+    Ok(ProposalGateSnapshot {
+        human_queue_depth: depth,
+        human_queue_blocked: blocked,
+        human_queue_backlog: backlog,
+        open_proposals,
+        max_proposals,
+        max_open_proposals: MAX_OPEN_PROPOSALS_PER_PROJECT,
+        remaining_budget_micros,
+        suppression_reason,
+    })
+}
+
+async fn active_project_role_keys_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+) -> ApiResult<Vec<String>> {
+    let rows = sqlx::query(
+        "SELECT key FROM roles WHERE project_id = $1 AND status = 'active' ORDER BY key",
+    )
+    .bind(project_id)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let mut keys = Vec::with_capacity(rows.len());
+    for row in rows {
+        keys.push(
+            row.try_get::<String, _>("key")
+                .map_err(|_| ApiError::internal_error())?,
+        );
+    }
+    Ok(keys)
+}
+
+/// Runs the deterministic proposal pass when the D-2 gate allows it and inserts validated rows.
+async fn generate_deterministic_proposals_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    session: &AutonomySessionRow,
+    window_start: OffsetDateTime,
+    effective_end: OffsetDateTime,
+    gate: &ProposalGateSnapshot,
+    max_proposals: u32,
+    now: OffsetDateTime,
+) -> ApiResult<()> {
+    if gate.suppression_reason.is_some() || max_proposals == 0 {
+        return Ok(());
+    }
+    let allowed_roles = active_project_role_keys_in_tx(tx, session.project_id).await?;
+    let fallback_role = allowed_roles
+        .iter()
+        .find(|key| key.as_str() == "programmer")
+        .or_else(|| allowed_roles.iter().find(|key| key.as_str() != "reviewer"))
+        .cloned();
+    let failed_tasks = sqlx::query(
+        "SELECT DISTINCT t.id, t.title, t.status, t.role_key, t.needs_attention_reason \
+         FROM tasks t \
+         WHERE t.project_id = $1 AND t.deleted_at IS NULL AND ( \
+            t.status = 'blocked' \
+            OR (t.needs_attention_reason IS NOT NULL AND btrim(t.needs_attention_reason) <> '') \
+            OR EXISTS (SELECT 1 FROM runs r WHERE r.task_id = t.id AND r.status = 'failed' \
+                AND r.created_at >= $2 AND r.created_at <= $3) \
+         ) AND (t.created_at <= $3 AND t.updated_at >= $2) \
+         ORDER BY t.id ASC LIMIT 42",
+    )
+    .bind(session.project_id)
+    .bind(window_start)
+    .bind(effective_end)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let mut drafts: Vec<ProposalDraft> = Vec::new();
+    for row in &failed_tasks {
+        let task_id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
+        let title: String = row
+            .try_get("title")
+            .map_err(|_| ApiError::internal_error())?;
+        let status: String = row
+            .try_get("status")
+            .map_err(|_| ApiError::internal_error())?;
+        let role_key: Option<String> = row
+            .try_get("role_key")
+            .map_err(|_| ApiError::internal_error())?;
+        let attention: Option<String> = row
+            .try_get("needs_attention_reason")
+            .map_err(|_| ApiError::internal_error())?;
+        let role = role_key
+            .filter(|key| key != "reviewer" && allowed_roles.contains(key))
+            .or_else(|| fallback_role.clone());
+        let proposal_title: String = format!("Follow up: {title}")
+            .chars()
+            .take(crate::autonomy::proposals::MAX_PROPOSAL_TITLE_CHARS)
+            .collect();
+        let description = format!(
+            "Deterministic follow-up proposal for task {task_id} (status: {status}{}).",
+            attention
+                .as_deref()
+                .map(|reason| format!("; attention: {reason}"))
+                .unwrap_or_default()
+        );
+        drafts.push(ProposalDraft {
+            title: proposal_title,
+            description: description.chars().take(8000).collect(),
+            acceptance_criteria:
+                "Resolve the recorded failure or blocker and attach verify evidence.".to_owned(),
+            rationale:
+                "Task was blocked, needs attention, or had a failed run in the session window."
+                    .to_owned(),
+            role_key: role,
+            priority: 3,
+            estimated_budget_micros: 0,
+        });
+    }
+    if drafts.is_empty() {
+        let task_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
+             AND created_at >= $2 AND created_at <= $3",
         )
         .bind(session.project_id)
         .bind(window_start)
         .bind(effective_end)
-        .bind(i64::from(schedule_max_proposals))
-        .fetch_all(tx.as_mut())
+        .fetch_one(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
-        let mut ordinal = 1_u32;
-        for row in &failed_tasks {
-            if ordinal > schedule_max_proposals {
-                break;
-            }
-            let task_id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
-            let title: String = row
-                .try_get("title")
-                .map_err(|_| ApiError::internal_error())?;
-            let status: String = row
-                .try_get("status")
-                .map_err(|_| ApiError::internal_error())?;
-            let role_key: Option<String> = row
-                .try_get("role_key")
-                .map_err(|_| ApiError::internal_error())?;
-            let attention: Option<String> = row
-                .try_get("needs_attention_reason")
-                .map_err(|_| ApiError::internal_error())?;
-            let proposal_title: String = format!("Follow up: {title}").chars().take(200).collect();
-            let description = format!(
-                "Deterministic follow-up proposal for task {task_id} (status: {status}{}).",
-                attention
-                    .as_deref()
-                    .map(|reason| format!("; attention: {reason}"))
-                    .unwrap_or_default()
-            );
-            let acceptance =
-                "Resolve the recorded failure or blocker and attach verify evidence.".to_owned();
-            let rationale =
-                "Task was blocked, needs attention, or had a failed run in the session window."
-                    .to_owned();
-            sqlx::query(
-                "INSERT INTO autonomy_proposals \
-                 (id, session_id, project_id, title, description, acceptance_criteria, rationale, \
-                  role_key, priority, estimated_budget_micros, state, ordinal, created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 3, 0, 'proposed', $9, $10, $10)",
-            )
-            .bind(Uuid::now_v7())
-            .bind(session.id)
-            .bind(session.project_id)
-            .bind(&proposal_title)
-            .bind(&description)
-            .bind(&acceptance)
-            .bind(&rationale)
-            .bind(role_key.as_deref())
-            .bind(i64::from(ordinal))
-            .bind(now)
-            .execute(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
-            ordinal += 1;
-        }
-        // If no failed/blocked tasks existed but the window had persisted work, emit one
-        // deterministic review follow-up proposal so humans always have an explicit decision.
-        if ordinal == 1 {
-            let task_count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
-                 AND created_at >= $2 AND created_at <= $3",
-            )
-            .bind(session.project_id)
-            .bind(window_start)
-            .bind(effective_end)
-            .fetch_one(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?;
-            if task_count > 0 {
-                sqlx::query(
-                    "INSERT INTO autonomy_proposals \
-                     (id, session_id, project_id, title, description, acceptance_criteria, \
-                      rationale, role_key, priority, estimated_budget_micros, state, ordinal, \
-                      created_at, updated_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 1, 0, 'proposed', 1, $8, $8)",
-                )
-                .bind(Uuid::now_v7())
-                .bind(session.id)
-                .bind(session.project_id)
-                .bind("Review autonomy session follow-ups")
-                .bind(format!(
+        if task_count > 0 {
+            drafts.push(ProposalDraft {
+                title: "Review autonomy session follow-ups".to_owned(),
+                description: format!(
                     "Review the {task_count} task(s) recorded in the session window and decide next work."
-                ))
-                .bind("Confirm follow-up work or close the session.")
-                .bind("No blocking failure was recorded in the window; human review requested.")
-                .bind(now)
-                .execute(tx.as_mut())
-                .await
-                .map_err(|error| database_error(&error))?;
-            }
+                ),
+                acceptance_criteria: "Confirm follow-up work or close the session.".to_owned(),
+                rationale:
+                    "No blocking failure was recorded in the window; human review requested."
+                        .to_owned(),
+                role_key: fallback_role,
+                priority: 1,
+                estimated_budget_micros: 0,
+            });
         }
     }
+    let open_slots = MAX_OPEN_PROPOSALS_PER_PROJECT.saturating_sub(gate.open_proposals);
+    let selection = select_proposal_drafts(drafts, &allowed_roles, max_proposals, open_slots);
+    for (index, draft) in selection.drafts.iter().enumerate() {
+        let ordinal = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        sqlx::query(
+            "INSERT INTO autonomy_proposals \
+             (id, session_id, project_id, title, description, acceptance_criteria, rationale, \
+              role_key, priority, estimated_budget_micros, state, ordinal, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'proposed', $11, $12, $12) \
+             ON CONFLICT (session_id, ordinal) DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(session.id)
+        .bind(session.project_id)
+        .bind(&draft.title)
+        .bind(&draft.description)
+        .bind(&draft.acceptance_criteria)
+        .bind(&draft.rationale)
+        .bind(draft.role_key.as_deref())
+        .bind(i32::try_from(draft.priority).unwrap_or(3))
+        .bind(i64::try_from(draft.estimated_budget_micros).unwrap_or(i64::MAX))
+        .bind(i64::from(ordinal))
+        .bind(now)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    }
+    Ok(())
+}
 
+/// Counts the latest consecutive task-attributable failure streak inside the session window.
+/// Infrastructure-shaped failures are excluded and never reset the streak; a succeeded run resets
+/// it. Returns `(streak, excluded_infrastructure)`.
+async fn session_failure_streak_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    session: &AutonomySessionRow,
+    now: OffsetDateTime,
+) -> ApiResult<(u32, u32)> {
+    let window_start = session.started_at.unwrap_or(session.occurrence_at);
+    let window_end = session.ends_at.unwrap_or(now);
+    let upper = now.min(window_end).max(window_start);
+    let rows = sqlx::query(
+        "SELECT r.status, r.failure_reason, r.failure_class, r.verify_output \
+         FROM runs r JOIN tasks t ON t.id = r.task_id \
+         WHERE t.project_id = $1 AND r.status IN ('succeeded', 'failed', 'cancelled') \
+           AND COALESCE(r.started_at, r.created_at) >= $2 \
+           AND COALESCE(r.started_at, r.created_at) <= $3 \
+         ORDER BY COALESCE(r.finished_at, r.started_at, r.created_at) DESC, r.id DESC LIMIT 200",
+    )
+    .bind(session.project_id)
+    .bind(window_start)
+    .bind(upper)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let mut streak = 0_u32;
+    let mut excluded_infrastructure = 0_u32;
+    for row in &rows {
+        let status: String = row
+            .try_get("status")
+            .map_err(|_| ApiError::internal_error())?;
+        if status == "succeeded" {
+            break;
+        }
+        let failure_reason: Option<String> = row
+            .try_get("failure_reason")
+            .map_err(|_| ApiError::internal_error())?;
+        let failure_class: Option<String> = row
+            .try_get("failure_class")
+            .map_err(|_| ApiError::internal_error())?;
+        let verify_output: Option<String> = row
+            .try_get("verify_output")
+            .map_err(|_| ApiError::internal_error())?;
+        if persisted_run_is_task_attributable(
+            failure_reason.as_deref(),
+            failure_class.as_deref(),
+            verify_output.as_deref(),
+        ) {
+            streak = streak.saturating_add(1);
+        } else {
+            excluded_infrastructure = excluded_infrastructure.saturating_add(1);
+        }
+    }
+    Ok((streak, excluded_infrastructure))
+}
+
+fn report_content_hash(report: &Value) -> String {
+    let mut hashed = report.clone();
+    if let Some(object) = hashed.as_object_mut() {
+        object.remove("generated_at");
+    }
+    let bytes = serde_json::to_vec(&hashed).unwrap_or_default();
+    format!("sha256:{}", crate::artifacts::sha256_hex(&bytes))
+}
+
+async fn build_report_body_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    session: &AutonomySessionRow,
+    report_state: &str,
+    stop_reason: Option<&str>,
+    window_start: OffsetDateTime,
+    window_end: OffsetDateTime,
+    gate: &ProposalGateSnapshot,
+    now: OffsetDateTime,
+) -> ApiResult<Value> {
     let tasks = sqlx::query(
-        "SELECT id, title, status, kind, priority, role_key, attempts_used, created_at, updated_at \
+        "SELECT id, title, status, kind, priority, role_key, attempts_used, \
+                autonomy_session_id, created_at, updated_at \
          FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
            AND ((created_at >= $2 AND created_at <= $3) OR (updated_at >= $2 AND updated_at <= $3)) \
          ORDER BY created_at ASC, id ASC LIMIT 200",
     )
     .bind(session.project_id)
     .bind(window_start)
-    .bind(effective_end)
+    .bind(window_end)
     .fetch_all(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -2341,6 +3178,9 @@ async fn finalize_session_in_tx(
                 .unwrap_or(0)
                 + 1
         );
+        let autonomy_session_id: Option<Uuid> = row
+            .try_get("autonomy_session_id")
+            .map_err(|_| ApiError::internal_error())?;
         task_rows.push(json!({
             "id": row.try_get::<Uuid, _>("id").map_err(|_| ApiError::internal_error())?,
             "title": row.try_get::<String, _>("title").map_err(|_| ApiError::internal_error())?,
@@ -2349,6 +3189,7 @@ async fn finalize_session_in_tx(
             "priority": row.try_get::<i32, _>("priority").map_err(|_| ApiError::internal_error())?,
             "role_key": row.try_get::<Option<String>, _>("role_key").map_err(|_| ApiError::internal_error())?,
             "attempts_used": row.try_get::<i32, _>("attempts_used").map_err(|_| ApiError::internal_error())?,
+            "origin": if autonomy_session_id.is_some() { "autonomy" } else { "human" },
             "created_at": timestamp_from_datetime(row.try_get::<OffsetDateTime, _>("created_at").map_err(|_| ApiError::internal_error())?)?,
             "updated_at": timestamp_from_datetime(row.try_get::<OffsetDateTime, _>("updated_at").map_err(|_| ApiError::internal_error())?)?,
         }));
@@ -2364,7 +3205,7 @@ async fn finalize_session_in_tx(
     )
     .bind(session.project_id)
     .bind(window_start)
-    .bind(effective_end)
+    .bind(window_end)
     .fetch_all(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -2395,6 +3236,65 @@ async fn finalize_session_in_tx(
             "finished_at": row.try_get::<Option<OffsetDateTime>, _>("finished_at").map_err(|_| ApiError::internal_error())?.map(timestamp_from_datetime).transpose()?,
         }));
     }
+    let reviews = sqlx::query(
+        "SELECT rd.id, rd.run_id, rd.task_id, rd.source, rd.verdict, rd.feedback, \
+                rd.feedback_signature, rd.created_at \
+         FROM review_decisions rd JOIN runs r ON r.id = rd.run_id \
+         JOIN tasks t ON t.id = r.task_id \
+         WHERE t.project_id = $1 AND ( \
+            (r.created_at >= $2 AND r.created_at <= $3) \
+            OR (r.finished_at IS NOT NULL AND r.finished_at >= $2 AND r.finished_at <= $3) \
+         ) ORDER BY rd.created_at ASC, rd.id ASC LIMIT 100",
+    )
+    .bind(session.project_id)
+    .bind(window_start)
+    .bind(window_end)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let mut review_rows = Vec::with_capacity(reviews.len());
+    for row in &reviews {
+        review_rows.push(json!({
+            "id": row.try_get::<Uuid, _>("id").map_err(|_| ApiError::internal_error())?,
+            "run_id": row.try_get::<Uuid, _>("run_id").map_err(|_| ApiError::internal_error())?,
+            "task_id": row.try_get::<Uuid, _>("task_id").map_err(|_| ApiError::internal_error())?,
+            "source": row.try_get::<String, _>("source").map_err(|_| ApiError::internal_error())?,
+            "verdict": row.try_get::<String, _>("verdict").map_err(|_| ApiError::internal_error())?,
+            "feedback": row.try_get::<Option<String>, _>("feedback").map_err(|_| ApiError::internal_error())?,
+            "feedback_signature": row.try_get::<Option<String>, _>("feedback_signature").map_err(|_| ApiError::internal_error())?,
+            "created_at": timestamp_from_datetime(row.try_get::<OffsetDateTime, _>("created_at").map_err(|_| ApiError::internal_error())?)?,
+        }));
+    }
+    let feature_rows = sqlx::query(
+        "SELECT t.id, t.title, t.status, t.autonomy_proposal_id, t.branch_name, \
+                (SELECT r.id FROM runs r WHERE r.task_id = t.id \
+                 ORDER BY r.attempt_number DESC, r.created_at DESC, r.id DESC LIMIT 1) AS run_id, \
+                (SELECT r.status FROM runs r WHERE r.task_id = t.id \
+                 ORDER BY r.attempt_number DESC, r.created_at DESC, r.id DESC LIMIT 1) AS run_status, \
+                (SELECT rd.verdict FROM review_decisions rd JOIN runs r3 ON r3.id = rd.run_id \
+                 WHERE r3.task_id = t.id AND rd.source = 'human' \
+                 ORDER BY rd.created_at DESC, rd.id DESC LIMIT 1) AS human_decision \
+         FROM tasks t WHERE t.project_id = $1 AND t.autonomy_session_id = $2 \
+           AND t.deleted_at IS NULL ORDER BY t.created_at ASC, t.id ASC LIMIT 200",
+    )
+    .bind(session.project_id)
+    .bind(session.id)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    let mut feature_rows_json = Vec::with_capacity(feature_rows.len());
+    for row in &feature_rows {
+        feature_rows_json.push(json!({
+            "task_id": row.try_get::<Uuid, _>("id").map_err(|_| ApiError::internal_error())?,
+            "title": row.try_get::<String, _>("title").map_err(|_| ApiError::internal_error())?,
+            "status": row.try_get::<String, _>("status").map_err(|_| ApiError::internal_error())?,
+            "proposal_id": row.try_get::<Option<Uuid>, _>("autonomy_proposal_id").map_err(|_| ApiError::internal_error())?,
+            "branch_name": row.try_get::<Option<String>, _>("branch_name").map_err(|_| ApiError::internal_error())?,
+            "run_id": row.try_get::<Option<Uuid>, _>("run_id").map_err(|_| ApiError::internal_error())?,
+            "run_status": row.try_get::<Option<String>, _>("run_status").map_err(|_| ApiError::internal_error())?,
+            "human_decision": row.try_get::<Option<String>, _>("human_decision").map_err(|_| ApiError::internal_error())?,
+        }));
+    }
     let spend_row = sqlx::query(
         "SELECT COALESCE(SUM(cost_micros), 0)::bigint AS cost_micros, \
                 COALESCE(SUM(tokens_in), 0)::bigint AS tokens_in, \
@@ -2403,7 +3303,7 @@ async fn finalize_session_in_tx(
     )
     .bind(session.project_id)
     .bind(window_start)
-    .bind(effective_end)
+    .bind(window_end)
     .fetch_one(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -2428,19 +3328,32 @@ async fn finalize_session_in_tx(
         .iter()
         .map(proposal_view)
         .collect::<ApiResult<_>>()?;
+    let (failure_streak, excluded_infrastructure) =
+        session_failure_streak_in_tx(tx, session, now).await?;
+    let remaining_micros = session
+        .budget_cap_micros
+        .saturating_sub(spend_micros.saturating_add(session.proposal_spend_micros));
+    let mut warnings: Vec<Value> = Vec::new();
+    if let Some(reason) = gate.suppression_reason {
+        warnings.push(json!({
+            "code": "proposals_suppressed",
+            "reason": reason,
+            "human_queue_depth": gate.human_queue_depth,
+        }));
+    }
     let generated_at = timestamp_from_datetime(now)?;
-    let report_body = json!({
+    Ok(json!({
         "schema": "autonomy-report/v1",
         "session_id": session.id,
         "schedule_id": session.schedule_id,
         "project_id": session.project_id,
         "occurrence_at": timestamp_from_datetime(session.occurrence_at)?,
         "generated_at": generated_at,
-        "state": terminal_state,
+        "state": report_state,
         "stop_reason": stop_reason,
         "window": {
             "started_at": timestamp_from_datetime(window_start)?,
-            "ends_at": timestamp_from_datetime(effective_end)?,
+            "ends_at": timestamp_from_datetime(window_end)?,
         },
         "summary": {
             "tasks_in_window": task_rows.len(),
@@ -2448,20 +3361,48 @@ async fn finalize_session_in_tx(
             "runs_in_window": run_rows.len(),
             "runs_by_status": runs_by_status,
             "proposals_count": proposal_views.len(),
+            "human_queue_depth": gate.human_queue_depth,
+            "features_count": feature_rows_json.len(),
         },
         "tasks": task_rows,
         "runs": run_rows,
+        "reviews": review_rows,
+        "features": feature_rows_json,
         "proposals": proposal_views,
+        "proposal_gate": gate.to_json(),
+        "human_queue": {
+            "ready_running_review_depth": gate.human_queue_depth,
+            "blocked": gate.human_queue_blocked,
+            "backlog": gate.human_queue_backlog,
+            "open_proposals": gate.open_proposals,
+            "suppression_reason": gate.suppression_reason,
+        },
+        "failure_streak": {
+            "limit": MAX_SESSION_CONSECUTIVE_FAILURES,
+            "task_attributable_failures": failure_streak,
+            "excluded_infrastructure_failures": excluded_infrastructure,
+            "tripped": failure_streak >= MAX_SESSION_CONSECUTIVE_FAILURES,
+        },
         "budget": {
             "cap_micros": session.budget_cap_micros,
             "spend_micros": spend_micros,
+            "proposal_spend_micros": session.proposal_spend_micros,
+            "remaining_micros": remaining_micros,
             "tokens_in": tokens_in,
             "tokens_out": tokens_out,
         },
-        "warnings": [],
-    });
-    let report_bytes = serde_json::to_vec(&report_body).map_err(|_| ApiError::internal_error())?;
-    let content_hash = format!("sha256:{}", crate::artifacts::sha256_hex(&report_bytes));
+        "warnings": warnings,
+    }))
+}
+
+async fn insert_report_version_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    session: &AutonomySessionRow,
+    report_body: &Value,
+    trigger: &str,
+    now: OffsetDateTime,
+) -> ApiResult<(Uuid, i32, String)> {
+    let content_hash = report_content_hash(report_body);
     let next_version: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(version), 0)::int + 1 FROM autonomy_reports WHERE session_id = $1",
     )
@@ -2481,12 +3422,267 @@ async fn finalize_session_in_tx(
     .bind(session.project_id)
     .bind(next_version)
     .bind(trigger)
-    .bind(&report_body)
+    .bind(report_body)
     .bind(&content_hash)
     .bind(now)
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
+    Ok((report_id, next_version, content_hash))
+}
+
+/// Appends a new immutable on-demand report version without mutating prior reports or session
+/// terminal state. Returns the newly persisted row.
+pub async fn regenerate_report_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    session_id: Uuid,
+    account_id: Uuid,
+    now: OffsetDateTime,
+) -> ApiResult<AutonomyReportRow> {
+    let sql = format!(
+        "SELECT {SESSION_COLUMNS} FROM autonomy_sessions \
+         WHERE project_id = $1 AND id = $2 FOR UPDATE"
+    );
+    let session_row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(session_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?
+        .ok_or_else(ApiError::not_found)?;
+    let session = map_session_row(&session_row)?;
+    let schedule_max_proposals =
+        sqlx::query_scalar::<_, i32>("SELECT max_proposals FROM autonomy_schedules WHERE id = $1")
+            .bind(session.schedule_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?
+            .unwrap_or(0)
+            .max(0) as u32;
+    let gate = proposal_gate_snapshot_in_tx(tx, &session, schedule_max_proposals).await?;
+    let window_start = session.started_at.unwrap_or(session.occurrence_at);
+    let natural_end = session
+        .ended_at
+        .or(session.ends_at)
+        .unwrap_or(now)
+        .min(now.max(window_start));
+    let window_end = natural_end.max(window_start);
+    let report_body = build_report_body_in_tx(
+        tx,
+        &session,
+        &session.state,
+        session.stop_reason.as_deref(),
+        window_start,
+        window_end,
+        &gate,
+        now,
+    )
+    .await?;
+    let (report_id, next_version, content_hash) =
+        insert_report_version_in_tx(tx, &session, &report_body, "on_demand", now).await?;
+    sqlx::query(
+        "UPDATE autonomy_sessions SET report_version = $2, report_generated_at = $3, \
+         report_error = NULL, updated_at = $3 WHERE id = $1",
+    )
+    .bind(session.id)
+    .bind(next_version)
+    .bind(now)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    insert_decision(
+        tx,
+        project_id,
+        Some(session.schedule_id),
+        Some(session.id),
+        None,
+        "report.regenerated",
+        "human",
+        Some(account_id),
+        None,
+        json!({
+            "report_id": report_id,
+            "version": next_version,
+            "trigger": "on_demand",
+            "content_hash": content_hash,
+        }),
+        format!(
+            "autonomy:decision:report.regenerated:{}:v{next_version}",
+            session.id
+        ),
+        now,
+    )
+    .await?;
+    record_autonomy_audit(
+        tx,
+        QueueActor::User(account_id),
+        "autonomy.report.regenerated",
+        project_id,
+        "autonomy_report",
+        report_id,
+        json!({
+            "session_id": session.id,
+            "version": next_version,
+            "content_hash": content_hash,
+        }),
+    )
+    .await?;
+    append_autonomy_event(
+        tx,
+        "autonomy.report_generated",
+        project_id,
+        QueueActor::User(account_id),
+        json!({
+            "session_id": session.id,
+            "report_id": report_id,
+            "version": next_version,
+            "trigger": "on_demand",
+            "content_hash": content_hash,
+        }),
+        "autonomy_session",
+        session.id,
+        None,
+        now,
+    )
+    .await?;
+    let sql = format!("SELECT {REPORT_COLUMNS} FROM autonomy_reports WHERE id = $1");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(report_id)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    map_report_row(&row)
+}
+
+/// Finalizes a session at window end/stop/budget, writes an immutable versioned report and
+/// deterministic proposals derived from persisted tasks/runs.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn finalize_session_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    session: &AutonomySessionRow,
+    terminal_state: &str,
+    stop_reason: &str,
+    stop_detail: Option<&str>,
+    trigger: &str,
+    now: OffsetDateTime,
+    actor_account: Option<Uuid>,
+    _actor_kind: Option<&str>,
+) -> ApiResult<AutonomySessionRow> {
+    let window_start = session.started_at.unwrap_or(session.occurrence_at);
+    let window_end = session.ends_at.unwrap_or(now).min(now.max(window_start));
+    let effective_end = if window_end < window_start {
+        window_start
+    } else {
+        window_end
+    };
+
+    // Deterministic proposal pass gated by D-2 (human queue empty), open cap and budget.
+    let existing_proposals: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM autonomy_proposals WHERE session_id = $1")
+            .bind(session.id)
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?;
+    let schedule_max_proposals =
+        sqlx::query_scalar::<_, i32>("SELECT max_proposals FROM autonomy_schedules WHERE id = $1")
+            .bind(session.schedule_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?
+            .unwrap_or(0)
+            .max(0) as u32;
+    let proposal_gate = proposal_gate_snapshot_in_tx(tx, session, schedule_max_proposals).await?;
+    if existing_proposals == 0 && schedule_max_proposals > 0 {
+        if let Some(reason) = proposal_gate.suppression_reason {
+            insert_decision(
+                tx,
+                session.project_id,
+                Some(session.schedule_id),
+                Some(session.id),
+                None,
+                "proposals.suppressed",
+                "supervisor",
+                None,
+                None,
+                json!({
+                    "reason": reason,
+                    "human_queue_depth": proposal_gate.human_queue_depth,
+                    "open_proposals": proposal_gate.open_proposals,
+                    "max_proposals": proposal_gate.max_proposals,
+                    "remaining_budget_micros": proposal_gate.remaining_budget_micros,
+                }),
+                format!("autonomy:decision:proposals.suppressed:{}", session.id),
+                now,
+            )
+            .await?;
+            record_autonomy_audit(
+                tx,
+                QueueActor::System,
+                "autonomy.proposals.suppressed",
+                session.project_id,
+                "autonomy_session",
+                session.id,
+                json!({
+                    "reason": reason,
+                    "human_queue_depth": proposal_gate.human_queue_depth,
+                    "human_queue_blocked": proposal_gate.human_queue_blocked,
+                    "human_queue_backlog": proposal_gate.human_queue_backlog,
+                    "open_proposals": proposal_gate.open_proposals,
+                }),
+            )
+            .await?;
+            append_autonomy_event(
+                tx,
+                "autonomy.proposals_suppressed",
+                session.project_id,
+                QueueActor::System,
+                json!({
+                    "session_id": session.id,
+                    "reason": reason,
+                    "human_queue_depth": proposal_gate.human_queue_depth,
+                }),
+                "autonomy_session",
+                session.id,
+                None,
+                now,
+            )
+            .await?;
+        } else {
+            generate_deterministic_proposals_in_tx(
+                tx,
+                session,
+                window_start,
+                effective_end,
+                &proposal_gate,
+                schedule_max_proposals,
+                now,
+            )
+            .await?;
+        }
+    }
+    // Recompute the report-time snapshot after any proposal inserts so regeneration with
+    // unchanged inputs produces the same report hash. The suppression decision itself stays
+    // captured from the proposal-time snapshot.
+    let report_gate = if proposal_gate.suppression_reason.is_some() {
+        proposal_gate
+    } else {
+        proposal_gate_snapshot_in_tx(tx, session, schedule_max_proposals).await?
+    };
+    let report_body = build_report_body_in_tx(
+        tx,
+        session,
+        terminal_state,
+        Some(stop_reason),
+        window_start,
+        effective_end,
+        &report_gate,
+        now,
+    )
+    .await?;
+    let (report_id, next_version, content_hash) =
+        insert_report_version_in_tx(tx, session, &report_body, trigger, now).await?;
+    let spend_micros = report_body["budget"]["spend_micros"].as_u64().unwrap_or(0);
     let loop_status_at_end: Option<String> =
         sqlx::query_scalar("SELECT state FROM project_loops WHERE project_id = $1")
             .bind(session.project_id)
@@ -2542,6 +3738,15 @@ async fn finalize_session_in_tx(
             }
         }
     }
+    sqlx::query(
+        "UPDATE project_loops SET active_autonomy_session_id = NULL \
+         WHERE project_id = $1 AND active_autonomy_session_id = $2",
+    )
+    .bind(session.project_id)
+    .bind(session.id)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
     insert_decision(
         tx,
         session.project_id,
@@ -2764,9 +3969,49 @@ pub async fn apply_autonomy_in_tx(
         .fetch_one(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
-        let spend = u64::try_from(spend).unwrap_or(0);
+        let ledger_spend = u64::try_from(spend).unwrap_or(0);
+        let total_spend = ledger_spend.saturating_add(session.proposal_spend_micros);
+        let project_row = sqlx::query(
+            "SELECT p.status, p.review_policy, p.deleted_at, \
+                    COALESCE(pl.state, 'active') AS loop_state, \
+                    pl.stop_reason AS loop_stop_reason \
+             FROM projects p LEFT JOIN project_loops pl ON pl.project_id = p.id \
+             WHERE p.id = $1",
+        )
+        .bind(session.project_id)
+        .fetch_optional(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        let (project_active, review_policy, loop_state, loop_stop_reason) = match project_row {
+            Some(row) => {
+                let status: String = row
+                    .try_get("status")
+                    .map_err(|_| ApiError::internal_error())?;
+                let deleted_at: Option<OffsetDateTime> = row
+                    .try_get("deleted_at")
+                    .map_err(|_| ApiError::internal_error())?;
+                let review_policy: String = row
+                    .try_get("review_policy")
+                    .map_err(|_| ApiError::internal_error())?;
+                let loop_state: String = row
+                    .try_get("loop_state")
+                    .map_err(|_| ApiError::internal_error())?;
+                let loop_stop_reason: Option<String> = row
+                    .try_get("loop_stop_reason")
+                    .map_err(|_| ApiError::internal_error())?;
+                (
+                    status == "active" && deleted_at.is_none(),
+                    review_policy,
+                    loop_state,
+                    loop_stop_reason,
+                )
+            }
+            None => (false, String::new(), String::new(), None),
+        };
+        let (failure_streak, _) = session_failure_streak_in_tx(tx, &session, now).await?;
+
         if now >= window_end {
-            let reason = if spend >= session.budget_cap_micros {
+            let reason = if total_spend >= session.budget_cap_micros {
                 "budget_cap"
             } else {
                 "window_end"
@@ -2795,17 +4040,120 @@ pub async fn apply_autonomy_in_tx(
                 now,
             )
             .await?;
-        } else if spend >= session.budget_cap_micros {
+            continue;
+        }
+
+        // Deterministic mid-session gate (old AUTONOMY §7.6): budget, repeated task-attributable
+        // failures (infrastructure excluded), archived project and review-mode/policy changes.
+        let stop_decision: Option<(&'static str, &'static str, Option<String>, &'static str)> =
+            if total_spend >= session.budget_cap_micros {
+                Some((
+                    "stopped",
+                    "budget_cap",
+                    Some("Session budget cap reached.".to_owned()),
+                    "stop",
+                ))
+            } else if failure_streak >= MAX_SESSION_CONSECUTIVE_FAILURES {
+                Some((
+                    "stopped",
+                    "repeated_failure",
+                    Some(format!(
+                        "The last {MAX_SESSION_CONSECUTIVE_FAILURES} task-attributable terminal runs in the session window all failed."
+                    )),
+                    "stop",
+                ))
+            } else if !project_active {
+                Some((
+                    "stopped",
+                    "project_archived",
+                    Some("Project is archived.".to_owned()),
+                    "stop",
+                ))
+            } else if review_policy != "human_approval" {
+                Some((
+                    "stopped",
+                    "review_mode_autonomous",
+                    Some(HUMAN_REVIEW_REQUIRED_MESSAGE.to_owned()),
+                    "stop",
+                ))
+            } else if loop_state == ProjectLoopState::Paused.as_str() {
+                Some((
+                    "stopped",
+                    "supervisor_paused",
+                    Some("Project supervisor is paused.".to_owned()),
+                    "stop",
+                ))
+            } else if loop_state == ProjectLoopState::Stopped.as_str() {
+                let mapped = match loop_stop_reason.as_deref() {
+                    Some("budget_exhausted") => "project_budget_exhausted",
+                    Some("repeated_failure") => "repeated_failure",
+                    Some("deadline") => "supervisor_deadline",
+                    _ => "supervisor_stopped",
+                };
+                let detail = match loop_stop_reason.as_deref() {
+                    Some("budget_exhausted") => "Project budget exhausted.",
+                    Some("repeated_failure") => {
+                        "Repeated task-attributable failures stopped the project loop."
+                    }
+                    Some("deadline") => "Project loop deadline reached.",
+                    _ => "Project supervisor was stopped by a human.",
+                };
+                Some(("stopped", mapped, Some(detail.to_owned()), "stop"))
+            } else {
+                None
+            };
+
+        if let Some((terminal_state, stop_reason, detail, trigger)) = stop_decision {
             let finalized = finalize_session_in_tx(
                 tx,
                 &session,
-                "stopped",
-                "budget_cap",
-                Some("Session budget cap reached."),
-                "stop",
+                terminal_state,
+                stop_reason,
+                detail.as_deref(),
+                trigger,
                 now,
                 None,
                 None,
+            )
+            .await?;
+            insert_decision(
+                tx,
+                session.project_id,
+                Some(session.schedule_id),
+                Some(session.id),
+                None,
+                "session.stopped",
+                "supervisor",
+                None,
+                detail.as_deref(),
+                json!({
+                    "state": terminal_state,
+                    "reason": stop_reason,
+                    "failure_streak": failure_streak,
+                    "spend_micros": total_spend,
+                    "review_policy": review_policy,
+                    "loop_state": loop_state,
+                }),
+                format!(
+                    "autonomy:decision:session.stopped:{}:{}",
+                    session.id, stop_reason
+                ),
+                now,
+            )
+            .await?;
+            record_autonomy_audit(
+                tx,
+                QueueActor::System,
+                "autonomy.session.stopped",
+                session.project_id,
+                "autonomy_session",
+                session.id,
+                json!({
+                    "reason": stop_reason,
+                    "state": terminal_state,
+                    "failure_streak": failure_streak,
+                    "review_policy": review_policy,
+                }),
             )
             .await?;
             append_autonomy_event(
@@ -2813,7 +4161,11 @@ pub async fn apply_autonomy_in_tx(
                 "autonomy.session_stopped",
                 session.project_id,
                 QueueActor::System,
-                json!({ "session_id": finalized.id, "stop_reason": "budget_cap" }),
+                json!({
+                    "session_id": finalized.id,
+                    "stop_reason": stop_reason,
+                    "state": terminal_state,
+                }),
                 "autonomy_session",
                 finalized.id,
                 None,
@@ -3044,6 +4396,16 @@ pub async fn apply_autonomy_in_tx(
                     }
                 }
             }
+            sqlx::query(
+                "UPDATE project_loops SET active_autonomy_session_id = $2, updated_at = $3 \
+                 WHERE project_id = $1",
+            )
+            .bind(schedule.project_id)
+            .bind(session_id)
+            .bind(now)
+            .execute(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?;
             insert_decision(
                 tx,
                 schedule.project_id,

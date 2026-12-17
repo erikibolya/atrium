@@ -520,4 +520,28 @@ describe("Hub task detail, evidence and human review", () => {
       ).not.toBeNull();
     });
   });
+
+  it("hides generic run review controls for autonomy-linked tasks", async () => {
+    const user = userEvent.setup();
+    const autonomyTask = makeTask({
+      autonomy_session_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f06",
+      autonomy_proposal_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f07",
+      autonomy_scope: "autonomy:schedule-1",
+    });
+    const api = createFakeHubApi({
+      state: {
+        task: autonomyTask,
+        projectTasks: [autonomyTask],
+      },
+    });
+    const detail = await openTask(api, user);
+    await waitFor(() =>
+      expect(detail.querySelector('[data-review-autonomy-only="true"]')).not.toBeNull(),
+    );
+    expect(
+      within(detail).getByText(/Autonomy-linked work is decided on the Autonomy tab/),
+    ).toBeInTheDocument();
+    expect(within(detail).queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(within(detail).queryByRole("button", { name: "Request changes" })).toBeNull();
+  });
 });

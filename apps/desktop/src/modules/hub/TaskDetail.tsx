@@ -953,6 +953,7 @@ export function TaskDetail({
               events={runEvents}
               i18n={i18n}
               canReviewHuman={permissions.canReviewHuman && !readOnlyNotice}
+              autonomyLinked={Boolean(task.autonomy_session_id)}
               reviewAwaiting={reviewAwaiting}
               currentAccountId={currentAccountId}
               onApprove={() => {
@@ -1485,6 +1486,7 @@ function RunEvidencePanel({
   events,
   i18n,
   canReviewHuman,
+  autonomyLinked,
   reviewAwaiting,
   currentAccountId,
   onApprove,
@@ -1498,6 +1500,7 @@ function RunEvidencePanel({
   events: RunEventView[];
   i18n: ReturnType<typeof useHubI18n>;
   canReviewHuman: boolean;
+  autonomyLinked: boolean;
   reviewAwaiting: boolean;
   currentAccountId?: string;
   onApprove: () => void;
@@ -1652,12 +1655,20 @@ function RunEvidencePanel({
         ) : (
           <p className="text-xs text-muted">{t("review.notAwaiting")}</p>
         )}
-        {!canReviewHuman && review ? (
+        {autonomyLinked ? (
+          <p
+            data-review-autonomy-only="true"
+            className="mt-2 rounded-sm border border-default bg-panel-raised px-2 py-1 text-xs text-secondary"
+          >
+            {t("review.autonomyOnly")}
+          </p>
+        ) : null}
+        {!canReviewHuman && review && !autonomyLinked ? (
           <p className="mt-2 rounded-sm border border-default bg-panel-raised px-2 py-1 text-xs text-secondary">
             {t("review.humanOnly")}
           </p>
         ) : null}
-        {canReviewHuman ? (
+        {canReviewHuman && !autonomyLinked ? (
           <div className="mt-3">
             <div className="mb-2 flex flex-wrap items-center gap-1.5">
               <Badge variant={reviewAwaiting ? "warning" : "neutral"}>

@@ -10,6 +10,7 @@ import {
   type ArtifactPreviewDescriptorView,
   type AuditReportView,
   type AutonomyDecisionView,
+  type AutonomyFeatureView,
   type AutonomyProposalView,
   type AutonomyReportView,
   type AutonomyScheduleView,
@@ -485,6 +486,32 @@ export function makeAutonomySession(
   };
 }
 
+export function makeAutonomyFeature(
+  overrides: Partial<AutonomyFeatureView> = {},
+): AutonomyFeatureView {
+  return {
+    task_id: TASK_ID,
+    session_id: SESSION_ID,
+    title: "Add retry metrics",
+    description: "Track retries by role.",
+    acceptance_criteria: "Metrics include retry counts.",
+    status: "review",
+    run_id: RUN_ID,
+    run_status: "waiting_for_approval",
+    attempt_number: 1,
+    branch_name: "atrium/task-autonomy",
+    commit_sha: "abc123",
+    verify_command: "cargo test",
+    verify_exit_code: 0,
+    reviewer_verdict: "approve",
+    reviewer_feedback: "Verified.",
+    reviewer_findings: [],
+    can_decide: true,
+    can_request_changes: true,
+    ...overrides,
+  };
+}
+
 export function makeAutonomyReport(
   overrides: Partial<AutonomyReportView> = {},
 ): AutonomyReportView {
@@ -844,6 +871,7 @@ export interface FakeState {
   schedule: ProjectScheduleView;
   autonomySchedules: AutonomyScheduleView[];
   autonomySessions: AutonomySessionView[];
+  autonomyFeatures: AutonomyFeatureView[];
   autonomyReports: AutonomyReportView[];
   autonomyProposals: AutonomyProposalView[];
   autonomyDecisions: AutonomyDecisionView[];
@@ -940,6 +968,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     schedule: options.state?.schedule ?? makeSchedule(),
     autonomySchedules: options.state?.autonomySchedules ?? [makeAutonomySchedule()],
     autonomySessions: options.state?.autonomySessions ?? [makeAutonomySession()],
+    autonomyFeatures: options.state?.autonomyFeatures ?? [],
     autonomyReports: options.state?.autonomyReports ?? [makeAutonomyReport()],
     autonomyProposals: options.state?.autonomyProposals ?? [makeAutonomyProposal()],
     autonomyDecisions: options.state?.autonomyDecisions ?? [makeAutonomyDecision()],
@@ -2380,7 +2409,10 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       calls.push({ method: "getAutonomySession", args: [projectId, sessionId] });
       const session = state.autonomySessions.find((item) => item.id === sessionId);
       if (!session) throw new HubApiError(404, { code: "not_found", message: "Session not found." });
-      return clone(session);
+      return clone({
+        ...session,
+        features: state.autonomyFeatures.filter((feature) => feature.session_id === sessionId),
+      });
     },
     async stopAutonomySession(projectId, sessionId, detail) {
       calls.push({ method: "stopAutonomySession", args: [projectId, sessionId, detail] });
@@ -2412,6 +2444,93 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         report.review_note = note;
       }
       return clone(report);
+    },
+    async regenerateAutonomyReport(projectId, sessionId) {
+      calls.push({ method: "regenerateAutonomyReport", args: [projectId, sessionId] });
+      const latest = state.autonomyReports
+        .filter((item) => item.session_id === sessionId)
+        .sort((a, b) => b.version - a.version)[0];
+      if (!latest) throw new HubApiError(404, { code: "not_found", message: "Report not found." });
+      const next: AutonomyReportView = {
+        ...clone(latest),
+        id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(20 + latest.version).padStart(2, "0")}`,
+        version: latest.version + 1,
+        trigger: "on_demand",
+        generated_at: "2026-12-16T12:10:00.000Z",
+        reviewed_at: undefined,
+        reviewed_by: undefined,
+        review_note: undefined,
+      };
+      state.autonomyReports.push(next);
+      const session = state.autonomySessions.find((item) => item.id === sessionId);
+      if (session) {
+        session.report_version = next.version;
+        session.report_generated_at = next.generated_at;
+      }
+      return clone(next);
+    },
+    async listAutonomySessionFeatures(projectId, sessionId) {
+      calls.push({ method: "listAutonomySessionFeatures", args: [projectId, sessionId] });
+      return clone(state.autonomyFeatures.filter((feature) => feature.session_id === sessionId));
+    },
+    async decideAutonomyFeature(projectId, sessionId, taskId, input) {
+      calls.push({
+        method: "decideAutonomyFeature",
+        args: [projectId, sessionId, taskId, clone(input)],
+      });
+      const feature = state.autonomyFeatures.find(
+        (item) => item.task_id === taskId && item.session_id === sessionId,
+      );
+      if (!feature) throw new HubApiError(404, { code: "not_found", message: "Feature not found." });
+      if (input.decision !== "approve" && !(input.note ?? "").trim()) {
+        throw new HubApiError(422, {
+          code: "validation_failed",
+          message: "Request changes and reject decisions require a note.",
+        });
+      }
+      feature.decision = {
+        decision: input.decision,
+        actor: "human",
+        actor_account_id: state.session.account.id,
+        note: input.note,
+        review_decision_id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(30 + calls.length).slice(-2)}`,
+        task_status:
+          input.decision === "approve"
+            ? "review"
+            : input.decision === "reject"
+              ? "blocked"
+              : "ready",
+        run_status:
+          input.decision === "approve"
+            ? "running"
+            : input.decision === "reject"
+              ? "failed"
+              : "failed",
+        merged: input.decision === "approve",
+        merge_command_id:
+          input.decision === "approve"
+            ? `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(40 + calls.length).slice(-2)}`
+            : undefined,
+        decided_at: "2026-12-16T12:15:00.000Z",
+      };
+      feature.status = feature.decision.task_status;
+      feature.run_status = feature.decision.run_status;
+      feature.can_decide = false;
+      feature.can_request_changes = false;
+      return clone({
+        session_id: sessionId,
+        task_id: taskId,
+        run_id: input.run_id,
+        decision: input.decision,
+        note: input.note,
+        review_decision_id: feature.decision.review_decision_id,
+        task_status: feature.decision.task_status,
+        run_status: feature.decision.run_status,
+        merged: feature.decision.merged,
+        merge_command_id: feature.decision.merge_command_id,
+        replayed: false,
+        feature,
+      });
     },
     async listAutonomyProposals(projectId, query) {
       calls.push({ method: "listAutonomyProposals", args: [projectId, clone(query ?? {})] });

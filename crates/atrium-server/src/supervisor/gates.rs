@@ -10,7 +10,6 @@
 //! All reads happen inside the caller's tick transaction; the caller persists each stop through
 //! `apply_project_loop_transition_in_tx` so the loop state, event and audit rows commit atomically.
 
-use atrium_core::RunFailureClassifier;
 use atrium_core::budget::{
     BudgetMetric, BudgetSpendSnapshot, SpendAmount, UnknownCostPolicy, evaluate_budget_gate,
 };
@@ -20,7 +19,8 @@ use uuid::Uuid;
 
 use crate::budgets::fetch_limits_in_conn;
 use crate::budgets::ledger::sum_spend_in_conn;
-use crate::queue::{ProjectLoopStopReason, parse_failure_reason};
+use crate::queue::ProjectLoopStopReason;
+use crate::runs::failure::persisted_run_is_task_attributable;
 use crate::supervisor::error::SupervisorError;
 
 /// One deterministic safety-gate stop decision for an active loop.
@@ -220,24 +220,12 @@ async fn repeated_failure_tripped_in_tx(
     Ok(false)
 }
 
-/// Classifies a persisted failed run using the shared core classifier.
 fn task_attributable_failure(
     failure_reason: Option<&str>,
     failure_class: Option<&str>,
     feedback: Option<&str>,
 ) -> bool {
-    if failure_class == Some(atrium_core::FailureClass::Infrastructure.as_str()) {
-        return false;
-    }
-    match failure_reason {
-        Some(raw) => match parse_failure_reason(raw) {
-            Some(reason) => RunFailureClassifier::is_task_attributable(reason, feedback),
-            // Unknown legacy reasons are not infrastructure; keep the legacy behavior.
-            None => true,
-        },
-        // Missing reason is not classified as infrastructure.
-        None => true,
-    }
+    persisted_run_is_task_attributable(failure_reason, failure_class, feedback)
 }
 
 #[cfg(test)]
