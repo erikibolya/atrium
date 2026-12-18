@@ -2313,7 +2313,13 @@ fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
             path_class: ToolchainPathClass::System,
         });
     }
+    let hardware = config.hardware_profile();
     WorkerCapabilities {
+        hardware: Some(atrium_contracts::worker::WorkerHardwareProfile {
+            logical_cores: hardware.logical_cores,
+            physical_cores: hardware.physical_cores,
+            total_ram_bytes: hardware.total_ram_bytes,
+        }),
         command_kinds: CommandKind::P2_KINDS.to_vec(),
         sandboxes: vec![SandboxMode::Process],
         toolchains,

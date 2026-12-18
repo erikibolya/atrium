@@ -6,8 +6,10 @@
 //!   `application/json`. Notifications (`notifications/initialized`, no `id`) return `202`.
 //! - Pinned MCP protocol version: [`atrium_contracts::mcp::MCP_PROTOCOL_VERSION`]
 //!   (`2025-06-18`).
-//! - Methods: `initialize`, `ping`, `tools/list`, `tools/call`. Tool definitions are generated
-//!   from `atrium-contracts`; input deserialization is strict (`deny_unknown_fields`).
+//! - Methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`,
+//!   `resources/read`. Tool definitions are generated from `atrium-contracts`; input
+//!   deserialization is strict (`deny_unknown_fields`). Resources expose the exact tool/write
+//!   guarantee and the token-visible active/archived projects.
 //! - Request body cap: 256 KiB (`413 payload_too_large`); serialized response cap: 512 KiB.
 //! - Per-token sliding-window rate limits (120 requests/min per token on `/mcp`, 60
 //!   `tools/call` requests/min per token) return `429 rate_limited` with `Retry-After`.
@@ -27,6 +29,7 @@
 //! `untrusted_data` trust boundary. Tool descriptions and outputs never contain secrets.
 
 mod idempotency;
+mod resources;
 mod tools;
 
 use axum::Router;
@@ -44,8 +47,8 @@ use atrium_contracts::ErrorCode as ContractErrorCode;
 use atrium_contracts::auth::{AccountStatus, PrincipalKind};
 use atrium_contracts::mcp::{
     MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpCallToolResult, McpInitializeResult,
-    McpServerCapabilities, McpServerInfo, McpTextContent, McpToolsCapability, canonical_tool_name,
-    tool_registry,
+    McpResourcesCapability, McpServerCapabilities, McpServerInfo, McpTextContent,
+    McpToolsCapability, canonical_tool_name, tool_registry,
 };
 use atrium_contracts::projects::ProjectStatus;
 use atrium_contracts::validation::{ValidationIssue, ValidationLocation, sort_issues};
@@ -401,6 +404,30 @@ async fn handle_mcp(
         "tools/call" => {
             handle_tools_call(&state, &principal, &context, &parts.headers, id, &params).await
         }
+        "resources/list" => match resources::list_resources(&state, &principal, &context).await {
+            Ok(result) => mcp_json_response(
+                json_rpc_success(
+                    id,
+                    serde_json::to_value(result).unwrap_or_else(|_| json!({ "resources": [] })),
+                ),
+                false,
+                &context,
+            ),
+            Err(error) => resource_error_response(id, error, &context),
+        },
+        "resources/read" => {
+            match resources::read_resource(&state, &principal, &context, &params).await {
+                Ok(result) => mcp_json_response(
+                    json_rpc_success(
+                        id,
+                        serde_json::to_value(result).unwrap_or_else(|_| json!({ "contents": [] })),
+                    ),
+                    false,
+                    &context,
+                ),
+                Err(error) => resource_error_response(id, error, &context),
+            }
+        }
         _ => {
             let body = McpError::tool(ContractErrorCode::NotFound, "MCP method not found.")
                 .to_body(RequestId::from_uuid(context.request_id));
@@ -490,6 +517,10 @@ fn initialize_result() -> Value {
             tools: McpToolsCapability {
                 list_changed: false,
             },
+            resources: Some(McpResourcesCapability {
+                list_changed: false,
+                subscribe: false,
+            }),
         },
         server_info: McpServerInfo {
             name: MCP_SERVER_NAME.to_owned(),
@@ -502,6 +533,34 @@ fn initialize_result() -> Value {
         .to_owned(),
     })
     .unwrap_or_else(|_| json!({}))
+}
+
+fn resource_error_response(
+    id: Value,
+    error: resources::ResourceError,
+    context: &RequestContext,
+) -> Response {
+    match error {
+        resources::ResourceError::Http(error) => http_error_response(error, context),
+        resources::ResourceError::Invalid => {
+            let body =
+                McpError::malformed_arguments().to_body(RequestId::from_uuid(context.request_id));
+            mcp_json_response(
+                json_rpc_error(id, -32602, "Invalid params.", body),
+                false,
+                context,
+            )
+        }
+        resources::ResourceError::NotFound => {
+            let body = McpError::tool(ContractErrorCode::NotFound, "Resource not found.")
+                .to_body(RequestId::from_uuid(context.request_id));
+            mcp_json_response(
+                json_rpc_error(id, -32002, "Resource not found.", body),
+                false,
+                context,
+            )
+        }
+    }
 }
 
 #[allow(clippy::needless_pass_by_value)]

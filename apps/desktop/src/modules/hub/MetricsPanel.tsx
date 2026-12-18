@@ -414,6 +414,20 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
                             label={t("metrics.roleQueueReady")}
                             value={i18n.formatNumber(role.hiring_projection.evidence.ready_tasks)}
                           />
+                          <StatRow
+                            label={t("metrics.hiring.extraAgents")}
+                            value={i18n.formatNumber(role.hiring_projection.suggested_extra_agents)}
+                          />
+                          <StatRow
+                            label={t("metrics.hiring.confidence")}
+                            value={t(
+                              role.hiring_projection.confidence === "high"
+                                ? "metrics.hiring.confidence.high"
+                                : role.hiring_projection.confidence === "medium"
+                                  ? "metrics.hiring.confidence.medium"
+                                  : "metrics.hiring.confidence.low",
+                            )}
+                          />
                         </dl>
                       </div>
                     </article>

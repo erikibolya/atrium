@@ -398,7 +398,7 @@ function WorkerDetail({
   onRequestUpdate?: (detail: OpsWorkerDetailView) => void;
 }) {
   const i18n = useOpsI18n();
-  const { t, formatDateTime, formatDuration, formatNumber } = i18n;
+  const { t, formatDateTime, formatDuration, formatNumber, formatBytes } = i18n;
   const detailQuery = useOpsQuery(
     (signal) => api.getWorkerDetail(workerId, signal),
     [api, workerId, refreshKey],
@@ -683,6 +683,37 @@ function WorkerDetail({
             </div>
           ) : null}
         </div>
+      </section>
+
+      <section
+        aria-label={t("workers.hardware")}
+        data-testid="worker-hardware"
+        className="rounded-sm border border-subtle p-2"
+      >
+        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {t("workers.hardware")}
+        </h2>
+        {detail.capabilities?.hardware ? (
+          <dl className="m-0">
+            <KeyValue label={t("workers.logicalCores")}>
+              {detail.capabilities.hardware.logical_cores !== undefined
+                ? formatNumber(detail.capabilities.hardware.logical_cores)
+                : t("workers.hardwareUnknown")}
+            </KeyValue>
+            <KeyValue label={t("workers.physicalCores")}>
+              {detail.capabilities.hardware.physical_cores !== undefined
+                ? formatNumber(detail.capabilities.hardware.physical_cores)
+                : t("workers.hardwareUnknown")}
+            </KeyValue>
+            <KeyValue label={t("workers.totalRam")}>
+              {detail.capabilities.hardware.total_ram_bytes
+                ? formatBytes(detail.capabilities.hardware.total_ram_bytes)
+                : t("workers.hardwareUnknown")}
+            </KeyValue>
+          </dl>
+        ) : (
+          <p className="m-0 text-[11px] text-muted">{t("workers.hardwareUnknown")}</p>
+        )}
       </section>
 
       <section aria-label={t("workers.capabilities")} className="rounded-sm border border-subtle p-2">

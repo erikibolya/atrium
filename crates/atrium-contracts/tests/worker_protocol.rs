@@ -26,6 +26,7 @@ where
 
 fn sample_capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        hardware: None,
         command_kinds: CommandKind::ALL.to_vec(),
         sandboxes: vec![
             SandboxMode::Bubblewrap,
@@ -1076,4 +1077,47 @@ fn worker_event_batch_validation_and_roundtrip() {
 
     let response = WorkerEventBatchResponse { accepted_up_to: 12 };
     roundtrip(&response);
+}
+
+#[test]
+fn worker_hardware_profile_is_additive_and_bounded() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/worker_register_request.json")).unwrap();
+    // Legacy registrations without hardware stay valid and round-trip without inventing fields.
+    let legacy: RegisterRequest = serde_json::from_value(fixture.clone()).unwrap();
+    assert!(legacy.capabilities.hardware.is_none());
+    assert!(legacy.validate().is_ok());
+    assert_eq!(serde_json::to_value(&legacy).unwrap(), fixture);
+
+    let mut request: RegisterRequest = serde_json::from_value(fixture).unwrap();
+    request.capabilities.hardware = Some(WorkerHardwareProfile {
+        logical_cores: 8,
+        physical_cores: Some(4),
+        total_ram_bytes: 16 * 1024 * 1024 * 1024,
+    });
+    assert!(request.validate().is_ok());
+    let encoded = serde_json::to_value(&request).unwrap();
+    assert_eq!(encoded["capabilities"]["hardware"]["logical_cores"], 8);
+    assert_eq!(encoded["capabilities"]["hardware"]["physical_cores"], 4);
+    assert_eq!(
+        encoded["capabilities"]["hardware"]["total_ram_bytes"],
+        16_u64 * 1024 * 1024 * 1024
+    );
+    roundtrip(&request);
+
+    let mut invalid = request.clone();
+    invalid.capabilities.hardware = Some(WorkerHardwareProfile {
+        logical_cores: 0,
+        physical_cores: Some(0),
+        total_ram_bytes: 1_099_511_627_777,
+    });
+    let paths: Vec<String> = invalid
+        .validate()
+        .unwrap_err()
+        .into_iter()
+        .map(|issue| issue.path)
+        .collect();
+    assert!(paths.contains(&"/capabilities/hardware/logical_cores".to_owned()));
+    assert!(paths.contains(&"/capabilities/hardware/physical_cores".to_owned()));
+    assert!(paths.contains(&"/capabilities/hardware/total_ram_bytes".to_owned()));
 }

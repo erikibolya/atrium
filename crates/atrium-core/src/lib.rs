@@ -29,6 +29,7 @@ pub mod design;
 mod failure;
 mod fair_share;
 mod goal;
+pub mod hiring;
 mod ids;
 pub mod knowledge;
 mod model;
@@ -55,6 +56,10 @@ pub use failure::{
 };
 pub use fair_share::{ProjectShare, allocate, choose_next, next_rotation};
 pub use goal::ParentGoalStatusRule;
+pub use hiring::{
+    HIRING_UTILIZATION_THRESHOLD_PERCENT, HiringConfidence, HiringEvidence, HiringRecommendation,
+    HiringRecommendationKind, MAX_SUGGESTED_EXTRA_AGENTS, evaluate_hiring,
+};
 pub use ids::{ProjectId, RunId, TaskId};
 pub use model::{MergePolicy, RunStatus, TaskKind, TaskStatus};
 pub use review::{

@@ -132,6 +132,8 @@ async fn metrics_extended_role_breakdown_capacity_utilization_and_hiring_project
     assert_eq!(row["runs"]["total"], 1);
     assert_eq!(row["runs"]["active_in_window"], 1);
     assert_eq!(row["hiring_projection"]["recommendation"], "hire");
+    assert_eq!(row["hiring_projection"]["suggested_extra_agents"], 1);
+    assert_eq!(row["hiring_projection"]["confidence"], "medium");
     assert_eq!(row["hiring_projection"]["evidence"]["queue_depth"], 1);
     assert_eq!(row["hiring_projection"]["evidence"]["active_agents"], 1);
     assert_eq!(row["hiring_projection"]["evidence"]["active_runs"], 1);
@@ -154,6 +156,11 @@ async fn metrics_extended_role_breakdown_capacity_utilization_and_hiring_project
         reviewer_rows[0]["hiring_projection"]["recommendation"],
         "hire"
     );
+    assert_eq!(
+        reviewer_rows[0]["hiring_projection"]["suggested_extra_agents"],
+        1
+    );
+    assert_eq!(reviewer_rows[0]["hiring_projection"]["confidence"], "low");
     assert_eq!(
         reviewer_rows[0]["hiring_projection"]["evidence"]["queue_depth"],
         1
@@ -323,7 +330,7 @@ async fn mcp_new_read_tools_and_legacy_aliases_work_with_pat_scopes() {
         list_response.text
     );
     let tools = list_response.body["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 27);
+    assert_eq!(tools.len(), 28);
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"atrium_board_get"));
     assert!(names.contains(&"atrium_queue_get"));

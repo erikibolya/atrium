@@ -308,6 +308,7 @@ export function fixtureWorkerDetail(): OpsWorkerDetailView {
       sandboxes: ["bubblewrap"],
       renderers: [{ name: "playwright-web", adapter_version: "0.1.0", protocol_versions: [1] }],
       opencode: { version: "0.15.2" },
+      hardware: { logical_cores: 8, physical_cores: 4, total_ram_bytes: 16 * 1024 ** 3 },
     },
     toolchains: [{ name: "node", version: "22.11.0", path_class: "project_local" }],
     capacity_labels: ["wsl", "gpu-none"],

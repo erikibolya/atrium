@@ -225,6 +225,19 @@ pub struct GitCapability {
     pub version: Option<String>,
 }
 
+/// Hardware profile advertised by a worker for diagnostics and per-worker UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerHardwareProfile {
+    /// Logical processors visible to the worker process.
+    pub logical_cores: u32,
+    /// Physical cores when the platform exposes them without a heavy query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_cores: Option<u32>,
+    /// Total physical memory visible to the worker process; `0` when unknown.
+    pub total_ram_bytes: u64,
+}
+
 /// Worker capabilities block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -251,6 +264,42 @@ pub struct WorkerCapabilities {
     /// Explicit capability/team labels advertised by the worker (e.g. `playwright`, `team:e2e`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    /// Hardware profile detected by the worker at startup (additive, optional for legacy workers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<WorkerHardwareProfile>,
+}
+
+fn validate_worker_hardware(
+    issues: &mut Vec<ValidationIssue>,
+    prefix: &str,
+    hardware: Option<&WorkerHardwareProfile>,
+) {
+    let Some(hardware) = hardware else {
+        return;
+    };
+    push_bounds(
+        issues,
+        &format!("{prefix}/logical_cores"),
+        u64::from(hardware.logical_cores),
+        1,
+        4096,
+    );
+    if let Some(physical) = hardware.physical_cores {
+        push_bounds(
+            issues,
+            &format!("{prefix}/physical_cores"),
+            u64::from(physical),
+            1,
+            4096,
+        );
+    }
+    push_bounds(
+        issues,
+        &format!("{prefix}/total_ram_bytes"),
+        hardware.total_ram_bytes,
+        0,
+        1_099_511_627_776,
+    );
 }
 
 /// Worker capacity announcement.
@@ -375,6 +424,11 @@ impl Validate for RegisterRequest {
             &self.capabilities.labels,
         );
         issues.extend(label_issues);
+        validate_worker_hardware(
+            &mut issues,
+            "/capabilities/hardware",
+            self.capabilities.hardware.as_ref(),
+        );
         for mut issue in self.capacity.validation_issues() {
             issue.path = format!("/capacity{}", issue.path);
             issues.push(issue);
@@ -490,6 +544,13 @@ impl Validate for HeartbeatRequest {
             &self.capabilities_digest,
             256,
         );
+        if let Some(capabilities) = &self.capabilities {
+            validate_worker_hardware(
+                &mut issues,
+                "/capabilities/hardware",
+                capabilities.hardware.as_ref(),
+            );
+        }
         if self.load.capacity_slots == 0 {
             issues.push(ValidationIssue::body(
                 "/load/capacity_slots",

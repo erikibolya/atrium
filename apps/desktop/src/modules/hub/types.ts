@@ -791,6 +791,8 @@ export interface HiringProjectionEvidence {
 export interface HiringProjectionView {
   recommendation: "hire" | "no_hire" | string;
   rationale: string;
+  suggested_extra_agents: number;
+  confidence: "low" | "medium" | "high" | string;
   evidence: HiringProjectionEvidence;
 }
 

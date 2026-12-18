@@ -261,6 +261,11 @@ export interface OpsWorkerDetailView extends WorkerHealthView {
     sandboxes?: string[];
     renderers?: Array<{ name?: string; adapter_version?: string; protocol_versions?: number[] }>;
     opencode?: { version?: string };
+    hardware?: {
+      logical_cores?: number;
+      physical_cores?: number;
+      total_ram_bytes?: number;
+    };
     [key: string]: unknown;
   };
   toolchains?: Array<{ name: string; version: string; path_class?: string }>;

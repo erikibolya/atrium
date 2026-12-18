@@ -299,6 +299,7 @@ async fn seed_agent_token(
 
 fn capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        hardware: None,
         labels: Vec::new(),
         command_kinds: CommandKind::P2_KINDS.to_vec(),
         sandboxes: vec![atrium_contracts::worker::SandboxMode::Process],

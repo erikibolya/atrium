@@ -38,6 +38,7 @@ use atrium_contracts::metrics::{
 use atrium_contracts::ops::ProjectLoopState as WireProjectLoopState;
 use atrium_contracts::projects::ProjectStatus;
 use atrium_contracts::time::Timestamp;
+use atrium_core::hiring::{HiringEvidence, evaluate_hiring};
 use atrium_core::redaction::{RedactionConfig, bound_text};
 use atrium_core::{RunStatus, TaskStatus};
 use sqlx::postgres::PgRow;
@@ -108,6 +109,8 @@ impl RoleMetricsView {
             hiring_projection: HiringProjectionView {
                 recommendation: "no_hire".to_owned(),
                 rationale: String::new(),
+                suggested_extra_agents: 0,
+                confidence: "low".to_owned(),
                 evidence: HiringProjectionEvidence {
                     queue_depth: 0,
                     ready_tasks: 0,
@@ -132,29 +135,19 @@ impl RoleMetricsView {
         };
         self.capacity.utilization_ratio = ratio;
         self.capacity.utilization_percent = ratio.map(|value| (value * 10_000.0).round() / 100.0);
-        let (recommendation, rationale) =
-            if self.queue.queue_depth > 0 && self.capacity.active_agents == 0 {
-                (
-                    "hire",
-                    "Queued work exists for a role with no active agents.",
-                )
-            } else if self.queue.queue_depth > 0
-                && self.capacity.active_agents > 0
-                && (self.capacity.active_runs >= self.capacity.active_agents
-                    || self.queue.queue_depth > self.capacity.active_agents)
-            {
-                (
-                    "hire",
-                    "Queued work exceeds the role's active agent capacity.",
-                )
-            } else if self.queue.queue_depth > 0 {
-                ("no_hire", "Active agent capacity covers the current queue.")
-            } else {
-                ("no_hire", "No queued work for this role.")
-            };
+        let recommendation = evaluate_hiring(&HiringEvidence {
+            active_agents: u32::try_from(self.capacity.active_agents).unwrap_or(u32::MAX),
+            active_runs: u32::try_from(self.capacity.active_runs).unwrap_or(u32::MAX),
+            queue_depth: u32::try_from(self.queue.queue_depth).unwrap_or(u32::MAX),
+            runs_succeeded: u32::try_from(self.runs.succeeded).unwrap_or(u32::MAX),
+            runs_failed: u32::try_from(self.runs.failed).unwrap_or(u32::MAX),
+            utilization_percent: self.capacity.utilization_percent,
+        });
         self.hiring_projection = HiringProjectionView {
-            recommendation: recommendation.to_owned(),
-            rationale: rationale.to_owned(),
+            recommendation: recommendation.kind.as_str().to_owned(),
+            rationale: recommendation.rationale.to_owned(),
+            suggested_extra_agents: recommendation.suggested_extra_agents,
+            confidence: recommendation.confidence.as_str().to_owned(),
             evidence: HiringProjectionEvidence {
                 queue_depth: self.queue.queue_depth,
                 ready_tasks: self.queue.ready,
@@ -227,6 +220,10 @@ pub struct HiringProjectionView {
     pub recommendation: String,
     /// Human-readable deterministic rationale.
     pub rationale: String,
+    /// Suggested extra agents for the role (0 when no hire is recommended).
+    pub suggested_extra_agents: u32,
+    /// Deterministic confidence label (`low`, `medium`, `high`).
+    pub confidence: String,
     /// Raw persisted counts backing the recommendation.
     pub evidence: HiringProjectionEvidence,
 }

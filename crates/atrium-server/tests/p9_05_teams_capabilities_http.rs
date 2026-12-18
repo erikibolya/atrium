@@ -133,6 +133,7 @@ fn register_body(worker_key: &str, explicit_labels: &[&str]) -> Value {
         os: "linux".to_owned(),
         arch: "x86_64".to_owned(),
         capabilities: WorkerCapabilities {
+            hardware: None,
             command_kinds: vec![CommandKind::RunTask, CommandKind::MergeRun],
             sandboxes: vec![SandboxMode::Process],
             toolchains: vec![ToolchainInfo {

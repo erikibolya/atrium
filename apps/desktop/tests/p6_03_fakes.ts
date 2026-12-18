@@ -715,6 +715,8 @@ export function makeRoleMetrics(
     hiring_projection: {
       recommendation: "hire",
       rationale: "Queued work exceeds the role's active agent capacity.",
+      suggested_extra_agents: 2,
+      confidence: "medium",
       evidence: {
         queue_depth: 2,
         ready_tasks: 2,

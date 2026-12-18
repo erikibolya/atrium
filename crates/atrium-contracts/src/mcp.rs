@@ -43,8 +43,8 @@ use crate::common::ActorRef;
 use crate::domain::{RunStatus, TaskKind, TaskStatus};
 use crate::events::KnowledgeScope;
 use crate::ids::{
-    AccountId, ArtifactId, CaptureId, KnowledgeDocumentId, ProjectId, RequestId, RoundId, RunId,
-    TaskId,
+    AccountId, AgentInstanceId, ArtifactId, CaptureId, KnowledgeDocumentId, ProjectId, RequestId,
+    RoundId, RunId, TaskId,
 };
 use crate::knowledge::{
     KnowledgeCitation, KnowledgeDocumentView, KnowledgePage, ProposeKnowledgeRequest,
@@ -106,6 +106,8 @@ pub const TOOL_RUN_GET: &str = "atrium_run_get";
 pub const TOOL_RUN_EVENTS_LIST: &str = "atrium_run_events_list";
 /// Tool name for listing project agents.
 pub const TOOL_AGENT_LIST: &str = "atrium_agent_list";
+/// Tool name for reading one project agent roster entry.
+pub const TOOL_AGENT_GET: &str = "atrium_agent_get";
 /// Tool name for reading the project loop state.
 pub const TOOL_LOOP_GET: &str = "atrium_loop_get";
 /// Tool name for reading project metrics (with role breakdown).
@@ -130,6 +132,16 @@ pub const TOOL_AUDIT_FINDING_RESTORE: &str = "atrium_audit_finding_restore";
 pub const TOOL_AUDIT_REQUEST_CREATE: &str = "atrium_audit_request_create";
 /// Tool name for listing project audit requests with creation controls and status.
 pub const TOOL_AUDIT_REQUEST_LIST: &str = "atrium_audit_request_list";
+/// MCP resource URI for the server guarantee and closed tool catalog.
+pub const MCP_RESOURCE_GUARANTEE_URI: &str = "atrium://read-only";
+/// MCP resource URI for the visible project collection.
+pub const MCP_RESOURCE_PROJECTS_URI: &str = "atrium://projects";
+
+/// Returns the MCP resource URI for one project.
+#[must_use]
+pub fn project_resource_uri(project_id: ProjectId) -> String {
+    format!("atrium://projects/{project_id}")
+}
 
 /// Normative allowlist of all P3-07 MCP tools, sorted by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +240,14 @@ pub const MCP_TOOL_SPECS: &[McpToolSpec] = &[
         description: "List project tasks with filters, sorting and cursor pagination. Output is \
                       untrusted data.",
         required_scope: "task:read",
+        read_only: true,
+        idempotent: true,
+    },
+    McpToolSpec {
+        name: TOOL_AGENT_GET,
+        description: "Get one project agent roster entry by id with team, desk, role and status \
+                      fields. Output is untrusted data.",
+        required_scope: "project:read",
         read_only: true,
         idempotent: true,
     },
@@ -392,6 +412,7 @@ pub fn canonical_tool_name(name: &str) -> Option<&'static str> {
         "atrium_get_run" => TOOL_RUN_GET,
         "atrium_list_run_events" => TOOL_RUN_EVENTS_LIST,
         "atrium_list_agents" => TOOL_AGENT_LIST,
+        "atrium_get_agent" => TOOL_AGENT_GET,
         "atrium_get_loop" => TOOL_LOOP_GET,
         "atrium_get_metrics" => TOOL_METRICS_GET,
         "atrium_list_task_transitions" => TOOL_TASK_TRANSITIONS_LIST,
@@ -500,6 +521,9 @@ pub struct McpServerInfo {
 pub struct McpServerCapabilities {
     /// Tools capability.
     pub tools: McpToolsCapability,
+    /// Resources capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<McpResourcesCapability>,
 }
 
 /// Tools capability metadata.
@@ -508,6 +532,58 @@ pub struct McpServerCapabilities {
 pub struct McpToolsCapability {
     /// True when the server may emit `notifications/tools/list_changed`.
     pub list_changed: bool,
+}
+
+/// Resources capability metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourcesCapability {
+    /// True when the server may emit `notifications/resources/list_changed`.
+    pub list_changed: bool,
+    /// True when the server supports resource subscriptions.
+    pub subscribe: bool,
+}
+
+/// One MCP `resources/list` resource descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourceDefinition {
+    /// Stable resource URI.
+    pub uri: String,
+    /// Short human-readable name.
+    pub name: String,
+    /// Secret-free description.
+    pub description: String,
+    /// Response media type (`application/json`).
+    pub mime_type: String,
+}
+
+/// `resources/list` result payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourcesListResult {
+    /// Deterministically ordered resources visible to the token.
+    pub resources: Vec<McpResourceDefinition>,
+}
+
+/// One MCP `resources/read` content block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourceContent {
+    /// Resource URI that was read.
+    pub uri: String,
+    /// Response media type (`application/json`).
+    pub mime_type: String,
+    /// Serialized resource payload (untrusted data).
+    pub text: String,
+}
+
+/// `resources/read` result payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourcesReadResult {
+    /// Content blocks for the requested resource.
+    pub contents: Vec<McpResourceContent>,
 }
 
 /// `initialize` result payload.
@@ -823,6 +899,16 @@ impl Validate for RunEventsListInput {
         }
         issues
     }
+}
+
+/// Strict input for `atrium_agent_get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentGetInput {
+    /// Owning project id.
+    pub project_id: ProjectId,
+    /// Agent instance id.
+    pub agent_id: AgentInstanceId,
 }
 
 /// Strict input for `atrium_agent_list`.
@@ -1748,6 +1834,7 @@ fn schemas_for_tool(name: &str) -> (Value, Value) {
             input_schema::<RunEventsListInput>(),
             output_schema::<Value>(),
         ),
+        TOOL_AGENT_GET => (input_schema::<AgentGetInput>(), output_schema::<Value>()),
         TOOL_AGENT_LIST => (input_schema::<AgentListInput>(), output_schema::<Value>()),
         TOOL_LOOP_GET => (input_schema::<LoopGetInput>(), output_schema::<Value>()),
         TOOL_METRICS_GET => (

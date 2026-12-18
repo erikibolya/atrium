@@ -220,7 +220,8 @@ describe("Ops accessibility, theme CSS and static asset hygiene", () => {
     expect(document.getElementById("ops-main")).toHaveAttribute("tabindex", "-1");
     const rail = screen.getByRole("navigation", { name: "Ops sections" });
     const buttons = rail.querySelectorAll("button");
-    expect(buttons.length).toBe(9);
+    expect(buttons.length).toBe(10);
+    expect(rail.querySelector('[data-slot="activity-rail-toggle"]')).not.toBeNull();
     for (const button of buttons) {
       expect(button.className).toContain("focus-visible:ring-2");
     }

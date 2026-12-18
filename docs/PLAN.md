@@ -235,7 +235,10 @@ follow-up); [x] P9-11 temporary boost modes (planner, Duration/TaskSet/Auto back
 reconcile, Budgets UI, board + Ops indicators, run-to-agent assignment + temporary-agent claim
 gating, supervisor agent-capacity planning, desktop roster role grouping/assigned-busy/legacy
 fallback and live status bar).
-Deferred: P9-12 Pixel Office/live roster UI; P9-13 optional runtime/UX extras. See P9.md.
+Deferred: P9-12 Pixel Office/live roster UI; P9-13 optional runtime/UX extras (partial: MCP
+resources + single-agent get, per-worker hardware profile UI, deterministic hiring calculator
+shipped; live OpenCode probe, remediation chat and AI role assistant native provider adapter
+remain). See P9.md.
 
 ## Cross-cutting workstreams (run throughout)
 

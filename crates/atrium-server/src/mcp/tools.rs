@@ -25,20 +25,20 @@ use atrium_contracts::ids::{
 };
 use atrium_contracts::knowledge::{KnowledgeDocumentView, KnowledgePage};
 use atrium_contracts::mcp::{
-    AgentListInput, AuditFindingDismissInput, AuditFindingRestoreInput, AuditReportGetInput,
-    AuditReportListInput, AuditRequestCreateInput, AuditRequestListInput, BoardGetInput,
-    CaptureProposalStatus, CaptureProposalView, CaptureProposeInput, KnowledgeGetInput,
-    KnowledgeListInput, KnowledgeProposeInput, KnowledgeSearchInput, LoopGetInput, MetricsGetInput,
-    ProjectGetInput, ProjectListInput, QueueGetInput, RunEventsListInput, RunEvidenceGetInput,
-    RunGetInput, RunListInput, TOOL_AGENT_LIST, TOOL_AUDIT_FINDING_DISMISS,
-    TOOL_AUDIT_FINDING_RESTORE, TOOL_AUDIT_REPORT_GET, TOOL_AUDIT_REPORT_LIST,
-    TOOL_AUDIT_REQUEST_CREATE, TOOL_AUDIT_REQUEST_LIST, TOOL_BOARD_GET, TOOL_CAPTURE_PROPOSE,
-    TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PROPOSE, TOOL_KNOWLEDGE_SEARCH,
-    TOOL_LOOP_GET, TOOL_METRICS_GET, TOOL_PROJECT_GET, TOOL_PROJECT_LIST, TOOL_QUEUE_GET,
-    TOOL_RUN_EVENTS_LIST, TOOL_RUN_EVIDENCE_GET, TOOL_RUN_GET, TOOL_RUN_LIST, TOOL_TASK_CREATE,
-    TOOL_TASK_GET, TOOL_TASK_LIST, TOOL_TASK_STATUS_GET, TOOL_TASK_TRANSITIONS_LIST,
-    TaskCreateInput, TaskDetailView, TaskGetInput, TaskListInput, TaskStatusGetInput,
-    TaskTransitionsListInput, is_valid_idempotency_key, tool_spec,
+    AgentGetInput, AgentListInput, AuditFindingDismissInput, AuditFindingRestoreInput,
+    AuditReportGetInput, AuditReportListInput, AuditRequestCreateInput, AuditRequestListInput,
+    BoardGetInput, CaptureProposalStatus, CaptureProposalView, CaptureProposeInput,
+    KnowledgeGetInput, KnowledgeListInput, KnowledgeProposeInput, KnowledgeSearchInput,
+    LoopGetInput, MetricsGetInput, ProjectGetInput, ProjectListInput, QueueGetInput,
+    RunEventsListInput, RunEvidenceGetInput, RunGetInput, RunListInput, TOOL_AGENT_GET,
+    TOOL_AGENT_LIST, TOOL_AUDIT_FINDING_DISMISS, TOOL_AUDIT_FINDING_RESTORE, TOOL_AUDIT_REPORT_GET,
+    TOOL_AUDIT_REPORT_LIST, TOOL_AUDIT_REQUEST_CREATE, TOOL_AUDIT_REQUEST_LIST, TOOL_BOARD_GET,
+    TOOL_CAPTURE_PROPOSE, TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PROPOSE,
+    TOOL_KNOWLEDGE_SEARCH, TOOL_LOOP_GET, TOOL_METRICS_GET, TOOL_PROJECT_GET, TOOL_PROJECT_LIST,
+    TOOL_QUEUE_GET, TOOL_RUN_EVENTS_LIST, TOOL_RUN_EVIDENCE_GET, TOOL_RUN_GET, TOOL_RUN_LIST,
+    TOOL_TASK_CREATE, TOOL_TASK_GET, TOOL_TASK_LIST, TOOL_TASK_STATUS_GET,
+    TOOL_TASK_TRANSITIONS_LIST, TaskCreateInput, TaskDetailView, TaskGetInput, TaskListInput,
+    TaskStatusGetInput, TaskTransitionsListInput, is_valid_idempotency_key, tool_spec,
 };
 use atrium_contracts::projects::{ProjectPage, ProjectStatus, ProjectView};
 use atrium_contracts::reviews::{
@@ -181,6 +181,10 @@ pub(crate) async fn execute_tool(
         TOOL_RUN_EVENTS_LIST => {
             let input: RunEventsListInput = parse_args(args)?;
             run_events_list(state, &actor, context, input).await?
+        }
+        TOOL_AGENT_GET => {
+            let input: AgentGetInput = parse_args(args)?;
+            agent_get(state, &actor, context, input).await?
         }
         TOOL_AGENT_LIST => {
             let input: AgentListInput = parse_args(args)?;
@@ -437,13 +441,13 @@ fn redact_bound(text: &str, max_chars: usize) -> String {
 // Project tools
 // ---------------------------------------------------------------------------
 
-const PROJECT_COLUMNS: &str = concat!(
+pub(super) const PROJECT_COLUMNS: &str = concat!(
     "p.id, p.name, p.slug, p.description, p.status, p.archived_at, p.default_branch, ",
     "p.repository_url, p.verify_command, p.review_policy, p.settings, p.created_by, ",
     "p.created_at, p.updated_at"
 );
 
-fn project_view_from_row(row: &PgRow) -> Result<ProjectView, McpError> {
+pub(super) fn project_view_from_row(row: &PgRow) -> Result<ProjectView, McpError> {
     let status_raw: String = row
         .try_get("status")
         .map_err(|error| row_error(&error, "project status decode failed"))?;
@@ -2402,6 +2406,62 @@ async fn run_events_list(
     })))
 }
 
+const AGENT_ROSTER_SELECT: &str = "SELECT a.id, a.project_id, a.role_id, a.role_key, a.team_id, \
+     t.name AS team_name, a.name, a.status, a.desk_index, a.model, a.avatar, a.config, \
+     a.created_at, a.updated_at \
+     FROM agent_instances a LEFT JOIN teams t ON t.id = a.team_id";
+
+fn agent_roster_json(row: &PgRow) -> Result<Value, McpError> {
+    let config: Json<Value> = row
+        .try_get("config")
+        .map_err(|error| row_error(&error, "agent config"))?;
+    Ok(json!({
+        "id": row.try_get::<Uuid, _>("id").map_err(|error| row_error(&error, "agent row"))?,
+        "project_id": row.try_get::<Uuid, _>("project_id").map_err(|error| row_error(&error, "agent row"))?,
+        "role_id": row.try_get::<Option<Uuid>, _>("role_id").map_err(|error| row_error(&error, "agent row"))?,
+        "role_key": row.try_get::<Option<String>, _>("role_key").map_err(|error| row_error(&error, "agent row"))?,
+        "team_id": row.try_get::<Option<Uuid>, _>("team_id").map_err(|error| row_error(&error, "agent row"))?,
+        "team_name": row.try_get::<Option<String>, _>("team_name").map_err(|error| row_error(&error, "agent row"))?,
+        "name": row.try_get::<String, _>("name").map_err(|error| row_error(&error, "agent row"))?,
+        "status": row.try_get::<String, _>("status").map_err(|error| row_error(&error, "agent row"))?,
+        "desk_index": row.try_get::<Option<i32>, _>("desk_index").map_err(|error| row_error(&error, "agent row"))?,
+        "model": row.try_get::<Option<String>, _>("model").map_err(|error| row_error(&error, "agent row"))?,
+        "avatar": row.try_get::<Option<String>, _>("avatar").map_err(|error| row_error(&error, "agent row"))?,
+        "config": config.0,
+        "created_at": timestamp_from_datetime(row.try_get::<OffsetDateTime, _>("created_at").map_err(|error| row_error(&error, "agent row"))?)?,
+        "updated_at": timestamp_from_datetime(row.try_get::<OffsetDateTime, _>("updated_at").map_err(|error| row_error(&error, "agent row"))?)?,
+    }))
+}
+
+async fn agent_get(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    input: AgentGetInput,
+) -> Result<ToolOutcome, McpError> {
+    let project_id = input.project_id.as_uuid();
+    let agent_id = input.agent_id.as_uuid();
+    authorize_project_mcp(
+        state,
+        actor,
+        context,
+        TOOL_AGENT_GET,
+        project_id,
+        Capability::AgentRead,
+        &["project:read"],
+    )
+    .await?;
+    let sql = format!("{AGENT_ROSTER_SELECT} WHERE a.project_id = $1 AND a.id = $2");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(agent_id)
+        .fetch_optional(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?
+        .ok_or_else(|| McpError::Http(ApiError::not_found()))?;
+    Ok(ToolOutcome::applied(agent_roster_json(&row)?))
+}
+
 async fn agent_list(
     state: &AppState,
     actor: &Actor<'_>,
@@ -2421,44 +2481,23 @@ async fn agent_list(
     )
     .await?;
     let limit = i64::from(input.limit.unwrap_or(DEFAULT_LIMIT));
-    let rows = sqlx::query(
-        "SELECT a.id, a.project_id, a.role_id, a.role_key, a.team_id, t.name AS team_name, \
-                a.name, a.status, a.desk_index, a.model, a.avatar, a.config, a.created_at, \
-                a.updated_at \
-         FROM agent_instances a LEFT JOIN teams t ON t.id = a.team_id \
-         WHERE a.project_id = $1 \
+    let sql = format!(
+        "{AGENT_ROSTER_SELECT} WHERE a.project_id = $1 \
            AND ($2::text IS NULL OR a.role_key = $2) \
            AND ($3::text IS NULL OR a.status = $3) \
-         ORDER BY a.desk_index NULLS LAST, a.created_at ASC, a.id ASC LIMIT $4",
-    )
-    .bind(project_id)
-    .bind(input.role_key.as_deref())
-    .bind(input.status.as_deref())
-    .bind(limit)
-    .fetch_all(state.pool())
-    .await
-    .map_err(|error| database_error(&error))?;
+         ORDER BY a.desk_index NULLS LAST, a.created_at ASC, a.id ASC LIMIT $4"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(input.role_key.as_deref())
+        .bind(input.status.as_deref())
+        .bind(limit)
+        .fetch_all(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?;
     let mut items = Vec::with_capacity(rows.len());
     for row in &rows {
-        let config: Json<Value> = row
-            .try_get("config")
-            .map_err(|error| row_error(&error, "agent config"))?;
-        items.push(json!({
-            "id": row.try_get::<Uuid, _>("id").map_err(|error| row_error(&error, "agent row"))?,
-            "project_id": row.try_get::<Uuid, _>("project_id").map_err(|error| row_error(&error, "agent row"))?,
-            "role_id": row.try_get::<Option<Uuid>, _>("role_id").map_err(|error| row_error(&error, "agent row"))?,
-            "role_key": row.try_get::<Option<String>, _>("role_key").map_err(|error| row_error(&error, "agent row"))?,
-            "team_id": row.try_get::<Option<Uuid>, _>("team_id").map_err(|error| row_error(&error, "agent row"))?,
-            "team_name": row.try_get::<Option<String>, _>("team_name").map_err(|error| row_error(&error, "agent row"))?,
-            "name": row.try_get::<String, _>("name").map_err(|error| row_error(&error, "agent row"))?,
-            "status": row.try_get::<String, _>("status").map_err(|error| row_error(&error, "agent row"))?,
-            "desk_index": row.try_get::<Option<i32>, _>("desk_index").map_err(|error| row_error(&error, "agent row"))?,
-            "model": row.try_get::<Option<String>, _>("model").map_err(|error| row_error(&error, "agent row"))?,
-            "avatar": row.try_get::<Option<String>, _>("avatar").map_err(|error| row_error(&error, "agent row"))?,
-            "config": config.0,
-            "created_at": timestamp_from_datetime(row.try_get::<OffsetDateTime, _>("created_at").map_err(|error| row_error(&error, "agent row"))?)?,
-            "updated_at": timestamp_from_datetime(row.try_get::<OffsetDateTime, _>("updated_at").map_err(|error| row_error(&error, "agent row"))?)?,
-        }));
+        items.push(agent_roster_json(row)?);
     }
     Ok(ToolOutcome::applied(json!({ "items": items })))
 }

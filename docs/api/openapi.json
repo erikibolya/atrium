@@ -9515,6 +9515,17 @@
             ],
             "description": "Optional git capability."
           },
+          "hardware": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkerHardwareProfile"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Hardware profile detected by the worker at startup (additive, optional for legacy workers)."
+          },
           "labels": {
             "description": "Explicit capability/team labels advertised by the worker (e.g. `playwright`, `team:e2e`).",
             "items": {
@@ -9675,6 +9686,38 @@
         },
         "required": [
           "accepted_up_to"
+        ],
+        "type": "object"
+      },
+      "WorkerHardwareProfile": {
+        "additionalProperties": false,
+        "description": "Hardware profile advertised by a worker for diagnostics and per-worker UI.",
+        "properties": {
+          "logical_cores": {
+            "description": "Logical processors visible to the worker process.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "physical_cores": {
+            "description": "Physical cores when the platform exposes them without a heavy query.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "total_ram_bytes": {
+            "description": "Total physical memory visible to the worker process; `0` when unknown.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "logical_cores",
+          "total_ram_bytes"
         ],
         "type": "object"
       },

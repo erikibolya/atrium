@@ -523,6 +523,7 @@ async fn loop_endpoints_drive_supervisor_state_auth_csrf_archived_audit_and_sse(
 
 fn worker_capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        hardware: None,
         labels: Vec::new(),
         command_kinds: CommandKind::P2_KINDS.to_vec(),
         sandboxes: vec![atrium_contracts::worker::SandboxMode::Process],

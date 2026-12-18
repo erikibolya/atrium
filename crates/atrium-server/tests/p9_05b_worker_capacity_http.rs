@@ -56,6 +56,7 @@ fn worker_headers(token: &str) -> HeaderMap {
 
 fn worker_capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        hardware: None,
         labels: Vec::new(),
         command_kinds: vec![
             atrium_contracts::worker::CommandKind::RunTask,
@@ -900,4 +901,82 @@ async fn register_heartbeat_overrides_metrics_detail_and_claim_enforcement() {
             .expect("claim query")
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn registration_persists_hardware_profile_and_rejects_invalid_bounds() {
+    let Some(db) = migrated_test_db_or_skip("p905b_worker_hardware").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let owner = seed_account(&app.pool, "p905b-hw-owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "p905b-hw-proj", "P905b Hardware", owner).await;
+    let owner_session = login(&app, "p905b-hw-owner@example.test").await;
+    let (token, _) =
+        create_agent_token(&app.pool, owner, &[project], ALL_WORKER_SCOPES, None).await;
+
+    let mut body = register_body("p905b-hw-worker", 4, Some(8), Some(2));
+    body["capabilities"]["hardware"] = json!({
+        "logical_cores": 16,
+        "physical_cores": 8,
+        "total_ram_bytes": 68_719_476_736_u64
+    });
+    let response = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/register",
+        worker_headers(&token),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    let registered: RegisterResponse =
+        serde_json::from_value(response.body).expect("register response");
+    let worker = registered.worker_id.as_uuid();
+
+    let row = sqlx::query("SELECT capabilities FROM workers WHERE id = $1")
+        .bind(worker)
+        .fetch_one(&app.pool)
+        .await
+        .expect("worker row");
+    let capabilities: Json<Value> = row.get("capabilities");
+    assert_eq!(capabilities.0["hardware"]["logical_cores"], 16);
+    assert_eq!(capabilities.0["hardware"]["physical_cores"], 8);
+    assert_eq!(
+        capabilities.0["hardware"]["total_ram_bytes"],
+        68_719_476_736_u64
+    );
+
+    let detail = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/ops/workers/{worker}"),
+        owner_session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.text);
+    assert_eq!(detail.body["capabilities"]["hardware"]["logical_cores"], 16);
+    assert_eq!(detail.body["capabilities"]["hardware"]["physical_cores"], 8);
+    assert_eq!(
+        detail.body["capabilities"]["hardware"]["total_ram_bytes"],
+        68_719_476_736_u64
+    );
+
+    // Out-of-range hardware values fail contract validation instead of persisting.
+    let mut invalid = register_body("p905b-hw-invalid", 2, Some(2), Some(2));
+    invalid["capabilities"]["hardware"] = json!({
+        "logical_cores": 0,
+        "physical_cores": 8192,
+        "total_ram_bytes": 1_099_511_627_777_u64
+    });
+    let response = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/register",
+        worker_headers(&token),
+        Some(&invalid),
+    )
+    .await;
+    response.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
 }

@@ -146,6 +146,7 @@ fn mcp_tool_schema_export_is_deterministic_and_fresh() {
     assert_eq!(doc["x-atrium-server-name"], "atrium");
     let tools = doc["tools"].as_array().expect("tools array");
     let expected_names = [
+        "atrium_agent_get",
         "atrium_agent_list",
         "atrium_audit_finding_dismiss",
         "atrium_audit_finding_restore",
@@ -248,7 +249,7 @@ fn mcp_tool_schema_export_is_deterministic_and_fresh() {
 
 #[test]
 fn mcp_tool_surface_excludes_human_only_admin_merge_and_token_tools() {
-    assert_eq!(tool_registry().len(), 27);
+    assert_eq!(tool_registry().len(), 28);
     for spec in MCP_TOOL_SPECS {
         assert!(spec.name.starts_with("atrium_"));
         let segments: Vec<&str> = spec.name.split('_').collect();
@@ -796,6 +797,10 @@ fn mcp_error_envelope_in_tool_content_and_protocol_metadata_fixtures() {
             tools: atrium_contracts::mcp::McpToolsCapability {
                 list_changed: false,
             },
+            resources: Some(atrium_contracts::mcp::McpResourcesCapability {
+                list_changed: false,
+                subscribe: false,
+            }),
         },
         server_info: atrium_contracts::mcp::McpServerInfo {
             name: "atrium".to_owned(),
@@ -806,6 +811,8 @@ fn mcp_error_envelope_in_tool_content_and_protocol_metadata_fixtures() {
     let init_json = serde_json::to_value(&init).expect("init json");
     assert_eq!(init_json["protocolVersion"], MCP_PROTOCOL_VERSION);
     assert_eq!(init_json["capabilities"]["tools"]["listChanged"], false);
+    assert_eq!(init_json["capabilities"]["resources"]["listChanged"], false);
+    assert_eq!(init_json["capabilities"]["resources"]["subscribe"], false);
     assert_eq!(init_json["serverInfo"]["name"], "atrium");
     let decoded: atrium_contracts::mcp::McpInitializeResult =
         serde_json::from_value(init_json).expect("init roundtrip");

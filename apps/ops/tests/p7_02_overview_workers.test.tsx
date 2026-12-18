@@ -159,6 +159,12 @@ describe("Ops overview and workers views", () => {
     const buildInput = within(capacity).getByLabelText("Build capacity override");
     expect(capacityInput).toHaveValue(2);
     expect(buildInput).toHaveValue(3);
+    const hardware = within(detailPanel).getByTestId("worker-hardware");
+    expect(within(hardware).getByText("Hardware profile")).toBeInTheDocument();
+    expect(within(hardware).getByText("Logical cores")).toBeInTheDocument();
+    expect(within(hardware).getByText("8")).toBeInTheDocument();
+    expect(within(hardware).getByText("4")).toBeInTheDocument();
+    expect(within(hardware).getByText("16 GiB")).toBeInTheDocument();
 
     // Set capacity override with a selected typed reason.
     await user.clear(capacityInput);

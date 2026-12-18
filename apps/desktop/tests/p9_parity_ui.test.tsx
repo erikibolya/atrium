@@ -1590,6 +1590,8 @@ describe("P9 runs, metrics and artifact metadata", () => {
           hiring_projection: {
             recommendation: "no_hire",
             rationale: "No queued work for this role.",
+            suggested_extra_agents: 0,
+            confidence: "low",
             evidence: {
               queue_depth: 0,
               ready_tasks: 0,
@@ -1618,6 +1620,9 @@ describe("P9 runs, metrics and artifact metadata", () => {
     expect(within(programmer).getByText(/Queued work exceeds/)).toBeInTheDocument();
     expect(within(programmer).getByText("100%")).toBeInTheDocument();
     expect(within(programmer).getAllByText("Active agents").length).toBeGreaterThan(0);
+    expect(within(programmer).getByText("Suggested extra agents")).toBeInTheDocument();
+    expect(within(programmer).getByText("Confidence")).toBeInTheDocument();
+    expect(within(programmer).getByText("Medium")).toBeInTheDocument();
     const reviewer = panel.querySelector('[data-role-metric="reviewer"]') as HTMLElement;
     expect(within(reviewer).getByText("No hire")).toBeInTheDocument();
     expect(within(reviewer).getAllByText("—").length).toBeGreaterThan(0);
