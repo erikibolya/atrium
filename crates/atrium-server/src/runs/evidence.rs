@@ -11,7 +11,7 @@ use atrium_contracts::common::TokenUsage;
 use atrium_contracts::worker::{CommandError, ReviewerOutcome, RunTaskResult, WorkerArtifactRef};
 use atrium_core::redaction::{RedactionConfig, bound_text};
 use serde_json::{Map, Value, json};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -429,6 +429,23 @@ pub(crate) async fn append_run_event_in_tx(
     );
     object.insert("run_id".to_owned(), Value::String(run_id.to_string()));
     object.insert("task_id".to_owned(), Value::String(task_id.to_string()));
+    // Centralized assignment injection so every `run.event` payload exposes the persisted
+    // run-to-agent assignment (permanent or temporary externalist) when present.
+    if let Some(row) = sqlx::query("SELECT agent_id, temporary_agent_id FROM runs WHERE id = $1")
+        .bind(run_id)
+        .fetch_optional(tx.as_mut())
+        .await?
+    {
+        if let Some(agent_id) = row.try_get::<Option<Uuid>, _>("agent_id")? {
+            object.insert("agent_id".to_owned(), Value::String(agent_id.to_string()));
+        }
+        if let Some(temporary_agent_id) = row.try_get::<Option<Uuid>, _>("temporary_agent_id")? {
+            object.insert(
+                "temporary_agent_id".to_owned(),
+                Value::String(temporary_agent_id.to_string()),
+            );
+        }
+    }
     let event = NewEvent::new(
         "run.event",
         Some(project_id),

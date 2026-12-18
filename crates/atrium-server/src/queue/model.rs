@@ -485,6 +485,10 @@ pub struct RunRecord {
     pub attempt_number: u32,
     /// Worker that claimed the run, if any.
     pub worker_id: Option<Uuid>,
+    /// Permanent roster agent assigned to execute the run, when assigned.
+    pub agent_id: Option<Uuid>,
+    /// Temporary externalist agent assigned to execute the run, when assigned.
+    pub temporary_agent_id: Option<Uuid>,
     /// Run status from `atrium-core`.
     pub status: RunStatus,
     /// Failure class from `atrium-core` when failed.

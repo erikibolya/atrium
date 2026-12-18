@@ -545,6 +545,17 @@ async fn register_heartbeat_overrides_metrics_detail_and_claim_enforcement() {
     let app = TestApp::new(&db, now());
     let owner = seed_account(&app.pool, "p905b-hb-owner@example.test", "owner").await;
     let project = seed_project(&app.pool, "p905b-hb-proj", "P905b Heartbeat", owner).await;
+    // The default roster seeds two programmers; add a third so the capacity-3 claim below is
+    // bounded by the worker override under test rather than by agent capacity.
+    sqlx::query(
+        "INSERT INTO agent_instances (id, project_id, role_key, name, status) \
+         VALUES ($1, $2, 'programmer', 'Extra Programmer', 'active')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project)
+    .execute(&app.pool)
+    .await
+    .expect("insert extra programmer");
     let owner_session = login(&app, "p905b-hb-owner@example.test").await;
     let (token, _) =
         create_agent_token(&app.pool, owner, &[project], ALL_WORKER_SCOPES, None).await;
@@ -867,6 +878,15 @@ async fn register_heartbeat_overrides_metrics_detail_and_claim_enforcement() {
     .execute(&app.pool)
     .await
     .expect("finish active commands");
+    sqlx::query(
+        "UPDATE runs SET status = 'succeeded', finished_at = $2 \
+         WHERE worker_id = $1 AND status IN ('starting', 'running', 'waiting_for_approval')",
+    )
+    .bind(worker)
+    .bind(now())
+    .execute(&app.pool)
+    .await
+    .expect("finish active runs");
     let fourth = service
         .claim_next(&claim_ctx(worker, project, now()))
         .await

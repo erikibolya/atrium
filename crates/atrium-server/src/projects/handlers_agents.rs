@@ -70,6 +70,15 @@ pub struct AgentExtView {
     /// Optional avatar token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    /// Current active run assigned to this agent, when busy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<Uuid>,
+    /// Task of the current active run, when busy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_task_id: Option<Uuid>,
+    /// Status of the current active run, when busy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_run_status: Option<String>,
     /// Open configuration JSON.
     pub config: Metadata,
     /// Placeholder revision (1, contract-compatible with P1 baseline).
@@ -286,10 +295,36 @@ async fn agent_ext_view(conn: &mut PgConnection, agent: &AgentRow) -> ApiResult<
     let team_name: Option<String> = match agent.team_id {
         Some(team_id) => sqlx::query_scalar("SELECT name FROM teams WHERE id = $1")
             .bind(team_id)
-            .fetch_optional(conn)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(|error| database_error(&error))?,
         None => None,
+    };
+    let active_run = sqlx::query(
+        "SELECT id, task_id, status FROM runs \
+         WHERE agent_id = $1 AND status IN ('starting', 'running', 'waiting_for_approval') \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(agent.id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let (active_run_id, active_task_id, active_run_status) = match active_run {
+        Some(row) => (
+            Some(
+                row.try_get::<Uuid, _>("id")
+                    .map_err(|error| database_error(&error))?,
+            ),
+            Some(
+                row.try_get::<Uuid, _>("task_id")
+                    .map_err(|error| database_error(&error))?,
+            ),
+            Some(
+                row.try_get::<String, _>("status")
+                    .map_err(|error| database_error(&error))?,
+            ),
+        ),
+        None => (None, None, None),
     };
     Ok(AgentExtView {
         id: base.id,
@@ -303,6 +338,9 @@ async fn agent_ext_view(conn: &mut PgConnection, agent: &AgentRow) -> ApiResult<
         desk_index: agent.desk_index,
         model: agent.model.clone(),
         avatar: agent.avatar.clone(),
+        active_run_id,
+        active_task_id,
+        active_run_status,
         config: base.config,
         revision: base.revision,
         created_at: base.created_at,

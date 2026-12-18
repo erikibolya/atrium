@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use atrium_contracts::ids::{
-    AccountId, ProjectId, TaskId, TeamId, TemporaryAgentBoostId, TemporaryAgentId,
+    AccountId, ProjectId, RunId, TaskId, TeamId, TemporaryAgentBoostId, TemporaryAgentId,
 };
 use atrium_contracts::temporary_boosts::{
     MAX_TEMPORARY_AGENTS_PER_BOOST, TemporaryAgentBoostListView, TemporaryAgentBoostMode,
@@ -754,9 +754,17 @@ async fn load_agents_in_tx(
 ) -> ApiResult<BTreeMap<Uuid, Vec<TemporaryAgentView>>> {
     let rows = map_db(
         sqlx::query(
-            "SELECT id, boost_id, role_key, name, status, created_at, released_at \
-             FROM temporary_agent_boost_agents WHERE project_id = $1 \
-             ORDER BY boost_id, created_at ASC, id ASC",
+            "SELECT ta.id, ta.boost_id, ta.role_key, ta.name, ta.status, ta.created_at, \
+                    ta.released_at, ar.id AS active_run_id, ar.task_id AS active_task_id \
+             FROM temporary_agent_boost_agents ta \
+             LEFT JOIN LATERAL ( \
+                 SELECT r.id, r.task_id FROM runs r \
+                 WHERE r.temporary_agent_id = ta.id \
+                   AND r.status IN ('starting', 'running', 'waiting_for_approval') \
+                 ORDER BY r.created_at DESC, r.id DESC LIMIT 1 \
+             ) ar ON TRUE \
+             WHERE ta.project_id = $1 \
+             ORDER BY ta.boost_id, ta.created_at ASC, ta.id ASC",
         )
         .bind(project_id)
         .fetch_all(tx.as_mut())
@@ -772,6 +780,12 @@ async fn load_agents_in_tx(
             .map_err(|_| ApiError::internal_error())?;
         let released_at: Option<OffsetDateTime> = row
             .try_get("released_at")
+            .map_err(|_| ApiError::internal_error())?;
+        let active_run_id: Option<Uuid> = row
+            .try_get("active_run_id")
+            .map_err(|_| ApiError::internal_error())?;
+        let active_task_id: Option<Uuid> = row
+            .try_get("active_task_id")
             .map_err(|_| ApiError::internal_error())?;
         grouped
             .entry(boost_id)
@@ -791,6 +805,8 @@ async fn load_agents_in_tx(
                     .map_err(|_| ApiError::internal_error())?,
                 created_at: timestamp_from_datetime(created_at)?,
                 released_at: released_at.map(timestamp_from_datetime).transpose()?,
+                active_run_id: active_run_id.map(RunId::from_uuid),
+                active_task_id: active_task_id.map(TaskId::from_uuid),
             });
     }
     Ok(grouped)

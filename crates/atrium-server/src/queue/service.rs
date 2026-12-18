@@ -24,6 +24,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::auth::{generate_session_token, hash_secret, verify_hashed_secret};
+use crate::queue::agents::{CANDIDATE_AGENT_CAPACITY_SQL, assign_agent_for_task_in_tx};
 use crate::queue::dependencies::hydrate_task_dependencies;
 use crate::queue::error::QueueError;
 use crate::queue::model::{
@@ -398,7 +399,7 @@ impl QueueService {
             return Ok(ClaimAttempt::Empty);
         }
 
-        let candidate_sql = concat!(
+        let candidate_base = concat!(
             "SELECT c.id FROM worker_commands c ",
             "JOIN tasks t ON t.id = c.task_id AND t.deleted_at IS NULL ",
             "WHERE c.status = 'queued' ",
@@ -431,9 +432,12 @@ impl QueueService {
             "      ORDER BY CASE WHEN r.team_id = t.team_id THEN 0 WHEN r.team_id IS NULL THEN 1 ELSE 2 END, ",
             "               r.id ASC LIMIT 1), '{}'::text[])",
             "  ) AS required(tag) WHERE NOT (required.tag = ANY($5::text[]))",
-            ")) ",
-            "ORDER BY c.priority DESC, c.created_at ASC, c.id ASC ",
-            "FOR UPDATE OF c SKIP LOCKED LIMIT 1"
+            ")) "
+        );
+        let candidate_sql = format!(
+            "{candidate_base} {CANDIDATE_AGENT_CAPACITY_SQL} \
+             ORDER BY c.priority DESC, c.created_at ASC, c.id ASC \
+             FOR UPDATE OF c SKIP LOCKED LIMIT 1"
         );
         let candidate: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(candidate_sql))
             .bind(&allowed_projects)
@@ -547,6 +551,12 @@ impl QueueService {
                 };
                 let _updated_task = transition_task_in_tx(&mut tx, &transition).await?;
 
+                let assignment = assign_agent_for_task_in_tx(&mut tx, &task, context.now).await?;
+                let Some((agent_id, temporary_agent_id)) = assignment.columns() else {
+                    tx.rollback().await?;
+                    return Ok(ClaimAttempt::Empty);
+                };
+
                 let attempt_number: i32 = sqlx::query_scalar(
                     "SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM runs WHERE task_id = $1",
                 )
@@ -555,9 +565,9 @@ impl QueueService {
                 .await?;
                 let run_id = Uuid::now_v7();
                 let insert_run_sql = format!(
-                    "INSERT INTO runs (id, task_id, attempt_number, worker_id, status, started_at, \
-                     created_at, updated_at) \
-                     VALUES ($1, $2, $3, $4, 'starting', $5, $5, $5) \
+                    "INSERT INTO runs (id, task_id, attempt_number, worker_id, agent_id, \
+                     temporary_agent_id, status, started_at, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, 'starting', $7, $7, $7) \
                      RETURNING {RUN_COLUMNS}"
                 );
                 let run_row = sqlx::query(sqlx::AssertSqlSafe(insert_run_sql))
@@ -565,6 +575,8 @@ impl QueueService {
                     .bind(task.id)
                     .bind(attempt_number)
                     .bind(context.worker_id)
+                    .bind(agent_id)
+                    .bind(temporary_agent_id)
                     .bind(context.now)
                     .fetch_one(tx.as_mut())
                     .await?;
@@ -577,6 +589,8 @@ impl QueueService {
                         "task_id": task.id,
                         "attempt_number": run.attempt_number,
                         "status": run.status.as_str(),
+                        "agent_id": run.agent_id,
+                        "temporary_agent_id": run.temporary_agent_id,
                     }),
                     context.now,
                 )
@@ -622,6 +636,8 @@ impl QueueService {
                         "lease_id": lease_id,
                         "kind": command.kind.as_str(),
                         "attempt": command.attempt,
+                        "agent_id": run.agent_id,
+                        "temporary_agent_id": run.temporary_agent_id,
                     }),
                 )
                 .await?;
@@ -1029,6 +1045,9 @@ impl QueueService {
         }
         let mut stored_max = existing.keys().copied().max().unwrap_or(0);
         let mut appended = 0_u64;
+        let saw_run_started = normalized
+            .iter()
+            .any(|(_, event_type, _, _)| *event_type == "run.started");
         for (worker_seq, event_type, occurred_at, payload) in normalized {
             if let Some(previous) = existing.get(&worker_seq) {
                 if previous.event_type != event_type || previous.payload != payload {
@@ -1065,6 +1084,30 @@ impl QueueService {
             append_event_in_tx(&mut tx, &event).await?;
             appended += 1;
             stored_max = worker_seq;
+        }
+        // Transition `starting -> running` when the worker reports first execution (`run.started`)
+        // instead of waiting for the completion transaction. Completion/recovery paths still
+        // accept `starting` as a fallback when no start event was delivered.
+        if saw_run_started
+            && let Some(run_id) = locked.record.run_id
+            && let Some(run) = lock_run_in_tx(&mut tx, run_id).await?
+            && run.status == RunStatus::Starting
+        {
+            transition_run_in_tx(
+                &mut tx,
+                &RunTransitionInput {
+                    run_id,
+                    expected_status: Some(RunStatus::Starting),
+                    expected_revision: Some(run.revision),
+                    to: RunStatus::Running,
+                    failure_reason: None,
+                    failure_feedback: None,
+                    failure_message: None,
+                    actor: QueueActor::Worker(request.worker_id),
+                    now: request.now,
+                },
+            )
+            .await?;
         }
         sqlx::query("UPDATE worker_commands SET updated_at = $1 WHERE id = $2")
             .bind(request.now)

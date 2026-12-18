@@ -24,7 +24,8 @@ pub(crate) const TASK_COLUMNS: &str = concat!(
 );
 
 pub(crate) const RUN_COLUMNS: &str = concat!(
-    "id, task_id, attempt_number, worker_id, status, failure_class, failure_reason, ",
+    "id, task_id, attempt_number, worker_id, agent_id, temporary_agent_id, status, ",
+    "failure_class, failure_reason, ",
     "branch_name, base_branch, base_commit, head_commit, merge_commit, verify_command, ",
     "verify_exit_code, verify_output, tokens_in, tokens_out, ",
     "cost_usd::double precision AS cost_usd, started_at, finished_at, revision, ",
@@ -148,6 +149,8 @@ pub(crate) fn map_run_row(row: &PgRow) -> Result<RunRecord, QueueError> {
         task_id: row.try_get("task_id")?,
         attempt_number: parse_count(row.try_get("attempt_number")?, "run attempt")?,
         worker_id: row.try_get("worker_id")?,
+        agent_id: row.try_get("agent_id")?,
+        temporary_agent_id: row.try_get("temporary_agent_id")?,
         status: parse_run_status_column(&status)?,
         failure_class: parse_failure_class_column(row.try_get("failure_class")?)?,
         failure_reason: parse_failure_reason_column(row.try_get("failure_reason")?)?,

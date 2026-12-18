@@ -488,6 +488,8 @@ export interface RunView {
   project_id: string;
   attempt_number: number;
   worker_id?: string;
+  agent_id?: string;
+  temporary_agent_id?: string;
   status: RunStatus;
   failure_class?: string;
   failure_reason?: string;
@@ -935,6 +937,9 @@ export interface AgentRosterView {
   desk_index?: number;
   model?: string;
   avatar?: string;
+  active_run_id?: string;
+  active_task_id?: string;
+  active_run_status?: string;
   config: Record<string, unknown>;
   revision: number;
   created_at: string;
@@ -1064,6 +1069,8 @@ export interface TemporaryAgentBoostAgentView {
   status: "active" | "released" | string;
   created_at: string;
   released_at?: string;
+  active_run_id?: string;
+  active_task_id?: string;
 }
 
 export interface TemporaryAgentBoostView {

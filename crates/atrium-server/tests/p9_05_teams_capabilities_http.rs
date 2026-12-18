@@ -502,6 +502,21 @@ async fn worker_capability_routing_and_token_team_allowlists_gate_claims() {
             .await
             .expect("default team");
     let e2e_team = create_team(&app, &session, project, "E2E Testers").await;
+    // Agent capacity is role/team scoped: seed two E2E programmers so the playwright and
+    // cybersec tasks can run in parallel without consuming the default team's programmers.
+    for name in ["E2E Programmer One", "E2E Programmer Two"] {
+        sqlx::query(
+            "INSERT INTO agent_instances (id, project_id, role_key, team_id, name, status) \
+             VALUES ($1, $2, 'programmer', $3, $4, 'active')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(project)
+        .bind(e2e_team)
+        .bind(name)
+        .execute(&app.pool)
+        .await
+        .expect("insert e2e programmer");
+    }
 
     // Programmer role requires playwright; reviewer role requires browser in the E2E team.
     let programmer = create_role(

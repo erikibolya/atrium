@@ -1110,7 +1110,7 @@ async fn stale_commands_are_cancelled_and_claim_scans_next_candidate() {
     .expect("read exhausted task");
     assert_eq!(exhausted_task_row.0, "blocked");
     assert_eq!(exhausted_task_row.1.as_deref(), Some("max_attempts"));
-    assert_eq!(exhausted_task_row.2, 3);
+    assert_eq!(exhausted_task_row.2, 5);
     let exhausted_command: String =
         sqlx::query_scalar("SELECT status FROM worker_commands WHERE id = $1")
             .bind(exhausted.command.id)

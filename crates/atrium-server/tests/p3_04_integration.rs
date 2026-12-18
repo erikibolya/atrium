@@ -214,6 +214,17 @@ async fn p2_06_completion_usage_records_spend_once_and_gates_next_task() {
     let app = TestApp::with_completion_hook(&db, Arc::new(BudgetSpendCompletionHook::new()));
     let pool = db.pool();
     let (account, project) = create_project(pool, "p304-completion").await;
+    // Runs awaiting human approval stay active and occupy their assigned agent; add a third
+    // programmer so the three sequential tasks in this budget test are not agent-capacity gated.
+    sqlx::query(
+        "INSERT INTO agent_instances (id, project_id, role_key, name, status) \
+         VALUES ($1, $2, 'programmer', 'Extra P304 Programmer', 'active')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project)
+    .execute(pool)
+    .await
+    .expect("insert extra programmer");
     let worker = seed_worker(pool, "p304-completion-worker").await;
     let service = QueueService::new(pool.clone());
     let now = OffsetDateTime::now_utc() - Duration::minutes(30);

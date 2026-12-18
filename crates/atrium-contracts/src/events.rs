@@ -38,9 +38,9 @@ use crate::design::{DesignDecisionKind, DesignStudyStatus};
 use crate::domain::{RunStatus, TaskKind, TaskStatus};
 use crate::errors::ApiErrorBody;
 use crate::ids::{
-    AccountId, ArtifactId, AuditEventId, CaptureId, DesignDecisionId, DesignStudyId,
-    DesignVariantId, EventId, KnowledgeDocumentId, ProjectId, ReviewDecisionId, RoundId, RunId,
-    Sha256Hash, TaskId, WorkerId,
+    AccountId, AgentInstanceId, ArtifactId, AuditEventId, CaptureId, DesignDecisionId,
+    DesignStudyId, DesignVariantId, EventId, KnowledgeDocumentId, ProjectId, ReviewDecisionId,
+    RoundId, RunId, Sha256Hash, TaskId, TemporaryAgentId, WorkerId,
 };
 use crate::projects::{ProjectRole, ProjectStatus};
 use crate::reviews::{ReviewDecisionSource, ReviewDecisionVerdict};
@@ -982,6 +982,12 @@ pub struct RunCreatedPayload {
     pub attempt_number: u32,
     /// Initial status.
     pub status: RunStatus,
+    /// Assigned permanent roster agent, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentInstanceId>,
+    /// Assigned temporary externalist agent, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_agent_id: Option<TemporaryAgentId>,
 }
 
 /// Run status changed payload.
@@ -1009,6 +1015,12 @@ pub struct RunEventPayload {
     /// Bounded summary text or reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Assigned permanent roster agent, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentInstanceId>,
+    /// Assigned temporary externalist agent, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_agent_id: Option<TemporaryAgentId>,
 }
 
 /// Review decision payload.

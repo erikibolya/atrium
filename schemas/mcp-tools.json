@@ -8969,6 +8969,12 @@
       "name": "atrium_run_list",
       "outputSchema": {
         "$defs": {
+          "AgentInstanceId": {
+            "description": "UUIDv7 string identifier (agent instance id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
           "FailureClass": {
             "description": "Broad class of a run failure.",
             "oneOf": [
@@ -9149,6 +9155,17 @@
           "RunView": {
             "description": "Run read model.",
             "properties": {
+              "agent_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentInstanceId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Permanent roster agent assigned to execute the run, when assigned."
+              },
               "attempt_number": {
                 "description": "Sequential attempt number per task starting at 1.",
                 "format": "uint32",
@@ -9260,6 +9277,17 @@
                 "$ref": "#/$defs/TaskId",
                 "description": "Task being executed."
               },
+              "temporary_agent_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TemporaryAgentId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Temporary externalist agent assigned to execute the run, when assigned."
+              },
               "updated_at": {
                 "$ref": "#/$defs/Timestamp",
                 "description": "Last update timestamp."
@@ -9323,6 +9351,12 @@
           },
           "TaskId": {
             "description": "UUIDv7 string identifier (task id)",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "TemporaryAgentId": {
+            "description": "UUIDv7 string identifier (temporary agent id)",
             "format": "uuid",
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             "type": "string"

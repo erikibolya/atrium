@@ -41,6 +41,7 @@
 //!   are deterministic and never sleep. Production callers pass the server clock; worker-supplied
 //!   timestamps never decide expiry.
 
+pub mod agents;
 pub mod dependencies;
 pub mod error;
 pub mod model;

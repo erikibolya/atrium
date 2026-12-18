@@ -406,13 +406,20 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
         .execute(pool)
         .await
         .expect("apply guideline backfill");
-    // The current service reads/writes the additive team scope added by 0033.
+    // The current service reads/writes the additive team scope added by 0033 and the run/design
+    // provenance columns added by 0034.
     sqlx::raw_sql(include_str!(
         "../migrations/0033_team_runtime_capabilities.sql"
     ))
     .execute(pool)
     .await
     .expect("apply current team scope migration");
+    sqlx::raw_sql(include_str!(
+        "../migrations/0034_run_evidence_knowledge.sql"
+    ))
+    .execute(pool)
+    .await
+    .expect("apply current knowledge provenance migration");
 
     let empty_rows = guideline_rows(pool, empty_project).await;
     assert_eq!(empty_rows.len(), 5);

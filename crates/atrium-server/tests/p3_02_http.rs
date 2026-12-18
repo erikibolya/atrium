@@ -987,7 +987,7 @@ async fn unblock_http_idempotency_revision_validation_and_concurrency() {
     assert_eq!(response.status, StatusCode::OK, "{}", response.text);
     assert_eq!(response.body["task"]["status"], "ready");
     assert_eq!(response.body["granted_extra_attempts"], 2);
-    assert_eq!(response.body["task"]["max_attempts"], 5);
+    assert_eq!(response.body["task"]["max_attempts"], 7);
     assert_eq!(response.body["task"]["attempts_used"], 0);
     assert!(response.header("x-atrium-idempotent-replay").is_none());
     assert_no_secret_http(&pool, secret).await;

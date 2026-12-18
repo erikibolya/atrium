@@ -75,6 +75,16 @@ async fn seed_roles(pool: &PgPool, project: Uuid) {
         .execute(pool)
         .await
         .expect("set verify command");
+    // The default roster has no Designer agent; add one so designer child tasks have role capacity.
+    sqlx::query(
+        "INSERT INTO agent_instances (id, project_id, role_key, name, status) \
+         VALUES ($1, $2, 'designer', 'Designer', 'active')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project)
+    .execute(pool)
+    .await
+    .expect("insert designer agent");
 }
 
 #[tokio::test]

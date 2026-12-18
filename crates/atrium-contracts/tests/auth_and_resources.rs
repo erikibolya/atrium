@@ -901,6 +901,8 @@ fn run_review_artifact_loop_audit_health_dtos() {
         project_id: id(PROJECT_ID),
         attempt_number: 1,
         worker_id: Some(id(WORKER_ID)),
+        agent_id: None,
+        temporary_agent_id: None,
         status: RunStatus::Running,
         failure_class: None,
         failure_reason: None,

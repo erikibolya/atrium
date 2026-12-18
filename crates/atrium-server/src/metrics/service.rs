@@ -562,6 +562,31 @@ impl MetricsService {
             target.capacity.active_agents = row_u64(row, "active_agents")?;
             target.capacity.disabled_agents = row_u64(row, "disabled_agents")?;
         }
+        // P9-11 temporary externalist agents count as extra active capacity for their role while
+        // their boost is active and unexpired (TaskSet boosts end through the reaper).
+        let temporary_agent_rows = sqlx::query(
+            "SELECT ta.role_key, COUNT(*)::bigint AS active_agents \
+             FROM temporary_agent_boost_agents ta \
+             JOIN temporary_agent_boosts b ON b.id = ta.boost_id \
+             WHERE ta.project_id = $1 AND ta.status = 'active' AND b.status = 'active' \
+               AND (b.mode = 'taskset' OR (b.expires_at IS NOT NULL AND b.expires_at > $2)) \
+             GROUP BY 1",
+        )
+        .bind(project_id)
+        .bind(now)
+        .fetch_all(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+        for row in &temporary_agent_rows {
+            let role_key: String = row
+                .try_get("role_key")
+                .map_err(|error| database_error(&error))?;
+            let target = role_entry(&mut rows, &role_key);
+            target.capacity.active_agents = target
+                .capacity
+                .active_agents
+                .saturating_add(row_u64(row, "active_agents")?);
+        }
         let task_rows = sqlx::query(
             "SELECT COALESCE(role_key, 'unassigned') AS role_key, \
                 COUNT(*)::bigint AS total, \

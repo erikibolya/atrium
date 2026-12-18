@@ -356,6 +356,21 @@ async fn run_prompt_evidence_and_post_run_knowledge_proposal_require_human_activ
     )
     .await;
     assert_eq!(detail.status, StatusCode::OK, "{}", detail.text);
+    let assigned_agent = detail.body["run"]["agent_id"]
+        .as_str()
+        .expect("run assigned to a roster agent");
+    let run_event_payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE type = 'run.event' AND run_id = $1 \
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_one(&app.pool)
+    .await
+    .expect("run.event payload");
+    assert_eq!(
+        run_event_payload["agent_id"], assigned_agent,
+        "every run.event payload carries the persisted assignment"
+    );
     assert_eq!(
         detail.body["evidence"]["summary"],
         "Implemented deterministic receipt export with tests."

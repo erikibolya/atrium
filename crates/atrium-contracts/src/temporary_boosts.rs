@@ -8,7 +8,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AccountId, ProjectId, TaskId, TeamId, TemporaryAgentBoostId, TemporaryAgentId};
+use crate::ids::{
+    AccountId, ProjectId, RunId, TaskId, TeamId, TemporaryAgentBoostId, TemporaryAgentId,
+};
 use crate::time::Timestamp;
 use crate::validation::{Validate, ValidationIssue};
 
@@ -315,6 +317,12 @@ pub struct TemporaryAgentView {
     /// Release timestamp when released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_at: Option<Timestamp>,
+    /// Current active run assigned to this temporary agent, when busy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<RunId>,
+    /// Task of the current active run, when busy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_task_id: Option<TaskId>,
 }
 
 /// Durable temporary boost read model.

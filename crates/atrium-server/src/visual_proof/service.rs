@@ -12,7 +12,10 @@ use atrium_contracts::domain::{
     FailureClass as WireFailureClass, FailureReason as WireFailureReason, ReviewFinding,
     ReviewVerdict as WireReviewVerdict, RunStatus as WireRunStatus, TaskKind,
 };
-use atrium_contracts::ids::{ArtifactId, CaptureId, ProjectId, RoundId, RunId, TaskId, WorkerId};
+use atrium_contracts::ids::{
+    AgentInstanceId, ArtifactId, CaptureId, ProjectId, RoundId, RunId, TaskId, TemporaryAgentId,
+    WorkerId,
+};
 use atrium_contracts::proof::{
     MAX_PROOF_COMPARE_ROUNDS, ProofAnnotationDiffView, ProofArtifactView, ProofRoundCreatedPayload,
     ProofRoundRunEvidencePayload, ProofRoundUploadResponse, VisualProofCompareView,
@@ -503,6 +506,8 @@ fn run_view_from_record(run: &RunRecord, project_id: Uuid) -> ApiResult<RunView>
         project_id: ProjectId::from_uuid(project_id),
         attempt_number: run.attempt_number,
         worker_id: run.worker_id.map(WorkerId::from_uuid),
+        agent_id: run.agent_id.map(AgentInstanceId::from_uuid),
+        temporary_agent_id: run.temporary_agent_id.map(TemporaryAgentId::from_uuid),
         status: WireRunStatus::from(run.status),
         failure_class: run.failure_class.map(WireFailureClass::from),
         failure_reason: run.failure_reason.map(WireFailureReason::from),

@@ -51,6 +51,12 @@
       ],
       "type": "object"
     },
+    "AgentInstanceId": {
+      "description": "UUIDv7 string identifier (agent instance id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
     "ArtifactCreatedPayload": {
       "description": "Artifact created payload.",
       "properties": {
@@ -1860,6 +1866,17 @@
     "RunCreatedPayload": {
       "description": "Run created payload.",
       "properties": {
+        "agent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentInstanceId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assigned permanent roster agent, when known."
+        },
         "attempt_number": {
           "description": "Attempt number starting at 1.",
           "format": "uint32",
@@ -1873,6 +1890,17 @@
         "task_id": {
           "$ref": "#/$defs/TaskId",
           "description": "Task id."
+        },
+        "temporary_agent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TemporaryAgentId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assigned temporary externalist agent, when known."
         }
       },
       "required": [
@@ -1885,6 +1913,17 @@
     "RunEventPayload": {
       "description": "Run evidence event summary payload.",
       "properties": {
+        "agent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentInstanceId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assigned permanent roster agent, when known."
+        },
         "event_type": {
           "$ref": "#/$defs/EventType",
           "description": "Bounded event summary type (`run.log`, `run.progress`, ...)."
@@ -1899,6 +1938,17 @@
             "string",
             "null"
           ]
+        },
+        "temporary_agent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TemporaryAgentId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assigned temporary externalist agent, when known."
         }
       },
       "required": [
@@ -2400,6 +2450,12 @@
         }
       },
       "type": "object"
+    },
+    "TemporaryAgentId": {
+      "description": "UUIDv7 string identifier (temporary agent id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
     },
     "Timestamp": {
       "description": "UTC RFC 3339 timestamp with millisecond precision and a Z suffix.",

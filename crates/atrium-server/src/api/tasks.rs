@@ -54,7 +54,7 @@ use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult};
 use crate::queue::dependencies::{hydrate_task_dependencies, remove_task_dependency_edges_in_tx};
-use crate::queue::rows::{TASK_COLUMNS, map_run_row, map_task_row};
+use crate::queue::rows::{RUN_COLUMNS, TASK_COLUMNS, map_run_row, map_task_row};
 use crate::queue::{
     CancelTaskRequest, CreateTaskInput, NewEvent, QueueActor, QueueService, QueueTaskRequest,
     TaskRecord, UpdateTaskInput, append_event_in_tx, create_task_with_dependencies_in_tx,
@@ -1004,13 +1004,8 @@ async fn list_task_runs(
         .map(|raw| decode_cursor(raw, &scope))
         .transpose()?;
 
-    let mut builder = QueryBuilder::<Postgres>::new(
-        "SELECT id, task_id, attempt_number, worker_id, status, failure_class, failure_reason, \
-         branch_name, base_branch, base_commit, head_commit, merge_commit, verify_command, \
-         verify_exit_code, verify_output, tokens_in, tokens_out, \
-         cost_usd::double precision AS cost_usd, started_at, finished_at, revision, \
-         created_at, updated_at FROM runs WHERE task_id = ",
-    );
+    let mut builder =
+        QueryBuilder::<Postgres>::new(format!("SELECT {RUN_COLUMNS} FROM runs WHERE task_id = "));
     builder.push_bind(task_id);
     if !query.status.is_empty() {
         let values: Vec<String> = query

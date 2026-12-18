@@ -7,7 +7,7 @@ use crate::artifacts::ArtifactView;
 use crate::common::{ActorRef, CursorPage, TokenUsage};
 use crate::domain::{FailureClass, FailureReason, RunStatus};
 use crate::events::{EventType, KnowledgeScope};
-use crate::ids::{EventId, ProjectId, RunId, TaskId, WorkerId};
+use crate::ids::{AgentInstanceId, EventId, ProjectId, RunId, TaskId, TemporaryAgentId, WorkerId};
 use crate::reviews::ReviewSummaryView;
 use crate::time::Timestamp;
 use crate::validation::{Validate, ValidationIssue, push_bounds, push_optional_text};
@@ -29,6 +29,12 @@ pub struct RunView {
     /// Worker that executed the run, when assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<WorkerId>,
+    /// Permanent roster agent assigned to execute the run, when assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentInstanceId>,
+    /// Temporary externalist agent assigned to execute the run, when assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_agent_id: Option<TemporaryAgentId>,
     /// Run lifecycle status.
     pub status: RunStatus,
     /// Classified failure class when failed.

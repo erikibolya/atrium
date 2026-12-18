@@ -484,8 +484,8 @@ pub async fn seed_run(
     sqlx::query(
         "INSERT INTO runs (id, task_id, attempt_number, worker_id, status, failure_class, \
          failure_reason, started_at, created_at, updated_at) \
-         VALUES ($1, $2, 1, $3, $4, $5, $6, now() - interval '24 hours', \
-                 now() - interval '24 hours', now() - interval '24 hours')",
+         VALUES ($1, $2, 1, $3, $4, $5, $6, '2026-12-14T12:00:00Z'::timestamptz, \
+                 '2026-12-14T12:00:00Z'::timestamptz, '2026-12-14T12:00:00Z'::timestamptz)",
     )
     .bind(id)
     .bind(task_id)

@@ -248,6 +248,8 @@ fn stream_reset_and_payload_families_roundtrip() {
         task_id: id(TASK_ID),
         attempt_number: 1,
         status: RunStatus::Starting,
+        agent_id: None,
+        temporary_agent_id: None,
     });
     roundtrip(&RunStatusChangedPayload {
         from_status: RunStatus::Running,
@@ -259,6 +261,8 @@ fn stream_reset_and_payload_families_roundtrip() {
         run_id: id(RUN_ID),
         event_type: EventType::parse("run.log").unwrap(),
         summary: Some("bounded summary".to_owned()),
+        agent_id: None,
+        temporary_agent_id: None,
     });
     roundtrip(&ReviewDecisionPayload {
         decision_id: id(REVIEW_DECISION_ID),

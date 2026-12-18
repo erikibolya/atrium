@@ -8032,6 +8032,17 @@
       "RunView": {
         "description": "Run read model.",
         "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentInstanceId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Permanent roster agent assigned to execute the run, when assigned."
+          },
           "attempt_number": {
             "description": "Sequential attempt number per task starting at 1.",
             "format": "uint32",
@@ -8142,6 +8153,17 @@
           "task_id": {
             "$ref": "#/components/schemas/TaskId",
             "description": "Task being executed."
+          },
+          "temporary_agent_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TemporaryAgentId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Temporary externalist agent assigned to execute the run, when assigned."
           },
           "updated_at": {
             "$ref": "#/components/schemas/Timestamp",
@@ -8601,6 +8623,12 @@
       "TeamId": {
         "description": "Canonical hyphenated UUID string identifier (team id).",
         "format": "uuid",
+        "type": "string"
+      },
+      "TemporaryAgentId": {
+        "description": "UUIDv7 string identifier (temporary agent id)",
+        "format": "uuid",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         "type": "string"
       },
       "Timestamp": {
