@@ -584,7 +584,7 @@ async fn propose_knowledge(
                 request_meta: request_meta(&context),
             },
             &draft,
-            body.team_id.map(|id| id.as_uuid()),
+            body.team_id.map(atrium_contracts::TeamId::as_uuid),
         )
         .await
         .map_err(map_service_error)?;

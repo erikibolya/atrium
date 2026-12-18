@@ -69,6 +69,7 @@ struct ProposalInsert<'a> {
     now: OffsetDateTime,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn insert_proposal_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: ProposalInsert<'_>,
@@ -197,6 +198,7 @@ async fn insert_proposal_in_tx(
 /// # Errors
 ///
 /// Returns queue/database errors from persistence, history, event or audit writes.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn propose_run_learning_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     task: &TaskRecord,
@@ -362,6 +364,7 @@ pub(crate) async fn propose_run_learning_in_tx(
 ///
 /// Returns queue/database errors from persistence, history, event or audit writes.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn propose_design_learning_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,

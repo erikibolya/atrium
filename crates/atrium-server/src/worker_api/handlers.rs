@@ -335,6 +335,7 @@ fn derive_capability_tags_for_refresh(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_worker_registration(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     worker_id: Uuid,

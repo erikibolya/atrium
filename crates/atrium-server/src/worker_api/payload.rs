@@ -27,6 +27,7 @@ use atrium_core::prompt::{
 use atrium_core::redaction::RedactionConfig;
 use serde_json::{Value, json};
 use sqlx::{Row, types::Json};
+use std::fmt::Write as _;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -362,7 +363,7 @@ async fn orchestrator_evidence(
             .ok()
             .flatten()
             .unwrap_or_default();
-        role_lines.push_str(&format!("- {} ({}): {}\n", key, name, description.trim()));
+        let _ = writeln!(role_lines, "- {} ({}): {}", key, name, description.trim());
     }
     if role_lines.is_empty() {
         role_lines.push_str("- programmer (Programmer): Implements tasks in a task worktree.\n");
@@ -381,7 +382,7 @@ async fn orchestrator_evidence(
         let title: String = row
             .try_get("title")
             .map_err(|_| ApiError::internal_error())?;
-        existing.push_str(&format!("- {title}\n"));
+        let _ = writeln!(existing, "- {title}");
     }
     if existing.is_empty() {
         existing.push_str("- No other tasks exist in this project.\n");

@@ -212,7 +212,7 @@ define_id!(
 );
 /// Stable identifier of a project team.
 ///
-/// Team rows predate the UUIDv7 convention (project bootstrap uses `gen_random_uuid()`), so this
+/// Team rows predate the `UUIDv7` convention (project bootstrap uses `gen_random_uuid()`), so this
 /// wire id accepts any canonical hyphenated UUID while still serializing as a string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]

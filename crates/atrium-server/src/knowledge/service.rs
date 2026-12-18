@@ -228,6 +228,7 @@ impl KnowledgeService {
     /// # Errors
     ///
     /// Same validation/conflict/database errors as [`Self::propose`].
+    #[allow(clippy::too_many_lines)]
     pub async fn propose_with_team(
         &self,
         context: &ProposalContext,
