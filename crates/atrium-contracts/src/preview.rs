@@ -103,6 +103,14 @@ pub struct LivePreviewSessionView {
     pub last_error: Option<String>,
 }
 
+/// Request to start a bounded live-preview session for one rendered variant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StartLivePreviewRequest {
+    /// Rendered/approved variant to preview.
+    pub variant_id: DesignVariantId,
+}
+
 /// Status response for one study's live preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LivePreviewStatusView {

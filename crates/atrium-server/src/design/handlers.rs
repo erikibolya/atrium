@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use crate::AppState;
 use crate::api::access::{authorize_project, require_actor};
 use crate::api::http::{
-    body_validation_failed, invalid_query_value, json_ok, parse_if_match, parse_path_uuid,
-    parse_query_pairs, parse_query_u32, query_validation_failed, read_json_body,
+    body_validation_failed, database_error, invalid_query_value, json_ok, parse_if_match,
+    parse_path_uuid, parse_query_pairs, parse_query_u32, query_validation_failed, read_json_body,
     read_json_body_or_default, reject_unknown_query, single_query_value,
 };
 use crate::auth::{Principal, RequestContext};
@@ -17,7 +17,7 @@ use crate::design::service::{
     list_variants, record_decision, request_render, retry_render, update_brief,
 };
 use crate::design::{get_live_preview_status, stop_live_preview_sessions};
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult, ErrorCode};
 use atrium_contracts::HEADER_IDEMPOTENT_REPLAY;
 use atrium_contracts::common::CursorPage;
 use atrium_contracts::design::{
@@ -25,12 +25,14 @@ use atrium_contracts::design::{
     CreateDesignStudyRequest, RequestDesignRenderRequest, UpdateDesignBriefRequest,
     VariantDecisionRequest,
 };
+use atrium_contracts::preview::StartLivePreviewRequest;
 use atrium_contracts::validation::Validate;
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use axum::routing::{get, post};
+use serde_json::json;
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
 const MAX_QUERY_TEXT_CHARS: usize = 200;
@@ -56,7 +58,9 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route(
             "/api/v1/projects/{project_id}/design/studies/{study_id}/live-preview",
-            get(get_live_preview_handler).delete(stop_live_preview_handler),
+            get(get_live_preview_handler)
+                .post(start_live_preview_handler)
+                .delete(stop_live_preview_handler),
         )
         .route(
             "/api/v1/projects/{project_id}/design/studies/{study_id}/decisions",
@@ -353,6 +357,70 @@ async fn get_live_preview_handler(
     let enabled = crate::preview::PreviewConfig::from_env().live_preview_available();
     let status = get_live_preview_status(state.pool(), project_id, study_id, enabled).await?;
     json_ok(&status, None)
+}
+
+async fn start_live_preview_handler(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((project_id, study_id)): Path<(String, String)>,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let study_id = parse_path_uuid(&study_id)?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::DesignWrite,
+        &["design:write"],
+    )
+    .await?;
+    let body: StartLivePreviewRequest = read_json_body(request).await?;
+    let study_exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM design_studies WHERE id = $1 AND project_id = $2")
+            .bind(study_id)
+            .bind(project_id)
+            .fetch_optional(state.pool())
+            .await
+            .map_err(|error| database_error(&error))?;
+    if study_exists.is_none() {
+        return Err(ApiError::not_found());
+    }
+    let variant_exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM design_variants WHERE id = $1 AND study_id = $2")
+            .bind(body.variant_id.as_uuid())
+            .bind(study_id)
+            .fetch_optional(state.pool())
+            .await
+            .map_err(|error| database_error(&error))?;
+    if variant_exists.is_none() {
+        return Err(ApiError::not_found());
+    }
+    let config = crate::preview::PreviewConfig::from_env();
+    if !config.live_preview_available() {
+        let reason = if config.live_preview_enabled {
+            "live_preview_not_configured"
+        } else {
+            "live_preview_disabled"
+        };
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "Live preview is disabled or not configured.",
+        )
+        .with_details(json!({
+            "reason": reason,
+            "enabled": config.live_preview_enabled,
+        })));
+    }
+    Err(ApiError::new(
+        ErrorCode::DependencyUnavailable,
+        "Live preview host is not available.",
+    )
+    .with_details(json!({
+        "reason": "live_preview_host_unavailable",
+        "enabled": true,
+    })))
 }
 
 async fn stop_live_preview_handler(

@@ -11,7 +11,8 @@ use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use p7_03_support::{TestApp, dt, login, seed_account, seed_project, send};
+use p7_03_support::{TestApp, dt, login, seed_account, seed_project, send, send_json};
+use serde_json::json;
 use support::db::migrated_test_db_or_skip;
 
 struct Seed {
@@ -159,6 +160,30 @@ async fn live_preview_status_endpoint_returns_bounded_session_metadata_and_auth_
         "{}",
         wrong_project.text
     );
+
+    // Starting is explicitly gated off by default and records no session.
+    let start = send_json(
+        &app,
+        Method::POST,
+        &uri,
+        session.mutation_headers(),
+        Some(&json!({ "variant_id": seed.variant_id.to_string() })),
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::FORBIDDEN, "{}", start.text);
+    assert_eq!(start.body["error"]["code"], "forbidden");
+    assert_eq!(
+        start.body["error"]["details"]["reason"],
+        "live_preview_disabled"
+    );
+    assert_eq!(start.body["error"]["details"]["enabled"], false);
+    let sessions_after_start: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM design_preview_sessions WHERE study_id = $1")
+            .bind(seed.study_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("session count");
+    assert_eq!(sessions_after_start, 1);
 
     // A human with design:write stops the active bounded session; a repeat is idempotent.
     let stopped = send(&app, Method::DELETE, &uri, session.mutation_headers(), None).await;
