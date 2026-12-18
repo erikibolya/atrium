@@ -91,7 +91,7 @@ function rosterFixtureApi() {
         }),
       ],
       agents: [makeAgent(), scribe, disabled],
-      runs: [makeRun({ status: "running" })],
+      runs: [makeRun({ status: "running", agent_id: AGENT_ID })],
     },
   });
 }
@@ -283,29 +283,121 @@ describe("Hub roster panel and merged header", () => {
   });
 
 
-  it("maps active runs to agents by the run task role instead of roster order", async () => {
-    const reviewerRoleId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f95";
+  it("marks only the agent_id-assigned agent busy and leaves same-role peers active", async () => {
+    const peerAgentId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f96";
     const api = createFakeHubApi({
       state: {
         session: managerSession(),
         teams: [makeTeam()],
-        roles: [
-          makeRole(),
-          makeRole({
-            id: reviewerRoleId,
-            key: "reviewer",
-            name: "Reviewer",
-          }),
-        ],
+        roles: [makeRole()],
         agents: [
-          makeAgent({
-            id: SECOND_AGENT_ID,
-            role_id: reviewerRoleId,
-            role_key: "reviewer",
-            name: "Scribe",
-            desk_index: 0,
-          }),
-          makeAgent(),
+          makeAgent({ id: AGENT_ID, name: "Builder", desk_index: 0 }),
+          makeAgent({ id: peerAgentId, name: "Peer", desk_index: 1 }),
+        ],
+        runs: [
+          makeRun({ status: "running", task_id: TASK_ID, agent_id: peerAgentId }),
+        ],
+      },
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    const roster = await screen.findByRole("complementary", { name: "Team roster" });
+    await waitFor(() =>
+      expect(roster.querySelector(`[data-roster-agent="${peerAgentId}"]`)).not.toBeNull(),
+    );
+    const builderRow = roster.querySelector(`[data-roster-agent="${AGENT_ID}"]`) as HTMLElement;
+    const peerRow = roster.querySelector(`[data-roster-agent="${peerAgentId}"]`) as HTMLElement;
+
+    await waitFor(() => expect(within(peerRow).getByText("Peer")).toBeInTheDocument());
+    expect(builderRow).toHaveAttribute("data-agent-state", "active");
+    expect(within(builderRow).getByText("Active")).toBeInTheDocument();
+    expect(peerRow).toHaveAttribute("data-agent-state", "busy");
+    expect(within(peerRow).getByText("Current run: Running")).toBeInTheDocument();
+    const roleGroup = roster.querySelector(
+      '[data-roster-role-group="programmer"]',
+    ) as HTMLElement;
+    expect(roleGroup).not.toBeNull();
+    expect(roleGroup.querySelector('[data-roster-role-runs="1"]')).not.toBeNull();
+    expect(roleGroup.querySelector("[data-roster-legacy-fallback]")).toBeNull();
+    expect(
+      api.calls.some((call) => call.method === "getTask" && call.args[0] === TASK_ID),
+    ).toBe(true);
+  });
+
+  it("groups agents by canonical role order with collapsible uppercase role headers", async () => {
+    const user = userEvent.setup({ delay: null });
+    const roles = [
+      makeRole({ id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fa1", key: "qa", name: "QA" }),
+      makeRole({ id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fa2", key: "reviewer", name: "Reviewer" }),
+      makeRole({ id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fa3", key: "cybersec", name: "Cybersec" }),
+      makeRole({ id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fa4", key: "programmer", name: "Programmer" }),
+      makeRole({ id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fa5", key: "designer", name: "Designer" }),
+      makeRole({ id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fa6", key: "orchestrator", name: "Orchestrator" }),
+    ];
+    const agents = [
+      ["0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fb1", "qa", "Quinn"],
+      ["0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fb2", "reviewer", "Vera"],
+      ["0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fb3", "cybersec", "Cass"],
+      ["0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fb4", "programmer", "Builder"],
+      ["0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fb5", "designer", "Dana"],
+      ["0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fb6", "orchestrator", "Aria"],
+    ].map(([id, roleKey, name], index) => {
+      const role = roles.find((item) => item.key === roleKey)!;
+      return makeAgent({
+        id: id!,
+        role_id: role.id,
+        role_key: roleKey!,
+        name: name!,
+        desk_index: index,
+      });
+    });
+    const api = createFakeHubApi({
+      state: {
+        session: managerSession(),
+        teams: [makeTeam()],
+        roles,
+        agents,
+      },
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    const roster = await screen.findByRole("complementary", { name: "Team roster" });
+    await waitFor(() =>
+      expect(roster.querySelector('[data-roster-role-group="programmer"]')).not.toBeNull(),
+    );
+    const order = Array.from(roster.querySelectorAll("[data-roster-role-group]")).map((group) =>
+      group.getAttribute("data-roster-role-group"),
+    );
+    expect(order).toEqual([
+      "orchestrator",
+      "designer",
+      "programmer",
+      "reviewer",
+      "qa",
+      "cybersec",
+    ]);
+    const programmerGroup = roster.querySelector(
+      '[data-roster-role-group="programmer"]',
+    ) as HTMLElement;
+    const roleToggle = within(programmerGroup).getByRole("button", { name: "Programmer" });
+    expect(roleToggle).toHaveAttribute("aria-expanded", "true");
+    expect(roleToggle.querySelector("span.uppercase")).not.toBeNull();
+    expect(within(programmerGroup).getByText("Builder")).toBeInTheDocument();
+    await user.click(roleToggle);
+    expect(roleToggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(programmerGroup).queryByText("Builder")).not.toBeInTheDocument();
+    await user.click(roleToggle);
+    expect(within(programmerGroup).getByText("Builder")).toBeInTheDocument();
+  });
+
+  it("shows legacy unassigned runs as a role-level fallback without marking peers busy", async () => {
+    const peerAgentId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f97";
+    const api = createFakeHubApi({
+      state: {
+        session: managerSession(),
+        teams: [makeTeam()],
+        roles: [makeRole()],
+        agents: [
+          makeAgent({ id: AGENT_ID, name: "Builder", desk_index: 0 }),
+          makeAgent({ id: peerAgentId, name: "Peer", desk_index: 1 }),
         ],
         runs: [makeRun({ status: "running", task_id: TASK_ID })],
       },
@@ -313,21 +405,20 @@ describe("Hub roster panel and merged header", () => {
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
     const roster = await screen.findByRole("complementary", { name: "Team roster" });
     await waitFor(() =>
-      expect(roster.querySelector(`[data-roster-agent="${AGENT_ID}"]`)).not.toBeNull(),
+      expect(roster.querySelector(`[data-roster-agent="${peerAgentId}"]`)).not.toBeNull(),
     );
-    const scribeRow = roster.querySelector(
-      `[data-roster-agent="${SECOND_AGENT_ID}"]`,
-    ) as HTMLElement;
     const builderRow = roster.querySelector(`[data-roster-agent="${AGENT_ID}"]`) as HTMLElement;
-
-    await waitFor(() => expect(within(builderRow).getByText("Programmer")).toBeInTheDocument());
-    expect(within(scribeRow).getByText("Reviewer")).toBeInTheDocument();
-    expect(scribeRow).toHaveAttribute("data-agent-state", "active");
-    expect(builderRow).toHaveAttribute("data-agent-state", "busy");
-    expect(within(builderRow).getByText("Current run: Running")).toBeInTheDocument();
-    expect(
-      api.calls.some((call) => call.method === "getTask" && call.args[0] === TASK_ID),
-    ).toBe(true);
+    const peerRow = roster.querySelector(`[data-roster-agent="${peerAgentId}"]`) as HTMLElement;
+    expect(builderRow).toHaveAttribute("data-agent-state", "active");
+    expect(peerRow).toHaveAttribute("data-agent-state", "active");
+    const legacy = roster.querySelector("[data-roster-legacy-fallback]") as HTMLElement;
+    expect(legacy).not.toBeNull();
+    expect(legacy).toHaveAttribute("data-roster-legacy-fallback", "1");
+    expect(legacy).toHaveTextContent("Unassigned role run: 1");
+    const roleGroup = roster.querySelector(
+      '[data-roster-role-group="programmer"]',
+    ) as HTMLElement;
+    expect(roleGroup.querySelector('[data-roster-role-runs="1"]')).not.toBeNull();
   });
 
   it("keeps roles and active runs in the final roster state when enrichment resolves first", async () => {

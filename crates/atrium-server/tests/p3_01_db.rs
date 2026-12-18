@@ -1503,6 +1503,10 @@ async fn archived_projects_excluded_and_pure_planner_matches_db_plan_order() {
         projects: vec![PlannerProject {
             team_boosts: BTreeMap::new(),
             team_in_flight: BTreeMap::new(),
+            agent_total_capacity: 0,
+            agent_total_in_flight: 0,
+            role_capacities: BTreeMap::new(),
+            role_in_flight: BTreeMap::new(),
             project_id: active_project,
             loop_state: ProjectLoopState::Active,
             base_capacity: 1,
@@ -1510,6 +1514,7 @@ async fn archived_projects_excluded_and_pure_planner_matches_db_plan_order() {
         }],
         tasks: vec![PlannerTask {
             team_id: None,
+            role_key: None,
             task_id: active_task,
             project_id: active_project,
             priority: 5,

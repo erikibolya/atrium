@@ -126,6 +126,9 @@ function apiForProjects(extra?: (request: ProxyRequest) => ReturnType<typeof ok>
         truncated: false,
       });
     }
+    if (request.method === "GET" && /^\/api\/v1\/projects\/[^/]+\/runs$/.test(url.pathname)) {
+      return ok({ items: [], has_more: false });
+    }
     if (request.method === "GET" && url.pathname.startsWith("/api/v1/projects/") && url.pathname.endsWith("/board")) {
       return {
         status: 200,
@@ -232,6 +235,106 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
       fake.calls.api.some((request) => request.path.startsWith("/api/v1/projects?limit=200")),
     ).toBe(true);
     expect(fake.calls.eventsOpen.some((request) => request.path === "/api/v1/me/events")).toBe(true);
+  });
+
+  it("shows the selected project's active runs in the status bar and updates live", async () => {
+    const taskId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e44";
+    const projectId = PROJECTS[0]!.id;
+    let runs: Array<Record<string, unknown>> = [
+      {
+        id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e70",
+        task_id: taskId,
+        project_id: projectId,
+        attempt_number: 1,
+        status: "running",
+        created_at: "2026-12-16T10:00:00.000Z",
+        updated_at: "2026-12-16T10:00:00.000Z",
+        revision: 1,
+      },
+    ];
+    const { fake } = await renderAuthenticated({
+      apiHandler: apiForProjects((request) => {
+        const url = new URL(request.path, "http://localhost");
+        if (
+          request.method === "GET" &&
+          /^\/api\/v1\/projects\/[^/]+\/runs$/.test(url.pathname)
+        ) {
+          return ok({ items: runs, has_more: false });
+        }
+        return undefined;
+      }),
+    });
+    const status = screen.getByRole("contentinfo", { name: "Status bar" });
+    await waitFor(() => expect(within(status).getByText("1 active run")).toBeInTheDocument());
+    expect(within(status).getByText("Task 0193b7a2 · Running")).toBeInTheDocument();
+    expect(within(status).queryByText("No active run")).not.toBeInTheDocument();
+    const activeRun = status.querySelector('[data-slot="status-active-run"]') as HTMLElement;
+    expect(activeRun).toHaveAttribute("data-run-status", "running");
+    expect(activeRun).toHaveAttribute("data-task-id", taskId);
+
+    await waitFor(() =>
+      expect(
+        fake.calls.eventsOpen.some((request) =>
+          request.path.includes(`/projects/${projectId}/events`),
+        ),
+      ).toBe(true),
+    );
+    const stream = fake.calls.eventsOpen.find((request) =>
+      request.path.includes(`/projects/${projectId}/events`),
+    )!;
+    const nextRunId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e71";
+    runs = [
+      {
+        ...runs[0],
+        id: nextRunId,
+        status: "waiting_for_approval",
+        revision: 2,
+      },
+    ];
+    fake.emitSse(stream.stream_id, {
+      kind: "chunk",
+      data: `id: 1\nevent: run.status_changed\ndata: ${JSON.stringify({
+        id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f01",
+        seq: 1,
+        stream_id: `project:${projectId}`,
+        type: "run.status_changed",
+        version: 1,
+        project_id: projectId,
+        occurred_at: "2026-12-16T10:05:00.000Z",
+        actor: { kind: "worker", id: "wsl-worker-1" },
+        resource: { kind: "run", id: nextRunId, revision: 2 },
+        payload: { from_status: "running", to_status: "waiting_for_approval" },
+      })}\n\n`,
+    });
+    await waitFor(() =>
+      expect(
+        within(status).getByText("Task 0193b7a2 · Waiting for approval"),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      status.querySelector('[data-slot="status-active-run"]'),
+    ).toHaveAttribute("data-run-id", nextRunId);
+    expect(
+      status.querySelector('[data-slot="status-active-run"]'),
+    ).toHaveAttribute("data-run-status", "waiting_for_approval");
+
+    runs = [];
+    fake.emitSse(stream.stream_id, {
+      kind: "chunk",
+      data: `id: 2\nevent: run.status_changed\ndata: ${JSON.stringify({
+        id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f02",
+        seq: 2,
+        stream_id: `project:${projectId}`,
+        type: "run.status_changed",
+        version: 1,
+        project_id: projectId,
+        occurred_at: "2026-12-16T10:06:00.000Z",
+        actor: { kind: "worker", id: "wsl-worker-1" },
+        resource: { kind: "run", id: nextRunId, revision: 3 },
+        payload: { from_status: "waiting_for_approval", to_status: "succeeded" },
+      })}\n\n`,
+    });
+    await waitFor(() => expect(within(status).getByText("No active run")).toBeInTheDocument());
   });
 
   it("shows loading, empty and error states for the Hub project snapshot", async () => {

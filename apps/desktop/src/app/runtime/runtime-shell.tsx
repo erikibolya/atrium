@@ -129,6 +129,14 @@ const CONNECTION_TONE: Record<ConnectionState, StatusTone> = {
   closed: "neutral",
 };
 
+function activeRunStatusKey(
+  status: string,
+): "shell.runStatus.starting" | "shell.runStatus.running" | "shell.runStatus.waiting_for_approval" {
+  if (status === "starting") return "shell.runStatus.starting";
+  if (status === "waiting_for_approval") return "shell.runStatus.waiting_for_approval";
+  return "shell.runStatus.running";
+}
+
 function connectionKey(state: ConnectionState): string {
   switch (state) {
     case "live":
@@ -411,6 +419,19 @@ export function RuntimeShell({
   });
   const attentionCount =
     selectedProjectId && !attentionQuery.isError ? (attentionQuery.data?.count ?? 0) : 0;
+  const activeRunsQuery = useQuery({
+    queryKey: queryKeys.projectRuns(selectedProjectId ?? ""),
+    queryFn: async () => {
+      if (!selectedProjectId) return { items: [], has_more: false };
+      return hubApi.listProjectRuns(selectedProjectId, {
+        status: ["starting", "running", "waiting_for_approval"],
+        limit: 50,
+      });
+    },
+    enabled: Boolean(profileId && selectedProjectId),
+  });
+  const activeRuns = activeRunsQuery.data?.items ?? [];
+  const leadActiveRun = activeRuns[0];
 
   React.useEffect(() => {
     if (!selectedProjectId) {
@@ -1033,7 +1054,44 @@ export function RuntimeShell({
               </>
             }
             center={
-              <StatusBarItem tone="info">{t("shell.status.noActiveRun")}</StatusBarItem>
+              leadActiveRun ? (
+                <>
+                  <StatusBarItem
+                    tone="info"
+                    dot
+                    data-slot="status-active-runs"
+                    data-active-run-count={activeRuns.length}
+                    title={t(
+                      activeRuns.length === 1
+                        ? "shell.status.activeRunOne"
+                        : "shell.status.activeRunOther",
+                      { count: formatNumber(activeRuns.length) },
+                    )}
+                  >
+                    {t(
+                      activeRuns.length === 1
+                        ? "shell.status.activeRunOne"
+                        : "shell.status.activeRunOther",
+                      { count: formatNumber(activeRuns.length) },
+                    )}
+                  </StatusBarItem>
+                  <StatusBarItem
+                    tone="info"
+                    data-slot="status-active-run"
+                    data-run-id={leadActiveRun.id}
+                    data-task-id={leadActiveRun.task_id}
+                    data-run-status={leadActiveRun.status}
+                    title={leadActiveRun.task_id}
+                  >
+                    {t("shell.status.activeRunDetail", {
+                      task: leadActiveRun.task_id.slice(0, 8),
+                      status: t(activeRunStatusKey(leadActiveRun.status)),
+                    })}
+                  </StatusBarItem>
+                </>
+              ) : (
+                <StatusBarItem tone="info">{t("shell.status.noActiveRun")}</StatusBarItem>
+              )
             }
             right={
               <>

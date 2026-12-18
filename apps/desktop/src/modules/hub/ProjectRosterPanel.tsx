@@ -64,6 +64,52 @@ function isBusyRun(run: RunView): boolean {
   );
 }
 
+const CANONICAL_ROLE_ORDER = [
+  "orchestrator",
+  "designer",
+  "programmer",
+  "reviewer",
+  "qa",
+] as const;
+
+function roleOrderRank(roleKey: string): number {
+  const index = CANONICAL_ROLE_ORDER.indexOf(
+    roleKey as (typeof CANONICAL_ROLE_ORDER)[number],
+  );
+  if (index >= 0) return index;
+  if (roleKey === "__unassigned__") return 999;
+  return CANONICAL_ROLE_ORDER.length;
+}
+
+interface RosterRunBadge {
+  id: string;
+  status: RunView["status"];
+  task_id?: string;
+}
+
+function normalizeActiveRunStatus(raw: string | undefined): RunView["status"] {
+  if (raw === "starting" || raw === "running" || raw === "waiting_for_approval") {
+    return raw;
+  }
+  return "running";
+}
+
+interface RosterRoleGroup {
+  key: string;
+  label: string;
+  agents: AgentRosterView[];
+  activeRunCount: number;
+  legacyRunCount: number;
+}
+
+interface RosterTeamGroup {
+  id: string;
+  name: string;
+  team: TeamView | null;
+  agents: AgentRosterView[];
+  roles: RosterRoleGroup[];
+}
+
 export function ProjectRosterPanel({
   api,
   project,
@@ -159,29 +205,82 @@ export function ProjectRosterPanel({
     [rolesById],
   );
 
-  // Active runs carry a task; the task's role key links a run to the agents handling that role.
-  const busyRunsByRole = React.useMemo(() => {
-    const map = new Map<string, RunView[]>();
+  const roleLabelFor = React.useCallback(
+    (roleKey: string) => {
+      if (roleKey === "__unassigned__") return t("hub.roster.unknownRole");
+      return rolesByKey.get(roleKey)?.name ?? roleKey;
+    },
+    [rolesByKey, t],
+  );
+
+  // Runs are busy only for the agent persisted on `run.agent_id` (or roster active_run_id
+  // fallback when the run list failed). Legacy unassigned runs stay role-level fallbacks.
+  const activeRunByAgentId = React.useMemo(() => {
+    const map = new Map<string, RunView>();
+    for (const run of data.activeRuns) {
+      if (run.agent_id) map.set(run.agent_id, run);
+    }
+    return map;
+  }, [data.activeRuns]);
+
+  const roleRunStats = React.useMemo(() => {
+    const activeByRole = new Map<string, number>();
+    const legacyByRole = new Map<string, number>();
     for (const run of data.activeRuns) {
       const roleKey = data.runRoleKeys[run.id];
       if (!roleKey) continue;
-      const runs = map.get(roleKey) ?? [];
-      runs.push(run);
-      map.set(roleKey, runs);
+      activeByRole.set(roleKey, (activeByRole.get(roleKey) ?? 0) + 1);
+      if (!run.agent_id && !run.temporary_agent_id) {
+        legacyByRole.set(roleKey, (legacyByRole.get(roleKey) ?? 0) + 1);
+      }
     }
-    return map;
+    return { activeByRole, legacyByRole };
   }, [data.activeRuns, data.runRoleKeys]);
 
   const grouped = React.useMemo(() => {
+    const buildTeam = (
+      id: string,
+      name: string,
+      team: TeamView | null,
+      agents: AgentRosterView[],
+    ): RosterTeamGroup => {
+      const byRole = new Map<string, AgentRosterView[]>();
+      for (const agent of agents) {
+        const roleKey = roleKeyForAgent(agent) ?? "__unassigned__";
+        const list = byRole.get(roleKey) ?? [];
+        list.push(agent);
+        byRole.set(roleKey, list);
+      }
+      const roleKeys = Array.from(byRole.keys()).sort((left, right) => {
+        const rankDiff = roleOrderRank(left) - roleOrderRank(right);
+        return rankDiff !== 0 ? rankDiff : left.localeCompare(right);
+      });
+      return {
+        id,
+        name,
+        team,
+        agents,
+        roles: roleKeys.map((roleKey) => ({
+          key: roleKey,
+          label: roleLabelFor(roleKey),
+          agents: byRole.get(roleKey) ?? [],
+          activeRunCount: roleRunStats.activeByRole.get(roleKey) ?? 0,
+          legacyRunCount: roleRunStats.legacyByRole.get(roleKey) ?? 0,
+        })),
+      };
+    };
+
     const knownTeamIds = new Set(data.teams.map((team) => team.id));
-    const teamGroups = data.teams.map((team) => ({
-      id: team.id,
-      name: team.name,
-      team,
-      agents: data.agents.filter((agent) =>
-        agent.team_id ? agent.team_id === team.id : agent.team_name === team.name,
+    const teamGroups = data.teams.map((team) =>
+      buildTeam(
+        team.id,
+        team.name,
+        team,
+        data.agents.filter((agent) =>
+          agent.team_id ? agent.team_id === team.id : agent.team_name === team.name,
+        ),
       ),
-    }));
+    );
     const unassigned = data.agents.filter(
       (agent) =>
         (agent.team_id && !knownTeamIds.has(agent.team_id)) ||
@@ -189,35 +288,54 @@ export function ProjectRosterPanel({
           !data.teams.some((team) => team.name === agent.team_name)),
     );
     if (unassigned.length > 0) {
-      teamGroups.push({
-        id: "__unassigned__",
-        name: t("hub.roster.unassigned"),
-        team: null as unknown as TeamView,
-        agents: unassigned,
-      });
+      teamGroups.push(
+        buildTeam("__unassigned__", t("hub.roster.unassigned"), null, unassigned),
+      );
     }
     return teamGroups;
-  }, [data.agents, data.teams, t]);
+  }, [data.agents, data.teams, roleKeyForAgent, roleLabelFor, roleRunStats, t]);
 
-  const toggleTeam = (teamId: string) => {
+  const toggleCollapsed = (key: string) => {
     setCollapsed((previous) => {
       const next = new Set(previous);
-      if (next.has(teamId)) next.delete(teamId);
-      else next.add(teamId);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   };
 
   const agentState = (
     agent: AgentRosterView,
-  ): { key: "active" | "disabled" | "busy"; label: string; run?: RunView; runCount?: number } => {
+  ): {
+    key: "active" | "disabled" | "busy";
+    label: string;
+    run?: RosterRunBadge;
+  } => {
     if (agent.status === "disabled") {
       return { key: "disabled", label: t("agents.statusDisabled") };
     }
-    const roleKey = roleKeyForAgent(agent);
-    const runs = roleKey ? busyRunsByRole.get(roleKey) ?? [] : [];
-    if (runs.length > 0) {
-      return { key: "busy", label: t("hub.roster.busy"), run: runs[0], runCount: runs.length };
+    const assignedRun = activeRunByAgentId.get(agent.id);
+    if (assignedRun) {
+      return {
+        key: "busy",
+        label: t("hub.roster.busy"),
+        run: {
+          id: assignedRun.id,
+          status: assignedRun.status,
+          task_id: assignedRun.task_id,
+        },
+      };
+    }
+    if (agent.active_run_id && data.activeRuns.length === 0) {
+      return {
+        key: "busy",
+        label: t("hub.roster.busy"),
+        run: {
+          id: agent.active_run_id,
+          status: normalizeActiveRunStatus(agent.active_run_status),
+          task_id: agent.active_task_id,
+        },
+      };
     }
     return { key: "active", label: t("agents.statusActive") };
   };
@@ -225,12 +343,7 @@ export function ProjectRosterPanel({
   const renderAgent = (agent: AgentRosterView) => {
     const state = agentState(agent);
     const roleKey = roleKeyForAgent(agent);
-    const role = agent.role_key
-      ? rolesByKey.get(agent.role_key)
-      : agent.role_id
-        ? rolesById.get(agent.role_id)
-        : undefined;
-    const roleLabel = role?.name ?? roleKey ?? t("hub.roster.unknownRole");
+    const roleLabel = roleLabelFor(roleKey ?? "__unassigned__");
     return (
       <li
         key={agent.id}
@@ -262,15 +375,15 @@ export function ProjectRosterPanel({
             {roleLabel}
           </span>
           {state.run ? (
-            <span className="truncate text-info" data-agent-current-run={state.run.id}>
+            <span
+              className="truncate text-info"
+              data-agent-current-run={state.run.id}
+              data-agent-current-task={state.run.task_id}
+              title={state.run.task_id}
+            >
               {t("hub.roster.currentRun", {
                 status: t(`status.${state.run.status}`),
               })}
-              {state.runCount && state.runCount > 1
-                ? ` · ${t("hub.roster.activeRuns", {
-                    count: i18n.formatNumber(state.runCount),
-                  })}`
-                : ""}
             </span>
           ) : null}
         </div>
@@ -425,7 +538,7 @@ export function ProjectRosterPanel({
                       aria-label={group.name}
                       aria-expanded={!isCollapsed}
                       aria-controls={panelId}
-                      onClick={() => toggleTeam(group.id)}
+                      onClick={() => toggleCollapsed(group.id)}
                       className="flex w-full items-center gap-1.5 rounded-t-md px-2 py-1.5 text-left text-xs text-primary transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring motion-reduce:transition-none"
                     >
                       {isCollapsed ? (
@@ -453,17 +566,77 @@ export function ProjectRosterPanel({
                       </p>
                     ) : null}
                     {!isCollapsed ? (
-                      <div id={panelId} className="px-2 pb-2">
-                        {group.agents.length === 0 ? (
+                      <div id={panelId} className="space-y-1.5 px-2 pb-2">
+                        {group.roles.length === 0 ? (
                           <p className="text-[11px] text-muted">{t("hub.roster.emptyTeam")}</p>
                         ) : (
-                          <ul
-                            role="list"
-                            aria-label={group.name}
-                            className="grid gap-1"
-                          >
-                            {group.agents.map(renderAgent)}
-                          </ul>
+                          group.roles.map((role) => {
+                            const roleCollapseKey = `${group.id}:role:${role.key}`;
+                            const roleCollapsed = collapsed.has(roleCollapseKey);
+                            const rolePanelId = `hub-roster-role-${group.id}-${role.key}`;
+                            return (
+                              <section
+                                key={role.key}
+                                data-roster-role-group={role.key}
+                                data-roster-role-label={role.label}
+                                aria-label={role.label}
+                                className="rounded-sm border border-subtle/70 bg-panel/50"
+                              >
+                                <button
+                                  type="button"
+                                  aria-label={role.label}
+                                  aria-expanded={!roleCollapsed}
+                                  aria-controls={rolePanelId}
+                                  onClick={() => toggleCollapsed(roleCollapseKey)}
+                                  className="flex w-full items-center gap-1 rounded-t-sm px-1.5 py-1 text-left text-[10px] text-muted transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring motion-reduce:transition-none"
+                                >
+                                  {roleCollapsed ? (
+                                    <ChevronRight className="size-3 shrink-0" aria-hidden="true" />
+                                  ) : (
+                                    <ChevronDown className="size-3 shrink-0" aria-hidden="true" />
+                                  )}
+                                  <span className="min-w-0 flex-1 truncate font-semibold uppercase tracking-wide">
+                                    {role.label}
+                                  </span>
+                                  {role.activeRunCount > 0 ? (
+                                    <Badge
+                                      variant="info"
+                                      data-roster-role-runs={role.activeRunCount}
+                                      aria-label={t("hub.roster.roleRuns", {
+                                        count: i18n.formatNumber(role.activeRunCount),
+                                      })}
+                                    >
+                                      {i18n.formatNumber(role.activeRunCount)}
+                                    </Badge>
+                                  ) : null}
+                                  <span className="shrink-0 font-mono text-[10px] text-muted">
+                                    {role.agents.length}
+                                  </span>
+                                </button>
+                                {!roleCollapsed ? (
+                                  <div id={rolePanelId} className="space-y-1 px-1.5 pb-1.5">
+                                    {role.legacyRunCount > 0 ? (
+                                      <p
+                                        data-roster-legacy-fallback={role.legacyRunCount}
+                                        className="rounded-sm border border-warning-border bg-warning-bg px-1.5 py-1 text-[10px] text-warning"
+                                      >
+                                        {t("hub.roster.legacyFallback", {
+                                          count: i18n.formatNumber(role.legacyRunCount),
+                                        })}
+                                      </p>
+                                    ) : null}
+                                    <ul
+                                      role="list"
+                                      aria-label={`${role.label} ${t("hub.roster.agentsAria")}`}
+                                      className="grid gap-1"
+                                    >
+                                      {role.agents.map(renderAgent)}
+                                    </ul>
+                                  </div>
+                                ) : null}
+                              </section>
+                            );
+                          })
                         )}
                       </div>
                     ) : null}

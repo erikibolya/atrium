@@ -73,9 +73,18 @@ struct ReadyTaskRow {
     task_id: Uuid,
     project_id: Uuid,
     team_id: Option<Uuid>,
+    role_key: Option<String>,
     priority: i32,
     created_at: OffsetDateTime,
     kind: TaskKind,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProjectAgentCapacity {
+    total_capacity: u32,
+    total_in_flight: u32,
+    role_capacities: BTreeMap<(Option<Uuid>, String), u32>,
+    role_in_flight: BTreeMap<(Option<Uuid>, String), u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -189,6 +198,9 @@ impl SupervisorService {
             projects.iter().map(|project| project.project_id).collect();
         let (ready_tasks, in_flight_by_project, in_flight_by_team, existing_commands) =
             load_ready_snapshot_locked_in_tx(&mut tx, &active_project_ids).await?;
+        let agent_capacity_by_project =
+            load_project_agent_capacity_in_tx(&mut tx, &active_project_ids, now, &ready_tasks)
+                .await?;
         for project in &mut projects {
             project.team_in_flight = in_flight_by_team
                 .iter()
@@ -222,13 +234,25 @@ impl SupervisorService {
         let mut plan = loop {
             let planner_projects: Vec<PlannerProject> = projects
                 .iter()
-                .map(|project| PlannerProject {
-                    project_id: project.project_id,
-                    loop_state: project.loop_state,
-                    base_capacity: project.base_capacity,
-                    boosts: project.boosts.clone(),
-                    team_boosts: project.team_boosts.clone(),
-                    team_in_flight: project.team_in_flight.clone(),
+                .map(|project| {
+                    let agent_capacity = agent_capacity_by_project.get(&project.project_id);
+                    PlannerProject {
+                        project_id: project.project_id,
+                        loop_state: project.loop_state,
+                        base_capacity: project.base_capacity,
+                        boosts: project.boosts.clone(),
+                        team_boosts: project.team_boosts.clone(),
+                        team_in_flight: project.team_in_flight.clone(),
+                        agent_total_capacity: agent_capacity
+                            .map_or(0, |capacity| capacity.total_capacity),
+                        agent_total_in_flight: agent_capacity
+                            .map_or(0, |capacity| capacity.total_in_flight),
+                        role_capacities: agent_capacity.map_or_else(BTreeMap::new, |capacity| {
+                            capacity.role_capacities.clone()
+                        }),
+                        role_in_flight: agent_capacity
+                            .map_or_else(BTreeMap::new, |capacity| capacity.role_in_flight.clone()),
+                    }
                 })
                 .collect();
             let planner_tasks: Vec<PlannerTask> = ready_tasks
@@ -239,6 +263,7 @@ impl SupervisorService {
                         task_id: task.task_id,
                         project_id: task.project_id,
                         team_id: task.team_id,
+                        role_key: task.role_key.clone(),
                         priority: task.priority,
                         created_at: task.created_at,
                         kind: task.kind,
@@ -1777,7 +1802,7 @@ async fn load_ready_snapshot_locked_in_tx(
             Vec::new()
         } else {
             sqlx::query(
-                "SELECT id, project_id, team_id, kind, priority, created_at FROM tasks \
+                "SELECT id, project_id, team_id, role_key, kind, priority, created_at FROM tasks \
                  WHERE status = 'ready' AND deleted_at IS NULL AND project_id = ANY($1) \
                    AND NOT EXISTS ( \
                        SELECT 1 FROM task_dependencies td \
@@ -1797,6 +1822,7 @@ async fn load_ready_snapshot_locked_in_tx(
             let task_id: Uuid = row.try_get("id")?;
             let project_id: Uuid = row.try_get("project_id")?;
             let team_id: Option<Uuid> = row.try_get("team_id")?;
+            let role_key: Option<String> = row.try_get("role_key")?;
             let kind_raw: String = row.try_get("kind")?;
             let kind = parse_task_kind(&kind_raw).ok_or(SupervisorError::CorruptRow)?;
             let priority: i32 = row.try_get("priority")?;
@@ -1806,6 +1832,7 @@ async fn load_ready_snapshot_locked_in_tx(
                 task_id,
                 project_id,
                 team_id,
+                role_key,
                 priority,
                 created_at,
                 kind,
@@ -1947,6 +1974,155 @@ async fn load_ready_snapshot_locked_in_tx(
     Err(SupervisorError::Internal(
         "could not lock a consistent ready snapshot",
     ))
+}
+
+/// Loads active permanent + temporary externalist agent capacity, role-scoped capacity and
+/// active/queued work units for planner agent-capacity gating (mirrors queue claim assignment).
+#[allow(clippy::too_many_lines)]
+async fn load_project_agent_capacity_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    active_project_ids: &[Uuid],
+    now: OffsetDateTime,
+    ready_tasks: &[ReadyTaskRow],
+) -> Result<BTreeMap<Uuid, ProjectAgentCapacity>, SupervisorError> {
+    let mut capacities: BTreeMap<Uuid, ProjectAgentCapacity> = active_project_ids
+        .iter()
+        .map(|project_id| (*project_id, ProjectAgentCapacity::default()))
+        .collect();
+    if active_project_ids.is_empty() {
+        return Ok(capacities);
+    }
+
+    let mut agents: BTreeMap<Uuid, Vec<(Option<Uuid>, String)>> = BTreeMap::new();
+    let permanent_rows = sqlx::query(
+        "SELECT a.project_id, a.team_id, COALESCE(a.role_key, r.key) AS role_key \
+         FROM agent_instances a LEFT JOIN roles r ON r.id = a.role_id \
+         WHERE a.project_id = ANY($1) AND a.status = 'active' \
+           AND COALESCE(a.role_key, r.key) IS NOT NULL",
+    )
+    .bind(active_project_ids)
+    .fetch_all(tx.as_mut())
+    .await?;
+    for row in &permanent_rows {
+        let project_id: Uuid = row.try_get("project_id")?;
+        let team_id: Option<Uuid> = row.try_get("team_id")?;
+        let role_key: String = row.try_get("role_key")?;
+        let role_key = role_key.trim().to_owned();
+        if !role_key.is_empty() {
+            agents
+                .entry(project_id)
+                .or_default()
+                .push((team_id, role_key));
+        }
+    }
+    let temporary_rows = sqlx::query(
+        "SELECT ta.project_id, b.team_id, ta.role_key \
+         FROM temporary_agent_boost_agents ta \
+         JOIN temporary_agent_boosts b ON b.id = ta.boost_id \
+         WHERE ta.project_id = ANY($1) AND ta.status = 'active' AND b.status = 'active' \
+           AND (b.mode = 'taskset' OR (b.expires_at IS NOT NULL AND b.expires_at > $2))",
+    )
+    .bind(active_project_ids)
+    .bind(now)
+    .fetch_all(tx.as_mut())
+    .await?;
+    for row in &temporary_rows {
+        let project_id: Uuid = row.try_get("project_id")?;
+        let team_id: Option<Uuid> = row.try_get("team_id")?;
+        let role_key: String = row.try_get("role_key")?;
+        let role_key = role_key.trim().to_owned();
+        if !role_key.is_empty() {
+            agents
+                .entry(project_id)
+                .or_default()
+                .push((team_id, role_key));
+        }
+    }
+    for (project_id, project_agents) in &agents {
+        if let Some(capacity) = capacities.get_mut(project_id) {
+            capacity.total_capacity = u32::try_from(project_agents.len()).unwrap_or(u32::MAX);
+        }
+    }
+
+    let work_rows = sqlx::query(
+        "WITH work AS ( \
+             SELECT r.task_id FROM runs r \
+             WHERE r.status IN ('starting', 'running', 'waiting_for_approval') \
+             UNION \
+             SELECT wc.task_id FROM worker_commands wc \
+             WHERE wc.kind = 'run_task' AND wc.status IN ('queued', 'claimed', 'running') \
+         ) \
+         SELECT t.project_id, t.team_id, t.role_key, COUNT(*)::bigint AS active \
+         FROM work JOIN tasks t ON t.id = work.task_id AND t.deleted_at IS NULL \
+         WHERE t.project_id = ANY($1) \
+         GROUP BY 1, 2, 3",
+    )
+    .bind(active_project_ids)
+    .fetch_all(tx.as_mut())
+    .await?;
+    let mut work: Vec<(Uuid, Option<Uuid>, String, u32)> = Vec::new();
+    for row in &work_rows {
+        let project_id: Uuid = row.try_get("project_id")?;
+        let team_id: Option<Uuid> = row.try_get("team_id")?;
+        let role_key: Option<String> = row.try_get("role_key")?;
+        let active_raw: i64 = row.try_get("active")?;
+        let active = u32::try_from(active_raw.max(0)).unwrap_or(u32::MAX);
+        if let Some(capacity) = capacities.get_mut(&project_id) {
+            capacity.total_in_flight = capacity.total_in_flight.saturating_add(active);
+        }
+        if let Some(role_key) = role_key
+            .map(|role| role.trim().to_owned())
+            .filter(|role| !role.is_empty())
+        {
+            work.push((project_id, team_id, role_key, active));
+        }
+    }
+
+    let mut scopes: BTreeSet<(Uuid, Option<Uuid>, String)> = BTreeSet::new();
+    for task in ready_tasks {
+        if let Some(role_key) = task
+            .role_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+        {
+            scopes.insert((task.project_id, task.team_id, role_key.to_owned()));
+        }
+    }
+    for (project_id, team_id, role_key, _) in &work {
+        scopes.insert((*project_id, *team_id, role_key.clone()));
+    }
+    for (project_id, team_id, role_key) in scopes {
+        let Some(capacity) = capacities.get_mut(&project_id) else {
+            continue;
+        };
+        let role_capacity = agents.get(&project_id).map_or(0_usize, |project_agents| {
+            project_agents
+                .iter()
+                .filter(|(agent_team, agent_role)| {
+                    agent_role == &role_key
+                        && (team_id.is_none() || agent_team.is_none() || *agent_team == team_id)
+                })
+                .count()
+        });
+        let role_in_flight = work
+            .iter()
+            .filter(|(work_project, work_team, work_role, _)| {
+                *work_project == project_id
+                    && work_role == &role_key
+                    && (team_id.is_none() || work_team.is_none() || *work_team == team_id)
+            })
+            .map(|(_, _, _, active)| *active)
+            .fold(0_u32, u32::saturating_add);
+        capacity.role_capacities.insert(
+            (team_id, role_key.clone()),
+            u32::try_from(role_capacity).unwrap_or(u32::MAX),
+        );
+        capacity
+            .role_in_flight
+            .insert((team_id, role_key), role_in_flight);
+    }
+    Ok(capacities)
 }
 
 fn budget_reason(prefix: &str, outcome: &GateOutcome) -> String {

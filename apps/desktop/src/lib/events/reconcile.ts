@@ -19,6 +19,7 @@ export const queryKeys = {
   taskComments: (taskId: string) => ["task-comments", taskId] as const,
   taskChildren: (taskId: string) => ["task-children", taskId] as const,
   taskRuns: (taskId: string) => ["task-runs", taskId] as const,
+  projectRuns: (projectId: string) => ["project-runs", projectId] as const,
   run: (runId: string) => ["run", runId] as const,
   runEvidence: (runId: string) => ["run-evidence", runId] as const,
   runEvents: (runId: string) => ["run-events", runId] as const,
@@ -117,7 +118,10 @@ export class RealtimeQueryBridge {
           this.invalidate(queryKeys.runEvidence(resource.id));
           this.invalidate(queryKeys.runEvents(resource.id));
         }
-        if (projectId) this.invalidate(queryKeys.board(projectId));
+        if (projectId) {
+          this.invalidate(queryKeys.board(projectId));
+          this.invalidate(queryKeys.projectRuns(projectId));
+        }
         break;
       }
       case "review.decision": {
@@ -131,6 +135,7 @@ export class RealtimeQueryBridge {
         if (resource?.kind === "run") this.invalidate(queryKeys.run(resource.id));
         if (projectId) {
           this.invalidate(queryKeys.board(projectId));
+          this.invalidate(queryKeys.projectRuns(projectId));
           this.invalidate(queryKeys.needsAttention(projectId));
         }
         break;
@@ -215,6 +220,7 @@ export class RealtimeQueryBridge {
       "task",
       "task-children",
       "task-runs",
+      "project-runs",
       "run",
       "run-evidence",
       "run-events",

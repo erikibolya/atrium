@@ -11,6 +11,7 @@ use atrium_server::queue::{
     AppendWorkerEventsRequest, ClaimContext, CommandKind, CreateTaskInput, QueueActor,
     QueueService, QueueTaskRequest, WorkerEventInput,
 };
+use atrium_server::supervisor::{PlanDecision, SupervisorService};
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -114,6 +115,31 @@ fn claim_ctx(worker: Uuid, project: Uuid, now: OffsetDateTime) -> ClaimContext {
         available_slots: 1,
         now,
     }
+}
+
+async fn insert_ready_task(
+    pool: &PgPool,
+    project: Uuid,
+    title: &str,
+    role_key: Option<&str>,
+    priority: i32,
+    now: OffsetDateTime,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tasks (id, project_id, title, status, priority, role_key, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'ready', $4, $5, $6, $6)",
+    )
+    .bind(id)
+    .bind(project)
+    .bind(title)
+    .bind(priority)
+    .bind(role_key)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("insert ready task");
+    id
 }
 
 async fn insert_legacy_active_run(
@@ -794,6 +820,247 @@ async fn legacy_unassigned_runs_consume_capacity_and_zero_agent_projects_fallbac
     let roleless_run = roleless.run.as_ref().expect("roleless run");
     assert_eq!(roleless_run.agent_id, None);
     assert_eq!(roleless_run.temporary_agent_id, None);
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn supervisor_plans_role_temp_and_total_agent_capacity_without_overcommit() {
+    let Some(db) = migrated_test_db_or_skip("p911_supervisor_agent_capacity").await else {
+        return;
+    };
+    let now = dt("2026-12-18T12:00:00.000Z");
+    let app = TestApp::new(&db, now);
+    let owner = seed_account(&app.pool, "p911s-owner@example.test", "owner").await;
+    let project = seed_project(
+        &app.pool,
+        "p911s-capacity",
+        "P911 Supervisor Capacity",
+        owner,
+    )
+    .await;
+    let session = login(&app, "p911s-owner@example.test").await;
+    clear_default_agents(&app.pool, project).await;
+    let _programmer = insert_agent(
+        &app.pool,
+        project,
+        "Planner Programmer",
+        "programmer",
+        now - time::Duration::seconds(20),
+    )
+    .await;
+    let _qa = insert_agent(
+        &app.pool,
+        project,
+        "Planner QA",
+        "qa",
+        now - time::Duration::seconds(19),
+    )
+    .await;
+    let supervisor_worker = insert_worker(&app.pool, "p911s-worker", now).await;
+    sqlx::query("UPDATE workers SET capacity_slots = 16 WHERE id = $1")
+        .bind(supervisor_worker)
+        .execute(&app.pool)
+        .await
+        .expect("raise supervisor pool capacity");
+
+    // One legacy unassigned programmer run consumes the only programmer lane.
+    let _legacy = insert_legacy_active_run(
+        &app.pool,
+        project,
+        "Legacy programmer run",
+        Some("programmer"),
+        now,
+    )
+    .await;
+    let programmer_one = insert_ready_task(
+        &app.pool,
+        project,
+        "Programmer ready one",
+        Some("programmer"),
+        5,
+        now,
+    )
+    .await;
+    let qa_ready = insert_ready_task(&app.pool, project, "QA ready", Some("qa"), 4, now).await;
+    let programmer_two = insert_ready_task(
+        &app.pool,
+        project,
+        "Programmer ready two",
+        Some("programmer"),
+        3,
+        now,
+    )
+    .await;
+
+    let supervisor = SupervisorService::new(app.pool.clone());
+    let first = supervisor
+        .tick(now + time::Duration::seconds(1))
+        .await
+        .expect("tick one");
+    let first_plan = first.plan.expect("first plan");
+    let entry = |task_id: Uuid| {
+        first_plan
+            .entries
+            .iter()
+            .find(|entry| entry.task_id == task_id)
+            .expect("plan entry")
+    };
+    assert_eq!(entry(qa_ready).decision, PlanDecision::Scheduled);
+    assert_eq!(entry(qa_ready).reason, "new_enqueue");
+    assert_eq!(entry(programmer_one).decision, PlanDecision::NoCapacity);
+    assert_eq!(entry(programmer_one).reason, "agent_capacity_exhausted");
+    assert_eq!(entry(programmer_two).decision, PlanDecision::NoCapacity);
+    assert_eq!(entry(programmer_two).reason, "agent_capacity_exhausted");
+    assert_eq!(first.enqueued_command_ids.len(), 1);
+    let queued_task_ids = |project: Uuid| {
+        let pool = app.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT task_id FROM worker_commands \
+                 WHERE project_id = $1 AND kind = 'run_task' AND status = 'queued' \
+                 ORDER BY task_id",
+            )
+            .bind(project)
+            .fetch_all(&pool)
+            .await
+            .expect("queued task ids")
+        }
+    };
+    assert_eq!(queued_task_ids(project).await, vec![qa_ready]);
+
+    // A temporary programmer boost adds one role lane; the next tick schedules exactly one more
+    // programmer task (legacy run + existing QA command already consume total capacity).
+    let boost = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/temporary-agent-boosts"),
+        session.mutation_headers(),
+        Some(&json!({
+            "mode": "duration",
+            "duration_minutes": 30,
+            "roles": [{ "role_key": "programmer", "agents": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(boost.status, StatusCode::OK, "{}", boost.text);
+    let second = supervisor
+        .tick(now + time::Duration::seconds(3))
+        .await
+        .expect("tick two");
+    let second_plan = second.plan.expect("second plan");
+    let second_entry = |task_id: Uuid| {
+        second_plan
+            .entries
+            .iter()
+            .find(|entry| entry.task_id == task_id)
+            .expect("plan entry")
+    };
+    assert_eq!(second.enqueued_command_ids.len(), 1);
+    assert_eq!(
+        second_entry(programmer_one).decision,
+        PlanDecision::Scheduled
+    );
+    assert_eq!(second_entry(programmer_one).reason, "new_enqueue");
+    assert_eq!(second_entry(qa_ready).decision, PlanDecision::Scheduled);
+    assert_eq!(second_entry(qa_ready).reason, "existing_command");
+    assert_eq!(
+        second_entry(programmer_two).decision,
+        PlanDecision::NoCapacity
+    );
+    assert_eq!(
+        second_entry(programmer_two).reason,
+        "agent_capacity_exhausted"
+    );
+    let mut expected_queued = vec![qa_ready, programmer_one];
+    expected_queued.sort();
+    assert_eq!(queued_task_ids(project).await, expected_queued);
+
+    // Stopping the boost removes the temporary lane; no further programmer work is planned.
+    let stopped = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/temporary-agent-boosts/stop-all"),
+        session.mutation_headers(),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.text);
+    let third = supervisor
+        .tick(now + time::Duration::seconds(5))
+        .await
+        .expect("tick three");
+    assert!(third.enqueued_command_ids.is_empty());
+    assert_eq!(queued_task_ids(project).await, expected_queued);
+
+    // Project-wide total agent capacity also gates role tasks when legacy/queued work consumes
+    // every active agent, while roleless tasks keep the legacy ungated path.
+    sqlx::query("UPDATE projects SET status = 'archived', archived_at = $2 WHERE id = $1")
+        .bind(project)
+        .bind(now)
+        .execute(&app.pool)
+        .await
+        .expect("archive first project");
+    let total_project =
+        seed_project(&app.pool, "p911s-total", "P911 Supervisor Total", owner).await;
+    clear_default_agents(&app.pool, total_project).await;
+    let _programmer_two = insert_agent(
+        &app.pool,
+        total_project,
+        "Total Planner Programmer",
+        "programmer",
+        now - time::Duration::seconds(18),
+    )
+    .await;
+    let _qa_two = insert_agent(
+        &app.pool,
+        total_project,
+        "Total Planner QA",
+        "qa",
+        now - time::Duration::seconds(17),
+    )
+    .await;
+    let _legacy_roleless_one =
+        insert_legacy_active_run(&app.pool, total_project, "Legacy roleless one", None, now).await;
+    let _legacy_roleless_two =
+        insert_legacy_active_run(&app.pool, total_project, "Legacy roleless two", None, now).await;
+    let gated_programmer = insert_ready_task(
+        &app.pool,
+        total_project,
+        "Gated programmer",
+        Some("programmer"),
+        9,
+        now,
+    )
+    .await;
+    let ungated_roleless =
+        insert_ready_task(&app.pool, total_project, "Ungated roleless", None, 1, now).await;
+    let fourth = supervisor
+        .tick(now + time::Duration::seconds(7))
+        .await
+        .expect("tick four");
+    let fourth_plan = fourth.plan.expect("fourth plan");
+    let fourth_entry = |task_id: Uuid| {
+        fourth_plan
+            .entries
+            .iter()
+            .find(|entry| entry.task_id == task_id)
+            .expect("plan entry")
+    };
+    assert_eq!(
+        fourth_entry(gated_programmer).decision,
+        PlanDecision::NoCapacity
+    );
+    assert_eq!(
+        fourth_entry(gated_programmer).reason,
+        "agent_capacity_exhausted"
+    );
+    assert_eq!(
+        fourth_entry(ungated_roleless).decision,
+        PlanDecision::Scheduled
+    );
+    assert_eq!(fourth.enqueued_command_ids.len(), 1);
+    assert_eq!(queued_task_ids(total_project).await, vec![ungated_roleless]);
 
     db.cleanup().await.expect("cleanup");
 }

@@ -54,6 +54,14 @@ pub struct PlannerProject {
     pub team_boosts: BTreeMap<Uuid, Vec<BoostSnapshot>>,
     /// Active lanes per team at snapshot time.
     pub team_in_flight: BTreeMap<Uuid, u32>,
+    /// Active permanent + temporary agent capacity in the project (0 = legacy ungated fallback).
+    pub agent_total_capacity: u32,
+    /// Active/queued work units consuming project-wide agent capacity at snapshot time.
+    pub agent_total_in_flight: u32,
+    /// Active agent capacity per `(team, role_key)` scope.
+    pub role_capacities: BTreeMap<(Option<Uuid>, String), u32>,
+    /// Active/queued work units per `(team, role_key)` scope.
+    pub role_in_flight: BTreeMap<(Option<Uuid>, String), u32>,
 }
 
 /// One Ready task snapshot for the pure planner.
@@ -65,6 +73,8 @@ pub struct PlannerTask {
     pub project_id: Uuid,
     /// Owning team scope when known (team-level caps/fair-share).
     pub team_id: Option<Uuid>,
+    /// Task role key used for role/agent capacity gating (legacy roleless tasks stay ungated).
+    pub role_key: Option<String>,
     /// Task priority (higher first within a project).
     pub priority: i32,
     /// Creation timestamp (older first within a project on priority ties).
@@ -176,6 +186,63 @@ fn task_sort_key(task: &PlannerTask) -> (std::cmp::Reverse<i32>, OffsetDateTime,
         task.created_at,
         task.task_id,
     )
+}
+
+type AgentRoleScope = (Uuid, Option<Uuid>, String);
+
+fn task_role_scope(project_id: Uuid, task: &PlannerTask) -> Option<AgentRoleScope> {
+    let role_key = task
+        .role_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|role| !role.is_empty())?;
+    Some((project_id, task.team_id, role_key.to_owned()))
+}
+
+fn task_agent_eligible(
+    project_id: Uuid,
+    task: &PlannerTask,
+    agent_total_capacity_by_project: &BTreeMap<Uuid, u32>,
+    role_remaining: &BTreeMap<AgentRoleScope, u32>,
+    total_remaining: &BTreeMap<Uuid, Option<u32>>,
+) -> bool {
+    let Some(scope) = task_role_scope(project_id, task) else {
+        return true;
+    };
+    if agent_total_capacity_by_project
+        .get(&project_id)
+        .copied()
+        .unwrap_or(0)
+        == 0
+    {
+        return true;
+    }
+    if total_remaining.get(&project_id).copied().flatten() == Some(0) {
+        return false;
+    }
+    role_remaining.get(&scope).copied().unwrap_or(0) > 0
+}
+
+fn task_agent_capacity_exhausted(
+    project_id: Uuid,
+    task: &PlannerTask,
+    agent_total_capacity_by_project: &BTreeMap<Uuid, u32>,
+    role_remaining: &BTreeMap<AgentRoleScope, u32>,
+    total_remaining: &BTreeMap<Uuid, Option<u32>>,
+) -> bool {
+    let Some(scope) = task_role_scope(project_id, task) else {
+        return false;
+    };
+    if agent_total_capacity_by_project
+        .get(&project_id)
+        .copied()
+        .unwrap_or(0)
+        == 0
+    {
+        return false;
+    }
+    total_remaining.get(&project_id).copied().flatten() == Some(0)
+        || role_remaining.get(&scope).copied().unwrap_or(0) == 0
 }
 
 /// Computes the deterministic fair-share plan for one tick.
@@ -369,6 +436,37 @@ pub fn compute_plan(input: &PlannerInput) -> PlannerOutput {
         }
     }
 
+    // Per-role and project-wide agent capacity headroom. Projects with zero active agents and
+    // roleless tasks keep the legacy ungated behavior (mirrors queue claim gating).
+    let agent_total_capacity_by_project: BTreeMap<Uuid, u32> = input
+        .projects
+        .iter()
+        .map(|project| (project.project_id, project.agent_total_capacity))
+        .collect();
+    let mut role_remaining: BTreeMap<AgentRoleScope, u32> = BTreeMap::new();
+    let mut total_remaining: BTreeMap<Uuid, Option<u32>> = BTreeMap::new();
+    for project in &input.projects {
+        if project.agent_total_capacity == 0 {
+            total_remaining.insert(project.project_id, None);
+        } else {
+            total_remaining.insert(
+                project.project_id,
+                Some(
+                    project
+                        .agent_total_capacity
+                        .saturating_sub(project.agent_total_in_flight),
+                ),
+            );
+        }
+        for (scope, capacity) in &project.role_capacities {
+            let used = project.role_in_flight.get(scope).copied().unwrap_or(0);
+            role_remaining.insert(
+                (project.project_id, scope.0, scope.1.clone()),
+                capacity.saturating_sub(used),
+            );
+        }
+    }
+
     // Allocate new slots one at a time via core::choose_next and advance rotation with
     // core::next_rotation. Projects whose candidate queue empties leave the eligible subset.
     let mut selected_set: BTreeSet<Uuid> = BTreeSet::new();
@@ -397,21 +495,31 @@ pub fn compute_plan(input: &PlannerInput) -> PlannerOutput {
         let Some(queue) = candidate_queues.get_mut(&chosen_uuid) else {
             break;
         };
-        let task_index = queue.iter().position(|task| match task.team_id {
-            Some(team_id) => {
-                let limit = team_limits.get(&(chosen_uuid, team_id)).copied();
-                match limit {
-                    Some(limit) => {
-                        let active = team_active
-                            .get(&(chosen_uuid, team_id))
-                            .copied()
-                            .unwrap_or(0);
-                        active < limit
+        let task_index = queue.iter().position(|task| {
+            let team_allows = match task.team_id {
+                Some(team_id) => {
+                    let limit = team_limits.get(&(chosen_uuid, team_id)).copied();
+                    match limit {
+                        Some(limit) => {
+                            let active = team_active
+                                .get(&(chosen_uuid, team_id))
+                                .copied()
+                                .unwrap_or(0);
+                            active < limit
+                        }
+                        None => true,
                     }
-                    None => true,
                 }
-            }
-            None => true,
+                None => true,
+            };
+            team_allows
+                && task_agent_eligible(
+                    chosen_uuid,
+                    task,
+                    &agent_total_capacity_by_project,
+                    &role_remaining,
+                    &total_remaining,
+                )
         });
         let Some(task_index) = task_index else {
             current_ordered.retain(|project_id| *project_id != chosen);
@@ -427,6 +535,20 @@ pub fn compute_plan(input: &PlannerInput) -> PlannerOutput {
         {
             let active = team_active.entry((chosen_uuid, team_id)).or_insert(0);
             *active = active.saturating_add(1);
+        }
+        if let Some(scope) = task_role_scope(chosen_uuid, task)
+            && agent_total_capacity_by_project
+                .get(&chosen_uuid)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        {
+            if let Some(remaining) = role_remaining.get_mut(&scope) {
+                *remaining = remaining.saturating_sub(1);
+            }
+            if let Some(Some(remaining)) = total_remaining.get_mut(&chosen_uuid) {
+                *remaining = remaining.saturating_sub(1);
+            }
         }
         *in_flight_core.entry(chosen).or_insert(0) = in_flight_core
             .get(&chosen)
@@ -498,6 +620,18 @@ pub fn compute_plan(input: &PlannerInput) -> PlannerOutput {
                                     )
                                 } else if selected_set.contains(&task.task_id) {
                                     (PlanDecision::Scheduled, "new_enqueue".to_owned(), None)
+                                } else if task_agent_capacity_exhausted(
+                                    *project_id,
+                                    task,
+                                    &agent_total_capacity_by_project,
+                                    &role_remaining,
+                                    &total_remaining,
+                                ) {
+                                    (
+                                        PlanDecision::NoCapacity,
+                                        "agent_capacity_exhausted".to_owned(),
+                                        None,
+                                    )
                                 } else {
                                     (
                                         PlanDecision::NoCapacity,
@@ -635,6 +769,10 @@ mod tests {
             boosts,
             team_boosts: BTreeMap::new(),
             team_in_flight: BTreeMap::new(),
+            agent_total_capacity: 0,
+            agent_total_in_flight: 0,
+            role_capacities: BTreeMap::new(),
+            role_in_flight: BTreeMap::new(),
         }
     }
 
@@ -643,6 +781,7 @@ mod tests {
             task_id: id(seed),
             project_id: id(project),
             team_id: None,
+            role_key: None,
             priority,
             created_at: fixed(created),
             kind: TaskKind::Implementation,
