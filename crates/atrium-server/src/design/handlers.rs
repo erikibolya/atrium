@@ -11,12 +11,12 @@ use crate::api::http::{
 };
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
-use crate::design::get_live_preview_status;
 use crate::design::service::{
     create_comment, create_handoff, create_study, decision_actor_for, get_handoff, get_render_job,
     get_study, list_comments, list_decisions, list_render_jobs, list_rounds, list_studies,
     list_variants, record_decision, request_render, retry_render, update_brief,
 };
+use crate::design::{get_live_preview_status, stop_live_preview_sessions};
 use crate::error::ApiResult;
 use atrium_contracts::HEADER_IDEMPOTENT_REPLAY;
 use atrium_contracts::common::CursorPage;
@@ -56,7 +56,7 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route(
             "/api/v1/projects/{project_id}/design/studies/{study_id}/live-preview",
-            get(get_live_preview_handler),
+            get(get_live_preview_handler).delete(stop_live_preview_handler),
         )
         .route(
             "/api/v1/projects/{project_id}/design/studies/{study_id}/decisions",
@@ -351,6 +351,28 @@ async fn get_live_preview_handler(
     )
     .await?;
     let enabled = crate::preview::PreviewConfig::from_env().live_preview_available();
+    let status = get_live_preview_status(state.pool(), project_id, study_id, enabled).await?;
+    json_ok(&status, None)
+}
+
+async fn stop_live_preview_handler(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((project_id, study_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let study_id = parse_path_uuid(&study_id)?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::DesignWrite,
+        &["design:write"],
+    )
+    .await?;
+    let enabled = crate::preview::PreviewConfig::from_env().live_preview_available();
+    stop_live_preview_sessions(state.pool(), project_id, study_id, state.auth().now()).await?;
     let status = get_live_preview_status(state.pool(), project_id, study_id, enabled).await?;
     json_ok(&status, None)
 }

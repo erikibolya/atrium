@@ -159,6 +159,22 @@ async fn live_preview_status_endpoint_returns_bounded_session_metadata_and_auth_
         "{}",
         wrong_project.text
     );
+
+    // A human with design:write stops the active bounded session; a repeat is idempotent.
+    let stopped = send(&app, Method::DELETE, &uri, session.mutation_headers(), None).await;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.text);
+    assert_eq!(stopped.body["session"]["status"], "stopped");
+    assert!(stopped.body["session"].get("stopped_at").is_some());
+    let stop_again = send(&app, Method::DELETE, &uri, session.mutation_headers(), None).await;
+    assert_eq!(stop_again.status, StatusCode::OK, "{}", stop_again.text);
+    assert_eq!(stop_again.body["session"]["status"], "stopped");
+    let status_row: String =
+        sqlx::query_scalar("SELECT status FROM design_preview_sessions WHERE id = $1")
+            .bind(session_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("session row");
+    assert_eq!(status_row, "stopped");
 }
 
 #[tokio::test]

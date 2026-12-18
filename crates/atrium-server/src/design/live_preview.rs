@@ -170,6 +170,44 @@ pub async fn get_live_preview_status(
     Ok(LivePreviewStatusView { enabled, session })
 }
 
+/// Stops the active bounded live-preview session for one study in a project (idempotent).
+///
+/// # Errors
+///
+/// Returns API database errors or not-found for a missing/foreign-project study.
+pub async fn stop_live_preview_sessions(
+    pool: &PgPool,
+    project_id: Uuid,
+    study_id: Uuid,
+    now: OffsetDateTime,
+) -> ApiResult<()> {
+    let study_exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM design_studies WHERE id = $1 AND project_id = $2")
+            .bind(study_id)
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| database_error(&error))?;
+    if study_exists.is_none() {
+        return Err(ApiError::not_found());
+    }
+    sqlx::query(
+        "UPDATE design_preview_sessions s \
+         SET status = 'stopped', stopped_at = $3, updated_at = $3 \
+         WHERE s.study_id = $1 \
+           AND s.status IN ('starting', 'ready', 'stop_failed') \
+           AND EXISTS (SELECT 1 FROM design_studies ds \
+                       WHERE ds.id = s.study_id AND ds.project_id = $2)",
+    )
+    .bind(study_id)
+    .bind(project_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map_err(|error| database_error(&error))?;
+    Ok(())
+}
+
 /// Spawns the periodic live-preview reaper unless disabled by configuration.
 #[must_use]
 pub fn spawn_live_preview_reaper(state: AppState) -> Option<JoinHandle<()>> {
