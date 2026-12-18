@@ -215,6 +215,16 @@ define_id!(
     LivePreviewSessionId,
     "live preview session id"
 );
+define_id!(
+    /// Stable identifier of one temporary externalist boost.
+    TemporaryAgentBoostId,
+    "temporary agent boost id"
+);
+define_id!(
+    /// Stable identifier of one temporary externalist agent.
+    TemporaryAgentId,
+    "temporary agent id"
+);
 /// Stable identifier of a project team.
 ///
 /// Team rows predate the `UUIDv7` convention (project bootstrap uses `gen_random_uuid()`), so this

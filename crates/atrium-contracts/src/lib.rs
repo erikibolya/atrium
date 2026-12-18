@@ -56,6 +56,7 @@ pub mod runs;
 pub mod schema;
 pub mod scopes;
 pub mod tasks;
+pub mod temporary_boosts;
 pub mod time;
 pub mod tokens;
 pub mod updates;

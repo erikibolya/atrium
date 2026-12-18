@@ -25,6 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let supervisor_enabled = config.supervisor_enabled();
     let state = AppState::new(pool, config);
     let reaper_task = atrium_server::design::spawn_live_preview_reaper(state.clone());
+    let boost_reaper_task = atrium_server::temporary_boosts::spawn_reaper_loop(state.clone());
     let background_task = if supervisor_enabled {
         atrium_server::supervisor::spawn_supervisor_loop(state.clone())
     } else {
@@ -40,6 +41,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         handle.abort();
     }
     if let Some(handle) = reaper_task {
+        handle.abort();
+    }
+    if let Some(handle) = boost_reaper_task {
         handle.abort();
     }
     serve_result?;

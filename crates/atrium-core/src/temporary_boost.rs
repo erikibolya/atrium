@@ -1,7 +1,7 @@
 //! Pure temporary externalist boost rules (P9-11).
 //!
 //! A temporary boost is additive capacity: it never edits the permanent roster, never removes an
-//! existing agent and never exceeds the worker's reported OpenCode lane capacity. This module is
+//! existing agent and never exceeds the worker's reported `OpenCode` lane capacity. This module is
 //! deterministic and I/O-free; callers pass explicit counts, budget ceilings and the current time.
 
 use uuid::Uuid;
@@ -116,7 +116,7 @@ pub struct TemporaryBoostPlanInput {
     pub total_permanent_agents: u32,
     /// Active temporary agents across all projects.
     pub active_temporary_agents_global: u32,
-    /// Worker OpenCode lane capacity (run + review + live sessions).
+    /// Worker `OpenCode` lane capacity (run + review + live sessions).
     pub worker_lane_capacity: u32,
     /// Lanes reserved for review/QA.
     pub reviewer_reserved_lanes: u32,
@@ -143,7 +143,7 @@ pub struct TemporaryBoostPlan {
     pub active_temporary_agents_in_project: u32,
     /// Permanent agents in this project.
     pub permanent_agents_in_project: u32,
-    /// Worker OpenCode lane capacity.
+    /// Worker `OpenCode` lane capacity.
     pub worker_lane_capacity: u32,
     /// Reserved review/QA lanes.
     pub reviewer_reserved_lanes: u32,
@@ -210,7 +210,7 @@ pub fn plan_temporary_boost(input: &TemporaryBoostPlanInput) -> TemporaryBoostPl
         let mut reasons: Vec<String> = Vec::new();
         if worker_available < requested {
             reasons.push(format!(
-                "the worker has {lane_capacity} OpenCode lane(s), {reviewer_reserved} reserved for review/live and {} already used by the permanent roster and active boosts, leaving {worker_available}",
+                "the worker has {lane_capacity} `OpenCode` lane(s), {reviewer_reserved} reserved for review/live and {} already used by the permanent roster and active boosts, leaving {worker_available}",
                 total_permanent.saturating_add(active_global)
             ));
         }
@@ -326,7 +326,7 @@ pub fn temporary_boost_is_live(
     status.is_active() && expires_at_ms.is_none_or(|expires| expires > now_ms)
 }
 
-/// True when the boost mode covers the task; TaskSet only covers its immutable snapshot.
+/// True when the boost mode covers the task; `TaskSet` only covers its immutable snapshot.
 #[must_use]
 pub fn temporary_boost_covers_task(
     mode: TemporaryBoostMode,

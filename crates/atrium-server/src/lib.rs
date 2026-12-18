@@ -46,6 +46,7 @@ pub mod runs;
 pub mod schedule;
 pub mod supervisor;
 pub mod teams;
+pub mod temporary_boosts;
 pub mod tokens;
 pub mod updates;
 pub mod visual;
@@ -206,6 +207,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(brief::router())
         .merge(brief_links::router())
         .merge(budgets::router())
+        .merge(temporary_boosts::router())
         .merge(feedback::router())
         .merge(lifecycle::router())
         .merge(knowledge::router())
