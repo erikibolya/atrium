@@ -15,7 +15,9 @@ pub(crate) mod model;
 pub(crate) mod service;
 pub(crate) mod worker;
 
-pub use live_preview::{expire_live_preview_sessions, spawn_live_preview_reaper};
+pub use live_preview::{
+    expire_live_preview_sessions, get_live_preview_status, spawn_live_preview_reaper,
+};
 
 use axum::Router;
 

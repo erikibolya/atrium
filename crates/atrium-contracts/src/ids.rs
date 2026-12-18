@@ -210,6 +210,11 @@ define_id!(
     TaskId,
     "task id"
 );
+define_id!(
+    /// Stable identifier of one bounded design live-preview session.
+    LivePreviewSessionId,
+    "live preview session id"
+);
 /// Stable identifier of a project team.
 ///
 /// Team rows predate the `UUIDv7` convention (project bootstrap uses `gen_random_uuid()`), so this

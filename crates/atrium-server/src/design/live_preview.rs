@@ -7,11 +7,18 @@
 
 use std::time::Duration;
 
-use sqlx::PgPool;
+use atrium_contracts::ids::{DesignStudyId, DesignVariantId, LivePreviewSessionId};
+use atrium_contracts::preview::{
+    LivePreviewSessionStatus, LivePreviewSessionView, LivePreviewStatusView,
+};
+use sqlx::{PgPool, Row};
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use crate::AppState;
+use crate::api::http::{database_error, timestamp_from_datetime};
+use crate::error::{ApiError, ApiResult};
 
 /// Environment variable configuring the periodic live-preview reaper interval in milliseconds.
 pub const LIVE_PREVIEW_REAPER_INTERVAL_ENV: &str = "ATRIUM_LIVE_PREVIEW_REAPER_INTERVAL_MS";
@@ -81,6 +88,86 @@ pub async fn expire_live_preview_sessions(
 /// Returns a database error when the sweep cannot access PostgreSQL.
 pub async fn reap_once(state: &AppState) -> Result<u64, sqlx::Error> {
     expire_live_preview_sessions(state.pool(), state.auth().now()).await
+}
+
+/// Loads the latest bounded live-preview session for one study in a project.
+///
+/// Returns typed not-found for a missing/foreign-project study. `enabled` is supplied by the
+/// caller from the explicit `PreviewConfig` feature gate; sessions are returned as history even
+/// when the feature is currently disabled.
+///
+/// # Errors
+///
+/// Returns API database/corrupt-row errors.
+pub async fn get_live_preview_status(
+    pool: &PgPool,
+    project_id: Uuid,
+    study_id: Uuid,
+    enabled: bool,
+) -> ApiResult<LivePreviewStatusView> {
+    let study_exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM design_studies WHERE id = $1 AND project_id = $2")
+            .bind(study_id)
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| database_error(&error))?;
+    if study_exists.is_none() {
+        return Err(ApiError::not_found());
+    }
+    let row = sqlx::query(
+        "SELECT s.id, s.study_id, s.variant_id, s.status, s.started_at, s.expires_at, \
+                s.stopped_at, s.last_error \
+         FROM design_preview_sessions s \
+         JOIN design_studies ds ON ds.id = s.study_id \
+         WHERE s.study_id = $1 AND ds.project_id = $2 \
+         ORDER BY s.started_at DESC, s.id DESC LIMIT 1",
+    )
+    .bind(study_id)
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let session = match row {
+        None => None,
+        Some(row) => {
+            let id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
+            let study: Uuid = row
+                .try_get("study_id")
+                .map_err(|_| ApiError::internal_error())?;
+            let variant: Uuid = row
+                .try_get("variant_id")
+                .map_err(|_| ApiError::internal_error())?;
+            let status_raw: String = row
+                .try_get("status")
+                .map_err(|_| ApiError::internal_error())?;
+            let status = LivePreviewSessionStatus::parse(&status_raw)
+                .ok_or_else(ApiError::internal_error)?;
+            let started_at: OffsetDateTime = row
+                .try_get("started_at")
+                .map_err(|_| ApiError::internal_error())?;
+            let expires_at: OffsetDateTime = row
+                .try_get("expires_at")
+                .map_err(|_| ApiError::internal_error())?;
+            let stopped_at: Option<OffsetDateTime> = row
+                .try_get("stopped_at")
+                .map_err(|_| ApiError::internal_error())?;
+            let last_error: Option<String> = row
+                .try_get("last_error")
+                .map_err(|_| ApiError::internal_error())?;
+            Some(LivePreviewSessionView {
+                id: LivePreviewSessionId::from_uuid(id),
+                study_id: DesignStudyId::from_uuid(study),
+                variant_id: DesignVariantId::from_uuid(variant),
+                status,
+                started_at: timestamp_from_datetime(started_at)?,
+                expires_at: timestamp_from_datetime(expires_at)?,
+                stopped_at: stopped_at.map(timestamp_from_datetime).transpose()?,
+                last_error,
+            })
+        }
+    };
+    Ok(LivePreviewStatusView { enabled, session })
 }
 
 /// Spawns the periodic live-preview reaper unless disabled by configuration.

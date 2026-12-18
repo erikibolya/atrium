@@ -6,11 +6,12 @@ mod p7_03_support;
 mod support;
 
 use atrium_server::design::expire_live_preview_sessions;
+use axum::http::{Method, StatusCode};
 use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use p7_03_support::{TestApp, dt, seed_account, seed_project};
+use p7_03_support::{TestApp, dt, login, seed_account, seed_project, send};
 use support::db::migrated_test_db_or_skip;
 
 struct Seed {
@@ -93,6 +94,71 @@ async fn insert_session(
     .await
     .expect("session");
     id
+}
+
+#[tokio::test]
+async fn live_preview_status_endpoint_returns_bounded_session_metadata_and_auth_gates() {
+    let Some(db) = migrated_test_db_or_skip("p910_live_preview_status").await else {
+        return;
+    };
+    let now = dt("2026-12-15T12:35:00.000Z");
+    let app = TestApp::new(&db, now);
+    let owner = seed_account(&app.pool, "p910-preview-status@example.test", "owner").await;
+    let project = seed_project(
+        &app.pool,
+        "p910-preview-status",
+        "P910 Preview Status",
+        owner,
+    )
+    .await;
+    let session = login(&app, "p910-preview-status@example.test").await;
+    let seed = seed_variant(&app, project, owner, "status").await;
+    let session_id = insert_session(
+        &app,
+        &seed,
+        "ready",
+        now - time::Duration::minutes(5),
+        now + time::Duration::hours(1),
+        None,
+    )
+    .await;
+
+    let uri = format!(
+        "/api/v1/projects/{project}/design/studies/{}/live-preview",
+        seed.study_id
+    );
+    let response = send(&app, Method::GET, &uri, session.read_headers(), None).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    assert_eq!(response.body["enabled"], false, "disabled by default");
+    assert_eq!(response.body["session"]["id"], session_id.to_string());
+    assert_eq!(response.body["session"]["status"], "ready");
+    assert_eq!(
+        response.body["session"]["variant_id"],
+        seed.variant_id.to_string()
+    );
+    assert!(response.body["session"].get("stopped_at").is_none());
+    assert!(response.body["session"].get("token_hash").is_none());
+
+    let unauth = send(&app, Method::GET, &uri, Default::default(), None).await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "{}", unauth.text);
+    let wrong_project = send(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/projects/{}/design/studies/{}/live-preview",
+            Uuid::now_v7(),
+            seed.study_id
+        ),
+        session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        wrong_project.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        wrong_project.text
+    );
 }
 
 #[tokio::test]

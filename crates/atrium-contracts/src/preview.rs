@@ -16,8 +16,8 @@ use crate::common::Metadata;
 use crate::design::{DesignRenderJobId, DesignRoundId};
 use crate::domain::FailureClass;
 use crate::ids::{
-    AccountId, ArtifactId, CommandId, DesignStudyId, DesignVariantId, ProjectId, Sha256Hash,
-    UUID_V7_PATTERN, is_canonical_uuid_v7,
+    AccountId, ArtifactId, CommandId, DesignStudyId, DesignVariantId, LivePreviewSessionId,
+    ProjectId, Sha256Hash, UUID_V7_PATTERN, is_canonical_uuid_v7,
 };
 use crate::renderer::{RENDER_PREVIEW_CSP, RendererAdapter};
 use crate::time::Timestamp;
@@ -36,6 +36,82 @@ pub const LIVE_PREVIEW_AUTH_MECHANISM: &str =
     "host_only_session_cookie_preview_origin_or_authenticated_proxy";
 /// Route of the disabled-by-default live preview stub.
 pub const LIVE_PREVIEW_ROUTE: &str = "/api/v1/preview/live";
+
+/// Lifecycle state of one bounded live-preview session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LivePreviewSessionStatus {
+    /// The host is starting the isolated preview instance.
+    Starting,
+    /// The isolated preview instance is ready and inside its TTL.
+    Ready,
+    /// The launch failed; the static snapshot remains the fallback.
+    Failed,
+    /// Stop was attempted but not confirmed; the reaper retries cleanup.
+    StopFailed,
+    /// Stopped by a human, by the TTL reaper or by cleanup; kept as audit history.
+    Stopped,
+}
+
+impl LivePreviewSessionStatus {
+    /// Returns the stable `snake_case` wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+            Self::StopFailed => "stop_failed",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// Parses a persisted wire status.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "starting" => Some(Self::Starting),
+            "ready" => Some(Self::Ready),
+            "failed" => Some(Self::Failed),
+            "stop_failed" => Some(Self::StopFailed),
+            "stopped" => Some(Self::Stopped),
+            _ => None,
+        }
+    }
+}
+
+/// Bounded live-preview session metadata (never exposes tokens or host paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LivePreviewSessionView {
+    /// Session id.
+    pub id: LivePreviewSessionId,
+    /// Owning design study.
+    pub study_id: DesignStudyId,
+    /// Previewed variant.
+    pub variant_id: DesignVariantId,
+    /// Bounded session status.
+    pub status: LivePreviewSessionStatus,
+    /// Session start timestamp.
+    pub started_at: Timestamp,
+    /// Clamped session expiry timestamp.
+    pub expires_at: Timestamp,
+    /// Stop/cleanup timestamp when stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<Timestamp>,
+    /// Sanitized bounded failure reason when failed/stop-failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Status response for one study's live preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LivePreviewStatusView {
+    /// True only when the feature and isolated host are explicitly enabled/configured.
+    pub enabled: bool,
+    /// Latest session for the study, when one was ever started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<LivePreviewSessionView>,
+}
 
 /// Typed availability/health state of a preview artifact.
 #[derive(
