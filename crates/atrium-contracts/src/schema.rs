@@ -34,7 +34,8 @@ use serde_json::{Map, Value, json};
 use crate::artifacts::ArtifactView;
 use crate::audit_tasks::{
     AuditFindingDismissedPayload, AuditFindingRestoredPayload, AuditRemediationCreatedPayload,
-    AuditReportCreatedPayload, AuditReportPage, AuditReportView, CreateRemediationTasksRequest,
+    AuditReportCreatedPayload, AuditReportPage, AuditReportView, AuditRequestCreatedPayload,
+    AuditRequestPage, AuditRequestStartRequest, AuditRequestView, CreateRemediationTasksRequest,
     CreateRemediationTasksResponse, DismissFindingRequest, RestoreFindingRequest,
 };
 use crate::auth::{
@@ -502,6 +503,7 @@ fn register_event_payload_types(generator: &mut SchemaGenerator) {
     let _ = register_type::<AuditRemediationCreatedPayload>(generator);
     let _ = register_type::<AuditFindingDismissedPayload>(generator);
     let _ = register_type::<AuditFindingRestoredPayload>(generator);
+    let _ = register_type::<AuditRequestCreatedPayload>(generator);
     let _ = register_type::<OpsEventPayload>(generator);
     let _ = register_type::<EventResource>(generator);
     let _ = register_type::<EventEnvelope<serde_json::Value>>(generator);
@@ -1182,6 +1184,20 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "audit",
         "Restore a dismissed audit finding to open",
         "200",
+    );
+    doc.add_get::<AuditRequestPage>(
+        "/api/v1/projects/{project_id}/audit-requests",
+        "audit_requests_list",
+        "audit",
+        "List project audit requests with creation controls and task/report status",
+        &pagination_params(),
+    );
+    doc.add_post::<AuditRequestStartRequest, AuditRequestView>(
+        "/api/v1/projects/{project_id}/audit-requests",
+        "audit_requests_create",
+        "audit",
+        "Create a read-only audit request and queued audit task with creation controls",
+        "201",
     );
 
     // Tasks.

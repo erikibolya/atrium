@@ -1396,24 +1396,32 @@ describe("P9 autonomy and audits tabs", () => {
       ).toMatchObject({ severity: ["high"] }),
     );
 
-    // Create audit task via the shared New task dialog locked to audit.
-    await user.click(within(panel).getByRole("button", { name: "New audit task" }));
-    const taskDialog = await screen.findByRole("dialog", { name: "New task" });
-    await user.type(within(taskDialog).getByLabelText("Message"), "Audit repository secrets");
-    await user.click(within(taskDialog).getByRole("button", { name: "Advanced" }));
-    const kindSelect = within(taskDialog).getByLabelText("Kind") as HTMLSelectElement;
-    expect(kindSelect.value).toBe("audit");
-    expect(kindSelect).toBeDisabled();
-    await user.click(within(taskDialog).getByRole("button", { name: "Create task" }));
-    await waitFor(() =>
-      expect(screen.queryByRole("dialog", { name: "New task" })).not.toBeInTheDocument(),
+    // Create audit request via the dedicated creation-controls dialog.
+    await user.click(within(panel).getByRole("button", { name: "New audit" }));
+    const taskDialog = await screen.findByRole("dialog", { name: "Create audit request" });
+    await user.selectOptions(within(taskDialog).getByTestId("hub-audit-request-scope"), "all");
+    await user.selectOptions(within(taskDialog).getByTestId("hub-audit-request-mode"), "auto_create");
+    await user.selectOptions(
+      within(taskDialog).getByTestId("hub-audit-request-threshold"),
+      "critical",
     );
-    expect(api.calls.find((call) => call.method === "createIntake")?.args[1]).toMatchObject({
-      message: "Audit repository secrets",
-      kind: "audit",
+    await user.type(
+      within(taskDialog).getByTestId("hub-audit-request-focus"),
+      "Audit repository secrets",
+    );
+    await user.click(within(taskDialog).getByRole("button", { name: "Start audit" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(api.calls.find((call) => call.method === "createAuditRequest")?.args[1]).toMatchObject({
+      scope: "all",
+      mode: "auto_create",
+      auto_threshold: "critical",
+      focus_note: "Audit repository secrets",
     });
-    expect(api.state.board.items.some((item) => item.kind === "audit")).toBe(true);
-    expect(await within(panel).findByText("Task created")).toBeInTheDocument();
+    expect(api.state.auditRequests.length).toBeGreaterThan(0);
+    expect(api.state.auditRequests[0]?.scope).toBe("all");
+    expect(await within(panel).findByText("Audit request created")).toBeInTheDocument();
 
     // Open report detail, select a finding and create a remediation task.
     await user.click(panel.querySelector(`[data-audit-open="${AUDIT_REPORT_ID}"]`) as HTMLElement);

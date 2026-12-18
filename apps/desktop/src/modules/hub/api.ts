@@ -10,6 +10,10 @@ import {
   type AuditReportPage,
   type AuditReportQuery,
   type AuditReportView,
+  type AuditRequestPage,
+  type AuditRequestQuery,
+  type AuditRequestStartInput,
+  type AuditRequestView,
   type AutonomyDecisionView,
   type AutonomyFeatureDecisionResponse,
   type AutonomyFeatureView,
@@ -1113,6 +1117,30 @@ export function createHubApi(transport: HubTransport): HubApi {
         },
         (body) => body as AuditReportPage,
       );
+    },
+
+    async listAuditRequests(projectId, query?: AuditRequestQuery): Promise<AuditRequestView[]> {
+      return collectPages<AuditRequestView>(
+        transport,
+        `/api/v1/projects/${encodeURIComponent(projectId)}/audit-requests`,
+        {
+          limit: query?.limit ?? 200,
+          ...(query?.cursor ? { cursor: query.cursor } : {}),
+        },
+        (body) => body as AuditRequestPage,
+      );
+    },
+
+    async createAuditRequest(
+      projectId,
+      input: AuditRequestStartInput,
+    ): Promise<AuditRequestView> {
+      const { data } = await send<AuditRequestView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/audit-requests`,
+        body: input,
+      });
+      return data;
     },
 
     async getAuditReport(reportId): Promise<AuditReportView> {

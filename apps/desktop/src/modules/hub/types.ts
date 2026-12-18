@@ -1455,6 +1455,45 @@ export interface AuditReportView {
 
 export interface AuditReportPage extends CursorPage<AuditReportView> {}
 
+export type AuditScopeKind = "code" | "docs" | "all";
+export type AuditCreationMode = "report_only" | "auto_create";
+
+export interface AuditRequestView {
+  id: string;
+  project_id: string;
+  task_id: string;
+  title: string;
+  scope: AuditScopeKind;
+  mode: AuditCreationMode;
+  auto_threshold: AuditFindingSeverity;
+  auto_max_tasks: number;
+  budget_micros?: number;
+  focus_note?: string;
+  auto_created_count: number;
+  auto_completed_at?: string;
+  created_by?: string;
+  task_status: TaskStatus;
+  report_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuditRequestPage extends CursorPage<AuditRequestView> {}
+
+export interface AuditRequestQuery {
+  limit?: number;
+  cursor?: string;
+}
+
+export interface AuditRequestStartInput {
+  scope?: AuditScopeKind;
+  mode?: AuditCreationMode;
+  auto_threshold?: AuditFindingSeverity;
+  auto_max_tasks?: number;
+  budget_micros?: number;
+  focus_note?: string;
+}
+
 export interface AuditReportQuery {
   limit?: number;
   cursor?: string;
@@ -2000,6 +2039,8 @@ export interface HubApi {
   ): Promise<AutonomyProposalView>;
   listAutonomyDecisions(projectId: string): Promise<AutonomyDecisionView[]>;
   listAuditReports(projectId: string, query?: AuditReportQuery): Promise<AuditReportView[]>;
+  listAuditRequests(projectId: string, query?: AuditRequestQuery): Promise<AuditRequestView[]>;
+  createAuditRequest(projectId: string, input: AuditRequestStartInput): Promise<AuditRequestView>;
   getAuditReport(reportId: string): Promise<AuditReportView>;
   createRemediationTasks(
     reportId: string,

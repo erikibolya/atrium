@@ -327,6 +327,11 @@ define_id!(
     "run id"
 );
 define_id!(
+    /// Stable identifier of one audit request created through the audit request API.
+    AuditRequestId,
+    "audit request id"
+);
+define_id!(
     /// Stable identifier of a user account.
     AccountId,
     "account id"

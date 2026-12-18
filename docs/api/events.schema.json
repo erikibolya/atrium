@@ -145,6 +145,21 @@
       ],
       "type": "object"
     },
+    "AuditCreationMode": {
+      "description": "How an audit report's findings become remediation tasks.",
+      "oneOf": [
+        {
+          "const": "report_only",
+          "description": "Persist the report and wait for a human to select findings.",
+          "type": "string"
+        },
+        {
+          "const": "auto_create",
+          "description": "Create remediation tasks automatically for findings at or above the threshold, up to the\nconfigured maximum.",
+          "type": "string"
+        }
+      ]
+    },
     "AuditEventId": {
       "description": "UUIDv7 string identifier (audit event id)",
       "format": "uuid",
@@ -200,6 +215,36 @@
         "report_id"
       ],
       "type": "object"
+    },
+    "AuditFindingSeverity": {
+      "description": "Severity allowlist for audit findings.",
+      "oneOf": [
+        {
+          "const": "critical",
+          "description": "Critical security, data-loss or safety issue.",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "description": "High-impact issue requiring prompt remediation.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "Medium-impact issue.",
+          "type": "string"
+        },
+        {
+          "const": "low",
+          "description": "Low-impact issue.",
+          "type": "string"
+        },
+        {
+          "const": "info",
+          "description": "Informational note.",
+          "type": "string"
+        }
+      ]
     },
     "AuditOutcome": {
       "description": "Outcome of an audited security/administrative action.",
@@ -299,6 +344,86 @@
       "format": "uuid",
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
       "type": "string"
+    },
+    "AuditRequestCreatedPayload": {
+      "description": "Event payload for `audit.request_created`.",
+      "properties": {
+        "auto_max_tasks": {
+          "description": "Auto-create task cap.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "auto_threshold": {
+          "$ref": "#/$defs/AuditFindingSeverity",
+          "description": "Auto-create severity threshold."
+        },
+        "budget_micros": {
+          "description": "Optional per-task budget cap in micros USD.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "focus_note_present": {
+          "description": "True when a non-empty focus note was stored.",
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/AuditCreationMode",
+          "description": "Finding remediation creation mode."
+        },
+        "request_id": {
+          "$ref": "#/$defs/AuditRequestId",
+          "description": "Created audit request id."
+        },
+        "scope": {
+          "$ref": "#/$defs/AuditScopeKind",
+          "description": "Audit scope."
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId",
+          "description": "Audit task created for the request."
+        }
+      },
+      "required": [
+        "auto_max_tasks",
+        "auto_threshold",
+        "focus_note_present",
+        "mode",
+        "request_id",
+        "scope",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "AuditRequestId": {
+      "description": "UUIDv7 string identifier (audit request id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "AuditScopeKind": {
+      "description": "What a read-only audit request inspects.",
+      "oneOf": [
+        {
+          "const": "code",
+          "description": "Repository code, configuration, tests and verification gaps.",
+          "type": "string"
+        },
+        {
+          "const": "docs",
+          "description": "Documentation, runbooks, guides and their accuracy against the repository.",
+          "type": "string"
+        },
+        {
+          "const": "all",
+          "description": "Both code and documentation.",
+          "type": "string"
+        }
+      ]
     },
     "BoostId": {
       "description": "UUIDv7 string identifier (temporary boost id)",
@@ -1083,6 +1208,7 @@
         "audit.remediation_created",
         "audit.finding_dismissed",
         "audit.finding_restored",
+        "audit.request_created",
         "supervisor.plan_published",
         "supervisor.queue_started",
         "supervisor.queue_stopped",
@@ -1159,6 +1285,7 @@
         "audit.remediation_created",
         "audit.finding_dismissed",
         "audit.finding_restored",
+        "audit.request_created",
         "supervisor.plan_published",
         "supervisor.queue_started",
         "supervisor.queue_stopped",
@@ -2945,6 +3072,12 @@
       "payload_ref": "#/$defs/AuditFindingRestoredPayload",
       "payload_schema": "AuditFindingRestoredPayload",
       "type": "audit.finding_restored",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/AuditRequestCreatedPayload",
+      "payload_schema": "AuditRequestCreatedPayload",
+      "type": "audit.request_created",
       "version": 1
     },
     {

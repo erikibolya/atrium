@@ -759,7 +759,7 @@ fn validate_idempotency(idempotency: &RemediationIdempotency) -> Result<(), Audi
     Ok(())
 }
 
-async fn claim_audit_idempotency(
+pub(crate) async fn claim_audit_idempotency(
     tx: &mut Transaction<'_, Postgres>,
     now: OffsetDateTime,
     idempotency: &RemediationIdempotency,
@@ -818,7 +818,7 @@ async fn claim_audit_idempotency(
     }
 }
 
-async fn complete_audit_idempotency<T: serde::Serialize>(
+pub(crate) async fn complete_audit_idempotency<T: serde::Serialize>(
     tx: &mut Transaction<'_, Postgres>,
     idempotency: &RemediationIdempotency,
     response: &T,
@@ -930,7 +930,7 @@ async fn load_finding_states_in_tx(
     Ok(states)
 }
 
-async fn mark_finding_created(
+pub(crate) async fn mark_finding_created(
     tx: &mut Transaction<'_, Postgres>,
     report_id: Uuid,
     finding_key: &str,
@@ -1450,6 +1450,13 @@ pub async fn persist_audit_report_in_tx(
             "content_bytes": record.content_bytes,
             "redacted": redaction.redacted,
         }),
+    )
+    .await?;
+    super::requests::auto_create_remediation_for_report_in_tx(
+        tx,
+        context.task_id,
+        &record,
+        context.recorded_at,
     )
     .await?;
     Ok(record)

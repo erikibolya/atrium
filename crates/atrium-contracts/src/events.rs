@@ -376,6 +376,9 @@ pub enum KnownEventType {
     /// A dismissed audit finding was restored to open.
     #[serde(rename = "audit.finding_restored")]
     AuditFindingRestored,
+    /// Audit request and audit task were created with creation controls.
+    #[serde(rename = "audit.request_created")]
+    AuditRequestCreated,
     /// Supervisor published an immutable scheduling plan.
     #[serde(rename = "supervisor.plan_published")]
     SupervisorPlanPublished,
@@ -491,6 +494,7 @@ impl KnownEventType {
         Self::AuditRemediationCreated,
         Self::AuditFindingDismissed,
         Self::AuditFindingRestored,
+        Self::AuditRequestCreated,
         Self::SupervisorPlanPublished,
         Self::SupervisorQueueStarted,
         Self::SupervisorQueueStopped,
@@ -567,6 +571,7 @@ impl KnownEventType {
             Self::AuditRemediationCreated => "audit.remediation_created",
             Self::AuditFindingDismissed => "audit.finding_dismissed",
             Self::AuditFindingRestored => "audit.finding_restored",
+            Self::AuditRequestCreated => "audit.request_created",
             Self::SupervisorPlanPublished => "supervisor.plan_published",
             Self::SupervisorQueueStarted => "supervisor.queue_started",
             Self::SupervisorQueueStopped => "supervisor.queue_stopped",
@@ -1563,6 +1568,11 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         event_type: KnownEventType::AuditFindingRestored,
         version: 1,
         payload_schema: "AuditFindingRestoredPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::AuditRequestCreated,
+        version: 1,
+        payload_schema: "AuditRequestCreatedPayload",
     },
     EventCatalogEntry {
         event_type: KnownEventType::SupervisorPlanPublished,

@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 
 use atrium_contracts::audit_tasks::{
     AuditFindingSeverity, AuditReportListQuery, AuditReportPage, AuditReportView,
+    AuditRequestListQuery, AuditRequestPage, AuditRequestStartRequest,
     CreateRemediationTasksRequest, CreateRemediationTasksResponse, DismissFindingRequest,
     RestoreFindingRequest,
 };
@@ -43,6 +44,11 @@ use crate::api::http::{
     reject_unknown_query, single_query_value,
 };
 use crate::audit_tasks::model::{AuditReportRecord, AuditTaskError};
+use crate::audit_tasks::requests::{
+    AuditRequestCreateContext, AuditRequestWriteOutcome, ListAuditRequestsFilter,
+    create_audit_request as create_audit_request_service,
+    list_audit_requests as list_audit_request_rows,
+};
 use crate::audit_tasks::service::{
     AuditRequestMeta, AuditTaskService, FindingActionContext, FindingStatusWriteOutcome,
     ListReportsFilter, RemediationContext, RemediationIdempotency, RemediationWriteOutcome,
@@ -80,6 +86,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/audit-reports/{report_id}/findings/{finding_key}/restore",
             post(restore_finding),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/audit-requests",
+            get(list_audit_requests).post(create_audit_request),
         )
         .layer(axum::middleware::from_fn(
             crate::auth::request_context_middleware,
@@ -633,4 +643,144 @@ async fn restore_finding(
         FindingAction::Restore,
     )
     .await
+}
+
+async fn create_audit_request(
+    State(state): State<AppState>,
+    principal: Principal,
+    request_context: RequestContext,
+    Path(project_id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::TaskWrite,
+        &["task:write"],
+    )
+    .await?;
+    let idempotency_key = parse_idempotency_key(request.headers())?;
+    let body: AuditRequestStartRequest = read_json_body(request).await?;
+    let route = format!("POST /api/v1/projects/{project_id}/audit-requests");
+    let idempotency = match idempotency_key {
+        Some(key) => Some(RemediationIdempotency {
+            actor_key: format!("user:{}", actor.account_id),
+            route: route.clone(),
+            key,
+            request_hash: request_fingerprint(&route, &body)?,
+        }),
+        None => None,
+    };
+    let context = AuditRequestCreateContext {
+        project_id,
+        actor_account_id: actor.account_id,
+        token_id: actor
+            .principal
+            .token_id
+            .map(atrium_contracts::ids::PatId::as_uuid),
+        now: state.auth().now(),
+        idempotency,
+        request_meta: AuditRequestMeta {
+            request_id: Some(request_context.request_id),
+            ip_address: request_context.ip_address.clone(),
+            user_agent: request_context.user_agent.clone(),
+        },
+    };
+    let outcome = create_audit_request_service(state.pool(), &context, &body)
+        .await
+        .map_err(map_audit_error)?;
+    let (view, replay) = match outcome {
+        AuditRequestWriteOutcome::Applied(view) => (view, false),
+        AuditRequestWriteOutcome::Replayed(view) => (view, true),
+    };
+    let body = serde_json::to_value(&view).map_err(|_| ApiError::internal_error())?;
+    let status = if replay {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    let mut response = (status, axum::Json(body)).into_response();
+    if replay {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-atrium-idempotent-replay"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    Ok(response)
+}
+
+async fn list_audit_requests(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project_id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::TaskRead,
+        AUDIT_REPORT_READ_SCOPES,
+    )
+    .await?;
+    let params = parse_query_pairs(request.uri());
+    reject_unknown_query(&params, &["limit", "cursor"])?;
+    let query = AuditRequestListQuery {
+        limit: parse_query_u32(&params, "limit")?,
+        cursor: single_query_value(&params, "cursor")?.map(str::to_owned),
+    };
+    let mut issues = query.validation_issues();
+    for issue in &mut issues {
+        issue.location = ValidationLocation::Query;
+    }
+    if !issues.is_empty() {
+        return Err(query_validation_failed(issues));
+    }
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
+    let scope = format!("audit_requests:v1:project={project_id}:limit={limit}");
+    let cursor_position = query
+        .cursor
+        .as_deref()
+        .map(|raw| decode_cursor(raw, &scope))
+        .transpose()?;
+    let cursor = cursor_position
+        .map(|position| -> ApiResult<(OffsetDateTime, Uuid)> {
+            Ok((datetime_from_micros(position.key)?, position.id))
+        })
+        .transpose()?;
+    let records = list_audit_request_rows(
+        state.pool(),
+        &ListAuditRequestsFilter {
+            project_id,
+            cursor,
+            limit,
+        },
+    )
+    .await
+    .map_err(map_audit_error)?;
+    let page_size = usize::try_from(limit).map_err(|_| ApiError::internal_error())?;
+    let has_more = records.len() > page_size;
+    let mut items = Vec::with_capacity(records.len().min(page_size));
+    let mut last_cursor = None;
+    for record in records.iter().take(page_size) {
+        last_cursor = Some(CursorPosition {
+            key: datetime_micros(record.created_at)?,
+            id: record.id,
+        });
+        items.push(record.to_view().map_err(map_audit_error)?);
+    }
+    let next_cursor = if has_more {
+        last_cursor
+            .map(|position| encode_cursor(&scope, position))
+            .transpose()?
+    } else {
+        None
+    };
+    let page = AuditRequestPage::new(items, next_cursor);
+    json_ok(&page, None)
 }

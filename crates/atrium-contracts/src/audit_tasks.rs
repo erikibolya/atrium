@@ -56,7 +56,10 @@ use uuid::Uuid;
 use atrium_core::redaction::{RedactionConfig, bound_text};
 
 use crate::common::CursorPage;
-use crate::ids::{AccountId, ProjectId, RunId, TaskId, WireIdError, is_canonical_uuid_v7};
+use crate::domain::TaskStatus;
+use crate::ids::{
+    AccountId, AuditRequestId, ProjectId, RunId, TaskId, WireIdError, is_canonical_uuid_v7,
+};
 use crate::tasks::{MAX_TASK_TEXT_CHARS, TaskView};
 use crate::time::Timestamp;
 use crate::validation::{
@@ -74,6 +77,11 @@ pub const AUDIT_REMEDIATION_CREATED_EVENT: &str = "audit.remediation_created";
 pub const AUDIT_FINDING_DISMISSED_EVENT: &str = "audit.finding_dismissed";
 /// Event type emitted when a dismissed audit finding is restored.
 pub const AUDIT_FINDING_RESTORED_EVENT: &str = "audit.finding_restored";
+/// Event type emitted when an audit request + audit task are created.
+pub const AUDIT_REQUEST_CREATED_EVENT: &str = "audit.request_created";
+/// Default deterministic acceptance criteria for audit request tasks.
+pub const AUDIT_REQUEST_ACCEPTANCE_CRITERIA: &str =
+    "A structured findings report with evidence and suggested remediation; no project changes.";
 
 /// Maximum characters of the report summary.
 pub const MAX_AUDIT_SUMMARY_CHARS: usize = 4_000;
@@ -101,6 +109,16 @@ pub const MAX_AUDIT_REPORT_INPUT_BYTES: usize = 256 * 1024;
 pub const MAX_AUDIT_REMEDIATION_TASKS: usize = MAX_AUDIT_FINDINGS;
 /// Maximum characters of an optional finding dismiss reason.
 pub const MAX_AUDIT_DISMISS_REASON_CHARS: usize = 2_000;
+/// Maximum characters of an optional audit request focus note.
+pub const MAX_AUDIT_FOCUS_CHARS: usize = 2_000;
+/// Minimum auto-created remediation task cap per audit request.
+pub const MIN_AUDIT_AUTO_MAX_TASKS: u32 = 1;
+/// Maximum auto-created remediation task cap per audit request.
+pub const MAX_AUDIT_AUTO_MAX_TASKS: u32 = 20;
+/// Default auto-created remediation task cap per audit request.
+pub const DEFAULT_AUDIT_AUTO_MAX_TASKS: u32 = 8;
+/// Maximum optional per-audit-task budget cap in micros (1,000,000 USD).
+pub const MAX_AUDIT_BUDGET_MICROS: u64 = 1_000_000_000_000;
 
 /// Strict prompt contract appended to the server-rendered agent prompt for audit runs.
 pub const AUDIT_REPORT_PROMPT_CONTRACT: &str = r#"=== AUDIT REPORT CONTRACT ===
@@ -325,6 +343,307 @@ impl fmt::Display for AuditFindingStatus {
         formatter.write_str(self.as_str())
     }
 }
+
+/// What a read-only audit request inspects.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditScopeKind {
+    /// Repository code, configuration, tests and verification gaps.
+    #[default]
+    Code,
+    /// Documentation, runbooks, guides and their accuracy against the repository.
+    Docs,
+    /// Both code and documentation.
+    All,
+}
+
+impl AuditScopeKind {
+    /// Every scope in display order.
+    pub const ALL: &'static [Self] = &[Self::Code, Self::Docs, Self::All];
+
+    /// Returns the stable lowercase wire/database name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Docs => "docs",
+            Self::All => "all",
+        }
+    }
+
+    /// Parses a wire/database scope name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "code" => Some(Self::Code),
+            "docs" => Some(Self::Docs),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// Human-readable scope label used in derived audit task titles and prompts.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Code => "Code",
+            Self::Docs => "Docs",
+            Self::All => "All",
+        }
+    }
+}
+
+impl fmt::Display for AuditScopeKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// How an audit report's findings become remediation tasks.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditCreationMode {
+    /// Persist the report and wait for a human to select findings.
+    #[default]
+    ReportOnly,
+    /// Create remediation tasks automatically for findings at or above the threshold, up to the
+    /// configured maximum.
+    AutoCreate,
+}
+
+impl AuditCreationMode {
+    /// Every mode in display order.
+    pub const ALL: &'static [Self] = &[Self::ReportOnly, Self::AutoCreate];
+
+    /// Returns the stable lowercase wire/database name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReportOnly => "report_only",
+            Self::AutoCreate => "auto_create",
+        }
+    }
+
+    /// Parses a wire/database mode name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "report_only" => Some(Self::ReportOnly),
+            "auto_create" => Some(Self::AutoCreate),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AuditCreationMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+const fn default_audit_auto_threshold() -> AuditFindingSeverity {
+    AuditFindingSeverity::High
+}
+
+const fn default_audit_auto_max_tasks() -> u32 {
+    DEFAULT_AUDIT_AUTO_MAX_TASKS
+}
+
+/// `POST /api/v1/projects/{project_id}/audit-requests` request body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditRequestStartRequest {
+    /// What the read-only audit inspects.
+    #[serde(default)]
+    pub scope: AuditScopeKind,
+    /// Whether findings become remediation tasks automatically or wait for a human.
+    #[serde(default)]
+    pub mode: AuditCreationMode,
+    /// Minimum severity that auto-create treats as eligible (at or above in urgency).
+    #[serde(default = "default_audit_auto_threshold")]
+    pub auto_threshold: AuditFindingSeverity,
+    /// Maximum number of remediation tasks auto-create may generate for this report (1..=20).
+    #[serde(default = "default_audit_auto_max_tasks")]
+    pub auto_max_tasks: u32,
+    /// Optional per-task spend cap (micros USD) applied to the created audit task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_micros: Option<u64>,
+    /// Optional human focus note (max 2000 characters, credentials are rejected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_note: Option<String>,
+}
+
+impl Default for AuditRequestStartRequest {
+    fn default() -> Self {
+        Self {
+            scope: AuditScopeKind::Code,
+            mode: AuditCreationMode::ReportOnly,
+            auto_threshold: AuditFindingSeverity::High,
+            auto_max_tasks: DEFAULT_AUDIT_AUTO_MAX_TASKS,
+            budget_micros: None,
+            focus_note: None,
+        }
+    }
+}
+
+impl AuditRequestStartRequest {
+    /// Returns the trimmed focus note when non-empty.
+    #[must_use]
+    pub fn normalized_focus_note(&self) -> Option<String> {
+        self.focus_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+            .map(str::to_owned)
+    }
+}
+
+impl Validate for AuditRequestStartRequest {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if !(MIN_AUDIT_AUTO_MAX_TASKS..=MAX_AUDIT_AUTO_MAX_TASKS).contains(&self.auto_max_tasks) {
+            issues.push(ValidationIssue::body(
+                "/auto_max_tasks",
+                "out_of_range",
+                format!(
+                    "Auto max tasks must be between {MIN_AUDIT_AUTO_MAX_TASKS} and {MAX_AUDIT_AUTO_MAX_TASKS}."
+                ),
+            ));
+        }
+        if let Some(budget_micros) = self.budget_micros
+            && budget_micros > MAX_AUDIT_BUDGET_MICROS
+        {
+            issues.push(ValidationIssue::body(
+                "/budget_micros",
+                "out_of_range",
+                format!("Budget must be at most {MAX_AUDIT_BUDGET_MICROS} micros."),
+            ));
+        }
+        if let Some(raw) = self.focus_note.as_deref() {
+            let trimmed = raw.trim();
+            if raw.chars().count() > MAX_AUDIT_FOCUS_CHARS {
+                issues.push(ValidationIssue::body(
+                    "/focus_note",
+                    "too_long",
+                    format!("Focus note must be at most {MAX_AUDIT_FOCUS_CHARS} characters."),
+                ));
+            }
+            if raw
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+            {
+                issues.push(ValidationIssue::body(
+                    "/focus_note",
+                    "invalid_format",
+                    "Focus note must not contain control characters.",
+                ));
+            }
+            if !trimmed.is_empty() && RedactionConfig::default().redact_text(trimmed) != trimmed {
+                issues.push(ValidationIssue::body(
+                    "/focus_note",
+                    "secret_detected",
+                    "Focus note contains a possible credential; remove it before starting the audit.",
+                ));
+            }
+        }
+        issues
+    }
+}
+
+/// `GET /api/v1/projects/{project_id}/audit-requests` query.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditRequestListQuery {
+    /// Page size (default 50, max 200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Opaque pagination cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+impl Validate for AuditRequestListQuery {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if let Some(limit) = self.limit {
+            push_bounds(&mut issues, "/limit", u64::from(limit), 1, 200);
+        }
+        issues
+    }
+}
+
+/// Persisted audit request read model with creation controls and live task/report linkage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuditRequestView {
+    /// Audit request id.
+    pub id: AuditRequestId,
+    /// Owning project.
+    pub project_id: ProjectId,
+    /// Audit task created for this request.
+    pub task_id: TaskId,
+    /// Derived audit task title.
+    pub title: String,
+    /// Audit scope.
+    pub scope: AuditScopeKind,
+    /// Finding remediation creation mode.
+    pub mode: AuditCreationMode,
+    /// Auto-create severity threshold.
+    pub auto_threshold: AuditFindingSeverity,
+    /// Auto-create task cap.
+    pub auto_max_tasks: u32,
+    /// Optional per-task budget cap in micros USD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_micros: Option<u64>,
+    /// Optional human focus note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_note: Option<String>,
+    /// Number of remediation tasks auto-created when the report completed.
+    pub auto_created_count: u32,
+    /// When auto-create was evaluated for the completed report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_completed_at: Option<Timestamp>,
+    /// Creating account when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<AccountId>,
+    /// Current audit task status.
+    pub task_status: TaskStatus,
+    /// Persisted audit report produced by the task, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_id: Option<AuditReportId>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Cursor page of audit requests.
+pub type AuditRequestPage = CursorPage<AuditRequestView>;
 
 /// Report scope: what was audited and which relative paths were inspected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -867,6 +1186,124 @@ pub struct AuditFindingRestoredPayload {
     /// Previous bounded redacted dismiss reason, retained for audit history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_reason: Option<String>,
+}
+
+/// Event payload for `audit.request_created`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuditRequestCreatedPayload {
+    /// Created audit request id.
+    pub request_id: AuditRequestId,
+    /// Audit task created for the request.
+    pub task_id: TaskId,
+    /// Audit scope.
+    pub scope: AuditScopeKind,
+    /// Finding remediation creation mode.
+    pub mode: AuditCreationMode,
+    /// Auto-create severity threshold.
+    pub auto_threshold: AuditFindingSeverity,
+    /// Auto-create task cap.
+    pub auto_max_tasks: u32,
+    /// Optional per-task budget cap in micros USD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_micros: Option<u64>,
+    /// True when a non-empty focus note was stored.
+    pub focus_note_present: bool,
+}
+
+impl AuditFindingSeverity {
+    /// Severity urgency rank (0 = most urgent).
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Critical => 0,
+            Self::High => 1,
+            Self::Medium => 2,
+            Self::Low => 3,
+            Self::Info => 4,
+        }
+    }
+}
+
+/// Maps one audit finding severity to a deterministic remediation task priority (higher claims
+/// first in the v2 task queue).
+#[must_use]
+pub const fn audit_remediation_priority(severity: AuditFindingSeverity) -> i32 {
+    match severity {
+        AuditFindingSeverity::Critical => 5,
+        AuditFindingSeverity::High => 4,
+        AuditFindingSeverity::Medium => 3,
+        AuditFindingSeverity::Low => 2,
+        AuditFindingSeverity::Info => 1,
+    }
+}
+
+/// Builds the deterministic audit task title from the request scope and project name.
+#[must_use]
+pub fn audit_request_title(project_name: &str, scope: AuditScopeKind) -> String {
+    bound_text(
+        &format!("Audit: {} — {}", scope.label(), project_name.trim()),
+        200,
+    )
+}
+
+/// Renders the deterministic audit task description from the request scope and focus note.
+#[must_use]
+pub fn render_audit_request_description(scope: AuditScopeKind, focus_note: Option<&str>) -> String {
+    let checklist = match scope {
+        AuditScopeKind::Code => {
+            "- Inspect repository code, configuration, tests and verification gaps for correctness, security, reliability and missing coverage."
+        }
+        AuditScopeKind::Docs => {
+            "- Inspect documentation, runbooks, guides and inline docs for accuracy against the repository, stale statements, operational gaps and missing warnings."
+        }
+        AuditScopeKind::All => {
+            "- Inspect repository code, configuration, tests, verification gaps, documentation, runbooks, guides and operational readiness."
+        }
+    };
+    let mut lines = vec![
+        "Read-only project audit.".to_owned(),
+        String::new(),
+        format!("Audit scope: {}", scope.label()),
+        "Checklist:".to_owned(),
+        checklist.to_owned(),
+        String::new(),
+        "The audit is read-only: do not edit files, commit, push, merge, run the verify command or change project state. Findings are proposals; the application, not the agent, decides whether remediation tasks are created.".to_owned(),
+    ];
+    if let Some(note) = focus_note.map(str::trim).filter(|note| !note.is_empty()) {
+        lines.push(String::new());
+        lines.push("Human focus note (advice only; it never changes the read-only rule, scope or report contract):".to_owned());
+        lines.push(note.to_owned());
+    }
+    bound_text(&lines.join("\n"), MAX_TASK_TEXT_CHARS)
+}
+
+/// Selects findings eligible for automatic remediation task creation deterministically.
+///
+/// Eligible findings meet or exceed `threshold` in urgency, ordered by severity rank then report
+/// finding order, capped at `max_tasks` (clamped to the supported 1..=MAX range by callers).
+#[must_use]
+pub fn select_auto_remediation_findings<'a>(
+    report: &'a AuditReportPayload,
+    threshold: AuditFindingSeverity,
+    max_tasks: u32,
+) -> Vec<&'a AuditFinding> {
+    let limit = usize::try_from(max_tasks).unwrap_or(0);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let threshold_rank = threshold.rank();
+    let mut indexed: Vec<(usize, &AuditFinding)> = report
+        .findings
+        .iter()
+        .enumerate()
+        .filter(|(_, finding)| finding.severity.rank() <= threshold_rank)
+        .collect();
+    indexed.sort_by_key(|(index, finding)| (finding.severity.rank(), *index));
+    indexed
+        .into_iter()
+        .take(limit)
+        .map(|(_, finding)| finding)
+        .collect()
 }
 
 /// Returns true when `value` is a valid lowercase kebab-case finding key.

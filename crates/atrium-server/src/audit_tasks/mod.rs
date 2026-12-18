@@ -35,6 +35,7 @@
 pub mod completion;
 mod handlers;
 pub mod model;
+pub mod requests;
 pub mod service;
 
 use axum::Router;
@@ -46,6 +47,10 @@ pub use handlers::AUDIT_REPORT_READ_SCOPES;
 pub use model::{
     AuditFindingStateRecord, AuditRemediationLinkRecord, AuditReportRecord, AuditTaskError,
     RemediationLinkWithTask,
+};
+pub use requests::{
+    AuditRequestCreateContext, AuditRequestRecord, AuditRequestWriteOutcome,
+    ListAuditRequestsFilter, create_audit_request, list_audit_requests,
 };
 pub use service::{
     AuditCompletionRecord, AuditRequestMeta, AuditTaskService, FindingActionContext,

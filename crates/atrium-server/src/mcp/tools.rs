@@ -10,7 +10,8 @@ use std::collections::BTreeSet;
 use std::fmt::Display;
 
 use atrium_contracts::audit_tasks::{
-    AuditReportPage, AuditReportView, DismissFindingRequest, RestoreFindingRequest,
+    AuditReportPage, AuditReportView, AuditRequestPage, DismissFindingRequest,
+    RestoreFindingRequest,
 };
 use atrium_contracts::common::{Metadata, TokenUsage};
 use atrium_contracts::domain::{
@@ -25,18 +26,19 @@ use atrium_contracts::ids::{
 use atrium_contracts::knowledge::{KnowledgeDocumentView, KnowledgePage};
 use atrium_contracts::mcp::{
     AgentListInput, AuditFindingDismissInput, AuditFindingRestoreInput, AuditReportGetInput,
-    AuditReportListInput, BoardGetInput, CaptureProposalStatus, CaptureProposalView,
-    CaptureProposeInput, KnowledgeGetInput, KnowledgeListInput, KnowledgeProposeInput,
-    KnowledgeSearchInput, LoopGetInput, MetricsGetInput, ProjectGetInput, ProjectListInput,
-    QueueGetInput, RunEventsListInput, RunEvidenceGetInput, RunGetInput, RunListInput,
-    TOOL_AGENT_LIST, TOOL_AUDIT_FINDING_DISMISS, TOOL_AUDIT_FINDING_RESTORE, TOOL_AUDIT_REPORT_GET,
-    TOOL_AUDIT_REPORT_LIST, TOOL_BOARD_GET, TOOL_CAPTURE_PROPOSE, TOOL_KNOWLEDGE_GET,
-    TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PROPOSE, TOOL_KNOWLEDGE_SEARCH, TOOL_LOOP_GET,
-    TOOL_METRICS_GET, TOOL_PROJECT_GET, TOOL_PROJECT_LIST, TOOL_QUEUE_GET, TOOL_RUN_EVENTS_LIST,
-    TOOL_RUN_EVIDENCE_GET, TOOL_RUN_GET, TOOL_RUN_LIST, TOOL_TASK_CREATE, TOOL_TASK_GET,
-    TOOL_TASK_LIST, TOOL_TASK_STATUS_GET, TOOL_TASK_TRANSITIONS_LIST, TaskCreateInput,
-    TaskDetailView, TaskGetInput, TaskListInput, TaskStatusGetInput, TaskTransitionsListInput,
-    is_valid_idempotency_key, tool_spec,
+    AuditReportListInput, AuditRequestCreateInput, AuditRequestListInput, BoardGetInput,
+    CaptureProposalStatus, CaptureProposalView, CaptureProposeInput, KnowledgeGetInput,
+    KnowledgeListInput, KnowledgeProposeInput, KnowledgeSearchInput, LoopGetInput, MetricsGetInput,
+    ProjectGetInput, ProjectListInput, QueueGetInput, RunEventsListInput, RunEvidenceGetInput,
+    RunGetInput, RunListInput, TOOL_AGENT_LIST, TOOL_AUDIT_FINDING_DISMISS,
+    TOOL_AUDIT_FINDING_RESTORE, TOOL_AUDIT_REPORT_GET, TOOL_AUDIT_REPORT_LIST,
+    TOOL_AUDIT_REQUEST_CREATE, TOOL_AUDIT_REQUEST_LIST, TOOL_BOARD_GET, TOOL_CAPTURE_PROPOSE,
+    TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PROPOSE, TOOL_KNOWLEDGE_SEARCH,
+    TOOL_LOOP_GET, TOOL_METRICS_GET, TOOL_PROJECT_GET, TOOL_PROJECT_LIST, TOOL_QUEUE_GET,
+    TOOL_RUN_EVENTS_LIST, TOOL_RUN_EVIDENCE_GET, TOOL_RUN_GET, TOOL_RUN_LIST, TOOL_TASK_CREATE,
+    TOOL_TASK_GET, TOOL_TASK_LIST, TOOL_TASK_STATUS_GET, TOOL_TASK_TRANSITIONS_LIST,
+    TaskCreateInput, TaskDetailView, TaskGetInput, TaskListInput, TaskStatusGetInput,
+    TaskTransitionsListInput, is_valid_idempotency_key, tool_spec,
 };
 use atrium_contracts::projects::{ProjectPage, ProjectStatus, ProjectView};
 use atrium_contracts::reviews::{
@@ -72,8 +74,9 @@ use crate::api::http::{
 use crate::artifacts::list_artifacts_for_run;
 use crate::audit::AuditRecord;
 use crate::audit_tasks::{
-    AuditRequestMeta, AuditTaskError, AuditTaskService, FindingActionContext,
-    FindingStatusWriteOutcome, ListReportsFilter, RemediationIdempotency,
+    AuditRequestCreateContext, AuditRequestMeta, AuditRequestWriteOutcome, AuditTaskError,
+    AuditTaskService, FindingActionContext, FindingStatusWriteOutcome, ListAuditRequestsFilter,
+    ListReportsFilter, RemediationIdempotency, create_audit_request, list_audit_requests,
 };
 use crate::auth::{Principal, RequestContext};
 use crate::authz::{AccessPolicy, Capability, ProjectListScope};
@@ -222,6 +225,14 @@ pub(crate) async fn execute_tool(
         TOOL_AUDIT_FINDING_RESTORE => {
             let input: AuditFindingRestoreInput = parse_args(args)?;
             audit_finding_restore(state, &actor, context, headers, input).await?
+        }
+        TOOL_AUDIT_REQUEST_CREATE => {
+            let input: AuditRequestCreateInput = parse_args(args)?;
+            audit_request_create(state, &actor, context, headers, input).await?
+        }
+        TOOL_AUDIT_REQUEST_LIST => {
+            let input: AuditRequestListInput = parse_args(args)?;
+            audit_request_list(state, &actor, context, input).await?
         }
         _ => {
             return Err(McpError::tool(
@@ -3000,6 +3011,130 @@ fn audit_finding_outcome(outcome: FindingStatusWriteOutcome) -> Result<ToolOutco
         FindingStatusWriteOutcome::Applied(view) => Ok(ToolOutcome::applied(to_json(&view)?)),
         FindingStatusWriteOutcome::Replayed(view) => Ok(ToolOutcome::replayed(to_json(&view)?)),
     }
+}
+
+async fn audit_request_create(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    headers: &HeaderMap,
+    input: AuditRequestCreateInput,
+) -> Result<ToolOutcome, McpError> {
+    validate_input(&input)?;
+    let project_id = input.project_id.as_uuid();
+    authorize_project_mcp(
+        state,
+        actor,
+        context,
+        TOOL_AUDIT_REQUEST_CREATE,
+        project_id,
+        Capability::TaskWrite,
+        &["task:write"],
+    )
+    .await?;
+    let key = resolve_idempotency_key(input.idempotency_key.as_deref(), headers)?;
+    let request = input.start_request();
+    let route = format!("mcp:atrium_audit_request_create:{project_id}");
+    let actor_key = format!("mcp:user:{}", actor.account_id);
+    let idempotency = if let Some(key) = key {
+        let canonical = serde_json::to_vec(&request)
+            .map_err(|error| encode_error(error, "audit request encoding failed"))?;
+        let request_hash = idempotency::request_hash(&route, &canonical);
+        Some(RemediationIdempotency {
+            actor_key,
+            route,
+            key,
+            request_hash,
+        })
+    } else {
+        None
+    };
+    let create_context = AuditRequestCreateContext {
+        project_id,
+        actor_account_id: actor.account_id,
+        token_id: actor
+            .principal
+            .token_id
+            .map(atrium_contracts::ids::PatId::as_uuid),
+        now: state.auth().now(),
+        idempotency,
+        request_meta: audit_action_request_meta(context),
+    };
+    let outcome = create_audit_request(state.pool(), &create_context, &request)
+        .await
+        .map_err(map_audit_error)?;
+    match outcome {
+        AuditRequestWriteOutcome::Applied(view) => Ok(ToolOutcome::applied(to_json(&view)?)),
+        AuditRequestWriteOutcome::Replayed(view) => Ok(ToolOutcome::replayed(to_json(&view)?)),
+    }
+}
+
+async fn audit_request_list(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    input: AuditRequestListInput,
+) -> Result<ToolOutcome, McpError> {
+    validate_input(&input)?;
+    let project_id = input.project_id.as_uuid();
+    authorize_project_mcp(
+        state,
+        actor,
+        context,
+        TOOL_AUDIT_REQUEST_LIST,
+        project_id,
+        Capability::TaskRead,
+        &["task:read"],
+    )
+    .await?;
+    let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
+    let scope = format!("mcp:audit_requests:v1:project={project_id}:limit={limit}");
+    let cursor_position = input
+        .cursor
+        .as_deref()
+        .map(|raw| decode_cursor(raw, &scope).map_err(|_| McpError::invalid_cursor()))
+        .transpose()?;
+    let cursor = cursor_position
+        .map(|position| -> Result<(OffsetDateTime, Uuid), McpError> {
+            Ok((datetime_from_micros(position.key)?, position.id))
+        })
+        .transpose()?;
+    let records = list_audit_requests(
+        state.pool(),
+        &ListAuditRequestsFilter {
+            project_id,
+            cursor,
+            limit,
+        },
+    )
+    .await
+    .map_err(map_audit_error)?;
+    let page_size =
+        usize::try_from(limit).map_err(|_| McpError::Http(ApiError::internal_error()))?;
+    let has_more = records.len() > page_size;
+    let mut items = Vec::with_capacity(records.len().min(page_size));
+    let mut last_position = None;
+    for record in records.iter().take(page_size) {
+        last_position = Some((record.created_at, record.id));
+        items.push(record.to_view().map_err(map_audit_error)?);
+    }
+    let next_cursor = if has_more {
+        last_position
+            .map(|(created_at, id)| -> Result<String, McpError> {
+                Ok(encode_cursor(
+                    &scope,
+                    CursorPosition {
+                        key: datetime_micros(created_at)?,
+                        id,
+                    },
+                )?)
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let page = AuditRequestPage::new(items, next_cursor);
+    Ok(ToolOutcome::applied(to_json(&page)?))
 }
 
 async fn task_status_get(

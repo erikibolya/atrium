@@ -11,6 +11,7 @@ import {
   PROJECT_ID,
   createFakeHubApi,
   makeAuditReport,
+  makeAuditRequest,
   makeSession,
 } from "./p6_03_fakes";
 
@@ -216,6 +217,157 @@ describe("P9-07 audit remediation controls", () => {
     expect(within(dismissedRow).getByText("Dismiss reason: Known legacy issue")).toBeInTheDocument();
   }, 20000);
 
+  it("creates an audit request with scope, mode, threshold, max, budget and focus controls", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeHubApi({
+      state: {
+        session: managerSession(),
+        auditReports: [],
+        auditRequests: [],
+      },
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("tab", { name: /Audits/ }));
+    const panel = await screen.findByRole("region", { name: "Audits" });
+    expect(await within(panel).findByText("No audit requests yet.")).toBeInTheDocument();
+    await user.click(within(panel).getByRole("button", { name: "New audit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create audit request" });
+    expect(within(dialog).getByTestId("hub-audit-request-scope")).toHaveValue("code");
+    expect(within(dialog).getByTestId("hub-audit-request-mode")).toHaveValue("report_only");
+    expect(within(dialog).getByTestId("hub-audit-request-threshold")).toHaveValue("high");
+    expect(within(dialog).getByTestId("hub-audit-request-max-auto")).toHaveValue(8);
+
+    await user.selectOptions(within(dialog).getByTestId("hub-audit-request-scope"), "docs");
+    await user.selectOptions(within(dialog).getByTestId("hub-audit-request-mode"), "auto_create");
+    await user.selectOptions(within(dialog).getByTestId("hub-audit-request-threshold"), "medium");
+    const maxInput = within(dialog).getByTestId("hub-audit-request-max-auto");
+    await user.clear(maxInput);
+    await user.type(maxInput, "3");
+    await user.type(within(dialog).getByTestId("hub-audit-request-budget"), "5");
+    await user.type(
+      within(dialog).getByTestId("hub-audit-request-focus"),
+      "Focus on auth paths",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Start audit" }));
+
+    await waitFor(() =>
+      expect(api.calls.some((call) => call.method === "createAuditRequest")).toBe(true),
+    );
+    expect(api.calls.find((call) => call.method === "createAuditRequest")?.args).toEqual([
+      PROJECT_ID,
+      {
+        scope: "docs",
+        mode: "auto_create",
+        auto_threshold: "medium",
+        auto_max_tasks: 3,
+        budget_micros: 5_000_000,
+        focus_note: "Focus on auth paths",
+      },
+    ]);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await within(panel).findByText("Audit request created")).toBeInTheDocument();
+    const requestRow = panel.querySelector("[data-audit-request]") as HTMLElement;
+    expect(requestRow).not.toBeNull();
+    expect(within(requestRow).getByText("Audit: Docs — Checkout Revamp")).toBeInTheDocument();
+    expect(requestRow.querySelector('[data-audit-request-mode="auto_create"]')).not.toBeNull();
+    expect(requestRow.querySelector('[data-audit-request-scope="docs"]')).not.toBeNull();
+    expect(requestRow.querySelector('[data-audit-request-threshold="medium"]')).not.toBeNull();
+    expect(requestRow.querySelector('[data-audit-request-max="3"]')).not.toBeNull();
+    expect(requestRow.querySelector('[data-audit-request-status="ready"]')).not.toBeNull();
+    expect(within(requestRow).getByText("Focus: Focus on auth paths")).toBeInTheDocument();
+    expect(api.state.auditRequests[0]).toMatchObject({
+      scope: "docs",
+      mode: "auto_create",
+      auto_threshold: "medium",
+      auto_max_tasks: 3,
+      budget_micros: 5_000_000,
+      focus_note: "Focus on auth paths",
+    });
+  }, 30000);
+
+  it("validates request caps locally and gates creation while listing requests read-only", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeHubApi({
+      state: {
+        session: managerSession(),
+        auditReports: [],
+        auditRequests: [],
+      },
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("tab", { name: /Audits/ }));
+    const panel = await screen.findByRole("region", { name: "Audits" });
+    await user.click(within(panel).getByRole("button", { name: "New audit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Create audit request" });
+    const maxInput = within(dialog).getByTestId("hub-audit-request-max-auto");
+    await user.clear(maxInput);
+    await user.type(maxInput, "21");
+    await user.click(within(dialog).getByRole("button", { name: "Start audit" }));
+    expect(
+      await within(dialog).findByText("Max auto tasks must be an integer between 1 and 20."),
+    ).toBeInTheDocument();
+    await user.clear(maxInput);
+    await user.type(maxInput, "2");
+    await user.type(within(dialog).getByTestId("hub-audit-request-budget"), "1000001");
+    await user.click(within(dialog).getByRole("button", { name: "Start audit" }));
+    expect(
+      await within(dialog).findByText(
+        "Budget must be a non-negative USD amount up to 1,000,000.",
+      ),
+    ).toBeInTheDocument();
+    expect(api.calls.some((call) => call.method === "createAuditRequest")).toBe(false);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  }, 30000);
+
+  it("renders persisted requests with auto-created status read-only for viewers", async () => {
+    const user = userEvent.setup({ delay: null });
+    const request = makeAuditRequest({
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f21",
+      title: "Audit: All — Checkout Revamp",
+      scope: "all",
+      mode: "auto_create",
+      auto_threshold: "high",
+      auto_max_tasks: 2,
+      budget_micros: 2_500_000,
+      focus_note: "Look at authentication boundaries",
+      auto_created_count: 2,
+      task_status: "done",
+      report_id: AUDIT_REPORT_ID,
+    });
+    const api = createFakeHubApi({
+      state: {
+        session: viewerSession(),
+        auditReports: [auditReportWithStatuses()],
+        auditRequests: [request],
+      },
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("tab", { name: /Audits/ }));
+    const panel = await screen.findByRole("region", { name: "Audits" });
+    const row = (await waitFor(() => {
+      const element = panel.querySelector("[data-audit-request]") as HTMLElement | null;
+      expect(element).not.toBeNull();
+      return element!;
+    })) as HTMLElement;
+    expect(within(row).getByText("Audit: All — Checkout Revamp")).toBeInTheDocument();
+    expect(row.querySelector('[data-audit-request-mode="auto_create"]')).not.toBeNull();
+    expect(row.querySelector('[data-audit-request-scope="all"]')).not.toBeNull();
+    expect(row.querySelector('[data-audit-request-threshold="high"]')).not.toBeNull();
+    expect(row.querySelector('[data-audit-request-max="2"]')).not.toBeNull();
+    expect(row.querySelector('[data-audit-request-status="done"]')).not.toBeNull();
+    expect(row.querySelector('[data-audit-request-auto-created="2"]')).not.toBeNull();
+    expect(within(row).getByText("Focus: Look at authentication boundaries")).toBeInTheDocument();
+    expect(within(panel).queryByRole("button", { name: "New audit" })).not.toBeInTheDocument();
+    await user.click(within(row).getByRole("button", { name: "Open report" }));
+    await waitFor(() =>
+      expect(panel.querySelector(`[data-audit-detail="${AUDIT_REPORT_ID}"]`)).not.toBeNull(),
+    );
+  }, 30000);
+
   it("provides EN and CS catalog strings for finding status and dismiss/restore controls", () => {
     const en = createHubI18n("en");
     const cs = createHubI18n("cs");
@@ -234,5 +386,11 @@ describe("P9-07 audit remediation controls", () => {
     expect(cs.t("audits.restoreFinding")).toBe("Obnovit nález");
     expect(cs.t("audits.findingDismissed")).toBe("Nález zamítnut");
     expect(cs.t("audits.findingRestored")).toBe("Nález obnoven");
+    expect(en.t("audits.requestDialogTitle")).toBe("Create audit request");
+    expect(en.t("audits.mode.auto_create")).toBe("Auto-create remediation tasks");
+    expect(en.t("audits.requestCreated")).toBe("Audit request created");
+    expect(cs.t("audits.requestDialogTitle")).toBe("Vytvořit auditní požadavek");
+    expect(cs.t("audits.mode.auto_create")).toBe("Automaticky vytvořit nápravné úkoly");
+    expect(cs.t("audits.requestCreated")).toBe("Auditní požadavek vytvořen");
   });
 });

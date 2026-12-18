@@ -7,12 +7,13 @@ import type { HubMessageKey, TranslateParams } from "./catalog";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
 import type { HubPermissions } from "./permissions";
-import { TaskCreateDialog } from "./TaskCreateDialog";
+import { AuditRequestDialog } from "./AuditRequestDialog";
 import type {
   AuditFindingSeverity,
   AuditFindingStatus,
   AuditFindingView,
   AuditReportView,
+  AuditRequestView,
   HubApi,
 } from "./types";
 
@@ -65,6 +66,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
   const { t } = i18n;
   const queryClient = useQueryClient();
   const [reports, setReports] = React.useState<AuditReportView[]>([]);
+  const [requests, setRequests] = React.useState<AuditRequestView[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<unknown>(null);
   const [reloadKey, setReloadKey] = React.useState(0);
@@ -110,7 +112,23 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
   }, [api, projectId, appliedSeverity, reloadKey]);
 
   React.useEffect(() => {
+    let cancelled = false;
+    api
+      .listAuditRequests(projectId)
+      .then((items) => {
+        if (!cancelled) setRequests(items);
+      })
+      .catch(() => {
+        if (!cancelled) setRequests([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, projectId, reloadKey]);
+
+  React.useEffect(() => {
     setReports([]);
+    setRequests([]);
     setSelectedReportId(null);
     setDetail(null);
     setNotice(null);
@@ -241,8 +259,9 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
       .finally(() => setPending(null));
   };
 
-  const handleAuditTaskCreated = () => {
-    setNotice({ key: "task.createDone" });
+  const handleAuditRequestCreated = (created: AuditRequestView) => {
+    setNotice({ key: "audits.requestCreated" });
+    setRequests((previous) => [created, ...previous]);
     void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
     setReloadKey((key) => key + 1);
@@ -302,21 +321,19 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
               <Button
                 variant="primary"
                 size="xs"
+                data-audits-new-request="true"
                 data-audits-new-task="true"
                 onClick={() => setAuditCreateOpen(true)}
               >
                 <Plus className="size-3" aria-hidden="true" />
-                {t("audits.newAuditTask")}
+                {t("audits.newAuditRequest")}
               </Button>
-              <TaskCreateDialog
+              <AuditRequestDialog
                 api={api}
                 projectId={projectId}
                 open={auditCreateOpen}
                 onOpenChange={setAuditCreateOpen}
-                defaultKind="audit"
-                lockKind="audit"
-                description={t("audits.newAuditTaskHint")}
-                onCreated={handleAuditTaskCreated}
+                onCreated={handleAuditRequestCreated}
               />
             </>
           ) : null}
@@ -343,6 +360,114 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
           </div>
         ) : null}
         <div className="mx-auto grid max-w-6xl gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
+          <div className="grid content-start gap-3">
+          <section aria-label={t("audits.requests")} className="grid content-start gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-secondary">
+              {t("audits.requests")}
+            </h3>
+            {requests.length === 0 ? (
+              <p
+                data-audit-requests-empty="true"
+                className="rounded-md border border-dashed border-default bg-panel p-3 text-xs text-muted"
+              >
+                {t("audits.requestsEmpty")}
+              </p>
+            ) : (
+              <ul className="grid gap-2" role="list" aria-label={t("audits.requests")}>
+                {requests.map((request) => (
+                  <li
+                    key={request.id}
+                    data-audit-request={request.id}
+                    className="grid gap-1 rounded-md border border-subtle bg-panel p-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="min-w-0 flex-1 truncate font-medium text-primary">
+                        {request.title}
+                      </span>
+                      <Badge variant="outline" data-audit-request-mode={request.mode}>
+                        {t(`audits.mode.${request.mode}`)}
+                      </Badge>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                      <Badge variant="outline" data-audit-request-scope={request.scope}>
+                        {t("audits.requestScope")}: {t(`audits.scope.${request.scope}`)}
+                      </Badge>
+                      {request.mode === "auto_create" ? (
+                        <>
+                          <Badge
+                            variant="outline"
+                            data-audit-request-threshold={request.auto_threshold}
+                          >
+                            {t("audits.requestThresholdShort", {
+                              severity: t(`audits.severity.${request.auto_threshold}`),
+                            })}
+                          </Badge>
+                          <Badge variant="outline" data-audit-request-max={request.auto_max_tasks}>
+                            {t("audits.requestMaxShort", {
+                              count: request.auto_max_tasks,
+                            })}
+                          </Badge>
+                        </>
+                      ) : null}
+                      {request.budget_micros !== undefined ? (
+                        <Badge variant="outline" data-audit-request-budget-display="true">
+                          {i18n.formatCost(request.budget_micros)}
+                        </Badge>
+                      ) : null}
+                      <span data-audit-request-status={request.task_status}>
+                        {t("audits.requestTaskStatus", {
+                          status: t(`status.${request.task_status}`),
+                        })}
+                      </span>
+                      {request.auto_created_count > 0 ? (
+                        <Badge
+                          variant="success"
+                          data-audit-request-auto-created={request.auto_created_count}
+                        >
+                          {t("audits.requestAutoCreated", {
+                            count: i18n.formatNumber(request.auto_created_count),
+                          })}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    {request.focus_note ? (
+                      <p
+                        data-audit-request-focus-display="true"
+                        className="whitespace-pre-wrap break-words text-secondary"
+                      >
+                        {t("audits.requestFocusLabel", { note: request.focus_note })}
+                      </p>
+                    ) : null}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[10px] text-muted">
+                        {t("audits.requestTask", { id: request.task_id })}
+                      </span>
+                      {request.report_id ? (
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          className="ml-auto"
+                          data-audit-request-open-report={request.report_id}
+                          onClick={() => openReport(request.report_id!)}
+                        >
+                          {t("audits.openReport")}
+                        </Button>
+                      ) : null}
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className={request.report_id ? "" : "ml-auto"}
+                        data-audit-request-open-task={request.task_id}
+                        onClick={() => onSelectTask(request.task_id)}
+                      >
+                        {t("audits.openTask")}
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
           <section aria-label={t("audits.reports")} className="grid content-start gap-2">
             <h3 className="text-xs font-semibold uppercase tracking-wide text-secondary">
               {t("audits.reports")}
@@ -412,6 +537,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
               </ul>
             ) : null}
           </section>
+          </div>
 
           <section
             aria-label={t("audits.detailTitle")}

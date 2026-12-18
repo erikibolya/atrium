@@ -9,6 +9,7 @@ import {
   type ArtifactView,
   type ArtifactPreviewDescriptorView,
   type AuditReportView,
+  type AuditRequestView,
   type AutonomyDecisionView,
   type AutonomyFeatureView,
   type AutonomyProposalView,
@@ -643,6 +644,27 @@ export function makeAuditReport(overrides: Partial<AuditReportView> = {}): Audit
   };
 }
 
+export function makeAuditRequest(
+  overrides: Partial<AuditRequestView> = {},
+): AuditRequestView {
+  return {
+    id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f20",
+    project_id: PROJECT_ID,
+    task_id: TASK_ID,
+    title: "Audit: Code — Checkout Revamp",
+    scope: "code",
+    mode: "report_only",
+    auto_threshold: "high",
+    auto_max_tasks: 8,
+    auto_created_count: 0,
+    task_status: "ready",
+    created_by: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e99",
+    created_at: "2026-12-16T10:00:00.000Z",
+    updated_at: "2026-12-16T10:00:00.000Z",
+    ...overrides,
+  };
+}
+
 export function makeMembership(
   overrides: Partial<MembershipView> = {},
 ): MembershipView {
@@ -927,6 +949,7 @@ export interface FakeState {
   autonomyProposals: AutonomyProposalView[];
   autonomyDecisions: AutonomyDecisionView[];
   auditReports: AuditReportView[];
+  auditRequests: AuditRequestView[];
   memberships: MembershipView[];
   artifacts: ArtifactView[];
 }
@@ -1025,6 +1048,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     autonomyProposals: options.state?.autonomyProposals ?? [makeAutonomyProposal()],
     autonomyDecisions: options.state?.autonomyDecisions ?? [makeAutonomyDecision()],
     auditReports: options.state?.auditReports ?? [makeAuditReport()],
+    auditRequests: options.state?.auditRequests ?? [],
     artifacts: options.state?.artifacts ?? [],
     memberships:
       options.state?.memberships ??
@@ -2901,6 +2925,32 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
           return true;
         }),
       );
+    },
+    async listAuditRequests(projectId, query) {
+      calls.push({ method: "listAuditRequests", args: [projectId, clone(query ?? {})] });
+      return clone(state.auditRequests.slice(0, query?.limit ?? 200));
+    },
+    async createAuditRequest(projectId, input) {
+      calls.push({ method: "createAuditRequest", args: [projectId, clone(input)] });
+      const scope = input.scope ?? "code";
+      const scopeLabel = scope === "code" ? "Code" : scope === "docs" ? "Docs" : "All";
+      const projectName =
+        state.projects.find((project) => project.id === projectId)?.name ?? "Project";
+      const created: AuditRequestView = makeAuditRequest({
+        id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(20 + state.auditRequests.length).padStart(2, "0")}`,
+        project_id: projectId,
+        task_id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e${String(50 + state.auditRequests.length).padStart(2, "0")}`,
+        title: `Audit: ${scopeLabel} — ${projectName}`,
+        scope,
+        mode: input.mode ?? "report_only",
+        auto_threshold: input.auto_threshold ?? "high",
+        auto_max_tasks: input.auto_max_tasks ?? 8,
+        budget_micros: input.budget_micros,
+        focus_note: input.focus_note?.trim() || undefined,
+        created_by: state.session.account.id,
+      });
+      state.auditRequests = [created, ...state.auditRequests];
+      return clone(created);
     },
     async getAuditReport(reportId) {
       calls.push({ method: "getAuditReport", args: [reportId] });
