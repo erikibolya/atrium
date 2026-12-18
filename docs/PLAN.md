@@ -234,7 +234,7 @@ evidence & knowledge learning;
 follow-up); [x] P9-11 temporary boost modes (planner, Duration/TaskSet/Auto backend + reaper/Auto
 reconcile, Budgets UI, board + Ops indicators, run-to-agent assignment + temporary-agent claim
 gating, supervisor agent-capacity planning, desktop roster role grouping/assigned-busy/legacy
-fallback and live status bar).
+fallback and live status bar, Designer selectors and Orchestrator system-managed singleton guard).
 Deferred: P9-12 Pixel Office/live roster UI. P9-13 optional runtime/UX extras are complete: MCP
 resources + single-agent get, per-worker hardware profile UI, deterministic hiring calculator,
 worker live OpenCode probe, task-scoped remediation chat and shared native provider adapter for
