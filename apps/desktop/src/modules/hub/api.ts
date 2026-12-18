@@ -79,6 +79,7 @@ import {
   type RoleExtPage,
   type RoleListQuery,
   type RoleView,
+  type RemediationChatView,
   type RunDetailView,
   type RunEventPage,
   type RunEventView,
@@ -400,6 +401,57 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "GET",
         path: `/api/v1/tasks/${encodeURIComponent(taskId)}/feedback`,
         query: { limit: 50 },
+      });
+      return data;
+    },
+
+    async openRemediationChat(
+      projectId,
+      taskId,
+      input?: { new?: boolean },
+    ): Promise<RemediationChatView> {
+      const { data } = await send<RemediationChatView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}/remediation-chat`,
+        body: input ?? {},
+      });
+      return data;
+    },
+
+    async getRemediationChat(
+      projectId,
+      taskId,
+      chatId,
+    ): Promise<RemediationChatView> {
+      const { data } = await send<RemediationChatView>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}/remediation-chat/${encodeURIComponent(chatId)}`,
+      });
+      return data;
+    },
+
+    async sendRemediationChatMessage(
+      projectId,
+      taskId,
+      chatId,
+      message,
+    ): Promise<RemediationChatView> {
+      const { data } = await send<RemediationChatView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}/remediation-chat/${encodeURIComponent(chatId)}/messages`,
+        body: { message },
+      });
+      return data;
+    },
+
+    async closeRemediationChat(
+      projectId,
+      taskId,
+      chatId,
+    ): Promise<RemediationChatView> {
+      const { data } = await send<RemediationChatView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}/remediation-chat/${encodeURIComponent(chatId)}/close`,
       });
       return data;
     },

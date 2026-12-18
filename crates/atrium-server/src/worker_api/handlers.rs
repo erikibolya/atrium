@@ -843,6 +843,20 @@ pub(crate) async fn heartbeat(
         .map_err(|error| internal_error("worker heartbeat update failed", &error))?
         .ok_or_else(|| forbidden_error("Worker registration is revoked."))?;
     let updated = map_worker_row(&row)?;
+    if let Some(live) = &body.opencode_live {
+        let live_value = serde_json::to_value(live)
+            .map_err(|error| internal_error("worker live probe encoding failed", &error))?;
+        let live_value = sanitize_json_value(&live_value, MAX_PAYLOAD_BYTES)?;
+        sqlx::query(
+            "UPDATE workers SET capabilities = jsonb_set(capabilities, '{opencode_live}', $2, true) \
+             WHERE id = $1",
+        )
+        .bind(worker_id)
+        .bind(Json(live_value))
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| internal_error("worker live probe update failed", &error))?;
+    }
 
     if updated.status != worker.status {
         let payload = worker_event_payload(

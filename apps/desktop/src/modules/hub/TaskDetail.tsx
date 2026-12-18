@@ -35,6 +35,7 @@ import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
 import type { HubPermissions } from "./permissions";
 import { PermanentDeleteDialog } from "./PermanentDeleteDialog";
+import { RemediationChatPanel } from "./RemediationChatPanel";
 import { TaskComments } from "./TaskComments";
 import {
   HubApiError,
@@ -909,6 +910,22 @@ export function TaskDetail({
               </ul>
             )}
           </PanelSection>
+
+          <RemediationChatPanel
+            api={api}
+            projectId={projectId}
+            taskId={taskId}
+            canWrite={canEditRetry}
+            onUseGuidance={
+              canEditRetry
+                ? (text) => {
+                    setRetryError(null);
+                    setRetryInput(text.slice(0, 1000));
+                    setRetryOpen(true);
+                  }
+                : undefined
+            }
+          />
 
           <TaskComments
             api={api}

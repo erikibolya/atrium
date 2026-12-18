@@ -71,6 +71,39 @@ fn request_for(dir: &Path, prompt: &str) -> PromptRunRequest {
 }
 
 #[tokio::test]
+async fn live_probe_reports_online_sessions_and_offline_honestly() {
+    let server = FakeOpenCodeServer::start(FakeServerConfig::default())
+        .await
+        .expect("start fake server");
+    let client = client_for(server.base_url());
+    let live = client.probe_live().await;
+    assert!(live.online);
+    assert_eq!(live.version.as_deref(), Some("0.15.2"));
+    assert_eq!(live.message, "OpenCode API reachable.");
+    assert_eq!(live.sessions.len(), 1);
+    assert_eq!(live.sessions[0].session_id, "ses_fake_1");
+    assert_eq!(live.sessions[0].status.as_deref(), Some("busy"));
+    assert_eq!(live.sessions[0].title.as_deref(), Some("Fake live session"));
+    assert!(live.probed_at.unix_millis() > 0);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port");
+    let port = listener.local_addr().expect("port").port();
+    drop(listener);
+    let mut config = OpenCodeConfig::new(&format!("http://127.0.0.1:{port}"));
+    config.health_timeout = std::time::Duration::from_millis(250);
+    config.connect_timeout = std::time::Duration::from_millis(250);
+    config.request_timeout = std::time::Duration::from_millis(250);
+    let offline = OpenCodeClient::new(config)
+        .expect("offline client")
+        .probe_live()
+        .await;
+    assert!(!offline.online);
+    assert!(offline.version.is_none());
+    assert!(offline.sessions.is_empty());
+    assert_eq!(offline.message, "OpenCode health probe failed.");
+}
+
+#[tokio::test]
 async fn happy_path_health_session_prompt_stream_transcript_stats() {
     let server = FakeOpenCodeServer::start(FakeServerConfig::default())
         .await

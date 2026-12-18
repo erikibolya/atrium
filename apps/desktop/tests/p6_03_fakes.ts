@@ -35,6 +35,7 @@ import {
   type ProjectMetricsView,
   type ProjectScheduleView,
   type ProjectView,
+  type RemediationChatView,
   type RoleDraftAssistantView,
   type RoleView,
   type RunDetailView,
@@ -644,6 +645,31 @@ export function makeAuditReport(overrides: Partial<AuditReportView> = {}): Audit
   };
 }
 
+export function makeRemediationChat(
+  overrides: Partial<RemediationChatView> = {},
+): RemediationChatView {
+  return {
+    id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fa1",
+    project_id: PROJECT_ID,
+    task_id: TASK_ID,
+    run_id: RUN_ID,
+    status: "active",
+    messages: [
+      {
+        id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fa2",
+        author: "system",
+        kind: "context",
+        content:
+          "Task: Add receipt PDF export\nRead-only notice: this conversation cannot edit files.",
+        created_at: "2026-12-16T10:00:00.000Z",
+      },
+    ],
+    created_at: "2026-12-16T10:00:00.000Z",
+    updated_at: "2026-12-16T10:00:00.000Z",
+    ...overrides,
+  };
+}
+
 export function makeAuditRequest(
   overrides: Partial<AuditRequestView> = {},
 ): AuditRequestView {
@@ -952,6 +978,7 @@ export interface FakeState {
   autonomyDecisions: AutonomyDecisionView[];
   auditReports: AuditReportView[];
   auditRequests: AuditRequestView[];
+  remediationChats: RemediationChatView[];
   memberships: MembershipView[];
   artifacts: ArtifactView[];
 }
@@ -1051,6 +1078,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     autonomyDecisions: options.state?.autonomyDecisions ?? [makeAutonomyDecision()],
     auditReports: options.state?.auditReports ?? [makeAuditReport()],
     auditRequests: options.state?.auditRequests ?? [],
+    remediationChats: options.state?.remediationChats ?? [],
     artifacts: options.state?.artifacts ?? [],
     memberships:
       options.state?.memberships ??
@@ -1609,6 +1637,100 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         task_revision: state.task.revision,
         retry_guidance: state.task.retry_guidance,
       });
+    },
+    async openRemediationChat(projectId, taskId, input) {
+      calls.push({ method: "openRemediationChat", args: [projectId, taskId, clone(input ?? {})] });
+      const existing = state.remediationChats.find(
+        (chat) => chat.project_id === projectId && chat.task_id === taskId && chat.status !== "closed",
+      );
+      if (existing && !input?.new) return clone(existing);
+      if (existing && input?.new) {
+        existing.status = "closed";
+        existing.closed_at = "2026-12-16T10:05:00.000Z";
+        existing.messages = [
+          ...existing.messages,
+          {
+            id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(70 + existing.messages.length).padStart(2, "0")}`,
+            author: "system",
+            kind: "notice",
+            content: "Conversation closed.",
+            created_at: "2026-12-16T10:05:00.000Z",
+          },
+        ];
+      }
+      const created = makeRemediationChat({
+        id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(80 + state.remediationChats.length).padStart(2, "0")}`,
+        project_id: projectId,
+        task_id: taskId,
+        run_id: state.runs[0]?.id,
+        status: "active",
+      });
+      state.remediationChats = [...state.remediationChats, created];
+      return clone(created);
+    },
+    async getRemediationChat(projectId, taskId, chatId) {
+      calls.push({ method: "getRemediationChat", args: [projectId, taskId, chatId] });
+      const chat = state.remediationChats.find(
+        (item) => item.id === chatId && item.project_id === projectId && item.task_id === taskId,
+      );
+      if (!chat) throw new HubApiError(404, { code: "not_found", message: "Chat not found." });
+      return clone(chat);
+    },
+    async sendRemediationChatMessage(projectId, taskId, chatId, message) {
+      calls.push({
+        method: "sendRemediationChatMessage",
+        args: [projectId, taskId, chatId, message],
+      });
+      const chat = state.remediationChats.find(
+        (item) => item.id === chatId && item.project_id === projectId && item.task_id === taskId,
+      );
+      if (!chat) throw new HubApiError(404, { code: "not_found", message: "Chat not found." });
+      if (chat.status === "closed") {
+        throw new HubApiError(409, { code: "conflict", message: "Conversation is closed." });
+      }
+      const stamp = "2026-12-16T10:01:00.000Z";
+      chat.messages = [
+        ...chat.messages,
+        {
+          id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(90 + chat.messages.length).padStart(2, "0")}`,
+          author: "human",
+          kind: "message",
+          content: message.replace(/token=\S+/g, "token=[REDACTED]"),
+          created_at: stamp,
+        },
+        {
+          id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(95 + chat.messages.length).padStart(2, "0")}`,
+          author: "agent",
+          kind: "message",
+          content: "Inspect the failing pagination test and rerun verification.",
+          created_at: stamp,
+        },
+      ];
+      chat.status = "active";
+      chat.updated_at = stamp;
+      return clone(chat);
+    },
+    async closeRemediationChat(projectId, taskId, chatId) {
+      calls.push({ method: "closeRemediationChat", args: [projectId, taskId, chatId] });
+      const chat = state.remediationChats.find(
+        (item) => item.id === chatId && item.project_id === projectId && item.task_id === taskId,
+      );
+      if (!chat) throw new HubApiError(404, { code: "not_found", message: "Chat not found." });
+      if (chat.status !== "closed") {
+        chat.status = "closed";
+        chat.closed_at = "2026-12-16T10:02:00.000Z";
+        chat.messages = [
+          ...chat.messages,
+          {
+            id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f${String(60 + chat.messages.length).padStart(2, "0")}`,
+            author: "system",
+            kind: "notice",
+            content: "Conversation closed.",
+            created_at: "2026-12-16T10:02:00.000Z",
+          },
+        ];
+      }
+      return clone(chat);
     },
     async listTaskComments(taskId) {
       calls.push({ method: "listTaskComments", args: [taskId] });

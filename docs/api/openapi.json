@@ -4240,6 +4240,17 @@
             "$ref": "#/components/schemas/WorkerLoad",
             "description": "Slot usage."
           },
+          "opencode_live": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkerOpenCodeLive"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest bounded worker-local `OpenCode` live probe snapshot."
+          },
           "status": {
             "$ref": "#/components/schemas/WorkerRuntimeStatus",
             "description": "Runtime status."
@@ -9537,6 +9548,17 @@
             "$ref": "#/components/schemas/OpencodeCapability",
             "description": "`OpenCode` capability."
           },
+          "opencode_live": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkerOpenCodeLive"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest worker-local `OpenCode` live probe snapshot (stored by the server on heartbeat)."
+          },
           "renderers": {
             "default": [],
             "description": "Installed renderer adapters.",
@@ -9765,6 +9787,73 @@
         "required": [
           "capacity_slots",
           "used_slots"
+        ],
+        "type": "object"
+      },
+      "WorkerOpenCodeLive": {
+        "additionalProperties": false,
+        "description": "Bounded live `OpenCode` probe snapshot reported by the worker.",
+        "properties": {
+          "message": {
+            "description": "Fixed, redacted status message.",
+            "type": "string"
+          },
+          "online": {
+            "description": "True when the local `OpenCode` health endpoint answered and active sessions were read.",
+            "type": "boolean"
+          },
+          "probed_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Probe timestamp."
+          },
+          "sessions": {
+            "default": [],
+            "description": "Active sessions (at most 16).",
+            "items": {
+              "$ref": "#/components/schemas/WorkerOpenCodeLiveSession"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "Reported `OpenCode` version, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message",
+          "online",
+          "probed_at"
+        ],
+        "type": "object"
+      },
+      "WorkerOpenCodeLiveSession": {
+        "additionalProperties": false,
+        "description": "One active `OpenCode` session reported by the worker-local live probe.",
+        "properties": {
+          "session_id": {
+            "description": "Session id reported by the local `OpenCode` server.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Optional session status/type label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "description": "Optional bounded session title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "session_id"
         ],
         "type": "object"
       },

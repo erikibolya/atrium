@@ -798,6 +798,8 @@ pub struct WorkerRuntime {
     updates: Option<Arc<WorkerUpdateBridge>>,
     checkout_sync_policy: Option<CheckoutSyncPolicy>,
     delete_cleanup_polling: bool,
+    opencode_live: Arc<StdMutex<Option<atrium_contracts::worker::WorkerOpenCodeLive>>>,
+    opencode_live_inflight: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for WorkerRuntime {
@@ -838,6 +840,8 @@ impl WorkerRuntime {
             updates: None,
             checkout_sync_policy: None,
             delete_cleanup_polling: false,
+            opencode_live: Arc::new(StdMutex::new(None)),
+            opencode_live_inflight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -865,6 +869,8 @@ impl WorkerRuntime {
             updates: None,
             checkout_sync_policy: None,
             delete_cleanup_polling: false,
+            opencode_live: Arc::new(StdMutex::new(None)),
+            opencode_live_inflight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1420,6 +1426,7 @@ impl WorkerRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
     async fn heartbeat_once(
         &self,
         worker_id: WorkerId,
@@ -1429,6 +1436,23 @@ impl WorkerRuntime {
         lease_ttl_ms: u64,
         shutdown: &Cancellation,
     ) -> HeartbeatAction {
+        if !self.opencode_live_inflight.swap(true, Ordering::SeqCst) {
+            let probe_config = self.services.opencode_config().clone();
+            let cache = Arc::clone(&self.opencode_live);
+            let inflight = Arc::clone(&self.opencode_live_inflight);
+            tokio::spawn(async move {
+                let live = probe_opencode_live(&probe_config).await;
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = live;
+                }
+                inflight.store(false, Ordering::SeqCst);
+            });
+        }
+        let opencode_live_snapshot = self
+            .opencode_live
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
         let snapshot = state.active_snapshot();
         let used_slots = u32::try_from(snapshot.len()).unwrap_or(u32::MAX);
         let active_leases: Vec<ActiveLease> =
@@ -1453,6 +1477,7 @@ impl WorkerRuntime {
             build_commit: build_commit(),
             capabilities_digest: self.capabilities_digest.clone(),
             capabilities: None,
+            opencode_live: opencode_live_snapshot,
         };
         let _ = lease_ttl_ms;
         match self.client.heartbeat(&request).await {
@@ -2291,6 +2316,26 @@ fn sanitize_event_payload(redaction: &RedactionConfig, payload: &Value) -> Value
     })
 }
 
+async fn probe_opencode_live(
+    config: &OpenCodeConfig,
+) -> Option<atrium_contracts::worker::WorkerOpenCodeLive> {
+    let mut probe_config = config.clone();
+    probe_config.health_timeout = probe_config.health_timeout.min(Duration::from_millis(1500));
+    probe_config.request_timeout = probe_config
+        .request_timeout
+        .min(Duration::from_millis(1500));
+    let Ok(client) = crate::opencode::OpenCodeClient::new(probe_config) else {
+        return Some(atrium_contracts::worker::WorkerOpenCodeLive {
+            online: false,
+            version: None,
+            message: "OpenCode configuration is invalid.".to_owned(),
+            sessions: Vec::new(),
+            probed_at: timestamp_now(),
+        });
+    };
+    Some(client.probe_live().await)
+}
+
 fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
     let git_version = config.detected_git_version();
     let mut toolchains = Vec::new();
@@ -2315,6 +2360,7 @@ fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
     }
     let hardware = config.hardware_profile();
     WorkerCapabilities {
+        opencode_live: None,
         hardware: Some(atrium_contracts::worker::WorkerHardwareProfile {
             logical_cores: hardware.logical_cores,
             physical_cores: hardware.physical_cores,

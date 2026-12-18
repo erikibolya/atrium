@@ -299,6 +299,7 @@ async fn seed_agent_token(
 
 fn capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        opencode_live: None,
         hardware: None,
         labels: Vec::new(),
         command_kinds: CommandKind::P2_KINDS.to_vec(),
@@ -789,6 +790,7 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
     assert_eq!(stale_rows, 1);
 
     let heartbeat = HeartbeatRequest {
+        opencode_live: None,
         worker_id,
         status: WorkerRuntimeStatus::Busy,
         active_leases: Vec::new(),
@@ -847,6 +849,7 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
 
     // Transition to stale emits worker.stale_build once.
     let stale_heartbeat = HeartbeatRequest {
+        opencode_live: None,
         worker_id,
         status: WorkerRuntimeStatus::Idle,
         active_leases: Vec::new(),
@@ -914,6 +917,7 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
         .await
         .expect("cancel command");
     let cancel_heartbeat = HeartbeatRequest {
+        opencode_live: None,
         worker_id,
         status: WorkerRuntimeStatus::Busy,
         active_leases: vec![atrium_contracts::worker::ActiveLease {

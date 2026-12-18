@@ -686,6 +686,56 @@ function WorkerDetail({
       </section>
 
       <section
+        aria-label={t("workers.opencodeLive")}
+        data-testid="worker-opencode-live"
+        className="rounded-sm border border-subtle p-2"
+      >
+        <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          {t("workers.opencodeLive")}
+        </h2>
+        {detail.capabilities?.opencode_live ? (
+          <dl className="m-0">
+            <KeyValue label={t("workers.status")}>
+              <StateBadge
+                state={detail.capabilities.opencode_live.online ? "normal" : "warning"}
+                label={
+                  detail.capabilities.opencode_live.online
+                    ? t("workers.online")
+                    : t("workers.offline")
+                }
+              />
+            </KeyValue>
+            <KeyValue label={t("workers.liveVersion")} mono>
+              {detail.capabilities.opencode_live.version ?? t("common.unknown")}
+            </KeyValue>
+            <KeyValue label={t("workers.liveMessage")}>
+              {detail.capabilities.opencode_live.message}
+            </KeyValue>
+            <KeyValue label={t("workers.liveProbedAt")}>
+              {formatDateTime(detail.capabilities.opencode_live.probed_at)}
+            </KeyValue>
+            <KeyValue label={t("workers.liveSessions")}>
+              {(detail.capabilities.opencode_live.sessions ?? []).length > 0 ? (
+                <ul className="m-0 grid gap-1 p-0">
+                  {(detail.capabilities.opencode_live.sessions ?? []).map((session) => (
+                    <li key={session.session_id} data-live-session={session.session_id}>
+                      <span className="font-mono">{session.session_id}</span>
+                      {session.status ? ` · ${session.status}` : ""}
+                      {session.title ? ` · ${session.title}` : ""}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                t("workers.liveNoSessions")
+              )}
+            </KeyValue>
+          </dl>
+        ) : (
+          <p className="m-0 text-[11px] text-muted">{t("workers.liveNotProbed")}</p>
+        )}
+      </section>
+
+      <section
         aria-label={t("workers.hardware")}
         data-testid="worker-hardware"
         className="rounded-sm border border-subtle p-2"

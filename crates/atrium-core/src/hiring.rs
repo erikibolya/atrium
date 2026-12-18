@@ -58,7 +58,7 @@ impl HiringConfidence {
 pub struct HiringEvidence {
     /// Enabled agents assigned to the role.
     pub active_agents: u32,
-    /// Active runs (starting/running/waiting_for_approval) for the role.
+    /// Active runs (`starting`/`running`/`waiting_for_approval`) for the role.
     pub active_runs: u32,
     /// Ready tasks that still have attempts remaining.
     pub queue_depth: u32,

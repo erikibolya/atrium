@@ -238,6 +238,99 @@ pub struct WorkerHardwareProfile {
     pub total_ram_bytes: u64,
 }
 
+/// One active `OpenCode` session reported by the worker-local live probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerOpenCodeLiveSession {
+    /// Session id reported by the local `OpenCode` server.
+    pub session_id: String,
+    /// Optional session status/type label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Optional bounded session title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Bounded live `OpenCode` probe snapshot reported by the worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerOpenCodeLive {
+    /// True when the local `OpenCode` health endpoint answered and active sessions were read.
+    pub online: bool,
+    /// Reported `OpenCode` version, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Fixed, redacted status message.
+    pub message: String,
+    /// Active sessions (at most 16).
+    #[serde(default)]
+    pub sessions: Vec<WorkerOpenCodeLiveSession>,
+    /// Probe timestamp.
+    pub probed_at: Timestamp,
+}
+
+impl Validate for WorkerOpenCodeLive {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        validate_worker_opencode_live(&mut issues, "", Some(self));
+        issues
+    }
+}
+
+fn validate_worker_opencode_live(
+    issues: &mut Vec<ValidationIssue>,
+    prefix: &str,
+    live: Option<&WorkerOpenCodeLive>,
+) {
+    let Some(live) = live else {
+        return;
+    };
+    if live.message.trim().is_empty() {
+        issues.push(ValidationIssue::body(
+            format!("{prefix}/message"),
+            "required",
+            "Must not be empty.",
+        ));
+    } else if live.message.chars().count() > 300 {
+        issues.push(ValidationIssue::body(
+            format!("{prefix}/message"),
+            "too_long",
+            "Must be at most 300 characters.",
+        ));
+    }
+    if let Some(version) = live.version.as_deref() {
+        push_optional_text(issues, &format!("{prefix}/version"), Some(version), 64);
+    }
+    if live.sessions.len() > 16 {
+        issues.push(ValidationIssue::body(
+            format!("{prefix}/sessions"),
+            "too_many",
+            "At most 16 active sessions may be reported.",
+        ));
+    }
+    for (index, session) in live.sessions.iter().enumerate() {
+        push_required_text(
+            issues,
+            &format!("{prefix}/sessions/{index}/session_id"),
+            &session.session_id,
+            128,
+        );
+        push_optional_text(
+            issues,
+            &format!("{prefix}/sessions/{index}/status"),
+            session.status.as_deref(),
+            200,
+        );
+        push_optional_text(
+            issues,
+            &format!("{prefix}/sessions/{index}/title"),
+            session.title.as_deref(),
+            200,
+        );
+    }
+}
+
 /// Worker capabilities block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -267,6 +360,9 @@ pub struct WorkerCapabilities {
     /// Hardware profile detected by the worker at startup (additive, optional for legacy workers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<WorkerHardwareProfile>,
+    /// Latest worker-local `OpenCode` live probe snapshot (stored by the server on heartbeat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_live: Option<WorkerOpenCodeLive>,
 }
 
 fn validate_worker_hardware(
@@ -429,6 +525,11 @@ impl Validate for RegisterRequest {
             "/capabilities/hardware",
             self.capabilities.hardware.as_ref(),
         );
+        validate_worker_opencode_live(
+            &mut issues,
+            "/capabilities/opencode_live",
+            self.capabilities.opencode_live.as_ref(),
+        );
         for mut issue in self.capacity.validation_issues() {
             issue.path = format!("/capacity{}", issue.path);
             issues.push(issue);
@@ -531,6 +632,9 @@ pub struct HeartbeatRequest {
     /// Optional capability refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<WorkerCapabilities>,
+    /// Latest bounded worker-local `OpenCode` live probe snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_live: Option<WorkerOpenCodeLive>,
 }
 
 impl Validate for HeartbeatRequest {
@@ -550,7 +654,13 @@ impl Validate for HeartbeatRequest {
                 "/capabilities/hardware",
                 capabilities.hardware.as_ref(),
             );
+            validate_worker_opencode_live(
+                &mut issues,
+                "/capabilities/opencode_live",
+                capabilities.opencode_live.as_ref(),
+            );
         }
+        validate_worker_opencode_live(&mut issues, "/opencode_live", self.opencode_live.as_ref());
         if self.load.capacity_slots == 0 {
             issues.push(ValidationIssue::body(
                 "/load/capacity_slots",

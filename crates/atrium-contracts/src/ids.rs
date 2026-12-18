@@ -332,6 +332,16 @@ define_id!(
     "audit request id"
 );
 define_id!(
+    /// Stable identifier of one task-scoped remediation chat conversation.
+    RemediationChatId,
+    "remediation chat id"
+);
+define_id!(
+    /// Stable identifier of one persisted remediation chat message.
+    RemediationChatMessageId,
+    "remediation chat message id"
+);
+define_id!(
     /// Stable identifier of a user account.
     AccountId,
     "account id"

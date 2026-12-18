@@ -229,6 +229,30 @@ export interface ReviewDecisionView {
 
 export interface FeedbackDecisionView extends ReviewDecisionView {}
 
+export type RemediationChatStatus = "active" | "waiting" | "closed" | "unavailable";
+export type RemediationChatAuthor = "human" | "agent" | "system";
+export type RemediationChatMessageKind = "context" | "message" | "notice";
+
+export interface RemediationChatMessageView {
+  id: string;
+  author: RemediationChatAuthor;
+  kind: RemediationChatMessageKind;
+  content: string;
+  created_at: string;
+}
+
+export interface RemediationChatView {
+  id: string;
+  project_id: string;
+  task_id: string;
+  run_id?: string;
+  status: RemediationChatStatus;
+  messages: RemediationChatMessageView[];
+  created_at: string;
+  updated_at: string;
+  closed_at?: string;
+}
+
 export interface TaskFeedbackView {
   task_id: string;
   project_id: string;
@@ -1859,6 +1883,27 @@ export interface HubApi {
     input: PermanentDeleteTaskInput,
   ): Promise<PermanentDeleteTaskResponse>;
   getTaskFeedback(taskId: string): Promise<TaskFeedbackView>;
+  openRemediationChat(
+    projectId: string,
+    taskId: string,
+    input?: { new?: boolean },
+  ): Promise<RemediationChatView>;
+  getRemediationChat(
+    projectId: string,
+    taskId: string,
+    chatId: string,
+  ): Promise<RemediationChatView>;
+  sendRemediationChatMessage(
+    projectId: string,
+    taskId: string,
+    chatId: string,
+    message: string,
+  ): Promise<RemediationChatView>;
+  closeRemediationChat(
+    projectId: string,
+    taskId: string,
+    chatId: string,
+  ): Promise<RemediationChatView>;
   listTaskComments(taskId: string): Promise<CommentView[]>;
   createTaskComment(taskId: string, input: CreateCommentInput): Promise<CommentView>;
   updateComment(commentId: string, input: UpdateCommentInput): Promise<CommentView>;

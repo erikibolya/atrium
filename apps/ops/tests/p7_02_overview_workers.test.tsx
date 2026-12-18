@@ -159,6 +159,11 @@ describe("Ops overview and workers views", () => {
     const buildInput = within(capacity).getByLabelText("Build capacity override");
     expect(capacityInput).toHaveValue(2);
     expect(buildInput).toHaveValue(3);
+    const live = within(detailPanel).getByTestId("worker-opencode-live");
+    expect(within(live).getByText("OpenCode live probe")).toBeInTheDocument();
+    expect(within(live).getByText("Online")).toBeInTheDocument();
+    expect(within(live).getByText("OpenCode API reachable.")).toBeInTheDocument();
+    expect(within(live).getByText(/ses_live_1/)).toBeInTheDocument();
     const hardware = within(detailPanel).getByTestId("worker-hardware");
     expect(within(hardware).getByText("Hardware profile")).toBeInTheDocument();
     expect(within(hardware).getByText("Logical cores")).toBeInTheDocument();

@@ -1576,6 +1576,7 @@ async fn one_shot_server(
 
 fn sample_heartbeat_request() -> HeartbeatRequest {
     HeartbeatRequest {
+        opencode_live: None,
         worker_id: id_worker(),
         status: WorkerRuntimeStatus::Idle,
         active_leases: Vec::new(),

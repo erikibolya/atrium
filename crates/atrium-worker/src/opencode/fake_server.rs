@@ -314,6 +314,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) -> st
             )
             .await?;
         }
+        ("GET", "/api/session/active") => {
+            let mut data = serde_json::Map::new();
+            data.insert(
+                state.config.session_id.clone(),
+                serde_json::json!({ "type": "busy", "title": "Fake live session" }),
+            );
+            write_json(&mut stream, 200, "OK", &serde_json::json!({ "data": data })).await?;
+        }
         ("POST", "/api/session") => {
             let body: serde_json::Value =
                 serde_json::from_str(&request.body).unwrap_or_else(|_| serde_json::json!({}));

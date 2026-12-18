@@ -309,6 +309,13 @@ export function fixtureWorkerDetail(): OpsWorkerDetailView {
       renderers: [{ name: "playwright-web", adapter_version: "0.1.0", protocol_versions: [1] }],
       opencode: { version: "0.15.2" },
       hardware: { logical_cores: 8, physical_cores: 4, total_ram_bytes: 16 * 1024 ** 3 },
+      opencode_live: {
+        online: true,
+        version: "0.15.2",
+        message: "OpenCode API reachable.",
+        sessions: [{ session_id: "ses_live_1", status: "busy", title: "Builder session" }],
+        probed_at: NOW,
+      },
     },
     toolchains: [{ name: "node", version: "22.11.0", path_class: "project_local" }],
     capacity_labels: ["wsl", "gpu-none"],

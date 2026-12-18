@@ -266,6 +266,13 @@ export interface OpsWorkerDetailView extends WorkerHealthView {
       physical_cores?: number;
       total_ram_bytes?: number;
     };
+    opencode_live?: {
+      online: boolean;
+      version?: string;
+      message: string;
+      sessions?: Array<{ session_id: string; status?: string; title?: string }>;
+      probed_at: string;
+    };
     [key: string]: unknown;
   };
   toolchains?: Array<{ name: string; version: string; path_class?: string }>;

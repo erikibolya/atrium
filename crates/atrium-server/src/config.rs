@@ -12,6 +12,11 @@ use atrium_contracts::worker::{DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS, R
 use thiserror::Error;
 use url::Url;
 
+use crate::ai::{
+    AI_API_KEY_ENV, AI_BASE_URL_ENV, AI_MODEL_ENV, AI_PROVIDER_ENV, AI_TIMEOUT_MS_ENV,
+    DEFAULT_AI_TIMEOUT_MS, MAX_AI_TIMEOUT_MS, MIN_AI_TIMEOUT_MS, ProviderConfig, ProviderMode,
+};
+
 /// Environment variable holding the PostgreSQL connection URL.
 pub const DATABASE_URL_ENV: &str = "DATABASE_URL";
 /// Environment variable holding the server listen address (`IP:port`).
@@ -88,6 +93,7 @@ pub struct ServerConfig {
     worker_offline_after_ms: u64,
     agent_timeout_ms: u64,
     ops_ui_dir: PathBuf,
+    ai_provider: ProviderConfig,
 }
 
 impl ServerConfig {
@@ -184,6 +190,7 @@ impl ServerConfig {
         )?;
         let ops_ui_dir =
             lookup_value(&lookup, OPS_UI_DIR_ENV).map_or_else(default_ops_ui_dir, PathBuf::from);
+        let ai_provider = parse_ai_provider(&lookup)?;
 
         Ok(Self {
             database_url,
@@ -200,6 +207,7 @@ impl ServerConfig {
             worker_offline_after_ms,
             agent_timeout_ms,
             ops_ui_dir,
+            ai_provider,
         })
     }
 
@@ -308,6 +316,12 @@ impl ServerConfig {
         &self.ops_ui_dir
     }
 
+    /// Native text-provider configuration (disabled by default).
+    #[must_use]
+    pub const fn ai_provider(&self) -> &ProviderConfig {
+        &self.ai_provider
+    }
+
     /// Returns the database URL with any password redacted.
     #[must_use]
     pub fn redacted_database_url(&self) -> String {
@@ -342,6 +356,7 @@ impl fmt::Debug for ServerConfig {
             .field("worker_offline_after_ms", &self.worker_offline_after_ms)
             .field("agent_timeout_ms", &self.agent_timeout_ms)
             .field("ops_ui_dir", &self.ops_ui_dir)
+            .field("ai_provider", &self.ai_provider)
             .finish()
     }
 }
@@ -372,6 +387,69 @@ pub enum ConfigError {
     /// A numeric environment variable is outside its accepted range.
     #[error("{0} is out of range")]
     OutOfRange(&'static str),
+    /// `ATRIUM_AI_PROVIDER` is not a supported provider mode.
+    #[error("ATRIUM_AI_PROVIDER must be disabled or openai_compatible")]
+    InvalidAiProviderMode,
+    /// `ATRIUM_AI_BASE_URL` is missing or not a valid HTTP(S) URL without credentials.
+    #[error(
+        "ATRIUM_AI_BASE_URL must be a valid http(s) URL without credentials when the AI provider is enabled"
+    )]
+    InvalidAiProviderBaseUrl,
+    /// `ATRIUM_AI_MODEL` is missing or invalid.
+    #[error("ATRIUM_AI_MODEL must be a non-empty model id when the AI provider is enabled")]
+    InvalidAiProviderModel,
+    /// `ATRIUM_AI_API_KEY` contains control characters or is too long.
+    #[error("ATRIUM_AI_API_KEY contains invalid characters or is too long")]
+    InvalidAiProviderApiKey,
+}
+
+fn parse_ai_provider<F>(lookup: &F) -> Result<ProviderConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mode = match lookup_value(lookup, AI_PROVIDER_ENV) {
+        Some(value) => ProviderMode::parse(&value).ok_or(ConfigError::InvalidAiProviderMode)?,
+        None => ProviderMode::Disabled,
+    };
+    if mode == ProviderMode::Disabled {
+        return Ok(ProviderConfig::disabled());
+    }
+    let base_raw =
+        lookup_value(lookup, AI_BASE_URL_ENV).ok_or(ConfigError::InvalidAiProviderBaseUrl)?;
+    let parsed = Url::parse(&base_raw).map_err(|_| ConfigError::InvalidAiProviderBaseUrl)?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(ConfigError::InvalidAiProviderBaseUrl);
+    }
+    let base_url = base_raw.trim_end_matches('/').to_owned();
+    let model = lookup_value(lookup, AI_MODEL_ENV)
+        .filter(|value| !value.is_empty() && value.chars().count() <= 200)
+        .ok_or(ConfigError::InvalidAiProviderModel)?;
+    let api_key = match lookup_value(lookup, AI_API_KEY_ENV) {
+        Some(value) if !value.is_empty() => {
+            if value.chars().count() > 4096 || value.chars().any(char::is_control) {
+                return Err(ConfigError::InvalidAiProviderApiKey);
+            }
+            Some(value)
+        }
+        _ => None,
+    };
+    let timeout_ms = parse_bounded_u64(
+        AI_TIMEOUT_MS_ENV,
+        lookup_value(lookup, AI_TIMEOUT_MS_ENV).as_deref(),
+        DEFAULT_AI_TIMEOUT_MS,
+        MAX_AI_TIMEOUT_MS,
+    )?
+    .clamp(MIN_AI_TIMEOUT_MS, MAX_AI_TIMEOUT_MS);
+    Ok(ProviderConfig::new(
+        mode,
+        Some(base_url),
+        Some(model),
+        api_key,
+        timeout_ms,
+    ))
 }
 
 /// Redacts the password component of a PostgreSQL URL for safe logging.

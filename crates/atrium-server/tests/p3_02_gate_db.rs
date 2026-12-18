@@ -397,6 +397,7 @@ async fn claim_run_task_via_http(
         os: "linux".to_owned(),
         arch: "x86_64".to_owned(),
         capabilities: WorkerCapabilities {
+            opencode_live: None,
             hardware: None,
             labels: Vec::new(),
             command_kinds: vec![WireCommandKind::RunTask, WireCommandKind::MergeRun],

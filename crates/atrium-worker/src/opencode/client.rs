@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use atrium_contracts::worker::{WorkerOpenCodeLive, WorkerOpenCodeLiveSession};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant as TokioInstant;
 
@@ -252,6 +253,56 @@ impl OpenCodeClient {
             accepted_versions: accepted,
             health_path,
         })
+    }
+
+    /// Bounded, read-only live probe of the local `OpenCode` health and active-session surface.
+    ///
+    /// Never launches a process, never mutates a session and never includes raw transport errors.
+    pub async fn probe_live(&self) -> WorkerOpenCodeLive {
+        let at = crate::protocol::timestamp_now();
+        let cancel = CancelToken::new();
+        let health_timeout = self.resolved.config.health_timeout;
+        let health = match self.health_with_cancel(&cancel).await {
+            Ok(health) => health,
+            Err(_) => {
+                return WorkerOpenCodeLive {
+                    online: false,
+                    version: None,
+                    message: "OpenCode health probe failed.".to_owned(),
+                    sessions: Vec::new(),
+                    probed_at: at,
+                };
+            }
+        };
+        let version = Some(self.redactor.bounded(&health.version, 64));
+        let query_timeout = health_timeout.min(Duration::from_secs(2));
+        let value = match self
+            .get_json_value(
+                "active sessions",
+                "/api/session/active",
+                query_timeout,
+                &cancel,
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(_) => {
+                return WorkerOpenCodeLive {
+                    online: false,
+                    version,
+                    message: "OpenCode active-session query failed.".to_owned(),
+                    sessions: Vec::new(),
+                    probed_at: at,
+                };
+            }
+        };
+        WorkerOpenCodeLive {
+            online: true,
+            version,
+            message: "OpenCode API reachable.".to_owned(),
+            sessions: parse_active_sessions(&value, &self.redactor),
+            probed_at: at,
+        }
     }
 
     /// Creates a session, then selects the agent and model when configured/requested.
@@ -1113,6 +1164,77 @@ fn encode_path_segment(value: &str) -> String {
         }
     }
     out
+}
+
+fn parse_active_sessions(value: &Value, redactor: &Redactor) -> Vec<WorkerOpenCodeLiveSession> {
+    const MAX_SESSIONS: usize = 16;
+    const MAX_ID_CHARS: usize = 128;
+    const MAX_LABEL_CHARS: usize = 200;
+    let Some(data) = value.get("data") else {
+        return Vec::new();
+    };
+    let mut sessions = Vec::new();
+    if let Some(map) = data.as_object() {
+        for (id, entry) in map {
+            if sessions.len() >= MAX_SESSIONS {
+                break;
+            }
+            let session_id = redactor.bounded(id.trim(), MAX_ID_CHARS);
+            if session_id.is_empty() {
+                continue;
+            }
+            let status = entry
+                .get("type")
+                .or_else(|| entry.get("status"))
+                .and_then(Value::as_str)
+                .map(|value| redactor.bounded(value.trim(), MAX_LABEL_CHARS))
+                .filter(|value| !value.is_empty());
+            let title = entry
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|value| redactor.bounded(value.trim(), MAX_LABEL_CHARS))
+                .filter(|value| !value.is_empty());
+            sessions.push(WorkerOpenCodeLiveSession {
+                session_id,
+                status,
+                title,
+            });
+        }
+    } else if let Some(items) = data.as_array() {
+        for item in items {
+            if sessions.len() >= MAX_SESSIONS {
+                break;
+            }
+            let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let session_id = redactor.bounded(id.trim(), MAX_ID_CHARS);
+            if session_id.is_empty() {
+                continue;
+            }
+            let status = item
+                .get("type")
+                .or_else(|| item.get("status"))
+                .and_then(Value::as_str)
+                .map(|value| redactor.bounded(value.trim(), MAX_LABEL_CHARS))
+                .filter(|value| !value.is_empty());
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|value| redactor.bounded(value.trim(), MAX_LABEL_CHARS))
+                .filter(|value| !value.is_empty());
+            sessions.push(WorkerOpenCodeLiveSession {
+                session_id,
+                status,
+                title,
+            });
+        }
+    }
+    sessions
 }
 
 fn extract_version(value: &Value) -> Option<String> {

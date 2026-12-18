@@ -56,6 +56,7 @@ fn worker_headers(token: &str) -> HeaderMap {
 
 fn worker_capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        opencode_live: None,
         hardware: None,
         labels: Vec::new(),
         command_kinds: vec![
@@ -979,4 +980,124 @@ async fn registration_persists_hardware_profile_and_rejects_invalid_bounds() {
     )
     .await;
     response.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+}
+
+#[tokio::test]
+async fn heartbeat_persists_bounded_opencode_live_probe_and_ops_detail_exposes_it() {
+    let Some(db) = migrated_test_db_or_skip("p905b_worker_live").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let owner = seed_account(&app.pool, "p905b-live-owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "p905b-live-proj", "P905b Live", owner).await;
+    let owner_session = login(&app, "p905b-live-owner@example.test").await;
+    let (token, _) =
+        create_agent_token(&app.pool, owner, &[project], ALL_WORKER_SCOPES, None).await;
+    let response = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/register",
+        worker_headers(&token),
+        Some(&register_body("p905b-live-worker", 2, Some(2), Some(2))),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    let registered: RegisterResponse =
+        serde_json::from_value(response.body).expect("register response");
+    let worker = registered.worker_id.as_uuid();
+
+    let live = json!({
+        "online": true,
+        "version": "0.15.2",
+        "message": "OpenCode API reachable.",
+        "sessions": [{
+            "session_id": "ses_live_1",
+            "status": "busy",
+            "title": "Builder session"
+        }],
+        "probed_at": NOW
+    });
+    let mut heartbeat = json!({
+        "worker_id": worker,
+        "status": WorkerRuntimeStatus::Idle,
+        "active_leases": [],
+        "load": { "used_slots": 0, "capacity_slots": 2, "recommended_capacity_slots": 2, "build_capacity_slots": 2 },
+        "version": "0.1.0",
+        "build_commit": "abc1234",
+        "capabilities_digest": "sha256:p905b-live",
+        "opencode_live": live
+    });
+    let response = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/heartbeat",
+        worker_headers(&token),
+        Some(&heartbeat),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+
+    let row = sqlx::query("SELECT capabilities FROM workers WHERE id = $1")
+        .bind(worker)
+        .fetch_one(&app.pool)
+        .await
+        .expect("worker row");
+    let capabilities: Json<Value> = row.get("capabilities");
+    assert_eq!(capabilities.0["opencode_live"]["online"], true);
+    assert_eq!(capabilities.0["opencode_live"]["version"], "0.15.2");
+    assert_eq!(
+        capabilities.0["opencode_live"]["sessions"][0]["session_id"],
+        "ses_live_1"
+    );
+
+    let detail = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/ops/workers/{worker}"),
+        owner_session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.text);
+    assert_eq!(detail.body["capabilities"]["opencode_live"]["online"], true);
+    assert_eq!(
+        detail.body["capabilities"]["opencode_live"]["message"],
+        "OpenCode API reachable."
+    );
+    assert_eq!(
+        detail.body["capabilities"]["opencode_live"]["sessions"][0]["title"],
+        "Builder session"
+    );
+
+    // Too many sessions fail contract validation before persistence.
+    let sessions: Vec<Value> = (0..17)
+        .map(|index| json!({"session_id": format!("ses_{index}")}))
+        .collect();
+    heartbeat["opencode_live"] = json!({
+        "online": true,
+        "message": "too many",
+        "sessions": sessions,
+        "probed_at": NOW
+    });
+    let invalid = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/heartbeat",
+        worker_headers(&token),
+        Some(&heartbeat),
+    )
+    .await;
+    invalid.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let row = sqlx::query("SELECT capabilities FROM workers WHERE id = $1")
+        .bind(worker)
+        .fetch_one(&app.pool)
+        .await
+        .expect("worker row");
+    let capabilities: Json<Value> = row.get("capabilities");
+    assert_eq!(
+        capabilities.0["opencode_live"]["sessions"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
 }

@@ -50,6 +50,7 @@ pub mod preferences;
 pub mod preview;
 pub mod projects;
 pub mod proof;
+pub mod remediation_chat;
 pub mod renderer;
 pub mod reviews;
 pub mod runs;
@@ -134,6 +135,12 @@ pub use projects::{
     ProjectView, RolePage, RoleView, UpdateAgentRequest, UpdateMembershipRequest,
     UpdateProjectRequest, UpdateRoleRequest, output_language_from_settings,
     output_language_from_settings_value, validate_project_settings,
+};
+pub use remediation_chat::{
+    MAX_REMEDIATION_CHAT_ANSWER_CHARS, MAX_REMEDIATION_CHAT_CONTEXT_CHARS,
+    MAX_REMEDIATION_CHAT_MESSAGE_CHARS, RemediationChatAuthor, RemediationChatMessageKind,
+    RemediationChatMessageView, RemediationChatOpenRequest, RemediationChatSendRequest,
+    RemediationChatStatus, RemediationChatView,
 };
 pub use renderer::{
     AdapterDescriptor, AdapterLogMessage, AdapterMessage, AdapterProgressMessage, LogLevel,

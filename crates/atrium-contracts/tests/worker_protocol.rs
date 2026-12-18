@@ -26,6 +26,7 @@ where
 
 fn sample_capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        opencode_live: None,
         hardware: None,
         command_kinds: CommandKind::ALL.to_vec(),
         sandboxes: vec![
@@ -189,6 +190,7 @@ fn worker_registration_fixture_and_validation() {
 #[test]
 fn heartbeat_claim_lease_and_worker_view_dtos() {
     let heartbeat = HeartbeatRequest {
+        opencode_live: None,
         worker_id: id(WORKER_ID),
         status: WorkerRuntimeStatus::Busy,
         active_leases: vec![ActiveLease {
@@ -1120,4 +1122,72 @@ fn worker_hardware_profile_is_additive_and_bounded() {
     assert!(paths.contains(&"/capabilities/hardware/logical_cores".to_owned()));
     assert!(paths.contains(&"/capabilities/hardware/physical_cores".to_owned()));
     assert!(paths.contains(&"/capabilities/hardware/total_ram_bytes".to_owned()));
+}
+
+#[test]
+fn worker_opencode_live_probe_is_additive_and_bounded() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/worker_register_request.json")).unwrap();
+    let legacy: RegisterRequest = serde_json::from_value(fixture.clone()).unwrap();
+    assert!(legacy.capabilities.opencode_live.is_none());
+    assert_eq!(serde_json::to_value(&legacy).unwrap(), fixture);
+
+    let live = WorkerOpenCodeLive {
+        online: true,
+        version: Some("0.15.2".to_owned()),
+        message: "OpenCode API reachable.".to_owned(),
+        sessions: vec![WorkerOpenCodeLiveSession {
+            session_id: "ses_live_1".to_owned(),
+            status: Some("busy".to_owned()),
+            title: Some("Builder session".to_owned()),
+        }],
+        probed_at: ts(CREATED_AT),
+    };
+    assert!(live.clone().validate().is_ok());
+    roundtrip(&live);
+
+    let mut heartbeat: HeartbeatRequest = serde_json::from_value(json!({
+        "worker_id": WORKER_ID,
+        "status": "idle",
+        "active_leases": [],
+        "load": { "used_slots": 0, "capacity_slots": 2 },
+        "version": "0.1.0",
+        "build_commit": "abc1234",
+        "capabilities_digest": "sha256:fixture"
+    }))
+    .expect("legacy heartbeat");
+    assert!(heartbeat.opencode_live.is_none());
+    heartbeat.opencode_live = Some(live.clone());
+    assert!(heartbeat.validate().is_ok());
+    let encoded = serde_json::to_value(&heartbeat).unwrap();
+    assert_eq!(
+        encoded["opencode_live"]["sessions"][0]["session_id"],
+        "ses_live_1"
+    );
+    roundtrip(&heartbeat);
+
+    let mut too_many = live.clone();
+    too_many.sessions = (0..17)
+        .map(|index| WorkerOpenCodeLiveSession {
+            session_id: format!("ses_{index}"),
+            status: None,
+            title: None,
+        })
+        .collect();
+    assert!(
+        too_many
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/sessions")
+    );
+    let mut blank_message = live;
+    blank_message.message = "   ".to_owned();
+    assert!(
+        blank_message
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/message")
+    );
 }

@@ -10,6 +10,8 @@
 //! Extension routes for roles/agents live in the existing projects handlers, which use the
 //! helpers in this module to validate team scope, desk uniqueness and capacity.
 
+use std::collections::BTreeMap;
+
 use atrium_contracts::common::{Metadata, PageQuery};
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::ValidationIssue;
@@ -24,6 +26,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::ai::{ProviderError, build_provider};
 use crate::audit::AuditRecord;
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
@@ -33,8 +36,8 @@ use crate::projects::access::{
 };
 use crate::projects::http::{
     CursorPosition, body_validation_failed, check_expected_revision, conflict_error,
-    database_error, decode_cursor, encode_cursor, json_ok, no_content_response, parse_if_match,
-    parse_path_uuid, parse_query, query_validation_failed, read_json_body,
+    database_error, decode_cursor, encode_cursor, internal_error, json_ok, no_content_response,
+    parse_if_match, parse_path_uuid, parse_query, query_validation_failed, read_json_body,
     read_json_body_or_default, timestamp_from_datetime, write_error,
 };
 use crate::queue::QueueActor;
@@ -269,7 +272,8 @@ pub struct RoleDraftAssistantRequest {
 /// Deterministic role draft response (never persisted automatically).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoleDraftAssistantView {
-    /// Always `deterministic_template` (no external runtime call was made).
+    /// `deterministic_template` when no native provider is configured, or `native_provider` when
+    /// the configured provider generated and validated the draft.
     pub source: String,
     /// Suggested role name.
     pub name: String,
@@ -1352,8 +1356,69 @@ async fn draft_role_assistant(
         .filter(|value| !value.is_empty())
         .map(|value| {
             let redacted = atrium_core::redaction::RedactionConfig::default().redact_text(value);
-            atrium_core::redaction::bound_text(&redacted, 2000)
+            atrium_core::redaction::bound_text(&redacted, 4000)
         });
+    let provider_config = state.config().ai_provider();
+    if provider_config.is_enabled() {
+        let project_context =
+            sqlx::query("SELECT name, default_branch, review_policy FROM projects WHERE id = $1")
+                .bind(project_id)
+                .fetch_one(tx.as_mut())
+                .await
+                .map_err(|error| internal_error("project context lookup failed", &error))?;
+        let project_name: String = project_context
+            .try_get("name")
+            .map_err(|error| internal_error("project name lookup failed", &error))?;
+        let default_branch: String = project_context
+            .try_get("default_branch")
+            .map_err(|error| internal_error("project branch lookup failed", &error))?;
+        let review_policy: String = project_context
+            .try_get("review_policy")
+            .map_err(|error| internal_error("project review policy lookup failed", &error))?;
+        let team_label = match body.team_id {
+            Some(team_id) => format!("team {team_id}"),
+            None => "shared library".to_owned(),
+        };
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        let provider = build_provider(provider_config)
+            .map_err(provider_api_error)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::DependencyUnavailable,
+                    "AI provider is not configured.",
+                )
+            })?;
+        let redactor = atrium_core::redaction::RedactionConfig::default();
+        let scrub = |value: &str, limit: usize| -> String {
+            atrium_core::redaction::bound_text(&redactor.redact_text(value), limit)
+        };
+        let system_prompt = "You draft exactly one Atrium role definition from the human brief. \
+            Return only one JSON object with exactly the keys name, key, agent_name, prompt, \
+            permissions and optionally model. name is 1-120 chars; key is lowercase snake_case \
+            1-64 chars; agent_name matches ^[A-Za-z0-9][A-Za-z0-9._-]*$ and is 1-120 chars; \
+            prompt is 1-16384 chars describing the role behaviour, verification and honest \
+            reporting; permissions is an object with only optional edit, shell and subagent keys \
+            whose values are allow, ask or deny; model is optional provider/model. Never include \
+            secrets, markdown fences or prose. Do not create, edit, run or approve anything; the \
+            draft is only a human-reviewed proposal.";
+        let user_prompt = format!(
+            "Project: {}\nDefault branch: {}\nReview policy: {}\nTeam scope: {}\nRole name hint: {}\nRole key hint: {}\nBrief: {}",
+            scrub(&project_name, 200),
+            scrub(&default_branch, 120),
+            scrub(&review_policy, 120),
+            scrub(&team_label, 200),
+            scrub(&name, 120),
+            scrub(&key, 64),
+            brief_clean.as_deref().unwrap_or("(no brief provided)"),
+        );
+        let raw = provider
+            .generate(system_prompt, &user_prompt)
+            .await
+            .map_err(provider_api_error)?;
+        let view =
+            parse_native_role_draft(&raw, &name, &key, body.team_id).map_err(provider_api_error)?;
+        return json_ok(&view, None);
+    }
     let prompt = match brief_clean {
         Some(brief) => format!(
             "You are {name}. Work only inside the assigned project, follow the task acceptance \
@@ -1381,6 +1446,157 @@ async fn draft_role_assistant(
     };
     tx.commit().await.map_err(|error| database_error(&error))?;
     json_ok(&view, None)
+}
+
+fn provider_api_error(error: ProviderError) -> ApiError {
+    ApiError::new(ErrorCode::DependencyUnavailable, error.safe_message())
+}
+
+fn valid_role_key(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= 64
+        && !trimmed.starts_with(|character: char| character.is_ascii_digit())
+        && trimmed.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        })
+}
+
+fn valid_agent_name(value: &str) -> bool {
+    let trimmed = value.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    trimmed.chars().count() <= 120
+        && first.is_ascii_alphanumeric()
+        && trimmed.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+        })
+}
+
+fn valid_model_ref(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 120 || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let base = trimmed.split_once('#').map_or(trimmed, |(base, _)| base);
+    let Some((provider, model)) = base.split_once('/') else {
+        return false;
+    };
+    !provider.is_empty()
+        && !model.is_empty()
+        && !provider.chars().any(char::is_whitespace)
+        && !model.chars().any(char::is_whitespace)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeRoleDraft {
+    name: String,
+    key: String,
+    agent_name: String,
+    #[serde(default)]
+    model: Option<String>,
+    prompt: String,
+    #[serde(default)]
+    permissions: BTreeMap<String, String>,
+}
+
+fn strip_single_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let rest = rest.strip_prefix("json").unwrap_or(rest).trim_start();
+        if let Some(inner) = rest.strip_suffix("```") {
+            return inner.trim();
+        }
+    }
+    trimmed
+}
+
+fn parse_native_role_draft(
+    raw: &str,
+    fallback_name: &str,
+    fallback_key: &str,
+    team_id: Option<Uuid>,
+) -> Result<RoleDraftAssistantView, ProviderError> {
+    let draft: NativeRoleDraft = serde_json::from_str(strip_single_json_fence(raw))
+        .map_err(|_| ProviderError::InvalidResponse)?;
+    let name = draft.name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err(ProviderError::InvalidResponse);
+    }
+    let key = if valid_role_key(&draft.key) {
+        draft.key.trim().to_owned()
+    } else if valid_role_key(fallback_key) {
+        fallback_key.trim().to_owned()
+    } else {
+        let derived = snake_case(&name);
+        if valid_role_key(&derived) {
+            derived
+        } else {
+            snake_case(fallback_name)
+        }
+    };
+    if !valid_role_key(&key) {
+        return Err(ProviderError::InvalidResponse);
+    }
+    let agent_name = if valid_agent_name(&draft.agent_name) {
+        draft.agent_name.trim().to_owned()
+    } else {
+        let derived = key.replace('_', "-");
+        if valid_agent_name(&derived) {
+            derived
+        } else {
+            return Err(ProviderError::InvalidResponse);
+        }
+    };
+    let redactor = atrium_core::redaction::RedactionConfig::default();
+    let prompt =
+        atrium_core::redaction::bound_text(&redactor.redact_text(draft.prompt.trim()), 16_384);
+    if prompt.trim().is_empty() {
+        return Err(ProviderError::InvalidResponse);
+    }
+    let model = match draft
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(model) if valid_model_ref(model) => Some(model.to_owned()),
+        Some(_) => return Err(ProviderError::InvalidResponse),
+        None => None,
+    };
+    let mut permissions = Metadata::new();
+    for (key, value) in &draft.permissions {
+        if !matches!(key.as_str(), "edit" | "shell" | "subagent")
+            || !matches!(value.as_str(), "allow" | "ask" | "deny")
+        {
+            return Err(ProviderError::InvalidResponse);
+        }
+        permissions.insert(key.clone(), json!(value));
+    }
+    permissions
+        .entry("edit".to_owned())
+        .or_insert_with(|| json!("ask"));
+    permissions
+        .entry("shell".to_owned())
+        .or_insert_with(|| json!("ask"));
+    permissions
+        .entry("subagent".to_owned())
+        .or_insert_with(|| json!("deny"));
+    Ok(RoleDraftAssistantView {
+        source: "native_provider".to_owned(),
+        name,
+        key,
+        agent_name,
+        model,
+        prompt,
+        permissions,
+        team_id,
+        requires_human_confirmation: true,
+    })
 }
 
 /// Returns the teams router merged by `build_router`.

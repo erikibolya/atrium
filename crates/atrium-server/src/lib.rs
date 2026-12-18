@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod accounts;
+pub mod ai;
 pub mod api;
 pub mod artifacts;
 pub mod audit;
@@ -41,6 +42,7 @@ pub mod preferences;
 pub mod preview;
 pub mod projects;
 pub mod queue;
+pub mod remediation_chat;
 pub mod review;
 pub mod runs;
 pub mod schedule;
@@ -212,6 +214,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(lifecycle::router())
         .merge(knowledge::router())
         .merge(audit_tasks::router())
+        .merge(remediation_chat::router())
         .merge(metrics::router())
         .merge(updates::router())
         .merge(mcp::router())

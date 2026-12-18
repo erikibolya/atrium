@@ -104,7 +104,7 @@ async fn visible_projects(
     Ok(views)
 }
 
-fn guarantee_payload() -> Result<Value, ResourceError> {
+fn guarantee_payload() -> Value {
     let mut specs: Vec<_> = MCP_TOOL_SPECS.iter().collect();
     specs.sort_by(|left, right| left.name.cmp(right.name));
     let tools: Vec<&str> = specs.iter().map(|spec| spec.name).collect();
@@ -117,7 +117,7 @@ fn guarantee_payload() -> Result<Value, ResourceError> {
             write_tools.push(spec.name);
         }
     }
-    Ok(json!({
+    json!({
         "readOnly": false,
         "readToolsReadOnly": true,
         "readTools": read_tools,
@@ -129,7 +129,7 @@ fn guarantee_payload() -> Result<Value, ResourceError> {
             "atrium://projects/{projectId}"
         ],
         "tools": tools,
-    }))
+    })
 }
 
 fn resource_result(
@@ -199,7 +199,7 @@ pub(crate) async fn read_resource(
     require_project_read(state, principal, context, "resources/read").await?;
     let actor = require_actor(principal).map_err(ResourceError::Http)?;
     if uri == MCP_RESOURCE_GUARANTEE_URI {
-        return resource_result(uri, &guarantee_payload()?);
+        return resource_result(uri, &guarantee_payload());
     }
     if uri == MCP_RESOURCE_PROJECTS_URI {
         let projects = visible_projects(state, &actor).await?;
