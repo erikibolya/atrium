@@ -119,6 +119,7 @@ export function fixtureOverview(): OpsOverviewView {
     server_time: NOW,
     as_of: NOW,
     as_of_seq: 42,
+    temporary_boosts: { active_boosts: 9, active_agents: 11 },
     runtime: {
       service: "atrium-server",
       version: "0.1.0",

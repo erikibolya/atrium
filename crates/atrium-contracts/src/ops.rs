@@ -1325,6 +1325,15 @@ pub struct OpsAlertsView {
     pub summary: OpsAlertSummaryView,
 }
 
+/// Active temporary externalist boost/agent summary for the Ops office overview.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OpsTemporaryBoostSummaryView {
+    /// Active unexpired temporary externalist boosts across projects.
+    pub active_boosts: u64,
+    /// Active temporary externalist agents belonging to active boosts.
+    pub active_agents: u64,
+}
+
 /// Response for `GET /api/v1/ops/overview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OpsOverviewView {
@@ -1348,6 +1357,8 @@ pub struct OpsOverviewView {
     pub storage: OpsStorageSummaryView,
     /// Alert state summary from the deterministic evaluator.
     pub alerts: OpsAlertSummaryView,
+    /// Active temporary externalist boost/agent indicator.
+    pub temporary_boosts: OpsTemporaryBoostSummaryView,
 }
 
 #[cfg(test)]

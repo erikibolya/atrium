@@ -19,8 +19,8 @@ use atrium_contracts::ops::{
     OPS_RECENT_FAILED_WINDOW_MS, OPS_STUCK_RUN_CRITERIA, OpsAlertsView, OpsBackupVerificationView,
     OpsOverviewView, OpsProjectAllowlistView, OpsProjectStorageView, OpsQuotaView,
     OpsReadinessView, OpsRetentionConfigView, OpsRunListQuery, OpsRunSummaryView, OpsRunView,
-    OpsRunsView, OpsStorageQuery, OpsStorageSummaryView, OpsStorageView, OpsVersionView,
-    OpsWorkerDetailView, ReadinessStatus,
+    OpsRunsView, OpsStorageQuery, OpsStorageSummaryView, OpsStorageView,
+    OpsTemporaryBoostSummaryView, OpsVersionView, OpsWorkerDetailView, ReadinessStatus,
 };
 use atrium_contracts::projects::ProjectStatus;
 use atrium_contracts::time::Timestamp;
@@ -178,6 +178,7 @@ impl ObservabilityService {
         let quota_usage_bps =
             load_storage_quota_usage_bps_in_tx(tx.as_mut(), self.artifact_store.config()).await?;
         let runs = load_run_summary_in_tx(tx.as_mut(), None, now, now_ts).await?;
+        let temporary_boosts = load_temporary_boost_summary_in_tx(tx.as_mut(), now).await?;
         tx.commit().await.map_err(|error| database_error(&error))?;
 
         let measurements = AlertMeasurements::from_metrics(
@@ -216,6 +217,7 @@ impl ObservabilityService {
             runs,
             storage: storage_summary,
             alerts: alert_summary,
+            temporary_boosts,
         })
     }
 
@@ -1171,6 +1173,35 @@ fn parse_toolchains(toolchains: &Value, capabilities: &Value) -> Vec<ToolchainIn
             toolchain
         })
         .collect()
+}
+
+async fn load_temporary_boost_summary_in_tx(
+    conn: &mut PgConnection,
+    now: OffsetDateTime,
+) -> ApiResult<OpsTemporaryBoostSummaryView> {
+    let active_boosts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM temporary_agent_boosts \
+         WHERE status = 'active' \
+           AND (mode = 'taskset' OR (expires_at IS NOT NULL AND expires_at > $1))",
+    )
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let active_agents: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM temporary_agent_boost_agents a \
+         JOIN temporary_agent_boosts b ON b.id = a.boost_id \
+         WHERE a.status = 'active' AND b.status = 'active' \
+           AND (b.mode = 'taskset' OR (b.expires_at IS NOT NULL AND b.expires_at > $1))",
+    )
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    Ok(OpsTemporaryBoostSummaryView {
+        active_boosts: u64::try_from(active_boosts.max(0)).unwrap_or(0),
+        active_agents: u64::try_from(active_agents.max(0)).unwrap_or(0),
+    })
 }
 
 fn parse_capacity_labels(capabilities: &Value) -> Vec<String> {

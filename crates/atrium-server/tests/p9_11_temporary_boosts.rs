@@ -147,6 +147,19 @@ async fn temporary_boost_modes_caps_snapshots_reaper_and_stop_all_persist() {
             .expect("permanent");
     assert_eq!(active_permanent, 2, "permanent roster unchanged");
 
+    // Ops overview exposes the active temporary boost/agent indicator.
+    let ops = send(
+        &app,
+        Method::GET,
+        "/api/v1/ops/overview",
+        session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(ops.status, StatusCode::OK, "{}", ops.text);
+    assert_eq!(ops.body["temporary_boosts"]["active_boosts"], 1);
+    assert_eq!(ops.body["temporary_boosts"]["active_agents"], 2);
+
     // A second duration preview sees the active temporary agents and fair-share cap.
     let capped = send_json(
         &app,
@@ -282,6 +295,17 @@ async fn temporary_boost_modes_caps_snapshots_reaper_and_stop_all_persist() {
     .await
     .expect("active agents");
     assert_eq!(active_agents, 0);
+    let ops_after = send(
+        &app,
+        Method::GET,
+        "/api/v1/ops/overview",
+        session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(ops_after.status, StatusCode::OK, "{}", ops_after.text);
+    assert_eq!(ops_after.body["temporary_boosts"]["active_boosts"], 0);
+    assert_eq!(ops_after.body["temporary_boosts"]["active_agents"], 0);
 
     // List shows persisted history and zero active agents.
     let list = send(

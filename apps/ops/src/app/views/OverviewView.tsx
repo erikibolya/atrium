@@ -274,6 +274,16 @@ export function OverviewView({
                     stopped: query.data.queue.loops.stopped,
                   })}
                 />
+                <MetricTile
+                  label={t("overview.temporaryBoosts")}
+                  value={formatNumber(query.data.temporary_boosts.active_boosts)}
+                  tone={query.data.temporary_boosts.active_boosts > 0 ? "warning" : "default"}
+                />
+                <MetricTile
+                  label={t("overview.temporaryAgents")}
+                  value={formatNumber(query.data.temporary_boosts.active_agents)}
+                  tone={query.data.temporary_boosts.active_agents > 0 ? "warning" : "default"}
+                />
               </div>
             </OpsPanel>
 

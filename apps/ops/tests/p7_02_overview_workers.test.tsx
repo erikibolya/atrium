@@ -36,7 +36,12 @@ describe("Ops overview and workers views", () => {
     expect(within(screen.getByTestId("overview-readiness")).getByText("Ready")).toBeInTheDocument();
     expect(within(screen.getByTestId("overview-readiness")).getByText("4 ms")).toBeInTheDocument();
     expect(within(screen.getByTestId("overview-workers")).getByText("2")).toBeInTheDocument();
-    expect(within(screen.getByTestId("overview-queue")).getByText("15 min")).toBeInTheDocument();
+    const queue = screen.getByTestId("overview-queue");
+    expect(within(queue).getByText("15 min")).toBeInTheDocument();
+    expect(within(queue).getByText("Temporary boosts")).toBeInTheDocument();
+    expect(within(queue).getByText("Temporary agents")).toBeInTheDocument();
+    expect(within(queue).getByText("9")).toBeInTheDocument();
+    expect(within(queue).getByText("11")).toBeInTheDocument();
     expect(within(screen.getByTestId("overview-runs")).getByText("Stuck")).toBeInTheDocument();
     expect(within(screen.getByTestId("overview-storage")).getByText("1.4 MiB")).toBeInTheDocument();
     const alerts = screen.getByTestId("overview-alerts");

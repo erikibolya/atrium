@@ -595,6 +595,11 @@ export interface OpsAlertsView {
   summary: OpsAlertSummaryView;
 }
 
+export interface OpsTemporaryBoostSummaryView {
+  active_boosts: number;
+  active_agents: number;
+}
+
 export interface OpsOverviewView {
   server_time: string;
   as_of: string;
@@ -606,6 +611,7 @@ export interface OpsOverviewView {
   runs: OpsRunSummaryView;
   storage: OpsStorageSummaryView;
   alerts: OpsAlertSummaryView;
+  temporary_boosts: OpsTemporaryBoostSummaryView;
 }
 
 // ---------------------------------------------------------------------------
