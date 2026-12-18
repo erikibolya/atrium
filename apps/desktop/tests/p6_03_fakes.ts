@@ -19,6 +19,9 @@ import {
   type BoardSnapshotView,
   type BoostView,
   type BudgetLimitsView,
+  type TemporaryAgentBoostPreviewView,
+  type TemporaryAgentBoostStartInput,
+  type TemporaryAgentBoostView,
   type CommentView,
   type HubApi,
   type KnowledgeDocumentView,
@@ -915,6 +918,7 @@ export interface FakeState {
   agents: AgentRosterView[];
   budgets: BudgetLimitsView;
   boosts: BoostView[];
+  temporaryAgentBoosts: TemporaryAgentBoostView[];
   schedule: ProjectScheduleView;
   autonomySchedules: AutonomyScheduleView[];
   autonomySessions: AutonomySessionView[];
@@ -1012,6 +1016,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     agents: options.state?.agents ?? [makeAgent()],
     budgets: options.state?.budgets ?? makeBudgets(),
     boosts: options.state?.boosts ?? [makeBoost()],
+    temporaryAgentBoosts: options.state?.temporaryAgentBoosts ?? [],
     schedule: options.state?.schedule ?? makeSchedule(),
     autonomySchedules: options.state?.autonomySchedules ?? [makeAutonomySchedule()],
     autonomySessions: options.state?.autonomySessions ?? [makeAutonomySession()],
@@ -2394,6 +2399,139 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       boost.released_reason = "revoked";
       boost.updated_at = "2026-12-16T12:05:00.000Z";
       return clone(boost);
+    },
+    async listTemporaryAgentBoosts(projectId) {
+      calls.push({ method: "listTemporaryAgentBoosts", args: [projectId] });
+      const activeAgents = state.temporaryAgentBoosts
+        .filter((boost) => boost.status === "active")
+        .flatMap((boost) => boost.agents ?? [])
+        .filter((agent) => agent.status === "active").length;
+      return {
+        project_id: projectId,
+        active_agents: activeAgents,
+        boosts: clone(state.temporaryAgentBoosts),
+      };
+    },
+    async previewTemporaryAgentBoost(projectId, input) {
+      calls.push({ method: "previewTemporaryAgentBoost", args: [projectId, clone(input)] });
+      const activeTemporary = state.temporaryAgentBoosts
+        .filter((boost) => boost.status === "active")
+        .reduce((sum, boost) => sum + boost.granted_agents, 0);
+      const requested =
+        input.mode === "auto"
+          ? (input.ceiling ?? 0)
+          : (input.roles ?? []).reduce((sum, role) => sum + role.agents, 0);
+      const available = Math.max(0, 7 - activeTemporary);
+      const granted = Math.min(requested, available, 8);
+      const roleMix =
+        input.mode === "auto"
+          ? granted > 0
+            ? [{ role_key: "programmer", agents: granted }]
+            : []
+          : (() => {
+              let remaining = granted;
+              const mix: Array<{ role_key: string; agents: number }> = [];
+              for (const role of input.roles ?? []) {
+                const take = Math.min(role.agents, remaining);
+                if (take > 0) mix.push({ role_key: role.role_key, agents: take });
+                remaining -= take;
+              }
+              return mix;
+            })();
+      const taskIds = input.task_ids ?? [];
+      const canStart =
+        granted > 0 &&
+        (input.mode !== "taskset" ||
+          taskIds.length > 0 ||
+          input.snapshot_claimable_tasks === true);
+      return {
+        mode: input.mode,
+        requested_agents: requested,
+        granted_agents: granted,
+        capped_agents: requested - granted,
+        capped: granted < requested,
+        worker_lane_capacity: 8,
+        reviewer_reserved_lanes: 1,
+        worker_available_slots: available,
+        other_ready_projects: 0,
+        project_temporary_remaining: Math.max(0, 8 - activeTemporary),
+        active_temporary_agents_in_project: activeTemporary,
+        permanent_agents_in_project: 1,
+        role_mix: roleMix,
+        task_ids: taskIds,
+        ...(input.duration_minutes
+          ? { expires_at: "2026-12-16T12:30:00.000Z" }
+          : {}),
+        can_start: canStart,
+        ...(granted < requested
+          ? { warning: `Capped at ${granted} of ${requested} externalist(s).` }
+          : {}),
+        ...(canStart ? {} : { error: "The temporary boost cannot start." }),
+      };
+    },
+    async startTemporaryAgentBoost(projectId, input) {
+      calls.push({ method: "startTemporaryAgentBoost", args: [projectId, clone(input)] });
+      const preview = await api.previewTemporaryAgentBoost(projectId, input);
+      if (!preview.can_start) {
+        throw new HubApiError(422, {
+          code: "validation_failed",
+          message: preview.error ?? "The temporary boost could not be started.",
+        });
+      }
+      const agents = preview.role_mix.flatMap((role) =>
+        Array.from({ length: role.agents }, (_, index) => ({
+          id: `tb-${state.temporaryAgentBoosts.length}-${role.role_key}-${index + 1}`,
+          role_key: role.role_key,
+          name: `Temporary ${role.role_key} #${index + 1}`,
+          status: "active" as const,
+          created_at: "2026-12-16T12:00:00.000Z",
+        })),
+      );
+      const boost: TemporaryAgentBoostView = {
+        id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d${String(9100 + state.temporaryAgentBoosts.length)}`,
+        project_id: projectId,
+        mode: input.mode,
+        status: "active",
+        requested_agents: preview.requested_agents,
+        granted_agents: preview.granted_agents,
+        ...(input.ceiling ? { ceiling: input.ceiling } : {}),
+        roles: preview.role_mix,
+        ...(preview.task_ids.length > 0 ? { task_ids: preview.task_ids } : {}),
+        ...(preview.warning ? { warning: preview.warning } : {}),
+        starts_at: "2026-12-16T12:00:00.000Z",
+        ...(preview.expires_at ? { expires_at: preview.expires_at } : {}),
+        status_changed_at: "2026-12-16T12:00:00.000Z",
+        last_evaluated_at: "2026-12-16T12:00:00.000Z",
+        created_at: "2026-12-16T12:00:00.000Z",
+        updated_at: "2026-12-16T12:00:00.000Z",
+        agents,
+      };
+      state.temporaryAgentBoosts = [boost, ...state.temporaryAgentBoosts];
+      return { boost: clone(boost), preview };
+    },
+    async stopAllTemporaryAgentBoosts(projectId) {
+      calls.push({ method: "stopAllTemporaryAgentBoosts", args: [projectId] });
+      let released = 0;
+      state.temporaryAgentBoosts = state.temporaryAgentBoosts.map((boost) => {
+        if (boost.status !== "active") return boost;
+        released += boost.agents?.filter((agent) => agent.status === "active").length ?? 0;
+        return {
+          ...boost,
+          status: "stopped" as const,
+          stopped_at: "2026-12-16T12:10:00.000Z",
+          status_changed_at: "2026-12-16T12:10:00.000Z",
+          updated_at: "2026-12-16T12:10:00.000Z",
+          agents: (boost.agents ?? []).map((agent) => ({
+            ...agent,
+            status: "released" as const,
+            released_at: "2026-12-16T12:10:00.000Z",
+          })),
+        };
+      });
+      return {
+        released_agents: released,
+        boosts: clone(state.temporaryAgentBoosts),
+      };
     },
     async getSchedule(projectId) {
       calls.push({ method: "getSchedule", args: [projectId] });

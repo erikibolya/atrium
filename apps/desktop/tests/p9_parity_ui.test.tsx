@@ -651,6 +651,49 @@ describe("P9 project settings parity tabs", () => {
     expect(memberApi.state.memberships.some((m) => m.account_id === OTHER_ACCOUNT_ID)).toBe(false);
   }, 30000);
 
+  it("previews, starts and stops temporary externalist boosts", async () => {
+    const user = userEvent.setup({ delay: null });
+    const api = createFakeHubApi({ state: { session: managerSession() } });
+    const dialog = await openSettingsTab(api, user, "Budgets & Boosts");
+    const section = () => dialog.querySelector('[data-agent-boosts="true"]') as HTMLElement | null;
+    await waitFor(() => expect(section()).not.toBeNull());
+    const panel = section() as HTMLElement;
+    expect(within(panel).getByText("No temporary externalist boosts.")).toBeInTheDocument();
+    expect(
+      (within(panel).getByRole("button", { name: "Start boost" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    await user.click(within(panel).getByRole("button", { name: "Preview boost" }));
+    await waitFor(() =>
+      expect(panel.querySelector('[data-agent-boost-preview="true"]')).not.toBeNull(),
+    );
+    const preview = panel.querySelector('[data-agent-boost-preview="true"]') as HTMLElement;
+    expect(preview).toHaveAttribute("data-can-start", "true");
+    expect(preview.textContent).toContain("1 of 1 granted");
+    expect(preview.textContent).toContain("worker lanes available");
+    expect(
+      (within(panel).getByRole("button", { name: "Start boost" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    await user.click(within(panel).getByRole("button", { name: "Start boost" }));
+    await waitFor(() =>
+      expect(panel.querySelector('[data-agent-boost-status="active"]')).not.toBeNull(),
+    );
+    expect(api.calls.some((call) => call.method === "startTemporaryAgentBoost")).toBe(true);
+    expect(panel.textContent).toContain("Temporary programmer #1");
+    expect(api.state.temporaryAgentBoosts).toHaveLength(1);
+    expect(api.state.temporaryAgentBoosts[0]?.status).toBe("active");
+
+    await user.click(within(panel).getByRole("button", { name: "Stop all boosts" }));
+    await waitFor(() =>
+      expect(panel.querySelector('[data-agent-boost-status="stopped"]')).not.toBeNull(),
+    );
+    expect(api.calls.some((call) => call.method === "stopAllTemporaryAgentBoosts")).toBe(true);
+    expect(api.state.temporaryAgentBoosts[0]?.status).toBe("stopped");
+    expect(api.state.temporaryAgentBoosts[0]?.agents?.[0]?.status).toBe("released");
+    expect(await within(dialog).findByText("Temporary boosts stopped")).toBeInTheDocument();
+  }, 30000);
+
   it("hides mutating settings controls for viewers", async () => {
     const user = userEvent.setup({ delay: null });
     const api = createFakeHubApi({ state: { session: viewerSession() } });

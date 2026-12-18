@@ -21,6 +21,10 @@ import type {
   BudgetLimitsView,
   HubApi,
   TeamView,
+  TemporaryAgentBoostMode,
+  TemporaryAgentBoostPreviewView,
+  TemporaryAgentBoostStartInput,
+  TemporaryAgentBoostView,
 } from "../types";
 
 export interface BudgetBoostsTabProps {
@@ -81,6 +85,17 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
   const [revokeReason, setRevokeReason] = React.useState("");
   const [revokeError, setRevokeError] = React.useState<string | null>(null);
 
+  const [agentBoosts, setAgentBoosts] = React.useState<TemporaryAgentBoostView[]>([]);
+  const [agentBoostPreview, setAgentBoostPreview] =
+    React.useState<TemporaryAgentBoostPreviewView | null>(null);
+  const [agentBoostError, setAgentBoostError] = React.useState<unknown>(null);
+  const [agentMode, setAgentMode] = React.useState<TemporaryAgentBoostMode>("duration");
+  const [agentRole, setAgentRole] = React.useState("programmer");
+  const [agentCount, setAgentCount] = React.useState("1");
+  const [agentDuration, setAgentDuration] = React.useState("30");
+  const [agentCeiling, setAgentCeiling] = React.useState("2");
+  const [agentTaskIds, setAgentTaskIds] = React.useState("");
+
   React.useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -89,12 +104,18 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
       api.getBudgets(projectId),
       api.listBoosts(projectId),
       api.listTeams(projectId).catch(() => [] as TeamView[]),
+      api.listTemporaryAgentBoosts(projectId).catch(() => ({
+        project_id: projectId,
+        active_agents: 0,
+        boosts: [] as TemporaryAgentBoostView[],
+      })),
     ])
-      .then(([budgetView, boostItems, teamItems]) => {
+      .then(([budgetView, boostItems, teamItems, agentBoostList]) => {
         if (cancelled) return;
         setBudgets(budgetView);
         setBoosts(boostItems);
         setTeams(teamItems);
+        setAgentBoosts(agentBoostList.boosts);
         setProjectLimit(microsToInput(budgetView.project?.limit_micros));
         setProjectTokens(
           budgetView.project?.limit_tokens !== undefined
@@ -245,6 +266,87 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
     if (!teamId) return t("boosts.noTeam");
     const found = teams.find((team) => team.id === teamId);
     return found?.name ?? teamId;
+  };
+
+  const agentBoostInput = (): TemporaryAgentBoostStartInput => {
+    const minutes = Number.parseInt(agentDuration, 10);
+    const count = Number.parseInt(agentCount, 10);
+    const duration = Number.isFinite(minutes) && minutes > 0 ? minutes : 30;
+    if (agentMode === "auto") {
+      const ceiling = Number.parseInt(agentCeiling, 10);
+      return {
+        mode: "auto",
+        duration_minutes: duration,
+        ceiling: Number.isFinite(ceiling) && ceiling > 0 ? ceiling : 1,
+      };
+    }
+    const roleKey = agentRole.trim() || "programmer";
+    const agents = Number.isFinite(count) && count > 0 ? count : 1;
+    if (agentMode === "taskset") {
+      const taskIds = agentTaskIds
+        .split(/[\s,]+/)
+        .map((value) => value.trim())
+        .filter(Boolean);
+      return {
+        mode: "taskset",
+        roles: [{ role_key: roleKey, agents }],
+        ...(taskIds.length > 0
+          ? { task_ids: taskIds }
+          : { snapshot_claimable_tasks: true }),
+      };
+    }
+    return {
+      mode: "duration",
+      duration_minutes: duration,
+      roles: [{ role_key: roleKey, agents }],
+    };
+  };
+
+  const handlePreviewAgentBoost = () => {
+    if (!canManage || pending) return;
+    setAgentBoostError(null);
+    setNotice(null);
+    setPending("preview-agent-boost");
+    api
+      .previewTemporaryAgentBoost(projectId, agentBoostInput())
+      .then((preview) => setAgentBoostPreview(preview))
+      .catch((caught: unknown) => setAgentBoostError(caught))
+      .finally(() => setPending(null));
+  };
+
+  const handleStartAgentBoost = () => {
+    if (!canManage || pending || !agentBoostPreview?.can_start) return;
+    setAgentBoostError(null);
+    setNotice(null);
+    setPending("start-agent-boost");
+    api
+      .startTemporaryAgentBoost(projectId, agentBoostInput())
+      .then((response) => {
+        setAgentBoosts((previous) => [
+          response.boost,
+          ...previous.filter((boost) => boost.id !== response.boost.id),
+        ]);
+        setAgentBoostPreview(null);
+        setNotice("agentBoosts.started");
+      })
+      .catch((caught: unknown) => setAgentBoostError(caught))
+      .finally(() => setPending(null));
+  };
+
+  const handleStopAllAgentBoosts = () => {
+    if (!canManage || pending) return;
+    setAgentBoostError(null);
+    setNotice(null);
+    setPending("stop-agent-boosts");
+    api
+      .stopAllTemporaryAgentBoosts(projectId)
+      .then((response) => {
+        setAgentBoosts(response.boosts);
+        setAgentBoostPreview(null);
+        setNotice("agentBoosts.stopped");
+      })
+      .catch((caught: unknown) => setAgentBoostError(caught))
+      .finally(() => setPending(null));
   };
 
   return (
@@ -448,6 +550,230 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
                 {boost.revoke_reason ? (
                   <p className="text-danger">
                     {t("boosts.revokeReason")}: {boost.revoke_reason}
+                  </p>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section
+        className="grid gap-2"
+        aria-label={t("agentBoosts.title")}
+        data-agent-boosts="true"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-secondary">
+            {t("agentBoosts.title")}
+          </h3>
+          <Badge variant="outline" data-agent-boost-count={agentBoosts.length}>
+            {i18n.formatNumber(agentBoosts.length)}
+          </Badge>
+          {canManage ? (
+            <Button
+              variant="danger"
+              size="xs"
+              className="ml-auto"
+              data-agent-boost-action="stop-all"
+              disabled={pending !== null || !agentBoosts.some((boost) => boost.status === "active")}
+              onClick={handleStopAllAgentBoosts}
+            >
+              {t("agentBoosts.stopAll")}
+            </Button>
+          ) : null}
+        </div>
+        <div className="grid gap-2 rounded-md border border-subtle bg-panel p-2 sm:grid-cols-3">
+          <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-boost-mode">
+            {t("agentBoosts.mode")}
+            <Select
+              id="hub-agent-boost-mode"
+              value={agentMode}
+              disabled={!canManage}
+              onChange={(event) => {
+                setAgentMode(event.target.value as TemporaryAgentBoostMode);
+                setAgentBoostPreview(null);
+              }}
+            >
+              <option value="duration">{t("agentBoosts.mode.duration")}</option>
+              <option value="taskset">{t("agentBoosts.mode.taskset")}</option>
+              <option value="auto">{t("agentBoosts.mode.auto")}</option>
+            </Select>
+          </label>
+          {agentMode !== "auto" ? (
+            <>
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-boost-role">
+                {t("agentBoosts.role")}
+                <Input
+                  id="hub-agent-boost-role"
+                  value={agentRole}
+                  disabled={!canManage}
+                  onChange={(event) => setAgentRole(event.target.value)}
+                />
+              </label>
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-boost-count">
+                {t("agentBoosts.count")}
+                <Input
+                  id="hub-agent-boost-count"
+                  inputMode="numeric"
+                  value={agentCount}
+                  disabled={!canManage}
+                  onChange={(event) => setAgentCount(event.target.value)}
+                />
+              </label>
+            </>
+          ) : (
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-boost-ceiling">
+              {t("agentBoosts.ceiling")}
+              <Input
+                id="hub-agent-boost-ceiling"
+                inputMode="numeric"
+                value={agentCeiling}
+                disabled={!canManage}
+                onChange={(event) => setAgentCeiling(event.target.value)}
+              />
+            </label>
+          )}
+          {agentMode === "taskset" ? (
+            <label className="grid gap-1 text-xs text-secondary sm:col-span-2" htmlFor="hub-agent-boost-tasks">
+              {t("agentBoosts.taskIds")}
+              <Input
+                id="hub-agent-boost-tasks"
+                placeholder={t("agentBoosts.taskIdsPlaceholder")}
+                value={agentTaskIds}
+                disabled={!canManage}
+                onChange={(event) => setAgentTaskIds(event.target.value)}
+              />
+            </label>
+          ) : (
+            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-boost-minutes">
+              {t("agentBoosts.minutes")}
+              <Input
+                id="hub-agent-boost-minutes"
+                inputMode="numeric"
+                value={agentDuration}
+                disabled={!canManage}
+                onChange={(event) => setAgentDuration(event.target.value)}
+              />
+            </label>
+          )}
+          <div className="flex flex-wrap items-end gap-1.5 sm:col-span-3">
+            {canManage ? (
+              <>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  data-agent-boost-action="preview"
+                  disabled={pending !== null}
+                  onClick={handlePreviewAgentBoost}
+                >
+                  {t("agentBoosts.preview")}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  data-agent-boost-action="start"
+                  disabled={pending !== null || !agentBoostPreview?.can_start}
+                  onClick={handleStartAgentBoost}
+                >
+                  {t("agentBoosts.start")}
+                </Button>
+              </>
+            ) : null}
+            {agentBoostError ? (
+              <p role="alert" className="text-xs text-danger">
+                {localizedError(i18n, agentBoostError)}
+              </p>
+            ) : null}
+          </div>
+          {agentBoostPreview ? (
+            <div
+              data-agent-boost-preview="true"
+              data-can-start={agentBoostPreview.can_start ? "true" : "false"}
+              className="grid gap-1 rounded-sm border border-subtle bg-panel-raised p-2 text-[11px] text-secondary sm:col-span-3"
+            >
+              <p className="text-primary">
+                {t("agentBoosts.previewSummary", {
+                  granted: i18n.formatNumber(agentBoostPreview.granted_agents),
+                  requested: i18n.formatNumber(agentBoostPreview.requested_agents),
+                  available: i18n.formatNumber(agentBoostPreview.worker_available_slots),
+                })}
+              </p>
+              {agentBoostPreview.fair_share_limit !== undefined ? (
+                <p>
+                  {t("agentBoosts.fairShare", {
+                    limit: i18n.formatNumber(agentBoostPreview.fair_share_limit),
+                  })}
+                </p>
+              ) : null}
+              {agentBoostPreview.role_mix.length > 0 ? (
+                <p>
+                  {agentBoostPreview.role_mix
+                    .map((role) => `${role.role_key} ×${role.agents}`)
+                    .join(" · ")}
+                </p>
+              ) : null}
+              {agentBoostPreview.warning ? (
+                <p className="text-warning">{agentBoostPreview.warning}</p>
+              ) : null}
+              {agentBoostPreview.error ? (
+                <p className="text-danger">{agentBoostPreview.error}</p>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+        {agentBoosts.length === 0 ? (
+          <p className="rounded-md border border-dashed border-default bg-panel p-3 text-xs text-muted">
+            {t("agentBoosts.empty")}
+          </p>
+        ) : (
+          <ul className="grid gap-2" role="list" aria-label={t("agentBoosts.title")}>
+            {agentBoosts.map((boost) => (
+              <li
+                key={boost.id}
+                data-agent-boost-id={boost.id}
+                data-agent-boost-status={boost.status}
+                className="grid gap-1 rounded-md border border-subtle bg-panel p-2 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge variant={boost.status === "active" ? "success" : "neutral"}>
+                    {t(`agentBoosts.status.${boost.status}` as HubMessageKey)}
+                  </Badge>
+                  <Badge variant="outline">
+                    {t(`agentBoosts.mode.${boost.mode}` as HubMessageKey)}
+                  </Badge>
+                  <span className="font-medium text-primary">
+                    {t("agentBoosts.grantedValue", {
+                      granted: i18n.formatNumber(boost.granted_agents),
+                      requested: i18n.formatNumber(boost.requested_agents),
+                    })}
+                  </span>
+                  {boost.ceiling !== undefined ? (
+                    <span className="text-muted">
+                      {t("agentBoosts.ceilingValue", {
+                        ceiling: i18n.formatNumber(boost.ceiling),
+                      })}
+                    </span>
+                  ) : null}
+                </div>
+                {boost.roles.length > 0 ? (
+                  <p className="text-secondary">
+                    {boost.roles
+                      .map((role) => `${role.role_key} ×${role.agents}`)
+                      .join(" · ")}
+                  </p>
+                ) : null}
+                {boost.expires_at ? (
+                  <p className="text-[11px] text-muted">
+                    {t("agentBoosts.expires", {
+                      time: i18n.formatDate(boost.expires_at),
+                    })}
+                  </p>
+                ) : null}
+                {boost.warning ? <p className="text-warning">{boost.warning}</p> : null}
+                {boost.agents && boost.agents.length > 0 ? (
+                  <p className="text-[11px] text-muted">
+                    {boost.agents.map((agent) => agent.name).join(" · ")}
                   </p>
                 ) : null}
               </li>

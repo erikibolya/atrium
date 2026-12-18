@@ -5,6 +5,7 @@ import {
   createStudioApi,
   sanitizePreviewUrl,
   type StudioTransport,
+  type StudioTransportRequest,
 } from "../src/modules/studio";
 import {
   STUDIO_PROJECT_ID,

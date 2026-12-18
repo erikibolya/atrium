@@ -1049,6 +1049,96 @@ export interface CreateBoostInput {
   team_id?: string;
 }
 
+export type TemporaryAgentBoostMode = "duration" | "taskset" | "auto";
+export type TemporaryAgentBoostStatus = "active" | "expired" | "completed" | "stopped";
+
+export interface TemporaryAgentBoostRole {
+  role_key: string;
+  agents: number;
+}
+
+export interface TemporaryAgentBoostAgentView {
+  id: string;
+  role_key: string;
+  name: string;
+  status: "active" | "released" | string;
+  created_at: string;
+  released_at?: string;
+}
+
+export interface TemporaryAgentBoostView {
+  id: string;
+  project_id: string;
+  team_id?: string;
+  mode: TemporaryAgentBoostMode;
+  status: TemporaryAgentBoostStatus;
+  requested_agents: number;
+  granted_agents: number;
+  ceiling?: number;
+  roles: TemporaryAgentBoostRole[];
+  task_ids?: string[];
+  warning?: string;
+  created_by?: string;
+  starts_at: string;
+  expires_at?: string;
+  completed_at?: string;
+  stopped_at?: string;
+  status_changed_at: string;
+  last_evaluated_at?: string;
+  created_at: string;
+  updated_at: string;
+  agents?: TemporaryAgentBoostAgentView[];
+}
+
+export interface TemporaryAgentBoostPreviewView {
+  team_id?: string;
+  mode: TemporaryAgentBoostMode;
+  requested_agents: number;
+  granted_agents: number;
+  capped_agents: number;
+  capped: boolean;
+  worker_lane_capacity: number;
+  reviewer_reserved_lanes: number;
+  worker_available_slots: number;
+  fair_share_limit?: number;
+  other_ready_projects: number;
+  project_temporary_remaining: number;
+  active_temporary_agents_in_project: number;
+  permanent_agents_in_project: number;
+  role_mix: TemporaryAgentBoostRole[];
+  task_ids: string[];
+  expires_at?: string;
+  can_start: boolean;
+  warning?: string;
+  error?: string;
+}
+
+export interface TemporaryAgentBoostListResponse {
+  project_id: string;
+  active_agents: number;
+  boosts: TemporaryAgentBoostView[];
+}
+
+export interface TemporaryAgentBoostStartInput {
+  team_id?: string;
+  mode: TemporaryAgentBoostMode;
+  roles?: TemporaryAgentBoostRole[];
+  duration_minutes?: number;
+  task_ids?: string[];
+  snapshot_claimable_tasks?: boolean;
+  ceiling?: number;
+}
+
+export interface TemporaryAgentBoostStartResponse {
+  boost: TemporaryAgentBoostView;
+  preview: TemporaryAgentBoostPreviewView;
+}
+
+export interface TemporaryAgentBoostStopResponse {
+  released_agents: number;
+  boosts: TemporaryAgentBoostView[];
+}
+
 export interface ScheduleWindowView {
   days: number[];
   day_mask: number;
@@ -1818,6 +1908,16 @@ export interface HubApi {
   getBoost(projectId: string, boostId: string): Promise<BoostView>;
   createBoost(projectId: string, input: CreateBoostInput): Promise<BoostView>;
   revokeBoost(projectId: string, boostId: string, reason: string): Promise<BoostView>;
+  listTemporaryAgentBoosts(projectId: string): Promise<TemporaryAgentBoostListResponse>;
+  previewTemporaryAgentBoost(
+    projectId: string,
+    input: TemporaryAgentBoostStartInput,
+  ): Promise<TemporaryAgentBoostPreviewView>;
+  startTemporaryAgentBoost(
+    projectId: string,
+    input: TemporaryAgentBoostStartInput,
+  ): Promise<TemporaryAgentBoostStartResponse>;
+  stopAllTemporaryAgentBoosts(projectId: string): Promise<TemporaryAgentBoostStopResponse>;
   getSchedule(projectId: string): Promise<ProjectScheduleView>;
   putSchedule(
     projectId: string,

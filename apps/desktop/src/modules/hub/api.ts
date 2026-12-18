@@ -29,6 +29,10 @@ import {
   type CreateAutonomyScheduleInput,
   type CreateBoostInput,
   type CreateCommentInput,
+  type TemporaryAgentBoostListResponse,
+  type TemporaryAgentBoostPreviewView,
+  type TemporaryAgentBoostStartResponse,
+  type TemporaryAgentBoostStopResponse,
   type CreateIntakeInput,
   type GoalIntakeResponse,
   type ProjectArtifactsQuery,
@@ -859,6 +863,41 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "POST",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/boosts/${encodeURIComponent(boostId)}/revoke`,
         body: { reason },
+      });
+      return data;
+    },
+
+    async listTemporaryAgentBoosts(projectId) {
+      const { data } = await send<TemporaryAgentBoostListResponse>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/temporary-agent-boosts`,
+      });
+      return data;
+    },
+
+    async previewTemporaryAgentBoost(projectId, input) {
+      const { data } = await send<TemporaryAgentBoostPreviewView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/temporary-agent-boosts/preview`,
+        body: input,
+      });
+      return data;
+    },
+
+    async startTemporaryAgentBoost(projectId, input) {
+      const { data } = await send<TemporaryAgentBoostStartResponse>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/temporary-agent-boosts`,
+        body: input,
+      });
+      return data;
+    },
+
+    async stopAllTemporaryAgentBoosts(projectId) {
+      const { data } = await send<TemporaryAgentBoostStopResponse>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/temporary-agent-boosts/stop-all`,
+        body: {},
       });
       return data;
     },
