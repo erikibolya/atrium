@@ -10,9 +10,12 @@
 
 pub(crate) mod artifacts;
 mod handlers;
+pub(crate) mod live_preview;
 pub(crate) mod model;
 pub(crate) mod service;
 pub(crate) mod worker;
+
+pub use live_preview::{expire_live_preview_sessions, spawn_live_preview_reaper};
 
 use axum::Router;
 
