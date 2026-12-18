@@ -104,6 +104,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
 
   const [createOpen, setCreateOpen] = React.useState(false);
   const [createdNotice, setCreatedNotice] = React.useState(false);
+  const [temporaryAgents, setTemporaryAgents] = React.useState(0);
 
   const trimmedSearch = search.trim();
   const priority = parsePriorityInput(priorityInput);
@@ -155,6 +156,21 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
     placeholderData: keepPreviousData,
   });
   const snapshot: BoardSnapshotView | null = boardQuery.data ?? null;
+
+  React.useEffect(() => {
+    let cancelled = false;
+    api
+      .listTemporaryAgentBoosts(projectId)
+      .then((response) => {
+        if (!cancelled) setTemporaryAgents(response.active_agents);
+      })
+      .catch(() => {
+        if (!cancelled) setTemporaryAgents(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, projectId, boardQuery.dataUpdatedAt]);
 
   const attentionQuery = useQuery({
     queryKey: queryKeys.needsAttention(projectId),
@@ -385,6 +401,13 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
           ) : null}
           <div className="ml-auto flex items-center gap-2 text-xs text-muted">
             <span className="hidden lg:inline">{t("board.keyboardHint")}</span>
+            {temporaryAgents > 0 ? (
+              <Badge variant="brand" data-temp-agent-boosts={temporaryAgents}>
+                {t("board.temporaryAgents", {
+                  count: i18n.formatNumber(temporaryAgents),
+                })}
+              </Badge>
+            ) : null}
             {snapshot ? (
               <span data-board-revision={snapshot.revision}>
                 {t("board.snapshotRevision", { revision: snapshot.revision })}

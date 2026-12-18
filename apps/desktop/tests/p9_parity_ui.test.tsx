@@ -694,6 +694,24 @@ describe("P9 project settings parity tabs", () => {
     expect(await within(dialog).findByText("Temporary boosts stopped")).toBeInTheDocument();
   }, 30000);
 
+  it("shows active temporary agent count on the board header", async () => {
+    const api = createFakeHubApi({ state: { session: managerSession() } });
+    await api.startTemporaryAgentBoost(PROJECT_ID, {
+      mode: "duration",
+      duration_minutes: 30,
+      roles: [{ role_key: "programmer", agents: 1 }],
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    const badge = await waitFor(() => {
+      const node = document.querySelector('[data-temp-agent-boosts="1"]') as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(badge).toHaveTextContent("Temporary agents: 1");
+    expect(api.calls.some((call) => call.method === "listTemporaryAgentBoosts")).toBe(true);
+  }, 30000);
+
   it("hides mutating settings controls for viewers", async () => {
     const user = userEvent.setup({ delay: null });
     const api = createFakeHubApi({ state: { session: viewerSession() } });

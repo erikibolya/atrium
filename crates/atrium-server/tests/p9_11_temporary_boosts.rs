@@ -328,3 +328,95 @@ async fn temporary_boost_modes_caps_snapshots_reaper_and_stop_all_persist() {
     .expect("evaluated");
     assert!(evaluated.is_some());
 }
+
+#[tokio::test]
+async fn auto_boost_periodic_reconcile_expands_only_to_demand_within_ceiling() {
+    let Some(db) = migrated_test_db_or_skip("p911_auto_reconcile").await else {
+        return;
+    };
+    let now = dt("2026-12-15T12:35:00.000Z");
+    let app = TestApp::new(&db, now);
+    let owner = seed_account(&app.pool, "p911-auto-owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "p911-auto", "P911 Auto", owner).await;
+    let session = login(&app, "p911-auto-owner@example.test").await;
+    sqlx::query("UPDATE agent_instances SET status = 'disabled' WHERE project_id = $1")
+        .bind(project)
+        .execute(&app.pool)
+        .await
+        .expect("disable default roster");
+    let _programmer = insert_task(&app, project, "Programmer work", "ready", "programmer").await;
+
+    let started = send_json(
+        &app,
+        Method::POST,
+        &boost_uri(project, ""),
+        session.mutation_headers(),
+        Some(&json!({
+            "mode": "auto",
+            "duration_minutes": 15,
+            "ceiling": 3
+        })),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+    let boost_id = started.body["boost"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(started.body["boost"]["ceiling"], 3);
+    assert_eq!(started.body["boost"]["granted_agents"], 1);
+    assert_eq!(started.body["boost"]["roles"][0]["role_key"], "programmer");
+    assert_eq!(
+        reap(&app.pool, now + time::Duration::seconds(1))
+            .await
+            .expect("idle reconcile"),
+        0
+    );
+
+    // New QA demand is staffed on the next reaper pass, up to the ceiling.
+    let _qa1 = insert_task(&app, project, "QA one", "ready", "qa").await;
+    let _qa2 = insert_task(&app, project, "QA two", "ready", "qa").await;
+    let _qa3 = insert_task(&app, project, "QA three", "ready", "qa").await;
+    reap(&app.pool, now + time::Duration::seconds(2))
+        .await
+        .expect("expand auto boost");
+    let row = sqlx::query(
+        "SELECT granted_agents, roles::text AS roles FROM temporary_agent_boosts WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&boost_id).unwrap())
+    .fetch_one(&app.pool)
+    .await
+    .expect("boost row");
+    assert_eq!(row.get::<i32, _>("granted_agents"), 3);
+    let roles: Vec<Value> =
+        serde_json::from_str(&row.get::<String, _>("roles")).expect("roles json");
+    let programmer = roles
+        .iter()
+        .find(|role| role["role_key"] == "programmer")
+        .and_then(|role| role["agents"].as_u64())
+        .unwrap_or(0);
+    let qa = roles
+        .iter()
+        .find(|role| role["role_key"] == "qa")
+        .and_then(|role| role["agents"].as_u64())
+        .unwrap_or(0);
+    assert_eq!((programmer, qa), (1, 2));
+    let active_agents: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM temporary_agent_boost_agents WHERE boost_id = $1 AND status = 'active'",
+    )
+    .bind(Uuid::parse_str(&boost_id).unwrap())
+    .fetch_one(&app.pool)
+    .await
+    .expect("active agents");
+    assert_eq!(active_agents, 3);
+
+    // Reaching the ceiling is idempotent even while more demand exists.
+    reap(&app.pool, now + time::Duration::seconds(3))
+        .await
+        .expect("ceiling reconcile");
+    let active_agents_after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM temporary_agent_boost_agents WHERE boost_id = $1 AND status = 'active'",
+    )
+    .bind(Uuid::parse_str(&boost_id).unwrap())
+    .fetch_one(&app.pool)
+    .await
+    .expect("active agents after");
+    assert_eq!(active_agents_after, 3);
+}

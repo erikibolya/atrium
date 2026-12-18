@@ -5,6 +5,8 @@
 //! `atrium_core::temporary_boost` plan (reviewer lane reserved, worker lane cap, fair-share and
 //! per-project caps), and is settled by an idempotent reaper. Permanent agents are never edited.
 
+#![allow(clippy::doc_markdown)]
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -51,7 +53,7 @@ pub const TEMPORARY_BOOST_REAPER_INTERVAL_ENV: &str =
 /// Default reaper interval (60 seconds).
 pub const DEFAULT_TEMPORARY_BOOST_REAPER_INTERVAL_MS: u64 = 60_000;
 /// Worker heartbeat freshness window used for lane capacity.
-const WORKER_FRESH_SECONDS: i64 = 120;
+const WORKER_FRESH_SECONDS: f64 = 120.0;
 /// Advisory-lock key serializing boost capacity decisions and stop operations.
 const BOOST_WRITER_LOCK_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtext('temporary-agent-boost-writer'))";
@@ -166,7 +168,7 @@ async fn worker_lane_capacity_in_tx(
                AND last_heartbeat_at > $1 - make_interval(secs => $2)",
         )
         .bind(now)
-        .bind(WORKER_FRESH_SECONDS as f64)
+        .bind(WORKER_FRESH_SECONDS)
         .fetch_one(tx.as_mut())
         .await,
     )?;
@@ -261,16 +263,225 @@ async fn role_demand_in_tx(
     Ok(demand)
 }
 
+async fn role_demand_deficits_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+) -> ApiResult<Vec<TemporaryBoostRoleAllocation>> {
+    let ready_rows = map_db(
+        sqlx::query(
+            "SELECT COALESCE(role_key, 'programmer') AS role_key, COUNT(*)::bigint AS demand \
+             FROM tasks \
+             WHERE project_id = $1 AND status = 'ready' AND deleted_at IS NULL \
+             GROUP BY 1",
+        )
+        .bind(project_id)
+        .fetch_all(tx.as_mut())
+        .await,
+    )?;
+    let temp_rows = map_db(
+        sqlx::query(
+            "SELECT role_key, COUNT(*)::bigint AS active \
+             FROM temporary_agent_boost_agents \
+             WHERE project_id = $1 AND status = 'active' GROUP BY 1",
+        )
+        .bind(project_id)
+        .fetch_all(tx.as_mut())
+        .await,
+    )?;
+    let permanent_rows = map_db(
+        sqlx::query(
+            "SELECT COALESCE(role_key, 'programmer') AS role_key, COUNT(*)::bigint AS active \
+             FROM agent_instances \
+             WHERE project_id = $1 AND status = 'active' GROUP BY 1",
+        )
+        .bind(project_id)
+        .fetch_all(tx.as_mut())
+        .await,
+    )?;
+    let mut active_by_role: BTreeMap<String, i64> = BTreeMap::new();
+    for row in temp_rows.iter().chain(permanent_rows.iter()) {
+        let role_key: String = row
+            .try_get("role_key")
+            .map_err(|_| ApiError::internal_error())?;
+        let count: i64 = row
+            .try_get("active")
+            .map_err(|_| ApiError::internal_error())?;
+        *active_by_role.entry(role_key).or_insert(0) += count.max(0);
+    }
+    let mut deficits = Vec::new();
+    for row in &ready_rows {
+        let role_key: String = row
+            .try_get("role_key")
+            .map_err(|_| ApiError::internal_error())?;
+        let demand: i64 = row
+            .try_get("demand")
+            .map_err(|_| ApiError::internal_error())?;
+        let covered = active_by_role.get(&role_key).copied().unwrap_or(0);
+        let deficit = demand.saturating_sub(covered);
+        if deficit > 0 {
+            deficits.push(TemporaryBoostRoleAllocation {
+                role_key,
+                agents: u32::try_from(deficit).unwrap_or(u32::MAX),
+            });
+        }
+    }
+    deficits.sort_by(|left, right| {
+        right
+            .agents
+            .cmp(&left.agents)
+            .then_with(|| left.role_key.cmp(&right.role_key))
+    });
+    Ok(deficits)
+}
+
+fn merge_role_allocations(
+    existing: &mut Vec<TemporaryAgentBoostRole>,
+    additions: &[TemporaryBoostRoleAllocation],
+) {
+    for addition in additions {
+        if let Some(role) = existing
+            .iter_mut()
+            .find(|role| role.role_key == addition.role_key)
+        {
+            role.agents = role.agents.saturating_add(addition.agents);
+        } else {
+            existing.push(TemporaryAgentBoostRole {
+                role_key: addition.role_key.clone(),
+                agents: addition.agents,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn reconcile_auto_boosts_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Option<Uuid>,
+    now: OffsetDateTime,
+) -> ApiResult<u64> {
+    let rows = map_db(
+        sqlx::query(
+            "SELECT id, project_id, ceiling, roles \
+             FROM temporary_agent_boosts \
+             WHERE status = 'active' AND mode = 'auto' AND expires_at IS NOT NULL \
+               AND expires_at > $1 AND ceiling IS NOT NULL \
+               AND ($2::uuid IS NULL OR project_id = $2) \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(now)
+        .bind(project_id)
+        .fetch_all(tx.as_mut())
+        .await,
+    )?;
+    let mut added_total = 0_u64;
+    for row in &rows {
+        let boost_id: Uuid = row.try_get("id").map_err(|_| ApiError::internal_error())?;
+        let project: Uuid = row
+            .try_get("project_id")
+            .map_err(|_| ApiError::internal_error())?;
+        let ceiling_raw: i32 = row
+            .try_get("ceiling")
+            .map_err(|_| ApiError::internal_error())?;
+        let ceiling = u32::try_from(ceiling_raw.max(0)).unwrap_or(0);
+        if ceiling == 0 {
+            continue;
+        }
+        let current_raw: i64 = map_db(
+            sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM temporary_agent_boost_agents \
+                 WHERE boost_id = $1 AND status = 'active'",
+            )
+            .bind(boost_id)
+            .fetch_one(tx.as_mut())
+            .await,
+        )?;
+        let current = u32::try_from(current_raw.max(0)).unwrap_or(0);
+        let ceiling_remaining = ceiling.saturating_sub(current);
+        if ceiling_remaining == 0 {
+            continue;
+        }
+        let deficits = role_demand_deficits_in_tx(tx, project).await?;
+        if deficits.is_empty() {
+            continue;
+        }
+        let plan = plan_temporary_boost(&TemporaryBoostPlanInput {
+            requested_agents: ceiling,
+            max_agents_per_boost: MAX_TEMPORARY_AGENTS_PER_BOOST,
+            max_temporary_agents_per_project: MAX_TEMPORARY_AGENTS_PER_PROJECT,
+            active_temporary_agents_in_project: active_temporary_agents_in_tx(tx, Some(project))
+                .await?,
+            permanent_agents_in_project: permanent_agents_in_tx(tx, Some(project)).await?,
+            total_permanent_agents: permanent_agents_in_tx(tx, None).await?,
+            active_temporary_agents_global: active_temporary_agents_in_tx(tx, None).await?,
+            worker_lane_capacity: worker_lane_capacity_in_tx(tx, now).await?,
+            reviewer_reserved_lanes: REVIEWER_RESERVED_LANES,
+            other_ready_projects: other_ready_projects_in_tx(tx, project).await?,
+        });
+        let headroom = ceiling_remaining.min(plan.granted_agents);
+        if headroom == 0 {
+            continue;
+        }
+        let grants = distribute_demand(&deficits, headroom);
+        let added: u32 = grants.iter().map(|role| role.agents).sum();
+        if added == 0 {
+            continue;
+        }
+        for role in &grants {
+            for index in 0..role.agents {
+                let agent_id = Uuid::now_v7();
+                let sequence = current + index + 1;
+                let name = format!("Temporary {} #{}", role.role_key, sequence);
+                map_db(
+                    sqlx::query(
+                        "INSERT INTO temporary_agent_boost_agents \
+                         (id, boost_id, project_id, role_key, name, status, created_at) \
+                         VALUES ($1, $2, $3, $4, $5, 'active', $6)",
+                    )
+                    .bind(agent_id)
+                    .bind(boost_id)
+                    .bind(project)
+                    .bind(&role.role_key)
+                    .bind(&name)
+                    .bind(now)
+                    .execute(tx.as_mut())
+                    .await,
+                )?;
+            }
+        }
+        let roles_raw: Json<Value> = row
+            .try_get("roles")
+            .map_err(|_| ApiError::internal_error())?;
+        let mut roles: Vec<TemporaryAgentBoostRole> =
+            serde_json::from_value(roles_raw.0).map_err(|_| ApiError::internal_error())?;
+        merge_role_allocations(&mut roles, &grants);
+        let roles_json = serde_json::to_value(&roles).map_err(|_| ApiError::internal_error())?;
+        map_db(
+            sqlx::query(
+                "UPDATE temporary_agent_boosts \
+                 SET granted_agents = granted_agents + $2, roles = $3, \
+                     last_evaluated_at = $4, updated_at = $4 \
+                 WHERE id = $1 AND status = 'active'",
+            )
+            .bind(boost_id)
+            .bind(i32::try_from(added).unwrap_or(8))
+            .bind(Json(roles_json))
+            .bind(now)
+            .execute(tx.as_mut())
+            .await,
+        )?;
+        added_total = added_total.saturating_add(u64::from(added));
+    }
+    Ok(added_total)
+}
+
 async fn resolve_task_snapshot_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     request: &TemporaryAgentBoostStartRequest,
 ) -> ApiResult<Vec<Uuid>> {
-    let explicit = request
-        .task_ids
-        .as_ref()
-        .map(|ids| ids.iter().map(|id| id.as_uuid()).collect::<Vec<_>>())
-        .unwrap_or_default();
+    let explicit = request.task_ids.as_ref().map_or_else(Vec::new, |ids| {
+        ids.iter().map(|id| id.as_uuid()).collect::<Vec<_>>()
+    });
     let task_ids = if !explicit.is_empty() {
         explicit
     } else if request.snapshot_claimable_tasks.unwrap_or(false) {
@@ -734,12 +945,13 @@ pub async fn list(
     settle_active_boosts_in_tx(&mut tx, now).await?;
     let boosts = load_boosts_in_tx(&mut tx, project_id).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
-    let active_agents = boosts
+    let active_agent_count = boosts
         .iter()
         .filter(|boost| boost.status == TemporaryAgentBoostStatus::Active)
         .flat_map(|boost| boost.agents.iter())
         .filter(|agent| agent.status == "active")
-        .count() as u32;
+        .count();
+    let active_agents = u32::try_from(active_agent_count).unwrap_or(u32::MAX);
     Ok(TemporaryAgentBoostListView {
         project_id: ProjectId::from_uuid(project_id),
         active_agents,
@@ -804,7 +1016,13 @@ pub async fn stop_all(
 /// Returns database errors.
 pub async fn reap(pool: &PgPool, now: OffsetDateTime) -> ApiResult<u64> {
     let mut tx = pool.begin().await.map_err(|error| database_error(&error))?;
+    map_db(
+        sqlx::query(BOOST_WRITER_LOCK_SQL)
+            .execute(tx.as_mut())
+            .await,
+    )?;
     let settled = settle_active_boosts_in_tx(&mut tx, now).await?;
+    let _expanded = reconcile_auto_boosts_in_tx(&mut tx, None, now).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     Ok(settled)
 }

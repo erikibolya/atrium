@@ -229,7 +229,8 @@ worker capacity control plane (no-restart overrides + cleanup); [x] P9-06 autono
 Wave 3 (lifecycle/learning): [~] P9-07 audit controls (dismiss/restore shipped; creation controls
 deferred); [x] P9-08 permanent delete cleanup; [x] P9-09 run evidence & knowledge learning;
 [x] P9-10 design preview/metrics (host/reaper + design metrics + Studio controls; browser proxy
-follow-up); P9-11 temporary boost modes.
+follow-up); [~] P9-11 temporary boost modes (planner, Duration/TaskSet/Auto backend + reaper/Auto
+reconcile, Budgets UI, board indicator; run-to-agent claim gating + office indicator follow-up).
 Deferred: P9-12 Pixel Office/live roster UI; P9-13 optional runtime/UX extras. See P9.md.
 
 ## Cross-cutting workstreams (run throughout)
