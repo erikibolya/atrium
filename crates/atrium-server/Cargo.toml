@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 argon2 = "0.6"
+async-trait = "0.1"
 atrium-contracts = { path = "../atrium-contracts" }
 atrium-core = { path = "../atrium-core" }
 atrium-renderer = { path = "../atrium-renderer" }
@@ -34,6 +35,7 @@ tokio = { version = "1", features = [
     "macros",
     "rt-multi-thread",
     "net",
+    "process",
     "signal",
     "sync",
     "time",

@@ -4,6 +4,7 @@ import {
   Image as ImageIcon,
   Maximize2,
   Monitor,
+  Play,
   Smartphone,
   Square,
   Tablet,
@@ -21,12 +22,15 @@ import {
 } from "@atrium/ui";
 import { roundStateBadge, shortId, variantStateBadge, viewportSummary } from "./helpers";
 import { useStudioI18n } from "./i18n";
+import { localizedError } from "./errors";
 import { PreviewFrame } from "./PreviewFrame";
+import type { StudioMessageKey } from "./catalog";
 import type {
   DesignRoundView,
   DesignStudyDetailView,
   DesignVariantDetailView,
   StudioApi,
+  StudioLivePreviewStatusView,
   StudioPreviewDescriptor,
   StudioRebuildResponse,
 } from "./types";
@@ -103,6 +107,9 @@ export function VariantStage({
     Record<string, StudioPreviewDescriptor | null | undefined>
   >({});
   const [descriptorRefresh, setDescriptorRefresh] = React.useState(0);
+  const [livePreview, setLivePreview] = React.useState<StudioLivePreviewStatusView | null>(null);
+  const [livePreviewBusy, setLivePreviewBusy] = React.useState(false);
+  const [livePreviewError, setLivePreviewError] = React.useState<unknown>(null);
 
   const sortedRounds = React.useMemo(
     () => [...rounds].sort((a, b) => a.round_number - b.round_number),
@@ -171,6 +178,68 @@ export function VariantStage({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, projectId, studyId, roundVariantsKey, study.revision, descriptorRefresh]);
+
+  React.useEffect(() => {
+    const probe = api.getLivePreview;
+    if (!probe) {
+      setLivePreview(null);
+      return undefined;
+    }
+    let cancelled = false;
+    probe
+      .call(api, projectId, studyId)
+      .then((status) => {
+        if (cancelled) return;
+        setLivePreview(status);
+        setLivePreviewError(null);
+      })
+      .catch((caught: unknown) => {
+        if (cancelled) return;
+        setLivePreviewError(caught);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, projectId, studyId]);
+
+  const handleStartLivePreview = async () => {
+    const start = api.startLivePreview;
+    if (!start || !selectedVariant || livePreviewBusy) return;
+    setLivePreviewBusy(true);
+    setLivePreviewError(null);
+    try {
+      const status = await start.call(api, projectId, studyId, selectedVariant.id);
+      setLivePreview(status);
+    } catch (caught) {
+      setLivePreviewError(caught);
+    } finally {
+      setLivePreviewBusy(false);
+    }
+  };
+
+  const handleStopLivePreview = async () => {
+    const stop = api.stopLivePreview;
+    if (!stop || livePreviewBusy) return;
+    setLivePreviewBusy(true);
+    setLivePreviewError(null);
+    try {
+      const status = await stop.call(api, projectId, studyId);
+      setLivePreview(status);
+    } catch (caught) {
+      setLivePreviewError(caught);
+    } finally {
+      setLivePreviewBusy(false);
+    }
+  };
+
+  const liveSession = livePreview?.session;
+  const liveActive =
+    liveSession !== undefined &&
+    (liveSession.status === "ready" ||
+      liveSession.status === "starting" ||
+      liveSession.status === "stop_failed");
+  const liveVariantRendered =
+    selectedVariant?.state === "ready" || selectedVariant?.state === "approved";
 
   const variantRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
   const presetRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
@@ -441,6 +510,76 @@ export function VariantStage({
             <span className="text-muted">{t("studio.variants.noMetadata")}</span>
           ) : null}
         </div>
+        {api.getLivePreview ? (
+          <div
+            data-live-preview="true"
+            className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-subtle bg-panel px-2 py-1 text-[10px] text-secondary"
+          >
+            <span className="font-medium text-primary">{t("studio.livePreview.title")}</span>
+            {livePreviewError ? (
+              <span role="alert" className="text-danger">
+                {t("studio.livePreview.error")} {localizedError(i18n, livePreviewError)}
+              </span>
+            ) : null}
+            {!livePreview ? (
+              <span>{t("studio.livePreview.loading")}</span>
+            ) : !livePreview.enabled ? (
+              <span data-live-preview-state="disabled">
+                {t("studio.livePreview.disabled")}
+              </span>
+            ) : (
+              <>
+                <span data-live-preview-state={liveSession?.status ?? "idle"}>
+                  {liveSession
+                    ? t(
+                        `studio.livePreview.status.${liveSession.status}` as StudioMessageKey,
+                      )
+                    : t("studio.livePreview.idle")}
+                </span>
+                {liveSession ? (
+                  <span data-live-preview-expires="true">
+                    {t("studio.livePreview.expires", {
+                      time: i18n.formatDate(liveSession.expires_at),
+                    })}
+                  </span>
+                ) : null}
+                {permissions.canWriteDesign && liveVariantRendered && !liveActive ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="xs"
+                    disabled={livePreviewBusy}
+                    onClick={() => void handleStartLivePreview()}
+                    data-live-preview-start="true"
+                  >
+                    <Play className="size-3" aria-hidden="true" />
+                    {livePreviewBusy
+                      ? t("studio.livePreview.startingAction")
+                      : t("studio.livePreview.start")}
+                  </Button>
+                ) : null}
+                {permissions.canWriteDesign && liveActive ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={livePreviewBusy}
+                    onClick={() => void handleStopLivePreview()}
+                    data-live-preview-stop="true"
+                  >
+                    <Square className="size-3" aria-hidden="true" />
+                    {livePreviewBusy
+                      ? t("studio.livePreview.stopping")
+                      : t("studio.livePreview.stop")}
+                  </Button>
+                ) : null}
+                {!permissions.canWriteDesign ? (
+                  <span>{t("studio.livePreview.needsWrite")}</span>
+                ) : null}
+              </>
+            )}
+          </div>
+        ) : null}
         {warnings.length > 0 ? (
           <div
             role="status"

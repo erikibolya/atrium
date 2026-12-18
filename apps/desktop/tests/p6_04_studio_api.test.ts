@@ -614,6 +614,28 @@ describe("Studio injectable API adapter (P4-06 wire contract)", () => {
     await expect(api.getSession()).rejects.toMatchObject({ status: 500, code: "unknown_error" });
   });
 
+  it("calls bounded live preview GET/POST/DELETE study routes", async () => {
+    const requests: StudioTransportRequest[] = [];
+    const transport = vi.fn<StudioTransport>(async (request) => {
+      requests.push(request);
+      return { status: 200, ok: true, body: { enabled: true } };
+    });
+    const api = createStudioApi(transport);
+    await api.getLivePreview?.(STUDIO_PROJECT_ID, STUDIO_STUDY_ID);
+    await api.startLivePreview?.(
+      STUDIO_PROJECT_ID,
+      STUDIO_STUDY_ID,
+      STUDIO_VARIANT_A_ID,
+    );
+    await api.stopLivePreview?.(STUDIO_PROJECT_ID, STUDIO_STUDY_ID);
+    const base = `/api/v1/projects/${STUDIO_PROJECT_ID}/design/studies/${STUDIO_STUDY_ID}/live-preview`;
+    expect(requests.map((request) => [request.method, request.path, request.body])).toEqual([
+      ["GET", base, undefined],
+      ["POST", base, { variant_id: STUDIO_VARIANT_A_ID }],
+      ["DELETE", base, undefined],
+    ]);
+  });
+
   it("sanitizes preview URLs (no javascript:/data:/protocol-relative/credentials)", () => {
     expect(sanitizePreviewUrl("/api/v1/projects/p/design/preview")).toBe(
       "/api/v1/projects/p/design/preview",

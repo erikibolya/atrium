@@ -11,12 +11,16 @@ use crate::api::http::{
 };
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
+use crate::design::live_preview_host::LivePreviewSettings;
 use crate::design::service::{
     create_comment, create_handoff, create_study, decision_actor_for, get_handoff, get_render_job,
     get_study, list_comments, list_decisions, list_render_jobs, list_rounds, list_studies,
     list_variants, record_decision, request_render, retry_render, update_brief,
 };
-use crate::design::{get_live_preview_status, stop_live_preview_sessions};
+use crate::design::{
+    get_live_preview_status, resolve_host_for_state, start_live_preview_session,
+    stop_live_preview_sessions,
+};
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use atrium_contracts::HEADER_IDEMPOTENT_REPLAY;
 use atrium_contracts::common::CursorPage;
@@ -413,14 +417,32 @@ async fn start_live_preview_handler(
             "enabled": config.live_preview_enabled,
         })));
     }
-    Err(ApiError::new(
-        ErrorCode::DependencyUnavailable,
-        "Live preview host is not available.",
+    let (settings, host): (
+        LivePreviewSettings,
+        std::sync::Arc<dyn crate::design::LivePreviewHost>,
+    ) = resolve_host_for_state(&state);
+    if !settings.host_available() || !host.is_available() {
+        return Err(ApiError::new(
+            ErrorCode::DependencyUnavailable,
+            "Live preview host is not available.",
+        )
+        .with_details(json!({
+            "reason": "live_preview_host_unavailable",
+            "enabled": true,
+        })));
+    }
+    let status = start_live_preview_session(
+        state.pool(),
+        host.as_ref(),
+        &settings,
+        project_id,
+        study_id,
+        body.variant_id.as_uuid(),
+        actor.account_id,
+        state.auth().now(),
     )
-    .with_details(json!({
-        "reason": "live_preview_host_unavailable",
-        "enabled": true,
-    })))
+    .await?;
+    json_ok(&status, None)
 }
 
 async fn stop_live_preview_handler(
@@ -440,7 +462,15 @@ async fn stop_live_preview_handler(
     )
     .await?;
     let enabled = crate::preview::PreviewConfig::from_env().live_preview_available();
-    stop_live_preview_sessions(state.pool(), project_id, study_id, state.auth().now()).await?;
+    let (_settings, host) = resolve_host_for_state(&state);
+    stop_live_preview_sessions(
+        state.pool(),
+        host.as_ref(),
+        project_id,
+        study_id,
+        state.auth().now(),
+    )
+    .await?;
     let status = get_live_preview_status(state.pool(), project_id, study_id, enabled).await?;
     json_ok(&status, None)
 }

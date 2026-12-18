@@ -319,6 +319,92 @@ describe("Studio preview host integration (P4-07 seam)", () => {
     );
   });
 
+  it("shows disabled live preview by default and lets a manager start and stop it", async () => {
+    const user = userEvent.setup();
+    const managerSession = makeStudioSession();
+    managerSession.available_projects = [
+      {
+        id: STUDIO_PROJECT_ID,
+        name: "Checkout Revamp",
+        slug: "checkout-revamp",
+        status: "active",
+        role: "manager",
+      },
+    ];
+    const disabledApi = createFakeStudioApi({ session: managerSession });
+    const { unmount } = render(
+      <StudioModule
+        api={disabledApi}
+        initialStudyId={STUDIO_STUDY_ID}
+        runtime={{ session: managerSession, projects: disabledApi.state.projects }}
+      />,
+    );
+    await waitFor(() =>
+      expect(document.querySelector('[data-study-detail="loaded"]')).not.toBeNull(),
+    );
+    const disabledPanel = document.querySelector('[data-live-preview="true"]') as HTMLElement;
+    expect(disabledPanel).not.toBeNull();
+    await waitFor(() =>
+      expect(disabledPanel.querySelector('[data-live-preview-state="disabled"]')).not.toBeNull(),
+    );
+    expect(disabledPanel.textContent).toContain(
+      "Live preview is disabled for this deployment. Static snapshots remain available.",
+    );
+    expect(disabledPanel.querySelector("[data-live-preview-start]")).toBeNull();
+    expect(disabledPanel.querySelector("[data-live-preview-stop]")).toBeNull();
+    unmount();
+
+    const enabledApi = createFakeStudioApi({
+      session: managerSession,
+      livePreview: { enabled: true },
+    });
+    render(
+      <StudioModule
+        api={enabledApi}
+        initialStudyId={STUDIO_STUDY_ID}
+        runtime={{ session: managerSession, projects: enabledApi.state.projects }}
+      />,
+    );
+    await waitFor(() =>
+      expect(document.querySelector('[data-study-detail="loaded"]')).not.toBeNull(),
+    );
+    const panel = document.querySelector('[data-live-preview="true"]') as HTMLElement;
+    await waitFor(() => expect(panel.textContent).toContain("No live session"));
+    const start = panel.querySelector("[data-live-preview-start]") as HTMLButtonElement;
+    expect(start).not.toBeNull();
+    expect(start.disabled).toBe(false);
+    await user.click(start);
+    await waitFor(() =>
+      expect(panel.querySelector('[data-live-preview-state="ready"]')).not.toBeNull(),
+    );
+    expect(panel.textContent).toContain("Expires");
+    expect(panel.querySelector("[data-live-preview-start]")).toBeNull();
+    expect(panel.querySelector("[data-live-preview-stop]")).not.toBeNull();
+    expect(
+      enabledApi.calls.some(
+        (call) =>
+          call.method === "startLivePreview" &&
+          call.args[0] === STUDIO_PROJECT_ID &&
+          call.args[1] === STUDIO_STUDY_ID &&
+          call.args[2] === STUDIO_VARIANT_A_ID,
+      ),
+    ).toBe(true);
+
+    const stop = panel.querySelector("[data-live-preview-stop]") as HTMLButtonElement;
+    await user.click(stop);
+    await waitFor(() =>
+      expect(panel.querySelector('[data-live-preview-state="stopped"]')).not.toBeNull(),
+    );
+    expect(
+      enabledApi.calls.some(
+        (call) =>
+          call.method === "stopLivePreview" &&
+          call.args[0] === STUDIO_PROJECT_ID &&
+          call.args[1] === STUDIO_STUDY_ID,
+      ),
+    ).toBe(true);
+  });
+
   it("renders the P4-07 preview iframe in the study workspace with strict sandbox attributes", async () => {
     const user = userEvent.setup();
     const api = createFakeStudioApi();

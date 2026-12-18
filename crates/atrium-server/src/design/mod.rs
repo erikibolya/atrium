@@ -11,13 +11,19 @@
 pub(crate) mod artifacts;
 mod handlers;
 pub(crate) mod live_preview;
+pub(crate) mod live_preview_host;
 pub(crate) mod model;
 pub(crate) mod service;
 pub(crate) mod worker;
 
 pub use live_preview::{
-    expire_live_preview_sessions, get_live_preview_status, spawn_live_preview_reaper,
+    expire_live_preview_sessions, get_live_preview_status, reap_live_preview_sessions,
+    resolve_host_for_state, spawn_live_preview_reaper, start_live_preview_session,
     stop_live_preview_sessions,
+};
+pub use live_preview_host::{
+    DisabledLivePreviewHost, LIVE_PREVIEW_DB_TEMPLATE_ENV, LIVE_PREVIEW_IMAGE_ENV, LivePreviewHost,
+    LivePreviewHostResult, LivePreviewLaunchRequest, LivePreviewSettings, LivePreviewStopResult,
 };
 
 use axum::Router;

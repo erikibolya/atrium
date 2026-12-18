@@ -18,6 +18,7 @@ import {
   type RequestDesignRenderResponse,
   type StudioApi,
   type StudioListStudiesQuery,
+  type StudioLivePreviewStatusView,
   type StudioPreviewContext,
   type StudioProjectView,
   type StudioRebuildResponse,
@@ -349,6 +350,7 @@ export interface FakeStudioState {
   comments: Record<string, DesignCommentView[]>;
   decisions: Record<string, DesignDecisionDetailView[]>;
   handoffs: Record<string, CreateDesignHandoffResponse | null>;
+  livePreview: StudioLivePreviewStatusView;
 }
 
 export interface FakeStudioOptions {
@@ -361,6 +363,7 @@ export interface FakeStudioOptions {
   comments?: DesignCommentView[];
   decisions?: DesignDecisionDetailView[];
   handoff?: CreateDesignHandoffResponse | null;
+  livePreview?: StudioLivePreviewStatusView;
   previewUrls?: {
     preview?: (ctx: StudioPreviewContext) => string | null;
     screenshot?: (ctx: StudioPreviewContext) => string | null;
@@ -428,6 +431,7 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
     comments: { [study.id]: options.comments ?? [] },
     decisions: { [study.id]: options.decisions ?? [] },
     handoffs: { [study.id]: options.handoff ?? null },
+    livePreview: options.livePreview ?? { enabled: false },
   };
   const calls: Array<{ method: string; args: unknown[] }> = [];
   const rebuildCalls: FakeStudioApi["rebuildCalls"] = [];
@@ -1032,6 +1036,51 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
       };
       state.handoffs[studyId] = response;
       return clone(response);
+    },
+    async getLivePreview(projectId: string, studyId: string) {
+      record("getLivePreview", [projectId, studyId]);
+      guard("getLivePreview");
+      requireStudy(projectId, studyId);
+      return clone(state.livePreview);
+    },
+    async startLivePreview(projectId: string, studyId: string, variantId: string) {
+      record("startLivePreview", [projectId, studyId, variantId]);
+      guard("startLivePreview");
+      requireStudy(projectId, studyId);
+      const variant = (state.variants[studyId] ?? []).find((item) => item.id === variantId);
+      if (!variant) throw notFound();
+      if (variant.state !== "ready" && variant.state !== "approved") {
+        throw conflictError("The design variant is not rendered yet.");
+      }
+      const startedAt = nowIso();
+      state.livePreview = {
+        enabled: true,
+        session: {
+          id: fakeId("lp"),
+          study_id: studyId,
+          variant_id: variantId,
+          status: "ready",
+          started_at: startedAt,
+          expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        },
+      };
+      return clone(state.livePreview);
+    },
+    async stopLivePreview(projectId: string, studyId: string) {
+      record("stopLivePreview", [projectId, studyId]);
+      guard("stopLivePreview");
+      requireStudy(projectId, studyId);
+      if (state.livePreview.session) {
+        state.livePreview = {
+          ...state.livePreview,
+          session: {
+            ...state.livePreview.session,
+            status: "stopped",
+            stopped_at: nowIso(),
+          },
+        };
+      }
+      return clone(state.livePreview);
     },
     variantPreviewUrl(ctx: StudioPreviewContext) {
       if (options.previewUrls?.preview) return options.previewUrls.preview(ctx);

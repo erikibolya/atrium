@@ -20,6 +20,7 @@ import {
   type StudioApi,
   type StudioApiErrorShape,
   type StudioListStudiesQuery,
+  type StudioLivePreviewStatusView,
   type StudioPreviewContext,
   type StudioPreviewDescriptor,
   type StudioProjectView,
@@ -579,6 +580,41 @@ export function createStudioApi(
       const replayed =
         Boolean(data?.replayed) || headerValue(response, "x-atrium-idempotent-replay") === "true";
       return { ...data, replayed };
+    },
+
+    async getLivePreview(
+      projectId: string,
+      studyId: string,
+    ): Promise<StudioLivePreviewStatusView> {
+      const { data } = await send<StudioLivePreviewStatusView>(transport, {
+        method: "GET",
+        path: `${studyBase(projectId, studyId)}/live-preview`,
+      });
+      return data;
+    },
+
+    async startLivePreview(
+      projectId: string,
+      studyId: string,
+      variantId: string,
+    ): Promise<StudioLivePreviewStatusView> {
+      const { data } = await send<StudioLivePreviewStatusView>(transport, {
+        method: "POST",
+        path: `${studyBase(projectId, studyId)}/live-preview`,
+        body: { variant_id: variantId },
+      });
+      return data;
+    },
+
+    async stopLivePreview(
+      projectId: string,
+      studyId: string,
+    ): Promise<StudioLivePreviewStatusView> {
+      const { data } = await send<StudioLivePreviewStatusView>(transport, {
+        method: "DELETE",
+        path: `${studyBase(projectId, studyId)}/live-preview`,
+      });
+      return data;
     },
 
     variantPreviewUrl(ctx: StudioPreviewContext): string | null {

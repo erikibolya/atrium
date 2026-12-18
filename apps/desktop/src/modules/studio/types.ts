@@ -554,6 +554,31 @@ export interface StudioPreviewDescriptor {
   handoff_pending_rebuild?: boolean;
 }
 
+export type StudioLivePreviewStatus =
+  | "starting"
+  | "ready"
+  | "failed"
+  | "stop_failed"
+  | "stopped";
+
+/** P9-10 bounded live-preview session metadata (never contains tokens or host paths). */
+export interface StudioLivePreviewSession {
+  id: string;
+  study_id: string;
+  variant_id: string;
+  status: StudioLivePreviewStatus;
+  started_at: string;
+  expires_at: string;
+  stopped_at?: string;
+  last_error?: string;
+}
+
+/** P9-10 live-preview status (disabled by default; latest session history when present). */
+export interface StudioLivePreviewStatusView {
+  enabled: boolean;
+  session?: StudioLivePreviewSession;
+}
+
 export interface StudioListStudiesQuery {
   limit?: number;
   cursor?: string;
@@ -648,6 +673,20 @@ export interface StudioApi {
     studyId: string,
     variantId: string,
   ): Promise<StudioPreviewDescriptor | null>;
+  /** Optional P9-10 bounded live-preview status/control surface. */
+  getLivePreview?(
+    projectId: string,
+    studyId: string,
+  ): Promise<StudioLivePreviewStatusView>;
+  startLivePreview?(
+    projectId: string,
+    studyId: string,
+    variantId: string,
+  ): Promise<StudioLivePreviewStatusView>;
+  stopLivePreview?(
+    projectId: string,
+    studyId: string,
+  ): Promise<StudioLivePreviewStatusView>;
 }
 
 /** Injected shell runtime context (navigation, session/projects, theme-agnostic). */
