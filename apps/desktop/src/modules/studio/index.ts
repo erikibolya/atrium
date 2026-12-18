@@ -92,9 +92,12 @@ export {
   localizedError,
 } from "./errors";
 export {
+  LIVE_PREVIEW_SAME_ORIGIN_SANDBOX,
+  LIVE_PREVIEW_SANDBOX,
   PREVIEW_CSP,
   PREVIEW_REFERRER_POLICY,
   PREVIEW_SANDBOX,
+  livePreviewSandbox,
   isSafePreviewUrl,
   sanitizeExternalUrl,
   sanitizePreviewUrl,

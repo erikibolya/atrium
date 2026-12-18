@@ -28,10 +28,12 @@
 //! The optional live preview host contract is exposed in [`atrium_contracts::preview::LivePreviewContract`]
 //! and [`PreviewConfig`]. `ATRIUM_LIVE_PREVIEW_ENABLED` defaults to false; the stub route
 //! `GET /api/v1/preview/live` is authenticated and rejects requests with a typed disabled/
-//! not-configured error, and no listener or live preview execution is started. Sandboxed
-//! execution, host-only preview-origin auth or authenticated proxy, no tokens in URLs, disabled
-//! network egress by default, expiry/cleanup and no host config writes are part of the contract
-//! for any later implementation.
+//! not-configured error. When explicitly enabled with a dedicated preview origin that differs
+//! from the application origin and `ATRIUM_LIVE_PREVIEW_PROXY_SECRET` (32+ characters), the
+//! signed-URL proxy (`live_proxy`) proxies loopback-only live instances through per-session
+//! HMAC-signed GET/HEAD URLs without forwarding cookies/authorization, with strict
+//! `frame-ancestors` CSP and disabled-by-default semantics. Static sanitized previews stay the
+//! default/fallback; live preview never exposes the raw loopback instance URL to browsers.
 //!
 //! # Missing-artifact recovery
 //!
@@ -51,6 +53,7 @@
 //! artifact blobs and never deletes blobs outside the artifact store's canonical root.
 
 mod handlers;
+pub(crate) mod live_proxy;
 pub(crate) mod rebuild;
 pub(crate) mod serving;
 

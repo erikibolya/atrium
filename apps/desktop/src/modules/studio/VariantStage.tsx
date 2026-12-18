@@ -24,6 +24,7 @@ import { roundStateBadge, shortId, variantStateBadge, viewportSummary } from "./
 import { useStudioI18n } from "./i18n";
 import { localizedError } from "./errors";
 import { PreviewFrame } from "./PreviewFrame";
+import { livePreviewSandbox, sanitizePreviewUrl } from "./preview";
 import type { StudioMessageKey } from "./catalog";
 import type {
   DesignRoundView,
@@ -238,6 +239,10 @@ export function VariantStage({
     (liveSession.status === "ready" ||
       liveSession.status === "starting" ||
       liveSession.status === "stop_failed");
+  const liveFrameUrl =
+    liveSession?.status === "ready" && liveSession.preview_url
+      ? sanitizePreviewUrl(liveSession.preview_url)
+      : null;
   const liveVariantRendered =
     selectedVariant?.state === "ready" || selectedVariant?.state === "approved";
 
@@ -593,7 +598,21 @@ export function VariantStage({
           </div>
         ) : null}
         <div className="flex min-h-0 flex-1 justify-center overflow-auto bg-canvas p-3">
-          {selectedVariant.state === "pending" ? (
+          {liveFrameUrl ? (
+            <div
+              data-live-preview-frame="true"
+              className="relative inline-block w-full max-w-[1280px] self-start align-top"
+            >
+              <iframe
+                data-live-preview-iframe="true"
+                src={liveFrameUrl}
+                title={t("studio.livePreview.frameTitle", { name: selectedVariant.name })}
+                sandbox={livePreviewSandbox(liveFrameUrl)}
+                referrerPolicy="no-referrer"
+                className="h-[70vh] min-h-80 w-full rounded-sm border border-default bg-panel"
+              />
+            </div>
+          ) : selectedVariant.state === "pending" ? (
             <div className="w-full max-w-md">
               {renderFrame(selectedVariant, { grid: false, lazy: false })}
             </div>

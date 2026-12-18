@@ -16,6 +16,8 @@ use crate::ai::{
     AI_API_KEY_ENV, AI_BASE_URL_ENV, AI_MODEL_ENV, AI_PROVIDER_ENV, AI_TIMEOUT_MS_ENV,
     DEFAULT_AI_TIMEOUT_MS, MAX_AI_TIMEOUT_MS, MIN_AI_TIMEOUT_MS, ProviderConfig, ProviderMode,
 };
+use crate::preview::PreviewConfig;
+use atrium_contracts::preview::LIVE_PREVIEW_PROXY_SECRET_ENV;
 
 /// Environment variable holding the PostgreSQL connection URL.
 pub const DATABASE_URL_ENV: &str = "DATABASE_URL";
@@ -94,6 +96,8 @@ pub struct ServerConfig {
     agent_timeout_ms: u64,
     ops_ui_dir: PathBuf,
     ai_provider: ProviderConfig,
+    preview: PreviewConfig,
+    preview_proxy_secret: Option<String>,
 }
 
 impl ServerConfig {
@@ -191,6 +195,14 @@ impl ServerConfig {
         let ops_ui_dir =
             lookup_value(&lookup, OPS_UI_DIR_ENV).map_or_else(default_ops_ui_dir, PathBuf::from);
         let ai_provider = parse_ai_provider(&lookup)?;
+        let preview = PreviewConfig::from_lookup(&lookup);
+        let preview_proxy_secret =
+            lookup_value(&lookup, LIVE_PREVIEW_PROXY_SECRET_ENV).filter(|value| {
+                value.len() >= 32
+                    && value.len() <= 512
+                    && !value.chars().any(char::is_control)
+                    && !value.chars().any(char::is_whitespace)
+            });
 
         Ok(Self {
             database_url,
@@ -208,6 +220,8 @@ impl ServerConfig {
             agent_timeout_ms,
             ops_ui_dir,
             ai_provider,
+            preview,
+            preview_proxy_secret,
         })
     }
 
@@ -322,6 +336,37 @@ impl ServerConfig {
         &self.ai_provider
     }
 
+    /// Preview feature/origin configuration (live preview disabled by default).
+    #[must_use]
+    pub fn preview_config(&self) -> PreviewConfig {
+        self.preview.clone()
+    }
+
+    /// Per-deployment live-preview proxy signing secret (never logged).
+    #[must_use]
+    pub fn preview_proxy_secret(&self) -> Option<&str> {
+        self.preview_proxy_secret.as_deref()
+    }
+
+    /// True only when live preview is explicitly enabled with a dedicated origin and a bounded
+    /// proxy signing secret is configured.
+    #[must_use]
+    pub fn live_preview_proxy_available(&self) -> bool {
+        if !self.preview.live_preview_available() || self.preview_proxy_secret.is_none() {
+            return false;
+        }
+        let Some(origin) = self.preview.preview_origin.as_deref() else {
+            return false;
+        };
+        let Ok(preview_url) = url::Url::parse(origin) else {
+            return false;
+        };
+        !self
+            .public_url
+            .as_ref()
+            .is_some_and(|public| public.origin() == preview_url.origin())
+    }
+
     /// Returns the database URL with any password redacted.
     #[must_use]
     pub fn redacted_database_url(&self) -> String {
@@ -357,6 +402,11 @@ impl fmt::Debug for ServerConfig {
             .field("agent_timeout_ms", &self.agent_timeout_ms)
             .field("ops_ui_dir", &self.ops_ui_dir)
             .field("ai_provider", &self.ai_provider)
+            .field("preview", &self.preview)
+            .field(
+                "preview_proxy_secret",
+                &self.preview_proxy_secret.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }

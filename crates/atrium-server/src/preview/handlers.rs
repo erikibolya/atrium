@@ -23,7 +23,6 @@ use crate::artifacts::ArtifactService;
 use crate::auth::{Principal, RateLimitPolicy, RequestContext};
 use crate::authz::{AccessPolicy, Capability};
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::preview::PreviewConfig;
 
 use super::rebuild::{request_manual_rebuild, scan_project_recovery};
 use super::serving::{
@@ -64,6 +63,16 @@ pub(crate) fn router() -> Router<AppState> {
             post(recovery_scan_handler),
         )
         .route("/api/v1/preview/live", get(live_preview_stub_handler))
+        .route(
+            "/api/v1/preview/live/{session_id}/{signature}",
+            get(super::live_proxy::live_preview_proxy_root)
+                .head(super::live_proxy::live_preview_proxy_root),
+        )
+        .route(
+            "/api/v1/preview/live/{session_id}/{signature}/{*rest}",
+            get(super::live_proxy::live_preview_proxy_path)
+                .head(super::live_proxy::live_preview_proxy_path),
+        )
         .layer(axum::middleware::from_fn(
             crate::auth::request_context_middleware,
         ))
@@ -207,7 +216,7 @@ async fn variant_descriptor_handler(
         PREVIEW_SERVE_RATE_MAX,
         PREVIEW_SERVE_RATE_WINDOW_MINUTES,
     )?;
-    let config = PreviewConfig::from_env();
+    let config = state.config().preview_config();
     let now = state.auth().now();
     let descriptor = describe_variant(&state, &ctx, &config, now).await?;
     let response = json_ok(&descriptor, None)?;
@@ -256,7 +265,7 @@ async fn artifact_descriptor_handler(
         PREVIEW_SERVE_RATE_MAX,
         PREVIEW_SERVE_RATE_WINDOW_MINUTES,
     )?;
-    let config = PreviewConfig::from_env();
+    let config = state.config().preview_config();
     let now = state.auth().now();
     let descriptor = describe_artifact(&state, &record, &config, now).await?;
     let response = json_ok(&descriptor, None)?;
@@ -352,11 +361,11 @@ async fn recovery_scan_handler(
 }
 
 async fn live_preview_stub_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     principal: Principal,
 ) -> ApiResult<Response> {
     let _actor = require_actor(&principal)?;
-    let config = PreviewConfig::from_env();
+    let config = state.config().preview_config();
     if !config.live_preview_available() {
         let reason = if config.live_preview_enabled {
             "live_preview_not_configured"

@@ -12,6 +12,33 @@ export const PREVIEW_SANDBOX = "";
 
 export const PREVIEW_REFERRER_POLICY = "no-referrer";
 
+/** Sandbox for the signed live-preview proxy frame when the preview origin is cross-origin. */
+export const LIVE_PREVIEW_SANDBOX = "allow-scripts allow-same-origin";
+/** Sandbox without same-origin access when a preview URL resolves to the app origin. */
+export const LIVE_PREVIEW_SAME_ORIGIN_SANDBOX = "allow-scripts";
+
+/**
+ * Chooses the narrowest sandbox for a live-preview proxy URL: same-origin paths/URLs get only
+ * `allow-scripts` (opaque origin, never same-origin), cross-origin preview origins get
+ * `allow-scripts allow-same-origin` so their own bundled assets work without access to the app.
+ */
+export function livePreviewSandbox(raw: string | null | undefined): string {
+  const safe = sanitizePreviewUrl(raw);
+  if (!safe) return "";
+  try {
+    const base =
+      typeof window !== "undefined" && window.location?.origin
+        ? window.location.origin
+        : "http://localhost";
+    const target = new URL(safe, base);
+    return target.origin === base
+      ? LIVE_PREVIEW_SAME_ORIGIN_SANDBOX
+      : LIVE_PREVIEW_SANDBOX;
+  } catch {
+    return LIVE_PREVIEW_SAME_ORIGIN_SANDBOX;
+  }
+}
+
 /**
  * Defense-in-depth CSP matching the P4-07/SECURITY §4.5 baseline. The authoritative policy is
  * the response header from the preview host; this attribute documents/enforces the same intent.

@@ -380,6 +380,16 @@ describe("Studio preview host integration (P4-07 seam)", () => {
     expect(panel.textContent).toContain("Expires");
     expect(panel.querySelector("[data-live-preview-start]")).toBeNull();
     expect(panel.querySelector("[data-live-preview-stop]")).not.toBeNull();
+    const liveFrame = document.querySelector(
+      "[data-live-preview-iframe]",
+    ) as HTMLIFrameElement | null;
+    expect(liveFrame).not.toBeNull();
+    expect(liveFrame!.getAttribute("src")).toBe(
+      "https://preview.example.test/api/v1/preview/live/lp-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
+    expect(liveFrame!.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin");
+    expect(liveFrame!.getAttribute("referrerpolicy")).toBe("no-referrer");
+    expect(liveFrame!.getAttribute("title")).toBe("Live preview of Desktop 1440");
     expect(
       enabledApi.calls.some(
         (call) =>
@@ -395,6 +405,7 @@ describe("Studio preview host integration (P4-07 seam)", () => {
     await waitFor(() =>
       expect(panel.querySelector('[data-live-preview-state="stopped"]')).not.toBeNull(),
     );
+    expect(document.querySelector("[data-live-preview-iframe]")).toBeNull();
     expect(
       enabledApi.calls.some(
         (call) =>

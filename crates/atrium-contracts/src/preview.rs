@@ -31,6 +31,9 @@ pub const MAX_PREVIEW_REBUILD_REASON_CHARS: usize = 500;
 pub const PREVIEW_LIVE_ENABLED_ENV: &str = "ATRIUM_LIVE_PREVIEW_ENABLED";
 /// Optional dedicated preview origin environment key (`scheme://host[:port]`).
 pub const PREVIEW_ORIGIN_ENV: &str = "ATRIUM_PREVIEW_ORIGIN";
+/// Environment key holding the per-deployment secret used to sign per-session live-preview
+/// proxy URLs. Required (minimum 32 characters) before the live-preview proxy is available.
+pub const LIVE_PREVIEW_PROXY_SECRET_ENV: &str = "ATRIUM_LIVE_PREVIEW_PROXY_SECRET";
 /// Auth mechanism contract text for a future live preview host (never tokens in URLs).
 pub const LIVE_PREVIEW_AUTH_MECHANISM: &str =
     "host_only_session_cookie_preview_origin_or_authenticated_proxy";
@@ -101,6 +104,11 @@ pub struct LivePreviewSessionView {
     /// Sanitized bounded failure reason when failed/stop-failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Per-session signed live-preview proxy URL, present only when the session is ready, live
+    /// preview is enabled and the proxy signing secret is configured. The signature is scoped to
+    /// this session and its expiry; no browser cookie or bearer token is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
 }
 
 /// Request to start a bounded live-preview session for one rendered variant.

@@ -22,6 +22,7 @@ use crate::design::{
     stop_live_preview_sessions,
 };
 use crate::error::{ApiError, ApiResult, ErrorCode};
+use crate::preview::live_proxy::attach_live_preview_url;
 use atrium_contracts::HEADER_IDEMPOTENT_REPLAY;
 use atrium_contracts::common::CursorPage;
 use atrium_contracts::design::{
@@ -358,8 +359,9 @@ async fn get_live_preview_handler(
         &["design:read"],
     )
     .await?;
-    let enabled = crate::preview::PreviewConfig::from_env().live_preview_available();
+    let enabled = state.config().preview_config().live_preview_available();
     let status = get_live_preview_status(state.pool(), project_id, study_id, enabled).await?;
+    let status = attach_live_preview_url(&state, status);
     json_ok(&status, None)
 }
 
@@ -401,7 +403,7 @@ async fn start_live_preview_handler(
     if variant_exists.is_none() {
         return Err(ApiError::not_found());
     }
-    let config = crate::preview::PreviewConfig::from_env();
+    let config = state.config().preview_config();
     if !config.live_preview_available() {
         let reason = if config.live_preview_enabled {
             "live_preview_not_configured"
@@ -442,6 +444,7 @@ async fn start_live_preview_handler(
         state.auth().now(),
     )
     .await?;
+    let status = attach_live_preview_url(&state, status);
     json_ok(&status, None)
 }
 
@@ -461,7 +464,7 @@ async fn stop_live_preview_handler(
         &["design:write"],
     )
     .await?;
-    let enabled = crate::preview::PreviewConfig::from_env().live_preview_available();
+    let enabled = state.config().preview_config().live_preview_available();
     let (_settings, host) = resolve_host_for_state(&state);
     stop_live_preview_sessions(
         state.pool(),
@@ -472,6 +475,7 @@ async fn stop_live_preview_handler(
     )
     .await?;
     let status = get_live_preview_status(state.pool(), project_id, study_id, enabled).await?;
+    let status = attach_live_preview_url(&state, status);
     json_ok(&status, None)
 }
 

@@ -207,6 +207,7 @@ const en = {
   "studio.livePreview.stopping": "Stopping…",
   "studio.livePreview.needsWrite": "Design write access is required to manage live preview.",
   "studio.livePreview.error": "Live preview request failed.",
+  "studio.livePreview.frameTitle": "Live preview of {name}",
 
   "studio.brief.heading": "Brief",
   "studio.brief.edit": "Edit brief",
@@ -607,6 +608,7 @@ const cs: Record<StudioMessageKey, string> = {
   "studio.livePreview.needsWrite":
     "Pro správu živého náhledu je potřeba oprávnění design:write.",
   "studio.livePreview.error": "Požadavek živého náhledu selhal.",
+  "studio.livePreview.frameTitle": "Živý náhled: {name}",
 
   "studio.brief.heading": "Zadání",
   "studio.brief.edit": "Upravit zadání",

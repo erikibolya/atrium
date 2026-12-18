@@ -1062,6 +1062,8 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
           status: "ready",
           started_at: startedAt,
           expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+          preview_url:
+            "https://preview.example.test/api/v1/preview/live/lp-1/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         },
       };
       return clone(state.livePreview);

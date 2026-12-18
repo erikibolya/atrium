@@ -571,6 +571,8 @@ export interface StudioLivePreviewSession {
   expires_at: string;
   stopped_at?: string;
   last_error?: string;
+  /** Per-session signed live-preview proxy URL when the proxy is enabled. */
+  preview_url?: string;
 }
 
 /** P9-10 live-preview status (disabled by default; latest session history when present). */

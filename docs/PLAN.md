@@ -230,8 +230,8 @@ Wave 3 (lifecycle/learning): [x] P9-07 audit controls (finding status/dismiss/re
 remediation linkage, audit request creation controls in REST/MCP/UI and threshold/mode/scope/
 max-auto/budget/focus auto-create hook); [x] P9-08 permanent delete cleanup; [x] P9-09 run
 evidence & knowledge learning;
-[x] P9-10 design preview/metrics (host/reaper + design metrics + Studio controls; browser proxy
-follow-up); [x] P9-11 temporary boost modes (planner, Duration/TaskSet/Auto backend + reaper/Auto
+[x] P9-10 design preview/metrics (host/reaper + design metrics + Studio controls + signed-URL
+disabled-by-default live-preview proxy/frame); [x] P9-11 temporary boost modes (planner, Duration/TaskSet/Auto backend + reaper/Auto
 reconcile, Budgets UI, board + Ops indicators, run-to-agent assignment + temporary-agent claim
 gating, supervisor agent-capacity planning, desktop roster role grouping/assigned-busy/legacy
 fallback and live status bar, Designer selectors and Orchestrator system-managed singleton guard).

@@ -26,7 +26,6 @@ use crate::design::live_preview_host::{
     LivePreviewSettings,
 };
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::preview::PreviewConfig;
 
 /// Environment variable configuring the periodic live-preview reaper interval in milliseconds.
 pub const LIVE_PREVIEW_REAPER_INTERVAL_ENV: &str = "ATRIUM_LIVE_PREVIEW_REAPER_INTERVAL_MS";
@@ -60,7 +59,7 @@ pub fn reaper_interval_from_env() -> Option<Duration> {
 /// Resolves live-preview settings and the concrete host for the current process environment.
 #[must_use]
 pub fn resolve_host_for_state(state: &AppState) -> (LivePreviewSettings, Arc<dyn LivePreviewHost>) {
-    let preview = PreviewConfig::from_env();
+    let preview = state.config().preview_config();
     let settings = LivePreviewSettings::from_env(&preview, state.config().database_url());
     let host = settings.clone().host();
     (settings, host)
@@ -219,6 +218,7 @@ pub async fn get_live_preview_status(
                 expires_at: timestamp_from_datetime(expires_at)?,
                 stopped_at: stopped_at.map(timestamp_from_datetime).transpose()?,
                 last_error,
+                preview_url: None,
             })
         }
     };
