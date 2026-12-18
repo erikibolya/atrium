@@ -325,6 +325,53 @@ pub struct ReviewMetricsView {
     pub distinct_feedback_signatures: u64,
 }
 
+/// Design Studio activity and decision counts in the resolved window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DesignMetricsView {
+    /// Design studies created in the window.
+    pub studies_total: u64,
+    /// Studies in `draft`.
+    pub studies_draft: u64,
+    /// Studies in `brief_ready`.
+    pub studies_brief_ready: u64,
+    /// Studies in `rendering`.
+    pub studies_rendering: u64,
+    /// Studies awaiting a human decision.
+    pub studies_awaiting_decision: u64,
+    /// Studies approved.
+    pub studies_approved: u64,
+    /// Studies rejected.
+    pub studies_rejected: u64,
+    /// Design variants created in the window.
+    pub variants_total: u64,
+    /// Variants with status `ready`.
+    pub variants_ready: u64,
+    /// Variants approved by a human.
+    pub variants_approved: u64,
+    /// Variants rejected by a human.
+    pub variants_rejected: u64,
+    /// Human design decisions in the window.
+    pub decisions_total: u64,
+    /// `approve_brief` decisions.
+    pub approve_brief: u64,
+    /// `approve_variant` decisions.
+    pub approve_variant: u64,
+    /// `reject_variant` decisions.
+    pub reject_variant: u64,
+    /// `request_revision` decisions.
+    pub request_revision: u64,
+    /// Render jobs created in the window.
+    pub render_jobs_total: u64,
+    /// Render jobs in `queued` or `running`.
+    pub render_jobs_active: u64,
+    /// Render jobs in `succeeded`.
+    pub render_jobs_succeeded: u64,
+    /// Render jobs in `failed`.
+    pub render_jobs_failed: u64,
+    /// Render jobs in `cancelled`.
+    pub render_jobs_cancelled: u64,
+}
+
 /// One UTC throughput bucket with zero-initialized counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ThroughputBucketView {
@@ -455,6 +502,8 @@ pub struct ProjectMetricsView {
     pub failures: FailureMetricsView,
     /// Review decision counts for the project in the window.
     pub reviews: ReviewMetricsView,
+    /// Design Studio study, variant, render-job and human-decision counts in the window.
+    pub design: DesignMetricsView,
     /// Canonical spend ledger totals and per-bucket series in the window.
     pub cost: CostMetricsView,
     /// Project loop summary from the same snapshot.

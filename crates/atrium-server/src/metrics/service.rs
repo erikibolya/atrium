@@ -28,8 +28,8 @@ use std::collections::BTreeMap;
 
 use atrium_contracts::ids::{CommandId, ProjectId, WorkerId};
 use atrium_contracts::metrics::{
-    CommandStatusCountsView, CostMetricsView, FailureMetricsView, LoopStateCountsView,
-    MetricsBucket, MetricsQuery, OpsMetricsView, OpsQueueView, OpsWorkersView,
+    CommandStatusCountsView, CostMetricsView, DesignMetricsView, FailureMetricsView,
+    LoopStateCountsView, MetricsBucket, MetricsQuery, OpsMetricsView, OpsQueueView, OpsWorkersView,
     ProjectLoopSummaryView, ProjectMetricsView, ProjectQueueSummaryView, QueueHealthView,
     ReviewMetricsView, RunDurationMetricsView, RunMetricsView, RunStatusCountsView,
     TaskMetricsView, TaskStatusCountsView, ThroughputBucketView, VerifyMetricsView,
@@ -449,6 +449,8 @@ impl MetricsService {
             load_failures_in_tx(tx.as_mut(), Some(project_id), team_id, from_dt, to_dt).await?;
         let reviews =
             load_reviews_in_tx(tx.as_mut(), Some(project_id), team_id, from_dt, to_dt).await?;
+        let design =
+            load_design_metrics_in_tx(tx.as_mut(), project_id, team_id, from_dt, to_dt).await?;
         let cost = load_cost_in_tx(
             tx.as_mut(),
             Some(project_id),
@@ -472,6 +474,7 @@ impl MetricsService {
             tasks,
             failures,
             reviews,
+            design,
             cost,
             loop_summary,
         })
@@ -1330,6 +1333,116 @@ async fn load_reviews_in_tx(
         system: row_u64(&row, "system")?,
         with_feedback_signature: row_u64(&row, "with_feedback_signature")?,
         distinct_feedback_signatures: row_u64(&row, "distinct_feedback_signatures")?,
+    })
+}
+
+/// Loads Design Studio activity counts for one project from the same snapshot window.
+///
+/// Studies, variants, decisions and render jobs are filtered by `created_at` in `[from, to)` and
+/// optional team scope through the owning task. Design Studio is human-only, so all decision rows
+/// are human decisions; the query only reads durable domain tables (never preview blobs).
+#[allow(clippy::too_many_lines)]
+async fn load_design_metrics_in_tx(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    team_id: Option<Uuid>,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+) -> ApiResult<DesignMetricsView> {
+    let studies = sqlx::query(
+        "SELECT COUNT(*)::bigint AS total, \
+                COUNT(*) FILTER (WHERE ds.status = 'draft')::bigint AS draft, \
+                COUNT(*) FILTER (WHERE ds.status = 'brief_ready')::bigint AS brief_ready, \
+                COUNT(*) FILTER (WHERE ds.status = 'rendering')::bigint AS rendering, \
+                COUNT(*) FILTER (WHERE ds.status = 'awaiting_decision')::bigint \
+                    AS awaiting_decision, \
+                COUNT(*) FILTER (WHERE ds.status = 'approved')::bigint AS approved, \
+                COUNT(*) FILTER (WHERE ds.status = 'rejected')::bigint AS rejected \
+         FROM design_studies ds JOIN tasks t ON t.id = ds.task_id \
+         WHERE ds.project_id = $1 AND ds.created_at >= $2 AND ds.created_at < $3 \
+           AND ($4::uuid IS NULL OR t.team_id = $4)",
+    )
+    .bind(project_id)
+    .bind(from)
+    .bind(to)
+    .bind(team_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let variants = sqlx::query(
+        "SELECT COUNT(*)::bigint AS total, \
+                COUNT(*) FILTER (WHERE v.status = 'ready')::bigint AS ready, \
+                COUNT(*) FILTER (WHERE v.status = 'approved')::bigint AS approved, \
+                COUNT(*) FILTER (WHERE v.status = 'rejected')::bigint AS rejected \
+         FROM design_variants v JOIN design_studies ds ON ds.id = v.study_id \
+         JOIN tasks t ON t.id = ds.task_id \
+         WHERE ds.project_id = $1 AND v.created_at >= $2 AND v.created_at < $3 \
+           AND ($4::uuid IS NULL OR t.team_id = $4)",
+    )
+    .bind(project_id)
+    .bind(from)
+    .bind(to)
+    .bind(team_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let decisions = sqlx::query(
+        "SELECT COUNT(*)::bigint AS total, \
+                COUNT(*) FILTER (WHERE d.decision = 'approve_brief')::bigint AS approve_brief, \
+                COUNT(*) FILTER (WHERE d.decision = 'approve_variant')::bigint AS approve_variant, \
+                COUNT(*) FILTER (WHERE d.decision = 'reject_variant')::bigint AS reject_variant, \
+                COUNT(*) FILTER (WHERE d.decision = 'request_revision')::bigint AS request_revision \
+         FROM design_decisions d JOIN design_studies ds ON ds.id = d.study_id \
+         JOIN tasks t ON t.id = ds.task_id \
+         WHERE d.project_id = $1 AND d.created_at >= $2 AND d.created_at < $3 \
+           AND ($4::uuid IS NULL OR t.team_id = $4)",
+    )
+    .bind(project_id)
+    .bind(from)
+    .bind(to)
+    .bind(team_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    let render_jobs = sqlx::query(
+        "SELECT COUNT(*)::bigint AS total, \
+                COUNT(*) FILTER (WHERE j.state IN ('queued', 'running'))::bigint AS active, \
+                COUNT(*) FILTER (WHERE j.state = 'succeeded')::bigint AS succeeded, \
+                COUNT(*) FILTER (WHERE j.state = 'failed')::bigint AS failed, \
+                COUNT(*) FILTER (WHERE j.state = 'cancelled')::bigint AS cancelled \
+         FROM design_render_jobs j JOIN tasks t ON t.id = j.task_id \
+         WHERE j.project_id = $1 AND j.created_at >= $2 AND j.created_at < $3 \
+           AND ($4::uuid IS NULL OR t.team_id = $4)",
+    )
+    .bind(project_id)
+    .bind(from)
+    .bind(to)
+    .bind(team_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| database_error(&error))?;
+    Ok(DesignMetricsView {
+        studies_total: row_u64(&studies, "total")?,
+        studies_draft: row_u64(&studies, "draft")?,
+        studies_brief_ready: row_u64(&studies, "brief_ready")?,
+        studies_rendering: row_u64(&studies, "rendering")?,
+        studies_awaiting_decision: row_u64(&studies, "awaiting_decision")?,
+        studies_approved: row_u64(&studies, "approved")?,
+        studies_rejected: row_u64(&studies, "rejected")?,
+        variants_total: row_u64(&variants, "total")?,
+        variants_ready: row_u64(&variants, "ready")?,
+        variants_approved: row_u64(&variants, "approved")?,
+        variants_rejected: row_u64(&variants, "rejected")?,
+        decisions_total: row_u64(&decisions, "total")?,
+        approve_brief: row_u64(&decisions, "approve_brief")?,
+        approve_variant: row_u64(&decisions, "approve_variant")?,
+        reject_variant: row_u64(&decisions, "reject_variant")?,
+        request_revision: row_u64(&decisions, "request_revision")?,
+        render_jobs_total: row_u64(&render_jobs, "total")?,
+        render_jobs_active: row_u64(&render_jobs, "active")?,
+        render_jobs_succeeded: row_u64(&render_jobs, "succeeded")?,
+        render_jobs_failed: row_u64(&render_jobs, "failed")?,
+        render_jobs_cancelled: row_u64(&render_jobs, "cancelled")?,
     })
 }
 

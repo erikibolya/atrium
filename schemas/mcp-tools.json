@@ -6244,6 +6244,161 @@
             ],
             "type": "object"
           },
+          "DesignMetricsView": {
+            "description": "Design Studio activity and decision counts in the resolved window.",
+            "properties": {
+              "approve_brief": {
+                "description": "`approve_brief` decisions.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "approve_variant": {
+                "description": "`approve_variant` decisions.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "decisions_total": {
+                "description": "Human design decisions in the window.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reject_variant": {
+                "description": "`reject_variant` decisions.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "render_jobs_active": {
+                "description": "Render jobs in `queued` or `running`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "render_jobs_cancelled": {
+                "description": "Render jobs in `cancelled`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "render_jobs_failed": {
+                "description": "Render jobs in `failed`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "render_jobs_succeeded": {
+                "description": "Render jobs in `succeeded`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "render_jobs_total": {
+                "description": "Render jobs created in the window.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "request_revision": {
+                "description": "`request_revision` decisions.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "studies_approved": {
+                "description": "Studies approved.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "studies_awaiting_decision": {
+                "description": "Studies awaiting a human decision.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "studies_brief_ready": {
+                "description": "Studies in `brief_ready`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "studies_draft": {
+                "description": "Studies in `draft`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "studies_rejected": {
+                "description": "Studies rejected.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "studies_rendering": {
+                "description": "Studies in `rendering`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "studies_total": {
+                "description": "Design studies created in the window.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "variants_approved": {
+                "description": "Variants approved by a human.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "variants_ready": {
+                "description": "Variants with status `ready`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "variants_rejected": {
+                "description": "Variants rejected by a human.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "variants_total": {
+                "description": "Design variants created in the window.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "approve_brief",
+              "approve_variant",
+              "decisions_total",
+              "reject_variant",
+              "render_jobs_active",
+              "render_jobs_cancelled",
+              "render_jobs_failed",
+              "render_jobs_succeeded",
+              "render_jobs_total",
+              "request_revision",
+              "studies_approved",
+              "studies_awaiting_decision",
+              "studies_brief_ready",
+              "studies_draft",
+              "studies_rejected",
+              "studies_rendering",
+              "studies_total",
+              "variants_approved",
+              "variants_ready",
+              "variants_rejected",
+              "variants_total"
+            ],
+            "type": "object"
+          },
           "FailureMetricsView": {
             "description": "Failure classification split from stored `runs.failure_class` values in the window.",
             "properties": {
@@ -7174,6 +7329,10 @@
             "$ref": "#/$defs/CostMetricsView",
             "description": "Canonical spend ledger totals and per-bucket series in the window."
           },
+          "design": {
+            "$ref": "#/$defs/DesignMetricsView",
+            "description": "Design Studio study, variant, render-job and human-decision counts in the window."
+          },
           "failures": {
             "$ref": "#/$defs/FailureMetricsView",
             "description": "Failure classification split from stored run failure classes/reasons in the window."
@@ -7218,6 +7377,7 @@
           "as_of",
           "as_of_seq",
           "cost",
+          "design",
           "failures",
           "loop_summary",
           "project_id",

@@ -644,6 +644,38 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
                   </dl>
                 </section>
 
+                <section
+                  className="rounded-md border border-subtle bg-panel p-3"
+                  aria-label={t("metrics.design")}
+                  data-metrics-section="design"
+                >
+                  <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
+                    {t("metrics.design")}
+                  </h3>
+                  <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
+                    <StatRow
+                      label={t("metrics.designStudies")}
+                      value={i18n.formatNumber(metrics.design.studies_total)}
+                    />
+                    <StatRow
+                      label={t("metrics.designVariants")}
+                      value={i18n.formatNumber(metrics.design.variants_total)}
+                    />
+                    <StatRow
+                      label={t("metrics.designDecisions")}
+                      value={i18n.formatNumber(metrics.design.decisions_total)}
+                    />
+                    <StatRow
+                      label={t("metrics.designRenderJobs")}
+                      value={i18n.formatNumber(metrics.design.render_jobs_total)}
+                    />
+                    <StatRow
+                      label={t("metrics.designRenderFailed")}
+                      value={i18n.formatNumber(metrics.design.render_jobs_failed)}
+                    />
+                  </dl>
+                </section>
+
                 <section className="rounded-md border border-subtle bg-panel p-3" aria-label={t("metrics.loop")}>
                   <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
                     {t("metrics.loop")}

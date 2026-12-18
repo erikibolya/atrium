@@ -1534,6 +1534,29 @@ export interface ProjectMetricsView {
     reviewer_agent: number;
     system: number;
   };
+  design: {
+    studies_total: number;
+    studies_draft: number;
+    studies_brief_ready: number;
+    studies_rendering: number;
+    studies_awaiting_decision: number;
+    studies_approved: number;
+    studies_rejected: number;
+    variants_total: number;
+    variants_ready: number;
+    variants_approved: number;
+    variants_rejected: number;
+    decisions_total: number;
+    approve_brief: number;
+    approve_variant: number;
+    reject_variant: number;
+    request_revision: number;
+    render_jobs_total: number;
+    render_jobs_active: number;
+    render_jobs_succeeded: number;
+    render_jobs_failed: number;
+    render_jobs_cancelled: number;
+  };
   cost: {
     entries: number;
     cost_micros: number;

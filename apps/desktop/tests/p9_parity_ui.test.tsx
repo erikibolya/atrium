@@ -1553,6 +1553,15 @@ describe("P9 runs, metrics and artifact metadata", () => {
     expect(within(reviewer).getByText("No hire")).toBeInTheDocument();
     expect(within(reviewer).getAllByText("—").length).toBeGreaterThan(0);
     expect(panel.querySelector('[data-role-filter="programmer"]')).not.toBeNull();
+    const design = panel.querySelector('[data-metrics-section="design"]') as HTMLElement;
+    expect(design).not.toBeNull();
+    expect(within(design).getByText("Studies")).toBeInTheDocument();
+    expect(within(design).getByText("Variants")).toBeInTheDocument();
+    expect(within(design).getByText("Design decisions")).toBeInTheDocument();
+    expect(within(design).getByText("Render jobs")).toBeInTheDocument();
+    expect(within(design).getAllByText("2").length).toBeGreaterThan(0);
+    expect(within(design).getByText("4")).toBeInTheDocument();
+    expect(within(design).getByText("1")).toBeInTheDocument();
 
     // Invalid timestamp is blocked client-side.
     const fromInput = within(panel).getByLabelText("From");
