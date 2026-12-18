@@ -296,7 +296,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
     setEditingAgent(null);
     setAgentForm({
       ...EMPTY_AGENT_FORM,
-      roleKey: roles[0]?.key ?? "",
+      roleKey: roles.find((role) => role.key !== "orchestrator")?.key ?? "",
     });
     setAgentFormError(null);
     setAgentFormOpen(true);
@@ -323,6 +323,17 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
     const roleKey = agentForm.roleKey.trim();
     if (!name || !roleKey) {
       setAgentFormError(t("agents.required"));
+      return;
+    }
+    if (!editingAgent && roleKey === "orchestrator") {
+      setAgentFormError(t("agents.orchestratorSingleton"));
+      return;
+    }
+    if (
+      editingAgent?.role_key === "orchestrator" &&
+      (roleKey !== "orchestrator" || agentForm.status !== "active")
+    ) {
+      setAgentFormError(t("agents.orchestratorSingleton"));
       return;
     }
     let deskIndex: number | undefined;
@@ -383,7 +394,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
   };
 
   const toggleAgentStatus = (agent: AgentRosterView) => {
-    if (!canManage || pending) return;
+    if (!canManage || pending || agent.role_key === "orchestrator") return;
     const nextStatus: AgentStatus = agent.status === "active" ? "disabled" : "active";
     setPending(`status-${agent.id}`);
     setActionError(null);
@@ -404,7 +415,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
   };
 
   const handleDeleteAgent = () => {
-    if (!deleteAgentTarget || pending) return;
+    if (!deleteAgentTarget || pending || deleteAgentTarget.role_key === "orchestrator") return;
     const target = deleteAgentTarget;
     setDeleteAgentTarget(null);
     setPending(`delete-${target.id}`);
@@ -424,9 +435,10 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
     const keys = new Set<string>();
     for (const role of roles) keys.add(role.key);
     if (keys.size === 0) {
+      keys.add("orchestrator");
+      keys.add("designer");
       keys.add("programmer");
       keys.add("reviewer");
-      keys.add("orchestrator");
       keys.add("qa");
     }
     return [...keys].sort();
@@ -677,6 +689,9 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                 key={agent.id}
                 data-agent-id={agent.id}
                 data-agent-status={agent.status}
+                data-agent-orchestrator-singleton={
+                  agent.role_key === "orchestrator" ? "true" : undefined
+                }
                 className="grid gap-1 rounded-md border border-subtle bg-panel p-2 text-xs"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -689,6 +704,11 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                   <span className="font-mono text-[10px] text-muted">
                     {agent.role_key ?? "—"}
                   </span>
+                  {agent.role_key === "orchestrator" ? (
+                    <Badge variant="outline" data-orchestrator-singleton="true">
+                      {t("agents.systemManaged")}
+                    </Badge>
+                  ) : null}
                   <Badge variant="outline">
                     {agent.team_name || teamName(agent.team_id) || t("agents.teamAuto")}
                   </Badge>
@@ -718,7 +738,12 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                       size="xs"
                       data-agent-action={agent.status === "active" ? "disable" : "enable"}
                       onClick={() => toggleAgentStatus(agent)}
-                      disabled={pending !== null}
+                      disabled={pending !== null || agent.role_key === "orchestrator"}
+                      title={
+                        agent.role_key === "orchestrator"
+                          ? t("agents.orchestratorSingleton")
+                          : undefined
+                      }
                     >
                       {agent.status === "active" ? t("agents.disable") : t("agents.enable")}
                     </Button>
@@ -727,7 +752,12 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                       size="xs"
                       data-agent-action="delete"
                       onClick={() => setDeleteAgentTarget(agent)}
-                      disabled={pending !== null}
+                      disabled={pending !== null || agent.role_key === "orchestrator"}
+                      title={
+                        agent.role_key === "orchestrator"
+                          ? t("agents.orchestratorSingleton")
+                          : undefined
+                      }
                       className="text-danger"
                     >
                       <Trash2 className="size-3" aria-hidden="true" />
@@ -900,14 +930,21 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                 <Select
                   id="hub-agent-role"
                   value={agentForm.roleKey}
+                  disabled={editingAgent?.role_key === "orchestrator"}
                   onChange={(event) => setAgentForm({ ...agentForm, roleKey: event.target.value })}
                 >
                   <option value="">—</option>
-                  {roleKeys.map((key) => (
-                    <option key={key} value={key}>
-                      {key}
-                    </option>
-                  ))}
+                  {roleKeys
+                    .filter((key) =>
+                      editingAgent?.role_key === "orchestrator"
+                        ? key === "orchestrator"
+                        : key !== "orchestrator",
+                    )
+                    .map((key) => (
+                      <option key={key} value={key}>
+                        {key}
+                      </option>
+                    ))}
                 </Select>
               </label>
               <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-team">
@@ -963,6 +1000,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                   <Select
                     id="hub-agent-status"
                     value={agentForm.status}
+                    disabled={editingAgent.role_key === "orchestrator"}
                     onChange={(event) =>
                       setAgentForm({ ...agentForm, status: event.target.value as AgentStatus })
                     }

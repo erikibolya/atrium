@@ -80,7 +80,7 @@ const DEFAULT_FILTERS: KnowledgeFilters = {
   reviewAfter: "",
 };
 
-const roleKeys = ["programmer", "reviewer", "orchestrator", "qa"] as const;
+const roleKeys = ["orchestrator", "designer", "programmer", "reviewer", "qa"] as const;
 
 const statusBadgeVariant: Record<
   KnowledgeStatus,
@@ -922,9 +922,10 @@ export function KnowledgePanel({
                     value={roleKey}
                     onChange={(event) => setRoleKey(event.target.value)}
                   >
+                    <option value="orchestrator">{t("knowledge.role.orchestrator")}</option>
+                    <option value="designer">{t("knowledge.role.designer")}</option>
                     <option value="programmer">{t("knowledge.role.programmer")}</option>
                     <option value="reviewer">{t("knowledge.role.reviewer")}</option>
-                    <option value="orchestrator">{t("knowledge.role.orchestrator")}</option>
                     <option value="qa">{t("knowledge.role.qa")}</option>
                   </Select>
                 </label>
@@ -1088,9 +1089,10 @@ export function KnowledgePanel({
                     value={editRoleKey}
                     onChange={(event) => setEditRoleKey(event.target.value)}
                   >
+                    <option value="orchestrator">{t("knowledge.role.orchestrator")}</option>
+                    <option value="designer">{t("knowledge.role.designer")}</option>
                     <option value="programmer">{t("knowledge.role.programmer")}</option>
                     <option value="reviewer">{t("knowledge.role.reviewer")}</option>
-                    <option value="orchestrator">{t("knowledge.role.orchestrator")}</option>
                     <option value="qa">{t("knowledge.role.qa")}</option>
                   </Select>
                 </label>

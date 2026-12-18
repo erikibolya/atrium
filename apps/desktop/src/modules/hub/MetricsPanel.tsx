@@ -205,6 +205,7 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
             >
               <option value="">{t("metrics.roleFilter.all")}</option>
               <option value="programmer">{t("knowledge.role.programmer")}</option>
+              <option value="designer">{t("knowledge.role.designer")}</option>
               <option value="reviewer">{t("knowledge.role.reviewer")}</option>
               <option value="orchestrator">{t("knowledge.role.orchestrator")}</option>
               <option value="qa">{t("knowledge.role.qa")}</option>
