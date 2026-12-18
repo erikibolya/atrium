@@ -39,6 +39,7 @@ mod review;
 pub mod roles;
 pub mod split;
 mod state;
+pub mod temporary_boost;
 pub mod visual;
 pub mod visual_evidence;
 
