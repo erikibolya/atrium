@@ -85,26 +85,58 @@ const bookTitleById = new Map(
   index.map((book) => [`book-${book.slug}`, { title: book.title, shelf: book.shelf, slug: book.slug }]),
 );
 
+const shelfOrder = ["admin", "business", "public", "zadani"];
+const shelfDescriptions = {
+  admin: "Administrace ActiJobs – homepage, tikety, inzerenti, uchazeči, inzerce, účetnictví, promokódy, zprávy, nastavení, služby a navigace.",
+  business: "Firemní portál ActiJobs – registrace, speciální stavy, předstránka a home, ceník, nákup služeb, můj účet, nabídky, odpovědi a podklady.",
+  public: "Veřejný portál ActiJobs – registrace a přihlášení, home, hledání, nabídky, odpověď, můj účet a nápověda/FAQ.",
+  zadani: "Zadání a řídicí podklady projektu – přehled/kontext, pravidla spolupráce, otevřené body a nálezy.",
+};
+const shelfSteps = shelfOrder.map((shelf) => {
+  const books = index.filter((book) => book.shelf === shelf);
+  const pageCount = books.reduce((total, book) => total + book.page_count, 0);
+  return {
+    id: `shelf-${shelf}`,
+    app_key: shelf === "zadani" ? "cross" : shelf,
+    title: `BookStack police: ${shelfMeta[shelf]?.label ?? shelf}`,
+    summary: `${books.length} knih · ${pageCount} stránek`,
+    detail: `${shelfDescriptions[shelf]}
+
+BookStack: https://bookstack.vpn.actijobs.com/shelves/${shelf}`,
+    status: shelf === "zadani" ? "done" : "partial",
+    open_questions: openQuestions[shelf === "zadani" ? "cross" : shelf] ?? [],
+    diagram_ids: shelf === "zadani" ? [] : ["flow-apps"],
+    screen_ids: shelf === "public" ? ["home", "detail", "auth"] : shelf === "business" ? ["business", "auth"] : [],
+  };
+});
+
 const bookSteps = index.map((book) => {
   const meta = shelfMeta[book.shelf] ?? { app: "cross", label: "Zadání" };
   const pageList = book.pages
-    .slice(0, 12)
-    .map((page) => `• ${page.title.replace(/\s+/g, " ").slice(0, 120)}`)
-    .join("\n");
-  const more = book.page_count > 12 ? `\n… a další ${book.page_count - 12} stránek` : "";
-  const detail = `${summaries[book.slug] ?? `${book.title} – ${book.page_count} stránek v BookStacku.`}\n\nBookStack zdroj: https://bookstack.vpn.actijobs.com/books/${book.slug}\n\nStránky:\n${pageList}${more}`;
+    .map((page) => {
+      const cleanTitle = page.title.replace(/\s+/g, " ").trim().slice(0, 140);
+      return `• ${cleanTitle} — https://bookstack.vpn.actijobs.com${page.href}`;
+    })
+    .join(String.fromCharCode(10));
+  const detail = `${summaries[book.slug] ?? `${book.title} – ${book.page_count} stránek v BookStacku.`}
+
+BookStack zdroj: https://bookstack.vpn.actijobs.com/books/${book.slug}
+
+Všech ${book.page_count} stránek:
+${pageList}`;
   let status = "partial";
   if (book.shelf === "zadani") status = "done";
   if (["sluzby", "zpravy", "podklady"].includes(book.slug)) status = "needs_decision";
   if (book.title.includes("Nápověda")) status = "needs_decision";
   return {
     id: `book-${book.slug}`,
+    parent_id: `shelf-${book.shelf}`,
     app_key: meta.app,
     title: `BookStack: ${book.title}`,
     summary: summaries[book.slug] ?? `${book.page_count} stránek v BookStacku`,
     detail,
     status,
-    open_questions: openQuestions[meta.app] ?? [],
+    open_questions: [],
     diagram_ids: meta.app === "cross" ? [] : ["flow-apps"],
     screen_ids: meta.app === "public" ? ["home", "detail", "auth"] : meta.app === "business" ? ["business", "auth"] : [],
   };
@@ -216,6 +248,7 @@ const workspace = {
     ],
   },
   steps: [
+    ...shelfSteps,
     ...bookSteps,
     {
       id: "step-architecture",

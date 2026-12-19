@@ -1,9 +1,29 @@
 # Atrium Brief Workspace — design proposal (P10)
 
-Status: **design proposal for review before ActiJobs work starts**. This document describes the
-target briefing/prototyping environment in Atrium. Nothing in this proposal starts or modifies the
-ActiJobs project; ActiJobs BookStack content is only the reference domain for the seeded demo
-workspace.
+Status: **Slice 1 implemented and deployed (mock/design validation)**. This document describes the
+target briefing/prototyping environment in Atrium and the subset delivered in Slice 1.
+
+Implemented now:
+
+- migration `0040_brief_workspace.sql` adds bounded `workspace jsonb` to `brief_documents` and
+  immutable `brief_revisions`;
+- existing Brief `GET/PATCH` endpoints carry `workspace` (optimistic revision conflict, review
+  read-only guard, revision snapshots and restore; 4 MiB JSON request cap, 2 MiB workspace cap);
+- MCP tools `atrium_brief_list`, `atrium_brief_get` and `atrium_brief_update_draft` (draft-only,
+  expected revision, never approve/publish);
+- Atrium Desktop Brief environment with seven sections (overview, steps, diagrams, data model,
+  sandboxed prototype preview/editor, plan/waves, sources/activity/MCP reference) and a toggle back
+  to the classic graph editor; briefs without workspace data still open in the classic editor;
+- seeded mock project **ActiJobs – Briefing Demo (mock)** and read-only scaffold project
+  **ActiJobs** (29 BookStack books / 299 pages summarized under four shelf steps, sources, three
+  diagrams, ER model, clickable prototype, wave plan). Both projects have their loops paused and no
+  tasks materialized.
+
+Not implemented yet (next slices): background `brief.generate` / `brief.analyze_repo` jobs,
+separate workspace/prototype REST routes, prototype upload to the artifact store, and progressive
+wave materialization into real Atrium tasks. The UI exposes generation/materialization entry
+points only as explanatory next-slice controls. Nothing in Slice 1 starts or modifies the ActiJobs
+repository or processes its task queue.
 
 ## 1. Product goal
 
@@ -97,20 +117,22 @@ BriefWorkspace
 ```
 
 Validation limits (bounded like existing brief content): unique ids, reference integrity, plain
-text only (no raw HTML except the isolated prototype artifact), max steps/diagrams/nodes/entities/
-columns/tasks, max text lengths, max workspace JSON size. Prototype HTML is uploaded to the P4-01
-artifact store (content-addressed, bounded, served through a CSP/sandbox preview path), never
-written directly by clients or agents.
+text only (no raw HTML except the isolated prototype field), max steps/diagrams/nodes/entities/
+columns/tasks, max text lengths, max workspace JSON size (2 MiB in Slice 1). In Slice 1 the
+self-contained prototype HTML lives bounded in `prototype.html` inside the workspace and is
+rendered only through a sandboxed `srcDoc` iframe with a restrictive CSP; moving prototype bytes to
+the P4-01 artifact store remains a Slice 2 target.
 
 ## 4. Internal API and MCP for agents
 
-### 4.1 REST (additive to existing brief routes)
+### 4.1 REST (additive to existing brief routes; Slice 1 uses the existing GET/PATCH routes)
 
 - Existing `GET/PATCH /api/v1/projects/{project_id}/briefs/{brief_id}` now includes `workspace`
   (optimistic revision via `If-Match`/`expected_revision`; only draft/changes_requested editable;
   approved revisions immutable; approved baseline changes open a new revision).
-- `GET/PATCH /briefs/{brief_id}/workspace` convenience read/replace/patch section (same revision
-  guard) for agents; human UI uses the same endpoints.
+- Planned for Slice 2+: `GET/PATCH /briefs/{brief_id}/workspace` convenience read/replace/patch
+  section (same revision guard) for agents; the Slice 1 UI and MCP use the existing brief
+  endpoints.
 - `GET /briefs/{brief_id}/prototype` bounded sandboxed preview (or existing artifact preview via
   artifact id); `POST /briefs/{brief_id}/prototype` upload/attach artifact metadata.
 - `POST /api/v1/projects/{project_id}/briefs/generate` — new-project draft from prompt (Aria job).
