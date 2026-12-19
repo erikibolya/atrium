@@ -951,13 +951,13 @@ mod tests {
         {
             std::os::unix::fs::symlink(&outside, worktrees.join("project-1/task-T1/run-escape"))
                 .expect("symlink worktree");
-            std::os::unix::fs::symlink(&outside.join("target"), linked_wt.join("target-link"))
+            std::os::unix::fs::symlink(outside.join("target"), linked_wt.join("target-link"))
                 .expect("symlink inside");
         }
         // Replace the real target with a symlink to the outside target.
         fs::remove_dir_all(linked_wt.join("target")).expect("remove local target");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside.join("target"), linked_wt.join("target"))
+        std::os::unix::fs::symlink(outside.join("target"), linked_wt.join("target"))
             .expect("symlink target");
 
         let active = ActiveWorktrees::new();
@@ -978,7 +978,7 @@ mod tests {
         {
             assert!(linked_wt.join("target").is_symlink());
             assert!(outside.join("target/keep.bin").is_file());
-            assert!(!report.skipped_unsafe.is_empty());
+            assert_ne!(report.skipped_unsafe.len(), 0);
         }
         let _ = fs::remove_dir_all(root);
     }
