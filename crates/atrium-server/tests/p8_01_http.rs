@@ -717,7 +717,7 @@ async fn brief_workspace_roundtrips_revisions_and_restores() {
     let workspace = json!({
         "schema_version": 1,
         "mode": "mock",
-        "overview": {"summary": "Demo workspace", "apps": [{"key": "public", "name": "Public"}]},
+        "overview": {"summary": format!("Demo workspace {}", "x".repeat(70_000)), "apps": [{"key": "public", "name": "Public"}]},
         "steps": [{"id": "s1", "title": "Home", "summary": "Search jobs", "status": "done"}],
         "diagrams": [{
             "id": "d1", "title": "Flow", "kind": "application_flow",

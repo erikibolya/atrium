@@ -24,6 +24,8 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 
 /// Maximum JSON body accepted by the P2-07 task/run/loop/review endpoints (64 KiB).
 pub const MAX_API_JSON_BODY_BYTES: usize = 64 * 1024;
+/// Maximum JSON body accepted by Brief workspace create/update endpoints (4 MiB).
+pub const MAX_BRIEF_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Converts an internal error into a fixed `500 internal_error`, logging only redacted text.
 pub fn internal_error(context: &'static str, error: &dyn std::fmt::Display) -> ApiError {
@@ -152,12 +154,20 @@ pub fn is_json_content_type(headers: &HeaderMap) -> bool {
 
 /// Strict JSON body reader (`application/json`, bounded, strict schema).
 pub async fn read_json_body<T: DeserializeOwned>(request: Request) -> ApiResult<T> {
+    read_json_body_with_limit(request, MAX_API_JSON_BODY_BYTES).await
+}
+
+/// Strict JSON body reader with a caller-supplied byte cap.
+pub async fn read_json_body_with_limit<T: DeserializeOwned>(
+    request: Request,
+    max_bytes: usize,
+) -> ApiResult<T> {
     if !is_json_content_type(request.headers()) {
         return Err(unsupported_media_type_error());
     }
-    let bytes = to_bytes(request.into_body(), MAX_API_JSON_BODY_BYTES)
+    let bytes = to_bytes(request.into_body(), max_bytes)
         .await
-        .map_err(|_| payload_too_large_error(MAX_API_JSON_BODY_BYTES as u64))?;
+        .map_err(|_| payload_too_large_error(max_bytes as u64))?;
     serde_json::from_slice::<T>(&bytes).map_err(|_| malformed_body_error())
 }
 

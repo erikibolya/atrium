@@ -44,11 +44,11 @@ use crate::api::access::{
     Actor, authorize_project, lock_and_authorize_project, record_audit_in_tx, require_actor,
 };
 use crate::api::http::{
-    CursorPosition, body_validation_failed, check_expected_revision, database_error,
-    datetime_from_micros, datetime_micros, decode_cursor, encode_cursor, json_ok, parse_if_match,
-    parse_path_uuid, parse_query_pairs, parse_query_u32, query_validation_failed, read_json_body,
-    read_json_body_or_default, reject_unknown_query, single_query_value, timestamp_from_datetime,
-    validate_body,
+    CursorPosition, MAX_BRIEF_JSON_BODY_BYTES, body_validation_failed, check_expected_revision,
+    database_error, datetime_from_micros, datetime_micros, decode_cursor, encode_cursor, json_ok,
+    parse_if_match, parse_path_uuid, parse_query_pairs, parse_query_u32, query_validation_failed,
+    read_json_body, read_json_body_or_default, read_json_body_with_limit, reject_unknown_query,
+    single_query_value, timestamp_from_datetime, validate_body,
 };
 use crate::audit::AuditRecord;
 use crate::auth::{Principal, RequestContext};
@@ -769,7 +769,8 @@ async fn create_brief(
         WRITE_SCOPES,
     )
     .await?;
-    let body: CreateBriefRequest = read_json_body(request).await?;
+    let body: CreateBriefRequest =
+        read_json_body_with_limit(request, MAX_BRIEF_JSON_BODY_BYTES).await?;
     validate_body(&body)?;
     let content = validate_content_dto(&body.into_content())?;
     let now = state.auth().now();
@@ -887,7 +888,8 @@ async fn update_brief(
         WRITE_SCOPES,
     )
     .await?;
-    let body: UpdateBriefRequest = read_json_body(request).await?;
+    let body: UpdateBriefRequest =
+        read_json_body_with_limit(request, MAX_BRIEF_JSON_BODY_BYTES).await?;
     validate_body(&body)?;
     let current = lock_brief_in_tx(&mut tx, project_id, brief_id)
         .await?
