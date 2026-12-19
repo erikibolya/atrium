@@ -26,6 +26,54 @@ binary per run; OpenCode and provider credentials are never baked into the image
   `OPENAI_API_KEY,ANTHROPIC_API_KEY`) and provide the values through the container secret/env
   mechanism; they are passed only via the redacted secret-env channel.
 
+## Local build/deploy without a cleanup service
+
+`deploy-local.sh` is the portable local rebuild/replace path for Linux/WSL2/macOS Docker hosts
+(Windows itself is not a worker host). It builds the image under one **stable local tag**
+(`atrium-worker-local:local` by default), replaces the worker container, then removes the
+previous image, older tags in the same local worker repository, dangling images and stale
+builder cache, and runs `fstrim` best-effort. No background cleanup service, timer or scheduled
+task is required.
+
+```bash
+ATRIUM_WORKER_ENV_FILE=/home/erik/atrium-worker/worker.env \
+ATRIUM_WORKER_TOKEN_FILE=/home/erik/atrium-worker/worker.token \
+ATRIUM_WORKER_OPENCODE_BIN=/usr/local/bin/opencode \
+ATRIUM_WORKER_OPENCODE_CONFIG_DIR=/home/erik/atrium-worker/opencode-config \
+ATRIUM_WORKER_BIND_ROOT=/home/erik/atrium-worker \
+ATRIUM_WORKER_USER=1000:1000 \
+ATRIUM_WORKER_VOLUME=atrium-worker-state \
+bash deploy/worker/deploy-local.sh
+```
+
+On a plain host using the documented `Dockerfile` and `/etc/atrium-worker` layout only the
+required paths are needed:
+
+```bash
+bash deploy/worker/deploy-local.sh
+```
+
+Options are listed by `--help`. The script never prints env/token contents; it refuses missing
+env/token/OpenCode paths and does not remove containers before a successful build.
+
+### WSL2 one-time sparse VHDX (no ongoing service)
+
+On Windows/WSL2, make the distro disk sparse once so deleted Docker images and build caches free
+space on the host drive automatically (`ext4` is mounted with `discard` and `fstrim` is
+available):
+
+```powershell
+wsl --shutdown
+wsl --manage Ubuntu-24.04 --compact
+wsl --manage Ubuntu-24.04 --set-sparse true
+```
+
+Run `--compact` before `--set-sparse true` (a sparse VHDX cannot be compacted in place). If it
+is already sparse, run `--set-sparse false`, then `--compact`, then `--set-sparse true`. Verify
+with `Get-Item D:\wsl\Ubuntu-24.04\ext4.vhdx | Select-Object Length, Attributes` (`SparseFile`).
+After that, deleting files or running `fstrim -av` inside WSL shrinks the VHDX automatically
+without a scheduled task.
+
 ## Not included
 
 - Release update artifact fetcher/signature verifier remain fail-closed in this image until the
