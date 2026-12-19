@@ -828,7 +828,9 @@ async fn dispatch_rebuild_job_in_tx(
     } else {
         job.output_prefix.clone()
     };
+    let request_id = Uuid::now_v7();
     let payload = DesignRenderCommandPayload {
+        request_id: Some(RenderRequestId::from_uuid(request_id)),
         adapter,
         source_commit: job.source_commit.clone(),
         source_ref: job.source_ref.clone(),
@@ -889,10 +891,12 @@ async fn dispatch_rebuild_job_in_tx(
     }
     let design_job_id = Uuid::now_v7();
     let command_id = Uuid::now_v7();
-    let request_id = Uuid::now_v7();
     let payload_value = serde_json::to_value(&payload).map_err(|_| ApiError::internal_error())?;
+    let mut plan_payload = payload.clone();
+    plan_payload.request_id = None;
+    let plan_value = serde_json::to_value(&plan_payload).map_err(|_| ApiError::internal_error())?;
     let plan_hash =
-        sha256_hex(&serde_json::to_vec(&payload_value).map_err(|_| ApiError::internal_error())?);
+        sha256_hex(&serde_json::to_vec(&plan_value).map_err(|_| ApiError::internal_error())?);
     let command_key = format!("preview.rebuild:{}:attempt:{next_attempt}", record.id);
     let variants_json =
         serde_json::to_value(&payload.variants).map_err(|_| ApiError::internal_error())?;
@@ -1843,10 +1847,7 @@ pub(crate) async fn complete_rebuild_command_in_tx(
     ))?;
     let render_result: DesignRenderResult = serde_json::from_value(result_value)
         .map_err(|_| QueueError::Validation("Malformed design.render result payload."))?;
-    let mut render_request = render_request_for_job(job);
-    // The worker bridge generates its own render request correlation id (the command payload
-    // does not carry the server job request_id); align validation to the reported manifest id.
-    render_request.request_id = render_result.manifest.request_id;
+    let render_request = render_request_for_job(job);
     if render_result
         .manifest
         .validate_against(&render_request)

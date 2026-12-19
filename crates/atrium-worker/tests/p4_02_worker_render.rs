@@ -50,6 +50,7 @@ const RUN_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e04";
 const WORKER_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e0d";
 const COMMAND_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10";
 const LEASE_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e11";
+const TEST_RENDER_REQUEST_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20";
 const LEASE_TOKEN: &str = "TEST_P402_lease_token_secret_9f2a";
 const WORKER_TOKEN: &str = "atr_agt_TEST_p402_worker_token_0123456789abcdefghij";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -331,6 +332,9 @@ impl WorkerFixture {
             adapter_config.insert((*key).to_owned(), value.clone());
         }
         let payload = DesignRenderCommandPayload {
+            request_id: Some(
+                RenderRequestId::parse(TEST_RENDER_REQUEST_ID).expect("render request id"),
+            ),
             adapter: RendererAdapter::StaticHtml,
             source_commit: Some(self.commit.clone()),
             source_ref: None,
@@ -543,6 +547,10 @@ async fn worker_design_render_succeeds_uploads_and_returns_contract_result() {
     let Some(CommandResultPayload::DesignRender(payload)) = result.result else {
         panic!("expected design render result, got {:?}", result.result);
     };
+    assert_eq!(
+        payload.manifest.request_id,
+        RenderRequestId::parse(TEST_RENDER_REQUEST_ID).expect("render request id")
+    );
     assert_eq!(payload.manifest.variants.len(), 1);
     assert_eq!(payload.manifest.variants[0].id, "desktop");
     assert!(payload.manifest.variants[0].screenshot_path.is_none());
@@ -714,6 +722,7 @@ async fn worker_design_render_maps_task_and_infrastructure_errors_without_upload
     // Invalid payload validation -> task config_invalid, no process/uploads.
     let issued_at = Timestamp::now().unwrap();
     let invalid_payload = DesignRenderCommandPayload {
+        request_id: None,
         adapter: RendererAdapter::StaticHtml,
         source_commit: Some(fixture.commit.clone()),
         source_ref: None,

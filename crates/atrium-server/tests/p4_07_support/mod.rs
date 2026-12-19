@@ -393,12 +393,11 @@ pub async fn complete_rebuild_with_preview(
             Some("desktop"),
         ),
     ];
-    let result = p406::design_render_result(
-        &Uuid::now_v7().to_string(),
-        "dev",
-        manifest_variants,
-        manifest_artifacts,
-    );
+    let request_id = command["payload"]["request_id"]
+        .as_str()
+        .expect("rebuild render request id");
+    let result =
+        p406::design_render_result(request_id, "dev", manifest_variants, manifest_artifacts);
     p406::send_command_result(
         app,
         token,

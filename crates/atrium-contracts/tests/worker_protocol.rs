@@ -390,6 +390,7 @@ fn command_envelope_all_kinds_roundtrip_and_strictness() {
 
     let design_render = sample_envelope(
         CommandPayload::DesignRender(DesignRenderCommandPayload {
+            request_id: None,
             adapter: atrium_contracts::renderer::RendererAdapter::StaticHtml,
             source_commit: Some("9f2c1ab".to_owned()),
             source_ref: None,
@@ -730,6 +731,7 @@ fn command_payload_validation_blocks_secrets_and_traversal() {
     );
 
     let bad_render = DesignRenderCommandPayload {
+        request_id: None,
         adapter: atrium_contracts::renderer::RendererAdapter::PlaywrightWeb,
         source_commit: None,
         source_ref: None,

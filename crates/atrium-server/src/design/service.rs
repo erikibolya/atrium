@@ -15,6 +15,7 @@ use atrium_contracts::design::{
 };
 use atrium_contracts::design::{DesignRenderJobId, DesignRoundId};
 use atrium_contracts::events::DesignDecisionEventPayload;
+use atrium_contracts::ids::RenderRequestId;
 use atrium_contracts::ids::{
     AccountId, ArtifactId, CommandId, DesignDecisionId, DesignStudyId, DesignVariantId, TaskId,
 };
@@ -1521,6 +1522,7 @@ fn render_limits_within_caps(limits: &RenderLimits) -> Vec<ValidationIssue> {
 }
 
 fn build_render_payload(
+    request_id: Uuid,
     adapter: RendererAdapter,
     adapter_config: &Metadata,
     source_commit: Option<&str>,
@@ -1530,6 +1532,7 @@ fn build_render_payload(
     output_prefix: &str,
 ) -> ApiResult<DesignRenderCommandPayload> {
     let payload = DesignRenderCommandPayload {
+        request_id: Some(RenderRequestId::from_uuid(request_id)),
         adapter,
         source_commit: source_commit.map(str::to_owned),
         source_ref: source_ref.map(str::to_owned),
@@ -1556,7 +1559,9 @@ fn build_render_payload(
 }
 
 fn render_plan_hash(payload: &DesignRenderCommandPayload) -> ApiResult<String> {
-    let value = serde_json::to_value(payload)
+    let mut plan_payload = payload.clone();
+    plan_payload.request_id = None;
+    let value = serde_json::to_value(&plan_payload)
         .map_err(|error| internal_error("render plan encoding failed", &error))?;
     let bytes = serde_json::to_vec(&value)
         .map_err(|error| internal_error("render plan encoding failed", &error))?;
@@ -1656,6 +1661,7 @@ async fn requeue_failed_job_in_tx(
     )
     .map_err(design_rule_error)?;
     let payload = build_render_payload(
+        job.request_id,
         job.adapter,
         &job.adapter_config,
         job.source_commit.as_deref(),
@@ -1792,7 +1798,9 @@ pub(crate) async fn request_render(
             None => format!("design/{study_id}"),
         },
     };
+    let request_id = Uuid::now_v7();
     let payload = build_render_payload(
+        request_id,
         request.adapter,
         &request.adapter_config,
         request.source_commit.as_deref(),
@@ -1883,7 +1891,6 @@ pub(crate) async fn request_render(
         ));
     }
     let job_id = Uuid::now_v7();
-    let request_id = Uuid::now_v7();
     let variants_json = serde_json::to_value(&payload.variants)
         .map_err(|error| internal_error("render variants encoding failed", &error))?;
     let limits_json = serde_json::to_value(&payload.limits)

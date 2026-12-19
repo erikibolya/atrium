@@ -300,13 +300,19 @@ impl RendererDispatchHandler {
             .clone()
             .or_else(|| payload.source_ref.clone())
             .unwrap_or_default();
-        let Ok(request_id) = generate_render_request_id() else {
-            return CommandExecutionResult::failed(CommandError::new(
-                "protocol_error",
-                ProtocolFailureClass::Infrastructure,
-                false,
-                "Failed to generate a render request id.",
-            ));
+        let request_id = match payload.request_id {
+            Some(request_id) => request_id,
+            None => match generate_render_request_id() {
+                Ok(request_id) => request_id,
+                Err(()) => {
+                    return CommandExecutionResult::failed(CommandError::new(
+                        "protocol_error",
+                        ProtocolFailureClass::Infrastructure,
+                        false,
+                        "Failed to generate a render request id.",
+                    ));
+                }
+            },
         };
         let request = RenderRequest {
             protocol_version: RENDERER_PROTOCOL_VERSION,

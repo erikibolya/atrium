@@ -949,6 +949,17 @@
           "description": "Relative output prefix under the worker output dir.",
           "type": "string"
         },
+        "request_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RenderRequestId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional server render request correlation id; workers echo it in the manifest when set."
+        },
         "source_commit": {
           "description": "Source commit to render.",
           "type": [

@@ -30,7 +30,9 @@ use crate::domain::{
     FailureReason, MergePolicy, ProtocolFailureClass, ReviewFinding, ReviewVerdict, TaskKind,
 };
 use crate::errors::{ApiErrorEnvelope, ErrorCode};
-use crate::ids::{ArtifactId, CommandId, LeaseId, ProjectId, RunId, Sha256Hash, TaskId, WorkerId};
+use crate::ids::{
+    ArtifactId, CommandId, LeaseId, ProjectId, RenderRequestId, RunId, Sha256Hash, TaskId, WorkerId,
+};
 use crate::renderer::{
     RenderLimits, RenderManifest, RenderVariantRequest, RendererAdapter, RendererRegistration,
 };
@@ -1165,6 +1167,9 @@ impl Validate for GitCommandPayload {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DesignRenderCommandPayload {
+    /// Optional server render request correlation id; workers echo it in the manifest when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<RenderRequestId>,
     /// Selected adapter.
     pub adapter: RendererAdapter,
     /// Source commit to render.

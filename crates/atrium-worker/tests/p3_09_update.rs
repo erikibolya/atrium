@@ -697,6 +697,7 @@ fn context_for(
 
 fn design_render_payload() -> DesignRenderCommandPayload {
     DesignRenderCommandPayload {
+        request_id: None,
         adapter: RendererAdapter::StaticHtml,
         source_commit: Some(EXPECTED_COMMIT.to_owned()),
         source_ref: None,
