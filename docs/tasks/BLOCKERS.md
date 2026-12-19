@@ -1,9 +1,8 @@
 # Atrium v2 — owner/environment-gated blockers
 
-Update 2026-12-19 after P9 completion (dev `03c1676`) and production verification. These items
-could not be completed autonomously because they need owner infrastructure, credentials,
-approval or a manual GUI/browser/toolchain environment, and are **not fabricated**. Each entry
-separates what is shipped/tested from what remains open.
+Update 2026-12-19 (second pass after technical follow-ups on `dev`; production server remains
+`64ac753`). These items are not fabricated: each entry separates what is shipped/tested from
+what remains open.
 
 1. **P0-03 Docker Compose smoke** — `compose.yaml`/`.env.example` exist and
    `docker compose config -q` validates (re-checked 2026-12-19). The workstation Docker Desktop
@@ -17,15 +16,17 @@ separates what is shipped/tested from what remains open.
    active rev 50). The evidence document `deploy/wsl/SMOKE_EVIDENCE.md` was never updated from
    its 2026-12-16 template/blocked state, so the systemd smoke checklist and recorded evidence
    remain a documentation gap rather than a runtime blocker.
-3. **P4-02 sandbox containment / P4-04/05 CI provisioning** — process-mode and real local
-   Chrome/dotnet adapter renders were exercised on Windows; real bubblewrap/Docker containment
-   and Linux CI Chromium/.NET toolchain provisioning are not present in
-   `.github/workflows/ci.yml` (`p4_04` skips honestly when headless browser cannot start; CI
-   provisioning follow-up).
+3. **P4-02 sandbox containment / P4-04/05 CI provisioning** — the CI Rust job in
+   `.github/workflows/ci.yml` now provisions Node 24, the .NET 10 SDK and `bubblewrap` so the
+   real Playwright/Blazor/bubblewrap adapter tests can execute instead of skipping; this needs
+   verification on the next pushed CI run. Docker/container sandbox containment remains
+   local/owner-environment only.
 4. **P5-02 derived media jobs** — thumbnail/contact-sheet derivation returns typed
-   `derivation.status = "unavailable"` (`derivation_not_configured`); no fake derivatives.
+   `derivation.status = "unavailable"` (`derivation_not_configured`); no fake derivatives. The
+   server image has no bounded image/video decoder pipeline (or ffmpeg for video contact sheets)
+   yet; implementing this remains a separate feature slice.
 5. **P5-05 real Windows capture backend / clean-profile smoke** — native Windows screen/region/
-   window capture (GDI `BitBlt`/`PrintWindow`) and global hotkeys (`RegisterHotKey`) are now
+   window capture (GDI `BitBlt`/`PrintWindow`) and global hotkeys (`RegisterHotKey`) are
    implemented in `apps/desktop/src-tauri/src/capture/windows.rs` and wired to the Tauri
    capture commands (used by `SystemCaptureBackend` on Windows). Production video capture
    remains fail-closed (`video_capture_unavailable`), and a manual clean-profile live-capture
@@ -52,16 +53,35 @@ separates what is shipped/tested from what remains open.
     notes exist. Final domain/trademark/app-id (`dev.erikibolya.atrium`) verification, final
     icons/brand assets, release tag/publish and archiving old AgentAtrium/Redline still require
     explicit owner approval (never push `main`/tags automatically).
-11. **P8-01/02 partial UI seams** — Brief links panel exposes access-checked metadata/previews
-    but no inline capture thumbnail renderer; sketch shape editing is label/add/remove plus
-    server/core coordinate validation/clamping; task dependencies in Brief remain a
-    comma-separated node-id field rather than a new dependency table.
-12. **P7-01 observability limitations** — logs are a bounded in-process ring buffer
-    (`observability/logging.rs`; single-process, lost on restart); alert transition state is
-    in-memory (no persisted alert/log tables in migrations).
-13. **P4-06/P4-07 render manifest seam** — real adapter `design.render` completion validates
-    job request id; rebuild completion aligns to worker-generated request id (documented
-    cross-task follow-up to verify with real adapters end-to-end).
+11. **P8-02 inline capture thumbnail in Brief links** — Brief links panel shows access-checked
+    metadata/excerpts; binary artifact preview bytes are not wired through the JSON-only Brief
+    transport, so there is no inline capture thumbnail renderer yet. Brief conversion now
+    persists real `task_dependencies` edges (topologically created) and the sketch/dependency
+    editors cover geometry and structured add/remove (see Resolved below).
+12. **P7-01 observability limitations (accepted P7-01 design decision)** — bounded in-process log
+    ring (`observability/logging.rs`, lost on restart) and in-memory alert transition state
+    remain by the P7-01 spec decision; optional persisted alert state and external log sink are
+    not implemented (no unbounded DB logging).
+
+## Resolved since the 2026-12-16 snapshot
+
+- **P4-06/P4-07 render manifest request-id seam** — `DesignRenderCommandPayload` now carries an
+  optional `request_id`; the server puts the render job request id into the payload while
+  keeping the plan hash stable (request id excluded); the worker echoes it in the manifest;
+  `design/worker.rs` and `preview/rebuild.rs` validate strictly against the job request id
+  (the previous rebuild manifest-id alignment workaround was removed). Covered by contracts
+  `worker_protocol`/`schema_export`, worker `p4_02_worker_render`, and server
+  `p4_06_http`/`p4_07_rebuild_http` tests.
+- **Goal completion reconciliation** — `transition_task_in_tx` and `cancel_task_in_tx` now
+  reconcile ancestor goals whenever a child reaches a closed status, persisting `done` (and
+  events/audit with `reason=child_closed`) when the last open child closes; this fixes stale
+  `backlog` parent cards (regression `p9_14_goal_reconcile_db`).
+- **P8-01/P8-02 dependency edges and editors** — Brief conversion creates structured
+  `task_dependencies` edges for selected draft dependencies (plus the readable dependency
+  summary); sketch shape geometry editing and a structured dependency add/remove editor are in
+  the desktop Brief UI (`p8_01_brief.test.tsx`).
+- **CI toolchain provisioning** — Rust CI installs Node 24, .NET 10 SDK and bubblewrap (pending
+  next pushed CI verification; see item 3).
 
 Owner cutover checklist: `docs/cutover/CUTOVER.md`; backup/restore: `docs/runbooks/backup-restore.md`;
 desktop release: `docs/release/desktop.md`; mobile API spike: `docs/mobile/MOBILE_SPIKE.md`.
