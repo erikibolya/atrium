@@ -18,6 +18,7 @@ pub mod commands;
 pub mod deeplink;
 pub mod events;
 pub mod notifications;
+pub mod prototype;
 pub mod security;
 pub mod settings;
 pub mod tray;
@@ -198,6 +199,9 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .register_uri_scheme_protocol(prototype::PROTOTYPE_SCHEME, |_ctx, request| {
+            prototype::handle_prototype_request(&request)
+        })
         .invoke_handler(tauri::generate_handler![
             commands::settings_get,
             commands::settings_update,

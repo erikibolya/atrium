@@ -18,8 +18,11 @@ import {
 
 import type { BriefWorkspacePrototype } from "./types";
 import {
+  buildPrototypeFrameUrl,
   buildPrototypeSrcDoc,
   mutateWorkspace,
+  prototypeHtmlBytes,
+  PROTOTYPE_PREVIEW_MAX_BYTES,
   type WorkspaceSectionProps,
 } from "./workspace";
 
@@ -62,17 +65,30 @@ export function BriefEnvironmentPrototype({
   }
 
   const srcDoc = buildPrototypeSrcDoc(prototype.html ?? "");
+  const frameUrl =
+    prototypeHtmlBytes(srcDoc) <= PROTOTYPE_PREVIEW_MAX_BYTES
+      ? buildPrototypeFrameUrl(srcDoc)
+      : null;
 
-  const renderFrame = (frameKey: string, testId: string) => (
-    <iframe
-      key={frameKey}
-      title={t("brief.env.prototype.frameTitle")}
-      data-brief-prototype-frame={testId}
-      sandbox="allow-scripts"
-      srcDoc={srcDoc}
-      className="h-full w-full border-0 bg-canvas"
-    />
-  );
+  const renderFrame = (frameKey: string, testId: string) =>
+    frameUrl ? (
+      <iframe
+        key={frameKey}
+        title={t("brief.env.prototype.frameTitle")}
+        data-brief-prototype-frame={testId}
+        sandbox="allow-scripts"
+        src={frameUrl}
+        className="h-full w-full border-0 bg-canvas"
+      />
+    ) : (
+      <div
+        key={frameKey}
+        data-brief-prototype-too-large="true"
+        className="flex h-full w-full items-center justify-center bg-canvas p-4 text-center text-xs text-secondary"
+      >
+        {t("brief.env.prototype.tooLarge")}
+      </div>
+    );
 
   return (
     <div className="space-y-3" data-brief-prototype={prototype.id}>

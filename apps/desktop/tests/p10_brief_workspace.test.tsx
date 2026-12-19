@@ -1,4 +1,7 @@
 import * as React from "react";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -14,6 +17,8 @@ import {
 import {
   BriefModule,
   PROTOTYPE_CSP,
+  PROTOTYPE_PREVIEW_MAX_BYTES,
+  buildPrototypeFrameUrl,
   buildPrototypeSrcDoc,
   createBriefApi,
   workspaceHasContent,
@@ -662,11 +667,53 @@ describe("P10 Atrium Brief workspace environment", () => {
     });
   });
 
+  it("serves prototypes from the isolated custom protocol while keeping the app CSP strict", () => {
+    // srcdoc inherits Tauri's document CSP (including its injected script hash), which blocks
+    // inline prototype scripts. The preview therefore uses the atriumproto: frame source.
+    const tauriConf = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../src-tauri/tauri.conf.json",
+    );
+    const config = JSON.parse(readFileSync(tauriConf, "utf8")) as {
+      app: { security: { csp: string } };
+    };
+    const csp = config.app.security.csp;
+    const directives = csp.split(";").map((part) => part.trim());
+    const scriptSrc = directives.find((part) => part.startsWith("script-src "));
+    expect(scriptSrc).toBeDefined();
+    expect(scriptSrc!.split(/\s+/)).toEqual(["script-src", "'self'"]);
+    expect(csp).not.toContain("'unsafe-eval'");
+    expect(csp).not.toContain("*");
+    const frameSrc = directives.find((part) => part.startsWith("frame-src "));
+    expect(frameSrc).toBeDefined();
+    expect(frameSrc!.split(/\s+/)).toEqual(
+      expect.arrayContaining([
+        "frame-src",
+        "'self'",
+        "http://atriumproto.localhost",
+        "atriumproto:",
+      ]),
+    );
+    const srcRoot = path.resolve(path.dirname(tauriConf), "src");
+    const rust = readFileSync(path.join(srcRoot, "prototype.rs"), "utf8");
+    const lib = readFileSync(path.join(srcRoot, "lib.rs"), "utf8");
+    expect(rust).toContain('pub const PROTOTYPE_SCHEME: &str = "atriumproto"');
+    expect(rust).toContain("connect-src 'none'");
+    expect(rust).not.toContain("std::fs");
+    expect(lib).toContain("register_uri_scheme_protocol(prototype::PROTOTYPE_SCHEME");
+  });
+
   it("renders a sandboxed prototype with injected CSP, screens, viewport toggle, fullscreen and HTML editing", async () => {
     expect(buildPrototypeSrcDoc("<div>x</div>")).toContain(PROTOTYPE_CSP);
     expect(buildPrototypeSrcDoc("<html><head></head><body>x</body></html>")).toContain(
       `<head><meta http-equiv="Content-Security-Policy" content="${PROTOTYPE_CSP}"></head>`,
     );
+    const probeUrl = buildPrototypeFrameUrl("<b>x</b>", "http://atriumproto.localhost");
+    expect(probeUrl).toMatch(/^http:\/\/atriumproto\.localhost\/preview\?p=/);
+    expect(
+      Buffer.from(new URL(probeUrl).searchParams.get("p") ?? "", "base64url").toString("utf8"),
+    ).toBe("<b>x</b>");
+    expect(PROTOTYPE_PREVIEW_MAX_BYTES).toBe(45 * 1024);
 
     const { api, user } = await openEnvironment();
     await user.click(screen.getByRole("tab", { name: "Prototype" }));
@@ -676,7 +723,12 @@ describe("P10 Atrium Brief workspace environment", () => {
     expect(frame).not.toBeNull();
     expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
     expect(frame.getAttribute("sandbox")).not.toContain("allow-same-origin");
-    const srcdoc = frame.getAttribute("srcdoc") ?? "";
+    expect(frame.getAttribute("srcdoc")).toBeNull();
+    const frameSrc = frame.getAttribute("src") ?? "";
+    expect(frameSrc).toMatch(
+      /^(atriumproto:\/\/localhost|http:\/\/atriumproto\.localhost)\/preview\?p=/,
+    );
+    const srcdoc = Buffer.from(frameSrc.split("?p=")[1] ?? "", "base64url").toString("utf8");
     expect(srcdoc).toContain('<button id="start">Start</button>');
     expect(srcdoc).toContain("Content-Security-Policy");
     expect(srcdoc).toContain(PROTOTYPE_CSP);
@@ -717,6 +769,9 @@ describe("P10 Atrium Brief workspace environment", () => {
     const fullFrame = dialog.querySelector("iframe") as HTMLIFrameElement;
     expect(fullFrame).not.toBeNull();
     expect(fullFrame.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(fullFrame.getAttribute("src")).toMatch(
+      /^(atriumproto:\/\/localhost|http:\/\/atriumproto\.localhost)\/preview\?p=/,
+    );
     await user.click(within(dialog).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
@@ -735,7 +790,25 @@ describe("P10 Atrium Brief workspace environment", () => {
     const updatedFrame = document.querySelector(
       '[data-brief-prototype-frame="inline"]',
     ) as HTMLIFrameElement;
-    expect(updatedFrame.getAttribute("srcdoc")).toContain("Go");
+    expect(updatedFrame.getAttribute("srcdoc")).toBeNull();
+    const updatedPayload = (updatedFrame.getAttribute("src") ?? "").split("?p=")[1] ?? "";
+    expect(Buffer.from(updatedPayload, "base64url").toString("utf8")).toContain("Go");
+  });
+
+  it("shows a bound fallback when prototype HTML exceeds the local preview limit", async () => {
+    const workspace = makeWorkspace();
+    const prototype = workspace.prototype!;
+    workspace.prototype = {
+      ...prototype,
+      html: `<html><body>${"x".repeat(PROTOTYPE_PREVIEW_MAX_BYTES + 1)}</body></html>`,
+    };
+    const { user } = await openEnvironment(seedApi(workspace));
+    await user.click(screen.getByRole("tab", { name: "Prototype" }));
+    expect(document.querySelector('[data-brief-prototype-frame="inline"]')).toBeNull();
+    expect(document.querySelector('[data-brief-prototype-too-large="true"]')).not.toBeNull();
+    expect(
+      screen.getByText("Prototype HTML exceeds the 45 KiB local preview limit."),
+    ).toBeInTheDocument();
   });
 
   it("renders task plan waves/task cards/progress, edits drafts and shows the materialize note", async () => {

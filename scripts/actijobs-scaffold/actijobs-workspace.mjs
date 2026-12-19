@@ -182,7 +182,7 @@ const makeTasks = () => {
       const id = `aj-t${order}`;
       tasks.push({
         id,
-        wave_id: waveId,
+        wave_id: `aj-${waveId}`,
         title,
         description: `Naplánováno scaffoldingem z BookStacku a read-only analýzy repa ActiJobs.`,
         role_key: index === 0 && waveId === "w0" ? "orchestrator" : "programmer",

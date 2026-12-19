@@ -371,6 +371,7 @@ const en = {
   "brief.env.prototype.editHtml": "Edit HTML",
   "brief.env.prototype.htmlLabel": "Prototype HTML",
   "brief.env.prototype.sandboxNote": "Runs in a sandboxed frame without same-origin access and with a restrictive content security policy.",
+  "brief.env.prototype.tooLarge": "Prototype HTML exceeds the 45 KiB local preview limit.",
 
   "brief.env.plan.title": "Task plan",
   "brief.env.plan.empty": "No task plan yet.",
@@ -799,6 +800,7 @@ const cs: Record<BriefMessageKey, string> = {
   "brief.env.prototype.editHtml": "Upravit HTML",
   "brief.env.prototype.htmlLabel": "HTML prototypu",
   "brief.env.prototype.sandboxNote": "Běží v izolovaném rámci bez přístupu ke stejné doméně a s restriktivní bezpečnostní politikou obsahu.",
+  "brief.env.prototype.tooLarge": "HTML prototypu překračuje limit 45 KiB pro lokální náhled.",
 
   "brief.env.plan.title": "Plán úkolů",
   "brief.env.plan.empty": "Zatím žádný plán úkolů.",

@@ -119,9 +119,12 @@ BriefWorkspace
 Validation limits (bounded like existing brief content): unique ids, reference integrity, plain
 text only (no raw HTML except the isolated prototype field), max steps/diagrams/nodes/entities/
 columns/tasks, max text lengths, max workspace JSON size (2 MiB in Slice 1). In Slice 1 the
-self-contained prototype HTML lives bounded in `prototype.html` inside the workspace and is
-rendered only through a sandboxed `srcDoc` iframe with a restrictive CSP; moving prototype bytes to
-the P4-01 artifact store remains a Slice 2 target.
+self-contained prototype HTML lives bounded in `prototype.html` inside the workspace (local preview
+limit 45 KiB). Atrium Desktop serves it from the read-only `atriumproto:` Tauri protocol into a
+`sandbox="allow-scripts"` iframe (no `allow-same-origin`) with its own restrictive CSP
+(`default-src 'none'; connect-src 'none'`, inline prototype scripts only); this avoids inheriting
+Tauri's app-document CSP hash that blocks `srcdoc` inline scripts. Moving prototype bytes to the
+P4-01 artifact store remains a Slice 2 target.
 
 ## 4. Internal API and MCP for agents
 

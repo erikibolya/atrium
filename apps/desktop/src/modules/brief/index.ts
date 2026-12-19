@@ -4,7 +4,13 @@ export { BriefEnvironment } from "./BriefEnvironment";
 export type { BriefEnvironmentProps } from "./BriefEnvironment";
 export {
   PROTOTYPE_CSP,
+  PROTOTYPE_PREVIEW_MAX_BYTES,
+  PROTOTYPE_PROTOCOL_SCHEME,
+  buildPrototypeFrameUrl,
   buildPrototypeSrcDoc,
+  defaultPrototypeProtocolBase,
+  encodePrototypePayload,
+  prototypeHtmlBytes,
   workspaceHasContent,
 } from "./workspace";
 export { BriefApiError, createBriefApi, createFetchBriefTransport, createProxyBriefTransport } from "./api";

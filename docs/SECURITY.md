@@ -77,6 +77,9 @@ Boundary rules:
 - The worker sandbox treats project source, OpenCode output and rendered previews as hostile.
 - Preview/variant HTML/CSS/SVG is untrusted active content and is served sandboxed with restrictive
   CSP on a separate/isolated origin or opaque iframe sandbox; it never runs on the app origin.
+  Brief clickable prototypes load from the read-only `atriumproto:` Tauri protocol in a
+  `sandbox="allow-scripts"` iframe (no `allow-same-origin`) with a `default-src 'none'` /
+  `connect-src 'none'` response CSP and a 45 KiB payload cap; the app CSP only adds the frame source.
 
 ## 4. Risks and mitigations
 
@@ -174,7 +177,8 @@ Mitigations:
   remote code execution; CSP forbids inline/eval; PAT stored in extension storage scoped to
   origin (never owner/admin). Captured page text/trace is untrusted input.
 - Desktop: Tauri v2 capability allowlist (only needed windows/commands/permissions); Rust commands
-  validate paths/URLs and never pass raw shell strings; WebView CSP restricts scripts/connect;
+  validate paths/URLs and never pass raw shell strings; WebView CSP restricts scripts/connect
+  (Brief prototype previews are isolated via `frame-src` + custom protocol/CSP + sandbox);
   tokens in OS keyring/DPAPI; local drafts/offline queue stored under app data with user-only ACL
   and redacted before upload; deep links validated against allowed origins/actions; updater
   signature verification required.

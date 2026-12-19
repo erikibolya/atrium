@@ -121,10 +121,13 @@ export const PROTOTYPE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'";
 
 export const PROTOTYPE_CSP_META = `<meta http-equiv="Content-Security-Policy" content="${PROTOTYPE_CSP}">`;
+export const PROTOTYPE_PREVIEW_MAX_BYTES = 45 * 1024;
+export const PROTOTYPE_PROTOCOL_SCHEME = "atriumproto";
 
 /**
  * Injects a restrictive CSP meta into the prototype document head when missing. Prototype HTML is
- * rendered through `srcDoc` on a sandboxed iframe that never receives `allow-same-origin`.
+ * rendered from the dedicated `atriumproto:` preview protocol in a sandboxed iframe that never
+ * receives `allow-same-origin` (see `apps/desktop/src-tauri/src/prototype.rs`).
  */
 export function buildPrototypeSrcDoc(html: string): string {
   const source = html ?? "";
@@ -141,6 +144,38 @@ export function buildPrototypeSrcDoc(html: string): string {
     );
   }
   return `<!doctype html><html><head>${PROTOTYPE_CSP_META}</head><body>${source}</body></html>`;
+}
+
+export function prototypeHtmlBytes(html: string): number {
+  return new TextEncoder().encode(html ?? "").length;
+}
+
+export function encodePrototypePayload(html: string): string {
+  const bytes = new TextEncoder().encode(html ?? "");
+  let binary = "";
+  const chunk = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunk));
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function defaultPrototypeProtocolBase(): string {
+  const userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  return /Windows|Android/i.test(userAgent)
+    ? `http://${PROTOTYPE_PROTOCOL_SCHEME}.localhost`
+    : `${PROTOTYPE_PROTOCOL_SCHEME}://localhost`;
+}
+
+/**
+ * Builds the custom-protocol URL for a prototype document. The document is served by the Tauri
+ * shell with its own CSP header instead of inheriting the app document CSP via `srcdoc`.
+ */
+export function buildPrototypeFrameUrl(
+  html: string,
+  base: string = defaultPrototypeProtocolBase(),
+): string {
+  return `${base.replace(/\/$/, "")}/preview?p=${encodePrototypePayload(html)}`;
 }
 
 export const DIAGRAM_WIDTH = 900;
