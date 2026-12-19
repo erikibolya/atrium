@@ -190,10 +190,7 @@ pub(super) async fn execute(
             .await;
         }
     };
-    let _active_worktree_guard = context
-        .services
-        .active_worktrees()
-        .register(&prepared.path);
+    let _active_worktree_guard = context.services.active_worktrees().register(&prepared.path);
     if context.cancellation.is_cancelled() {
         return cancelled_result(context);
     }
@@ -2022,8 +2019,10 @@ fn failure_agent_stats(failure: &SessionFailure, redactor: &ExecRedactor) -> Opt
 
 fn reviewer_failure_from_session(failure: &SessionFailure, redactor: &ExecRedactor) -> ExecFailure {
     let message = format!("Reviewer was unavailable: {}", failure.error.detail());
-    let mut exec_failure = if matches!(failure.error, crate::opencode::OpenCodeError::Timeout { .. })
-    {
+    let mut exec_failure = if matches!(
+        failure.error,
+        crate::opencode::OpenCodeError::Timeout { .. }
+    ) {
         // A control/stream timeout is infrastructure-shaped: let the task retry on its
         // infrastructure budget instead of blocking it as a reviewer configuration failure.
         ExecFailure::new(
