@@ -9,8 +9,8 @@
 use std::collections::BTreeSet;
 
 use atrium_core::{
-    FailureReason, RunStateMachine, RunStatus, TaskKind, TaskStateMachine, TaskStatus,
-    classify_failure,
+    FailureReason, ParentGoalStatusRule, RunStateMachine, RunStatus, TaskKind, TaskStateMachine,
+    TaskStatus, classify_failure,
 };
 use serde_json::{Value, json};
 use sqlx::types::Json;
@@ -432,6 +432,7 @@ async fn task_project_id_in_tx(
 /// Returns [`QueueError::NotFound`], [`QueueError::RevisionConflict`], [`QueueError::Conflict`]
 /// for an invalid core transition, or validation/database errors.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 pub async fn transition_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &TaskTransitionInput,
@@ -536,7 +537,101 @@ pub async fn transition_task_in_tx(
         }),
     )
     .await?;
+    if next.is_closed()
+        && let Some(parent_id) = task.parent_id
+    {
+        reconcile_ancestor_goals_after_child_closed_in_tx(
+            tx,
+            Some(parent_id),
+            task.id,
+            next,
+            input.actor,
+            input.now,
+        )
+        .await?;
+    }
     Ok(updated)
+}
+
+/// Completes ancestor goals whose children are all closed after a task reaches a terminal state.
+async fn reconcile_ancestor_goals_after_child_closed_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    mut parent_id: Option<Uuid>,
+    trigger_task_id: Uuid,
+    trigger_status: TaskStatus,
+    actor: QueueActor,
+    now: OffsetDateTime,
+) -> Result<(), QueueError> {
+    let mut depth = 0_u32;
+    let mut child_status = trigger_status;
+    while let Some(id) = parent_id {
+        depth += 1;
+        if depth > 128 {
+            return Err(QueueError::Internal("goal ancestor depth"));
+        }
+        let Some(parent) = lock_task_in_tx(tx, id).await? else {
+            break;
+        };
+        let status_rows: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM tasks WHERE parent_id = $1 AND deleted_at IS NULL \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(parent.id)
+        .fetch_all(tx.as_mut())
+        .await?;
+        let mut child_statuses = Vec::with_capacity(status_rows.len());
+        for raw in &status_rows {
+            let parsed = parse_task_status(raw).ok_or(QueueError::CorruptRow("task.status"))?;
+            child_statuses.push(parsed);
+        }
+        let Some(next) = ParentGoalStatusRule::next(parent.status, &child_statuses) else {
+            break;
+        };
+        let sql = format!(
+            "UPDATE tasks SET status = $2, revision = revision + 1, \
+             updated_by = COALESCE($3, updated_by), updated_at = $4 \
+             WHERE id = $1 AND deleted_at IS NULL RETURNING {TASK_COLUMNS}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(parent.id)
+            .bind(next.as_str())
+            .bind(actor.account_id())
+            .bind(now)
+            .fetch_optional(tx.as_mut())
+            .await?
+            .ok_or(QueueError::NotFound("task"))?;
+        let updated = map_task_row(&row)?;
+        let payload = json!({
+            "from_status": parent.status.as_str(),
+            "to_status": next.as_str(),
+            "reason": "child_closed",
+            "trigger_task_id": trigger_task_id,
+            "trigger_status": child_status.as_str(),
+        });
+        let event = NewEvent::new(
+            "task.status_changed",
+            Some(updated.project_id),
+            actor,
+            payload.clone(),
+            now,
+        )
+        .with_links(Some(updated.id), None, None)
+        .with_resource("task", updated.id.to_string(), Some(updated.revision));
+        append_event_in_tx(tx, &event).await?;
+        record_audit_in_tx(
+            tx,
+            actor,
+            "task.status_changed",
+            Some(updated.project_id),
+            "task",
+            updated.id,
+            payload,
+        )
+        .await?;
+        parent_id = updated.parent_id;
+        child_status = next;
+    }
+    Ok(())
 }
 
 /// Validates and persists a core run transition with status/revision guards, classifying failures
@@ -1519,6 +1614,17 @@ pub async fn cancel_task_in_tx(
         }),
     )
     .await?;
+    if let Some(parent_id) = task.parent_id {
+        reconcile_ancestor_goals_after_child_closed_in_tx(
+            tx,
+            Some(parent_id),
+            task.id,
+            TaskStatus::Cancelled,
+            request.actor,
+            request.now,
+        )
+        .await?;
+    }
 
     Ok(crate::queue::model::TaskCancelOutcome {
         task: updated_task,
