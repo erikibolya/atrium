@@ -1,5 +1,6 @@
 //! Read-only orchestrator planning helpers and intake attachment staging (Aria goal runs).
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use atrium_contracts::domain::TaskKind as WireTaskKind;
@@ -42,13 +43,14 @@ pub(super) fn build_prompt(payload: &RunTaskPayload, task_id: &str) -> String {
             "The following intake attachments were staged as read-only reference files inside this worktree:\n",
         );
         for attachment in &payload.attachments {
-            prompt.push_str(&format!(
-                "- {} ({} · {} · {} bytes)\n",
+            let _ = writeln!(
+                prompt,
+                "- {} ({} · {} · {} bytes)",
                 attachment.relative_path,
                 attachment.filename,
                 attachment.mime,
                 attachment.size_bytes
-            ));
+            );
         }
         prompt.push_str(
             "Read them with your tools when useful. Do not modify or commit them; the worker removes staged attachments after the run.\n",
@@ -127,7 +129,10 @@ pub(super) async fn stage_attachments(
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         let digest = hasher.finalize();
-        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            let _ = write!(hex, "{byte:02x}");
+        }
         let expected = attachment.sha256.to_string();
         if expected != format!("sha256:{hex}") {
             return Err(ExecFailure::new(

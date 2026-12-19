@@ -1035,7 +1035,12 @@ mod tests {
             (21, team_b, 7),
             (22, team_b, 6),
         ] {
-            let mut t = task(seed, 1, priority, seed as i64);
+            let mut t = task(
+                seed,
+                1,
+                priority,
+                i64::try_from(seed).expect("seed fits in i64"),
+            );
             t.team_id = Some(team);
             tasks.push(t);
         }

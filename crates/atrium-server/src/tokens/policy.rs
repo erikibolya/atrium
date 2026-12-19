@@ -378,7 +378,7 @@ async fn enforce_pat_project_route(
     // P3-06/P9-07: audit report and audit request reads accept `project:read`, `task:read` or
     // `run:read` tokens.
     let audit_reports_read = matches!(*method, Method::GET | Method::HEAD)
-        && matches!(segments.as_slice(), ["audit-reports"] | ["audit-requests"]);
+        && matches!(segments.as_slice(), ["audit-reports" | "audit-requests"]);
     // P5-07: needs-attention read accepts either project:read or task:read tokens.
     let needs_attention_read =
         matches!(*method, Method::GET | Method::HEAD) && segments.as_slice() == ["needs-attention"];
@@ -482,7 +482,7 @@ fn project_route_requirement(method: &Method, segments: &[&str]) -> (Capability,
             }
         }
         "intake" => (Capability::TaskWrite, "task:write"),
-        "audit-requests" => {
+        "audit-requests" | "briefs" => {
             if read {
                 (Capability::TaskRead, "task:read")
             } else {
@@ -515,13 +515,6 @@ fn project_route_requirement(method: &Method, segments: &[&str]) -> (Capability,
             }
         }
         "needs-attention" => (Capability::TaskRead, "task:read"),
-        "briefs" => {
-            if read {
-                (Capability::TaskRead, "task:read")
-            } else {
-                (Capability::TaskWrite, "task:write")
-            }
-        }
         "design" => {
             if read {
                 (Capability::DesignRead, "design:read")

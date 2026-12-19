@@ -160,6 +160,7 @@ fn register_body(worker_key: &str, explicit_labels: &[&str]) -> Value {
     .expect("register body")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn queue_task(
     pool: &sqlx::PgPool,
     project: Uuid,

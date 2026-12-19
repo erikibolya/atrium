@@ -6,7 +6,7 @@ mod p7_03_support;
 mod support;
 
 use atrium_server::temporary_boosts::reap;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use serde_json::{Value, json};
 use sqlx::Row;
 use time::OffsetDateTime;
@@ -336,7 +336,7 @@ async fn temporary_boost_modes_caps_snapshots_reaper_and_stop_all_persist() {
         &app,
         Method::GET,
         &boost_uri(project, ""),
-        Default::default(),
+        HeaderMap::default(),
         None,
     )
     .await;

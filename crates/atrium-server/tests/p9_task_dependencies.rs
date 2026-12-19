@@ -1,5 +1,5 @@
 //! Task dependency parity tests: HTTP validation/views, DB integrity/cascades, claim gating and
-//! old AgentAtrium cancelled/deleted dependency semantics.
+//! old `AgentAtrium` cancelled/deleted dependency semantics.
 
 #![allow(clippy::too_many_lines)]
 

@@ -89,7 +89,7 @@ async fn live_probe_reports_online_sessions_and_offline_honestly() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port");
     let port = listener.local_addr().expect("port").port();
     drop(listener);
-    let mut config = OpenCodeConfig::new(&format!("http://127.0.0.1:{port}"));
+    let mut config = OpenCodeConfig::new(format!("http://127.0.0.1:{port}"));
     config.health_timeout = std::time::Duration::from_millis(250);
     config.connect_timeout = std::time::Duration::from_millis(250);
     config.request_timeout = std::time::Duration::from_millis(250);
@@ -99,7 +99,10 @@ async fn live_probe_reports_online_sessions_and_offline_honestly() {
         .await;
     assert!(!offline.online);
     assert!(offline.version.is_none());
-    assert!(offline.sessions.is_empty());
+    assert_eq!(
+        offline.sessions,
+        [] as [atrium_worker::protocol::WorkerOpenCodeLiveSession; 0]
+    );
     assert_eq!(offline.message, "OpenCode health probe failed.");
 }
 

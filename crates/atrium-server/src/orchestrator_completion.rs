@@ -101,6 +101,7 @@ async fn resolve_role_key(
 }
 
 impl CommandCompletionHook for OrchestratorCompletionHook {
+    #[allow(clippy::too_many_lines)]
     fn on_completed<'a>(
         &'a self,
         context: &'a CompletionContext,
@@ -153,27 +154,26 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                 .await?;
                 return Ok(());
             };
-            let result: RunTaskResult = match serde_json::from_value(result_value) {
-                Ok(result) => result,
-                Err(_) => {
-                    let actor = context
-                        .worker_id
-                        .map_or(QueueActor::System, QueueActor::Worker);
-                    let run_id = context
-                        .run_id
-                        .ok_or(QueueError::Validation("run_task result requires a run id."))?;
-                    apply_configuration_block_in_tx(
-                        tx,
-                        run_id,
-                        context.task_id,
-                        FailureReason::ConfigurationFailed,
-                        Some("Orchestrator result payload is malformed."),
-                        actor,
-                        context.recorded_at,
-                    )
-                    .await?;
-                    return Ok(());
-                }
+            let result: RunTaskResult = if let Ok(result) = serde_json::from_value(result_value) {
+                result
+            } else {
+                let actor = context
+                    .worker_id
+                    .map_or(QueueActor::System, QueueActor::Worker);
+                let run_id = context
+                    .run_id
+                    .ok_or(QueueError::Validation("run_task result requires a run id."))?;
+                apply_configuration_block_in_tx(
+                    tx,
+                    run_id,
+                    context.task_id,
+                    FailureReason::ConfigurationFailed,
+                    Some("Orchestrator result payload is malformed."),
+                    actor,
+                    context.recorded_at,
+                )
+                .await?;
+                return Ok(());
             };
             if result.failure.is_some() || result.dirty_tree {
                 return self.inner.on_completed(context, tx).await;

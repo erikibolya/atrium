@@ -596,9 +596,9 @@ async fn permanent_delete_refuses_active_runs_leases_and_pending_commands_for_ta
         5,
     )
     .await;
-    let _child = seed_task(&app.pool, project, "Child task", "done", 0, 0, 5, 5).await;
+    let child = seed_task(&app.pool, project, "Child task", "done", 0, 0, 5, 5).await;
     sqlx::query("UPDATE tasks SET parent_id = $2 WHERE id = $1")
-        .bind(_child)
+        .bind(child)
         .bind(goal)
         .execute(&app.pool)
         .await

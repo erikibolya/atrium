@@ -912,7 +912,7 @@ impl WorktreeService {
             let info = git.dirty_info_cwd(&canonical)?;
             if info.dirty {
                 if recover_dirty {
-                    self.quarantine_dirty_worktree(git, repo, &canonical, task_dir)?;
+                    Self::quarantine_dirty_worktree(git, repo, &canonical, task_dir)?;
                     continue;
                 }
                 return Err(WorktreeError::WorktreeDirty {
@@ -932,7 +932,6 @@ impl WorktreeService {
     }
 
     fn quarantine_dirty_worktree(
-        &self,
         git: &GitClient<'_>,
         repo: &Path,
         canonical: &Path,

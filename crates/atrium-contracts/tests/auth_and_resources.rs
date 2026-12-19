@@ -736,7 +736,10 @@ fn task_dtos_and_goal_summary() {
     assert_eq!(roundtripped.depends_on_task_ids, vec![dependency]);
     let missing_default: CreateTaskRequest =
         serde_json::from_value(json!({"title": "No deps"})).unwrap();
-    assert!(missing_default.depends_on_task_ids.is_empty());
+    assert_eq!(
+        missing_default.depends_on_task_ids,
+        [] as [atrium_contracts::TaskId; 0]
+    );
     let duplicate_dependencies = CreateTaskRequest {
         depends_on_task_ids: vec![dependency, dependency],
         ..create.clone()

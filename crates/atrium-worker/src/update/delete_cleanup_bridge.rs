@@ -112,7 +112,7 @@ impl WorkerDeleteCleanupBridge {
         if timestamp_now().unix_millis() > job.lease_expires_at.unix_millis() {
             return Ok(DeleteCleanupJobOutcome::LeaseExpired { job_id });
         }
-        let request = build_result_request(worker_id, &job, cleanup)?;
+        let request = build_result_request(worker_id, &job, cleanup);
         let response = submit_result_with_retry(client, &job_id, &request).await?;
         Ok(DeleteCleanupJobOutcome::Submitted {
             job_id,
@@ -204,7 +204,7 @@ fn build_result_request(
     worker_id: WorkerId,
     job: &WorkerDeleteCleanupJobDispatch,
     execution: CleanupExecution,
-) -> Result<WorkerDeleteCleanupResultRequest, ClientError> {
+) -> WorkerDeleteCleanupResultRequest {
     let lease_id = LeaseId::from_uuid(job.lease_id.as_uuid());
     let status = if execution.errors > 0 {
         DeleteCleanupResultStatus::Failed
@@ -217,7 +217,7 @@ fn build_result_request(
     } else {
         DeleteCleanupResultStatus::Partial
     };
-    Ok(WorkerDeleteCleanupResultRequest {
+    WorkerDeleteCleanupResultRequest {
         worker_id,
         lease_id,
         lease_token: job.lease_token.clone(),
@@ -229,7 +229,7 @@ fn build_result_request(
             .then(|| "worktree_cleanup_failed".to_owned()),
         error_message: (status == DeleteCleanupResultStatus::Failed)
             .then(|| "One or more recorded task worktrees could not be cleaned safely.".to_owned()),
-    })
+    }
 }
 
 async fn submit_result_with_retry(
@@ -307,8 +307,7 @@ mod tests {
                 repo_missing: 0,
                 errors: 0,
             },
-        )
-        .expect("partial request");
+        );
         assert_eq!(partial.status, DeleteCleanupResultStatus::Partial);
         assert_eq!(partial.removed_task_ids, vec![task]);
         assert!(partial.error_code.is_none());
@@ -323,13 +322,11 @@ mod tests {
                 repo_missing: 1,
                 errors: 0,
             },
-        )
-        .expect("skipped request");
+        );
         assert_eq!(skipped.status, DeleteCleanupResultStatus::Skipped);
 
         let failed =
-            build_result_request(worker_id, &dispatch(vec![task]), CleanupExecution::failed())
-                .expect("failed request");
+            build_result_request(worker_id, &dispatch(vec![task]), CleanupExecution::failed());
         assert_eq!(failed.status, DeleteCleanupResultStatus::Failed);
         assert_eq!(
             failed.error_code.as_deref(),

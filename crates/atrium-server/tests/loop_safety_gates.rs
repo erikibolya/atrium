@@ -67,6 +67,7 @@ async fn read_loop(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn insert_run(
     pool: &sqlx::PgPool,
     task: Uuid,
@@ -834,7 +835,7 @@ async fn budget_hard_stop_persists_and_only_clears_after_raise_and_resume() {
     let app = TestApp::new(&db, now());
     let owner = seed_account(&app.pool, "lsg-budget-owner@example.test", "owner").await;
     let project = seed_project(&app.pool, "lsg-budget", "Budget Project", owner).await;
-    let _task = seed_task(&app.pool, project, "Budget task", "ready", 0, 0, 3, 5).await;
+    let task = seed_task(&app.pool, project, "Budget task", "ready", 0, 0, 3, 5).await;
     let limits = BudgetLimitService::new(app.pool.clone());
     limits
         .replace_limits(
@@ -857,7 +858,7 @@ async fn budget_hard_stop_persists_and_only_clears_after_raise_and_resume() {
         &mut tx,
         &NewSpendEntry {
             project_id: project,
-            task_id: _task,
+            task_id: task,
             run_id: None,
             attempt: None,
             source: "test_adjustment".to_owned(),

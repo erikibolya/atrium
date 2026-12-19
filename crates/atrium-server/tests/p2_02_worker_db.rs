@@ -1006,7 +1006,7 @@ async fn claim_respects_allowlist_capacity_loop_kinds_and_builds_run_merge_paylo
         "dev",
         "dotnet test",
         "human_approval",
-        json!({"password": "TEST_secret_setting_value", "agent_timeout_ms": 900000}),
+        json!({"password": "TEST_secret_setting_value", "agent_timeout_ms": 900_000}),
     )
     .await;
     let project_b = seed_project_with(

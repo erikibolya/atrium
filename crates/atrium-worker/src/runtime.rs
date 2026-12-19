@@ -1151,27 +1151,23 @@ impl WorkerRuntime {
 
         state.cancel_all(CommandCancelReason::Shutdown);
         shutdown.cancel(CommandCancelReason::Shutdown);
-        if let Some(mut sync_handle) = sync_task.take() {
-            if tokio::time::timeout(Duration::from_secs(5), &mut sync_handle)
+        if let Some(mut sync_handle) = sync_task.take()
+            && tokio::time::timeout(Duration::from_secs(5), &mut sync_handle)
                 .await
                 .is_err()
-            {
-                warn!("checkout sync task did not stop within the shutdown grace period; aborting");
-                sync_handle.abort();
-                let _ = sync_handle.await;
-            }
+        {
+            warn!("checkout sync task did not stop within the shutdown grace period; aborting");
+            sync_handle.abort();
+            let _ = sync_handle.await;
         }
-        if let Some(mut cleanup_handle) = cleanup_task.take() {
-            if tokio::time::timeout(Duration::from_secs(5), &mut cleanup_handle)
+        if let Some(mut cleanup_handle) = cleanup_task.take()
+            && tokio::time::timeout(Duration::from_secs(5), &mut cleanup_handle)
                 .await
                 .is_err()
-            {
-                warn!(
-                    "delete cleanup task did not stop within the shutdown grace period; aborting"
-                );
-                cleanup_handle.abort();
-                let _ = cleanup_handle.await;
-            }
+        {
+            warn!("delete cleanup task did not stop within the shutdown grace period; aborting");
+            cleanup_handle.abort();
+            let _ = cleanup_handle.await;
         }
         let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {

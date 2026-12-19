@@ -994,7 +994,8 @@ async fn rebuild_source_unavailable_is_terminal_and_fabricates_nothing() {
         .expect("unlink job");
     sqlx::query(
         "UPDATE design_render_jobs SET state = 'failed', failure_class = 'infrastructure', \
-         failure_code = 'timeout', finished_at = now() WHERE id = $1",
+         failure_code = 'timeout', \
+         finished_at = GREATEST(now(), COALESCE(started_at, now())) WHERE id = $1",
     )
     .bind(rendered.design_job_id)
     .execute(&app.pool)

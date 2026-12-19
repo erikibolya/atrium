@@ -2406,13 +2406,13 @@ async fn project_output_language_setting_persists_and_validates_bounds() {
         &session,
         json!({
             "name": "Localized Project",
-            "settings": { "output_language": "cs", "agent_timeout_ms": 600000 }
+            "settings": { "output_language": "cs", "agent_timeout_ms": 600_000 }
         }),
     )
     .await;
     let project_id = created["id"].as_str().expect("project id").to_owned();
     assert_eq!(created["settings"]["output_language"], "cs");
-    assert_eq!(created["settings"]["agent_timeout_ms"], 600000);
+    assert_eq!(created["settings"]["agent_timeout_ms"], 600_000);
     let stored: String =
         sqlx::query_scalar("SELECT settings->>'output_language' FROM projects WHERE id = $1")
             .bind(Uuid::parse_str(&project_id).unwrap())
@@ -2439,7 +2439,7 @@ async fn project_output_language_setting_persists_and_validates_bounds() {
         session.mutation_headers(),
         Some(
             &json!({
-                "settings": { "output_language": "en", "agent_timeout_ms": 600000 },
+                "settings": { "output_language": "en", "agent_timeout_ms": 600_000 },
                 "expected_revision": 1
             })
             .to_string(),

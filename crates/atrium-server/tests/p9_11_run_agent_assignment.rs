@@ -733,7 +733,7 @@ async fn legacy_unassigned_runs_consume_capacity_and_zero_agent_projects_fallbac
     // Project 2: legacy unassigned runs of other roles consume project-wide total availability.
     let project_two = seed_project(&app.pool, "p911l-total", "P911 Legacy Total", owner).await;
     clear_default_agents(&app.pool, project_two).await;
-    let _programmer_two = insert_agent(
+    let programmer_two = insert_agent(
         &app.pool,
         project_two,
         "Total Programmer",
@@ -793,7 +793,7 @@ async fn legacy_unassigned_runs_consume_capacity_and_zero_agent_projects_fallbac
     assert_eq!(total_claim.command.task_id, total_task);
     assert_eq!(
         total_claim.run.as_ref().and_then(|run| run.agent_id),
-        Some(_programmer_two)
+        Some(programmer_two)
     );
 
     // Roleless tasks keep legacy unassigned claims and remain visible with no assignment.
@@ -990,7 +990,7 @@ async fn supervisor_plans_role_temp_and_total_agent_capacity_without_overcommit(
         .tick(now + time::Duration::seconds(5))
         .await
         .expect("tick three");
-    assert!(third.enqueued_command_ids.is_empty());
+    assert_eq!(third.enqueued_command_ids, [] as [uuid::Uuid; 0]);
     assert_eq!(queued_task_ids(project).await, expected_queued);
 
     // Project-wide total agent capacity also gates role tasks when legacy/queued work consumes

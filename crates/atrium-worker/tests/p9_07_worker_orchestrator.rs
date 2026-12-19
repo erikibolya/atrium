@@ -39,15 +39,12 @@ impl FakeAttachmentFetcher {
     }
 
     fn calls(&self) -> Vec<ArtifactId> {
-        self.calls
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+        self.calls.lock().map_or_default(|guard| guard.clone())
     }
 }
 
 impl AttachmentFetcher for FakeAttachmentFetcher {
-    fn fetch<'a>(&'a self, artifact_id: ArtifactId) -> AttachmentFetchFuture<'a> {
+    fn fetch(&self, artifact_id: ArtifactId) -> AttachmentFetchFuture<'_> {
         Box::pin(async move {
             if let Ok(mut calls) = self.calls.lock() {
                 calls.push(artifact_id);
@@ -59,11 +56,15 @@ impl AttachmentFetcher for FakeAttachmentFetcher {
 
 fn sha256_hash(bytes: &[u8]) -> Sha256Hash {
     let digest = Sha256::digest(bytes);
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
     Sha256Hash::parse(&format!("sha256:{hex}")).expect("sha hash")
 }
 
-fn plan_json(disposition: &str, tasks: Vec<serde_json::Value>) -> String {
+fn plan_json(disposition: &str, tasks: &[serde_json::Value]) -> String {
     json!({
         "schema_version": 1,
         "disposition": disposition,
@@ -84,7 +85,7 @@ fn orchestrator_payload(
         &reviewer_template_text(),
     );
     payload.task.role_key = Some("orchestrator".to_owned());
-    payload.task.description = "Export invoices as PDF with totals and tax lines.".to_owned();
+    "Export invoices as PDF with totals and tax lines.".clone_into(&mut payload.task.description);
     payload.attachments = attachments;
     payload
 }
@@ -118,7 +119,7 @@ async fn orchestrator_run_downloads_attachment_parses_plan_and_stays_read_only()
     };
     let plan = plan_json(
         "work",
-        vec![json!({
+        &[json!({
             "role": "programmer",
             "title": "Implement PDF invoice export",
             "description": "Add PDF export with totals and tax lines.",
@@ -178,7 +179,7 @@ async fn orchestrator_mutation_fails_and_invalid_plan_blocks_with_typed_failure(
     let base = env.head_of(&repo, "dev");
     let mut script = FakeScript::success(plan_json(
         "work",
-        vec![json!({
+        &[json!({
             "role": "programmer",
             "title": "Implement",
             "description": "Implement it.",

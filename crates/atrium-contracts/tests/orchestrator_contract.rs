@@ -38,7 +38,7 @@ fn orchestrator_dependencies_default_to_empty_and_validate_order_and_uniqueness(
         "acceptance_criteria": "Tests pass."
     }))
     .expect("draft without depends_on");
-    assert!(draft.depends_on.is_empty());
+    assert_eq!(draft.depends_on, [] as [usize; 0]);
     assert!(ORCHESTRATOR_PLAN_PROMPT_CONTRACT.contains("\"depends_on\":[]"));
     assert!(ORCHESTRATOR_PLAN_PROMPT_CONTRACT.contains("zero-based indices of earlier tasks"));
 

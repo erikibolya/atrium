@@ -154,15 +154,13 @@ async fn event_payloads(pool: &sqlx::PgPool, event_type: &str) -> Vec<Value> {
         .collect()
 }
 
-async fn db_error_code(
-    result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
-) -> Option<String> {
+fn db_error_code(result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>) -> Option<String> {
     match result {
         Ok(_) => None,
         Err(error) => error
             .as_database_error()
-            .and_then(|db| db.code())
-            .map(|code| code.into_owned()),
+            .and_then(sqlx::error::DatabaseError::code)
+            .map(std::borrow::Cow::into_owned),
     }
 }
 
@@ -275,8 +273,7 @@ async fn capacity_migration_defaults_preserves_workers_and_checks_bounds() {
                 .bind(value)
                 .execute(&app.pool)
                 .await,
-        )
-        .await;
+        );
         assert_eq!(code.as_deref(), Some("23514"), "{column}={value}");
     }
     // Valid bounds update cleanly.

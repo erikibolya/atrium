@@ -1282,11 +1282,11 @@ pub fn render_audit_request_description(scope: AuditScopeKind, focus_note: Optio
 /// Eligible findings meet or exceed `threshold` in urgency, ordered by severity rank then report
 /// finding order, capped at `max_tasks` (clamped to the supported 1..=MAX range by callers).
 #[must_use]
-pub fn select_auto_remediation_findings<'a>(
-    report: &'a AuditReportPayload,
+pub fn select_auto_remediation_findings(
+    report: &AuditReportPayload,
     threshold: AuditFindingSeverity,
     max_tasks: u32,
-) -> Vec<&'a AuditFinding> {
+) -> Vec<&AuditFinding> {
     let limit = usize::try_from(max_tasks).unwrap_or(0);
     if limit == 0 {
         return Vec::new();

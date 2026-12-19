@@ -6,7 +6,7 @@ mod p7_03_support;
 mod support;
 
 use atrium_server::design::expire_live_preview_sessions;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -140,7 +140,7 @@ async fn live_preview_status_endpoint_returns_bounded_session_metadata_and_auth_
     assert!(response.body["session"].get("stopped_at").is_none());
     assert!(response.body["session"].get("token_hash").is_none());
 
-    let unauth = send(&app, Method::GET, &uri, Default::default(), None).await;
+    let unauth = send(&app, Method::GET, &uri, HeaderMap::default(), None).await;
     assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "{}", unauth.text);
     let wrong_project = send(
         &app,

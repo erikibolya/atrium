@@ -258,7 +258,7 @@ async fn mcp_resources_are_scoped_and_agent_get_matches_roster_list() {
         .collect();
     assert!(listed_tools.contains(&"atrium_project_list"));
     assert!(listed_tools.contains(&"atrium_agent_get"));
-    assert!(listed_tools.len() == MCP_TOOL_SPECS.len());
+    assert_eq!(listed_tools.len(), MCP_TOOL_SPECS.len());
     let write_tools: Vec<&str> = guarantee_json["writeTools"]
         .as_array()
         .expect("write tools")

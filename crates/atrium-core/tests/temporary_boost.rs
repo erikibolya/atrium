@@ -1,3 +1,5 @@
+//! Temporary boost planner and eligibility tests.
+
 use atrium_core::temporary_boost::{
     TemporaryBoostMode, TemporaryBoostPlanInput, TemporaryBoostRoleAllocation,
     TemporaryBoostStatus, distribute_demand, distribute_roles, plan_temporary_boost,
@@ -165,7 +167,10 @@ fn role_distribution_preserves_request_order_and_round_robins_demand() {
             },
         ]
     );
-    assert!(distribute_demand(&demand, 0).is_empty());
+    assert_eq!(
+        distribute_demand(&demand, 0),
+        [] as [atrium_core::temporary_boost::TemporaryBoostRoleAllocation; 0]
+    );
     assert_eq!(
         distribute_demand(&demand, 20)
             .iter()

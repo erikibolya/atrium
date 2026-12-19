@@ -292,7 +292,7 @@ async fn create_intake(
             .map(atrium_contracts::ids::PatId::as_uuid),
     };
     let mut artifacts = Vec::with_capacity(decoded.len());
-    for (attachment, upload) in decoded.iter().zip(staged.into_iter()) {
+    for (attachment, upload) in decoded.iter().zip(staged) {
         let view = service
             .ingest_staged_user(
                 upload,

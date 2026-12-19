@@ -1,5 +1,5 @@
 //! P9-10 live-preview signed-URL proxy tests (real Postgres + full router + fake loopback
-//! preview upstream): status preview_url issuance, signature/session/expiry verification,
+//! preview upstream): status `preview_url` issuance, signature/session/expiry verification,
 //! same-session asset/query/redirect proxying, no cookie/authorization forwarding, strict CSP
 //! frame-ancestors, loopback SSRF guard and disabled-by-default gating.
 
@@ -43,9 +43,11 @@ fn fixed_time() -> OffsetDateTime {
         .expect("timestamp")
 }
 
+type UpstreamRequests = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
+
 #[derive(Clone)]
 struct UpstreamState {
-    requests: Arc<Mutex<Vec<(String, HashMap<String, String>)>>>,
+    requests: UpstreamRequests,
 }
 
 async fn fake_upstream(
@@ -105,7 +107,7 @@ async fn fake_upstream(
     }
 }
 
-async fn spawn_upstream() -> (String, Arc<Mutex<Vec<(String, HashMap<String, String>)>>>) {
+async fn spawn_upstream() -> (String, UpstreamRequests) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let router = Router::new()
         .fallback(fake_upstream)
@@ -238,7 +240,7 @@ async fn live_preview_proxy_issues_signed_urls_proxies_safely_and_rejects_invali
     let app = app_with_env(
         &db,
         &[
-            (DATABASE_URL_ENV, &db.url()),
+            (DATABASE_URL_ENV, db.url()),
             (PREVIEW_LIVE_ENABLED_ENV, "true"),
             (PREVIEW_ORIGIN_ENV, "https://preview.example.test"),
             (LIVE_PREVIEW_PROXY_SECRET_ENV, PROXY_SECRET),
@@ -266,7 +268,7 @@ async fn live_preview_proxy_issues_signed_urls_proxies_safely_and_rejects_invali
     let proxy_path = parsed.path().to_owned();
     let signature = parsed
         .path_segments()
-        .and_then(|segments| segments.last())
+        .and_then(|mut segments| segments.next_back())
         .expect("signature segment");
     assert_eq!(signature.len(), 64);
 
@@ -352,7 +354,7 @@ async fn live_preview_proxy_issues_signed_urls_proxies_safely_and_rejects_invali
     // HEAD is proxied without a body; unsupported methods are not routed.
     let head = send_json(&app, Method::HEAD, &proxy_path, HeaderMap::new(), None).await;
     assert_eq!(head.status, StatusCode::OK, "{}", head.text);
-    assert!(head.text.is_empty());
+    assert_eq!(head.text, "");
     let post = send_json(&app, Method::POST, &proxy_path, HeaderMap::new(), None).await;
     assert_eq!(post.status, StatusCode::METHOD_NOT_ALLOWED);
 
@@ -425,7 +427,7 @@ async fn live_preview_proxy_issues_signed_urls_proxies_safely_and_rejects_invali
     blocked.assert_error(StatusCode::NOT_FOUND, "not_found");
 
     // Default configuration keeps the proxy disabled.
-    let disabled_app = app_with_env(&db, &[(DATABASE_URL_ENV, &db.url())]);
+    let disabled_app = app_with_env(&db, &[(DATABASE_URL_ENV, db.url())]);
     let disabled = send_json(
         &disabled_app,
         Method::GET,
@@ -450,7 +452,7 @@ async fn live_preview_proxy_requires_secret_and_different_preview_origin() {
     let no_secret = app_with_env(
         &db,
         &[
-            (DATABASE_URL_ENV, &db.url()),
+            (DATABASE_URL_ENV, db.url()),
             (PREVIEW_LIVE_ENABLED_ENV, "true"),
             (PREVIEW_ORIGIN_ENV, "https://preview.example.test"),
             (PUBLIC_URL_ENV, "https://atrium.example.test"),
@@ -461,7 +463,7 @@ async fn live_preview_proxy_requires_secret_and_different_preview_origin() {
     let same_origin = app_with_env(
         &db,
         &[
-            (DATABASE_URL_ENV, &db.url()),
+            (DATABASE_URL_ENV, db.url()),
             (PREVIEW_LIVE_ENABLED_ENV, "true"),
             (PREVIEW_ORIGIN_ENV, "https://atrium.example.test"),
             (LIVE_PREVIEW_PROXY_SECRET_ENV, PROXY_SECRET),
@@ -474,7 +476,7 @@ async fn live_preview_proxy_requires_secret_and_different_preview_origin() {
     let with_secret = app_with_env(
         &db,
         &[
-            (DATABASE_URL_ENV, &db.url()),
+            (DATABASE_URL_ENV, db.url()),
             (PREVIEW_LIVE_ENABLED_ENV, "true"),
             (PREVIEW_ORIGIN_ENV, "https://preview.example.test"),
             (LIVE_PREVIEW_PROXY_SECRET_ENV, PROXY_SECRET),

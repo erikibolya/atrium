@@ -84,10 +84,7 @@ pub type AttachmentFetchFuture<'a> =
 /// Fetches one intake attachment blob by artifact id for staging into a run worktree.
 pub trait AttachmentFetcher: Send + Sync {
     /// Downloads the attachment bytes.
-    fn fetch<'a>(
-        &'a self,
-        artifact_id: atrium_contracts::ids::ArtifactId,
-    ) -> AttachmentFetchFuture<'a>;
+    fn fetch(&self, artifact_id: atrium_contracts::ids::ArtifactId) -> AttachmentFetchFuture<'_>;
 }
 
 /// Production attachment fetcher backed by the worker protocol HTTP client.
@@ -117,10 +114,7 @@ impl HttpAttachmentFetcher {
 }
 
 impl AttachmentFetcher for HttpAttachmentFetcher {
-    fn fetch<'a>(
-        &'a self,
-        artifact_id: atrium_contracts::ids::ArtifactId,
-    ) -> AttachmentFetchFuture<'a> {
+    fn fetch(&self, artifact_id: atrium_contracts::ids::ArtifactId) -> AttachmentFetchFuture<'_> {
         Box::pin(async move {
             self.client
                 .download_artifact(artifact_id)
@@ -586,7 +580,7 @@ pub(super) fn session_runtime_config(
     // next session, which surfaced as intermittent `reviewer_config_failed` blocks.
     let allocated_port = if let Some(process) = config.process.as_mut() {
         if let Some(port) = allocate_loopback_port() {
-            process.hostname = "127.0.0.1".to_owned();
+            "127.0.0.1".clone_into(&mut process.hostname);
             process.port = port;
             Some(port)
         } else {
@@ -626,16 +620,6 @@ pub(super) fn session_runtime_config(
 fn allocate_loopback_port() -> Option<u16> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     listener.local_addr().ok().map(|address| address.port())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn allocates_ephemeral_loopback_port() {
-        let port = super::allocate_loopback_port().expect("ephemeral loopback port");
-        assert!(port > 0);
-        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
-    }
 }
 
 fn generate_process_password() -> Result<String, ()> {
@@ -768,4 +752,14 @@ pub(super) fn io_failure(operation: &str, message: &str, redactor: &ExecRedactor
 
 pub(super) fn remove_run_dir(directory: &std::path::Path) {
     let _ = std::fs::remove_dir_all(directory);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn allocates_ephemeral_loopback_port() {
+        let port = super::allocate_loopback_port().expect("ephemeral loopback port");
+        assert!(port > 0);
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+    }
 }

@@ -210,7 +210,7 @@ pub fn plan_temporary_boost(input: &TemporaryBoostPlanInput) -> TemporaryBoostPl
         let mut reasons: Vec<String> = Vec::new();
         if worker_available < requested {
             reasons.push(format!(
-                "the worker has {lane_capacity} `OpenCode` lane(s), {reviewer_reserved} reserved for review/live and {} already used by the permanent roster and active boosts, leaving {worker_available}",
+                "the worker has {lane_capacity} OpenCode lane(s), {reviewer_reserved} reserved for review/live and {} already used by the permanent roster and active boosts, leaving {worker_available}",
                 total_permanent.saturating_add(active_global)
             ));
         }

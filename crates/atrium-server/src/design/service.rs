@@ -1521,6 +1521,7 @@ fn render_limits_within_caps(limits: &RenderLimits) -> Vec<ValidationIssue> {
     issues
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_render_payload(
     request_id: Uuid,
     adapter: RendererAdapter,

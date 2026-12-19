@@ -1036,7 +1036,7 @@ mod tests {
         assert!(outside.join("target").is_dir());
 
         let disabled = cleanup_stale_build_artifacts(
-            &BuildCleanupConfig::new(&worktrees, &root.join("tmp")).with_enabled(false),
+            &BuildCleanupConfig::new(&worktrees, root.join("tmp")).with_enabled(false),
             &active,
             &|_| Some(false),
         );

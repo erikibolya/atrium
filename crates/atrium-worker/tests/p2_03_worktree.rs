@@ -875,7 +875,7 @@ fn sync_conflict_stays_resolvable_in_new_run_worktree() {
     assert!(conflicted.contains("task version"));
     assert!(conflicted.contains("dev version"));
     assert!(service.is_dirty(&second.path).expect("conflict dirty"));
-    assert!(env.status_porcelain(&repo).trim().is_empty());
+    assert_eq!(env.status_porcelain(&repo).trim(), "");
     let conflicted_status = env.status_porcelain(&second.path);
     assert!(
         conflicted_status

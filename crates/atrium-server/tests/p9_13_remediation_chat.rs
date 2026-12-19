@@ -46,9 +46,11 @@ fn fixed_time() -> OffsetDateTime {
         .expect("timestamp")
 }
 
+type ProviderRequests = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+
 #[derive(Clone)]
 struct FakeProviderState {
-    requests: Arc<Mutex<Vec<(Option<String>, Value)>>>,
+    requests: ProviderRequests,
     fail_next: Arc<AtomicBool>,
 }
 
@@ -86,7 +88,7 @@ async fn fake_chat(
     )
 }
 
-async fn spawn_provider() -> (String, Arc<Mutex<Vec<(Option<String>, Value)>>>) {
+async fn spawn_provider() -> (String, ProviderRequests) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let router = Router::new()
         .route("/v1/chat/completions", post(fake_chat))
@@ -191,7 +193,7 @@ async fn remediation_chat_seed_send_close_new_authz_and_read_only_task() {
     let app = app_with_env(
         &db,
         &[
-            (DATABASE_URL_ENV, &db.url()),
+            (DATABASE_URL_ENV, db.url()),
             (AI_PROVIDER_ENV, "openai_compatible"),
             (AI_BASE_URL_ENV, &base_url),
             (AI_MODEL_ENV, "test-model"),
@@ -454,7 +456,7 @@ async fn remediation_chat_provider_failure_and_disabled_state_are_honest() {
     let app = app_with_env(
         &db,
         &[
-            (DATABASE_URL_ENV, &db.url()),
+            (DATABASE_URL_ENV, db.url()),
             (AI_PROVIDER_ENV, "openai_compatible"),
             (AI_BASE_URL_ENV, &base_url),
             (AI_MODEL_ENV, "test-model"),
@@ -526,7 +528,7 @@ async fn remediation_chat_provider_failure_and_disabled_state_are_honest() {
     assert_eq!(retried.body["messages"].as_array().unwrap().len(), 5);
 
     // Disabled provider (default config) keeps history and records an honest unavailable state.
-    let disabled_app = app_with_env(&db, &[(DATABASE_URL_ENV, &db.url())]);
+    let disabled_app = app_with_env(&db, &[(DATABASE_URL_ENV, db.url())]);
     let disabled_session = login(&disabled_app, "p913-chat2-owner@example.test").await;
     let disabled_base = format!("/api/v1/projects/{project}/tasks/{task_id}/remediation-chat");
     let disabled_open = send_json(

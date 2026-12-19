@@ -948,10 +948,7 @@ async fn reviewer_timeout_is_infrastructure_retryable_not_configuration_failure(
     let agent_script = FakeScript::success("Implemented the feature.")
         .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
     let mut reviewer_script = FakeScript::default();
-    reviewer_script.stream_error = Some(OpenCodeError::timeout(
-        "wait",
-        Duration::from_millis(900_000),
-    ));
+    reviewer_script.stream_error = Some(OpenCodeError::timeout("wait", Duration::from_mins(15)));
     let fake = Arc::new(FakeRuntime::with_scripts(vec![
         agent_script,
         reviewer_script,

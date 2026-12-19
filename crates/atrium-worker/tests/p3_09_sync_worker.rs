@@ -15,7 +15,7 @@ use atrium_contracts::ids::{LeaseId, ProjectId, WorkerId};
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::updates::{
     CheckoutSyncJobView, CheckoutSyncResultStatus, CheckoutSyncStatus, SyncFailureClass,
-    WorkerCheckoutSyncClaimResponse, WorkerCheckoutSyncJobDispatch,
+    TrustedUpdateKeys, WorkerCheckoutSyncClaimResponse, WorkerCheckoutSyncJobDispatch,
     WorkerCheckoutSyncResultRequest, WorkerCheckoutSyncResultResponse,
 };
 use atrium_contracts::worker::{
@@ -492,7 +492,7 @@ fn local_sync_policy() -> CheckoutSyncPolicy {
 fn update_config(env: &TestEnv) -> WorkerUpdateConfig {
     WorkerUpdateConfig {
         update_root: env.data_dir.join("updates"),
-        trusted_keys: Default::default(),
+        trusted_keys: TrustedUpdateKeys::default(),
         restart_mode: RestartMode::ExitForRestart,
         max_artifact_bytes: 1024 * 1024,
         allow_local_remote: true,
@@ -615,7 +615,7 @@ async fn runtime_polls_checkout_sync_pushes_reviewed_commit_and_reports_success(
     );
     let claims = server.claim_calls();
     assert!(
-        claims >= 1 && claims < 100,
+        (1..100).contains(&claims),
         "unbounded claim polling: {claims}"
     );
 }
@@ -899,5 +899,5 @@ async fn runtime_checkout_sync_poll_loop_stops_cleanly_on_shutdown() {
     assert!(outcome.is_ok(), "{outcome:?}");
     assert!(server.results().is_empty());
     let claims = server.claim_calls();
-    assert!(claims >= 2 && claims < 100, "unbounded polling: {claims}");
+    assert!((2..100).contains(&claims), "unbounded polling: {claims}");
 }

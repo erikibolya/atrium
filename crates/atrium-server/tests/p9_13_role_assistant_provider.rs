@@ -43,14 +43,16 @@ fn fixed_time() -> OffsetDateTime {
         .expect("timestamp")
 }
 
+type ProviderRequests = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+
 struct FakeProvider {
     base_url: String,
-    requests: Arc<Mutex<Vec<(Option<String>, Value)>>>,
+    requests: ProviderRequests,
 }
 
 #[derive(Clone)]
 struct FakeProviderState {
-    requests: Arc<Mutex<Vec<(Option<String>, Value)>>>,
+    requests: ProviderRequests,
 }
 
 async fn fake_chat_completion(
@@ -209,7 +211,7 @@ async fn draft_assistant_uses_native_provider_validates_output_and_redacts_secre
     let app = app_with_env(
         &db,
         &[
-            (DATABASE_URL_ENV, &db.url()),
+            (DATABASE_URL_ENV, db.url()),
             (AI_PROVIDER_ENV, "openai_compatible"),
             (AI_BASE_URL_ENV, &provider.base_url),
             (AI_MODEL_ENV, "test-model"),

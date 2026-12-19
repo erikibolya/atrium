@@ -132,8 +132,7 @@ pub fn parse_proposal_pass_output(
                 .get(snake)
                 .or_else(|| object.get(camel))
                 .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .unwrap_or("")
+                .map_or("", str::trim)
                 .to_owned()
         };
         let title = string_field("title", "title");

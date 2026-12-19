@@ -262,21 +262,18 @@ impl OpenCodeClient {
         let at = crate::protocol::timestamp_now();
         let cancel = CancelToken::new();
         let health_timeout = self.resolved.config.health_timeout;
-        let health = match self.health_with_cancel(&cancel).await {
-            Ok(health) => health,
-            Err(_) => {
-                return WorkerOpenCodeLive {
-                    online: false,
-                    version: None,
-                    message: "OpenCode health probe failed.".to_owned(),
-                    sessions: Vec::new(),
-                    probed_at: at,
-                };
-            }
+        let Ok(health) = self.health_with_cancel(&cancel).await else {
+            return WorkerOpenCodeLive {
+                online: false,
+                version: None,
+                message: "OpenCode health probe failed.".to_owned(),
+                sessions: Vec::new(),
+                probed_at: at,
+            };
         };
         let version = Some(self.redactor.bounded(&health.version, 64));
         let query_timeout = health_timeout.min(Duration::from_secs(2));
-        let value = match self
+        let Ok(value) = self
             .get_json_value(
                 "active sessions",
                 "/api/session/active",
@@ -284,17 +281,14 @@ impl OpenCodeClient {
                 &cancel,
             )
             .await
-        {
-            Ok(value) => value,
-            Err(_) => {
-                return WorkerOpenCodeLive {
-                    online: false,
-                    version,
-                    message: "OpenCode active-session query failed.".to_owned(),
-                    sessions: Vec::new(),
-                    probed_at: at,
-                };
-            }
+        else {
+            return WorkerOpenCodeLive {
+                online: false,
+                version,
+                message: "OpenCode active-session query failed.".to_owned(),
+                sessions: Vec::new(),
+                probed_at: at,
+            };
         };
         WorkerOpenCodeLive {
             online: true,

@@ -1475,7 +1475,7 @@ async fn runtime_applies_live_capacity_overrides_without_restart_and_enforces_cl
         .expect("join")
         .expect("task");
     assert!(outcome.is_ok(), "runtime stopped cleanly: {outcome:?}");
-    assert!(server.results().len() == 4);
+    assert_eq!(server.results().len(), 4);
     assert!(!server.requests().iter().any(|request| {
         request
             .body

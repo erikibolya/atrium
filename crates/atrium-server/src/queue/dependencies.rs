@@ -1,6 +1,6 @@
 //! Durable task dependency edge validation, persistence and claim-gate helpers.
 //!
-//! Semantics mirror old AgentAtrium: a task is claimable only when every dependency row resolves
+//! Semantics mirror old `AgentAtrium`: a task is claimable only when every dependency row resolves
 //! to a non-deleted task whose status is `done`. `ready`, `running`, `review`, `blocked`,
 //! `cancelled`, soft-deleted and missing prerequisites all fail the predicate. Soft-deleting a
 //! task through the API removes edges that reference it (same cleanup as old `TaskDeleteService`),
@@ -234,7 +234,7 @@ pub async fn task_dependencies_satisfied(
 /// Removes all dependency edges that mention a soft-deleted task.
 ///
 /// Called from the task delete transaction so deleted prerequisites release dependents, matching
-/// old AgentAtrium cleanup semantics.
+/// old `AgentAtrium` cleanup semantics.
 ///
 /// # Errors
 ///
