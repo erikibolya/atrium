@@ -55,7 +55,8 @@ use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::{
-    CreateTaskInput, NewEvent, QueueActor, append_event_in_tx, create_task_in_tx, load_task_in_tx,
+    CreateTaskInput, NewEvent, QueueActor, append_event_in_tx, create_task_with_dependencies_in_tx,
+    load_task_in_tx,
 };
 
 const BRIEF_COLUMNS: &str = concat!(
@@ -1586,7 +1587,11 @@ async fn conversion_commit(
                 .parent_node_id
                 .as_deref()
                 .is_none_or(|parent| resolved.contains_key(parent));
-            if !parent_ready {
+            let dependencies_ready = draft
+                .dependency_node_ids
+                .iter()
+                .all(|dep| resolved.contains_key(dep));
+            if !parent_ready || !dependencies_ready {
                 next_round.push(draft);
                 continue;
             }
@@ -1644,7 +1649,12 @@ async fn conversion_commit(
                 actor: actor.queue_actor(),
                 now,
             };
-            let task = create_task_in_tx(&mut tx, &input)
+            let dependency_task_ids: Vec<Uuid> = draft
+                .dependency_node_ids
+                .iter()
+                .filter_map(|dep| resolved.get(dep).copied())
+                .collect();
+            let task = create_task_with_dependencies_in_tx(&mut tx, &input, &dependency_task_ids)
                 .await
                 .map_err(crate::api::access::map_queue_error)?;
             let link_id = Uuid::now_v7();
@@ -1680,7 +1690,7 @@ async fn conversion_commit(
             return Err(body_validation_failed(vec![ValidationIssue::body(
                 "/drafts",
                 "cycle",
-                "Parent/child goal relations must be acyclic.",
+                "Parent/child goal and dependency relations must be acyclic.",
             )]));
         }
         remaining = next_round;

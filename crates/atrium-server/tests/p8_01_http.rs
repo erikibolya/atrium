@@ -562,7 +562,7 @@ async fn brief_conversion_preview_and_commit_create_backlog_tasks_idempotently()
         .unwrap();
     assert_eq!(tasks_before, 0, "preview must not write tasks");
 
-    // Commit creates Backlog tasks/goals with acceptance, dependency text and parent links.
+    // Commit creates Backlog tasks/goals with acceptance, dependency edges + text and parent links.
     let commit_path = format!("/api/v1/projects/{project}/briefs/{brief_id}/convert/commit");
     let commit = send_json(
         &app,
@@ -603,6 +603,18 @@ async fn brief_conversion_preview_and_commit_create_backlog_tasks_idempotently()
             .as_str()
             .unwrap()
             .contains("Goal: checkout")
+    );
+    let dependency_edges: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_dependencies WHERE task_id = $1 AND depends_on_task_id = $2",
+    )
+    .bind(Uuid::parse_str(child_task["id"].as_str().unwrap()).unwrap())
+    .bind(Uuid::parse_str(goal_task["id"].as_str().unwrap()).unwrap())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        dependency_edges, 1,
+        "brief conversion must persist structured task dependency edges"
     );
     // No queue commands created (no hidden auto-queue).
     let commands: i64 =
