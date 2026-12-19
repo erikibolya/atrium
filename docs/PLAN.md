@@ -229,7 +229,8 @@ worker capacity control plane (no-restart overrides + cleanup); [x] P9-06 autono
 Wave 3 (lifecycle/learning): [x] P9-07 audit controls (finding status/dismiss/restore,
 remediation linkage, audit request creation controls in REST/MCP/UI and threshold/mode/scope/
 max-auto/budget/focus auto-create hook); [x] P9-08 permanent delete cleanup; [x] P9-09 run
-evidence & knowledge learning;
+evidence & knowledge learning (owner decision 2026-12-19: keep full-text/ILIKE fallback, no
+embeddings/hybrid retrieval planned);
 [x] P9-10 design preview/metrics (host/reaper + design metrics + Studio controls + signed-URL
 disabled-by-default live-preview proxy/frame); [x] P9-11 temporary boost modes (planner, Duration/TaskSet/Auto backend + reaper/Auto
 reconcile, Budgets UI, board + Ops indicators, run-to-agent assignment + temporary-agent claim
