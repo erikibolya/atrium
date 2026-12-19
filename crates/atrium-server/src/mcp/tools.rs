@@ -27,18 +27,20 @@ use atrium_contracts::knowledge::{KnowledgeDocumentView, KnowledgePage};
 use atrium_contracts::mcp::{
     AgentGetInput, AgentListInput, AuditFindingDismissInput, AuditFindingRestoreInput,
     AuditReportGetInput, AuditReportListInput, AuditRequestCreateInput, AuditRequestListInput,
-    BoardGetInput, CaptureProposalStatus, CaptureProposalView, CaptureProposeInput,
-    KnowledgeGetInput, KnowledgeListInput, KnowledgeProposeInput, KnowledgeSearchInput,
-    LoopGetInput, MetricsGetInput, ProjectGetInput, ProjectListInput, QueueGetInput,
-    RunEventsListInput, RunEvidenceGetInput, RunGetInput, RunListInput, TOOL_AGENT_GET,
-    TOOL_AGENT_LIST, TOOL_AUDIT_FINDING_DISMISS, TOOL_AUDIT_FINDING_RESTORE, TOOL_AUDIT_REPORT_GET,
-    TOOL_AUDIT_REPORT_LIST, TOOL_AUDIT_REQUEST_CREATE, TOOL_AUDIT_REQUEST_LIST, TOOL_BOARD_GET,
-    TOOL_CAPTURE_PROPOSE, TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PROPOSE,
-    TOOL_KNOWLEDGE_SEARCH, TOOL_LOOP_GET, TOOL_METRICS_GET, TOOL_PROJECT_GET, TOOL_PROJECT_LIST,
-    TOOL_QUEUE_GET, TOOL_RUN_EVENTS_LIST, TOOL_RUN_EVIDENCE_GET, TOOL_RUN_GET, TOOL_RUN_LIST,
-    TOOL_TASK_CREATE, TOOL_TASK_GET, TOOL_TASK_LIST, TOOL_TASK_STATUS_GET,
-    TOOL_TASK_TRANSITIONS_LIST, TaskCreateInput, TaskDetailView, TaskGetInput, TaskListInput,
-    TaskStatusGetInput, TaskTransitionsListInput, is_valid_idempotency_key, tool_spec,
+    BoardGetInput, BriefGetInput, BriefListInput, BriefUpdateDraftInput, CaptureProposalStatus,
+    CaptureProposalView, CaptureProposeInput, KnowledgeGetInput, KnowledgeListInput,
+    KnowledgeProposeInput, KnowledgeSearchInput, LoopGetInput, MetricsGetInput, ProjectGetInput,
+    ProjectListInput, QueueGetInput, RunEventsListInput, RunEvidenceGetInput, RunGetInput,
+    RunListInput, TOOL_AGENT_GET, TOOL_AGENT_LIST, TOOL_AUDIT_FINDING_DISMISS,
+    TOOL_AUDIT_FINDING_RESTORE, TOOL_AUDIT_REPORT_GET, TOOL_AUDIT_REPORT_LIST,
+    TOOL_AUDIT_REQUEST_CREATE, TOOL_AUDIT_REQUEST_LIST, TOOL_BOARD_GET, TOOL_BRIEF_GET,
+    TOOL_BRIEF_LIST, TOOL_BRIEF_UPDATE_DRAFT, TOOL_CAPTURE_PROPOSE, TOOL_KNOWLEDGE_GET,
+    TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PROPOSE, TOOL_KNOWLEDGE_SEARCH, TOOL_LOOP_GET,
+    TOOL_METRICS_GET, TOOL_PROJECT_GET, TOOL_PROJECT_LIST, TOOL_QUEUE_GET, TOOL_RUN_EVENTS_LIST,
+    TOOL_RUN_EVIDENCE_GET, TOOL_RUN_GET, TOOL_RUN_LIST, TOOL_TASK_CREATE, TOOL_TASK_GET,
+    TOOL_TASK_LIST, TOOL_TASK_STATUS_GET, TOOL_TASK_TRANSITIONS_LIST, TaskCreateInput,
+    TaskDetailView, TaskGetInput, TaskListInput, TaskStatusGetInput, TaskTransitionsListInput,
+    is_valid_idempotency_key, tool_spec,
 };
 use atrium_contracts::projects::{ProjectPage, ProjectStatus, ProjectView};
 use atrium_contracts::reviews::{
@@ -233,6 +235,18 @@ pub(crate) async fn execute_tool(
         TOOL_AUDIT_REQUEST_CREATE => {
             let input: AuditRequestCreateInput = parse_args(args)?;
             audit_request_create(state, &actor, context, headers, input).await?
+        }
+        TOOL_BRIEF_LIST => {
+            let input: BriefListInput = parse_args(args)?;
+            brief_list(state, &actor, context, input).await?
+        }
+        TOOL_BRIEF_GET => {
+            let input: BriefGetInput = parse_args(args)?;
+            brief_get(state, &actor, context, input).await?
+        }
+        TOOL_BRIEF_UPDATE_DRAFT => {
+            let input: BriefUpdateDraftInput = parse_args(args)?;
+            brief_update_draft(state, &actor, context, input).await?
         }
         TOOL_AUDIT_REQUEST_LIST => {
             let input: AuditRequestListInput = parse_args(args)?;
@@ -1882,6 +1896,99 @@ async fn task_create(
     }
     tx.commit().await.map_err(|error| database_error(&error))?;
     Ok(ToolOutcome::applied(to_json(&task_view(&task)?)?))
+}
+
+async fn brief_list(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    input: BriefListInput,
+) -> Result<ToolOutcome, McpError> {
+    let project_id = input.project_id.as_uuid();
+    authorize_project_mcp(
+        state,
+        actor,
+        context,
+        TOOL_BRIEF_LIST,
+        project_id,
+        Capability::TaskRead,
+        &["task:read"],
+    )
+    .await?;
+    let page = crate::brief::mcp_list_brief_views(state, actor, project_id)
+        .await
+        .map_err(McpError::Http)?;
+    Ok(ToolOutcome::applied(to_json(&page)?))
+}
+
+async fn brief_get(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    input: BriefGetInput,
+) -> Result<ToolOutcome, McpError> {
+    validate_input(&input)?;
+    let project_id = input.project_id.as_uuid();
+    let brief_id = Uuid::parse_str(&input.brief_id).map_err(|_| {
+        McpError::validation(vec![ValidationIssue::body(
+            "/brief_id",
+            "invalid_format",
+            "Brief id must be a canonical UUID string.",
+        )])
+    })?;
+    authorize_project_mcp(
+        state,
+        actor,
+        context,
+        TOOL_BRIEF_GET,
+        project_id,
+        Capability::TaskRead,
+        &["task:read"],
+    )
+    .await?;
+    let view = crate::brief::mcp_get_brief_view(state, actor, project_id, brief_id)
+        .await
+        .map_err(McpError::Http)?;
+    Ok(ToolOutcome::applied(to_json(&view)?))
+}
+
+async fn brief_update_draft(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    input: BriefUpdateDraftInput,
+) -> Result<ToolOutcome, McpError> {
+    validate_input(&input)?;
+    let project_id = input.project_id.as_uuid();
+    let brief_id = Uuid::parse_str(&input.brief_id).map_err(|_| {
+        McpError::validation(vec![ValidationIssue::body(
+            "/brief_id",
+            "invalid_format",
+            "Brief id must be a canonical UUID string.",
+        )])
+    })?;
+    authorize_project_mcp(
+        state,
+        actor,
+        context,
+        TOOL_BRIEF_UPDATE_DRAFT,
+        project_id,
+        Capability::TaskWrite,
+        &["task:write"],
+    )
+    .await?;
+    let view = crate::brief::mcp_update_brief_workspace_draft(
+        state,
+        actor,
+        context,
+        project_id,
+        brief_id,
+        input.expected_revision,
+        input.workspace,
+    )
+    .await
+    .map_err(McpError::Http)?;
+    Ok(ToolOutcome::applied(to_json(&view)?))
 }
 
 fn capture_kind_str(kind: atrium_contracts::capture::CaptureKind) -> &'static str {

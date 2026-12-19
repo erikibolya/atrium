@@ -6,8 +6,10 @@ import {
   type BriefReviewView,
   type BriefRevisionView,
   type ConversionDraftView,
+  type CreateBriefRequest,
   type CursorPage,
   type TaskView,
+  type UpdateBriefRequest,
 } from "../src/modules/brief";
 
 export const PROJECT_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00";
@@ -137,10 +139,13 @@ export interface FakeBriefApi extends BriefApi {
     failNextUpdateConflict: boolean;
     updateCalls: number;
     addLinkCalls: string[];
+    updateInputs: UpdateBriefRequest[];
+    createInputs: CreateBriefRequest[];
   };
 }
 
 export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBriefApi {
+  const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
   const initial = makeBrief(seed);
   const briefs = new Map<string, BriefDocumentView>([[initial.id, initial]]);
   const revisions = new Map<string, BriefRevisionView[]>([
@@ -158,6 +163,9 @@ export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBrief
             description: initial.description,
             graph: initial.graph,
             sketches: initial.sketches,
+            ...(initial.workspace !== undefined
+              ? { workspace: clone(initial.workspace) }
+              : {}),
           },
           created_at: initial.created_at,
         },
@@ -175,9 +183,10 @@ export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBrief
     failNextUpdateConflict: false,
     updateCalls: 0,
     addLinkCalls: [],
+    updateInputs: [],
+    createInputs: [],
   };
 
-  const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
   const recordRevision = (brief: BriefDocumentView) => {
     const list = revisions.get(brief.id) ?? [];
     if (!list.some((item) => item.revision === brief.revision)) {
@@ -192,6 +201,9 @@ export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBrief
           description: brief.description,
           graph: brief.graph,
           sketches: brief.sketches,
+          ...(brief.workspace !== undefined
+            ? { workspace: clone(brief.workspace) }
+            : {}),
         },
         created_at: brief.updated_at,
       });
@@ -205,6 +217,7 @@ export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBrief
       return { items: [...briefs.values()].map(clone), has_more: false } satisfies CursorPage<BriefDocumentView>;
     },
     async createBrief(_projectId, input) {
+      state.createInputs.push(clone(input));
       const id = `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e${String(briefs.size + 60)}`;
       const created = makeBrief({
         id,
@@ -212,6 +225,9 @@ export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBrief
         description: input.description ?? "",
         graph: input.graph ?? { nodes: [], edges: [] },
         sketches: input.sketches ?? [],
+        ...(input.workspace !== undefined
+          ? { workspace: clone(input.workspace) }
+          : {}),
         revision: 1,
         status: "draft",
       });
@@ -228,6 +244,7 @@ export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBrief
     },
     async updateBrief(_projectId, briefId, input, expectedRevision) {
       state.updateCalls += 1;
+      state.updateInputs.push(clone(input));
       const brief = briefs.get(briefId);
       if (!brief) throw new BriefApiError(404, { code: "not_found", message: "Not found." });
       if (state.failNextUpdateConflict) {
@@ -251,6 +268,9 @@ export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBrief
         description: input.description ?? brief.description,
         graph: input.graph ?? brief.graph,
         sketches: input.sketches ?? brief.sketches,
+        ...(input.workspace !== undefined
+          ? { workspace: clone(input.workspace) }
+          : {}),
         revision: brief.revision + 1,
         status: brief.status === "approved" ? "draft" : brief.status,
         updated_at: "2026-12-15T11:00:00.000Z",
@@ -288,6 +308,9 @@ export function createFakeBriefApi(seed?: Partial<BriefDocumentView>): FakeBrief
         description: snapshot.content.description,
         graph: snapshot.content.graph,
         sketches: snapshot.content.sketches,
+        ...(snapshot.content.workspace !== undefined
+          ? { workspace: clone(snapshot.content.workspace) }
+          : {}),
         status: "draft",
         revision: brief.revision + 1,
       };

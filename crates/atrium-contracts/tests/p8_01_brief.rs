@@ -58,11 +58,13 @@ fn brief_document_fixture_round_trips_and_requests_are_strict() {
         description: "<script>alert(1)</script>".to_owned(),
         graph: BriefGraphView::default(),
         sketches: vec![],
+        workspace: atrium_contracts::brief::empty_brief_workspace(),
     };
     assert!(bad.validate().is_err());
     let cyclic = BriefContentView {
         title: "Cycle".to_owned(),
         description: String::new(),
+        workspace: atrium_contracts::brief::empty_brief_workspace(),
         graph: BriefGraphView {
             nodes: vec![
                 BriefNodeView {

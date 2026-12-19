@@ -1,0 +1,299 @@
+import * as React from "react";
+import {
+  ArrowLeft,
+  Bot,
+  ClipboardList,
+  Database,
+  LayoutDashboard,
+  ListTree,
+  Monitor,
+  Network,
+  Workflow,
+} from "lucide-react";
+import { Badge, Button, cn, type BadgeVariant } from "@atrium/ui";
+
+import { BriefEnvironmentAgents } from "./BriefEnvironmentAgents";
+import { BriefEnvironmentDataModel } from "./BriefEnvironmentDataModel";
+import { BriefEnvironmentDiagrams } from "./BriefEnvironmentDiagrams";
+import { BriefEnvironmentOverview } from "./BriefEnvironmentOverview";
+import { BriefEnvironmentPlan } from "./BriefEnvironmentPlan";
+import { BriefEnvironmentPrototype } from "./BriefEnvironmentPrototype";
+import { BriefEnvironmentSteps } from "./BriefEnvironmentSteps";
+import type { BriefMessageKey } from "./catalog";
+import type {
+  BriefDocumentView,
+  BriefStatus,
+  BriefWorkspaceMode,
+  BriefWorkspaceView,
+} from "./types";
+import type { WorkspaceTranslate } from "./workspace";
+
+export { buildPrototypeSrcDoc, PROTOTYPE_CSP, workspaceHasContent } from "./workspace";
+
+type WorkspaceTab =
+  | "overview"
+  | "steps"
+  | "diagrams"
+  | "data_models"
+  | "prototype"
+  | "plan"
+  | "agents";
+
+const STATUS_TONE: Record<BriefStatus, BadgeVariant> = {
+  draft: "neutral",
+  in_review: "info",
+  approved: "success",
+  changes_requested: "warning",
+};
+
+const MODE_LABEL_KEYS: Record<BriefWorkspaceMode, BriefMessageKey> = {
+  new_project: "brief.env.mode.new_project",
+  existing_project: "brief.env.mode.existing_project",
+  mock: "brief.env.mode.mock",
+};
+
+const MODE_TONE: Record<BriefWorkspaceMode, BadgeVariant> = {
+  new_project: "info",
+  existing_project: "brand",
+  mock: "warning",
+};
+
+const TABS: Array<{
+  id: WorkspaceTab;
+  labelKey: BriefMessageKey;
+  icon: React.ComponentType<{ className?: string; "aria-hidden"?: boolean | "true" }>;
+}> = [
+  { id: "overview", labelKey: "brief.env.nav.overview", icon: LayoutDashboard },
+  { id: "steps", labelKey: "brief.env.nav.steps", icon: ListTree },
+  { id: "diagrams", labelKey: "brief.env.nav.diagrams", icon: Workflow },
+  { id: "data_models", labelKey: "brief.env.nav.dataModels", icon: Database },
+  { id: "prototype", labelKey: "brief.env.nav.prototype", icon: Monitor },
+  { id: "plan", labelKey: "brief.env.nav.plan", icon: ClipboardList },
+  { id: "agents", labelKey: "brief.env.nav.agents", icon: Bot },
+];
+
+export interface BriefEnvironmentProps {
+  brief: BriefDocumentView;
+  workspace: BriefWorkspaceView;
+  title: string;
+  revision: number;
+  status: BriefStatus;
+  dirty: boolean;
+  saving: boolean;
+  locked: boolean;
+  notice: string | null;
+  conflict: boolean;
+  error: string | null;
+  t: WorkspaceTranslate;
+  onWorkspaceChange: (next: BriefWorkspaceView) => void;
+  onSave: () => void;
+  onReloadLatest: () => void;
+  onBack: () => void;
+  onSwitchToClassic: () => void;
+}
+
+export function BriefEnvironment({
+  brief,
+  workspace,
+  title,
+  revision,
+  status,
+  dirty,
+  saving,
+  locked,
+  notice,
+  conflict,
+  error,
+  t,
+  onWorkspaceChange,
+  onSave,
+  onReloadLatest,
+  onBack,
+  onSwitchToClassic,
+}: BriefEnvironmentProps) {
+  const [activeTab, setActiveTab] = React.useState<WorkspaceTab>("overview");
+
+  const mode = workspace.mode;
+  const modeLabel = mode ? t(MODE_LABEL_KEYS[mode] ?? "brief.env.mode.unknown") : t("brief.env.mode.unknown");
+  const modeTone = mode ? MODE_TONE[mode] ?? "outline" : "outline";
+
+  const renderSection = () => {
+    const sectionProps = {
+      workspace,
+      t,
+      disabled: locked,
+      onChange: onWorkspaceChange,
+    };
+    switch (activeTab) {
+      case "overview":
+        return <BriefEnvironmentOverview {...sectionProps} />;
+      case "steps":
+        return <BriefEnvironmentSteps {...sectionProps} />;
+      case "diagrams":
+        return <BriefEnvironmentDiagrams {...sectionProps} />;
+      case "data_models":
+        return <BriefEnvironmentDataModel {...sectionProps} />;
+      case "prototype":
+        return <BriefEnvironmentPrototype {...sectionProps} />;
+      case "plan":
+        return <BriefEnvironmentPlan {...sectionProps} />;
+      case "agents":
+        return <BriefEnvironmentAgents {...sectionProps} />;
+    }
+  };
+
+  return (
+    <div
+      data-brief-workspace-view="environment"
+      data-brief-id={brief.id}
+      data-brief-status={status}
+      data-brief-mode={mode ?? "unknown"}
+      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+    >
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-subtle bg-toolbar px-2.5 py-1.5">
+        <Button
+          variant="ghost"
+          size="xs"
+          onClick={onBack}
+          data-brief-back-briefs="true"
+        >
+          <ArrowLeft className="size-3" aria-hidden="true" />
+          {t("brief.workspace.backToList")}
+        </Button>
+        <Button
+          variant="ghost"
+          size="xs"
+          onClick={() => setActiveTab("overview")}
+          data-brief-back-overview="true"
+        >
+          {t("brief.env.backToOverview")}
+        </Button>
+        <h2
+          className="min-w-0 max-w-72 truncate text-xs font-semibold text-primary"
+          data-brief-title="true"
+        >
+          {title}
+        </h2>
+        <Badge
+          variant={modeTone}
+          data-brief-mode-badge={mode ?? "unknown"}
+          aria-label={t("brief.env.mode.aria")}
+        >
+          {modeLabel}
+        </Badge>
+        <Badge variant={STATUS_TONE[status]} data-brief-status-badge="true">
+          {t(`brief.status.${status}` as BriefMessageKey)}
+        </Badge>
+        <span className="font-mono text-[11px] text-muted" data-brief-revision={revision}>
+          {t("brief.workspace.revision", { revision })}
+        </span>
+        {dirty ? (
+          <Badge variant="warning" data-dirty="true">
+            {t("brief.editor.dirty")}
+          </Badge>
+        ) : null}
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          <Button
+            size="sm"
+            onClick={onSave}
+            disabled={saving || locked || !dirty}
+            data-brief-save="true"
+          >
+            {saving ? t("brief.editor.saving") : t("brief.editor.save")}
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={onSwitchToClassic}
+            data-brief-classic-toggle="true"
+          >
+            <Network className="size-3.5" aria-hidden="true" />
+            {t("brief.env.classicToggle")}
+          </Button>
+        </div>
+      </div>
+
+      {locked ? (
+        <p
+          role="note"
+          className="border-b border-warning-border bg-warning-bg px-2.5 py-1.5 text-[11px] text-warning"
+        >
+          {t("brief.editor.locked")}
+        </p>
+      ) : null}
+      {notice ? (
+        <p
+          role="status"
+          className="border-b border-success-border bg-success-bg px-2.5 py-1.5 text-[11px] text-success"
+        >
+          {notice}
+        </p>
+      ) : null}
+      {conflict ? (
+        <div
+          role="alert"
+          data-brief-conflict="true"
+          className="flex flex-wrap items-center gap-2 border-b border-danger-border bg-danger-bg px-2.5 py-1.5 text-[11px] text-danger"
+        >
+          <span>{t("brief.editor.conflict")}</span>
+          <Button variant="secondary" size="xs" onClick={onReloadLatest}>
+            {t("brief.editor.reloadLatest")}
+          </Button>
+        </div>
+      ) : null}
+      {error ? (
+        <p
+          role="alert"
+          className="border-b border-danger-border bg-danger-bg px-2.5 py-1.5 text-[11px] text-danger"
+        >
+          {error}
+        </p>
+      ) : null}
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <nav
+          aria-label={t("brief.env.nav.aria")}
+          className="w-44 shrink-0 overflow-auto border-r border-subtle bg-panel p-2"
+        >
+          <div role="tablist" aria-orientation="vertical" className="space-y-1">
+            {TABS.map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  id={`brief-env-tab-${tab.id}`}
+                  aria-selected={isActive}
+                  aria-controls="brief-env-panel"
+                  data-brief-nav={tab.id}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-sm border px-2 py-1.5 text-left text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
+                    isActive
+                      ? "border-brand bg-selected text-primary"
+                      : "border-transparent text-secondary hover:bg-hover hover:text-primary",
+                  )}
+                >
+                  <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 truncate">{t(tab.labelKey)}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+
+        <div
+          role="tabpanel"
+          id="brief-env-panel"
+          aria-labelledby={`brief-env-tab-${activeTab}`}
+          data-brief-panel={activeTab}
+          className="min-h-0 min-w-0 flex-1 overflow-auto bg-canvas p-3"
+        >
+          {renderSection()}
+        </div>
+      </div>
+    </div>
+  );
+}

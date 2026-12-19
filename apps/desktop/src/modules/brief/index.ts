@@ -1,5 +1,12 @@
 export { BriefModule } from "./BriefModule";
 export type { BriefModuleProps } from "./BriefModule";
+export { BriefEnvironment } from "./BriefEnvironment";
+export type { BriefEnvironmentProps } from "./BriefEnvironment";
+export {
+  PROTOTYPE_CSP,
+  buildPrototypeSrcDoc,
+  workspaceHasContent,
+} from "./workspace";
 export { BriefApiError, createBriefApi, createFetchBriefTransport, createProxyBriefTransport } from "./api";
 export { briefRouteDescriptor, parseBriefRouteParams } from "./route";
 export type { BriefRouteDescriptor } from "./route";
@@ -50,4 +57,27 @@ export type {
   TaskKind,
   TaskView,
   UpdateBriefRequest,
+  BriefWorkspaceActivity,
+  BriefWorkspaceApp,
+  BriefWorkspaceCardinality,
+  BriefWorkspaceColumn,
+  BriefWorkspaceDataModel,
+  BriefWorkspaceDiagram,
+  BriefWorkspaceDiagramEdge,
+  BriefWorkspaceDiagramKind,
+  BriefWorkspaceDiagramNode,
+  BriefWorkspaceEntity,
+  BriefWorkspaceMilestone,
+  BriefWorkspaceMode,
+  BriefWorkspaceOverview,
+  BriefWorkspacePlan,
+  BriefWorkspacePlanTask,
+  BriefWorkspacePrototype,
+  BriefWorkspacePrototypeScreen,
+  BriefWorkspaceRelation,
+  BriefWorkspaceSource,
+  BriefWorkspaceStep,
+  BriefWorkspaceStepStatus,
+  BriefWorkspaceView,
+  BriefWorkspaceWave,
 } from "./types";

@@ -33,6 +33,8 @@ pub const MAX_SHAPES_PER_SKETCH: usize = 200;
 pub const MAX_TITLE_CHARS: usize = 200;
 /// Maximum brief markdown/description characters.
 pub const MAX_DESCRIPTION_CHARS: usize = 32_000;
+/// Maximum serialized workspace JSON bytes.
+pub const MAX_WORKSPACE_BYTES: usize = 2_097_152;
 /// Maximum node title characters.
 pub const MAX_NODE_TITLE_CHARS: usize = 200;
 /// Maximum node text characters.
@@ -413,8 +415,12 @@ pub struct BriefSketch {
     pub shapes: Vec<SketchShape>,
 }
 
+fn default_workspace_value() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
+}
+
 /// Complete editable brief content.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BriefContent {
     /// Brief title.
     pub title: String,
@@ -427,6 +433,21 @@ pub struct BriefContent {
     /// Sketches.
     #[serde(default)]
     pub sketches: Vec<BriefSketch>,
+    /// Brief workspace JSON document (overview, steps, diagrams, data model, prototype, plan).
+    #[serde(default = "default_workspace_value")]
+    pub workspace: serde_json::Value,
+}
+
+impl Default for BriefContent {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            description: String::new(),
+            graph: BriefGraph::default(),
+            sketches: Vec::new(),
+            workspace: default_workspace_value(),
+        }
+    }
 }
 
 fn char_len(value: &str) -> usize {
@@ -1040,6 +1061,23 @@ pub fn validate_content(content: &BriefContent) -> Vec<BriefError> {
     validate_sketches(&mut errors, &content.sketches);
     let sketch_ids: BTreeSet<&str> = content.sketches.iter().map(|s| s.id.as_str()).collect();
     validate_graph(&mut errors, &content.graph, &sketch_ids);
+    if !content.workspace.is_object() {
+        push_issue(
+            &mut errors,
+            "/workspace",
+            "invalid_type",
+            "Workspace must be a JSON object.",
+        );
+    } else if serde_json::to_vec(&content.workspace)
+        .map_or(true, |bytes| bytes.len() > MAX_WORKSPACE_BYTES)
+    {
+        push_issue(
+            &mut errors,
+            "/workspace",
+            "too_long",
+            format!("Workspace must be at most {MAX_WORKSPACE_BYTES} bytes."),
+        );
+    }
     errors.sort_by(|left, right| {
         (left.path.as_str(), left.code, left.message.as_str()).cmp(&(
             right.path.as_str(),
@@ -1119,6 +1157,9 @@ pub fn acceptance_criteria_text(items: &[String]) -> String {
 
 /// Clamps and trims brief content in place (server-side sanitization plus UI parity).
 pub fn normalize_content(content: &mut BriefContent) {
+    if content.workspace.is_null() {
+        content.workspace = default_workspace_value();
+    }
     content.title = truncate_chars(content.title.trim(), MAX_TITLE_CHARS);
     content.description = content
         .description
@@ -1742,6 +1783,7 @@ mod tests {
                     label: "Button".to_owned(),
                 }],
             }],
+            workspace: default_workspace_value(),
         }
     }
 

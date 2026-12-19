@@ -31,6 +31,8 @@ import {
 
 import { translateBrief, type BriefMessageKey } from "./catalog";
 import { BriefApiError } from "./api";
+import { BriefEnvironment } from "./BriefEnvironment";
+import { cloneWorkspace, workspaceHasContent } from "./workspace";
 import type {
   BriefApi,
   BriefAuthStatus,
@@ -48,6 +50,7 @@ import type {
   BriefSketchView,
   BriefStatus,
   BriefContentView,
+  BriefWorkspaceView,
   ConversionCommitResponse,
   ConversionDraftView,
   SketchShapeKind,
@@ -144,6 +147,9 @@ function contentFromBrief(brief: BriefDocumentView): BriefContentView {
     description: brief.description,
     graph: { nodes: brief.graph.nodes, edges: brief.graph.edges },
     sketches: brief.sketches,
+    ...(brief.workspace !== undefined
+      ? { workspace: cloneWorkspace(brief.workspace) }
+      : {}),
   };
 }
 
@@ -163,6 +169,9 @@ function cloneContent(content: BriefContentView): BriefContentView {
       ...sketch,
       shapes: sketch.shapes.map((shape) => ({ ...shape })),
     })),
+    ...(content.workspace !== undefined
+      ? { workspace: cloneWorkspace(content.workspace) }
+      : {}),
   };
 }
 
@@ -720,6 +729,9 @@ function BriefEditor({
   const [content, setContent] = React.useState<BriefContentView>(() =>
     cloneContent(contentFromBrief(initialBrief)),
   );
+  const [view, setView] = React.useState<"environment" | "classic">(() =>
+    workspaceHasContent(initialBrief.workspace) ? "environment" : "classic",
+  );
   const [revision, setRevision] = React.useState(initialBrief.revision);
   const [status, setStatus] = React.useState<BriefStatus>(initialBrief.status);
   const [archived, setArchived] = React.useState(Boolean(initialBrief.archived_at));
@@ -834,7 +846,13 @@ function BriefEditor({
 
   const applyServerBrief = React.useCallback(
     (brief: BriefDocumentView) => {
-      setContent(cloneContent(contentFromBrief(brief)));
+      setContent((current) => {
+        const next = cloneContent(contentFromBrief(brief));
+        if (next.workspace === undefined && current.workspace !== undefined) {
+          next.workspace = cloneWorkspace(current.workspace);
+        }
+        return next;
+      });
       setRevision(brief.revision);
       setStatus(brief.status);
       setArchived(Boolean(brief.archived_at));
@@ -862,6 +880,7 @@ function BriefEditor({
           description: content.description,
           graph: content.graph,
           sketches: content.sketches,
+          ...(content.workspace !== undefined ? { workspace: content.workspace } : {}),
         },
         revision,
       );
@@ -877,6 +896,42 @@ function BriefEditor({
       setSaving(false);
     }
   }, [api, project.id, initialBrief.id, content, revision, saving, locked, applyServerBrief, t]);
+
+  const applyWorkspaceChange = React.useCallback((next: BriefWorkspaceView) => {
+    setContent((current) => {
+      const cloned = cloneContent(current);
+      cloned.workspace = next;
+      return cloned;
+    });
+    setDirty(true);
+    setNotice(null);
+    setError(null);
+  }, []);
+
+  const saveWorkspace = React.useCallback(async () => {
+    if (saving || locked) return;
+    setSaving(true);
+    setConflict(false);
+    setError(null);
+    try {
+      const updated = await api.updateBrief(
+        project.id,
+        initialBrief.id,
+        { workspace: content.workspace ?? {} },
+        revision,
+      );
+      applyServerBrief(updated);
+      setNotice(t("brief.editor.saved"));
+    } catch (failure) {
+      if (failure instanceof BriefApiError && failure.isRevisionConflict) {
+        setConflict(true);
+      } else {
+        setError(errorMessage(failure, t));
+      }
+    } finally {
+      setSaving(false);
+    }
+  }, [api, project.id, initialBrief.id, content.workspace, revision, saving, locked, applyServerBrief, t]);
 
   const reloadLatest = async () => {
     setError(null);
@@ -1353,6 +1408,30 @@ function BriefEditor({
     }
   };
 
+  if (view === "environment" && workspaceHasContent(content.workspace)) {
+    return (
+      <BriefEnvironment
+        brief={initialBrief}
+        workspace={content.workspace!}
+        title={content.title}
+        revision={revision}
+        status={status}
+        dirty={dirty}
+        saving={saving}
+        locked={locked}
+        notice={notice}
+        conflict={conflict}
+        error={error}
+        t={t}
+        onWorkspaceChange={applyWorkspaceChange}
+        onSave={() => void saveWorkspace()}
+        onReloadLatest={() => void reloadLatest()}
+        onBack={onBack}
+        onSwitchToClassic={() => setView("classic")}
+      />
+    );
+  }
+
   const nodeById = new Map(content.graph.nodes.map((node) => [node.id, node]));
   const dependencyCandidates = selectedNode
     ? content.graph.nodes.filter((candidate) => candidate.id !== selectedNode.id)
@@ -1379,6 +1458,16 @@ function BriefEditor({
           <ArrowLeft className="size-3" aria-hidden="true" />
           {t("brief.workspace.backToList")}
         </Button>
+        {workspaceHasContent(content.workspace) ? (
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={() => setView("environment")}
+            data-brief-show-workspace="true"
+          >
+            {t("brief.env.classicBack")}
+          </Button>
+        ) : null}
         <input
           aria-label={t("brief.editor.title")}
           value={content.title}

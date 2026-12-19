@@ -1,0 +1,443 @@
+import * as React from "react";
+import { ExternalLink, Plus, Sparkles } from "lucide-react";
+import {
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Input,
+  Panel,
+  PanelBody,
+  PanelHeader,
+  Textarea,
+} from "@atrium/ui";
+
+import {
+  linesFromText,
+  mutateWorkspace,
+  safeHttpUrl,
+  textFromLines,
+  type WorkspaceSectionProps,
+} from "./workspace";
+
+export function BriefEnvironmentOverview({
+  workspace,
+  t,
+  disabled,
+  onChange,
+}: WorkspaceSectionProps) {
+  const [wizard, setWizard] = React.useState<"new" | "adopt" | null>(null);
+  const [prompt, setPrompt] = React.useState("");
+  const [repoUrl, setRepoUrl] = React.useState("");
+
+  const overview = workspace.overview ?? {};
+  const apps = overview.apps ?? [];
+  const techStack = overview.tech_stack ?? [];
+  const constraints = overview.constraints ?? [];
+  const sources = overview.sources ?? [];
+  const steps = workspace.steps ?? [];
+  const diagrams = workspace.diagrams ?? [];
+  const dataModels = workspace.data_models ?? [];
+  const entityCount = dataModels.reduce(
+    (total, model) => total + (model.entities?.length ?? 0),
+    0,
+  );
+  const planTasks = workspace.plan?.tasks ?? [];
+
+  const updateOverview = (mutator: (draft: NonNullable<typeof workspace.overview>) => void) => {
+    onChange(
+      mutateWorkspace(workspace, (draft) => {
+        draft.overview = draft.overview ?? {};
+        mutator(draft.overview);
+      }),
+    );
+  };
+
+  const hasOverviewContent =
+    (overview.summary ?? "").trim().length > 0 ||
+    apps.length > 0 ||
+    techStack.length > 0 ||
+    constraints.length > 0 ||
+    sources.length > 0;
+
+  const counts: Array<{ key: string; label: string; value: number }> = [
+    {
+      key: "steps",
+      label: t("brief.env.overview.count.steps", { count: steps.length }),
+      value: steps.length,
+    },
+    {
+      key: "diagrams",
+      label: t("brief.env.overview.count.diagrams", { count: diagrams.length }),
+      value: diagrams.length,
+    },
+    {
+      key: "data_models",
+      label: t("brief.env.overview.count.dataModels", { count: dataModels.length }),
+      value: dataModels.length,
+    },
+    {
+      key: "entities",
+      label: t("brief.env.overview.count.entities", { count: entityCount }),
+      value: entityCount,
+    },
+    {
+      key: "tasks",
+      label: t("brief.env.overview.count.tasks", { count: planTasks.length }),
+      value: planTasks.length,
+    },
+    {
+      key: "sources",
+      label: t("brief.env.overview.count.sources", { count: sources.length }),
+      value: sources.length,
+    },
+  ];
+
+  return (
+    <div className="space-y-3" data-brief-overview="true">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-semibold text-primary">
+            {t("brief.env.overview.title")}
+          </h2>
+          <p className="text-[11px] text-muted">{t("brief.env.overview.counts")}</p>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setWizard("new")}
+            data-brief-wizard-open="new"
+          >
+            <Sparkles className="size-3.5" aria-hidden="true" />
+            {t("brief.env.overview.newProject")}
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setWizard("adopt")}
+            data-brief-wizard-open="adopt"
+          >
+            <Plus className="size-3.5" aria-hidden="true" />
+            {t("brief.env.overview.adoptProject")}
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-1.5" data-brief-overview-counts="true">
+        {counts.map((count) => (
+          <Badge
+            key={count.key}
+            variant="outline"
+            data-brief-count={count.key}
+            data-count-value={count.value}
+          >
+            {count.label}
+          </Badge>
+        ))}
+      </div>
+
+      {!hasOverviewContent ? (
+        <p
+          role="note"
+          className="rounded-sm border border-info-border bg-info-bg px-2.5 py-2 text-xs text-info"
+          data-brief-overview-empty="true"
+        >
+          {t("brief.env.overview.empty")}
+        </p>
+      ) : null}
+
+      <div className="grid gap-3 xl:grid-cols-2">
+        <Panel bordered data-brief-overview-card="summary">
+          <PanelHeader title={t("brief.env.overview.summary")} />
+          <PanelBody className="space-y-2 p-3">
+            <Textarea
+              aria-label={t("brief.env.overview.summary")}
+              rows={5}
+              value={overview.summary ?? ""}
+              placeholder={t("brief.env.overview.summaryPlaceholder")}
+              disabled={disabled}
+              onChange={(event) => {
+                const value = event.target.value;
+                updateOverview((draft) => {
+                  draft.summary = value;
+                });
+              }}
+            />
+            {overview.summary && overview.summary.trim().length > 0 ? (
+              <p className="whitespace-pre-wrap text-xs leading-relaxed text-secondary">
+                {overview.summary}
+              </p>
+            ) : null}
+          </PanelBody>
+        </Panel>
+
+        <Panel bordered data-brief-overview-card="tech">
+          <PanelHeader
+            title={t("brief.env.overview.techStack")}
+            description={t("brief.env.overview.techStackHint")}
+          />
+          <PanelBody className="space-y-2 p-3">
+            <Textarea
+              aria-label={t("brief.env.overview.techStack")}
+              rows={3}
+              value={textFromLines(techStack)}
+              disabled={disabled}
+              onChange={(event) => {
+                const next = linesFromText(event.target.value);
+                updateOverview((draft) => {
+                  draft.tech_stack = next;
+                });
+              }}
+            />
+            {techStack.length === 0 ? (
+              <p className="text-[11px] text-muted">{t("brief.env.overview.emptyList")}</p>
+            ) : (
+              <ul role="list" className="flex flex-wrap gap-1.5" data-brief-tech-stack="true">
+                {techStack.map((item, index) => (
+                  <li key={`${item}-${index}`}>
+                    <Badge variant="neutral">{item}</Badge>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </PanelBody>
+        </Panel>
+
+        <Panel bordered data-brief-overview-card="constraints">
+          <PanelHeader
+            title={t("brief.env.overview.constraints")}
+            description={t("brief.env.overview.constraintsHint")}
+          />
+          <PanelBody className="space-y-2 p-3">
+            <Textarea
+              aria-label={t("brief.env.overview.constraints")}
+              rows={3}
+              value={textFromLines(constraints)}
+              disabled={disabled}
+              onChange={(event) => {
+                const next = linesFromText(event.target.value);
+                updateOverview((draft) => {
+                  draft.constraints = next;
+                });
+              }}
+            />
+            {constraints.length === 0 ? (
+              <p className="text-[11px] text-muted">{t("brief.env.overview.emptyList")}</p>
+            ) : (
+              <ul
+                role="list"
+                className="space-y-1 text-xs text-secondary"
+                data-brief-constraints-list="true"
+              >
+                {constraints.map((item, index) => (
+                  <li key={`${item}-${index}`} className="flex gap-1.5">
+                    <span aria-hidden="true" className="text-muted">
+                      •
+                    </span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </PanelBody>
+        </Panel>
+
+        <Panel bordered data-brief-overview-card="sources">
+          <PanelHeader title={t("brief.env.overview.sources")} />
+          <PanelBody className="space-y-2 p-3">
+            {sources.length === 0 ? (
+              <p className="text-[11px] text-muted">{t("brief.env.overview.sourcesEmpty")}</p>
+            ) : (
+              <ul role="list" className="space-y-1.5" data-brief-sources="true">
+                {sources.map((source, index) => {
+                  const href = safeHttpUrl(source.url);
+                  return (
+                    <li
+                      key={`${source.kind}-${source.label}-${index}`}
+                      data-brief-source={source.kind}
+                      className="rounded-sm border border-subtle bg-panel-raised px-2 py-1.5"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant="outline">{source.kind}</Badge>
+                        {href ? (
+                          <a
+                            href={href}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            className="inline-flex items-center gap-1 text-xs font-medium text-link underline-offset-2 hover:underline"
+                          >
+                            {source.label}
+                            <ExternalLink className="size-3" aria-hidden="true" />
+                          </a>
+                        ) : (
+                          <span className="text-xs font-medium text-primary">
+                            {source.label}
+                          </span>
+                        )}
+                      </div>
+                      {source.url && !href ? (
+                        <p className="mt-0.5 break-all font-mono text-[10px] text-muted">
+                          {source.url}
+                        </p>
+                      ) : null}
+                      {source.note ? (
+                        <p className="mt-0.5 text-[11px] leading-snug text-secondary">
+                          {source.note}
+                        </p>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </PanelBody>
+        </Panel>
+      </div>
+
+      <Panel bordered data-brief-overview-apps="true">
+        <PanelHeader
+          title={t("brief.env.overview.apps")}
+          actions={<Badge variant="outline">{apps.length}</Badge>}
+        />
+        <PanelBody className="p-3">
+          {apps.length === 0 ? (
+            <p className="text-[11px] text-muted">{t("brief.env.overview.appsEmpty")}</p>
+          ) : (
+            <ul role="list" className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+              {apps.map((app) => (
+                <li
+                  key={app.key}
+                  data-brief-app={app.key}
+                  className="rounded-md border border-subtle bg-panel-raised p-2.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <h3 className="text-xs font-semibold text-primary">{app.name}</h3>
+                    <Badge variant="outline" className="font-mono">
+                      {app.key}
+                    </Badge>
+                  </div>
+                  {app.purpose ? (
+                    <p className="mt-1 text-[11px] leading-snug text-secondary">
+                      <span className="text-muted">{t("brief.env.overview.appPurpose")}: </span>
+                      {app.purpose}
+                    </p>
+                  ) : null}
+                  {app.tech ? (
+                    <p className="mt-0.5 text-[11px] leading-snug text-secondary">
+                      <span className="text-muted">{t("brief.env.overview.appTech")}: </span>
+                      {app.tech}
+                    </p>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          )}
+        </PanelBody>
+      </Panel>
+
+      <Dialog
+        open={wizard === "new"}
+        onOpenChange={(open) => {
+          if (!open) setWizard(null);
+        }}
+      >
+        <DialogContent
+          data-brief-wizard-dialog="new"
+          closeLabel={t("brief.env.wizard.close")}
+          showCloseButton={false}
+        >
+          <DialogHeader>
+            <DialogTitle>{t("brief.env.wizard.newTitle")}</DialogTitle>
+            <DialogDescription>{t("brief.env.wizard.newDescription")}</DialogDescription>
+          </DialogHeader>
+          <label className="block space-y-1 text-[11px] text-secondary">
+            <span>{t("brief.env.wizard.prompt")}</span>
+            <Textarea
+              aria-label={t("brief.env.wizard.prompt")}
+              rows={4}
+              value={prompt}
+              placeholder={t("brief.env.wizard.promptPlaceholder")}
+              onChange={(event) => setPrompt(event.target.value)}
+            />
+          </label>
+          <p
+            role="note"
+            data-brief-wizard-note="new"
+            className="rounded-sm border border-info-border bg-info-bg px-2 py-1.5 text-[11px] leading-snug text-info"
+          >
+            {t("brief.env.wizard.nextSliceNote")}
+          </p>
+          <DialogFooter>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setWizard(null)}
+            >
+              {t("brief.env.wizard.close")}
+            </Button>
+            <Button
+              size="sm"
+              disabled
+              data-brief-wizard-next="new"
+              title={t("brief.env.wizard.nextSliceNote")}
+            >
+              {t("brief.env.wizard.generateNext")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={wizard === "adopt"}
+        onOpenChange={(open) => {
+          if (!open) setWizard(null);
+        }}
+      >
+        <DialogContent
+          data-brief-wizard-dialog="adopt"
+          closeLabel={t("brief.env.wizard.close")}
+          showCloseButton={false}
+        >
+          <DialogHeader>
+            <DialogTitle>{t("brief.env.wizard.adoptTitle")}</DialogTitle>
+            <DialogDescription>{t("brief.env.wizard.adoptDescription")}</DialogDescription>
+          </DialogHeader>
+          <label className="block space-y-1 text-[11px] text-secondary">
+            <span>{t("brief.env.wizard.repoUrl")}</span>
+            <Input
+              aria-label={t("brief.env.wizard.repoUrl")}
+              value={repoUrl}
+              placeholder={t("brief.env.wizard.repoPlaceholder")}
+              onChange={(event) => setRepoUrl(event.target.value)}
+            />
+          </label>
+          <p
+            role="note"
+            data-brief-wizard-note="adopt"
+            className="rounded-sm border border-info-border bg-info-bg px-2 py-1.5 text-[11px] leading-snug text-info"
+          >
+            {t("brief.env.wizard.nextSliceNote")}
+          </p>
+          <DialogFooter>
+            <Button variant="secondary" size="sm" onClick={() => setWizard(null)}>
+              {t("brief.env.wizard.close")}
+            </Button>
+            <Button
+              size="sm"
+              disabled
+              data-brief-wizard-next="adopt"
+              title={t("brief.env.wizard.nextSliceNote")}
+            >
+              {t("brief.env.wizard.analyzeNext")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

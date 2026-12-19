@@ -41,7 +41,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::access::{
-    authorize_project, lock_and_authorize_project, record_audit_in_tx, require_actor,
+    Actor, authorize_project, lock_and_authorize_project, record_audit_in_tx, require_actor,
 };
 use crate::api::http::{
     CursorPosition, body_validation_failed, check_expected_revision, database_error,
@@ -60,8 +60,8 @@ use crate::queue::{
 };
 
 const BRIEF_COLUMNS: &str = concat!(
-    "id, project_id, title, description, schema_version, status, graph, sketches, revision, ",
-    "approved_revision, approved_by, approved_at, archived_at, created_by, updated_by, ",
+    "id, project_id, title, description, schema_version, status, graph, sketches, workspace, ",
+    "revision, approved_revision, approved_by, approved_at, archived_at, created_by, updated_by, ",
     "created_at, updated_at"
 );
 
@@ -139,6 +139,7 @@ impl BriefRecord {
             status: self.status,
             graph: self.content.graph.clone(),
             sketches: self.content.sketches.clone(),
+            workspace: self.content.workspace.clone(),
             created_by: self.created_by.map(AccountId::from_uuid),
             updated_by: self.updated_by.map(AccountId::from_uuid),
             created_at: timestamp_from_datetime(self.created_at)?,
@@ -194,6 +195,9 @@ fn map_brief_row(row: &sqlx::postgres::PgRow) -> ApiResult<BriefRecord> {
     let sketches: Json<Vec<BriefSketchView>> = row
         .try_get("sketches")
         .map_err(|_| ApiError::internal_error())?;
+    let workspace: Json<serde_json::Value> = row
+        .try_get("workspace")
+        .map_err(|_| ApiError::internal_error())?;
     let revision: i64 = row
         .try_get("revision")
         .map_err(|_| ApiError::internal_error())?;
@@ -210,6 +214,7 @@ fn map_brief_row(row: &sqlx::postgres::PgRow) -> ApiResult<BriefRecord> {
             description,
             graph: graph.0,
             sketches: sketches.0,
+            workspace: workspace.0,
         },
         schema_version,
         status,
@@ -289,6 +294,182 @@ async fn load_brief(state: &AppState, project_id: Uuid, brief_id: Uuid) -> ApiRe
         .ok_or_else(ApiError::not_found)
 }
 
+/// Lists non-archived briefs for an MCP actor (bounded, newest first).
+pub(crate) async fn mcp_list_brief_views(
+    state: &AppState,
+    actor: &Actor<'_>,
+    project_id: Uuid,
+) -> ApiResult<BriefPage> {
+    authorize_project(state, actor, project_id, Capability::TaskRead, READ_SCOPES).await?;
+    let sql = format!(
+        "SELECT {BRIEF_COLUMNS} FROM brief_documents WHERE project_id = $1 AND archived_at IS NULL \
+         ORDER BY updated_at DESC, id DESC LIMIT 201"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .fetch_all(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?;
+    let mut items = Vec::with_capacity(rows.len().min(200));
+    for row in rows.iter().take(200) {
+        items.push(map_brief_row(row)?.to_view()?);
+    }
+    Ok(BriefPage::new(items, None))
+}
+
+/// Loads one authorized brief view for an MCP actor.
+pub(crate) async fn mcp_get_brief_view(
+    state: &AppState,
+    actor: &Actor<'_>,
+    project_id: Uuid,
+    brief_id: Uuid,
+) -> ApiResult<BriefDocumentView> {
+    authorize_project(state, actor, project_id, Capability::TaskRead, READ_SCOPES).await?;
+    load_brief(state, project_id, brief_id).await?.to_view()
+}
+
+/// Updates only the workspace draft via MCP (revision-guarded, never approves/publishes).
+pub(crate) async fn mcp_update_brief_workspace_draft(
+    state: &AppState,
+    actor: &Actor<'_>,
+    context: &RequestContext,
+    project_id: Uuid,
+    brief_id: Uuid,
+    expected_revision: u64,
+    workspace: serde_json::Value,
+) -> ApiResult<BriefDocumentView> {
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    lock_and_authorize_project(
+        tx.as_mut(),
+        actor,
+        project_id,
+        Capability::TaskWrite,
+        WRITE_SCOPES,
+    )
+    .await?;
+    let current = lock_brief_in_tx(&mut tx, project_id, brief_id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    if current.archived_at.is_some() {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "Brief is archived and read-only.",
+        ));
+    }
+    check_expected_revision(Some(expected_revision), None, current.revision)?;
+    if current.status == BriefStatus::InReview {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "Brief is in review and read-only.",
+        ));
+    }
+    let mut content = current.content.clone();
+    content.workspace = workspace;
+    let content = validate_content_dto(&content)?;
+    let new_revision = current
+        .revision
+        .checked_add(1)
+        .ok_or_else(ApiError::internal_error)?;
+    let opened_new_revision = current.status == BriefStatus::Approved;
+    let new_status = BriefStatus::Draft;
+    let now = state.auth().now();
+    let revision_i64 = i64::try_from(new_revision).map_err(|_| ApiError::internal_error())?;
+    sqlx::query(
+        "UPDATE brief_documents SET title = $1, description = $2, graph = $3, sketches = $4, \
+         workspace = $5, status = $6, revision = $7, approved_revision = NULL, approved_by = NULL, \
+         approved_at = NULL, updated_by = $8, updated_at = $9 WHERE id = $10",
+    )
+    .bind(&content.title)
+    .bind(&content.description)
+    .bind(Json(&content.graph))
+    .bind(Json(&content.sketches))
+    .bind(Json(&content.workspace))
+    .bind(new_status.as_str())
+    .bind(revision_i64)
+    .bind(actor.account_id)
+    .bind(now)
+    .bind(brief_id)
+    .execute(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    insert_revision_in_tx(
+        &mut tx,
+        brief_id,
+        project_id,
+        new_revision,
+        current.schema_version,
+        new_status,
+        &content,
+        Some(actor.account_id),
+        now,
+    )
+    .await?;
+    copy_brief_links_in_tx(
+        &mut tx,
+        brief_id,
+        project_id,
+        current.revision,
+        new_revision,
+        Some(actor.account_id),
+        now,
+    )
+    .await?;
+    if opened_new_revision {
+        insert_review_in_tx(
+            &mut tx,
+            brief_id,
+            project_id,
+            new_revision,
+            "new_revision",
+            None,
+            Some(actor.account_id),
+            actor
+                .principal
+                .token_id
+                .map(atrium_contracts::PatId::as_uuid),
+            now,
+        )
+        .await?;
+    }
+    append_brief_event_in_tx(
+        &mut tx,
+        brief_events::BRIEF_UPDATED,
+        project_id,
+        brief_id,
+        new_revision,
+        actor.queue_actor(),
+        json!({
+            "revision": new_revision,
+            "status": new_status.as_str(),
+            "opened_new_revision": opened_new_revision,
+            "tool": "atrium_brief_update_draft",
+        }),
+        now,
+    )
+    .await?;
+    audit_brief_in_tx(
+        &mut tx,
+        context,
+        project_id,
+        actor,
+        "brief.updated",
+        "brief",
+        brief_id,
+        json!({
+            "revision": new_revision,
+            "opened_new_revision": opened_new_revision,
+            "tool": "atrium_brief_update_draft",
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
+    load_brief(state, project_id, brief_id).await?.to_view()
+}
+
 /// Inserts an immutable revision snapshot row inside a transaction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_revision_in_tx(
@@ -306,8 +487,8 @@ pub(crate) async fn insert_revision_in_tx(
     let schema_i32 = i32::try_from(schema_version).map_err(|_| ApiError::internal_error())?;
     sqlx::query(
         "INSERT INTO brief_revisions (id, brief_id, project_id, revision, schema_version, status, \
-         title, description, graph, sketches, created_by, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+         title, description, graph, sketches, workspace, created_by, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(Uuid::now_v7())
     .bind(brief_id)
@@ -319,6 +500,7 @@ pub(crate) async fn insert_revision_in_tx(
     .bind(&content.description)
     .bind(Json(&content.graph))
     .bind(Json(&content.sketches))
+    .bind(Json(&content.workspace))
     .bind(created_by)
     .bind(created_at)
     .execute(tx.as_mut())
@@ -596,8 +778,8 @@ async fn create_brief(
         i32::try_from(core_brief::BRIEF_SCHEMA_VERSION).map_err(|_| ApiError::internal_error())?;
     sqlx::query(
         "INSERT INTO brief_documents (id, project_id, title, description, schema_version, \
-         status, graph, sketches, revision, created_by, updated_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, 1, $8, $8, $9, $9)",
+         status, graph, sketches, workspace, revision, created_by, updated_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, $8, 1, $9, $9, $10, $10)",
     )
     .bind(brief_id)
     .bind(project_id)
@@ -606,6 +788,7 @@ async fn create_brief(
     .bind(schema_version)
     .bind(Json(&content.graph))
     .bind(Json(&content.sketches))
+    .bind(Json(&content.workspace))
     .bind(actor.account_id)
     .bind(now)
     .execute(tx.as_mut())
@@ -735,6 +918,9 @@ async fn update_brief(
     if let Some(sketches) = body.sketches {
         content.sketches = sketches;
     }
+    if let Some(workspace) = body.workspace {
+        content.workspace = workspace;
+    }
     let content = validate_content_dto(&content)?;
     let new_revision = current
         .revision
@@ -746,13 +932,14 @@ async fn update_brief(
     let revision_i64 = i64::try_from(new_revision).map_err(|_| ApiError::internal_error())?;
     sqlx::query(
         "UPDATE brief_documents SET title = $1, description = $2, graph = $3, sketches = $4, \
-         status = $5, revision = $6, approved_revision = NULL, approved_by = NULL, \
-         approved_at = NULL, updated_by = $7, updated_at = $8 WHERE id = $9",
+         workspace = $5, status = $6, revision = $7, approved_revision = NULL, approved_by = NULL, \
+         approved_at = NULL, updated_by = $8, updated_at = $9 WHERE id = $10",
     )
     .bind(&content.title)
     .bind(&content.description)
     .bind(Json(&content.graph))
     .bind(Json(&content.sketches))
+    .bind(Json(&content.workspace))
     .bind(new_status.as_str())
     .bind(revision_i64)
     .bind(actor.account_id)
@@ -967,6 +1154,9 @@ fn map_revision_row(row: &sqlx::postgres::PgRow) -> ApiResult<BriefRevisionView>
     let sketches: Json<Vec<BriefSketchView>> = row
         .try_get("sketches")
         .map_err(|_| ApiError::internal_error())?;
+    let workspace: Json<serde_json::Value> = row
+        .try_get("workspace")
+        .map_err(|_| ApiError::internal_error())?;
     let created_at: OffsetDateTime = row
         .try_get("created_at")
         .map_err(|_| ApiError::internal_error())?;
@@ -981,6 +1171,7 @@ fn map_revision_row(row: &sqlx::postgres::PgRow) -> ApiResult<BriefRevisionView>
             description,
             graph: graph.0,
             sketches: sketches.0,
+            workspace: workspace.0,
         },
         created_by: row
             .try_get::<Option<Uuid>, _>("created_by")
@@ -1025,7 +1216,7 @@ async fn list_revisions(
     };
     let mut builder = sqlx::QueryBuilder::<Postgres>::new(
         "SELECT brief_id, project_id, revision, schema_version, status, title, description, \
-         graph, sketches, created_by, created_at FROM brief_revisions WHERE brief_id = ",
+         graph, sketches, workspace, created_by, created_at FROM brief_revisions WHERE brief_id = ",
     );
     builder.push_bind(record.id);
     if let Some(cursor) = cursor {
@@ -1107,7 +1298,7 @@ async fn restore_revision(
     let revision_i64 = i64::try_from(restore_revision).map_err(|_| ApiError::not_found())?;
     let row = sqlx::query(
         "SELECT brief_id, project_id, revision, schema_version, status, title, description, \
-         graph, sketches, created_by, created_at FROM brief_revisions \
+         graph, sketches, workspace, created_by, created_at FROM brief_revisions \
          WHERE brief_id = $1 AND revision = $2",
     )
     .bind(brief_id)
@@ -1126,13 +1317,14 @@ async fn restore_revision(
     let new_revision_i64 = i64::try_from(new_revision).map_err(|_| ApiError::internal_error())?;
     sqlx::query(
         "UPDATE brief_documents SET title = $1, description = $2, graph = $3, sketches = $4, \
-         status = 'draft', revision = $5, approved_revision = NULL, approved_by = NULL, \
-         approved_at = NULL, updated_by = $6, updated_at = $7 WHERE id = $8",
+         workspace = $5, status = 'draft', revision = $6, approved_revision = NULL, \
+         approved_by = NULL, approved_at = NULL, updated_by = $7, updated_at = $8 WHERE id = $9",
     )
     .bind(&content.title)
     .bind(&content.description)
     .bind(Json(&content.graph))
     .bind(Json(&content.sketches))
+    .bind(Json(&content.workspace))
     .bind(new_revision_i64)
     .bind(actor.account_id)
     .bind(now)

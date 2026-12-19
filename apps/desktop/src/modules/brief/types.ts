@@ -81,11 +81,200 @@ export interface BriefGraphView {
   edges: BriefEdgeView[];
 }
 
+export type BriefWorkspaceMode = "new_project" | "existing_project" | "mock";
+
+export interface BriefWorkspaceApp {
+  key: string;
+  name: string;
+  purpose?: string;
+  tech?: string;
+}
+
+export interface BriefWorkspaceSource {
+  kind: string;
+  label: string;
+  url?: string;
+  note?: string;
+}
+
+export interface BriefWorkspaceOverview {
+  summary?: string;
+  apps?: BriefWorkspaceApp[];
+  tech_stack?: string[];
+  constraints?: string[];
+  sources?: BriefWorkspaceSource[];
+}
+
+export type BriefWorkspaceStepStatus =
+  | "todo"
+  | "in_progress"
+  | "done"
+  | "partial"
+  | "needs_decision";
+
+export interface BriefWorkspaceStep {
+  id: string;
+  app_key?: string;
+  parent_id?: string;
+  title: string;
+  summary?: string;
+  detail?: string;
+  status?: BriefWorkspaceStepStatus;
+  open_questions?: string[];
+  diagram_ids?: string[];
+  screen_ids?: string[];
+}
+
+export type BriefWorkspaceDiagramKind =
+  | "application_flow"
+  | "algorithm"
+  | "state_machine"
+  | "dependency";
+
+export interface BriefWorkspaceDiagramNode {
+  id: string;
+  kind?: string;
+  title: string;
+  text?: string;
+  x?: number;
+  y?: number;
+  group?: string;
+}
+
+export interface BriefWorkspaceDiagramEdge {
+  id: string;
+  from: string;
+  to: string;
+  kind?: string;
+  label?: string;
+}
+
+export interface BriefWorkspaceDiagram {
+  id: string;
+  title: string;
+  kind?: BriefWorkspaceDiagramKind;
+  description?: string;
+  nodes?: BriefWorkspaceDiagramNode[];
+  edges?: BriefWorkspaceDiagramEdge[];
+}
+
+export interface BriefWorkspaceColumn {
+  id: string;
+  name: string;
+  data_type?: string;
+  nullable?: boolean;
+  primary_key?: boolean;
+  unique?: boolean;
+  default?: string | null;
+  notes?: string;
+}
+
+export interface BriefWorkspaceEntity {
+  id: string;
+  name: string;
+  description?: string;
+  columns?: BriefWorkspaceColumn[];
+}
+
+export type BriefWorkspaceCardinality = "one_to_one" | "one_to_many" | "many_to_many";
+
+export interface BriefWorkspaceRelation {
+  id: string;
+  from_entity: string;
+  from_columns?: string[];
+  to_entity: string;
+  to_columns?: string[];
+  cardinality?: BriefWorkspaceCardinality;
+  label?: string;
+}
+
+export interface BriefWorkspaceDataModel {
+  id: string;
+  title: string;
+  description?: string;
+  entities?: BriefWorkspaceEntity[];
+  relations?: BriefWorkspaceRelation[];
+}
+
+export interface BriefWorkspacePrototypeScreen {
+  id: string;
+  title: string;
+  description?: string;
+}
+
+export interface BriefWorkspacePrototype {
+  id: string;
+  title: string;
+  html: string;
+  screens?: BriefWorkspacePrototypeScreen[];
+  notes?: string;
+  updated_at?: string | null;
+}
+
+export interface BriefWorkspaceMilestone {
+  id: string;
+  title: string;
+  description?: string;
+  status?: string;
+  wave_ids?: string[];
+}
+
+export interface BriefWorkspaceWave {
+  id: string;
+  milestone_id?: string;
+  title: string;
+  sequence?: number;
+  state?: string;
+}
+
+export interface BriefWorkspacePlanTask {
+  id: string;
+  wave_id: string;
+  title: string;
+  description?: string;
+  role_key?: string;
+  kind?: string;
+  priority?: number;
+  acceptance_criteria?: string[];
+  dependency_ids?: string[];
+  state?: string;
+  materialized_task_id?: string | null;
+}
+
+export interface BriefWorkspacePlan {
+  status?: string;
+  milestones?: BriefWorkspaceMilestone[];
+  waves?: BriefWorkspaceWave[];
+  tasks?: BriefWorkspacePlanTask[];
+}
+
+export interface BriefWorkspaceActivity {
+  id: string;
+  at?: string;
+  actor?: string;
+  action: string;
+  detail?: string;
+}
+
+/** Optional briefing/prototyping environment document stored on a Brief. */
+export interface BriefWorkspaceView {
+  schema_version?: number;
+  mode?: BriefWorkspaceMode;
+  overview?: BriefWorkspaceOverview;
+  steps?: BriefWorkspaceStep[];
+  diagrams?: BriefWorkspaceDiagram[];
+  data_models?: BriefWorkspaceDataModel[];
+  prototype?: BriefWorkspacePrototype | null;
+  plan?: BriefWorkspacePlan | null;
+  activity?: BriefWorkspaceActivity[];
+}
+
 export interface BriefContentView {
   title: string;
   description: string;
   graph: BriefGraphView;
   sketches: BriefSketchView[];
+  workspace?: BriefWorkspaceView;
 }
 
 export interface BriefDocumentView {
@@ -98,6 +287,7 @@ export interface BriefDocumentView {
   status: BriefStatus;
   graph: BriefGraphView;
   sketches: BriefSketchView[];
+  workspace?: BriefWorkspaceView;
   created_by?: string;
   updated_by?: string;
   created_at: string;
@@ -124,6 +314,7 @@ export interface CreateBriefRequest {
   description?: string;
   graph?: BriefGraphView;
   sketches?: BriefSketchView[];
+  workspace?: BriefWorkspaceView;
 }
 
 export interface UpdateBriefRequest {
@@ -131,6 +322,7 @@ export interface UpdateBriefRequest {
   description?: string;
   graph?: BriefGraphView;
   sketches?: BriefSketchView[];
+  workspace?: BriefWorkspaceView;
   expected_revision?: number;
 }
 

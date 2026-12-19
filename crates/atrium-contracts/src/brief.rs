@@ -32,6 +32,8 @@ pub const MAX_BRIEF_SKETCHES: usize = core_brief::MAX_SKETCHES;
 pub const MAX_BRIEF_TITLE_CHARS: usize = core_brief::MAX_TITLE_CHARS;
 /// Maximum brief description characters.
 pub const MAX_BRIEF_DESCRIPTION_CHARS: usize = core_brief::MAX_DESCRIPTION_CHARS;
+/// Maximum serialized workspace JSON bytes.
+pub const MAX_BRIEF_WORKSPACE_BYTES: usize = core_brief::MAX_WORKSPACE_BYTES;
 
 /// Additive brief realtime event names (open event type strings).
 pub mod brief_events {
@@ -594,8 +596,14 @@ impl From<BriefGraphView> for core_brief::BriefGraph {
     }
 }
 
+/// Empty workspace JSON object used by legacy briefs.
+#[must_use]
+pub fn empty_brief_workspace() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
+}
+
 /// Editable brief content shared by create/update requests and revision snapshots.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BriefContentView {
     /// Brief title.
@@ -609,6 +617,21 @@ pub struct BriefContentView {
     /// Sketches.
     #[serde(default)]
     pub sketches: Vec<BriefSketchView>,
+    /// Brief workspace JSON document (overview, steps, diagrams, data model, prototype, plan).
+    #[serde(default = "empty_brief_workspace")]
+    pub workspace: serde_json::Value,
+}
+
+impl Default for BriefContentView {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            description: String::new(),
+            graph: BriefGraphView::default(),
+            sketches: Vec::new(),
+            workspace: empty_brief_workspace(),
+        }
+    }
 }
 
 impl From<core_brief::BriefContent> for BriefContentView {
@@ -618,6 +641,7 @@ impl From<core_brief::BriefContent> for BriefContentView {
             description: value.description,
             graph: value.graph.into(),
             sketches: value.sketches.into_iter().map(Into::into).collect(),
+            workspace: value.workspace,
         }
     }
 }
@@ -629,6 +653,7 @@ impl From<BriefContentView> for core_brief::BriefContent {
             description: value.description,
             graph: value.graph.into(),
             sketches: value.sketches.into_iter().map(Into::into).collect(),
+            workspace: value.workspace,
         }
     }
 }
@@ -665,6 +690,9 @@ pub struct BriefDocumentView {
     /// Sketches.
     #[serde(default)]
     pub sketches: Vec<BriefSketchView>,
+    /// Brief workspace JSON document.
+    #[serde(default = "empty_brief_workspace")]
+    pub workspace: serde_json::Value,
     /// Creating account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<AccountId>,
@@ -710,6 +738,9 @@ pub struct CreateBriefRequest {
     /// Sketches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sketches: Vec<BriefSketchView>,
+    /// Optional workspace JSON document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<serde_json::Value>,
 }
 
 impl CreateBriefRequest {
@@ -721,6 +752,7 @@ impl CreateBriefRequest {
             description: self.description.unwrap_or_default(),
             graph: self.graph.unwrap_or_default(),
             sketches: self.sketches,
+            workspace: self.workspace.unwrap_or_else(empty_brief_workspace),
         }
     }
 }
@@ -747,6 +779,9 @@ pub struct UpdateBriefRequest {
     /// New sketches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketches: Option<Vec<BriefSketchView>>,
+    /// New workspace JSON document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<serde_json::Value>,
     /// Expected current revision (alternative to `If-Match`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<u64>,
@@ -758,7 +793,8 @@ impl Validate for UpdateBriefRequest {
         let has_mutation = self.title.is_some()
             || self.description.is_some()
             || self.graph.is_some()
-            || self.sketches.is_some();
+            || self.sketches.is_some()
+            || self.workspace.is_some();
         if !has_mutation {
             issues.push(ValidationIssue::body(
                 "",
@@ -804,6 +840,7 @@ impl Validate for UpdateBriefRequest {
                 description: String::new(),
                 graph: graph.clone(),
                 sketches: self.sketches.clone().unwrap_or_default(),
+                workspace: empty_brief_workspace(),
             };
             for issue in probe.validation_issues() {
                 if issue.path.starts_with("/graph") {
@@ -817,9 +854,24 @@ impl Validate for UpdateBriefRequest {
                 description: String::new(),
                 graph: self.graph.clone().unwrap_or_default(),
                 sketches: sketches.clone(),
+                workspace: empty_brief_workspace(),
             };
             for issue in probe.validation_issues() {
                 if issue.path.starts_with("/sketches") {
+                    issues.push(issue);
+                }
+            }
+        }
+        if let Some(workspace) = &self.workspace {
+            let probe = BriefContentView {
+                title: "probe".to_owned(),
+                description: String::new(),
+                graph: BriefGraphView::default(),
+                sketches: Vec::new(),
+                workspace: workspace.clone(),
+            };
+            for issue in probe.validation_issues() {
+                if issue.path.starts_with("/workspace") {
                     issues.push(issue);
                 }
             }
@@ -1148,6 +1200,7 @@ mod tests {
                 edges: vec![],
             },
             sketches: vec![],
+            workspace: empty_brief_workspace(),
         };
         assert!(content.validate().is_ok());
         let bad = BriefContentView {
@@ -1155,6 +1208,7 @@ mod tests {
             description: "<script>alert(1)</script>".to_owned(),
             graph: BriefGraphView::default(),
             sketches: vec![],
+            workspace: empty_brief_workspace(),
         };
         assert!(bad.validate().is_err());
         let parsed = serde_json::from_str::<CreateBriefRequest>(r#"{"title":"ok","unknown":true}"#);

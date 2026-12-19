@@ -704,3 +704,89 @@ async fn brief_conversion_preview_and_commit_create_backlog_tasks_idempotently()
     .await;
     denied.assert_error(StatusCode::FORBIDDEN, "forbidden");
 }
+
+#[tokio::test]
+async fn brief_workspace_roundtrips_revisions_and_restores() {
+    let Some(db) = migrated_test_db_or_skip("brief_workspace_roundtrip").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 64 * 1024 * 1024);
+    let owner = seed_account(&app.pool, "p10-owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "p10-workspace", owner).await;
+    let session = login(&app, "p10-owner@example.test").await;
+    let workspace = json!({
+        "schema_version": 1,
+        "mode": "mock",
+        "overview": {"summary": "Demo workspace", "apps": [{"key": "public", "name": "Public"}]},
+        "steps": [{"id": "s1", "title": "Home", "summary": "Search jobs", "status": "done"}],
+        "diagrams": [{
+            "id": "d1", "title": "Flow", "kind": "application_flow",
+            "nodes": [{"id": "n1", "title": "Home", "x": 0.2, "y": 0.2}],
+            "edges": []
+        }],
+        "data_models": [],
+        "prototype": null,
+        "plan": null,
+        "activity": []
+    });
+    let created = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/briefs"),
+        headers_with(&session, &[]),
+        Some(&json!({"title": "Workspace brief", "workspace": workspace})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text);
+    assert_eq!(created.body["workspace"]["mode"], "mock");
+    assert_eq!(created.body["workspace"]["steps"][0]["title"], "Home");
+    let brief_id = created.body["id"].as_str().unwrap().to_owned();
+
+    let updated_workspace = json!({"schema_version": 1, "mode": "existing_project", "steps": []});
+    let updated = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/projects/{project}/briefs/{brief_id}"),
+        headers_with(&session, &[("if-match", "W/\"1\"")]),
+        Some(&json!({"workspace": updated_workspace})),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.text);
+    assert_eq!(updated.body["revision"], 2);
+    assert_eq!(updated.body["workspace"]["mode"], "existing_project");
+
+    let revisions = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{project}/briefs/{brief_id}/revisions"),
+        session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(revisions.status, StatusCode::OK, "{}", revisions.text);
+    let items = revisions.body["items"].as_array().unwrap();
+    assert_eq!(items[0]["content"]["workspace"]["mode"], "existing_project");
+    assert_eq!(items[1]["content"]["workspace"]["mode"], "mock");
+
+    let restored = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/briefs/{brief_id}/revisions/1/restore"),
+        headers_with(&session, &[("if-match", "W/\"2\"")]),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.text);
+    assert_eq!(restored.body["revision"], 3);
+    assert_eq!(restored.body["workspace"]["mode"], "mock");
+
+    let invalid = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/briefs"),
+        headers_with(&session, &[]),
+        Some(&json!({"title": "Bad workspace", "workspace": []})),
+    )
+    .await;
+    invalid.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+}
