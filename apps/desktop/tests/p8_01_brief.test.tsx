@@ -250,6 +250,129 @@ describe("P8-01 Atrium Brief authoring workspace", () => {
     expect(api.state.links.get(BRIEF_ID)).toBeTruthy();
   });
 
+  it("edits sketch shape geometry with 0..1 clamping and persists it on save", async () => {
+    const api = createFakeBriefApi();
+    const { user } = await openWorkspace(api);
+    const canvas = screen.getByLabelText("Brief graph canvas");
+    await user.click(canvas.querySelector('[data-node-id="sk"]') as SVGGElement);
+    const sketchSvg = await screen.findByLabelText("Sketch canvas");
+    const rect = sketchSvg.querySelector('[data-shape-id="s1"] rect') as SVGRectElement;
+    expect(rect).not.toBeNull();
+    expect(Number(rect.getAttribute("x"))).toBeCloseTo(32);
+    expect(Number(rect.getAttribute("y"))).toBeCloseTo(20);
+    expect(Number(rect.getAttribute("width"))).toBeCloseTo(96);
+    expect(Number(rect.getAttribute("height"))).toBeCloseTo(40);
+
+    const xInput = screen.getByLabelText("X s1") as HTMLInputElement;
+    expect(xInput).toHaveAttribute("data-shape-field", "x");
+    expect(xInput).toHaveAttribute("data-shape-for", "s1");
+    fireEvent.change(xInput, { target: { value: "0.5" } });
+    await waitFor(() => expect(Number(rect.getAttribute("x"))).toBeCloseTo(160));
+    fireEvent.change(screen.getByLabelText("Width s1"), { target: { value: "0.25" } });
+    await waitFor(() => expect(Number(rect.getAttribute("width"))).toBeCloseTo(80));
+    // Out-of-range values are clamped into 0..1.
+    fireEvent.change(screen.getByLabelText("Y s1"), { target: { value: "2" } });
+    await waitFor(() => expect(Number(rect.getAttribute("y"))).toBeCloseTo(200));
+    fireEvent.change(screen.getByLabelText("Height s1"), { target: { value: "-0.5" } });
+    await waitFor(() => expect(Number(rect.getAttribute("height"))).toBeCloseTo(0));
+    fireEvent.change(screen.getByLabelText("Y s1"), { target: { value: "0.25" } });
+    await waitFor(() => expect(Number(rect.getAttribute("y"))).toBeCloseTo(50));
+
+    // Lines expose to_x/to_y geometry inputs in addition to x/y.
+    await user.click(screen.getByRole("button", { name: "+ Line" }));
+    const line = sketchSvg.querySelector('[data-shape-id="shape-1"] line') as SVGLineElement;
+    expect(line).not.toBeNull();
+    const toXInput = screen.getByLabelText("To X shape-1") as HTMLInputElement;
+    expect(toXInput).toHaveAttribute("data-shape-field", "to_x");
+    fireEvent.change(toXInput, { target: { value: "0.8" } });
+    await waitFor(() => expect(Number(line.getAttribute("x2"))).toBeCloseTo(256));
+    fireEvent.change(screen.getByLabelText("To Y shape-1"), { target: { value: "5" } });
+    await waitFor(() => expect(Number(line.getAttribute("y2"))).toBeCloseTo(200));
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.state.updateCalls).toBe(1));
+    const savedShapes = api.state.briefs.get(BRIEF_ID)!.sketches[0]!.shapes;
+    expect(savedShapes.find((shape) => shape.id === "s1")).toMatchObject({
+      x: 0.5,
+      y: 0.25,
+      width: 0.25,
+      height: 0,
+    });
+    expect(savedShapes.find((shape) => shape.id === "shape-1")).toMatchObject({
+      kind: "line",
+      to_x: 0.8,
+      to_y: 1,
+    });
+  });
+
+  it("edits dependencies with the structured list and add select, persisting string[]", async () => {
+    const base = makeBrief();
+    const api = createFakeBriefApi({
+      graph: {
+        ...base.graph,
+        nodes: base.graph.nodes.map((node) =>
+          node.id === "task" ? { ...node, dependencies: ["goal", "missing-node"] } : node,
+        ),
+      },
+    });
+    const { user, view } = await openWorkspace(api);
+    const canvas = screen.getByLabelText("Brief graph canvas");
+    await user.click(canvas.querySelector('[data-node-id="task"]') as SVGGElement);
+
+    const goalRow = document.querySelector('[data-dependency-id="goal"]') as HTMLElement;
+    expect(goalRow).toHaveTextContent("Goal: checkout");
+    expect(goalRow).toHaveTextContent("goal");
+    expect(within(goalRow).getByRole("button")).toHaveAccessibleName("Remove dependency: goal");
+    const missingRow = document.querySelector(
+      '[data-dependency-id="missing-node"]',
+    ) as HTMLElement;
+    expect(missingRow).toHaveAttribute("data-dependency-missing", "true");
+    expect(missingRow).toHaveTextContent("Not in graph");
+    expect(missingRow).toHaveTextContent("missing-node");
+
+    const addSelect = screen.getByLabelText("Add dependency") as HTMLSelectElement;
+    expect(addSelect).toHaveAttribute("data-add-dependency", "true");
+    expect(Array.from(addSelect.options).map((option) => option.value)).toEqual([
+      "",
+      "goal",
+      "sk",
+    ]);
+    await user.selectOptions(addSelect, "sk");
+    const sketchRow = document.querySelector('[data-dependency-id="sk"]') as HTMLElement;
+    expect(sketchRow).toHaveTextContent("Sketch node");
+    expect(sketchRow).toHaveTextContent("sk");
+
+    // Remove a stale dependency id that is not present in the graph.
+    await user.click(within(missingRow).getByRole("button"));
+    await waitFor(() =>
+      expect(document.querySelector('[data-dependency-id="missing-node"]')).toBeNull(),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.state.updateCalls).toBe(1));
+    expect(
+      api.state.briefs.get(BRIEF_ID)?.graph.nodes.find((node) => node.id === "task")
+        ?.dependencies,
+    ).toEqual(["goal", "sk"]);
+
+    // Saving clears selection; re-select the node and remove the remaining dependencies.
+    const refreshedCanvas = screen.getByLabelText("Brief graph canvas");
+    await user.click(refreshedCanvas.querySelector('[data-node-id="task"]') as SVGGElement);
+    await user.click(screen.getByRole("button", { name: "Remove dependency: goal" }));
+    await user.click(screen.getByRole("button", { name: "Remove dependency: sk" }));
+    await waitFor(() => expect(screen.getByText("No dependencies")).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.state.updateCalls).toBe(2));
+    expect(
+      api.state.briefs.get(BRIEF_ID)?.graph.nodes.find((node) => node.id === "task")
+        ?.dependencies,
+    ).toEqual([]);
+    expect(view.container.querySelector('[data-brief-module="brief"]')).toHaveClass(
+      "bg-window",
+      "text-primary",
+    );
+  });
+
   it("renders Czech labels, theme tokens and supports keyboard shortcuts/dialog dismissal", async () => {
     const api = createFakeBriefApi({ title: "Czech brief" });
     const { user, view } = await openWorkspace(api, { locale: "cs", title: "Czech brief" });
@@ -268,6 +391,11 @@ describe("P8-01 Atrium Brief authoring workspace", () => {
     // Escape closes the conversion dialog.
     const canvas = screen.getByLabelText("Plátno grafu zadání");
     await user.click(canvas.querySelector('[data-node-id="task"]') as SVGGElement);
+    expect(screen.getByText("Závislosti")).toBeInTheDocument();
+    expect(screen.getByLabelText("Přidat závislost")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Odebrat závislost: goal" }),
+    ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Převést vybrané" }));
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
     await user.keyboard("{Escape}");

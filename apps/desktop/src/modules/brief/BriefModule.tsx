@@ -180,6 +180,63 @@ function splitIds(value: string): string[] {
     .filter((id) => id.length > 0);
 }
 
+type ShapeGeometryField = "x" | "y" | "width" | "height" | "to_x" | "to_y";
+
+function formatUnit(value: number): string {
+  return String(Number(clamp01(value).toFixed(4)));
+}
+
+function ShapeNumberInput({
+  ariaLabel,
+  field,
+  shapeId,
+  value,
+  disabled,
+  onChange,
+}: {
+  ariaLabel: string;
+  field: ShapeGeometryField;
+  shapeId: string;
+  value: number;
+  disabled?: boolean;
+  onChange: (value: number) => void;
+}) {
+  const [draft, setDraft] = React.useState(() => formatUnit(value));
+  const [focused, setFocused] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!focused) setDraft(formatUnit(value));
+  }, [value, focused]);
+
+  return (
+    <Input
+      type="number"
+      min={0}
+      max={1}
+      step={0.01}
+      aria-label={ariaLabel}
+      data-shape-field={field}
+      data-shape-for={shapeId}
+      value={draft}
+      disabled={disabled}
+      className="h-6 w-14 px-1 font-mono text-[10px]"
+      onFocus={() => setFocused(true)}
+      onBlur={() => {
+        setFocused(false);
+        setDraft(formatUnit(value));
+      }}
+      onChange={(event) => {
+        const raw = event.target.value;
+        setDraft(raw);
+        if (raw.trim() === "") return;
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed)) return;
+        onChange(clamp01(parsed));
+      }}
+    />
+  );
+}
+
 function MarkdownPreview({ text }: { text: string }) {
   const lines = text.split("\n");
   return (
@@ -1097,6 +1154,33 @@ function BriefEditor({
     });
   };
 
+  const updateShapeGeometry = (
+    sketchId: string,
+    shapeId: string,
+    field: ShapeGeometryField,
+    value: number,
+  ) => {
+    updateSketch(sketchId, (draftSketch) => {
+      const target = draftSketch.shapes.find((candidate) => candidate.id === shapeId);
+      if (target) target[field] = clamp01(value);
+    });
+  };
+
+  const addDependency = (nodeId: string, dependencyId: string) => {
+    if (!dependencyId || dependencyId === nodeId) return;
+    const node = content.graph.nodes.find((candidate) => candidate.id === nodeId);
+    if (!node || node.dependencies.includes(dependencyId)) return;
+    updateNode(nodeId, (draftNode) => {
+      draftNode.dependencies = [...draftNode.dependencies, dependencyId];
+    });
+  };
+
+  const removeDependency = (nodeId: string, dependencyId: string) => {
+    updateNode(nodeId, (draftNode) => {
+      draftNode.dependencies = draftNode.dependencies.filter((id) => id !== dependencyId);
+    });
+  };
+
   const addShape = (sketch: BriefSketchView, kind: SketchShapeKind) => {
     const id = uniqueId("shape", sketch.shapes.map((shape) => shape.id));
     const shape: SketchShapeView = {
@@ -1270,6 +1354,9 @@ function BriefEditor({
   };
 
   const nodeById = new Map(content.graph.nodes.map((node) => [node.id, node]));
+  const dependencyCandidates = selectedNode
+    ? content.graph.nodes.filter((candidate) => candidate.id !== selectedNode.id)
+    : [];
 
   return (
     <div
@@ -1689,20 +1776,80 @@ function BriefEditor({
                     }}
                   />
                 </label>
-                <label className="block space-y-1 text-[11px] text-secondary">
-                  <span>{t("brief.editor.dependencies")}</span>
-                  <Input
-                    aria-label={t("brief.editor.dependencies")}
-                    value={selectedNode.dependencies.join(", ")}
-                    disabled={locked}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      updateNode(selectedNode.id, (node) => {
-                        node.dependencies = splitIds(value);
-                      });
-                    }}
-                  />
-                </label>
+                <div
+                  className="space-y-1 text-[11px] text-secondary"
+                  data-brief-dependencies="true"
+                >
+                  <span className="block">{t("brief.editor.dependencies")}</span>
+                  {selectedNode.dependencies.length === 0 ? (
+                    <p className="text-[10px] text-muted" data-no-dependencies="true">
+                      {t("brief.editor.noDependencies")}
+                    </p>
+                  ) : (
+                    <ul role="list" className="space-y-1">
+                      {selectedNode.dependencies.map((dependencyId) => {
+                        const dependencyNode = nodeById.get(dependencyId);
+                        return (
+                          <li
+                            key={dependencyId}
+                            data-dependency-id={dependencyId}
+                            data-dependency-missing={dependencyNode ? "false" : "true"}
+                            className="flex items-center gap-1 rounded-sm border border-subtle bg-panel-raised px-1.5 py-1"
+                          >
+                            <div className="min-w-0 flex-1">
+                              {dependencyNode ? (
+                                <p className="truncate font-medium text-primary">
+                                  {dependencyNode.title}
+                                </p>
+                              ) : null}
+                              <p className="truncate font-mono text-[10px] text-muted">
+                                {dependencyId}
+                                {!dependencyNode ? (
+                                  <span
+                                    data-missing-dependency="true"
+                                    className="ml-1 font-sans text-warning"
+                                  >
+                                    · {t("brief.editor.dependencyMissing")}
+                                  </span>
+                                ) : null}
+                              </p>
+                            </div>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              disabled={locked}
+                              aria-label={`${t("brief.editor.removeDependency")}: ${dependencyId}`}
+                              data-remove-dependency={dependencyId}
+                              onClick={() => removeDependency(selectedNode.id, dependencyId)}
+                            >
+                              ×
+                            </Button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                  <label className="block space-y-1">
+                    <span>{t("brief.editor.addDependency")}</span>
+                    <Select
+                      aria-label={t("brief.editor.addDependency")}
+                      value=""
+                      disabled={locked || dependencyCandidates.length === 0}
+                      data-add-dependency="true"
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        if (value) addDependency(selectedNode.id, value);
+                      }}
+                    >
+                      <option value="">{t("brief.editor.addDependencyPlaceholder")}</option>
+                      {dependencyCandidates.map((candidate) => (
+                        <option key={candidate.id} value={candidate.id}>
+                          {`${candidate.title} (${candidate.id})`}
+                        </option>
+                      ))}
+                    </Select>
+                  </label>
+                </div>
                 <label className="block space-y-1 text-[11px] text-secondary">
                   <span>{t("brief.editor.parent")}</span>
                   <Select
@@ -1902,39 +2049,111 @@ function BriefEditor({
                               ))}
                             </div>
                             <ul role="list" className="space-y-1">
-                              {sketch.shapes.map((shape) => (
-                                <li key={shape.id} className="flex items-center gap-1">
-                                  <Input
-                                    aria-label={`${t("brief.editor.shapeLabel")} ${shape.id}`}
-                                    value={shape.label}
-                                    disabled={locked}
-                                    onChange={(event) => {
-                                      const value = event.target.value;
-                                      updateSketch(sketch.id, (draftSketch) => {
-                                        const target = draftSketch.shapes.find(
-                                          (candidate) => candidate.id === shape.id,
-                                        );
-                                        if (target) target.label = value;
-                                      });
-                                    }}
-                                  />
-                                  <Button
-                                    variant="ghost"
-                                    size="xs"
-                                    disabled={locked}
-                                    aria-label={`${t("brief.editor.removeShape")} ${shape.id}`}
-                                    onClick={() => {
-                                      updateSketch(sketch.id, (draftSketch) => {
-                                        draftSketch.shapes = draftSketch.shapes.filter(
-                                          (candidate) => candidate.id !== shape.id,
-                                        );
-                                      });
-                                    }}
+                              {sketch.shapes.map((shape) => {
+                                const geometryFields: Array<{
+                                  field: ShapeGeometryField;
+                                  labelKey: BriefMessageKey;
+                                  value: number;
+                                }> = [
+                                  {
+                                    field: "x",
+                                    labelKey: "brief.editor.shapeX",
+                                    value: shape.x,
+                                  },
+                                  {
+                                    field: "y",
+                                    labelKey: "brief.editor.shapeY",
+                                    value: shape.y,
+                                  },
+                                  {
+                                    field: "width",
+                                    labelKey: "brief.editor.shapeWidth",
+                                    value: shape.width,
+                                  },
+                                  {
+                                    field: "height",
+                                    labelKey: "brief.editor.shapeHeight",
+                                    value: shape.height,
+                                  },
+                                ];
+                                if (shape.kind === "line" || shape.kind === "arrow") {
+                                  geometryFields.push(
+                                    {
+                                      field: "to_x",
+                                      labelKey: "brief.editor.shapeToX",
+                                      value: shape.to_x ?? shape.x,
+                                    },
+                                    {
+                                      field: "to_y",
+                                      labelKey: "brief.editor.shapeToY",
+                                      value: shape.to_y ?? shape.y,
+                                    },
+                                  );
+                                }
+                                return (
+                                  <li
+                                    key={shape.id}
+                                    data-shape-row={shape.id}
+                                    className="space-y-1 rounded-sm border border-subtle bg-panel p-1"
                                   >
-                                    ×
-                                  </Button>
-                                </li>
-                              ))}
+                                    <div className="flex items-center gap-1">
+                                      <Input
+                                        aria-label={`${t("brief.editor.shapeLabel")} ${shape.id}`}
+                                        value={shape.label}
+                                        disabled={locked}
+                                        onChange={(event) => {
+                                          const value = event.target.value;
+                                          updateSketch(sketch.id, (draftSketch) => {
+                                            const target = draftSketch.shapes.find(
+                                              (candidate) => candidate.id === shape.id,
+                                            );
+                                            if (target) target.label = value;
+                                          });
+                                        }}
+                                      />
+                                      <Button
+                                        variant="ghost"
+                                        size="xs"
+                                        disabled={locked}
+                                        aria-label={`${t("brief.editor.removeShape")} ${shape.id}`}
+                                        onClick={() => {
+                                          updateSketch(sketch.id, (draftSketch) => {
+                                            draftSketch.shapes = draftSketch.shapes.filter(
+                                              (candidate) => candidate.id !== shape.id,
+                                            );
+                                          });
+                                        }}
+                                      >
+                                        ×
+                                      </Button>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1">
+                                      <span className="font-mono text-[10px] text-muted">
+                                        {shape.id} ·{" "}
+                                        {t(`brief.shape.${shape.kind}` as BriefMessageKey)}
+                                      </span>
+                                      {geometryFields.map(({ field, labelKey, value }) => (
+                                        <span
+                                          key={field}
+                                          className="flex items-center gap-0.5 text-[10px] text-muted"
+                                        >
+                                          <span aria-hidden="true">{t(labelKey)}</span>
+                                          <ShapeNumberInput
+                                            ariaLabel={`${t(labelKey)} ${shape.id}`}
+                                            field={field}
+                                            shapeId={shape.id}
+                                            value={value}
+                                            disabled={locked}
+                                            onChange={(next) =>
+                                              updateShapeGeometry(sketch.id, shape.id, field, next)
+                                            }
+                                          />
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </li>
+                                );
+                              })}
                             </ul>
                           </>
                         );
