@@ -432,7 +432,6 @@ async fn task_project_id_in_tx(
 /// Returns [`QueueError::NotFound`], [`QueueError::RevisionConflict`], [`QueueError::Conflict`]
 /// for an invalid core transition, or validation/database errors.
 #[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_lines)]
 pub async fn transition_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &TaskTransitionInput,

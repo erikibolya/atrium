@@ -1,5 +1,7 @@
 //! Regression: closing the last child of a goal reconciles persisted ancestor goal statuses.
 
+#![allow(clippy::too_many_lines)]
+
 mod p2_07_support;
 mod support;
 
@@ -123,10 +125,42 @@ async fn closing_last_child_completes_ancestor_goals_and_emits_events() {
     .await;
 
     // First child completes through the normal review path.
-    transition(&pool, first, TaskStatus::Backlog, TaskStatus::Ready, owner, at(10)).await;
-    transition(&pool, first, TaskStatus::Ready, TaskStatus::Running, owner, at(11)).await;
-    transition(&pool, first, TaskStatus::Running, TaskStatus::Review, owner, at(12)).await;
-    transition(&pool, first, TaskStatus::Review, TaskStatus::Done, owner, at(13)).await;
+    transition(
+        &pool,
+        first,
+        TaskStatus::Backlog,
+        TaskStatus::Ready,
+        owner,
+        at(10),
+    )
+    .await;
+    transition(
+        &pool,
+        first,
+        TaskStatus::Ready,
+        TaskStatus::Running,
+        owner,
+        at(11),
+    )
+    .await;
+    transition(
+        &pool,
+        first,
+        TaskStatus::Running,
+        TaskStatus::Review,
+        owner,
+        at(12),
+    )
+    .await;
+    transition(
+        &pool,
+        first,
+        TaskStatus::Review,
+        TaskStatus::Done,
+        owner,
+        at(13),
+    )
+    .await;
 
     // One open sibling keeps both ancestor goals open.
     assert_eq!(persisted_status(&pool, parent).await, "backlog");
