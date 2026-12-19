@@ -18,9 +18,10 @@ what remains open.
    remain a documentation gap rather than a runtime blocker.
 3. **P4-02 sandbox containment / P4-04/05 CI provisioning** — the CI Rust job in
    `.github/workflows/ci.yml` now provisions Node 24, the .NET 10 SDK and `bubblewrap` so the
-   real Playwright/Blazor/bubblewrap adapter tests can execute instead of skipping; this needs
-   verification on the next pushed CI run. Docker/container sandbox containment remains
-   local/owner-environment only.
+   real Playwright/Blazor/bubblewrap adapter tests can execute instead of skipping; the real
+   Chrome/.NET fixture renders pass locally (`p4_04_playwright_web` 6 tests,
+   `p4_05_blazor_static` 5 tests), and this needs verification on the next pushed CI run.
+   Docker/container sandbox containment remains local/owner-environment only.
 4. **P5-02 derived media jobs** — thumbnail/contact-sheet derivation returns typed
    `derivation.status = "unavailable"` (`derivation_not_configured`); no fake derivatives. The
    server image has no bounded image/video decoder pipeline (or ffmpeg for video contact sheets)
