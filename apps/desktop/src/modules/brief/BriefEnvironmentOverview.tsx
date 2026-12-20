@@ -476,7 +476,7 @@ export function BriefEnvironmentOverview({
                       {app.team}
                     </p>
                   ) : null}
-                  {onOpenApp && isV2 && app.key ? (
+                  {onOpenApp && isV2 && app.key && (coverage.byApp[app.key] ?? 0) > 0 ? (
                     <button
                       type="button"
                       data-brief-app-open={app.key}
