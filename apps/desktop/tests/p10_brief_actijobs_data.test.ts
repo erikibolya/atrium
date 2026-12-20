@@ -75,11 +75,22 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
       node.screen_id === tableScreen?.id && node.title.includes("Aktivníano"),
     );
     expect(noisyTableActions).toEqual([]);
+    // Generic fallback action bars respect the screen layout instead of always showing Filtry/Hledat.
+    const publicSettings = master.screens?.find(
+      (screen) => screen.id === "screen-muj-ucet-oX5-profil-uchazece",
+    );
+    expect(publicSettings?.layout).toBe("settings");
+    expect(publicSettings?.actions).toEqual(["Uložit nastavení", "Zpět"]);
+    const adminDashboard = master.screens?.find(
+      (screen) => screen.id === "screen-homepage-homepage-login-a-dashboard",
+    );
+    expect(adminDashboard?.layout).toBe("dashboard");
+    expect(adminDashboard?.actions).toEqual(["Přehled", "Nastavení"]);
     const interactiveNodes = (master.spec_nodes ?? []).filter((node) =>
       ["action", "rule", "state"].includes(node.kind),
     );
     const elementIds = interactiveNodes.map((node) => node.element_id ?? "");
-    expect(elementIds.filter((id) => id.includes("-item-")).length).toBe(704);
+    expect(elementIds.filter((id) => id.includes("-item-")).length).toBe(697);
     expect(elementIds.filter((id) => id.includes("-row-")).length).toBe(7);
     expect(elementIds.filter((id) => id === "sec-1").length).toBeLessThan(320);
     const entities = master.data_models?.[0]?.entities ?? [];

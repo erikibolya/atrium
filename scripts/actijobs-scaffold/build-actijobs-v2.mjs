@@ -635,9 +635,54 @@ function buildScreenForPage(page, app, bookSlug) {
   }
 
   const fallbackActions = {
-    admin: layout === "form" ? ["Uložit", "Zpět"] : layout === "modal" ? ["Potvrdit", "Zrušit"] : layout === "settings" ? ["Otevřít sekci"] : layout === "detail" ? ["Možnosti", "Zpět"] : ["Filtry", "Hledat"],
-    business: layout === "form" || layout === "wizard" ? ["Pokračovat", "Uložit koncept"] : layout === "pricing" ? ["Vybrat členství", "Porovnat tarify"] : layout === "dashboard" ? ["Nová nabídka", "Zobrazit odpovědi"] : layout === "modal" ? ["Potvrdit", "Zrušit"] : ["Filtry", "Hledat"],
-    public: layout === "public_home" ? ["Hledat práci", "Všechny nabídky"] : layout === "search_modal" ? ["Zobrazit nabídky", "Uložit hledání"] : layout === "auth" ? ["Přihlásit se", "Registrovat se"] : layout === "detail" ? ["Odpovědět", "Uložit nabídku"] : ["Filtry", "Hledat"],
+    admin:
+      layout === "form"
+        ? ["Uložit", "Zpět"]
+        : layout === "modal"
+          ? ["Potvrdit", "Zrušit"]
+          : layout === "settings"
+            ? ["Uložit nastavení", "Zpět"]
+            : layout === "detail"
+              ? ["Možnosti", "Zpět"]
+              : layout === "dashboard"
+                ? ["Přehled", "Nastavení"]
+                : layout === "list"
+                  ? ["Filtry", "Hledat"]
+                  : ["Zpět"],
+    business:
+      layout === "form" || layout === "wizard"
+        ? ["Pokračovat", "Uložit koncept"]
+        : layout === "pricing"
+          ? ["Vybrat členství", "Porovnat tarify"]
+          : layout === "dashboard"
+            ? ["Nová nabídka", "Zobrazit odpovědi"]
+            : layout === "modal"
+              ? ["Potvrdit", "Zrušit"]
+              : layout === "detail"
+                ? ["Upravit", "Zpět"]
+                : layout === "settings"
+                  ? ["Uložit změny", "Zpět"]
+                  : layout === "list"
+                    ? ["Filtry", "Hledat"]
+                    : ["Zpět"],
+    public:
+      layout === "public_home"
+        ? ["Hledat práci", "Všechny nabídky"]
+        : layout === "search_modal"
+          ? ["Zobrazit nabídky", "Uložit hledání"]
+          : layout === "auth"
+            ? ["Přihlásit se", "Registrovat se"]
+            : layout === "detail"
+              ? ["Odpovědět", "Uložit nabídku"]
+              : layout === "list"
+                ? ["Filtry", "Hledat"]
+                : layout === "settings"
+                  ? ["Uložit nastavení", "Zpět"]
+                  : layout === "form"
+                    ? ["Uložit", "Zpět"]
+                    : layout === "modal"
+                      ? ["Potvrdit", "Zrušit"]
+                      : ["Zpět"],
   };
   const finalActions = (actions.length ? actions : fallbackActions[app] ?? ["Pokračovat"]).slice(0, 8);
 
