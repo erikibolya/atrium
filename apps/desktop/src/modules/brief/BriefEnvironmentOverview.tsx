@@ -385,9 +385,18 @@ export function BriefEnvironmentOverview({
                 >
                   <div className="flex items-start justify-between gap-2">
                     <h3 className="text-xs font-semibold text-primary">{app.name}</h3>
-                    <Badge variant="outline" className="font-mono">
-                      {app.key}
-                    </Badge>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {isV2 ? (
+                        <Badge variant="outline" data-brief-app-count={app.key}>
+                          {t("brief.env.overview.count.functions", {
+                            count: coverage.byApp[app.key] ?? 0,
+                          })}
+                        </Badge>
+                      ) : null}
+                      <Badge variant="outline" className="font-mono">
+                        {app.key}
+                      </Badge>
+                    </div>
                   </div>
                   {app.purpose ? (
                     <p className="mt-1 text-[11px] leading-snug text-secondary">

@@ -212,7 +212,15 @@ export function BriefEnvironment({
             data-brief-app-scope={workspace.app_scope}
             title={t("brief.env.map.app")}
           >
-            {workspace.app_scope}
+            {(
+              {
+                admin: "Admin",
+                business: "Business",
+                public: "Public",
+                cross: "Master",
+                mock: "Demo",
+              } as Record<string, string>
+            )[workspace.app_scope] ?? workspace.app_scope}
           </Badge>
         ) : null}
         <Badge
