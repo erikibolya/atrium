@@ -528,7 +528,7 @@ function buildScreenForPage(page, app, bookSlug) {
     const text = lines.join(" ").trim();
     const sectionSpec = {
       id: nextId(),
-      kind: structuredTables.length > 0 && lines.length === 0 ? "table" : kind,
+      kind: structuredTables.length > 0 ? "table" : kind,
       title: clamp(heading, 80),
     };
     if (structuredTables.length > 0) {
@@ -720,6 +720,75 @@ function actionTitleForSentence(sentence, heading) {
   if (volba) return clamp(`Volba: ${volba[1]}`, 100);
   if (heading && clean.length > 96) return clamp(`${heading}: ${clean}`, 100);
   return clamp(clean, 100);
+}
+
+function normalizeAnchorText(value) {
+  return String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+const ITEM_ANCHOR_KINDS = new Set([
+  "cards",
+  "tiles",
+  "menu",
+  "options",
+  "detail",
+  "kv",
+  "list",
+  "table",
+  "rows",
+  "tabs",
+  "timeline",
+  "faq",
+  "accordion",
+  "pricing",
+  "modal",
+  "dialog",
+  "wizard_steps",
+  "stats",
+  "metrics",
+]);
+
+function findCandidateAnchor(sectionSpec, candidate) {
+  if (!sectionSpec || !ITEM_ANCHOR_KINDS.has(sectionSpec.kind)) return null;
+  const candidateText = normalizeAnchorText(candidate.text);
+  const candidateTitle = normalizeAnchorText(candidate.title);
+  const candidateHeading = normalizeAnchorText(candidate.heading);
+  const needles = [candidateTitle, candidateText]
+    .filter((value) => value.length >= 8)
+    .map((value) => value.slice(0, Math.min(value.length, 40)));
+  if (Array.isArray(sectionSpec.table?.rows)) {
+    const rowLimit = Math.min(sectionSpec.table.rows.length, 12);
+    for (let rowIndex = 0; rowIndex < rowLimit; rowIndex += 1) {
+      const cells = Array.isArray(sectionSpec.table.rows[rowIndex]) ? sectionSpec.table.rows[rowIndex] : [];
+      const rowText = normalizeAnchorText(cells.join(" "));
+      if (!rowText) continue;
+      const firstCell = normalizeAnchorText(cells[0]);
+      const hitTitle =
+        candidateTitle.length >= 6 &&
+        (rowText.includes(candidateTitle.slice(0, 24)) ||
+          firstCell === candidateTitle ||
+          (firstCell.length >= 6 && candidateTitle.includes(firstCell.slice(0, 24))));
+      const hitText = needles.some((needle) => rowText.includes(needle.slice(0, 26)));
+      const hitHeading = candidateHeading.length >= 4 && firstCell === candidateHeading;
+      if (hitTitle || hitText || hitHeading) return `${sectionSpec.id}-row-${rowIndex}`;
+    }
+  }
+  if (Array.isArray(sectionSpec.items)) {
+    const itemLimit = Math.min(sectionSpec.items.length, 12);
+    for (let itemIndex = 0; itemIndex < itemLimit; itemIndex += 1) {
+      const itemText = normalizeAnchorText(sectionSpec.items[itemIndex]);
+      if (itemText.length < 6) continue;
+      const hitTitle =
+        candidateTitle.length >= 6 &&
+        (itemText.includes(candidateTitle.slice(0, 24)) ||
+          candidateTitle.includes(itemText.slice(0, 24)));
+      const hitText = needles.some(
+        (needle) => needle.length >= 10 && itemText.includes(needle.slice(0, 26)),
+      );
+      if (hitTitle || hitText) return `${sectionSpec.id}-item-${itemIndex}`;
+    }
+  }
+  return null;
 }
 
 function extractPageActionCandidates(page, parsed, screenInfo) {
@@ -966,7 +1035,8 @@ function buildBookstackModel() {
           );
           mapped = sectionHit?.id ?? info.sections[0]?.id ?? "sec-1";
         }
-        elementId = mapped;
+        const mappedSection = info.sections.find((section) => section.id === mapped) ?? null;
+        elementId = findCandidateAnchor(mappedSection, candidate) ?? mapped;
       }
       const actionNode = {
         id: `act-${page.bookSlug}-${page.slug}-${index}`,

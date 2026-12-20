@@ -139,7 +139,11 @@ function layoutClass(layout: string): string {
   return `layout-${safe}`;
 }
 
-function renderDataTable(table: WireframeTableSpec | undefined): string {
+function renderDataTable(
+  table: WireframeTableSpec | undefined,
+  sectionId: string,
+  highlightElementId?: string,
+): string {
   if (!table || typeof table !== "object") return "";
   const rawHeaders = Array.isArray(table.headers) ? table.headers : [];
   const rawRows: unknown[] = Array.isArray(table.rows) ? (table.rows as unknown[]) : [];
@@ -155,10 +159,14 @@ function renderDataTable(table: WireframeTableSpec | undefined): string {
     : "";
   const body = rows.length
     ? `<tbody>${rows
-        .map(
-          (row) =>
-            `<tr>${Array.from({ length: columnCount }, (_, index) => `<td>${escapeHtml(row[index] ?? "")}</td>`).join("")}</tr>`,
-        )
+        .map((row, rowIndex) => {
+          const elementId = `${sectionId}-row-${rowIndex}`;
+          const lit = highlightElementId === elementId;
+          return `<tr data-atrium-el="${escapeHtml(elementId)}"${lit ? ' class="wireframe-highlight" data-atrium-highlight="true"' : ""}>${Array.from(
+            { length: columnCount },
+            (_, index) => `<td>${escapeHtml(row[index] ?? "")}</td>`,
+          ).join("")}</tr>`;
+        })
         .join("")}</tbody>`
     : "";
   const hiddenNote =
@@ -168,13 +176,21 @@ function renderDataTable(table: WireframeTableSpec | undefined): string {
   return `<div class="w-datatable-wrap"><table class="w-datatable" data-brief-table="true">${head}${body}</table></div>${hiddenNote}`;
 }
 
-function renderPlaceholderList(items: string[], sectionId: string, highlight: boolean): string {
-  return `<div class="w-table" data-atrium-el="${escapeHtml(sectionId)}"${highlight ? ' data-atrium-highlight="true"' : ""}>
+function renderPlaceholderList(
+  items: string[],
+  sectionId: string,
+  containerId: string,
+  highlight: boolean,
+  highlightElementId?: string,
+): string {
+  return `<div class="w-table" data-atrium-el="${escapeHtml(containerId)}"${highlight ? ' data-atrium-highlight="true"' : ""}>
     <div class="w-tr w-th"><span>Položka</span><span>Stav / hodnota</span><span></span></div>
     ${items
       .map((item, index) => {
         const [left, right] = splitPair(item);
-        return `<div class="w-tr" data-filter-item="true"><span><strong>${escapeHtml(left)}</strong></span><span class="w-muted">${escapeHtml(right || (index % 3 === 0 ? "Aktivní" : index % 3 === 1 ? "Koncept" : "—"))}</span><span class="w-chev">›</span></div>`;
+        const elementId = `${sectionId}-item-${index}`;
+        const lit = highlightElementId === elementId;
+        return `<div class="w-tr${lit ? " wireframe-highlight" : ""}" data-filter-item="true" data-atrium-el="${escapeHtml(elementId)}"${lit ? ' data-atrium-highlight="true"' : ""}><span><strong>${escapeHtml(left)}</strong></span><span class="w-muted">${escapeHtml(right || (index % 3 === 0 ? "Aktivní" : index % 3 === 1 ? "Koncept" : "—"))}</span><span class="w-chev">›</span></div>`;
       })
       .join("")}
   </div>`;
@@ -224,6 +240,17 @@ function renderSection(
   const fields = clampList(section.fields ?? section.items, 10);
   const actions = clampList(section.actions, 6);
   const highlightAttr = highlight ? ' data-atrium-highlight="true"' : "";
+  const itemAttrs = (index: number) => {
+    const elementId = `${section.id}-item-${index}`;
+    const lit = options.highlightElementId === elementId;
+    return {
+      elementId,
+      lit,
+      el: `data-atrium-el="${escapeHtml(elementId)}"`,
+      highlight: lit ? ' data-atrium-highlight="true"' : "",
+      className: lit ? " wireframe-highlight" : "",
+    };
+  };
 
   if (kind === "hero") {
     return `<section class="w-section w-hero" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}>
@@ -248,9 +275,10 @@ function renderSection(
     const cards = items.length ? items : [section.title ?? "Hodnota"];
     return `<section class="w-section" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}>${title}<div class="w-stats">${cards
       .slice(0, 8)
-      .map((item) => {
+      .map((item, index) => {
         const [label, value] = splitPair(item);
-        return `<div class="w-stat"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value || "—")}</strong></div>`;
+        const attr = itemAttrs(index);
+        return `<div class="w-stat${attr.className}" ${attr.el}${attr.highlight}><span>${escapeHtml(label)}</span><strong>${escapeHtml(value || "—")}</strong></div>`;
       })
       .join("")}</div></section>`;
   }
@@ -260,7 +288,8 @@ function renderSection(
       .slice(0, 9)
       .map((item, index) => {
         const [label, desc] = splitPair(item);
-        return `<button type="button" class="w-card w-clickable" data-action="${escapeHtml(label)}"><span class="w-card-icon">${index + 1}</span><span><strong>${escapeHtml(label)}</strong>${desc ? `<small>${escapeHtml(desc)}</small>` : ""}</span><span class="w-chev">›</span></button>`;
+        const attr = itemAttrs(index);
+        return `<button type="button" class="w-card w-clickable${attr.className}" data-action="${escapeHtml(label)}" ${attr.el}${attr.highlight}><span class="w-card-icon">${index + 1}</span><span><strong>${escapeHtml(label)}</strong>${desc ? `<small>${escapeHtml(desc)}</small>` : ""}</span><span class="w-chev">›</span></button>`;
       })
       .join("")}</div></section>`;
   }
@@ -272,37 +301,47 @@ function renderSection(
     const rows = items.length ? items : fields;
     return `<section class="w-section" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}>${title}${text}<div class="w-kv">${rows
       .slice(0, 12)
-      .map((item) => {
+      .map((item, index) => {
         const [label, value] = splitPair(item);
-        return `<div class="w-kv-row"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value || "—")}</strong></div>`;
+        const attr = itemAttrs(index);
+        return `<div class="w-kv-row${attr.className}" ${attr.el}${attr.highlight}><span>${escapeHtml(label)}</span><strong>${escapeHtml(value || "—")}</strong></div>`;
       })
       .join("")}</div></section>`;
   }
   if (kind === "list" || kind === "table" || kind === "rows") {
-    const dataTable = renderDataTable(section.table);
+    const dataTable = renderDataTable(section.table, section.id, options.highlightElementId);
     return `<section class="w-section" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}>${title}${text}${
       dataTable ||
       (items.length
-        ? renderPlaceholderList(items, `${section.id}-list`, false)
+        ? renderPlaceholderList(items, section.id, `${section.id}-list`, false, options.highlightElementId)
         : `<div class="w-empty">Zatím zde nejsou žádné položky.</div>`)
     }${renderActions(actions, options.highlightElementId, options.highlightLabel)}</section>`;
   }
   if (kind === "tabs") {
     return `<section class="w-section" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}>${title}<div class="w-tabs">${(items.length ? items : fields)
       .slice(0, 6)
-      .map((item, index) => `<button type="button" class="w-tab${index === 0 ? " active" : ""}" data-tab="${escapeHtml(item)}">${escapeHtml(item)}</button>`)
+      .map((item, index) => {
+        const attr = itemAttrs(index);
+        return `<button type="button" class="w-tab${index === 0 ? " active" : ""}${attr.className}" data-tab="${escapeHtml(item)}" ${attr.el}${attr.highlight}>${escapeHtml(item)}</button>`;
+      })
       .join("")}</div>${text}</section>`;
   }
   if (kind === "timeline") {
     return `<section class="w-section" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}>${title}<div class="w-timeline">${(items.length ? items : fields)
       .slice(0, 8)
-      .map((item) => `<div class="w-timeline-row"><span class="w-dot"></span><span>${escapeHtml(item)}</span></div>`)
+      .map((item, index) => {
+        const attr = itemAttrs(index);
+        return `<div class="w-timeline-row${attr.className}" ${attr.el}${attr.highlight}><span class="w-dot"></span><span>${escapeHtml(item)}</span></div>`;
+      })
       .join("")}</div></section>`;
   }
   if (kind === "faq" || kind === "accordion") {
     return `<section class="w-section" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}>${title}<div class="w-faq">${(items.length ? items : fields)
       .slice(0, 8)
-      .map((item) => `<details><summary>${escapeHtml(item)}</summary><p class="w-muted">Statický náčrt odpovědi / rozbaleného obsahu.</p></details>`)
+      .map((item, index) => {
+        const attr = itemAttrs(index);
+        return `<details class="${attr.className.trim()}" ${attr.el}${attr.highlight}><summary>${escapeHtml(item)}</summary><p class="w-muted">Statický náčrt odpovědi / rozbaleného obsahu.</p></details>`;
+      })
       .join("")}</div></section>`;
   }
   if (kind === "pricing") {
@@ -310,7 +349,8 @@ function renderSection(
       .slice(0, 4)
       .map((item, index) => {
         const [plan, desc] = splitPair(item);
-        return `<div class="w-card w-price"><strong>${escapeHtml(plan)}</strong><div class="w-price-value">${escapeHtml(desc || "—")}</div><button type="button" class="w-btn${index === 1 ? " w-primary" : ""}" data-action="${escapeHtml(plan)}">Vybrat</button></div>`;
+        const attr = itemAttrs(index);
+        return `<div class="w-card w-price${attr.className}" ${attr.el}${attr.highlight}><strong>${escapeHtml(plan)}</strong><div class="w-price-value">${escapeHtml(desc || "—")}</div><button type="button" class="w-btn${index === 1 ? " w-primary" : ""}" data-action="${escapeHtml(plan)}">Vybrat</button></div>`;
       })
       .join("")}</div></section>`;
   }
@@ -318,13 +358,34 @@ function renderSection(
     return `<section class="w-section" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}>${title}${text}${renderActions(actions.length ? actions : items, options.highlightElementId, options.highlightLabel)}</section>`;
   }
   if (kind === "modal" || kind === "dialog") {
-    return `<section class="w-section w-modal" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}><div class="w-modal-head"><strong>${escapeHtml(section.title ?? "Potvrzení akce")}</strong><button type="button" data-action="Zavřít">×</button></div>${text}${items.length ? `<ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : ""}${renderActions(actions.length ? actions : ["Potvrdit", "Zrušit"], options.highlightElementId, options.highlightLabel)}</section>`;
+    return `<section class="w-section w-modal" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}><div class="w-modal-head"><strong>${escapeHtml(section.title ?? "Potvrzení akce")}</strong><button type="button" data-action="Zavřít">×</button></div>${text}${
+      items.length
+        ? `<ul>${items
+            .map((item, index) => {
+              const attr = itemAttrs(index);
+              return `<li class="${attr.className.trim()}" ${attr.el}${attr.highlight}>${escapeHtml(item)}</li>`;
+            })
+            .join("")}</ul>`
+        : ""
+    }${renderActions(actions.length ? actions : ["Potvrdit", "Zrušit"], options.highlightElementId, options.highlightLabel)}</section>`;
   }
   if (kind === "wizard_steps") {
-    return `<section class="w-section" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}><div class="w-steps">${items.map((item, index) => `<span class="w-step${index === 0 ? " active" : ""}">${index + 1}. ${escapeHtml(item)}</span>`).join("")}</div></section>`;
+    return `<section class="w-section" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}><div class="w-steps">${items
+      .map((item, index) => {
+        const attr = itemAttrs(index);
+        return `<span class="w-step${index === 0 ? " active" : ""}${attr.className}" ${attr.el}${attr.highlight}>${index + 1}. ${escapeHtml(item)}</span>`;
+      })
+      .join("")}</div></section>`;
   }
   return `<section class="w-section" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}>${title}${text}${
-    items.length ? `<ul class="w-list">${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : ""
+    items.length
+      ? `<ul class="w-list">${items
+          .map((item, index) => {
+            const attr = itemAttrs(index);
+            return `<li class="${attr.className.trim()}" ${attr.el}${attr.highlight}>${escapeHtml(item)}</li>`;
+          })
+          .join("")}</ul>`
+      : ""
   }${actions.length ? renderActions(actions, options.highlightElementId, options.highlightLabel) : ""}</section>`;
 }
 
@@ -356,7 +417,7 @@ button,input,select{font:inherit}.w-top{display:flex;align-items:center;justify-
 .w-pricing .w-price{display:flex;flex-direction:column;gap:6px}.w-price-value{font-size:18px;font-weight:700;color:#1a9a9b}/* atrium-allow-raw-color */
 .w-steps{display:flex;gap:6px;flex-wrap:wrap}.w-step{border:1px solid #dfe6e8;border-radius:999px;padding:4px 10px;font-size:11px;color:#62727a}.w-step.active{background:#1a9a9b;border-color:#1a9a9b;color:#fff}/* atrium-allow-raw-color */
 .w-modal{border:1px dashed #b9c8cc;background:#fffefb}.w-modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}.w-modal-head button{border:0;background:transparent;font-size:18px;cursor:pointer;color:#7d8a91}/* atrium-allow-raw-color */
-.w-highlight,.wireframe-highlight{outline:2px solid #d97706!important;outline-offset:2px;background-color:#fffbeb!important;position:relative}/* atrium-allow-raw-color */
+.w-highlight,.wireframe-highlight{outline:2px solid #d97706!important;outline-offset:2px;background-color:#fffbeb!important;position:relative}.w-datatable tr.wireframe-highlight td{background-color:#fffbeb!important}/* atrium-allow-raw-color */
 .w-focus-note{background:#fffbeb;border:1px solid #f0d7a6;color:#7a5310;border-radius:4px;padding:7px 10px;font-size:11px;margin:0 0 10px}/* atrium-allow-raw-color */
 .w-footer{border-top:1px solid #e4e8ea;background:#fff;padding:14px 24px;color:#7d8a91;font-size:10px;margin-top:22px}.w-footer strong{color:#5d6d75}.w-source-line{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}.w-source{border:1px solid #e4e8ea;border-radius:3px;padding:1px 6px;background:#fafcfc}/* atrium-allow-raw-color */
 .w-bc{font-size:11px;color:#7b8a92;margin-bottom:8px;overflow-wrap:anywhere;max-width:100%}.w-bc strong{color:#1a9a9b}.w-toast{position:fixed;right:16px;bottom:16px;background:#23323a;color:#fff;border-radius:4px;padding:9px 13px;font-size:12px;opacity:0;transform:translateY(8px);transition:.18s;pointer-events:none;max-width:320px}.w-toast.show{opacity:1;transform:none}/* atrium-allow-raw-color */

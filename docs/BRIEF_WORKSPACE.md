@@ -202,7 +202,8 @@ The v2 slice turns the workspace into a source-driven functional map + mockup pi
   CHECK raised by migration `0041_brief_workspace_v2.sql`), Brief HTTP body cap 12 MiB, MCP
   request/response caps 12 MiB / 10 MiB. Every generated screen/wireframe (including the injected
   CSP meta) stays under the 45 KiB `atriumproto:` sandbox cap; oversized pages are compacted
-  deterministically. Validated v2 shape: unique ids, parent/screen/edge references, string fields
+  deterministically. Interactive steps carry item/table-row anchors (`sec-N-item-M` / `sec-N-row-M`)
+  where the source line matches a specific list/card/table element. Validated v2 shape: unique ids, parent/screen/edge references, string fields
   and node/edge/screen caps (422 on REST/MCP).
 - **UI**: Overview with function/screen/action/rule/state/edge/cross-app coverage (100% of
   mockup-eligible nodes in ActiJobs), team/open-question panels and subproject cards; **Functional

@@ -21,7 +21,8 @@ serveru. Datové briefy v produkci jsou ze seedu `fd9663e` (master rev 11, app r
   rename sloupce udrží vazby.
 - **Statické HTML wireframy**: deterministický `wireframe.ts` (Admin/Business/Public shelly,
   tokeny `#1A9A9B`/`#922176`, Open Sans, 45 KiB cap včetně CSP meta, malformed-data guardy);
-  všech 299 screens a 1,807 interaktivních uzlů má anchor; 1,393/1,393 BookStack image refs;
+  všech 299 screens a 1,807 interaktivních uzlů má anchor (704 item anchorů, 7 řádkových
+  tabulkových anchorů, 421 action-bar anchorů, 675 sekčních anchorů); 1,393/1,393 BookStack image refs;
   5 stránek s BookStack tabulkami se renderuje jako skutečné HTML tabulky (hlavičky/řádky, escapování,
   řádkový limit) místo zploštěného textu; galerie 299 screens (virtualizace, preview, fullscreen,
   reload, HTML code/copy/download).

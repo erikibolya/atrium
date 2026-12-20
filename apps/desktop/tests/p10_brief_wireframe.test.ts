@@ -162,7 +162,7 @@ describe("Brief v2 static wireframe generator", () => {
     expect(html).not.toContain("<script>alert(1)</script>");
     expect(html).toContain("<td>Aktivní</td>");
     expect(html).toContain("Zobrazeno prvních 12 z 22 řádků tabulky.");
-    expect((html.match(/<tr>/g) ?? []).length).toBe(13);
+    expect((html.match(/<tr[ >]/g) ?? []).length).toBe(13);
     expect(new TextEncoder().encode(html).length).toBeLessThanOrEqual(WIREFRAME_HTML_MAX_BYTES);
 
     const malformedTable = screen({
@@ -178,6 +178,45 @@ describe("Brief v2 static wireframe generator", () => {
       ],
     });
     expect(() => renderWireframeHtml(malformedTable)).not.toThrow();
+  });
+
+  it("highlights a specific list item or table row anchor instead of the whole section", () => {
+    const withSections = screen({
+      sections: [
+        {
+          id: "sec-rules",
+          kind: "list",
+          title: "Pravidla",
+          items: ["První pravidlo", "Druhé pravidlo", "Třetí pravidlo"],
+          table: {
+            headers: ["Stav", "Akce"],
+            rows: [
+              ["Nová", "Náhled"],
+              ["Blokovaná", "Odblokovat"],
+            ],
+          },
+        },
+        {
+          id: "sec-cards",
+          kind: "cards",
+          title: "Karty",
+          items: ["Karta A", "Karta B"],
+        },
+      ],
+    });
+    const rowHtml = renderWireframeHtml(withSections, {
+      highlightElementId: "sec-rules-row-1",
+    });
+    expect(rowHtml).toContain('data-atrium-el="sec-rules-row-1"');
+    expect(rowHtml).toMatch(/<tr data-atrium-el="sec-rules-row-1" class="wireframe-highlight" data-atrium-highlight="true">/);
+    expect(rowHtml.match(/data-atrium-highlight="true"/g) ?? []).toHaveLength(1);
+    expect(rowHtml).toContain("<td>Blokovaná</td>");
+
+    const itemHtml = renderWireframeHtml(withSections, {
+      highlightElementId: "sec-cards-item-1",
+    });
+    expect(itemHtml).toMatch(/class="w-card w-clickable wireframe-highlight" data-action="Karta B" data-atrium-el="sec-cards-item-1" data-atrium-highlight="true"/);
+    expect(itemHtml.match(/data-atrium-highlight="true"/g) ?? []).toHaveLength(1);
   });
 
   it("survives malformed screens without throwing and clamps every field", () => {
