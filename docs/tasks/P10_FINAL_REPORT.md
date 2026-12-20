@@ -1,9 +1,10 @@
 # P10 — Brief Workspace v2: závěrečný report (20. 12. 2026)
 
 Větev: `feat/brief-workspace-v2` (lokálně, nepushed). Produkce: https://atrium.ibolya.cz.
-Server image `atrium-server:a12a541`, commit `a12a541` (backend validace/caps); poslední lokální
-commity (`bba8155`, `9aa80b0`, `cf23f56`) jsou desktop/data změny bez potřeby dalšího restartu
-serveru. Datové briefy v produkci jsou ze seedu `e6de98f` (master rev 17, app rev 16, mock rev 16).
+Server image `atrium-server:a12a541`, commit `a12a541` (backend validace/caps); poslední UI commit
+`52beb3c` (instalovaný desktop), poslední datový seed `e6de98f`. Novější commity jsou už jen
+data/generátor/testy/dokumentace bez potřeby restartu serveru nebo reinstalace desktopu.
+Datové briefy v produkci: master rev 17 (2 640 uzlů / 777 hran), app rev 16, mock rev 16.
 
 ## Hotovo
 
@@ -59,6 +60,10 @@ serveru. Datové briefy v produkci jsou ze seedu `e6de98f` (master rev 17, app r
   `<table>` s 8 řádky, bez zploštěného `Aktivníano` textu); live ověřen i per-item highlight
   v Public Catalogu (`act-registrace-a-prihlaseni-0wt-registrace-5` → `sec-2-item-0` s třídou
   `wireframe-highlight` v mockup iframe).
+- Závěrečná kontrola 20. 12. 2026 08:45: desktop 58 souborů / 452 testů zelených, `tsc --noEmit`
+  čistý, `export-mockups.mjs` validation OK (2 640 uzlů / 777 hran / 1 393 image refs / 45 KiB cap),
+  `/health/ready` ready, server `atrium-server:a12a541` healthy, všech 5 ActiJobs loopů `paused`,
+  0 tasků, žádný běžící desktop ani listener na 9222/8898/8899, pracovní strom čistý (HEAD `7254457`).
 
 ## Známé limity / další slice
 
