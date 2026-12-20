@@ -24,8 +24,10 @@ serveru. Datové briefy v produkci jsou ze seedu `49ff328` (master rev 15, app r
   všech 299 screens a 1,807 interaktivních uzlů má anchor (698 item anchorů, 7 řádkových
   tabulkových anchorů, 431 action-bar anchorů, 671 sekčních anchorů); 1,393/1,393 BookStack image refs;
   5 stránek s BookStack tabulkami se renderuje jako skutečné HTML tabulky (hlavičky/řádky, escapování,
-  řádkový limit) místo zploštěného textu; galerie 299 screens (virtualizace, preview, fullscreen,
-  reload, HTML code/copy/download).
+  řádkový limit) místo zploštěného textu; list/table screeny mají v náčrtu statický filtr
+  (`data-filter` / `data-filter-item`, live ověřeno na „Stavy - Typ práce…“: 5 filtrovatelných
+  řádků); všech 299 screens má konkrétní layout (0× generic / 0× public_shell); galerie 299 screens
+  (virtualizace, preview, fullscreen, reload, HTML code/copy/download).
 - **BookStack + repo stopa**: 299 stránek / 29 knih / 4 police, 26 kurátorovaných cross-app toků,
   268/299 screens mapováno na 54 reálných Razor routes (`Razor:` ref na page/action nodech),
   klikatelné source linky, 57 otevřených otázek v masteru, mock 13 knih / 15 zdrojů / 57 otázek.
