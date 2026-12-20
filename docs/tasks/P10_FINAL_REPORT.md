@@ -1,0 +1,59 @@
+# P10 — Brief Workspace v2: závěrečný report (20. 12. 2026)
+
+Větev: `feat/brief-workspace-v2` (lokálně, nepushed). Produkce: https://atrium.ibolya.cz.
+Server image `atrium-server:a12a541`, commit `a12a541` (backend validace/caps); poslední lokální
+commity (`bba8155`, `9aa80b0`, `cf23f56`) jsou desktop/data změny bez potřeby dalšího restartu
+serveru. Datové briefy v produkci jsou ze seedu `9aa80b0` (master rev 10, app rev 9, mock rev 8).
+
+## Hotovo
+
+- **Multi-app ActiJobs**: master projekt `ActiJobs` + nezávislé subprojekty `actijobs-admin`,
+  `actijobs-business`, `actijobs-public` s vlastními týmy, pauznutými loopy, app-scoped briefy,
+  plánovými vlnami a mockupy; všech 5 ActiJobs projektů je `paused`, 0 tasků.
+- **Funkční pavouk**: 2,647 uzlů v masteru (299 page/screen, 1,351 action, 205 rule, 258 state,
+  58 integration, 32 platform projects, 384 API actions), 766 hran (84 cross-app); React Flow +
+  dagre drill-down po vrstvách portfolio → app → book → page → akce/pravidla/stavy, vyhledávání,
+  filtry, incoming/outgoing cross-app externí uzly v rozsahu vlastní aplikace.
+- **Katalog**: virtualizovaný strom 469/1,008/1,185/2,647 uzlů (1,500-node syntetický test),
+  klávesnice včetně Home/End focusu, editace detailu, sdílený výběr s mapou, mockup v panelu.
+- **ER model**: React Flow canvas, 40 entit, všech 611 EF sloupců, 60 vazeb, PK/FK/unique/nullable
+  markery, kardinalita včetně `many_to_one`, search i read-only, collapse/focus, editor + tabulka,
+  rename sloupce udrží vazby.
+- **Statické HTML wireframy**: deterministický `wireframe.ts` (Admin/Business/Public shelly,
+  tokeny `#1A9A9B`/`#922176`, Open Sans, 45 KiB cap včetně CSP meta, malformed-data guardy);
+  všech 299 screens a 1,814 interaktivních uzlů má anchor; 1,393/1,393 BookStack image refs;
+  galerie 299 screens (virtualizace, preview, fullscreen, reload, HTML code/copy/download).
+- **BookStack + repo stopa**: 299 stránek / 29 knih / 4 police, 26 kurátorovaných cross-app toků,
+  268/299 screens mapováno na 54 reálných Razor routes (`Razor:` ref na page/action nodech),
+  klikatelné source linky, 57 otevřených otázek v masteru, mock 13 knih / 15 zdrojů / 57 otázek.
+- **Backend ochrana**: core validace v2 tvaru (unique ids, parent/screen/edge refs, caps) → 422
+  na REST/MCP; workspace cap 7 MiB (DB CHECK 8 MiB), MCP response cap 10 MiB; 45 KiB boundary test;
+  desktops defensivní filtrace malformed workspace.
+- **QA opravy**: všech 5 P1 + 15 P2 nálezů z `P10_REVIEW.md` vyřešeno (včetně incoming cross-app,
+  shared selection, source search/counts, undo resetu, ER rename/search, i18n CS, test stubů).
+- **Dokumentace**: `docs/BRIEF_WORKSPACE.md`, `docs/CONTRACTS.md`, `docs/SECURITY.md`,
+  `docs/TESTING.md`, `docs/adr/P10-brief-visualization.md`, `docs/BOOKSTACK_ACTIJOBS_MAP.md`.
+
+## Ověření
+
+- Desktop: 58 souborů / 450 testů zelených, `tsc --noEmit` čistý, produkční Vite build OK.
+- Rust: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` čisté;
+  `cargo test -p atrium-core -p atrium-contracts` zelené; `p8_01_http` 4/4 (včetně malformed v2 422).
+- Generátor: `export-mockups.mjs` validation OK (reference, anchors, 45 KiB cap); master 3.73 MB.
+- Produkce: `/health/ready` ready; server image `atrium-server:a12a541`; DB briefy v2 rev 9/10,
+  5× paused, 0 tasků; seed idempotentní.
+- Live desktop (instalovaný `C:\Users\eriki\AppData\Local\Atrium\atrium-desktop.exe`): Overview,
+  Functional map (469 uzlů, 100% coverage), Catalog (expand all 469 řádků, shared selection),
+  mockup iframe `atriumproto://`, ER (40 entit v modelu, fokus 13), Prototype gallery (52 screens),
+  Agents & sources (10 zdrojů, usage counts). Desktop po testu zastaven, port 9222 bez listeneru.
+
+## Známé limity / další slice
+
+- AI generování/analýza repa (`brief.generate`, `brief.analyze_repo`) a materializace vln nejsou
+  v produkci zapnuté (chybí native AI provider); UI je ukazuje jako entry pointy dalšího slice.
+- 31/299 screens (placeholder/cross-app Zadaní) má syntetickou route místo Razor route.
+- Extrakce akcí z BookStacku je generická: část popisných vět je v akčních nodech a 448 anchorů
+  míří na první sekci (`sec-1`, často skutečně odpovídající sekce, ale ne vždy unikátní prvek).
+- 10 z 70 EF vazeb cílí na entity mimo 40 extrahovaných (owned/helper typy) a není v modelu.
+- Repo je lokálně na `feat/brief-workspace-v2`, bez push; produkce byla nasazená z lokálních commitů.
+- Recurring automation zůstává aktivní do 09:35 Europe/Prague; report je připravený nyní.
