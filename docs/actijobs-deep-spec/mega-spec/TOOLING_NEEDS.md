@@ -1,0 +1,562 @@
+# Co potřebuje Atrium Brief workspace (odvozeno z analýzy)
+
+Syntéza z poznámek stránek (deduplikované požadavky):
+
+- Model auth obrazovek (layout 2 sloupců: benefit panel + formulář), social login tlačítka, stav „odesláno“ s e-mailem. _(zdroj: `public/registrace-a-prihlaseni-0wt/registrace`)_
+- Validace formuláře (povinná pole, shoda hesel, checkbox podmínek) a chybové stavy. _(zdroj: `public/registrace-a-prihlaseni-0wt/registrace`)_
+- Vazby na Přihlášení a firemní portál; přepínání stavů bez reloadu (potvrzení nahradí formulář). _(zdroj: `public/registrace-a-prihlaseni-0wt/registrace`)_
+- Stejný auth layout jako registrace (benefit panel + formulář), return-link chování, checkbox „Zůstat přihlášen/a“, odkaz na obnovu hesla. _(zdroj: `public/registrace-a-prihlaseni-0wt/prihlaseni`)_
+- Model social login tlačítek a přesměrování; validace a chybové stavy přihlášení. _(zdroj: `public/registrace-a-prihlaseni-0wt/prihlaseni`)_
+- Layout Home: hero s počtem nabídek, karta rychlých funkcí s variantami (uzamčeno / přihlášený bez historie / s historií) a badge styly (šedý/tyrkysový/magenta). _(zdroj: `public/home/home`)_
+- Komponenta karty nabídky (štítky, lokalita, úvazek, cestování, firma, mzda, logo, hvězdička, čas) a mřížka zaměstnavatelů. _(zdroj: `public/home/home`)_
+- Stav přihlášení (hlavička logged-out vs logged-in) a return link z rychlých funkcí. _(zdroj: `public/home/home`)_
+- Fullscreen modal s vrstvenými sekcemi a vnořenými modaly, průběžný serverový počet nabídek + disabled stav během načítání. _(zdroj: `public/hledani/default`)_
+- Filtr model (profese, lokalita, mzda/úvazek, další filtry) a dynamické texty primárního tlačítka podle stavu (počet / „v okolí“ / ActiAgent). _(zdroj: `public/hledani/default`)_
+- Vazby na dílčí dialogy a uložení hledání podle přihlášení. _(zdroj: `public/hledani/default`)_
+- Stromový výběr kategorií/profesí s vyhledáváním, zvýrazněním shody, počty, checkboxy, breadcrumb/„Zpět“, badge počtu, hromadný výběr kategorie. _(zdroj: `public/hledani/jakou-hledam-praci`)_
+- Poslední hledání s odebráním položky, převod nenalezeného výrazu na klíčové slovo. _(zdroj: `public/hledani/jakou-hledam-praci`)_
+- Štítky s ikonou, popiskem a odebráním; model vazeb štítek ↔ typ filtru (profese/inzerent/klíčové slovo). _(zdroj: `public/hledani/jakou-hledam-praci`)_
+- Našeptávač/autocomplete s průběžným hledáním inzerentů (značka/firma/pobočka), počty a zvýrazněním shody, prázdný a nenalezený stav. _(zdroj: `public/hledani/inzerenti-a-klicove-slovo`)_
+- Jednoduchý textový dialog pro klíčové slovo s Přidat/Zavřít a napojením na štítky sekce. _(zdroj: `public/hledani/inzerenti-a-klicove-slovo`)_
+- Hierarchický výběr lokality (stát/kraj/okres/obec) s vyhledáváním, historií, geolokací a nastavením okolí (km). _(zdroj: `public/hledani/kde-hledam-praci`)_
+- Stavy vybraných lokalit (více položek, odebrání, editace okolí), zvláštní režim „Práce z domova“ s potvrzovacím warning dialogem. _(zdroj: `public/hledani/kde-hledam-praci`)_
+- Návaznost na primární tlačítko „Zobrazit nabídky v okolí“. _(zdroj: `public/hledani/kde-hledam-praci`)_
+- Multi-select dialogy se skupinami checkboxů a tlačítkem Hotovo, render štítků po skupinách s odebráním. _(zdroj: `public/hledani/dalsi-filtry`)_
+- Model filtrů (smluvní vztah, vhodné pro, vzdělání, typ inzerenta) a přepočet výsledků při každé změně. _(zdroj: `public/hledani/dalsi-filtry`)_
+- Stavový automat patičky hledacího modalu: disabled/enabled, přepínání textu podle lokality a podle serverově potvrzené shody s uloženým agentem. _(zdroj: `public/hledani/stavy-tlacitek-v-patce-okna`)_
+- Vizuální styly tlačítek (outline vs. plné tyrkysové vs. disabled šedé) a ikony. _(zdroj: `public/hledani/stavy-tlacitek-v-patce-okna`)_
+- Serverové vyhodnocení shody filtrů s uloženými agenty (s loading/race ochranou – nepřeklopit před potvrzením). _(zdroj: `public/hledani/vyplnene-ulozeny-agent`)_
+- Přepínání patičky mezi „Uložit hledání“ a „ActiAgent“ a návazný modal nastavení agenta. _(zdroj: `public/hledani/vyplnene-ulozeny-agent`)_
+- Render vyplněného modalu se štítky všech filtrů (stejný model jako default modal). _(zdroj: `public/hledani/vyplnene-ulozeny-agent`)_
+- Modal pro uložení agenta: generovaný/editovatelný název, shrnutí filtrů, radio frekvence, potvrzení/zrušení. _(zdroj: `public/hledani/ulozit-hledani-prihlaseny`)_
+- Model ActiAgenta (filtry, název, frekvence, vlastník) a napojení na seznam agentů a e-mailová upozornění; rozlišení vytvoření vs. přenastavení. _(zdroj: `public/hledani/ulozit-hledani-prihlaseny`)_
+- Modelování vnořeného stavového automatu jednoho modalu (login → registrace → e-mailový kód → nastavení ActiAgenta) bez ztráty kontextu hledání na pozadí. _(zdroj: `public/hledani/ulozit-hledani-neprihlaseny`)_
+- Zobrazení „split“ horní lišty s logem, X, social tlačítky, formulářem a sekundárním CTA. _(zdroj: `public/hledani/ulozit-hledani-neprihlaseny`)_
+- Evidence vazby na filtry hledání, které musí přežít přechod mezi stavy (perzistence kontextu). _(zdroj: `public/hledani/ulozit-hledani-neprihlaseny`)_
+- Modal s read-only souhrnem (název + parametry), radio skupinou a dvěma výrazně odlišenými akcemi (destruktivní vs potvrzovací). _(zdroj: `public/hledani/modalni-okno-ulozeneho-agenta`)_
+- Modelování stavu upozornění agenta a jeho propsání do seznamu agentů (badge obálka / počet nabídek). _(zdroj: `public/hledani/modalni-okno-ulozeneho-agenta`)_
+- Zobrazení varování u nevratné akce. _(zdroj: `public/hledani/modalni-okno-ulozeneho-agenta`)_
+- Knihovna karet nabídek (štítky, hvězda, stav uložení, logo placeholder, čas). _(zdroj: `public/nabidky/vypis`)_
+- Hlavička hledání s variantami (nepřihlášený / přihlášený / neuložené hledání / uložený agent bez notifikace / s notifikací). _(zdroj: `public/nabidky/vypis`)_
+- Select řazení, stránkování, empty states a „načíst další v okolí“. _(zdroj: `public/nabidky/vypis`)_
+- Modaly „ActiAgenti“ (empty + seznam s badge) a jejich propojení na účet. _(zdroj: `public/nabidky/vypis`)_
+- Evidence stavů přihlášení v headeru (zvonek s badge, uživatel, hamburger vs Přihlášení/Pro firmy). _(zdroj: `public/nabidky/vypis`)_
+- Cross-page přechod z přehledu agentů do výpisu s předvyplněnými filtry (návaznost dat: agent → filtry → výsledky). _(zdroj: `public/nabidky/vyber-z-actiagenta`)_
+- Hlavička „aktivní uložený agent“ s tlačítkem stavu (✓ Actiagent) a odkazem na správu agentů. _(zdroj: `public/nabidky/vyber-z-actiagenta`)_
+- Karty nabídek a řazení/stránkování jako sdílené komponenty výpisu. _(zdroj: `public/nabidky/vyber-z-actiagenta`)_
+- Šablonování řádků detailu/karty podle hodnot parametrů (conditional rows, pod-odrážky, ikony). _(zdroj: `public/nabidky/stavy-typ-prace-a-kde-se-prace-vykonava`)_
+- Evidence konfliktu mezi textovou specifikací a screenshoty (verzování zdrojů v Brief workspace). _(zdroj: `public/nabidky/stavy-typ-prace-a-kde-se-prace-vykonava`)_
+- Vazba filtr → zobrazený text nabídky (mapování hodnot na labely). _(zdroj: `public/nabidky/stavy-typ-prace-a-kde-se-prace-vykonava`)_
+- Šablona detailu nabídky s sekcemi, ikonami, pill hodnotami, checkbox benefity a dvousloupcovým popisem. _(zdroj: `public/nabidky/detail-v-modalnim-okne`)_
+- Fullscreen modal s fixní patičkou akcí a historii hláškou. _(zdroj: `public/nabidky/detail-v-modalnim-okne`)_
+- Stavový automat ukončené nabídky (do 30 dnů faded + navigace; po 30 dnech empty hlášení) a rozdílné akční lišty. _(zdroj: `public/nabidky/detail-v-modalnim-okne`)_
+- Modelování vazeb na další modaly (Možnosti, Telefoní kontakt). _(zdroj: `public/nabidky/detail-v-modalnim-okne`)_
+- Sdílená šablona karty nabídky pro modal i samostatnou stránku (single source of truth). _(zdroj: `public/nabidky/detail-na-strance`)_
+- Modelování veřejné URL, HTTP statusů a noindex metadat pro stavy ukončené nabídky. _(zdroj: `public/nabidky/detail-na-strance`)_
+- Fixní akční lišta Zavolat/Odpovědět vs banner + CTA u neaktivních stavů. _(zdroj: `public/nabidky/detail-na-strance`)_
+- Zobrazení přihlášeného/nepřihlášeného headeru na veřejné stránce. _(zdroj: `public/nabidky/detail-na-strance`)_
+- Modelování lazy-load modalu (data/telefon se načtou až po otevření, v DOM předem nejsou). _(zdroj: `public/nabidky/modalni-okno-telefoni-kontakt`)_
+- Trackování zobrazení kontaktu (analytics událost) a anonymizace requestu. _(zdroj: `public/nabidky/modalni-okno-telefoni-kontakt`)_
+- Klikací telefon (tel: link) a chevron řádek. _(zdroj: `public/nabidky/modalni-okno-telefoni-kontakt`)_
+- Overflow/akční modal se seznamem položek (ikona + label + podtitul). _(zdroj: `public/nabidky/modalni-okno-moznosti`)_
+- Modelování akce „stáhnout PDF“ a přechodů na vnořené modaly (Sdílení, Nahlásit). _(zdroj: `public/nabidky/modalni-okno-moznosti`)_
+- Návaznost na tlačítko „…“ v detailu nabídky. _(zdroj: `public/nabidky/modalni-okno-moznosti`)_
+- Share sheet modal se seznamem sociálních sítí a kopírováním odkazu. _(zdroj: `public/nabidky/modalni-okno-sdileni-nabidky`)_
+- Modelování zdrojové URL (samostatná stránka nabídky vs modal) jako invariantu sdílení. _(zdroj: `public/nabidky/modalni-okno-sdileni-nabidky`)_
+- Návratová hrana „Zpět“ na předchozí modal (stack modálů). _(zdroj: `public/nabidky/modalni-okno-sdileni-nabidky`)_
+- Multi-step wizard modal (3 kroky) se stavem formuláře mezi kroky, radio volbami s podtituly a povinným textarea. _(zdroj: `public/nabidky/modalni-okno-nahlasit-nabidku`)_
+- Validační stav a chybová hláška, souhrnný krok s potvrzením, success stav s fajfkou. _(zdroj: `public/nabidky/modalni-okno-nahlasit-nabidku`)_
+- Handoff na Admin tiket („Nahlášený inzerát“) a evidence vzniku tiketu. _(zdroj: `public/nabidky/modalni-okno-nahlasit-nabidku`)_
+- Model stránky inzerenta s hlavičkou (logo, název, právní název, počet zaměstnanců, počet nabídek, obory + odkaz `+N další`) a přepínacími taby Nabídky/Kontakt. _(zdroj: `public/nabidky/detail-inzerenta`)_
+- Karty nabídek s odznaky (tip / Horká nabídka / Přidáno dnes), hvězdou oblíbenosti a řádkem cestování. _(zdroj: `public/nabidky/detail-inzerenta`)_
+- Modal se seznamem oborů vázaný na odkaz `+N další`. _(zdroj: `public/nabidky/detail-inzerenta`)_
+- Vazba na otevírání v novém tabu a paginaci `Načíst další` (i když chybí screenshot). _(zdroj: `public/nabidky/detail-inzerenta`)_
+- Placeholder/flagged stránka pro nespecifikovanou funkci (stav „chybí zadání a obrazový podklad“), později model katalogu inzerentů s kartami, filtry, řazením a stránkováním. _(zdroj: `public/nabidky/vypis-inzerentu-upgrade`)_
+- Podpora otevírání odkazu do nového tabu (zachování stavu původního tabu). _(zdroj: `public/nabidky/detail-inzerenta-vypis-nabidek`)_
+- Seznam nabídek s tlačítkem `Načíst další` a záložkami inzerenta. _(zdroj: `public/nabidky/detail-inzerenta-vypis-nabidek`)_
+- Evidence duplicitních screenshotů/stránek, aby se předešlo zdvojení modelu. _(zdroj: `public/nabidky/detail-inzerenta-vypis-nabidek`)_
+- Model fullscreen modalu s vnořenými modaly (přihlášení, registrace, úprava kontaktních údajů, uložené dokumenty, odeslání). _(zdroj: `public/odpoved/detail-odpovedi`)_
+- Stavové přepínání modulu kontaktních údajů (empty/edit/read-only s `Upravit`), včetně rozdílu přihlášený/nepřihlášený. _(zdroj: `public/odpoved/detail-odpovedi`)_
+- Upload dropzóny s omezením formátu/velikosti, karta souboru s odebráním, checkbox „Uložit dokument na později“ a napojení na knihovnu uložených dokumentů. _(zdroj: `public/odpoved/detail-odpovedi`)_
+- Vazba na business pravidla (předvyplnění z profilu, propagace změn do profilu, GDPR text správce/zpracovatele). _(zdroj: `public/odpoved/detail-odpovedi`)_
+- Model vnořených stavů jednoho modalu (potvrzení → progress s per-item stavy ✓/% → success / error → cancel confirmation). _(zdroj: `public/odpoved/proces-odeslani-odpovedi`)_
+- Podpora progress stavů jednotlivých položek, spinner overlay a chybových bannerů s retry akcí. _(zdroj: `public/odpoved/proces-odeslani-odpovedi`)_
+- Explicitní zachycení rozporu zadání (atomické odeslání vs. donahrání souborů) jako rozhodovací bod v modelu. _(zdroj: `public/odpoved/proces-odeslani-odpovedi`)_
+- Komponenta kontaktních údajů s více stavy (empty form / filled read-only s Upravit / validation error / read-only locked) a napojením na profil uchazeče. _(zdroj: `public/odpoved/modul-kontaktni-udaje`)_
+- Validace povinných polí a jedinečnosti e-mailu s inline chybovou zprávou. _(zdroj: `public/odpoved/modul-kontaktni-udaje`)_
+- Telefonní pole s výběrem předvolby (vlajka + číslo) a formátováním `+420 …`. _(zdroj: `public/odpoved/modul-kontaktni-udaje`)_
+- Vnořené modaly pro úpravu údajů a přihlášení/registraci. _(zdroj: `public/odpoved/modul-kontaktni-udaje`)_
+- Knihovna modálů s jednotným rámcem (titulek, X, patička s tlačítky) pro úpravu kontaktních údajů, přihlášení a registraci. _(zdroj: `public/odpoved/modalni-okna-upravit-kontaktni-udaje`)_
+- Formulářová validace inline (červený rám pole + chybová zpráva s odkazem) a disabled stav pole. _(zdroj: `public/odpoved/modalni-okna-upravit-kontaktni-udaje`)_
+- Přepínání mezi Přihlášením a Registrací, sociální přihlášení (f/G/in), checkboxy a odkazy. _(zdroj: `public/odpoved/modalni-okna-upravit-kontaktni-udaje`)_
+- Návratový mechanismus „po přihlášení/registraci zpět do rozečtené odpovědi“. _(zdroj: `public/odpoved/modalni-okna-upravit-kontaktni-udaje`)_
+- Knihovna auth modálů (Přihlášení/Registrace) s přepínáním mezi sebou, sociálními tlačítky f/G/in, checkboxy (trvalé přihlášení, obchodní podmínky) a odkazy (zapomenuté heslo). _(zdroj: `public/odpoved/modul-kontaktni-udaje-prihlaseni-a-registrace`)_
+- Mechanismus návratu do rozečteného kontextu (odpovědi) po přihlášení/registraci. _(zdroj: `public/odpoved/modul-kontaktni-udaje-prihlaseni-a-registrace`)_
+- Placeholder/validace stavů pro formuláře. _(zdroj: `public/odpoved/modul-kontaktni-udaje-prihlaseni-a-registrace`)_
+- Knihovna dokumentů vázaná na profil uchazeče (název, typ, velikost, akce stažení/smazání/vybrání). _(zdroj: `public/odpoved/modul-a-modalni-okna-prilohy-a-zpravy`)_
+- Vícekrokový confirm flow (akce → potvrzení → success hlášení) s tlačítky Zrušit/Smazat/Ok. _(zdroj: `public/odpoved/modul-a-modalni-okna-prilohy-a-zpravy`)_
+- Napojení na upload a přílohy odpovědi. _(zdroj: `public/odpoved/modul-a-modalni-okna-prilohy-a-zpravy`)_
+- Model uloženého hledání (ActiAgent) s množstvím filtrů: profese/obory (chipy), klíčová slova, firma/inzerent, lokalita (+ geolokace, „Prace z domova“), minimální mzda (pásma + měna + období), pracovní úvazek (radio), další filtry (vzdělání, smluvní vztah, vhodné pro, typ inzerenta), upozornění (radio). _(zdroj: `public/muj-ucet-oX5/vypis`)_
+- Prázdný stav vs. seznam karet agentů (chybí vizuál) + modaly Nastavení/Úprava/Nový. _(zdroj: `public/muj-ucet-oX5/vypis`)_
+- Vazba na hledací modul (`Uložit hledání`) a notifikace (e-mail, zvonek s počtem). _(zdroj: `public/muj-ucet-oX5/vypis`)_
+- Evidence rozporu screenshotů (záměna obrázků Nový ActiAgent vs. seznam). _(zdroj: `public/muj-ucet-oX5/vypis`)_
+- Formulář pro uložené hledání s našeptávači (profese/obory, lokalita), chipy na klíčová slova/inzerenta a další filtry, výběr mzdových pásem s měnou a obdobím, radio úvazku a upozornění. _(zdroj: `public/muj-ucet-oX5/pridani-agenta`)_
+- Full modální okno s validací, vazba na `Uložit hledání` z hledacího modulu (stejný výsledek) a na seznam ActiAgentů. _(zdroj: `public/muj-ucet-oX5/pridani-agenta`)_
+- Evidence duplicitního screenshotu napříč stránkami. _(zdroj: `public/muj-ucet-oX5/pridani-agenta`)_
+- Modal s radiovolbami a výchozím stavem, souhrnné „tagy“ parametrů, potvrzovací dialog pro destruktivní akci, indikace uložení změn, navigační odkazy na seznam/úpravu agenta. _(zdroj: `public/muj-ucet-oX5/nastaveni-agenta`)_
+- Formulářové komponenty: chip/tag vstupy s popisky a odebíráním, dashed „přidat“ tlačítka, mřížka voleb mzdy, radio skupiny, select měna/perioda, sekce karet, sticky footer s primárním CTA, validace a dirty-state. _(zdroj: `public/muj-ucet-oX5/uprava-agenta`)_
+- Navigační seznam/řádky s ikonou, titulkem, podtitulkem a chevronem; breadcrumb; uživatelské menu v hlavičce; patička s odkazy. _(zdroj: `public/muj-ucet-oX5/rozcestnik-E4a`)_
+- Formulář s password poli (nové heslo + potvrzení), validační chybové stavy, success toast/hláška, ochrana proti neuloženým změnám; v modelu označit jako „neúplné zadání“. _(zdroj: `public/muj-ucet-oX5/zmena-hesla`)_
+- Formulář s e-mailovým polem a validačními stavy, vícekrokový potvrzovací tok (2 e-maily / token), rozlišení role hlavní účet vs. podúčet, napojení na admin správu uživatelů; v modelu označit jako „neúplné zadání“. _(zdroj: `public/muj-ucet-oX5/zmena-emailu`)_
+- Toggle přepínače (jednotlivé + master), read-only info karty, veřejná varianta stránky bez auth s předvyplněnou identitou, success indikace ukládání, breadcrumb, veřejná patička/header varianty. _(zdroj: `public/muj-ucet-oX5/sprava-zasilanych-e-mailu`)_
+- Vícekrokový potvrzovací dialog (destruktivní flow), soft-delete stav entity s časovačem 30 dnů, speciální login stav s hláškou a volbou obnovit; v modelu označit jako „neúplné zadání“. _(zdroj: `public/muj-ucet-oX5/zruseni-uctu`)_
+- Seznam zařízení s badge aktuálního zařízení, destruktivní potvrzovací modaly (s parametrem názvu), výsledkové success modaly s check ikonou, refresh seznamu po akci, patička se sociálními ikonami. _(zdroj: `public/muj-ucet-oX5/sprava-zarizeni`)_
+- Seznam navigačních karet s ikonami, podtitulky, dynamickými počítadly a stavovými badge (berry), zvýrazněná položka (oranžová) + vysvětlení stavu, tlačítko odhlášení, breadcrumb a hlavička s uživatelským menu. _(zdroj: `public/muj-ucet-oX5/rozcestnik`)_
+- Tab strip s počty a stavy (barevné tečky + popis), seznam karet s ikonami a relativními daty, inline akční lišta, tříkrokový modal (výběr → potvrzení → success) s ikonami voleb, stavový automat přesunu mezi kategoriemi, empty state. _(zdroj: `public/muj-ucet-oX5/historie-odpovedi`)_
+- Seznam karet s logy, chipy času, stavovými badge (červený „není aktuální“) a ikonovými akcemi (hvězda/koš), paginace, info banner, detailní modal s dlouhým číselníkem polí a patičkou Předchozí/Další, potvrzovací a success modaly, empty state. _(zdroj: `public/muj-ucet-oX5/naposledy-zobrazene-nabidky`)_
+- Modelovat seznam zpráv s atributy (titulek, relativní/absolutní čas, unread flag) a stavovým přechodem unread→read při otevření detailu. _(zdroj: `public/muj-ucet-oX5/zpravy-vypis`)_
+- Katalog obrazovek s breadcrumb navigací a možností zobrazit „starší verze screenshotu“ (rozdílná patička) jako historický stav. _(zdroj: `public/muj-ucet-oX5/zpravy-vypis`)_
+- Šablona jednoduché „inbox“ obrazovky (karta s řádky, chevron, tečka) a propojení na detail. _(zdroj: `public/muj-ucet-oX5/zpravy-vypis`)_
+- Model obsahu zprávy jako rich-text (odstavce, odkazy) s vykreslením v kartě. _(zdroj: `public/muj-ucet-oX5/zpravy-detail`)_
+- Vazba detail↔výpis včetně sdíleného stavu `přečteno` a historie/back navigace. _(zdroj: `public/muj-ucet-oX5/zpravy-detail`)_
+- Poznámka k nekonzistenci dat (datum v seznamu vs. v těle) pro audit zadání. _(zdroj: `public/muj-ucet-oX5/zpravy-detail`)_
+- Podpora obrazovky se dvěma režimy (view/edit) téhož formuláře, včetně povinných polí (`*`), read-only vzhledu inputů a přepínání tlačítek Upravit/Uložit. _(zdroj: `public/muj-ucet-oX5/kontaktni-udaje`)_
+- Model pole Telefon jako select předvolby (vlajka + předvolba + číslo) s read-only/edit variantou. _(zdroj: `public/muj-ucet-oX5/kontaktni-udaje`)_
+- Evidence byznys pravidla „e-mail vázaný na účet“ jako konfliktu/otevřené otázky navázané na pole. _(zdroj: `public/muj-ucet-oX5/kontaktni-udaje`)_
+- Persistence profilu uchazeče a vazba na odpovědi (propisování kontaktních údajů). _(zdroj: `public/muj-ucet-oX5/kontaktni-udaje`)_
+- Evidence dvou entit/obrazovek na jedné stránce (dashboard Můj účet + Pracovní profil) s jasným mapováním, která obrazovka patří ke kterému kroku. _(zdroj: `public/muj-ucet-oX5/rozcestnik-profilu-uchazece`)_
+- Model stavů „neúplný profil“ (červený/oranžový banner, dismiss `×`) → „bez varování“ jako stavového automatu s vazbou na vyplnění profilu a požadované práce. _(zdroj: `public/muj-ucet-oX5/rozcestnik-profilu-uchazece`)_
+- Karty dlaždic s ikonou, titulkem, popisem, počítadlem/badge a chevronem; podpora badge (5 nových) a zvýraznění (oranžový label). _(zdroj: `public/muj-ucet-oX5/rozcestnik-profilu-uchazece`)_
+- Flagování rozporů mezi textem a screenshotem (text o dovednostech/prioritách/Dokončit profil vs. realita) pro pozdější rozhodnutí. _(zdroj: `public/muj-ucet-oX5/rozcestnik-profilu-uchazece`)_
+- Možnost označit stránku jako `TODO / chybí podklad` a zobrazit ji v přehledu mezer zadání (gap list), místo vymýšlení obrazovky. _(zdroj: `public/muj-ucet-oX5/profil-uchazece`)_
+- Vazba na doporučovací pravidlo (profil → relevance nabídek) jako business rule bez UI. _(zdroj: `public/muj-ucet-oX5/profil-uchazece`)_
+- Propojení s případnými screenshoty z příbuzné stránky (Pracovní profil) s poznámkou, že nejde o tuto obrazovku. _(zdroj: `public/muj-ucet-oX5/profil-uchazece`)_
+- Evidence „screen-spec bez obsahu“ (placeholder uzel s důvěryhodností nízká a seznamem otevřených otázek). _(zdroj: `public/napoveda-a-faq/faq`)_
+- Schopnost vést gap-list (chybějící text mockupu, neznámé stavy, zdroj dat) a párovat s budoucím doplněním. _(zdroj: `public/napoveda-a-faq/faq`)_
+- Označení pravděpodobnostních komponent (Title/Paragraph 40 %) aby nebyly zaměněny za potvrzené UI. _(zdroj: `public/napoveda-a-faq/faq`)_
+- Šablona srovnávací ceníkové tabulky (sloupce tarify, řádky benefity, hodnoty text/číslo/○/štítek, přeškrtnutá cena + % sleva) s přepínačem segmentu. _(zdroj: `public/napoveda-a-faq/napoveda`)_
+- Podpora mockupových placeholderů (○, lorem ipsum) odlišených od reálných hodnot. _(zdroj: `public/napoveda-a-faq/napoveda`)_
+- Evidence otevřených otázek (TRIO, topování, význam ○) navázaných na řádky tabulky. _(zdroj: `public/napoveda-a-faq/napoveda`)_
+- Zobrazení mockupu jako referenčního obrázku vedle strukturovaného modelu (pro kontrolu shody text vs. obrázek). _(zdroj: `public/napoveda-a-faq/napoveda`)_
+- Rozlišení mezi obrazovkovou specifikací a interním úkolem/poznámkou (typ dokumentu = task/issue), aby se task nezobrazoval jako obrazovka ve user-flow. _(zdroj: `public/napoveda-a-faq/projit-cely-system-a-udelat-napovedy-krome-ceniku-a-tiketu`)_
+- Evidence stavu úkolu (`otevřeno`) a zdroje (Vikunji task ID) a možnost zařadit do gap-listu „chybí nápovědy v systému“. _(zdroj: `public/napoveda-a-faq/projit-cely-system-a-udelat-napovedy-krome-ceniku-a-tiketu`)_
+- Označení stránek bez screenshotu (placeholder / `DOPLNIT`) a přehled chybějících obrazovek. _(zdroj: `business/registrace/registrace`)_
+- Model formulářového kroku s poli, povinnostmi a stavem účtu (nedokončený vs. potvrzený) a napojením na e-mailový krok (token/odkaz). _(zdroj: `business/registrace/registrace`)_
+- Propojení s chybovým stavem expirovaného odkazu a s navazujícím krokem dokončení registrace. _(zdroj: `business/registrace/registrace`)_
+- Formulářový uzel s poli a povinnostmi, modal s radio volbami (single-select) a oddělený „starší/novější“ design screenu (rozpoznat varianty layoutu). _(zdroj: `business/registrace/vyplneni-statu-a-ica`)_
+- Rozhodovací uzel pro externí ověření (API) s větvemi úspěch / nenalezeno / již existuje / technická chyba. _(zdroj: `business/registrace/vyplneni-statu-a-ica`)_
+- Zobrazení vztahu k navazujícím stavům registrace a evidence chybějících screenshotů (API error). _(zdroj: `business/registrace/vyplneni-statu-a-ica`)_
+- Read-only datový panel entity (firma z rejstříku) s poli název/adresa/IČO/DIČ/zařazení a akcemi (Pokračovat, Upravit, Zadat znovu). _(zdroj: `business/registrace/spolecnost-byla-nalezena`)_
+- Barevné stavy hlášení (success teal/zelená vs. warning oranžová vs. error červená) a ikony (check/error/info). _(zdroj: `business/registrace/spolecnost-byla-nalezena`)_
+- Evidence rozporu mezi textem a screenshotem (needituje vs. Upravit). _(zdroj: `business/registrace/spolecnost-byla-nalezena`)_
+- Error-state karta sbarevným pruhem, ikonou křížku, zobrazením zadané hodnoty (IČO) a primární akcí návratu na formulář. _(zdroj: `business/registrace/spolecnost-nebyla-nalezena`)_
+- Rozlišení business chyby (nenalezeno) vs. technické chyby (API error) v modelu stavů. _(zdroj: `business/registrace/spolecnost-nebyla-nalezena`)_
+- Propojení chybového stavu zpět na editovatelný formulářový krok (retry smyčka). _(zdroj: `business/registrace/spolecnost-nebyla-nalezena`)_
+- Krok s dokumentovou kartou (název, platnost/verze, odkaz na detail) a povinným checkboxem blokujícím přechod. _(zdroj: `business/registrace/dokonceni-registrace-smluvni-dokumenty`)_
+- Model evidence souhlasu (verze dokumentu + timestamp odsouhlasení) a vazba na uživatele/firmu. _(zdroj: `business/registrace/dokonceni-registrace-smluvni-dokumenty`)_
+- Validace blokující Pokračovat a zobrazení chybového stavu (i když není na screenshotu). _(zdroj: `business/registrace/dokonceni-registrace-smluvni-dokumenty`)_
+- Možnost vést „placeholder / DOPLNIT“ uzel s viditelným varováním, že chybí screen i specifikace. _(zdroj: `business/registrace/spolecnost-byla-nalezena-proces-doplneni-nalezitosti`)_
+- Vazba na existující entitu firmy a na samostatnou stránku úpravy fakturačních údajů. _(zdroj: `business/registrace/spolecnost-byla-nalezena-proces-doplneni-nalezitosti`)_
+- Označení neúplné specifikace v checklistu (otevřené otázky) pro pozdější doplnění. _(zdroj: `business/registrace/spolecnost-byla-nalezena-proces-doplneni-nalezitosti`)_
+- Podpora modálových výběrů: single-select seznam s popisem voleb, mřížka číselných rozsahů, multi-select checkbox seznam s dlouhým scrollovatelným číselníkem a tvorba štítků (chips) s odebíráním. _(zdroj: `business/registrace/dokonceni-registrace-inzertni-profil`)_
+- Rekapitulační (souhrnný) modal s read-only shrnutím hodnot a dvěma akcemi Zpět/Pokračovat. _(zdroj: `business/registrace/dokonceni-registrace-inzertni-profil`)_
+- Validace povinných polí a vazba na stav entity (profil neaktivní → čeká na schválení; pozdější editace v sekci Inzertní profil). _(zdroj: `business/registrace/dokonceni-registrace-inzertni-profil`)_
+- Evidence rozporů/nekonzistencí v číselníku (Gastronomie a stravování vs. pohostinství; překryv rozsahů) a starší vs. novější layout screenů. _(zdroj: `business/registrace/dokonceni-registrace-inzertni-profil`)_
+- Warning-stav karta (oranžový pruh, ikona křížku) s read-only daty firmy a dvěma akcemi (primární tlačítko + inline odkaz). _(zdroj: `business/registrace/spolecnost-byla-jiz-zaregistrovana`)_
+- Model blokující stavové větve registrace (duplicita firmy) s návratovou smyčkou na zadání IČO. _(zdroj: `business/registrace/spolecnost-byla-jiz-zaregistrovana`)_
+- Napojení na ticketovací entitu v Adminu (typ tiketu, číslo tiketu) a proces kontaktování podpory. _(zdroj: `business/registrace/spolecnost-byla-jiz-zaregistrovana`)_
+- Formulář se 4 poli (jméno, příjmení, read-only e-mail, telefon s předvolbou země) a povinnostmi. _(zdroj: `business/registrace/dokonceni-registrace-administrator`)_
+- Model role Administrátor a jejích oprávnění (správa uživatelů, práv, objednávek služeb, kontaktní osoba). _(zdroj: `business/registrace/dokonceni-registrace-administrator`)_
+- Přechod na success obrazovku s novým uživatelem v hlavičce (změna identity po dokončení registrace). _(zdroj: `business/registrace/dokonceni-registrace-administrator`)_
+- Modálový formulář s read-only zobrazením e-mailu, polem telefonu s předvolbou země, dvěma tlačítky (destruktivní/salmon Zrušit vs. teal Vytvořit) a info textem. _(zdroj: `business/registrace/spolecnost-byla-jiz-zaregistrovana-proces-pro-kontaktovani-podpory`)_
+- Stavová obrazovka „tiket vytvořen“ s badge čísla tiketu a odkazem na návrat; evidence vytvořeného tiketu v Adminu (typ Převzetí zaregistrované firmy). _(zdroj: `business/registrace/spolecnost-byla-jiz-zaregistrovana-proces-pro-kontaktovani-podpory`)_
+- Zachycení rozporů text vs. screenshot (chybějící pole, jiná potvrzovací hláška, placeholder GDPR text, nekonzistentní e-maily). _(zdroj: `business/registrace/spolecnost-byla-jiz-zaregistrovana-proces-pro-kontaktovani-podpory`)_
+- Success/koncová obrazovka s velkou ikonou ✓, nadpisem, podtitulkem a dvěma velkými akčními kartami (ikona + titulek + popis). _(zdroj: `business/registrace/registrace-spolecnosti-probehla-uspesne`)_
+- Změna zobrazeného uživatele v hlavičce (ukázat nového administrátora `J Šefík`). _(zdroj: `business/registrace/registrace-spolecnosti-probehla-uspesne`)_
+- Vazby na modul Nákup služeb a na hlavní stránku portálu (přehled účtu). _(zdroj: `business/registrace/registrace-spolecnosti-probehla-uspesne`)_
+- Model přechodného loading stavu (spinner) a kontextových variant success obrazovky (podle „předchozí akce“ – nedokončená odpověď / nabídka / hledání). _(zdroj: `business/specialni-stavy/navratova-stranka-po-prihlaseni-na-soc-site-a-registraci`)_
+- Karty a tlačítka s odkazy na různé cíle (odpověď, detail nabídky, výpis nabídek, poslední hledání), včetně tlačítek mimo hlavní kartu. _(zdroj: `business/specialni-stavy/navratova-stranka-po-prihlaseni-na-soc-site-a-registraci`)_
+- Wireframe/PDF import s označením, že jde o Balsamiq návrh (rozdíly v diakritice a nepřítomné prvky oproti textu) a evidence otevřených otázek. _(zdroj: `business/specialni-stavy/navratova-stranka-po-prihlaseni-na-soc-site-a-registraci`)_
+- Error-state speciální stránka s breadcrumbem, centrovaným nadpisem/textem a primárním tlačítkem. _(zdroj: `business/specialni-stavy/registracni-odkaz-jiz-neni-platny`)_
+- Model expirace/platnosti tokenu (větev platný → potvrzení účtu; neplatný → tato chybová stránka) a vazba na registrační formulář. _(zdroj: `business/specialni-stavy/registracni-odkaz-jiz-neni-platny`)_
+- Evidence wireframe (Balsamiq) původu a otevřených otázek (cíl tlačítka, chování při opakované registraci, kontext breadcrumbu) + zachycení rozdílů mezi AI component listem a wireframem. _(zdroj: `business/specialni-stavy/registracni-odkaz-jiz-neni-platny`)_
+- Modelování více stavů členství (aktivní / neaktivní / pozastavené) jako vlastnosti účtu a odvozování stavů obrazovek (blokované akce, bannery, modaly). _(zdroj: `business/specialni-stavy/stranky-nema-clenstvi`)_
+- Knihovna modálových chybových stavů s variantami tlačítek (Zrušit/Objednat členství, Zpět/Objednat členství, Ok) a vazbou na nákup členství. _(zdroj: `business/specialni-stavy/stranky-nema-clenstvi`)_
+- Šablona Business layoutu (hlavička s user pill + hamburger, stavový pill hlavičky, breadcrumb, patička, mobilní menu drawer s badge). _(zdroj: `business/specialni-stavy/stranky-nema-clenstvi`)_
+- Simulace oprávnění uživatelů účtu (checklist práv ✓/✗, role Administrátor) a vazba na detail uživatele. _(zdroj: `business/specialni-stavy/stranky-nema-clenstvi`)_
+- Správa mock dat peněženky/transakcí a souhrnných karet pro věrné zobrazení screenshotů. _(zdroj: `business/specialni-stavy/stranky-nema-clenstvi`)_
+- Barevné varianty stavu členství (aktivní = zelená/teal, neaktivní = červená, pozastavené = oranžová) včetně pillu v hlavičce a banneru na Home. _(zdroj: `business/specialni-stavy/stranky-pozastavene-clenstvi-ii`)_
+- Info modal „Členství je pozastaveno“ s editovatelným důvodem a seznamem omezených funkcí (data-driven, ne hardcoded). _(zdroj: `business/specialni-stavy/stranky-pozastavene-clenstvi-ii`)_
+- Stejná knihovna blokačních modálů jako u neaktivního členství, ale s jedním tlačítkem (Ok / Zpět) a oranžovým trojúhelníkem. _(zdroj: `business/specialni-stavy/stranky-pozastavene-clenstvi-ii`)_
+- Zobrazení mockupových poznámek (poznámky tvůrců) volitelně jako anotace nad screenshoty. _(zdroj: `business/specialni-stavy/stranky-pozastavene-clenstvi-ii`)_
+- Model oprávnění (role Admin vs. běžný uživatel) a data-driven disabled stavy/seznamy s vysvětlujícími texty (info pruhy, šedé řádky, disabled modaly). _(zdroj: `business/specialni-stavy/uzivatel-nema-prava`)_
+- Knihovna modálů „Možnosti“ s konfigurací povolených akcí podle stavu nabídky a oprávnění. _(zdroj: `business/specialni-stavy/uzivatel-nema-prava`)_
+- Simulace přihlašovacích chybových stavů (deaktivovaný / blokovaný / bez členství) jako větve přihlašovací obrazovky. _(zdroj: `business/specialni-stavy/uzivatel-nema-prava`)_
+- Zobrazení read-only fakturačních a profilových karet a peněženky s podmíněným skrytím akcí podle práv. _(zdroj: `business/specialni-stavy/uzivatel-nema-prava`)_
+- Validátor textů hlášek (překlepy) a možnost poznámek tvůrců (žluté sticky notes) jako overlay. _(zdroj: `business/specialni-stavy/uzivatel-nema-prava`)_
+- Serverový (sdílený) zdroj odpočtu a jeho formátování (dny/hodiny/minuty) + pravidla prodlužování členství a inzerce podle zbývajícího odpočtu. _(zdroj: `business/predstrankapro-firmy-a-home/predstranka`)_
+- Landing-page komponenty: hero s odpočtem, feature mřížka s ikonami, „Co chystáme“ box, sekce zemí s mapami, logo strip, FAQ akordeon s překladovými balíčky. _(zdroj: `business/predstrankapro-firmy-a-home/predstranka`)_
+- Překladové balíčky pro marketingové texty (text výslovně říká: texty brát z překladových balíčků, ne napevno). _(zdroj: `business/predstrankapro-firmy-a-home/predstranka`)_
+- Vazby na registraci, ceník, nákup služeb a přihlášení. _(zdroj: `business/predstrankapro-firmy-a-home/predstranka`)_
+- Business Home dashboard komponenta: hero se stavem členství (relativní + absolutní expirace), dvě primární tlačítka, dlaždice s hodnotami, 2×2 karty přehledů, podmíněné zobrazení podle role (admin vs. podúčet) a stavu členství (aktivní/neaktivní/pozastavené). _(zdroj: `business/predstrankapro-firmy-a-home/aktivni-clenstvi-pohled-administratora`)_
+- Agregace počtů na úrovni celého účtu (ne přihlášeného uživatele). _(zdroj: `business/predstrankapro-firmy-a-home/aktivni-clenstvi-pohled-administratora`)_
+- Datově řízené dlaždice a karty s odkazy na filtrované seznamy a peněženku. _(zdroj: `business/predstrankapro-firmy-a-home/aktivni-clenstvi-pohled-administratora`)_
+- Stavová varianta Business Home pro neaktivní členství (červený pill v hlavičce, červený alert pruh s CTA). _(zdroj: `business/predstrankapro-firmy-a-home/neaktivni-clenstvi-pohled-administratora`)_
+- Vazba CTA na nákup služeb a platební stav (aktivace až po úhradě). _(zdroj: `business/predstrankapro-firmy-a-home/neaktivni-clenstvi-pohled-administratora`)_
+- -Jednotné čisté rendery Home (stejná komponenta pro aktivní/neaktivní/pozastavené stavy s konfigurací barvy/ikony/textu). _(zdroj: `business/predstrankapro-firmy-a-home/neaktivni-clenstvi-pohled-administratora`)_
+- Podmíněné zobrazení dlaždic podle stavu členství a práv. _(zdroj: `business/predstrankapro-firmy-a-home/neaktivni-clenstvi-pohled-administratora`)_
+- Stavová varianta Business Home pro pozastavené členství (oranžový pill s ⓘ a oranžový alert pruh s důvodem + odkazem). _(zdroj: `business/predstrankapro-firmy-a-home/pozastavene-clenstvi-pohled-administratora`)_
+- Datově řízený důvod pozastavení a seznam omezených funkcí. _(zdroj: `business/predstrankapro-firmy-a-home/pozastavene-clenstvi-pohled-administratora`)_
+- Info modal vázaný na hlavičkový pill i odkaz v pruhu. _(zdroj: `business/predstrankapro-firmy-a-home/pozastavene-clenstvi-pohled-administratora`)_
+- Zachování viditelných statistik a peněženky (read-only), blokace akcí vyžadujících aktivní členství. _(zdroj: `business/predstrankapro-firmy-a-home/pozastavene-clenstvi-pohled-administratora`)_
+- Role podúčtu a práva řízená „Právy uživatele“; podmíněné skrývání dlaždic (Dobít ActiBony) a peněžních karet na Home. _(zdroj: `business/predstrankapro-firmy-a-home/aktivni-clenstvi-pohled-uzivatele`)_
+- Knihovna modálů s hláškou o nedostatečném oprávnění k peněžence včetně částky za dobití. _(zdroj: `business/predstrankapro-firmy-a-home/aktivni-clenstvi-pohled-uzivatele`)_
+- Sdílená Home komponenta pro admin/podúčet/aktivní/neaktivní/pozastavené stavy. _(zdroj: `business/predstrankapro-firmy-a-home/aktivni-clenstvi-pohled-uzivatele`)_
+- Evidence „TBD / chybí podklad“ pro stránky bez screenshotů a s nedostatečným popisem (zobrazit ve spec workspace jako neúplné, ne domýšlet UI). _(zdroj: `business/predstrankapro-firmy-a-home/homepage-a-prihlaseni`)_
+- Vazba na Předstránku (sdílený odpočet) a na stavy firemního účtu (aktivní/neaktivní/pozastavené členství). _(zdroj: `business/predstrankapro-firmy-a-home/homepage-a-prihlaseni`)_
+- Placeholder uzel pro přihlášení firmy, který lze později doplnit o skutečný screenshot/specifikaci. _(zdroj: `business/predstrankapro-firmy-a-home/homepage-a-prihlaseni`)_
+- Oddělení přihlášení uchazeče vs. firmy (ověřit, zda chybové modaly v `uzivatel-nema-prava` patří firmám nebo uchazečům). _(zdroj: `business/predstrankapro-firmy-a-home/homepage-a-prihlaseni`)_
+- Landing page komponenty: hero, feature mřížka s ikonami, „Co chystáme“ box, sekce zemí s mapami, logo strip, FAQ akordeon. _(zdroj: `business/predstrankapro-firmy-a-home/pro-firmy`)_
+- Překladové balíčky pro marketingové texty (text výslovně vyžaduje, ne napevno). _(zdroj: `business/predstrankapro-firmy-a-home/pro-firmy`)_
+- Sdílená šablona s Předstránkou (stejný layout, konfigurovatelný hero/odpočet/hlavička) – možnost přepínat stav před/po spuštění. _(zdroj: `business/predstrankapro-firmy-a-home/pro-firmy`)_
+- Vazby na registraci, ceník, nákup služeb, uchazečský portál a přihlášení. _(zdroj: `business/predstrankapro-firmy-a-home/pro-firmy`)_
+- Datově řízený ceník (definice členství, typů inzercí a balíčků ActiBonů) s generováním karet/matic – bez napevno zapsaných řádků v šabloně. _(zdroj: `business/cenik/prehled`)_
+- Stejná komponenta ceníku pro režim „stránka“ (s hlavičkou/patičkou) i „modal“ (vlastní hlavička „Ceník“ + X + tlačítko Zavřít). _(zdroj: `business/cenik/prehled`)_
+- Napojení ikon ⓘ na info modaly a tlačítka Porovnání na srovnávací tabulku. _(zdroj: `business/cenik/prehled`)_
+- Výpočet/načítání přeškrtnutých původních cen a % slev, formátování Kč a AB. _(zdroj: `business/cenik/prehled`)_
+- Generování srovnávací matice z definice členství (datový model úrovní a jejich vlastností) – řádky/sloupce datově, ne napevno. _(zdroj: `business/cenik/porovnani`)_
+- Render hodnot typu ✓/×/počet/text, přeškrtnuté původní ceny a % slev. _(zdroj: `business/cenik/porovnani`)_
+- Sdílená komponenta ceníku v režimu stránka/modál včetně přepínání Přehled ↔ Porovnání. _(zdroj: `business/cenik/porovnani`)_
+- Ikony ⓘ s vazbou na info modaly. _(zdroj: `business/cenik/porovnani`)_
+- Knihovna info modálů s titulem „Info“, podtitulem, volitelným podnadpisem a odrážkami; konfigurace textů datově (per položka ceníku). _(zdroj: `business/cenik/info-a-napoveda`)_
+- Vazba ikony ⓘ u libovolné položky ceníku na klíč vysvětlení (topic ID), včetně pokrytí všech položek s ⓘ (i těch, co na stránce chybí). _(zdroj: `business/cenik/info-a-napoveda`)_
+- Zavírání modalu (X / mimo / Esc) a návrat na ceník bez ztráty stavu (i v modálním ceníku). _(zdroj: `business/cenik/info-a-napoveda`)_
+- Překladové balíčky pro texty nápovědy. _(zdroj: `business/cenik/info-a-napoveda`)_
+- Statický informační modal s hlavičkou, X a patičkovým tlačítkem `Zavřít`. _(zdroj: `business/cenik/modalni-okno-specialni-slevy`)_
+- Tabulka slev s původní přeškrtnutou cenou a zvýhodněnou cenou. _(zdroj: `business/cenik/modalni-okno-specialni-slevy`)_
+- Seznam číselníkových hodnot (právní formy 100/101/104) s popisem. _(zdroj: `business/cenik/modalni-okno-specialni-slevy`)_
+- Vazba na pravidlo automatické slevy podle právní formy subjektu (bez zadávání kódu). _(zdroj: `business/cenik/modalni-okno-specialni-slevy`)_
+- Stránkový formulář s dvěma kartami (Objednávka / Souhrn), selecty s ikonami a placeholder textem, cenovým souhrnem (bez DPH, DPH 21 %, celkem) a tlačítkem `Pokračovat`. _(zdroj: `business/nakup-sluzeb/stranka-nakup-sluzeb-v-defaultnim-stavu`)_
+- Reaktivní přepočet ceny při změně členství/ActiBonů. _(zdroj: `business/nakup-sluzeb/stranka-nakup-sluzeb-v-defaultnim-stavu`)_
+- Validace promo kódu na serveru a napojení na stavy `Souhrn - Promokody`. _(zdroj: `business/nakup-sluzeb/stranka-nakup-sluzeb-v-defaultnim-stavu`)_
+- Blok fakturačního subjektu s vazbou na účet + edit affordance. _(zdroj: `business/nakup-sluzeb/stranka-nakup-sluzeb-v-defaultnim-stavu`)_
+- Hlavička/patička Business prostředí a breadcrumb. _(zdroj: `business/nakup-sluzeb/stranka-nakup-sluzeb-v-defaultnim-stavu`)_
+- Stavy nedokončené objednávky (odkaz na stránky Offline převod / Nedokončená online platba). _(zdroj: `business/nakup-sluzeb/stranka-nakup-sluzeb-v-defaultnim-stavu`)_
+- Komponenta souhrnu jako jediný zdroj částky (stav objednávky) s dopočtem DPH 21 %, skrytím prázdných řádků a vazbou na rekapitulaci/platbu. _(zdroj: `business/nakup-sluzeb/souhrn`)_
+- Blok fakturačního subjektu s checkboxem viditelným jen pro firmu a warning boxem s odkazem na obchodní podmínky. _(zdroj: `business/nakup-sluzeb/souhrn`)_
+- Nástroj na evidenci mockupových nekonzistencí (Google vs. Microsoft, chybějící řádek Délka, text vs. screenshot popis warningu). _(zdroj: `business/nakup-sluzeb/souhrn`)_
+- Variantní komponenta souhrnu s konfigurovatelným badgem/pruhem (`Nabídka na míru`, `Sleva na objednávku`) a pravidlem skrývání prázdných řádků. _(zdroj: `business/nakup-sluzeb/souhrn-stavy-summary-listu`)_
+- Řádky položek s podřádky složení a volitelnou červenou slevou; dopočet DPH 21 % a celkové ceny. _(zdroj: `business/nakup-sluzeb/souhrn-stavy-summary-listu`)_
+- Evidence rozporu mezi textem (akce/roční členství) a screenshotem (nabídka na míru/sleva) jako mockupová nejasnost. _(zdroj: `business/nakup-sluzeb/souhrn-stavy-summary-listu`)_
+- Varianta souhrnu pro Nabídku na míru (jedna souhrnná položka s podřádky: členství, AB, kompenzace AB; dopočet DPH 21 %). _(zdroj: `business/nakup-sluzeb/souhrn-nabidka-na-miru`)_
+- Komponenta promo kódu ve stavu uplatněno (ikona zaškrtnutí, kód, popis, koš) s napojením na serverovou validaci. _(zdroj: `business/nakup-sluzeb/souhrn-nabidka-na-miru`)_
+- Vyplněné interní číslo objednávky a select platební metody s logem banky. _(zdroj: `business/nakup-sluzeb/souhrn-nabidka-na-miru`)_
+- Pravidlo vzájemného vyloučení Nabídky na míru a standardního balíčku. _(zdroj: `business/nakup-sluzeb/souhrn-nabidka-na-miru`)_
+- Evidence nejasnosti 50 000 vs. 60 000 AB a chybějících stavů (checkbox veřejné správy, warning). _(zdroj: `business/nakup-sluzeb/souhrn-nabidka-na-miru`)_
+- Stránka detailu objednávky s hlavičkou metadat (stavový badge `Čeká na platbu`), souhrnem položek/cen, platebním blokem (VS, účet, SWIFT, IBAN, QR) a blokem dokladů s downloadem. _(zdroj: `business/nakup-sluzeb/offline-prevod`)_
+- Modály: potvrzovací storno (`Ponechat` / `Stornovat`) a výběr banky pro online platbu (radio seznam, disabled `Zaplatit` do výběru). _(zdroj: `business/nakup-sluzeb/offline-prevod`)_
+- Stavy objednávky: `Čeká na platbu` → `zaplaceno` (auto po spárování), `stornováno`; blokace nové objednávky při existující nedokončené. _(zdroj: `business/nakup-sluzeb/offline-prevod`)_
+- Vazby na proforma fakturu/QR a na stránky Rekapitulace / Nedokončená online platba / Detail objednávky. _(zdroj: `business/nakup-sluzeb/offline-prevod`)_
+- Evidence rozporu textu (`Modální okno` s platebními údaji) vs. screenshotů (storno + banky). _(zdroj: `business/nakup-sluzeb/offline-prevod`)_
+- Komponenta fakturačního subjektu s režimy: dropdown výběr / read-only s edit ikonou, a podmíněným checkboxem veřejné správy (viditelný jen pro firmu) ve stavech nezaškrtnuto/zaškrtnuto. _(zdroj: `business/nakup-sluzeb/souhrn-stavy-fakturacniho-subjektu`)_
+- Vazba na účet firmy a na úpravu fakturačních údajů (kniha Můj účet). _(zdroj: `business/nakup-sluzeb/souhrn-stavy-fakturacniho-subjektu`)_
+- Evidence rozporu „nemění se v objednávce“ vs. edit/dropdown UI a chybějícího screenshotu ne-firemního subjektu. _(zdroj: `business/nakup-sluzeb/souhrn-stavy-fakturacniho-subjektu`)_
+- Komponenta promo kódu s inputem, tlačítkem `Uplatnit`, validací na serveru, error stavem (červený rámeček + hláška) a aplikovaným řádkem (ikona fajfky, kód, popis benefitu, koš). _(zdroj: `business/nakup-sluzeb/souhrn-promokody`)_
+- Podpora typů kódu a navazujících potvrzovacích modálů (Nepodmíněný / Podmíněný / Nabídka na míru). _(zdroj: `business/nakup-sluzeb/souhrn-promokody`)_
+- Evidence nejasností: jednotný popis benefitu GTUDI500, více uplatněných kódů, prázdný vstup. _(zdroj: `business/nakup-sluzeb/souhrn-promokody`)_
+- Modální rekapitulace s readonly souhrnem fakturačních údajů, řádků objednávky a dopočtem DPH, řádkem platební metody a povinným potvrzovacím checkboxem. _(zdroj: `business/nakup-sluzeb/rekapitulace-objednavky`)_
+- Validace checkboxu před odesláním + větvení na online platební bránu vs. vytvoření offline objednávky s proforma fakturou. _(zdroj: `business/nakup-sluzeb/rekapitulace-objednavky`)_
+- Vazby na stránky Offline převod / Nedokončená online platba a na souhrn jako zdroj částky. _(zdroj: `business/nakup-sluzeb/rekapitulace-objednavky`)_
+- Evidence mockupových nekonzistencí (aritmetika 64 999 vs. 45 999, chybějící doba členství, rozdílné texty checkboxu). _(zdroj: `business/nakup-sluzeb/rekapitulace-objednavky`)_
+- Select platební metody s ikonou, názvem a popisem; hodnoty pro bankovní převod (konkrétní banka), offline Proforma faktura a Platební karta. _(zdroj: `business/nakup-sluzeb/souhrn-stavy-platebni-metody`)_
+- Podmíněný warning box (první objednávka, bankovní převody) s odkazem na obchodní podmínky a žlutý štítek `Pouze u první platby`. _(zdroj: `business/nakup-sluzeb/souhrn-stavy-platebni-metody`)_
+- Modal výběr banky (radio seznam 6 bank) s vazbou na vybranou hodnotu; případně sjednotit s modalem `Platba online` (tlačítka Zrušit/Zaplatit). _(zdroj: `business/nakup-sluzeb/souhrn-stavy-platebni-metody`)_
+- Pravidlo dostupnosti metod podle státu a členství + vizuálně odlišený disabled stav (chybí vizuál). _(zdroj: `business/nakup-sluzeb/souhrn-stavy-platebni-metody`)_
+- Evidence rozporů: chybějící Splátky, Microsoft vs. Google, dvojí modal. _(zdroj: `business/nakup-sluzeb/souhrn-stavy-platebni-metody`)_
+- Stav objednávky `Čeká na platbu` pro online platbu (bez platebních údajů/QR/dokladů) vs. offline varianta (s proforma fakturou) – jeden detail objednávky s podmíněnými bloky. _(zdroj: `business/nakup-sluzeb/nedokoncena-online-platba`)_
+- Akce `Zaplatit` (znovu) → modal výběr banky s radio seznamem a disabled `Zaplatit` do výběru banky; akce `Zrušit` → potvrzovací storno modal. _(zdroj: `business/nakup-sluzeb/nedokoncena-online-platba`)_
+- Blokace nové objednávky při existující nedokončené objednávce (stavový automat objednávky: rozpracovaná / čeká na platbu / zaplaceno / stornováno). _(zdroj: `business/nakup-sluzeb/nedokoncena-online-platba`)_
+- Evidence rozporu textu (modal s platebními údaji vs. storno + banky; `Pokračovat` vs. `Zrušit`). _(zdroj: `business/nakup-sluzeb/nedokoncena-online-platba`)_
+- Komponenta objednávky s selecty členství a ActiBonů (ikona, popis, cena, přeškrtnutá cena, sleva %, koš, badge `Zdarma`). _(zdroj: `business/nakup-sluzeb/objednavka`)_
+- Stavové bannery členství (aktivní růžový / končící oranžový) s tierem, expirací `Vyprší za X dní <datum> v 1:59`, info ⓘ a texty o prodloužení/vyšším členství/bonusech. _(zdroj: `business/nakup-sluzeb/objednavka`)_
+- Info pruh o kompenzaci AB (5600 AB / 56 AB za den) a stav `Máte maximální možné členství`. _(zdroj: `business/nakup-sluzeb/objednavka`)_
+- Pravidla: zákaz nižšího členství před vypršením, maximální tier, kompenzace AB, přepočet ceny včetně DPH 21 % shodný se souhrnem a rekapitulací. _(zdroj: `business/nakup-sluzeb/objednavka`)_
+- Model tierů a balíčků ActiBonů včetně vazby balíček → členství zdarma. _(zdroj: `business/nakup-sluzeb/objednavka`)_
+- Evidence mockupových rozporů (popisy obrázků vs. skutečnost, MAXI maximum vs. vyšší členství, chybějící Délka). _(zdroj: `business/nakup-sluzeb/objednavka`)_
+- Komponenta výběru ActiBonů (select balíčků / počet) s dopočtem ceny, zobrazením AB zdarma a validací rozsahu. _(zdroj: `business/nakup-sluzeb/objednavka-vyber-actibonu`)_
+- Vazba na souhrn (okamžitý přepočet) a na stav aktivního členství (blokace členství, dostupné AktiBony). _(zdroj: `business/nakup-sluzeb/objednavka-vyber-actibonu`)_
+- Evidence rozporu: duplicitní/neodpovídající screenshot vs. text, chybějící UI pro `Počet ActiBonů` a AB zdarma. _(zdroj: `business/nakup-sluzeb/objednavka-vyber-actibonu`)_
+- Model modalu s balíčky členství (tabulka řádků: název, benefity, AB, cena, přeškrtnutá cena, % slevy, badge stavu). _(zdroj: `business/nakup-sluzeb/objednavka-vyber-clenstvi`)_
+- Stavové varianty modalu (aktivní členství / končící členství / prodloužení / downgrade varování) a vnořený potvrzovací modal. _(zdroj: `business/nakup-sluzeb/objednavka-vyber-clenstvi`)_
+- Chybový inline alert v objednávkovém formuláři (neplatný promo kód) a napojení na „Porovnání členství“. _(zdroj: `business/nakup-sluzeb/objednavka-vyber-clenstvi`)_
+- Evidence toho, které screenshoty v BookStacku nesedí k popisu (potřeba doplnit/opravit zdroj). _(zdroj: `business/nakup-sluzeb/objednavka-vyber-clenstvi`)_
+- Model modalu s info hláškou a selectable seznamem balíčků (částka AB, cena, % výhodnosti, bonus členství). _(zdroj: `business/nakup-sluzeb/podmineny`)_
+- Validace podmínky promo kódu vůči vybranému balíčku a přepočet objednávky. _(zdroj: `business/nakup-sluzeb/podmineny`)_
+- Zobrazení rozdílu mezi textovou specifikací a screenshotem (verzování hodnot: 10 000/18 000 AB, 100 000/120 000 AB). _(zdroj: `business/nakup-sluzeb/podmineny`)_
+- Success modal s kódem a bonusem; stavový přepočet souhrnu/rekapitulace objednávky. _(zdroj: `business/nakup-sluzeb/nepodmineny`)_
+- Typy promo kódů (nepodmíněný vs podmíněný vs nabídka na míru) jako společný model. _(zdroj: `business/nakup-sluzeb/nepodmineny`)_
+- Speciální typ promo kódu s vlastní rekapitulací (členství + ActiBony + cenový rozpis) a náhradou standardního balíčku. _(zdroj: `business/nakup-sluzeb/nabidka-na-miru`)_
+- Obecný potvrzovací modal promo kódu s dvěma akcemi a výpočtem DPH. _(zdroj: `business/nakup-sluzeb/nabidka-na-miru`)_
+- Vizuální model firemního portálu s hlavičkou (logo, notifikace, uživatelský chip, hamburger), breadcrumbem, kartovým seznamem sekcí a patičkou. _(zdroj: `business/muj-ucet-sUe/rozcestnik`)_
+- Routing na kapitoly a přihlašovací stav uživatele. _(zdroj: `business/muj-ucet-sUe/rozcestnik`)_
+- Vícekrokový modální wizard se stavem (balíček, platební metoda, fakturační údaje, objednávka, hotovo) a s výpočtem DPH/ceny. _(zdroj: `business/muj-ucet-sUe/proces-nakupu-actibonu`)_
+- Blokační modaly s ikonami stavu a dvěma akcemi (Zrušit / Vyřídit objednávku). _(zdroj: `business/muj-ucet-sUe/proces-nakupu-actibonu`)_
+- Model balíčků ActiBonů (AB, cena, bonus %, členství zdarma) a fakturačních subjektů. _(zdroj: `business/muj-ucet-sUe/proces-nakupu-actibonu`)_
+- Evidence nekonzistentních mock dat mezi kroky jako upozornění pro modelování. _(zdroj: `business/muj-ucet-sUe/proces-nakupu-actibonu`)_
+- Obrazovka peněženky s hero zůstatkem, dvěma souhrnnými kartami, seznamem transakcí a prázdným stavem. _(zdroj: `business/muj-ucet-sUe/hlavni-stranka-vypis-transakci`)_
+- Samostatný výpis transakcí se stránkováním (a případně doplnit filtry, které text zmiňuje, ale screenshot neukazuje). _(zdroj: `business/muj-ucet-sUe/hlavni-stranka-vypis-transakci`)_
+- Propojení na modální proces nákupu ActiBonů a na detail objednávky. _(zdroj: `business/muj-ucet-sUe/hlavni-stranka-vypis-transakci`)_
+- Upozornění na nekonzistentní mock hodnoty (nesouhlasící součty). _(zdroj: `business/muj-ucet-sUe/hlavni-stranka-vypis-transakci`)_
+- Seznam objednávek s tab-filtry podle stavu, barevnými stavovými badge a částkami; klikací řádky na detail. _(zdroj: `business/muj-ucet-sUe/vypis`)_
+- Datový model objednávky (číslo, datum/čas, stav, částka) a vazba na detail objednávky. _(zdroj: `business/muj-ucet-sUe/vypis`)_
+- Rozlišení mock/realistických počtů tabů (upozornit na nekonzistenci 48). _(zdroj: `business/muj-ucet-sUe/vypis`)_
+- Stavový automat objednávky (Zaplacená / Čeká na platbu proforma / Čeká na platbu online / Zrušená) s podmíněnými akcemi a dokumenty. _(zdroj: `business/muj-ucet-sUe/detail-Usw`)_
+- Modální dialogy pro výběr banky (radio + disabled primary), potvrzení platby s možností změnit metodu, potvrzení storna (destruktivní červené tlačítko) a success modal. _(zdroj: `business/muj-ucet-sUe/detail-Usw`)_
+- Sekce dokladů ke stažení, platebních údajů a QR kódu; šablona souhrnu objednávky s DPH. _(zdroj: `business/muj-ucet-sUe/detail-Usw`)_
+- Pravidlo blokace storna u zaplacené objednávky (doplnit chybějící obrazovku). _(zdroj: `business/muj-ucet-sUe/detail-Usw`)_
+- Dvojí render stejné stránky podle role (admin vs běžný uživatel) s podmíněnými akcemi a info bannerem. _(zdroj: `business/muj-ucet-sUe/vypis-hBL`)_
+- Seznam uživatelů se stavovými badge (Administrátor, Odkaz vypršel, Čeká na potvrzení emailu, Neaktivní), počítadlem limitu (5/5) a klikacími řádky. _(zdroj: `business/muj-ucet-sUe/vypis-hBL`)_
+- Propojení na Nový uživatel, Detail uživatele a Práva uživatele. _(zdroj: `business/muj-ucet-sUe/vypis-hBL`)_
+- Formulář s povinnými poli, selectem předvolby telefonu a hierarchickými checkboxy práv. _(zdroj: `business/muj-ucet-sUe/novy-uzivatel`)_
+- Dvoukrokové potvrzení (confirm modal → success modal) a odeslání registračního odkazu s expirací 48 h. _(zdroj: `business/muj-ucet-sUe/novy-uzivatel`)_
+- Stav uživatele „čeká na potvrzení“ a návaznost na výpis/detail uživatele. _(zdroj: `business/muj-ucet-sUe/novy-uzivatel`)_
+- Detail entity uživatele se stavovým automatem (čeká na potvrzení / odkaz vypršel / aktivní / neaktivní), právy s ✓/✗ a stavem členství účtu (blokace úprav). _(zdroj: `business/muj-ucet-sUe/detail-uzivatele`)_
+- Modaly „Nový registrační odkaz“ (potvrzení + úspěch) a „Možnosti“ s disabled položkami a vysvětlujícím textem. _(zdroj: `business/muj-ucet-sUe/detail-uzivatele`)_
+- Hlavičkové výstražné štítky stavu členství a render podle role uživatele (admin vs běžný). _(zdroj: `business/muj-ucet-sUe/detail-uzivatele`)_
+- Blokační modaly s ikonou stavu (error banner vs warning ikona), vysvětlujícím textem, případně odkazem a primárním tlačítkem Ok. _(zdroj: `business/muj-ucet-sUe/novy-uzivatel-nelze-pridat`)_
+- Model limitu uživatelů podle členství a stavu členství (aktivní / pozastavené / neaktivní) s napojením na nákup služeb. _(zdroj: `business/muj-ucet-sUe/novy-uzivatel-nelze-pridat`)_
+- Evidence chybějícího/chybného screenshotu pro neaktivní členství (potřeba doplnit zdroj). _(zdroj: `business/muj-ucet-sUe/novy-uzivatel-nelze-pridat`)_
+- Modelace modálních dialogů s více kroky (formulář → potvrzení → success) a jejich stavů (default/disabled/required/read-only). _(zdroj: `business/muj-ucet-sUe/editace-udaju-uzivatele`)_
+- Validace povinných polí a telefonního pole s předvolbou. _(zdroj: `business/muj-ucet-sUe/editace-udaju-uzivatele`)_
+- Evidence přesných labelů, tlačítek a hlášek včetně variant (starší/novější znění). _(zdroj: `business/muj-ucet-sUe/editace-udaju-uzivatele`)_
+- Návaznost na entitu uživatele a na stránku Detail uživatele. _(zdroj: `business/muj-ucet-sUe/editace-udaju-uzivatele`)_
+- Modelace checkboxových oprávnění s hierarchickým odsazením a vazbou na roli administrátora (invariant „alespoň jeden administrátor“). _(zdroj: `business/muj-ucet-sUe/prava-uzivatele`)_
+- Zobrazení modálních kroků formulář → potvrzení → success. _(zdroj: `business/muj-ucet-sUe/prava-uzivatele`)_
+- Evidence přesných labelů práv a okamžité platnosti změn. _(zdroj: `business/muj-ucet-sUe/prava-uzivatele`)_
+- Vazba na entitu uživatele a jeho oprávnění (boolean příznaky). _(zdroj: `business/muj-ucet-sUe/prava-uzivatele`)_
+- Modelace modalu s menu akcemi podmíněným stavem entity (aktivní/neaktivní) a vícestupňovým wizardem (výběr → potvrzení → success). _(zdroj: `business/muj-ucet-sUe/moznosti-RVw`)_
+- Validace: povinný radio výběr náhradníka, povinný checkbox nevratnosti, blokace posledního administrátora. _(zdroj: `business/muj-ucet-sUe/moznosti-RVw`)_
+- Převod vazeb (nabídky uživatele → náhradník) jako modelovaná operace. _(zdroj: `business/muj-ucet-sUe/moznosti-RVw`)_
+- Evidence přesných textů dialogů a rozdílů mezi verzemi screenshotů. _(zdroj: `business/muj-ucet-sUe/moznosti-RVw`)_
+- Karta seznamu s badges (stavové štítky různých barev) a inline alert banery (červený/oranžový) vázané na stav entity. _(zdroj: `business/muj-ucet-sUe/firmy-a-subjekty-vypis`)_
+- Model stavového automatu firmy (Aktivní / Neaktivní / Čeká na schválení / Nebyla schválena) a vazby na tiket schválení. _(zdroj: `business/muj-ucet-sUe/firmy-a-subjekty-vypis`)_
+- Zobrazení breadcrumbu, horního pásu s CTA a patičky veřejné/Business šablony. _(zdroj: `business/muj-ucet-sUe/firmy-a-subjekty-vypis`)_
+- Evidence mock dat odděleně od reálných pravidel (IČO, e-maily, telefony). _(zdroj: `business/muj-ucet-sUe/firmy-a-subjekty-vypis`)_
+- Vícekrokový wizard s externím načtením dat podle IČO (simulace rejstříku) a mezikrokem „Společnost nalezena“. _(zdroj: `business/muj-ucet-sUe/registrace-nove-firmy`)_
+- Modální potvrzení s rekapitulací údajů, oranžovým info alertem a povinným checkboxem. _(zdroj: `business/muj-ucet-sUe/registrace-nove-firmy`)_
+- Stavový automat firmy (čeká na schválení → aktivní/nebyla schválena) provázaný s výpisem. _(zdroj: `business/muj-ucet-sUe/registrace-nove-firmy`)_
+- Zobrazení breadcrumbu, karty firmy a info panelu s instrukcemi. _(zdroj: `business/muj-ucet-sUe/registrace-nove-firmy`)_
+- Modální detail entity s read-only řádky (ikona + label + hodnota), stavovým badge a kondicionálními alerty (červený/oranžový) a patičkou tlačítek podle stavu. _(zdroj: `business/muj-ucet-sUe/detail-firmy`)_
+- Stavový automat firmy a vazba na navazující akce (Smazat/Aktivovat/Deaktivovat). _(zdroj: `business/muj-ucet-sUe/detail-firmy`)_
+- Info tooltipy u `Typ firmy` a `Stav`. _(zdroj: `business/muj-ucet-sUe/detail-firmy`)_
+- Kontextové modální menu s položkami podmíněnými stavem entity a ikonami. _(zdroj: `business/muj-ucet-sUe/moznosti-firmy`)_
+- Návaznost na akční toky (aktivace/deaktivace/smazání) jako samostatné uzly. _(zdroj: `business/muj-ucet-sUe/moznosti-firmy`)_
+- Dvoukrokový potvrzovací dialog (potvrzení → success) s názvem entity v těle i výsledku. _(zdroj: `business/muj-ucet-sUe/aktivovat-firmu`)_
+- Stavový přechod entity Neaktivní → Aktivní a promítnutí do Detailu/Výpisu. _(zdroj: `business/muj-ucet-sUe/aktivovat-firmu`)_
+- Evidence přesných textů hlášek. _(zdroj: `business/muj-ucet-sUe/aktivovat-firmu`)_
+- Dvou-/tříkrokový dialog (potvrzení → blokace nebo success) s důvodem blokace. _(zdroj: `business/muj-ucet-sUe/deaktivovat-firmu`)_
+- Business pravidlo blokace vázané na vazbu firma ↔ inzertní profil. _(zdroj: `business/muj-ucet-sUe/deaktivovat-firmu`)_
+- Stavový přechod Aktivní → Neaktivní. _(zdroj: `business/muj-ucet-sUe/deaktivovat-firmu`)_
+- Dialog s podmíněně aktivním tlačítkem (checkbox gate) a varovným žlutým pruhem. _(zdroj: `business/muj-ucet-sUe/smazat-firmu`)_
+- Blokace akce s důvodem (vazba na inzertní profil). _(zdroj: `business/muj-ucet-sUe/smazat-firmu`)_
+- Success stav a odstranění entity z výpisu. _(zdroj: `business/muj-ucet-sUe/smazat-firmu`)_
+- Evidence přesných textů (včetně rozdílu tečky). _(zdroj: `business/muj-ucet-sUe/smazat-firmu`)_
+- Stránka detailu entity s read-only řádky, stavovým badge a podmíněnými alert banery + hlavičkovým chipem (stav členství). _(zdroj: `business/muj-ucet-sUe/detail-TBt`)_
+- Vrstvení hodnot (originál z rejstříku / manuálně upraveno / čeká na schválení) s barevným kódováním a legendou. _(zdroj: `business/muj-ucet-sUe/detail-TBt`)_
+- Stavový automat ověření firmy (Neověřeno / Nepodařilo se ověřit / Ověřeno bankou / Ověřeno datovou schránkou) a vazba na ověřovací modal a úpravu fakturačních údajů. _(zdroj: `business/muj-ucet-sUe/detail-TBt`)_
+- Evidence datumů (registrace, ověření, aktualizace z rejstříku). _(zdroj: `business/muj-ucet-sUe/detail-TBt`)_
+- Vícekrokový modální wizard (warning → form → confirm → success) s přesnými labely a povinnými poli. _(zdroj: `business/muj-ucet-sUe/uprava-fakturacnich-udaju`)_
+- Modelace změnové vrstvy a tiketu na schválení (vazba na stránku Fakturační údaje a barevné zobrazení hodnot). _(zdroj: `business/muj-ucet-sUe/uprava-fakturacnich-udaju`)_
+- Varování specifická pro pole (DIČ → interní kontrola 48 h) a našeptávač/vícenásobná hodnota pole (Město). _(zdroj: `business/muj-ucet-sUe/uprava-fakturacnich-udaju`)_
+- Evidence přesných textů a rozporů text vs screenshot. _(zdroj: `business/muj-ucet-sUe/uprava-fakturacnich-udaju`)_
+- Modální wizard ověření (info → odeslání kódu → zadání kódu → success/error) s přesnými texty a ikonami. _(zdroj: `business/muj-ucet-sUe/nepodarilo-se-overit`)_
+- Stavový automat ověření firmy a počítadlo pokusů s limitem (i když UI hláška není doložena, byznys pravidlo ano). _(zdroj: `business/muj-ucet-sUe/nepodarilo-se-overit`)_
+- Vazba na datovou schránku jako externí kanál doručení kódu (simulace). _(zdroj: `business/muj-ucet-sUe/nepodarilo-se-overit`)_
+- Evidence rozdílů mezi textem a screenshoty (vyplněný kód, limit pokusů). _(zdroj: `business/muj-ucet-sUe/nepodarilo-se-overit`)_
+- Model modálního průvodce s více kroky a historií `Zpět`, včetně disabled stavů tlačítek podle výběru, oranžových varovných bannerů, povinného checkboxu a výsledkového stavu se zelenou fajfkou. _(zdroj: `business/muj-ucet-sUe/firma-zmena`)_
+- Demo data firem s IČO/DIČ a vazba profil→firma; schopnost zobrazit "před → po" přechod (šipka) a vázané vedlejší efekty (ukončení nabídek). _(zdroj: `business/muj-ucet-sUe/firma-zmena`)_
+- Podpora modalu se záložkami (Dle firmy / Vlastní) přepínajícími obsah, radio seznamu vs formuláře s povinností (`*`), info boxu s odkazem, dynamického přidávání odkazů (`+ Přidat další`), a větvení podle režimu/typu změny. _(zdroj: `business/muj-ucet-sUe/nazev-profilu-zmena`)_
+- Zobrazení stavu "čeká na schválení" a vazby na událost schvalovacího tiketu. _(zdroj: `business/muj-ucet-sUe/nazev-profilu-zmena`)_
+- Víceúrovňové modální pickery (modal nad modalem), mřížka voleb s jednotlivým výběrem, multi-select checkbox seznam, štítky s odebráním, podmíněný blokující modal (povinný checkbox + destruktivní červené tlačítko) a vázaný side-effect (ukončení nabídek). _(zdroj: `business/muj-ucet-sUe/dalsi-udaje-uprava`)_
+- Číselníky rozsahů a oborů činnosti; validace povinných polí. _(zdroj: `business/muj-ucet-sUe/dalsi-udaje-uprava`)_
+- Stavově řízené modální menu (položky enabled/disabled s oranžovou vysvětlující hláškou podle stavu entity), generický potvrzovací a výsledkový modal, destruktivní akce s odlišným vizuálem, stavový automat profilu (aktivní/neaktivní/čeká na schválení). _(zdroj: `business/muj-ucet-sUe/nastaveni-profilu-aktivace-deaktivace-smazani`)_
+- Model menu s položkami, které lze podmíněně zašednout a nahradit podtitulek oranžovou hláškou podle stavu entity (stavový automat profilu); evidence, které položky jsou vázané na stav "čeká na schválení". _(zdroj: `business/muj-ucet-sUe/moznosti-a-zakladni-udaje-stavy`)_
+- Šablonována karta detailu události s hlavičkou, oznámením (barevná tečka + text/odkaz), metadata řádky, vloženou kartou nabídky, sekcí dalších informací a akčním panelem; stavové štítky (modrý/zelený/červený/šedý) a větvení obsahu podle stavu události; chatovou akci. _(zdroj: `business/muj-ucet-sUe/udalosti-odblokovani-nabidky`)_
+- Model jedné sdílené komponenty „detail/náhled nabídky“ použitelné v modálu i na veřejné stránce (varianty: logo/bez loga, Významný inzerent, štítky Horká nabídka/tip). _(zdroj: `business/nabidky-4To/nahled-nabidky`)_
+- Podmíněné renderování sekcí podle vyplnění (koncept → červené „Povinná položka“) a podle typu práce (pravidelné pracoviště / cestování / z domova). _(zdroj: `business/nabidky-4To/nahled-nabidky`)_
+- Stavové bannery blokace (červený/oranžový) s odkazem a odpočtem, včetně mock režimu data. _(zdroj: `business/nabidky-4To/nahled-nabidky`)_
+- Modál s patičkou a tlačítkem „Možnosti“ napojeným na stavový automat akcí (bez rekurzivního Náhledu). _(zdroj: `business/nabidky-4To/nahled-nabidky`)_
+- Náhledová galerie/lightbox komponenta pro zobrazení full modálu nad výpisem. _(zdroj: `business/nabidky-4To/nahled-nabidky`)_
+- Stavový automat entity Nabídka s 4 stavy a mapou dostupných akcí + oprávnění (odblokování). _(zdroj: `business/nabidky-4To/stavy-nabidky`)_
+- Výpisová komponenta se záložkami (Aktivní / Neaktivní / Koncepty), počty, badge typu inzerce (PLATINUM/GOLD/SILVER/BRONZE), datem/odpočtem, filtrem a stránkováním. _(zdroj: `business/nabidky-4To/stavy-nabidky`)_
+- Banner „Blokované nabídky“ vázaný na počet blokovaných nabídek k řešení. _(zdroj: `business/nabidky-4To/stavy-nabidky`)_
+- Karty nabídky s ikonami atributů a variantami podle stavu (koncept bez lokalit). _(zdroj: `business/nabidky-4To/stavy-nabidky`)_
+- Modál filtrů s poli, která otevírají výběrové seznamy, a chip UI se štítky a křížky (multi/remove) + dynamický počet výsledků v CTA. _(zdroj: `business/nabidky-4To/filtry-a-hledani`)_
+- Filtrační engine nad nabídkami (kontaktní osoba, inzertní profil, typ inzerce, typ úvazku) a fulltextové hledání podle pozice/adresy/lokality. _(zdroj: `business/nabidky-4To/filtry-a-hledani`)_
+- Skupinový výpis výsledků hledání se stavovými štítky (Aktivní/Neaktivní/Koncept) a ikonami atributů. _(zdroj: `business/nabidky-4To/filtry-a-hledani`)_
+- Zobrazení aktivních filtrů jako řádku chipů nad výpisem. _(zdroj: `business/nabidky-4To/filtry-a-hledani`)_
+- Možnost modelovat „placeholder/čeká na podklad“ obrazovku (login + TODO dashboard) bez vymyšlených KPI. _(zdroj: `admin/homepage/homepage-login-a-dashboard`)_
+- Obecná admin navigační kostra (topbar + levé menu) jako sdílený layout pro Admin portál. _(zdroj: `admin/homepage/homepage-login-a-dashboard`)_
+- Model tiketu jako stavového automatu (4 stavy + výsledek Schváleno/Zamítnuto), přechody, uzamčení řešitelem, e-mailové notifikace jako hrany. _(zdroj: `admin/tikety-r16/tikety-obecne`)_
+- Knihovna modalů: Zpracovat (akční menu), Parametry (textarea/radio/select/checkbox), Souhrn (potvrzení), Výsledek (check + Ok), Nápověda. _(zdroj: `admin/tikety-r16/tikety-obecne`)_
+- Sdílený layout Admin portálu (topbar + sidebar) a komponenta detailu tiketu jako karty/stránky s odkazy na entity. _(zdroj: `admin/tikety-r16/tikety-obecne`)_
+- Karta entity firmy se sekcemi (ikony + klíč-hodnota řádky), badge stavu účtu, seznam podřízených bankovních účtů s add/remove akcemi. _(zdroj: `admin/tikety-r16/tikety-inzerent`)_
+- Vazba z tiketu na entitu firmy (deep link) a zpět. _(zdroj: `admin/tikety-r16/tikety-inzerent`)_
+- Modul pro TODO/nezdokumentované akce (Historie/Možnosti) bez vymýšlení obsahu. _(zdroj: `admin/tikety-r16/tikety-inzerent`)_
+- Univerzální „dlouhý read-only detail“ s ikonovými řádky klíč-hodnota, štítky dovedností, checkboxy benefitů a sekcemi s šedými pruhy. _(zdroj: `admin/tikety-r16/tikety-nabidka`)_
+- Vazba tiket ↔ nabídka ↔ inzerent. _(zdroj: `admin/tikety-r16/tikety-nabidka`)_
+- Stránkovaný seznam s hlavičkou agregátů (profil/inzerent/počet nahlášení) a řádky s barevným výsledkovým štítkem data vyřízení. _(zdroj: `admin/tikety-r16/tikety-historie-nahlaseni`)_
+- Klikací agregovaný údaj v detailu tiketu („X nahlášení / Y tikety“) vedoucí na historii. _(zdroj: `admin/tikety-r16/tikety-historie-nahlaseni`)_
+- Přepínatelné stavové záložky s počty, filtr chip, stránkování, seznamová karta s levým metadatovým sloupcem a pravým stavovým blokem. _(zdroj: `admin/tikety-r16/tikety-vypis-tiketu`)_
+- Modály: potvrzovací akční (Ne/Převzít s barevným rozlišením), vyhledávací fulltext napříč stavy. _(zdroj: `admin/tikety-r16/tikety-vypis-tiketu`)_
+- Model stavů tiketu a výsledku (zelený check / červený zákaz) pro badge. _(zdroj: `admin/tikety-r16/tikety-vypis-tiketu`)_
+- Vícekrokový modalní wizard Zpracovat → Důvod → Souhrn → Výsledek → Ok. _(zdroj: `admin/tikety-r16/tikety-nahlaseny-inzerat`)_
+- Knihovna polí: textarea, checkbox s důsledkem (trvalá blokace/smazání), read-only souhrn důvodu. _(zdroj: `admin/tikety-r16/tikety-nahlaseny-inzerat`)_
+- Stavové badge (Přifazený/V řešení/Schváleno/Zamítnuto/Vyřízeno), sekce s popiskem výsledku (zelený/červený) a timeline řádky Vytvořeno/Vyřízeno/Vyřídil. _(zdroj: `admin/tikety-r16/tikety-nahlaseny-inzerat`)_
+- Vazby na Public nahlášení a Business Události jako externí uzly. _(zdroj: `admin/tikety-r16/tikety-nahlaseny-inzerat`)_
+- Stejný modalní wizard jako u Nahlášeného inzerátu + checkbox s oranžovým inline varováním a časovanou následnou akcí (koš → 30 dní → smazání). _(zdroj: `admin/tikety-r16/tikety-odblokovani-nabidky`)_
+- Model dvou variant zamítnutí (blokováno vs. smazáno) a jejich odrazu ve stavovém popisku. _(zdroj: `admin/tikety-r16/tikety-odblokovani-nabidky`)_
+- Vazby na historii nahlášení, nabídku, inzerenta a poznámku od inzerenta. _(zdroj: `admin/tikety-r16/tikety-odblokovani-nabidky`)_
+- Model modálního wizardu nad tiketem: stohy modálů (detail → nápověda / akční menu → formulář důvodu → souhrn → výsledek), sdílený layout s titulkem, podtitulkem a X. _(zdroj: `admin/tikety-r16/tikety-zbezna-kontrola-loga`)_
+- Stavový automat tiketu s chipy (Přiřazený / V řešení / Schváleno / Zamítnuto / Vyřízeno) a podmíněnými patičkovými tlačítky (i + Zpracovat vs jen Zavřít). _(zdroj: `admin/tikety-r16/tikety-zbezna-kontrola-loga`)_
+- Náhled obrázku (logo) v detailu, read-only pole s ikonami, datum+čas, odkaz na inzerenta, textarea důvodu s placeholderem, validační/disabled stavy tlačítek. _(zdroj: `admin/tikety-r16/tikety-zbezna-kontrola-loga`)_
+- Knihovní vazby na související stránky Tikety a evidence e-mailové notifikace jako vedlejší efekt akce. _(zdroj: `admin/tikety-r16/tikety-zbezna-kontrola-loga`)_
+- Stejný modal-wizard engine jako u tiketu loga: stoh modálů, titulek + podtitulek + X, patička Zpět / primární akce. _(zdroj: `admin/tikety-r16/tikety-zbezna-kontrola-nazvu-profilu`)_
+- Detail se sekcemi (původní vs nový název s barevnými +/- ikonami, seznam externích odkazů, poznámka, pomocné odkazy/čipy). _(zdroj: `admin/tikety-r16/tikety-zbezna-kontrola-nazvu-profilu`)_
+- Stavový automat tiketu s chipy, datum vytvoření/vyřízení, podmíněná patička (i+Zpracovat vs Zavřít). _(zdroj: `admin/tikety-r16/tikety-zbezna-kontrola-nazvu-profilu`)_
+- Podpora pro „jazyk komunikace“ u důvodu a pro odeslání informačního e-mailu jako vedlejší efekt. _(zdroj: `admin/tikety-r16/tikety-zbezna-kontrola-nazvu-profilu`)_
+- Vizuální označení copy chyb mockupu (rozlišit mockup vs skutečné pravidlo). _(zdroj: `admin/tikety-r16/tikety-zbezna-kontrola-nazvu-profilu`)_
+- Šablona admin shellu (top bar + levé menu s aktivní položkou) znovupoužitelná pro všechny admin obrazovky. _(zdroj: `admin/inzerenti-vap/inzerenti-vypis`)_
+- Katalog stavových chipů s barvou/ikonou (Ověřeno, Neověřeno, Nedokončená registrace, Nepodařilo se ověřit). _(zdroj: `admin/inzerenti-vap/inzerenti-vypis`)_
+- Seznamová karta entity (název, IČO/DIČ, chip, datum), klikací souhrnné pruhy s počtem, stránkování, vyhledávací pole otevírající modal. _(zdroj: `admin/inzerenti-vap/inzerenti-vypis`)_
+- Vazby na modaly (Hledání, Možnosti) a na podřízené seznamy/detail. _(zdroj: `admin/inzerenti-vap/inzerenti-vypis`)_
+- Modální live-search komponenta s inputem, průběžným filtrováním a seznamem výsledků (řádky s podtitulkem, chipem, datem, volitelným barevným pruhem a odkazem). _(zdroj: `admin/inzerenti-vap/inzerenti-hledani`)_
+- Podpora backdropu a zachování podkladové stránky (dimovaný výpis se stránkováním). _(zdroj: `admin/inzerenti-vap/inzerenti-hledani`)_
+- Empty state a loading stav (doplnit jako návrhové místo). _(zdroj: `admin/inzerenti-vap/inzerenti-hledani`)_
+- Vazba výsledek → detail entity a odkaz v pruhu → dialog důvodu. _(zdroj: `admin/inzerenti-vap/inzerenti-hledani`)_
+- Seznamová šablona s breadcrumbem, panelem Hledání a počtem záznamů. _(zdroj: `admin/inzerenti-vap/inzerenti-smazani-inzerenti`)_
+- Karta entity s barevným stavovým pruhem (červený pro smazání), vnořeným odkazem a odpočtem „Zbývá N dní“. _(zdroj: `admin/inzerenti-vap/inzerenti-smazani-inzerenti`)_
+- Dialog s dlouhým textem a tlačítkem Zavřít; rozlišení variant pruhu (self vs admin) a odkaz jen v admin variantě. _(zdroj: `admin/inzerenti-vap/inzerenti-smazani-inzerenti`)_
+- Model odloženého mazání (lhůta, automatický vs ruční purge) jako stav entity. _(zdroj: `admin/inzerenti-vap/inzerenti-smazani-inzerenti`)_
+- Stejná seznamová šablona jako Smazaní inzerenti, jen oranžový stavový pruh s ikonou zákazu a odkazem na důvody. _(zdroj: `admin/inzerenti-vap/inzerenti-blokovani-inzerenti`)_
+- Dialog důvodu s dlouhým textem a tlačítkem Zavřít/X. _(zdroj: `admin/inzerenti-vap/inzerenti-blokovani-inzerenti`)_
+- Model blokace jako samostatného atributu vedle stavu ověření; vazba na akci Odblokovat v menu Možnosti/detailu. _(zdroj: `admin/inzerenti-vap/inzerenti-blokovani-inzerenti`)_
+- Jednoduché akční menu (modal s titulkem, X a řádky s ikonou + labelem) bez patičky. _(zdroj: `admin/inzerenti-vap/inzerenti-hromadne-akce`)_
+- Vazby na dva samostatné multi-step wizardy (Prodloužit služby, Přidat ActiBony) a jejich společné chování (potvrzení + e-mail). _(zdroj: `admin/inzerenti-vap/inzerenti-hromadne-akce`)_
+- Rozlišení názvů/kontextu „Možnosti (hromadné akce nad portálem)“ vs „Možnosti (detail inzerenta)“, aby v modelu nedošlo k záměně. _(zdroj: `admin/inzerenti-vap/inzerenti-hromadne-akce`)_
+- Multi-step modal wizard s přepínačem, který podmíněně zobrazuje/skrývá pole (výpadek od/do + info pruh + sloupec Celkem read-only). _(zdroj: `admin/inzerenti-vap/inzerenti-prodlouzit-sluzby`)_
+- Numerické inputy se suffixem jednotky (dní), dopočet read-only hodnot (+3), textarea důvodu, inline chybový banner s X. _(zdroj: `admin/inzerenti-vap/inzerenti-prodlouzit-sluzby`)_
+- Potvrzovací krok s dynamickou rekapitulkou (jen nenulové služby), výsledkový krok s check ikonou, hromadná akce s e-mailovou notifikací. _(zdroj: `admin/inzerenti-vap/inzerenti-prodlouzit-sluzby`)_
+- Stromová navigace admin sekcí (levé menu + breadcrumb) a tab strip v detailu inzerenta. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-subjekty`)_
+- Karty entit se stavovými štítky (barevné varianty: zelená Aktivní, červená Neaktivní, šedá Fakturační subjekt) a rozbalovacími inline pruhy (červený chybový, oranžový čekající) s odkazem/mailem/telefonem. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-subjekty`)_
+- Akční tlačítko v hlavičce sekce (Přidat firmu) a karta firmy jako odkaz na detail firmy. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-subjekty`)_
+- Vazby na dokumentované podstránky (registrace firmy, detail firmy, možnosti firmy). _(zdroj: `admin/inzerenti-vap/detail-inzerenta-subjekty`)_
+- Univerzální tab strip s počty a přepínáním stavů + vyhledávací modal. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-nabidky`)_
+- Filtrovací dialog s chip polem a počítadlem „Zobrazit N nabídek“ + chip lišta aktivních filtrů s mazáním. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-nabidky`)_
+- Karty s barevnými tarifními badge (PLATINUM/GOLD/SILVER/BRONZE), expiry štítkem, počtem neposouzených odpovědí a ikonovým tlačítkem náhledu. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-nabidky`)_
+- Stavové pruhy karet (červený/oranžový) s datem, odkazem na důvod a časovačem (10/60 dní, 48 h). _(zdroj: `admin/inzerenti-vap/detail-inzerenta-nabidky`)_
+- Kontextové menu „Možnosti“ s ikonami, badge počty a disabled stavy. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-nabidky`)_
+- Modaly důvodu blokace/smazání, propojení na knihu Inzerce (detail/odpovědi/historie). _(zdroj: `admin/inzerenti-vap/detail-inzerenta-nabidky`)_
+- Panel filtrů s velkým selectem (nabídka + podtitulky), chipem/× pro vymazání, odkazem Náhled nabídky a selectem termínu s barevnými tečkami. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-odpovedi`)_
+- Modaly s taby a vyhledáváním (Filtry) a seznamem voleb. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-odpovedi`)_
+- Stavové taby s počty a ikonami, legenda stavů, štítky stavů odpovědi (šedý/oranžový/zelený/červený). _(zdroj: `admin/inzerenti-vap/detail-inzerenta-odpovedi`)_
+- Detailní modal odpovědi s kopírovacími ikonami, sekcemi Přílohy/Zpráva/Nabídka, kartou nabídky (tarif, expirace, lupa) a navigací Předchozí/Další. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-odpovedi`)_
+- Vazby na dokumentaci nabídky (kniha Inzerce) a stavy inzerenta. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-odpovedi`)_
+- Seznam řádků s avatar/štítkem role, chevronem a stavy (barevné badge + ikony). _(zdroj: `admin/inzerenti-vap/detail-inzerenta-uzivatele`)_
+- Detail modal s polem ikona–label–hodnota, stavovým štítkem, akčním tlačítkem a odsazeným seznamem oprávnění (✔/✘). _(zdroj: `admin/inzerenti-vap/detail-inzerenta-uzivatele`)_
+- Vícekrokový dialog deaktivace (potvrzení s checkboxem blokujícím submit; radio výběr náhradníka; potvrzení přiřazení; výsledkový modal s fajfkou a Ok). _(zdroj: `admin/inzerenti-vap/detail-inzerenta-uzivatele`)_
+- Vazby na knihu Možnosti inzerenta / Detail inzerenta – Stavy. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-uzivatele`)_
+- Karty profilů s logem, metadaty, barevným stavovým štítkem, „…“ menu a inline pruhy (oranžové čeká / červené neschváleno s kontaktem). _(zdroj: `admin/inzerenti-vap/detail-inzerenta-inzertni-profily`)_
+- Detailní karta s bloky (logo + nastavení zobrazení se symboly ✔/✘ a info tooltip, Základní údaje s edit ikonou, bottom Možnosti). _(zdroj: `admin/inzerenti-vap/detail-inzerenta-inzertni-profily`)_
+- Modaly Možnosti / potvrzení mazání (destruktivní červené tlačítko) / výsledkový modal s fajfkou. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-inzertni-profily`)_
+- Stavový automat schvalování názvu/loga/profilu (čeká → schváleno/neschváleno, 48h) a vazba na tiket. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-inzertni-profily`)_
+- Karta s hlavičkou firmy, meta gridem (label–hodnota + info tooltipy), stavovým štítkem a inline legendou barev (3barevné tečky). _(zdroj: `admin/inzerenti-vap/detail-inzerenta-fakturacni-udaje`)_
+- Editovatelný formulář v modalu (validace povinných polí *, select se státem, checkbox, clear křížek v poli) + potvrzovací rekapitulační dialog. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-fakturacni-udaje`)_
+- Zobrazení dvouřádkové hodnoty (původní + upravená barevně) a JSON viewer v modalu. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-fakturacni-udaje`)_
+- Napojení na rejstříkový refresh (přenačtení) a stavový automat ověření. _(zdroj: `admin/inzerenti-vap/detail-inzerenta-fakturacni-udaje`)_
+- Model modálů/overlayů v rámci stránky (stack stavů jednoho dialogu: detail → hledání → potvrzení → success), ne jen jedno modální okno. _(zdroj: `admin/inzerenti-vap/vypis-uctu-okna-transakci`)_
+- Datové schéma transakce + objednávky a vazby M:N/1:1 včetně příznaků stavu (nespárovaná/spárovaná/odchozí/ignorovaná), aby šly vykreslit 4 varianty detailu. _(zdroj: `admin/inzerenti-vap/vypis-uctu-okna-transakci`)_
+- Validace a podmíněná UI pole (checkbox „AKCE JE NEVRATNÁ“, varování při neshodě částek, disabled/active tlačítka, destruktivní salmon tlačítko). _(zdroj: `admin/inzerenti-vap/vypis-uctu-okna-transakci`)_
+- Screenshot/visual diff a evidence „obr. → stav“ pro rozpory (text vs obrázek); cache mock hodnot. _(zdroj: `admin/inzerenti-vap/vypis-uctu-okna-transakci`)_
+- Krokový editor s větvením (ignorovat vs spárovat; shoda vs neshoda částek) a success terminálními uzly. _(zdroj: `admin/inzerenti-vap/vypis-uctu-okna-transakci`)_
+- Šablona admin shellu (topbar + levé menu s aktivní položkou + obsah) sdílená mezi stránkami. _(zdroj: `admin/uchazeci/uchazeci-vypis`)_
+- Model seznamu s filtrem (select se státem/vlajkou), řazením (modální dialog), stránkováním a klikacím řádkem na detail. _(zdroj: `admin/uchazeci/uchazeci-vypis`)_
+- Entita Uchazeč + mock seed; vazba na taby detailu (odpovědi, uložené nabídky, ActiAgenti). _(zdroj: `admin/uchazeci/uchazeci-vypis`)_
+- Zachycení prázdného/načítacího stavu jako budoucí doplnění. _(zdroj: `admin/uchazeci/uchazeci-vypis`)_
+- Model modálního dialogu nad seznamem, který umíjak single-choice akci (řazení), tak live search s výsledkovým listem. _(zdroj: `admin/uchazeci/uchazeci-filtry-a-razeni`)_
+- Datové propojení řazení/filtru na stejný dataset uchazečů jako výpis; evidence 6 kritérií řazení a fulltextových atributů (jméno, příjmení, e-mail, telefon). _(zdroj: `admin/uchazeci/uchazeci-filtry-a-razeni`)_
+- Testovací scénáře s konkrétními mock daty (`Karel` → 2 řádky). _(zdroj: `admin/uchazeci/uchazeci-filtry-a-razeni`)_
+- Sdílená komponenta hlavičky detailu uchazeče s breadcrumbem, kontaktními řádky (ikona kopírování) a taby – znovupoužitelná pro všechny 3 detail stránky. _(zdroj: `admin/uchazeci/uchazeci-detail-odpovedi`)_
+- Model stavového automatu odpovědi (5 stavů + počty) a karet odpovědí; možnost označit read-only režim adminu vs uživatelský režim s akcí „Jak to dopadlo?“. _(zdroj: `admin/uchazeci/uchazeci-detail-odpovedi`)_
+- Mock data odpovědí a firem/pozic; relativní formátování data (Dnes/Včera) a absolutní fallback. _(zdroj: `admin/uchazeci/uchazeci-detail-odpovedi`)_
+- Krokový model s větvením na taby a stavové chipy. _(zdroj: `admin/uchazeci/uchazeci-detail-odpovedi`)_
+- Znovupoužitelná hlavička detailu uchazeče (breadcrumb, kontakt s kopírováním, taby) – stejná jako u Odpovědí a ActiAgentů. _(zdroj: `admin/uchazeci/uchazeci-detail-ulozene-nabidky`)_
+- Karta nabídky s volitelnými řádky (cestování), logem firmy a datem uložení (relativní/absolutní formátování). _(zdroj: `admin/uchazeci/uchazeci-detail-ulozene-nabidky`)_
+- Data: vazba uchazeč–nabídka (uložené nabídky) + číselník firem s logy. _(zdroj: `admin/uchazeci/uchazeci-detail-ulozene-nabidky`)_
+- Podpora evidence vizuálních anomálií (duplicitní řádek, chybějící logo) pro věrné mocky. _(zdroj: `admin/uchazeci/uchazeci-detail-ulozene-nabidky`)_
+- Stejná znovupoužitelná hlavička detailu uchazeče (breadcrumb + kontakt + taby) jako u ostatních detailů. _(zdroj: `admin/uchazeci/uchazeci-detail-actiagenti`)_
+- Datový model ActiAgent (profese[], lokalita/okruh nebo Z domova, min. mzda, úvazek, typy smluv) a render parametrického šedého řádku. _(zdroj: `admin/uchazeci/uchazeci-detail-actiagenti`)_
+- Read-only seznam bez akcí; prostor pro doplnění prázdného stavu a stavu agenta, pokud ho zadání později upřesní. _(zdroj: `admin/uchazeci/uchazeci-detail-actiagenti`)_
+- Admin shell šablona + horní barevný panel s nadpisem a CTA tlačítkem. _(zdroj: `admin/inzerce/inzerce-vypis`)_
+- Karta nabídky se štítkovým systémem (kombinovatelné badge: tip, Horká nabídka, Přidáno dnes/včera), logem firmy a volitelným řádkem cestování. _(zdroj: `admin/inzerce/inzerce-vypis`)_
+- Filtrační/řadicí stav sdílený mezi Hledáním a Výpisem; mock dataset s počtem nabídek. _(zdroj: `admin/inzerce/inzerce-vypis`)_
+- Rozlišení admin vs public akcí (v adminu skrýt hvězdu a ActiAgenta). _(zdroj: `admin/inzerce/inzerce-vypis`)_
+- Formulářový engine pro overlay s sekcemi, chipy „+“ (rozbalovací filtry), pill single-choice, radio a selecty; vazba počtu v CTA na stav filtrů. _(zdroj: `admin/inzerce/inzerce-hledani`)_
+- Datový model filtrů (obory, klíčové slovo, inzerent, lokalita vč. Z domova a mapy, mzda/měna/období, úvazek, další 4 filtry) a sdílení s Výpisem. _(zdroj: `admin/inzerce/inzerce-hledani`)_
+- Mock dataset pro výpočet počtu nabídek; rozlišení admin vs public režim (skrýt Uložené hledání / ActiAgent). _(zdroj: `admin/inzerce/inzerce-hledani`)_
+- Krokový editor s overlay vrstvou a větvením na rozbalovací chipy. _(zdroj: `admin/inzerce/inzerce-hledani`)_
+- Detailová stránka s hlavičkou (název, firma s logem, štítky, badge počtů) a sekcemi s ikonovými hlavičkami (Znalosti, Benefity, Popis, Inzerent a kontakt). _(zdroj: `admin/inzerce/inzerce-detail-nabidky`)_
+- Komponenty pro chipy (bílá/teal outline) a checkbox benefity; fixní spodní lišta s Předchozí / Možnosti / Další. _(zdroj: `admin/inzerce/inzerce-detail-nabidky`)_
+- Datový model nabídky s bohatými atributy a vazbou na inzerenta + nahlášení; přepínání admin/public režim (skrýt hvězdu a tři tečky). _(zdroj: `admin/inzerce/inzerce-detail-nabidky`)_
+- Rozlišení verzí screenshotu vs textu (starší screenshot s tlačítkem Další nabídky inzerenta). _(zdroj: `admin/inzerce/inzerce-detail-nabidky`)_
+- Krokový model s overlay menu Možnosti a sousedními nabídkami. _(zdroj: `admin/inzerce/inzerce-detail-nabidky`)_
+- Komponenta modalu/menu Možnosti s ikonovou lištou a badge štítky (barevné varianty plum pro upozornění, šedý pro informativní počet). _(zdroj: `admin/inzerce/inzerce-moznosti`)_
+- Stavový přepínač položky Zablokovat/Odblokovat podle příznaku nabídky. _(zdroj: `admin/inzerce/inzerce-moznosti`)_
+- Vazby na nový tab (externí otevření stránky s předvybranou nabídkou) a na navazující modaly blokace/odblokování. _(zdroj: `admin/inzerce/inzerce-moznosti`)_
+- Datové countery (neposouzené odpovědi, inzerce/nahlášení inzerenta) konzistentní s detailem nabídky. _(zdroj: `admin/inzerce/inzerce-moznosti`)_
+- Stránka se dvěma filtry (select nabídky s podtitulkem/adresou/firmou a časový interval s garantem), stavovými chipy s počty a výsledkovým seznamem odpovědí. _(zdroj: `admin/inzerce/inzerce-odpovedi`)_
+- Datový model Odpověď na inzerát se stavy firmy (Neposouzený/Předvybraný/Užší výběr/Vybraný/Zamítnutý), přílohami a časem; mock data konzistentní s počty (nebo vědomě označená anomálie). _(zdroj: `admin/inzerce/inzerce-odpovedi`)_
+- Podpora staršího vs nového admin layoutu (rozhodnout, který je cílový) a breadcrumbů; odkaz na náhled nabídky. _(zdroj: `admin/inzerce/inzerce-odpovedi`)_
+- Krokový model s filtry a přepínáním stavů. _(zdroj: `admin/inzerce/inzerce-odpovedi`)_
+- Stránka s hlavičkou entity (inzerent/profil/počet) a seznamem agregovaných záznamů s víceřádkovým layoutem (ID, datum+autor, počet+stavový badge). _(zdroj: `admin/inzerce/inzerce-historie-nahlaseni`)_
+- Barevné stavové badge (zelená fajfka / červená zákaz) s datem; stránkování s disabled stavem. _(zdroj: `admin/inzerce/inzerce-historie-nahlaseni`)_
+- Datový model Nahlášení s autorstvím, časem, počtem a stavem; mock konzistentní datové řady. _(zdroj: `admin/inzerce/inzerce-historie-nahlaseni`)_
+- Rozhodnutí o cílovém admin shellu (starší menu Firmy/Inzerenti vs nový) – v datech označit rozpor. _(zdroj: `admin/inzerce/inzerce-historie-nahlaseni`)_
+- Krokový model s novým tabem a stránkováním. _(zdroj: `admin/inzerce/inzerce-historie-nahlaseni`)_
+- Vícekrokový modální wizard (formulář → potvrzení → success) s větvením podle checkboxu (změna labelu, varovného textu, potvrzovacího textu a výsledku). _(zdroj: `admin/inzerce/inzerce-zablokovat-nabidku`)_
+- Validace: disabled tlačítko Zablokovat dokud není zaškrtnuté potvrzení; aktivní/disabled styly (světle růžová vs sytě červeno-salmon), oranžové varovné bloky a výstražná ikona. _(zdroj: `admin/inzerce/inzerce-zablokovat-nabidku`)_
+- Datový model Blokace (důvod, příznak smazání/bez odblokování, e-mail inzerentovi, koš 30 dní) a stav nabídky (zablokovaná / smazaná) promítnutý do menu Možnosti. _(zdroj: `admin/inzerce/inzerce-zablokovat-nabidku`)_
+- Krokový model s podmíněnými větvemi a disabled stavy; evidence přesných textů a překlepů ze screenshotů. _(zdroj: `admin/inzerce/inzerce-zablokovat-nabidku`)_
+- Model stavového automatu nabídky (blokovaná → odblokovaná) a vazby na tiket („nevyřízený tiket blokuje ruční odblokování a přesměruje na tiket“). _(zdroj: `admin/inzerce/inzerce-odblokovat-nabidku`)_
+- Modalový komponent s disabled primary akcí vázanou na checkbox a výsledkovým stavem (success ikona + text + OK). _(zdroj: `admin/inzerce/inzerce-odblokovat-nabidku`)_
+- Schopnost zobrazit v briefu rozhodovací větev (tiket vs. modal) a navigační odkaz na nový tab. _(zdroj: `admin/inzerce/inzerce-odblokovat-nabidku`)_
+- Model seznamu s filtry (aktivní filtry jako odnímatelné chipy), stránkováním, počtem výsledků a přepínačem zobrazení/řazením. _(zdroj: `admin/ucetnictvi/objednavky-vypis-a-filtry`)_
+- Knihovna modalových filtrů: radio, textové vyhledávání, kalendářní picker, multi-select checkboxy, potvrzovací tlačítko. _(zdroj: `admin/ucetnictvi/objednavky-vypis-a-filtry`)_
+- Propojení filtrů na stavové štítky objednávek a entity dokladů (PF/VF/OD) + validace/konzistence počtu výsledků v ukázkách. _(zdroj: `admin/ucetnictvi/objednavky-vypis-a-filtry`)_
+- Model stavového automatu objednávky (Čeká na platbu online/proforma, Zaplacená, Zaplacená s nevráceným dobropisem, Zrušená) a podmíněných sekcí detailu (Doklady, Platební údaje, alert box). _(zdroj: `admin/ucetnictvi/objednavky-stavy`)_
+- Renderování stavových badge štítků (barvy/ikony) a vázaných dokumentů se štítky Originál / Převystavená n. _(zdroj: `admin/ucetnictvi/objednavky-stavy`)_
+- Šablona detailu objednávky s QR kódem a platebními údaji; vazby na akce Možnosti. _(zdroj: `admin/ucetnictvi/objednavky-stavy`)_
+- Model dokumentů (typ PF/VF/OD, číslo, vazba na objednávku, stavový štítek, formáty PDF/ISDOC) a jejich otevírání z detailu objednávky. _(zdroj: `admin/ucetnictvi/doklady`)_
+- Vyhledávací modal s live výsledky (karty objednávek s dokumenty a badge) a prázdným stavem. _(zdroj: `admin/ucetnictvi/doklady`)_
+- Akční modal dokumentu (Zobrazit / PDF / ISDOC) a návaznost na převystavení/dobropis. _(zdroj: `admin/ucetnictvi/doklady`)_
+- Model dokladových akcí (dobropis / vrubopis / převystavení) s vstupními formuláři, výpočtem odpočtů/DPH a potvrzovacím rekapitulačním krokem. _(zdroj: `admin/ucetnictvi/prevystaveni-a-dobropis`)_
+- Podpora porovnávacích karet (původní vs. aktuální údaje, diff highlight, disabled primary do změny). _(zdroj: `admin/ucetnictvi/prevystaveni-a-dobropis`)_
+- Stavový automat refundace (QR / platební brána → vráceno / nevráceno s externím odkazem) a vazba na existující bankovní účty a e-mail. _(zdroj: `admin/ucetnictvi/prevystaveni-a-dobropis`)_
+- Šablony výsledkových modalů (success/error alert + platební údaje + QR). _(zdroj: `admin/ucetnictvi/prevystaveni-a-dobropis`)_
+- Model uložených bankovních účtů (číslo účtu, banka/označení) a picker modal s návratem hodnoty do formuláře. _(zdroj: `admin/ucetnictvi/vyber-existujiciho-uctu`)_
+- Formulářová komponenta s polem, které umí zobrazit vybranou hodnotu + clear (×) a podmíněně skrýt související pole (Kód banky / Uložit účet / Email). _(zdroj: `admin/ucetnictvi/vyber-existujiciho-uctu`)_
+- Návaznost na validaci povinného e-mailu při chybějícím účtu a na potvrzovací krok dobropisu. _(zdroj: `admin/ucetnictvi/vyber-existujiciho-uctu`)_
+
+## Architektonické shrnutí potřeb pro Atrium
+
+
+1. **Produktová struktura místo zdrojové**: App → Modul/doména → Obrazovka → Stav obrazovky → Uživatelský krok. Zdrojové stránky a screenshoty jsou pouze evidence (provenance), nikoli uzly funkční mapy.
+2. **Kroková vizualizace (journey/flow)**: hlavní kroky uživatele v pořadí + modaly/větve oddělené od hlavní linky. Uzel kroku = akce/rozhodnutí uživatele, hrana = „co se stane“; větve pro nepřihlášený/přihlášený, chybové a prázdné stavy, oprávnění a platební metody.
+3. **Stavový automat obrazovek**: každý screen může mít více stavů (default, empty, loading, error, unauthorized, logged-in/out, pending…). Každý stav má vlastní screenshot/odkaz a poznámky Co uživatel vidí / Co může udělat.
+4. **Screenshot evidence a věrné mockupy**: u každé obrazovky/stavu uložit zdrojový screenshot a jeho popis; mockup musí vycházet z reálného layoutu (barvy, hlavička/patička, komponenty, labely), ne z obecných šablon. Umožnit porovnání mockup vs. screenshot.
+5. **Rozpory a chybějící podklady jako prvotřídní stav**: `needs_decision` / `gap` u stránky/obrazovky (např. !!DOPLNIT!!, rozpor text vs. screenshot, různé názvy tlačítek). Global registr contradictions s odkazy na zdroje.
+6. **Doménový datový model**: entity seskupené do domén (Uchazeč, Nabídky, Firma, Služby/Peníze, Administrace), výchozí pohled po doménách, focused ER jen pro vybranou entitu/doménu; mapování entit na obrazovky a kroky.
+7. **Multi-app cross-linky**: Public akce (nahlášení, odpověď, registrace) → Admin tiket / Business událost; zobrazit jako propojené kroky napříč aplikacemi, ne jako izolované app briefy.
+8. **Import pipeline stránka-po-stránce**: dávkové zpracování zdrojů (text + obrázky) na strukturované poznámky s kontaktními listy, automatická agregace do mega-zadání a lidské schvalování.
+9. **Vyhledávání a navigace**: fulltext přes labely, stavy, pravidla, screenshoty; deep-link obrazovka ↔ krok ↔ pravidlo ↔ entita; galerie obrazovek se screenshoty.
+10. **Pokrytí a QA**: coverage metrika (stránka→poznámka→obrazovka→krok→screenshot), validace že žádný krok neodkazuje na neexistující screen/stav a že každý screen má stav/zdrojový screenshot nebo explicitní gap.
