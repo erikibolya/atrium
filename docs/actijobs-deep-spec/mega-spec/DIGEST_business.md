@@ -1,4 +1,4 @@
-# Digest business (93 stránek)
+# Digest business (128 stránek)
 
 Strukturované výtahy z poznámek (shrnutí, průběh, pravidla, rozpory) pro rychlou syntézu. Plné poznámky jsou v `notes/pages/`.
 
@@ -2375,7 +2375,7 @@ Výpis inzertních profilů firemního účtu (sekce „Inzertní profily“ v �
 - URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/pridat-profil · důvěryhodnost: střední – postup a všechny 4 obrazovky jsou doložené 5 screenshoty, ale v datech screenshotů jsou nekonzistence (24h vs. 48h, „ve všední dny“ vs. „ve všech dnech“, rozpor mezi vyplněným formulářem a rekapitulací i detailem).
 
 **Shrnutí**
-Proces vytvoření nového inzertního profilu (profi, který nemá logo). Z výpisu profilů tlačítkem „+ Přidat profil“ se otevře full modální okno „Nový profil“ s formulářem, po „Pokračovat“ potvrzovací modal „Inzertní profil“ s rekapitulací, po „Vytvořit“ success modal a uživatel zůstává na detailu nového profilu ve stavu Neaktivní + odeslán ke schválení.
+Proces vytvoření nového inzertního profilu (profil, který nemá logo). Z výpisu profilů tlačítkem „+ Přidat profil“ se otevře full modální okno „Nový profil“ s formulářem, po „Pokračovat“ potvrzovací modal „Inzertní profil“ s rekapitulací, po „Vytvořit“ success modal a uživatel zůstává na detailu nového profilu ve stavu Neaktivní + odeslán ke schválení.
 
 
 **Uživatelský průběh**
@@ -2406,6 +2406,266 @@ Proces vytvoření nového inzertního profilu (profi, který nemá logo). Z vý
 - Není popsáno: validace formátu URL u Odkazu k ověření, limity délek, chybové hlášky, chování „+ Přidat další“ (max. počet odkazů, odebírání), co dělá info ikona u Název profilu, co je „Více info“ odkaz.
 - Není popsán proces ověření „Odkazu k ověření“ a „Poznámky k ověření“ (jen že se odesílají ke schválení spolu s profilem).
 - Chybí popis, co se stane při zavření X u potvrzovacího modalu (vrátí se formulář?) a u success modalu.
+
+
+## Detail (`business/muj-ucet-sUe/detail`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/detail · důvěryhodnost: střední až vysoká – 16 screenshotů pokrývá téměř všechny stavy a modaly; rozchází se v detailech (24 vs. 48 h na stránce Logo – úprava zablokovaného, text stránky Stavy a pravidla o chybějícím screenshotu, mock data hlavičky vs. Základních údajů).
+
+**Shrnutí**
+Detail inzertního profilu – hlavní řídicí obrazovka jednoho profilu. V hlavičce je název profilu, stavový štítek (Aktivní/Neaktivní) a tlačítko s ozubeným kolečkem (modal Nastavení), pod nimi stavové pruhy (schvalování/zablokování), blok loga se „Zobrazením loga“, blok Základních údajů s ikonou tužky a tlačítko Možnosti. Obsah i dostupné akce se řídí stavem profilu (aktivní, neaktivní, bez loga, odeslaný ke schválení, zablokované logo, čekání na nové logo, neschválené odblokování, čekání na nový název, neschválený nový název).
+
+
+**Uživatelský průběh**
+1. Z výpisu profilů (karta → „…“ → Upravit, nebo přímo) se otevře Detail profilu → podle stavu se zobrazí štítek a případný pruh.
+2. **Aktivní**: klik na ozubené kolečko → modal Nastavení (Deaktivovat, Smazat); klik na tužku u Základních údajů → modal Úprava základních údajů (Firma, Název profilu, Další údaje); klik na Možnosti → modal Možnosti (Logo, Firma, Název profilu, Další údaje); klik na tužku/koš u loga → úprava/smazání loga.
+3. **Neaktivní (již schválený)**: ozubené kolečko → Nastavení (Aktivovat, Smazat); Možnosti dostupné.
+4. **Odeslaný ke schválení**: ozubené kolečko → Nastavení, obě položky nedostupné s oranžovými hláškami (Aktivace/Smazání až po schválení profilu) → nelze aktivovat ani smazat; tužka → Úprava základních údajů, Firma a Název uzamčené (hlášky „… až po schválení profil“), editovat jen Další údaje; Možnosti → Firma a Název nedostupné („Možné až po schválení názvu profilu“), Logo a Další údaje dostupné.
+5. **Logo zablokováno**: zobrazí se červený pruh s odkazem na důvody a řešení; profil zůstává Aktivní; uživatel klikne na odkaz nebo Možnosti → Logo → Upravit (náprava viz Logo – úprava zablokovaného).
+6. **Nové logo čeká na schválení**: oranžový pruh; logo nelze změnit ani smazat do konce schvalování.
+7. **Odblokování loga nebylo schváleno**: červený pruh; uživatel musí nahrát další logo přes Logo – úprava zablokovaného.
+8. **Nový název čeká na schválení**: oranžový pruh s novým názvem; hlavička už nese nový název, Základní údaje původní; název nelze měnit do konce schválení.
+9. **Nový název nebyl schválen**: červený pruh s kontakty (e-mail overeni@actijobs.com, telefon +420 123 456 789); profil zůstává Aktivní s původním názvem v Základních údajích; uživatel kontaktuje podporu (změna názvu viz Název profilu – změna).
+10. **Bez loga**: klik na d …
+
+
+**Pravidla**
+- Obsah a dostupné akce se řídí stavem profilu.
+- Schvalování (profil, název, logo) probíhá ve všech dnech (text) / ve všední dny (screenshoty) a trvá max. 48 h (text i pruhy na screenshotech 065, 067, 069); modal u zablokovaného loga uvádí 24 h (rozpor – rozhodnuto sjednotit na 48 h).
+- Odeslaný ke schválení: nelze aktivovat, smazat, měnit firmu ani název; Logo a Další údaje zůstávají.
+- Logo zablokováno: profil není zablokovaný, blokuje se jen logo; lze logo upravit nebo smazat; po nahrání náhrady se odesílá ke schválení (samostatný tiket).
+- Nové logo čeká na schválení: logo nelze změnit ani smazat.
+- Nový název čeká na schválení: název nelze měnit; hlavička už zobrazuje nový název, Základní údaje původní.
+- Neschválený nový název: nepoužije se, profil zůstává aktivní s původním názvem; řeší se přes podporu (overeni@actijobs.com, +420 123 456 789).
+- Blokuje se vždy jen logo nebo název, nikdy celý profil.
+- Zběžná kontrola loga/názvu je zpětná (profil se po vytvoření normálně zobrazí, kontrola probíhá následně; při závadě e-mail + hláška na portálu).
+- Hlášky k rozhodnutí: „po schválení profil“ (chybí „u“), „po schválení názvu profilu“ (má být „po schválení profilu“).
+
+
+**Rozpory**
+- Doba schvalování: stránka Stavy a pravidla i banner na detailu říkají 48 h, ale modal u zablokovaného loga (stránka Logo – úprava zablokovaného, obr. qUTimage) uvádí 24 h (a potvrzení názvu na Přidat profil též 24 h).
+- Text „ve všech dnech“ vs. screenshoty „ve všední dny“.
+- Breadcrumb u obrázků 12–14 je „… - Inzertní profil“ místo „… - Detail profilu“.
+- Obr. 13: text říká, že u čekajícího nového loga nelze logo změnit ani smazat, ale screenshot zobrazuje ikony tužky a koše; není jasné, zda jsou disabled nebo jen vizuálně přítomné.
+- „Zobrazení loga“: text mluví o „přepínačích“ V detailu inzerenta / V inzerátu / Jako významný zaměstnavatel, ale na screenshotu jde o stavové značky ✓/✗ s info ikonou; není jasné, zda jsou klikací (a kdo je mění), ani co přesně znamenají (otevřená otázka i v textu).
+- Hlavička vs. Základní údaje: v aktivním/neaktivním detailu (062/063) je v hlavičce „KFC“, ale Název profilu „Amrest a.s.“; u neschváleného názvu text tvrdí, že profil používá původní název, ale hlavička ukazuje KFC.
+- Chybí screenshot Úpravy základních údajů u neaktivního profilu (v původní dokumentaci omylem screenshot Možností) – uvádí stránka Stavy a pravidla.
+- Stránka Stavy a pravidla tvrdí, že chybí obrazový podklad pro „Nový název nebyl schválen“, ale tato stránka Detail už obrázek 16 (business-070) obsahuje – open question je zastaralá.
+- Hlášky „po schválení profil“ (bez „u“) a „Možné až po schválení názvu profilu“ (místo „profilu“) – nekonzistence textací.
+- Text stránky Detail nepopisuje interakci s kliknutím na tlačítko Možnosti u neaktivního profilu a u stavů se zablokovaným logem (jen že je dostupné).
+- Otevřené otázky přímo v textu: dopad přepínačů V detailu inzerenta / V inzerátu / Jako významný zaměstnavatel; co se stane s nabídkami a odpověďmi při smazání …
+
+
+## Možnosti (`business/muj-ucet-sUe/moznosti`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/moznosti · důvěryhodnost: vysoká – text přesně sedí na dva screenshoty modalů (ae5image, cKYimage), které jsou shodné s obrázky na stránce Detail.
+
+**Shrnutí**
+Modální okno „Možnosti“ je rozcestník úprav inzertního profilu (Logo, Firma, Název profilu, Další údaje). Nabídka dostupných položek se řídí stavem profilu – u profilu čekajícího na schválení jsou Firma a Název profilu uzamčené s vysvětlující hláškou. Zároveň slouží jako rozcestník dokumentace procesů.
+
+
+**Uživatelský průběh**
+1. Na detailu profilu klik „··· Možnosti“ → otevře se modal „Možnosti“.
+2. Aktivní / běžně neaktivní profil → všechny čtyři položky dostupné.
+3. Profil čeká na schválení → Firma a Název profilu nedostupné s hláškou „Možné až po schválení názvu profilu“; dostupné zůstávají Logo a Další údaje.
+4. Klik „Logo“ → procesy Logo – přidání / úprava / úprava zablokovaného / smazání.
+5. Klik „Firma“ → Firma – změna; klik „Název profilu“ → Název profilu – změna (Dle firmy i Vlastní).
+6. Klik „Další údaje“ → Další údaje – úprava (typ profilu, počet zaměstnanců, obory).
+7. Zavření křížkem X → návrat na detail.
+
+
+**Pravidla**
+- Nabídka položek se řídí stavem profilu.
+- U profilu čekajícího na schválení jsou Firma a Název profilu uzamčené s textací „Možné až po schválení názvu profilu“; Logo a Další údaje zůstávají.
+- U aktivního nebo běžně neaktivního profilu jsou dostupné všechny položky.
+- Pozn.: hláška mluví o „schválení názvu profilu“, ale uzamčení se týká schválení celého profilu (nekonzistence – sjednotit na „po schválení profilu“).
+
+
+**Rozpory**
+- Text hlášky „Možné až po schválení názvu profilu“ je v rozporu s logikou (blokace kvůli schvalování profilu, ne jen názvu) – sama stránka Detail to označuje jako nekonzistenci.
+- Stránka nepopisuje, zda se u zablokovaného loga / čekajícího nového loga / čekajícího nového názvu mění nabídka Možností (detail ukazuje jen běžné a „čeká na schválení profilu“ stavy).
+- Není popsáno, co se stane po kliknutí na disabled položku (žádná akce?) a zda jde o tlačítko nebo jen řádek.
+- Rozcestník „Procesy“ na stránce obsahuje i „Nastavení profilu – aktivace, deaktivace, smazání“ a „Stavy a pravidla (interní)“, které na screenshotu modalu nejsou – jsou to jen odkazy v dokumentaci, ne položky UI.
+
+
+## Stavy a pravidla (`business/muj-ucet-sUe/stavy-a-pravidla`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/stavy-a-pravidla · důvěryhodnost: střední – interní souhrn pravidel bez vlastních screenshotů (0 obrázků); část tvrzení je v rozporu s obrázky na stránkách Detail / Logo / Přidat profil a část otevřených otázek je zastaralá.
+
+**Shrnutí**
+Interní stránka pro vývoj a testování (není součástí uživatelské dokumentace). Shrnuje stavový automat inzertního profilu (Aktivní, Neaktivní, Odeslán ke schválení, stavy loga a názvu), matici povolených akcí podle stavu, přechody a business pravidla schvalování a blokací.
+
+
+**Uživatelský průběh**
+Přechody podle textu:
+1. Vytvoření profilu → Neaktivní + odesláno ke schválení.
+2. Schválení profilem adminem → Aktivní (lze aktivovat a deaktivovat).
+3. Deaktivace → Neaktivní.
+4. Změna firmy → ukončení aktivních nabídek; profil zůstává.
+5. Změna typu profilu → ukončení inzerovaných nabídek → teprve potom výběr typu.
+6. Změna názvu v režimu Vlastní → odesláno ke schválení → do konce procesu nelze název měnit.
+7. Nahrání nového loga u zablokovaného loga → odesláno ke schválení → do konce procesu nelze logo měnit ani smazat.
+
+
+**Pravidla**
+- Schvalování probíhá podle textu „ve všech dnech“ a trvá maximálně 48 h u profilu, názvu i loga. *(Screenshoty jinde: „ve všední dny“; modal zablokovaného loga a potvrzení nového profilu: 24 h.)*
+- Blokuje se vždy jen logo nebo název, nikdy celý profil.
+- Zběžná kontrola loga/názvu je zpětná – profil se po vytvoření normálně zobrazí a kontrola probíhá až následně; teprve při označení za závadné dojde k blokaci (e-mail + hláška na portálu).
+- Schválení loga/názvu je samostatný tiket, který vzniká až při nápravě po blokaci.
+- Změna firmy nebo typu profilu má vždy za následek ukončení souvisejících nabídek.
+- Změna typu profilu: nejdřív ukončení inzerovaných nabídek, teprve potom výběr typu.
+
+
+**Rozpory**
+- **Tabulka vs. Detail u stavu Neaktivní**: tabulka zakazuje Aktivovat, Firma i Název s hláškou „až po schválení profilu“; stránka Detail ale popisuje Neaktivní (již schválený) profil s modalem Nastavení „Aktivovat“ a Možnosti dostupnými. Tabulka tak slučuje „Neaktivní“ s „ještě neschválený/čeká na schválení“, což je v rozporu s rozdělením stavů (Neaktivní × Odeslán ke schválení).
+- **Chybějící řádek** „Nový název nebyl schválen“ v tabulce stavů; navíc otevřená otázka „Chybí obrazový podklad pro stav Nový název nebyl schválen“ je zastaralá – stránka Detail už obsahuje obrázek business-070 (Detail – nový název nebyl schválen).
+- **48 h vs. 24 h**: stránka tvrdí 48 h u profilu, názvu i loga (a „poslední rozhodnutí má být 48 h všude“), ale screenshoty modalů (Logo – úprava zablokovaného qUTimage, Přidat profil 059) ukazují 24 h.
+- **„ve všech dnech“ vs. „ve všední dny“**: stránka tvrdí všechny dny, screenshoty bannerů a modalů ukazují „ve všední dny“.
+- **Chybí obrazový podklad pro Úpravu základních údajů u neaktivního profilu** – potvrzeno, na stránce Detail takový screenshot není.
+- Otevřené otázky vypsané na stránce: chybí validace formuláře Nový profil (chybové hlášky, formát odkazu, limity délek); není vysvětlený dopad checkboxů V detailu inzerenta / V inzerátu / Jako významný zaměstnavatel; není popsaný proces ověření u „Odkazu k ověření“ a „Poznámky k ověření“; mazání profilu nemá popsané potvrzení ani důsledky (co s nabídkami a odpověďmi); není stanoven limit počtu profilů na účet.
+- Pravidlo „e-mail + hláška na portálu“ při blokaci – e-mailová notifikace není na žádném screenshotu doložena.
+- „Změna typu profilu → ukončení inzerovaných nabídek → teprve potom výběr typu“ – není doloženo UI (žádný screenshot).
+- Text „Schválení profilem adminem“ je překlep (správně …
+
+
+## Logo – přidání (`business/muj-ucet-sUe/logo-pridani`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/logo-pridani · důvěryhodnost: vysoká – text i 4 screenshoty přesně sedí (kroky, texty tlačítek, validace), drobný rozdíl je jen v popisu minimální velikosti („loga“ vs. „fotografie“ na detailu).
+
+**Shrnutí**
+Proces přidání loga k profilu, který logo zatím nemá. Vstupní bod: detail profilu → Možnosti → Logo → Upravit. Ve čtyřech krocích: prázdná dropzóna → náhled s oříznutím (poměr 1:1 / 2:1, přiblížení) → souhrn → potvrzení „Logo bylo úspěšně přidáno“. Na rozdíl od nápravy zablokovaného loga se logo ukládá přímo (bez schvalovacího tiketu).
+
+
+**Uživatelský průběh**
+1. Detail profilu bez loga → „··· Možnosti“ → klik „Logo“ → (proces Logo) → klik „Upravit“ → otevře se modal „Přidání loga“ (prázdná dropzóna, jen Zrušit).
+2. Uživatel klikne na dropzónu (výběr souboru) nebo přetáhne soubor (drag & drop) → proběhne validace (jpg/jpeg/png, max. 5 MB, min. 300×300 px) → okno se přepne na „Nahrané logo“ s náhledem a ořezem.
+   - Nevalidní soubor → chybový stav (text neuvádí konkrétní hlášku – otevřená otázka).
+3. Uživatel zvolí poměr stran 1:1 / 2:1 a posuvníkem upraví přiblížení → náhled se přizpůsobí.
+   - „Zpět“ → návrat na předchozí krok (prázdnou dropzónu / výběr souboru).
+   - „Pokračovat“ → modal se přepne na „Souhrn“ s otázkou „Opravdu si přejete uložit toto logo?“ a náhledem.
+4. V kroku Souhrn: „Zpět“ → zpět na ořez; „Uložit“ → uloží logo → potvrzovací hlášení „Logo bylo úspěšně přidáno“ + „Ok“.
+5. Klik „Ok“ → modal se zavře, detail profilu se překreslí s novým logem (placeholder zmizí, objeví se náhled loga s ikonami úpravy/smazání).
+6. Klik X nebo „Zrušit“ → zavření bez uložení (v kroku 1).
+7. Větev: pokud je logo nahráváno k profilu, který měl logo zablokované, nejde o tento proces – logo se odesílá ke schválení (viz Logo – úprava zablokovaného).
+
+
+**Pravidla**
+- Formát: jpg, jpeg, png.
+- Maximální velikost souboru: 5 MB.
+- Minimální velikost: 300 × 300 px.
+- Tlačítko „Pokračovat“ se objeví až po nahrání souboru.
+- Ořez se aplikuje pouze na zobrazení, originál souboru zůstává nedotčený; poměr stran se ukládá spolu s logem, aby se zobrazoval konzistentně.
+- Přidání loga k profilu bez (zablokovaného) loga se ukládá rovnou – bez schvalovacího tiketu; jinak platí cesta přes schválení u zablokovaného loga.
+- Text poznámky pro vývoj: po zavření se detail překreslí s novým logem.
+
+
+**Rozpory**
+- Minimální velikost: modal „Minimální velikost loga 300x300px“ vs. placeholder na detailu „Minimální velikost fotografie 300x300px“ (terminologie).
+- Není popsána chybová hláška/UI při nevalidním souboru (špatný formát, >5 MB, <300×300 px) – jen seznam validací.
+- Není popsáno, co se stane při „Zpět“ z kroku 2 (vrátí se prázdná dropzóna, nebo zůstane náhled?) a při Zrušit po nahrání souboru.
+- Není popsáno, kdo/co rozhoduje o tom, že profil „má zablokované logo“ vs. „bez loga“ – plyne to ze stavu profilu.
+- Vstupní bod textu „Možnosti → Logo → Upravit“ – u profilu bez loga je položka v modalu Logo stále „Upravit“ (ne „Přidat“), mírně neintuitivní.
+
+
+## Logo – úprava (`business/muj-ucet-sUe/logo-uprava`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/logo-uprava · důvěryhodnost: střední – 5 screenshotů sedí s textem, ale stránka sama přiznává otevřenou otázku „Zrušit vs. Zpět“ a chybí popis validace při nahrání nového souboru.
+
+**Shrnutí**
+Proces změny existujícího loga (profil má nahrané logo, které není zablokované). Vstupní bod: detail profilu → Možnosti → Logo → Upravit. V prvním kroku volba „Upravit“ / „Smazat“, pak modal Úprava loga, kde lze buď přeoříznout stávající logo, nebo nahrát nové; následuje ořez, souhrn a potvrzení „Logo bylo úspěšně uloženo“.
+
+
+**Uživatelský průběh**
+1. Detail profilu → Možnosti → Logo → zobrazí se modal „Logo“ s položkami Upravit a Smazat a tlačítkem Zpět.
+2. Klik „Upravit“ → modal „Úprava loga“ se stávajícím logem, tlačítkem „Upravit stávající logo“ a dropzónou „Nahrajte nové logo“ (jen Zrušit).
+3. Větev A – přeoříznutí: klik „Upravit stávající logo“ → náhled s ořezovým rámem, přepínač 1:1 / 2:1, slider přiblížení, Zpět / Pokračovat.
+4. Větev B – nový soubor: nahrání souboru do dropzóny → validace (jpg/jpeg/png, max. 5 MB, min. 300×300 px) → náhled s ořezem, 1:1 / 2:1, slider, Zpět / Pokračovat.
+5. Klik „Pokračovat“ → modal „Úprava loga“ s podtitulem „Souhrn“, otázkou „Opravdu si přejete uložit toto logo?“ a náhledem; tlačítka Zpět / Uložit.
+6. Klik „Uložit“ → hlášení „Logo bylo úspěšně uloženo“ + „Ok“ → zavření, detail profilu s upraveným logem.
+7. Klik „Zpět“ v kroku 1 → návrat na detail / předchozí modal (Zpět v modalu Logo).
+8. Větev zablokované logo: pokud bylo logo zablokované, neuloží se rovnou – odesílá se ke schválení (viz Logo – úprava zablokovaného).
+
+
+**Pravidla**
+- Formát jpg, jpeg, png; max. 5 MB; min. 300 × 300 px.
+- Ze stejného okna lze logo buď přeoříznout (Upravit stávající logo), nebo rovnou nahrát jiný soubor.
+- Ořez se týká jen zobrazení; ukládá se poměr stran spolu s logem.
+- U zablokovaného loga se postup liší (náhrada se odesílá ke schválení).
+- Stránka uvádí otevřenou otázku z původních podkladů: při vstupu z okna Možnosti má být místo tlačítka „Zrušit“ tlačítko „Zpět“; na dodaném screenshotu je „Zrušit“ – potvrdit, které platí.
+
+
+**Rozpory**
+- Otevřená otázka přímo v textu: tlačítko „Zrušit“ (screenshot) vs. „Zpět“ (původní podklady) při vstupu z okna Možnosti – potvrdit.
+- Chybí popis reakce na nevalidní soubor (chybová hláška, zda lze pokračovat se starým logem).
+- Není popsáno, zda „Upravit stávající logo“ jde i u loga, které bylo dříve zablokováno, nebo jen u běžného (u zablokovaného text říká, že volba není dostupná).
+- Není popsáno, co přesně znamená „logo není zablokované“ v kontextu stavu profilu (Aktivní/Neaktivní/čeká na schválení).
+- Stránka neuvádí, zda změna loga u profilu, který logo mění poprvé po schválení, podléhá nějaké kontrole (pravidla na stránce Stavy a pravidla: zpětná kontrola, tiket jen při nápravě po blokaci).
+
+
+## Logo – úprava zablokovaného (`business/muj-ucet-sUe/logo-uprava-zablokovaneho`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/logo-uprava-zablokovaneho · důvěryhodnost: vysoká – text i 5 screenshotů sedí; stránka sama výslovně označuje dvě nekonzistence (24 h vs. 48 h, hláška „uloženo“ vs. „odesláno ke schválení“).
+
+**Shrnutí**
+Proces nápravy poté, co bylo logo vyhodnoceno jako závadné (stav „Logo bylo zablokováno“). Vstupní bod: detail profilu → Možnosti → Logo → Upravit. U zablokovaného loga nelze přeoříznout stávající logo – jediná cesta je nahrát nový soubor; po ořezu a souhrnu s informačním boxem „Ověření nového loga“ se logo neukládá přímo, ale odesílá se ke schválení (vzniká tiket).
+
+
+**Uživatelský průběh**
+1. Detail profilu se stavem „Logo bylo zablokováno“ (červený pruh) → Možnosti → Logo → modal Logo (Upravit, Smazat, Zpět).
+2. Klik „Upravit“ → modal „Úprava loga“: zablokované logo s červeným označením „Zablokované logo“ (bez možnosti přeoříznutí) + dropzóna „Nahrajte nové logo“ + pravidla + Zrušit.
+3. Nahrání nového souboru → validace (jpg/jpeg/png, max. 5 MB, min. 300×300 px) → náhled s ořezem (podtitulek „Nové logo“), volba 1:1 / 2:1, posuvník přiblížení, Zpět / Pokračovat.
+4. Klik „Pokračovat“ → souhrn s info boxem „Ověření nového loga“ (text o odeslání ke schválení, 24 h, zákaz změny/smazání během schvalování) → otázka „Opravdu si přejete uložit toto logo?“ → Zpět / Uložit.
+5. Klik „Uložit“ → systém nevytvoří jen uložení, ale tiket ke schválení → potvrzení „Logo bylo úspěšně uloženo“ + „Ok“ → detail profilu s pruhem „Nové logo bylo odesláno ke schválení“ (do vyřešení tiketu nelze logo měnit ani smazat, profil zůstává vázán na zablokované logo).
+6. Klik „Zpět“/„Zrušit“/X → návrat bez odeslání.
+7. Po rozhodnutí admina: schváleno → logo odblokováno; neschváleno → pruh „Odblokování loga (nové logo) nebylo schváleno“ → uživatel nahrává další logo (nový průchod tímto procesem).
+
+
+**Pravidla**
+- Formát jpg, jpeg, png; max. 5 MB; min. 300 × 300 px.
+- U zablokovaného loga není možnost „Upravit stávající logo“; nutno nahrát nový soubor.
+- Nové logo se neukládá přímo: odesílá se ke schválení; vzniká tiket; profil zůstává vázán na zablokované logo; během schvalování nelze logo změnit ani smazat.
+- Text info boxu uvádí schvalování „ve všední dny“ a max. 24 h; podle posledního rozhodnutí má být 48 h všude (nekonzistence k rozhodnutí) a stránka Stavy a pravidla tvrdí 48 h u profilu, názvu i loga.
+- Hláška po uložení „Logo bylo úspěšně uloženo“ je nekonzistentní s odesláním ke schválení – mělo by znít „Logo bylo odesláno ke schválení“ (nekonzistence k rozhodnutí).
+
+
+**Rozpory**
+- **24 h vs. 48 h**: info box na screenshotu i text stránky uvádějí 24 h; stránky Detail / Stavy a pravidla a rozhodnutí říkají 48 h všude – sjednotit UI text.
+- **Hláška „Logo bylo úspěšně uloženo“** u odeslání ke schválení – má být „Logo bylo odesláno ke schválení“ (nekonzistence k rozhodnutí).
+- Stránka Detail (obr. 067) ukazuje banner „Nové logo bylo odesláno ke schválení / … 48h“, zatímco tento proces v souhrnu slibuje 24 h.
+- Chybí popis chybových hlášek při nevalidním souboru.
+- Není popsáno, zda lze zablokované logo smazat (tlačítko Smazat je v modalu Logo přítomné; matice ve Stavy a pravidla u „Logo zablokováno“ povoluje Logo včetně smazání; u „Nové logo čeká na schválení“ je smazání uzamčeno).
+- Není popsáno, co se stane, když uživatel místo nahrání nového loga klikne na Zablokované logo (není akce) nebo na odkaz „Důvody a řešení“ v detailu.
+
+
+## Logo – smazání (`business/muj-ucet-sUe/logo-smazani`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/logo-smazani · důvěryhodnost: vysoká – text přesně odpovídá třem screenshotům; jediná nejasnost je barva destruktivního tlačítka (text „červené“ vs. světle červená/růžová na screenshotu).
+
+**Shrnutí**
+Proces odstranění loga z profilu (profil má nahrané logo a to není zablokované). Vstupní bod: detail profilu → Možnosti → Logo → Smazat. Po potvrzení v destruktivním dialogu „Smazat logo“ se logo nevratně smaže, v detailu se zobrazí placeholder pro nahrání loga a potvrdí se hláškou „Logo bylo úspěšně smazáno“.
+
+
+**Uživatelský průběh**
+1. Detail profilu s logem → Možnosti → Logo → modal „Logo“ (Upravit / Smazat / Zpět).
+2. Klik „Smazat“ → potvrzovací modal „Smazat logo“ s otázkou „Opravdu si přejete smazat logo ?“ a tlačítky „Zrušit“ (bílé) a „Smazat“ (červené – destruktivní).
+   - „Zrušit“ (nebo X) → akce se ukončí, logo zůstává.
+   - „Smazat“ → logo se nevratně odstraní → modal „Smazat logo“ s hláškou „Logo bylo úspěšně smazáno“ + „Ok“.
+3. Klik „Ok“ → modal se zavře → detail profilu zobrazí placeholder pro nahrání loga (dropzóna „+“ s pravidly 5 MB / 300×300 px / jpg, jpeg, png).
+4. Větev blokace: pokud je logo zablokované a probíhá schvalování nového loga, smazání není dostupné (viz Stavy a pravidla).
+
+
+**Pravidla**
+- Smazání loga je nevratné; po smazání se v detailu zobrazí placeholder pro nahrání loga.
+- Destruktivní akce vyžaduje potvrzení; tlačítko Smazat je odlišené barvou (červená/růžová).
+- Mazání není dostupné, když je logo zablokované a běží schvalování nového loga.
+- U zablokovaného loga (bez běžícího schvalování) matice Stavy a pravidla povoluje Logo včetně smazání.
+
+
+**Rozpory**
+- Text popisuje tlačítko Smazat jako „červené“; na screenshotu je spíš světle červené/růžové (podobný odstín jako Neaktivní štítek) – kosmetická neshoda.
+- Není popsáno, zda se při smazání loga zobrazí ještě nějaká následná ztráta (např. v inzerátech) a zda smazání loga ovlivní příznaky „Zobrazení loga“.
+- Není popsán případ, kdy logo nejde smazat (blokace schvalováním) – text pouze odkazuje na Stavy a pravidla; chybí screenshot disabled stavu.
+- Není popsáno, zda smazání podléhá schválení (u běžného loga ne, u zablokovaného dle matice ano je povoleno).
 
 
 ## Firma – změna (`business/muj-ucet-sUe/firma-zmena`)
@@ -2698,6 +2958,177 @@ Detail události `Převzetí již zaregistrované firmy`, která vzniká, když 
 - Chybí vazba na obrazovku registrace, kam se po schválení pokračuje (mimo stránku).
 
 
+## Události – Schválení fakturačních údajů (`business/muj-ucet-sUe/udalosti-schvaleni-fakturacnich-udaju`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/udalosti-schvaleni-fakturacnich-udaju · důvěryhodnost: vysoká – tři screenshoty detailu (Schváleno / Vyřizuje se / Zamítnuto) odpovídají textu; drobnost: text zmiňuje jen tlačítko `Zobrazit fakturační údaje` u schváleného stavu, ale screenshot ho má ve všech stavech.
+
+**Shrnutí**
+Detail události `Schválení fakturačních údajů`, která vzniká, když firma požádá o schválení upravených fakturačních údajů (nejčastěji změny DIČ). Detail zobrazuje název události, oznámení, číslo události, stav, řešitele (`Převzal`), uživatele, e-mail, firmu a upravované údaje (původní a nové DIČ s barevnými znaménky mínus/plus) s tlačítkem `Zobrazit fakturační údaje`. Stránka popisuje tři stavy: Schváleno, Vyřizuje se, Zamítnuto.
+
+
+**Uživatelský průběh**
+1. Firma požádá o schválení upravených fakturačních údajů (nejčastěji změna DIČ) → vznikne událost `Schválení fakturačních údajů` ve stavu `Vyřizuje se`.
+2. Detail `Vyřizuje se`: oznámení o přijetí žádosti, přehled upravovaných údajů (staré DIČ mínus → nové DIČ plus), tlačítko `Zobrazit fakturační údaje` → otevře detail fakturačních údajů (mimo tuto stránku); uživatel může kliknout `Chat`.
+3. Řešitel rozhodne:
+   - **Schválení** → stav `Schváleno` + `Vyřízeno`, oznámení „Úprava fakturačních údajů byla schválena“.
+   - **Zamítnutí** → stav `Zamítnuto` + `Vyřízeno`, oznámení „Úprava fakturačních údajů nebyla schválena“ + důvod „Změněné DIČ jsme nenašli v oficiálních rejstřících“.
+4. `Zobrazit fakturační údaje` je dostupné ve všech stavech; `Chat` ve všech stavech.
+
+
+**Pravidla**
+- Událost vzniká, když firma požádá o schválení upravených fakturačních údajů (nejčastěji změny DIČ).
+- Zobrazují se původní i nové hodnoty měněného údaje (označení změny mínus/plus).
+- Stavy: `Vyřizuje se` (jen modrý), `Schváleno` + `Vyřízeno`, `Zamítnuto` + `Vyřízeno`.
+- Důvod zamítnutí (mockup): „Změněné DIČ jsme nenašli v oficiálních rejstřících“ → validace nového DIČ proti oficiálním rejstříkům.
+
+
+**Rozpory**
+- Text zmiňuje tlačítko `Zobrazit fakturační údaje` jen u stavu Schváleno, ale screenshot ho má ve všech třech stavech – sjednotit popis.
+- Rozdíl mezi textem a screenshotem: text „otevře detail“ vs. tlačítko v hlavičce sekce `Upravované údaje`; cílový detail fakturačních údajů není v této stránce specifikován.
+- Text uvádí „původní a nové DIČ“; screenshot ukazuje formát `- DIČ: …` / `+ DIČ: …` bez vysvětlení legendy (lze odvodit mínus=staré, plus=nové).
+- Mockup: všechny stavy mají stejné číslo události `#0000006` a stejná data; chybí pole data vytvoření/vyřízení (na rozdíl od Schválení loga).
+- Není popsáno, které další fakturační údaje (kromě DIČ) lze měnit a zda lze měnit více údajů najednou.
+
+
+## Události – Schválení loga (`business/muj-ucet-sUe/udalosti-schvaleni-loga`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/udalosti-schvaleni-loga · důvěryhodnost: vysoká – tři screenshoty detailu (Schváleno / Vyřizuje se / Zamítnuto) odpovídají textu; jediná drobnost: text uvádí „datum vyřízení“ a to je na screenshotu i skutečně vidět (Vytvořeno/Vyřízeno), stejně jako náhled loga.
+
+**Shrnutí**
+Detail události `Schválení loga`, která vzniká, když inzerent nahraje nové logo a je potřeba jeho schválení. Detail zobrazuje název události, oznámení, číslo události, stav, datum vytvoření a vyřízení, řešitele (`Převzal`), uživatele, e-mail, inzerenta (profil + firma), náhled schvalovaného loga a tlačítko `Chat`. Stránka popisuje tři stavy: Schváleno, Vyřizuje se, Zamítnuto.
+
+
+**Uživatelský průběh**
+1. Inzerent nahraje nové logo profilu → systém vytvoří událost `Schválení loga` ve stavu `Vyřizuje se`.
+2. Detail `Vyřizuje se`: oznámení o přijetí požadavku, vytvořeno, řešitel, náhled schvalovaného loga; uživatel může kliknout `Chat`.
+3. Řešitel rozhodne:
+   - **Schválení** → stav `Schváleno` + `Vyřízeno`, doplní se datum vyřízení, oznámení „Nové logo bylo schváleno“.
+   - **Zamítnutí** → stav `Zamítnuto` + `Vyřízeno`, oznámení „Nové logo nebylo schváleno“ + důvod („Logo obsahuje erotický symbol“).
+4. `Chat` dostupný ve všech stavech.
+
+
+**Pravidla**
+- Událost vzniká, když inzerent nahraje nové logo a je potřeba jeho schválení.
+- Schválení = nové logo schváleno; Zamítnutí = nové logo neschváleno s důvodem (např. „Logo obsahuje erotický symbol“).
+- Stavy: `Vyřizuje se` (jen modrý), `Schváleno` + `Vyřízeno`, `Zamítnuto` + `Vyřízeno`.
+- Po vyřízení se zobrazí `Vyřízeno` s datem a časem; ve stavu Vyřizuje se chybí.
+
+
+**Rozpory**
+- Mockup: zamítnuté logo je stejné KFC logo jako schválené, přesto je důvodem „erotický symbol“ – jen ukázková data.
+- Ve stavu `Vyřizuje se` je `Vytvořeno` bez času (`01.02.2025`), v ostatních stavech s časem (`01.02.2025 - 11:32`) – sjednotit formát.
+- Badge zvonku v hlavičce se liší mezi screenshoty (24 vs 26) – mockup.
+- Text i screenshot potvrzují „datum vyřízení“ jen po vyřízení; nejasné, zda se datum vyřízení plní automaticky při rozhodnutí.
+- Není popsána validace samotného nahrání loga (formáty, velikost) – patří k procesu nahrání loga.
+
+
+## Události – Schválení názvu inzertního profilu (`business/muj-ucet-sUe/udalosti-schvaleni-nazvu-inzertniho-profilu`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/udalosti-schvaleni-nazvu-inzertniho-profilu · důvěryhodnost: vysoká – tři screenshoty detailu (Schváleno / Vyřizuje se / Zamítnuto) odpovídají textu včetně původního a nového názvu, odkazů na ověření, poznámky a tlačítka `Zobrazit profil`; drobnost: popisky sekce odkazů se mezi stavy liší („Vaše odkazy…“ vs „Odkazy…“).
+
+**Shrnutí**
+Detail události `Schválení názvu inzertního profilu`, která vzniká, když inzerent požádá o schválení nového názvu profilu (varianta C z procesu `Název profilu – změna`). Detail zobrazuje název události, oznámení, číslo události, stav, řešitele (`Převzal`), uživatele, e-mail, firmu, původní a nový název (přehled se znaménky mínus/plus), odkazy na ověření, poznámku inzerenta a tlačítko `Zobrazit profil`. Stránka popisuje tři stavy: Schváleno, Vyřizuje se, Zamítnuto.
+
+
+**Uživatelský průběh**
+1. Inzerent odešle vlastní nový název profilu ke schválení (z `Název profilu – změna`, varianta C, s volitelnými odkazy a poznámkou) → vznikne událost `Schválení názvu inzertního profilu` ve stavu `Vyřizuje se`.
+2. Detail `Vyřizuje se`: oznámení o přijetí požadavku, porovnání původní (`- KFC`) → navrhovaný (`+ Kentucky fried chicken`) název, odkazy na ověření, poznámka; tlačítko `Zobrazit profil` → otevře profil; `Chat`.
+3. Řešitel rozhodne:
+   - **Schválení** → stav `Schváleno` + `Vyřízeno`, oznámení „Nový název inzertního profilu byl schválen“; nový název se aplikuje.
+   - **Zamítnutí** → stav `Zamítnuto` + `Vyřízeno`, oznámení o neschválení + důvod („Nenašli jsme žádnou souvislost mezi požadovaným názvem a vaší firmou“) + druhé oznámení „Profil byl přejmenován na jeho poslední schválený název KFC“; profil se vrací k poslednímu schválenému názvu.
+4. `Zobrazit profil` a `Chat` dostupné ve všech stavech.
+
+
+**Pravidla**
+- Událost vzniká, když inzerent požádá o schválení nového názvu profilu (vlastní název).
+- Schválení = nový název aplikován; Zamítnutí = nový název zamítnut + profil přejmenován zpět na poslední schválený název (u mockupu `KFC`).
+- Důvod zamítnutí (mockup): „Nenašli jsme žádnou souvislost mezi požadovaným názvem a vaší firmou“.
+- Stavy: `Vyřizuje se` (jen modrý), `Schváleno` + `Vyřízeno`, `Zamítnuto` + `Vyřízeno`.
+
+
+**Rozpory**
+- Popisek sekce odkazů se liší: ve Schváleno je „Odkazy na ověření názvu profilu“, ve Vyřizuje se „Vaše odkazy na ověření názvu profilu“, v Zamítnuto „Odkazy na ověření názvu profilu“ – sjednotit.
+- V zamítnutém stavu je diff otočený (`+ KFC` / `- Kentucky fried chicken`), ve schváleném `- KFC` / `+ Kentucky fried chicken` – odvoditelné jako „aktuální vs. požadovaný“, ale není to nikde popsáno; doporučit vysvětlující legendu.
+- Mockup: oba odkazy mají stejnou hodnotu `www.amrest.cz/KFC` (test „Přidat další“).
+- Chybí datum vytvoření/vyřízení (na rozdíl od Schválení loga) – sjednotit napříč detaily událostí.
+- Není popsána lhůta schvalování (24 h vs 48 h z `Název profilu – změna`).
+
+
+## Události – Výpis (`business/muj-ucet-sUe/udalosti-vypis`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/udalosti-vypis · důvěryhodnost: vysoká – stránka má jediný plnohodnotný screenshot celé stránky (`udalosti-vypis.png`), který přesně odpovídá textu (6 řádků událostí, stavové štítky, stránkování, hlavička i patička). Drobné nejasnosti jen v překrývání stavů (Schváleno+Wyřízeno vs. samostatné Vyřízeno).
+
+**Shrnutí**
+Výpis událostí firemního účtu – přehled všech událostí (žádostí o schválení/ověření/odblokování) s názvem, datem a stavovými štítky; kliknutím na událost se otevře její detail. Stránka je v Business sekci (`ActiJobs – Účet – Události`), používá kartový seznam na světle šedém pozadí, stránkování `1 / 892` a patičku s veřejnými odkazy a logem ActiUnit.
+
+
+**Uživatelský průběh**
+1. Přihlášený uživatel otevře `Účet → Události` → zobrazí se výpis událostí (nejnovější první: „Před 3 hodinami“ na začátku) s názvem, datem a stavovými štítky.
+2. Klik na řádek události → otevře se `Detail události` (příslušný typ) → zpět přes breadcrumb `Události` nebo odkaz `Události – Výpis`.
+3. Stránkování: klik `>` → další stránka (v mockupu `1 / 892`); `<` je na první stránce neaktivní.
+4. Klik na zvonek → notifikace (mimo rozsah stránky); klik na uživatele/hamburger → menu účtu (mimo rozsah).
+5. Patička: odkazy na veřejné stránky / přihlášení / registraci / vložení nabídky.
+- Prázdný stav výpisu není na stránce popsán ani vyobrazen.
+
+
+**Pravidla**
+- Výpis zobrazuje všechny události účtu firmy, řazené od nejnovějších (první řádek „Před 3 hodinami“).
+- Stavy: `Vyřizuje se` (přijatá, čeká na vyřízení), `Schváleno` (kladně vyřízená), `Zamítnuto` (zamítnutá), `Vyřízeno` (uzavřená).
+- Typy událostí (6): `Odblokování nabídky`, `Ověření identity firmy`, `Převzetí již zaregistrované firmy`, `Schválení fakturačních údajů`, `Schválení loga`, `Schválení názvu inzertního profilu`.
+- Kliknutím na událost se otevře detail události.
+- Na screenshotu jsou nevyřízené řádky jen s jedním štítkem (`Vyřizuje se`), vyřízené se dvěma (`Schváleno`/`Zamítnuto` + `Vyřízeno`).
+
+
+**Rozpory**
+- Text uvádí stav `Vyřízeno` jako samostatný stav („událost je uzavřená“), ale na screenshotu je `Vyřízeno` vždy jako druhý štítek vedle `Schváleno`/`Zamítnuto`, nikdy samostatně – není jasné, zda existuje událost jen ve stavu `Vyřízeno`.
+- Relativní čas `Před 3 hodinami` vs. absolutní data `DD.MM.RRRR` – není popsáno pravidlo přepnutí formátu.
+- Není popsán prázdný stav výpisu ani chování při 0 událostech.
+- Není popsáno řazení (odhad: nejnovější první) ani možnost filtrovat podle typu/stavu.
+- Chybí vysvětlení badge `26` u zvonku (počet neupozornění? notifikací?).
+- Mockup: stránkování `1 / 892` je zřejmě převzaté z knihy Nabídky (stejné číslo 892 jako u výpisu nabídek).
+
+
+## Výpis (`business/nabidky-4To/vypis`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/vypis · důvěryhodnost: střední – 6 screenshotů je čitelných a pokrývá prázdný stav, Aktivní, Neaktivní, Koncepty, Blokované i filtry; text se však v několika detailech rozchází se screenshoty (tlačítko „Načíst další“ vs. stránkování, „mzdové rozpětí“ a „Hotová nabídka/Vytvořeno/Aktualizováno“ vs. štítky PLATINUM/BRONZE/GOLD/SILVER a „do 16.12.2023 (26 dní)“, „tři tečky“ vs. jen lupa, „Zrušit filtry“ vs. jen křížky na štítcích).
+
+**Shrnutí**
+Výpis nabídek firemního účtu v Business sekci (`ActiJobs - Nabídky`). Nabídky jsou rozdělené do záložek `Aktivní`, `Neaktivní`, `Koncepty` (a speciálně `Blokované` jako oranžový panel) s počty, dají se filtrovat (aktivní filtry jako štítky s křížkem) a hledat. Karty nabídek zobrazují název pozice, lokalitu/charakteristiky, kontaktní osobu, počet neposouzených, stupeň balíčku (PLATINUM/BRONZE/GOLD/SILVER), informaci o publikaci (do data / zbývá dní) a akci náhledu (lupa). Stránka obsahuje prázdný stav „Nemáte žádné aktivní nabídky“ a tlačítko `+ Nová nabídka`.
+
+
+**Uživatelský průběh**
+1. Vstup do `Nabídky` → výchozí záložka `Aktivní` → pokud účet nemá aktivní nabídky, zobrazí se prázdný stav „Nemáte žádné aktivní nabídky“ (jen záložky, hledání, `+ Nová nabídka`).
+2. Přepnutí záložky `Neaktivní` / `Koncepty` → výpis odpovídající kategorie (Neaktivní = ukončená inzerce; Koncepty = rozpracované nabídky s datem vytvoření a akcemi).
+3. Klik `Filtry` → otevře filtrační panel (dle textu filtry Kontaktní osoba, Inzertní profil, Typ inzerce, Typ úvazku); po zvolení se hodnoty zobrazí jako štítky s křížkem nad výpisem; klik na `×` štítek odebere; dle textu `Zrušit filtry` (na screenshotu není vidět).
+4. Klik na lupu u karty → otevře `Náhled nabídky` (dle související stránky).
+5. Klik `+ Nová nabídka` → založení nové nabídky (mimo tuto stránku).
+6. Klik na štítek `1 nabídku` v oranžovém panelu `Blokované nabídky` (nebo přechod do blokovaných) → `Panel blokovaných nabídek` / seznam blokovaných nabídek (související stránka `vypis-panel-blokovanych`).
+7. Klik na lupu (hledání) → hledání nabídek (mimo rozsah stránky).
+8. Stránkování `>` / `<` mezi stránkami (`1 / 892`).
+
+
+**Pravidla**
+- Kategorie nabídek: Aktivní (běžící inzerce), Neaktivní (ukončená inzerce), Koncepty (rozpracované), Blokované (blokované nabídky vyžadující řešení – oranžový panel s počtem „Máte k řešení N nabídku“).
+- Prázdný stav aktivní: „Nemáte žádné aktivní nabídky“.
+- Aktivní nabídka nese štítek balíčku (PLATINUM/BRONZE/GOLD/SILVER) a štítek `do <datum> (<n> dní)`; neaktivní a koncepty jen datum `DD.MM.RRRR` bez balíčku; blokovaný náhled `zbývá <n> dní`.
+- Vybrané filtry se zobrazují jako štítky s `×` nad výpisem; badge Aktivní se při blokaci mění (`1569/1`).
+- Stránkování po 4 nabídkách na stránku (v mockupu „4 nabídky“ / karty 4).
+- Kliknutím na kartu/lupu se otevře náhled nabídky.
+
+
+**Rozpory**
+- Text: „stránkováním a tlačítkem Načíst další“ vs. screenshoty: stránkování `< 1 / 892 >`, žádné `Načíst další`.
+- Text: karta obsahuje „mzdové rozpětí“, „informaci o publikaci (Hotová nabídka, Vytvořeno, Aktualizováno)“ a „tři tečky pro možnosti“ – na screenshotu nic z toho není: je tam štítek balíčku (PLATINUM/BRONZE/GOLD/SILVER), štítek `do 16.12.2023 (26 dní)` / `16.12.2023` a jen lupa (bez tří teček).
+- Text: „tlačítko Zrušit filtry“ – na screenshotu filtry jen jako štítky s `×`, tlačítko Zrušit filtry není.
+- Text: kategorie Blokované = „seznam nabídek se stavem blokace“ – screenshot blokované ukazuje oranžový panel a běžné aktivní karty bez stavu `Blokovaná`; badge Aktivní je `1569/1` (neznámý význam, pravděpodobně 1 blokovaná navíc).
+- Screenshot Koncepty: hlavička říká „4 nabídky“, ale viditelné jsou 3 karty; záložka říká 19.
+- Text: Koncepty mají „akce“ (množné číslo) – screenshot má jen lupu.
+- Počet „4 nabídky“ na stránce při stránkování 1/892 (892 stran × 4 = 3568, ale součet záložek 1569+569+19=2157) – mockup čísla nesedí.
+- Lokalita „Německo, Belgie, Holansko“ – překlep (Holandsko) v mockupu.
+- Chybí popis, jak přesně se otevírá panel blokovaných nabídek (klik na `1 nabídku`? nebo záložka?) a kde je tlačítko pro přechod na `Blokované` (na screenshotu není 4. záložka, jen oranžový panel).
+- Text řadí „Blokované“ mezi kategorie vedle Aktivní/Neaktivní/Koncepty, ale UI ho řeší oranžovým panelem.
+
+
 ## Náhled nabídky (`business/nabidky-4To/nahled-nabidky`)
 
 - URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/nahled-nabidky · důvěryhodnost: vysoká (ucelený text + 11 screenshotů; některé screenshoty jsou ale mockupy se zjevným duplicitním/placeholder obsahem a liší se v hlavičce/patičce od textu)
@@ -2884,6 +3315,292 @@ První sekce formuláře Nová nabídka – obsahuje název pozice (povinný, li
 - Tlačítko „Smazat“ v dialogu bez výsledku vs „Přidat jako klíčové slovo“ v Hledání na Public – zadání říká sjednotit (rozpor v UX mezi Business a Public).
 - V obr. 8 se dvakrát opakuje „Specialista doručovacích služeb“ s různými počty (65 / 5) – pravděpodobně mockup duplicita.
 - Není popsáno, co se stane při pokusu přidat 6. profesi (limit 5) – jen počítadlo.
+
+
+## Kde se práce vykonává (`business/nabidky-4To/kde-se-prace-vykonava`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/kde-se-prace-vykonava · důvěryhodnost: vysoká (podrobný text + 13 screenshotů modálů a variant; v mockupu se objevují poznámky „???“ a náznaky budoucích voleb)
+
+**Shrnutí**
+Sekce formuláře Nová nabídka, kde se volí místo výkonu práce. Podle charakteru práce se nabízí tři režimy: Práce na pravidelném pracovišti (s adresou a volitelnými doplňky práce z domova / částečného cestování), Práce z domova (bez adresy) a Práce vyžaduje cestování (státy/lokality, kam bude uchazeč cestovat). Součástí je i volba „Kde hledáte uchazeče“ (v okolí adresy, nebo podle lokalit výkonu práce), která určuje, kde se nabídka zobrazí uchazečům.
+
+
+**Uživatelský průběh**
+1. V Nové nabídce klik na select „Kde se práce vykonává ( místo práce ) *“ („- Vyberte místo práce -“) → otevře se modál „Kde se práce vykonává“ se třemi volbami.
+2. Volba „Práce na pravidelném pracovišti“ → formulář zobrazí „Ulice a číslo *“ (země + adresa), checkbox „V inzerátu nezobrazovat celou adresu“ (jen VIP), přepínač „Možnost práce z domova“ (po zapnutí radio částečná/plná práce z domova) a přepínač „Částečně vyžaduje cestování / práci s klienty v terénu“.
+3. Volba „Práce z domova“ → formulář zobrazí jen výběr „Práce z domova“, adresa se nezadává.
+4. Volba „Práce vyžaduje cestování“ → formulář zobrazí „Kam bude uchazeč cestovat / Kde bude pracovat s klienty *“ s tlačítky „+ Přidat stát“ a „+ Přidat lokalitu“.
+5. Klik „+ Přidat stát“ → modál „Přidat stát“ se seznamem zemí a vyhledáváním → výběr státu → potvrzovací karta „Přejete si přidat tento stát?“ s varováním „Podřízené administrativní celky budou smazány“ a výčtem dotčených celků → „Zrušit“ (zpět) nebo „Přidat“ (přidá štítek státu; podřízené celky smaže).
+6. Klik „+ Přidat lokalitu“ → modál „Přidat lokalitu“ → výběr země (select s vlajkou) + seznam lokalit (nebo vyhledávání výrazem, např. „Plaňany“) → výběr lokality → potvrzení „Přejete si přidat tuto lokalitu?“ s varováním „Nadřazený administrativní celek bude smazán“ → Zrušit / Přidat.
+7. Přidáním států/lokalit se vytvoří štítky s křížkem (X) v oddíle „Kam bude uchazeč cestovat…“; klik na X → odebrání.
+8. Uživatel zvolí v „Kde hledáte uchazeče *“ buď „V okolí "místa časté docházky"“ → zadá adresu (země + adresa, placeholder Kaprova 14, Praha1) a případně zaškrtne „V inzerátu nezobrazovat celou adresu…“; nebo „Podle lokalit výkonu práce“ → zobrazí se „Vybrané lokality a okolí“ se seznamem lokalit a přepínači pro zapnutí/vypnutí jednotlivých lokalit (příkla …
+
+
+**Pravidla**
+- Pole Kde se práce vykonává je povinné.
+- U pravidelného pracoviště je povinná adresa (ulice a číslo).
+- U cestování lze kombinovat státy a lokality; systém doplňuje podřízené administrativní celky.
+- Při přidání státu se smažou podřízené administrativní celky (varování v potvrzení); při přidání lokality se smaže nadřazený administrativní celek (varování v potvrzení).
+- Volba Kde hledáte uchazeče určuje, kde se nabídka zobrazí – buď v okolí adresy, nebo podle vybraných lokalit (s přepínači pro jednotlivé lokality).
+- Validace musí hlídat vazby země → kraj → okres a mazání podřízených celků při změně (poznámka pro vývoj).
+- Skrytí celé adresy jen pro VIP členství (pravidelné pracoviště); u „v okolí“ checkbox skrytí adresy s poznámkou ??? (mockup).
+
+
+**Rozpory**
+- V obr. 11 je text checkboxu s „???“ („zobrazí se pouze město nebo jeho čtvrť) ???“) – nedokončené zadání.
+- V obr. 11 jsou šedé nápovědné řádky (Řidič/Místo častého návratu/Obchodní zástupce…) nejasné – vypadají jako vysvětlivky/placeholder, ne finální volby.
+- V příkladu 1 (obr. 12) je v „Kam bude uchazeč cestovat“ Rakousko, ale ve „Vybrané lokality a okolí“ Česká Republika (text to tak popisuje jako „vybraný stát Rakousko a lokalita Česká Republika“) – může být mockup nekonzistence.
+- Text u „V okolí místa časté docházky“ říká „Volitelně lze skrýt přesnou adresu v inzerátu“; screenshot má checkbox s otazníky a odlišnou formulací než u pravidelného pracoviště („celou adresu“ vs „celou adresu (zobrazí se pouze město nebo jeho čtvrť)“).
+- V obr. 13 jsou u „Vybrané lokality a okolí“ zobrazeny jen Jihomoravský a Zlínský kraj, přestože stát Rakousko je nahoře – Rakousko se v seznamu vybraných lokalit neobjevuje; není jasné, zda stát bez lokalit nestačí.
+- Modul místa práce je „stejný jako na veřejné části“ – na této stránce není popsáno, jak přesně se přebírá.
+
+
+## Nastavení a parametry práce (`business/nabidky-4To/nastaveni-a-parametry-prace`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/nastaveni-a-parametry-prace · důvěryhodnost: vysoká (text + 7 screenshotů včetně vyplněného příkladu; odlišné názvy/labely mezi sekcí a plným formulářem)
+
+**Shrnutí**
+Sekce formuláře Nová nabídka, která nastavuje pracovní úvazek (s dynamickým polem počtu hodin), smluvní vztah, směnnost a organizaci práce, vhodnost práce pro skupiny uchazečů a zajištěné ubytování. Většina voleb je vícevýběrová v modálních checkbox/radio seznamech, úvazek a ubytování jsou přímo ve formuláři.
+
+
+**Uživatelský průběh**
+1. V Nové nabídce v sekci Nastavení a parametry práce uživatel vybere „Pracovní úvazek *“: „Plný úvazek“ → pole počtu hodin se skryje; „Částečný úvazek/Brigáda“ → objeví se povinné „Počet odpracovaných hodin *“ se suffixem „za měsíc“.
+2. Klik na pole „Smluvní vztah *“ → modál „Smluvní vztah“ s checkboxy Pracovní smlouva / IČO/Živnostenský list / Dohoda → zaškrtnutí jedné/více → „Hotovo“ → vybrané hodnoty se zobrazí jako štítky s křížkem.
+3. Klik na pole „Směnnost a organizace práce *“ → modál se třemi skupinami (Organizace práce / Organizace směn / Směny) → zaškrtnutí více položek → „Hotovo“ → štítky s křížkem.
+4. Klik na pole „Práce vhodná i pro“ → modál s checkboxy cílových skupin → zaškrtnutí více → „Hotovo“ → štítky.
+5. Klik na select „Zajištěné ubytování“ → modál s radio volbami Ne / Zajištěné a nehrazené / Zajištěné a hrazené / Zajištěné a částečně hrazené → výběr → hodnota v selectu (výchozí Ne).
+6. Klik na křížek u štítku → odebrání hodnoty z výběru.
+7. Uživatel pokračuje další sekcí (Vzdělání a praxe).
+
+
+**Pravidla**
+- Povinné je Pracovní úvazek a Smluvní vztah.
+- Počet odpracovaných hodin je povinný pouze u částečného úvazku (dynamické zobrazení pole podle volby úvazku).
+- U smluvního vztahu, směnnosti a vhodnosti lze vybrat více položek (ukládají se jako seznam hodnot – chips).
+- Zajištěné ubytování je nepovinné, výchozí hodnota je Ne.
+- Hodnoty musí odpovídat číselníkům (poznámka pro vývoj).
+
+
+**Rozpory**
+- V plném formuláři (stránka Nová nabídka – stránka, screenshot nova-cely-formular.png) je pole nazvané „Směnnost a styl práce“ s placeholderem „Flexibilní pracovní doba, Noční provoz, Možnost napracovat hodiny, Práce o víkendu/svátcích atp.“ a „Práce vhodná i pro“ s placeholderem „Studenti, Důchodci, OZP atp.“ – tedy starší/jiné názvy a popisy než na této stránce („Směnnost a organizace práce“, přesné číselníkové hodnoty). Rozpor mezi mockupy.
+- Sekce „Zajištěné ubytování“ nemá v modálu tlačítko Hotovo (radio výběr), není popsáno, zda se zavírá kliknutím na volbu nebo X.
+- Text „Pravidla“ neříká, zda je pole „Směnnost a organizace práce“ povinné (v screenshotu má hvězdičku *, ale pravidla uvádějí jako povinné jen Pracovní úvazek a Smluvní vztah). Rozpor/nejasnost.
+- „Práce vhodná i pro“ je označeno bez hvězdičky, ale v plném formuláři sekce „Nastavení a parametry práce *“ má hvězdičku celá – není jasné, které podpole je povinné.
+- Validace čísla hodin (rozsah, max) není specifikována.
+
+
+## Vzdělání a praxe (`business/nabidky-4To/vzdelani-a-praxe`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/vzdelani-a-praxe · důvěryhodnost: vysoká (text + 3 screenshoty: výchozí stav, modál vzdělání, vybraný stav; drobný rozdíl v názvu sekce mezi textem a screenshotem)
+
+**Shrnutí**
+Sekce formuláře Nová nabídka určující požadované minimální vzdělání (povinné, výběr z modálního seznamu) a minimální délku praxe (nepovinné, segmentované tlačítka, výchozí „Nezáleží“). Obě hodnoty se zobrazují v náhledu nabídky v části „Znalosti a zkušenosti“.
+
+
+**Uživatelský průběh**
+1. V Nové nabídce se uživatel dostane do sekce Vzdělání a praxe → „Požadované minimální vzdělání *“ je prázdné (placeholder „- Vyberte požadované vzdělání -“), praxe výchozí „Nezáleží“.
+2. Klik na pole „Požadované minimální vzdělání *“ → otevře se modál „Minimální vzdělání“ se seznamem 9 úrovní.
+3. Výběr řádku (např. „Výuční list + maturitní nástavba“) → hodnota se propíše do pole.
+4. Volba délky praxe kliknutím na segment (Nezáleží / 3 měsíce / 6 měsíců / 1 rok / 3 roky / 5 let) → vybraný segment se zvýrazní teal rámečkem.
+5. Hodnoty se později zobrazí v náhledu v části „Znalosti a zkušenosti“ (Vzdělání jako štítek, Minimální praxe jako štítek).
+6. Uživatel pokračuje další sekcí (Znalost jazyků).
+
+
+**Pravidla**
+- Vzdělání je povinné, praxe je nepovinná.
+- Výchozí hodnota praxe je Nezáleží.
+- Vzdělání i praxe se zobrazují v náhledu nabídky v části „Znalosti a zkušenosti“.
+- Vzdělání lze vybrat jen jednu hodnotu (select + seznam bez checkboxů); praxe je jednoduchý výběr jednoho segmentu.
+
+
+**Rozpory**
+- Text v nadpisu i popisu používá „Vzdělání a praxe“, screenshot karty má „Vzdělání a praxe uchazeče“ (a plný formulář také). Drobný rozpor v názvu sekce.
+- Modál „Minimální vzdělání“ nemá potvrzovací tlačítko – není přímo ze screenshotu potvrzeno, zda klik na řádek rovnou vybere a zavře, nebo zda je potřeba jiná akce.
+- Není popsáno, zda se výběr vzdělání dá zrušit/vymazat (žádné X v selectu na screenshotu).
+
+
+## Znalost jazyků (`business/nabidky-4To/znalost-jazyku`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/znalost-jazyku · důvěryhodnost: vysoká (text + 6 screenshotů; v mockupu známé chyby – duplicitní A2 místo A1, otazníky v popisu, překlepy)
+
+**Shrnutí**
+Sekce formuláře Nová nabídka, která určuje vztah k češtině (povinná volba: požadujeme / nepožadujeme / výhodou / jako jeden z možných jazyků) a další jazyky rozdělené do tří skupin: Požadované jazyky, Alespoň jeden z jazyků a Jazyky výhodou. Ke každému jazyku se zadává úroveň (C2–A2). Slouží k vyjádření jazykových požadavků nabídky a zobrazuje se v náhledu.
+
+
+**Uživatelský průběh**
+1. V Nové nabídce v sekci Znalost jazyků uživatel klikne na „Čeština *“ (výchozí „- Vybrat -“) → modál „Čeština“ s volbou vztahu.
+2. Výběr vztahu: Požadujeme / Nepožadujeme / Výhodou / Jako jeden z možných jazyků → pokud je potřeba úroveň, otevře se modál „Úroveň jazyku“ s C2–A2 → výběr úrovně (tlačítko Zpět pro návrat).
+3. Po nastavení češtiny se zobrazí oddíly „Požadované jazyky“, „Alespoň jeden z jazyků“ a „Jazyky výhodou“ s add-inputy „+ Angličtina, Němčina ...“.
+4. Klik na add-input v oddíle → modál „Jazyk“ (vyhledávací pole + seznam jazyků) → výběr jazyka → výběr úrovně (C2–A2) → jazyk se zobrazí jako štítek s názvem a úrovní.
+5. Přidání dalšího jazyka do „Alespoň jeden z jazyků“: s jediným jazykem (např. Angličtina) se zobrazí oranžové varování „Pokud nepřidáte další jazyk bude Angličtina přesunuta do požadovaných jazyků“. Po přidání druhého jazyka varování zmizí; pokud zůstane jen jeden, systém ho automaticky přesune do Požadovaných jazyků.
+6. Křížek (X) na štítku → odebrání jazyka.
+7. Uživatel pokračuje další sekcí (Řidičské oprávnění).
+
+
+**Pravidla**
+- Čeština je povinná volba vztahu (požadujeme / nepožadujeme / výhodou / jeden z možných).
+- Ke každému jazyku se zadává úroveň (C2 až A2).
+- „Alespoň jeden z jazyků“ musí obsahovat alespoň dva jazyky, jinak se poslední přesune do požadovaných.
+- Jazyky výhodou nejsou podmínkou, pouze zvýhodňují uchazeče; zadávají se stejně (výběr jazyka + úroveň).
+- Poznámka pro vývoj: v mockupu je u úrovní dvakrát A2 („A2 – Mírně pokročilý“ a „A2 – Začátečník“) – jedna z hodnot má být A1; dále překlepy „Alespoń“ a „cizých“ v podkladech.
+
+
+**Rozpory**
+- Duplicitní úroveň „A2 – Mírně pokročilý“ a „A2 – Začátečník“ – dle poznámky má být jedna A1 (mockup chyba).
+- Popis volby „Jako jeden z možných jazyků“ v modálu končí „???“ (nedokončený text).
+- V obr. 4 je v Požadovaných jazycích Bulharština, v obr. 6 Čeština (mockup nekonzistence); text obou variant zmiňuje.
+- Text pravidla říká „Ke každému jazyku se zadává úroveň (C2 až A2)“, ale rozsah má být C2–A1 (A2 je v mockupu dvakrát).
+- V náhledu (stránka Náhled nabídky) jsou „Jazyky výhodou“ zobrazeny bez úrovně (jen Němčina, Italština), zatímco zde se ke každému jazyku zadává úroveň – není jasné, zda se úroveň u výhod zobrazuje.
+- Modál „Úroveň jazyku“ má tlačítko „Zpět“ místo „Hotovo“ – není popsán návrat/validace.
+- Překlepy v podkladech: „Alespoń“, „cizých“ (mimo screenshoty).
+
+
+## Řidičské oprávnění a vozidlo uchazeče (`business/nabidky-4To/ridicske-opravneni-a-vozidlo-uchazece`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/ridicske-opravneni-a-vozidlo-uchazece · důvěryhodnost: vysoká (text + 5 přehledných screenshotů; číselník ŘP míchá skupiny oprávnění a druhy vozidel = mockup)
+
+**Shrnutí**
+Sekce formuláře Nová nabídka určující požadované řidičské oprávnění (více položek jako štítky), volbu „Požadujeme profesní průkaz způsobilosti řidiče“ (nezávislý checkbox) a nároky na vlastní vozidlo uchazeče (Nepožadujeme / Požadujeme / Může využívat vlastní vozidlo) včetně možných druhů vozidla. Hodnoty se vybírají v modálních seznamech s checkboxy (oprávnění, druhy vozidel) a radio seznamu (vlastní vozidlo).
+
+
+**Uživatelský průběh**
+1. V Nové nabídce v sekci Řidičské oprávnění uživatel klikne na pole „Požadované řidičské oprávnění“ („A, B, C1 atp.“) → modál „Řidičské oprávnění“ s checkboxy.
+2. Zaškrtnutí jedné/více položek → „Hotovo“ → vybrané položky se zobrazí jako štítky s křížkem; tlačítkem „+ Přidat další“ lze otevřít modál znovu a přidat další.
+3. Volitelně zaškrtne checkbox „Požadujeme profesní průkaz způsobilosti řidiče“ (nezávislé na skupině oprávnění).
+4. Klik na select „Vlastní vozidlo uchazeče“ (výchozí Nepožadujeme) → modál s radio volbami Nepožadujeme / Požadujeme / Může využívat vlastní vozidlo → výběr.
+5. Pokud je zvolen vztah k vlastnímu vozidlu (např. „Požadujeme“ / „Může využívat vlastní vozidlo“), zobrazí se pole „Možné druhy vozidla“ → klik → modál „Druhy vozidel“ s checkboxy → výběr (např. „Osobní auto (jakékoliv)“) → „Hotovo“ → štítek s křížkem.
+6. Klik na X u štítku → odebrání položky.
+7. Uživatel pokračuje další sekcí (Nabízená mzda a benefity).
+
+
+**Pravidla**
+- Oprávnění i druhy vozidla lze kombinovat (štítky s křížkem).
+- Profesní průkaz je samostatná volba nezávislá na skupině oprávnění.
+- Možné druhy vozidla se zadávají podle zvoleného vztahu k vlastnímu vozidlu.
+- Hodnoty oprávnění a druhů vozidel musí odpovídat číselníkům (poznámka pro vývoj).
+- V mockupu je překlep „způsobolosti“ (správně „způsobilosti“).
+
+
+**Rozpory**
+- Číselník „Řidičské oprávnění“ v modálu míchá skutečné skupiny ŘP (A, B, BE) s druhy vozidel (Osobní auto Střední/Vyšší třída, Pickup, Dodávka, Pickup/Dodávka, Nákladní auto…, Kamion) – pravděpodobně mockup chyba; text to popisuje stejně jako screenshot, takže rozpor není mezi textem a obrázkem, ale v návrhu číselníku.
+- Text možnosti uvádí „A – Motocykly, B – Osobní vozidla, BE – Osobní vozidla + přípojné vozidlo, Osobní auto (Střední třída)…“ stejně jako screenshot (bez interpunkce „A - Motocykly“).
+- V náhledu je štítek „Skupina B / Osobní automobil“, což neodpovídá hodnotám číselníku zde („B - Osobní vozidla“) – mockup.
+- Není popsáno, při které z voleb „Vlastní vozidlo uchazeče“ se pole „Možné druhy vozidla“ přesně zobrazí (screenshot vyplněného příkladu má „Požadujeme“; logicky asi Požadujeme a Může využívat vlastní vozidlo, ne Nepožadujeme).
+- Modál „Vlastní vozidlo uchazeče“ bez tlačítka Hotovo (radio výběr).
+- Překlep „způsobolosti“ v mockupu.
+
+
+## Modální okna (`business/nabidky-4To/modalni-okna`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/modalni-okna · důvěryhodnost: vysoká (text + 8 přesných screenshotů všech modálů; drobné rozdíly v nadpisu/patičce mezi textem a screenshotem)
+
+**Shrnutí**
+Přehled modálních oken, která se zobrazují při ukládání, inzerci, odchodu ze stránky a chybách na stránce nabídky. Všechna mají stejnou hlavičku s názvem a zavíracím tlačítkem (teal kolečko s X) a patičku s akčními tlačítky. Pokrývají potvrzovací dialogy (odejít, uložit do konceptů, inzerovat, uložit změny a pokračovat na odblokování), seznamy chybějících povinných položek, potvrzení úspěšného uložení a chybový stav ukládání.
+
+
+**Uživatelský průběh**
+1. Uživatel na stránce nabídky s neuloženými změnami opustí stránku → modál „Odejít ze stránky“ („Všechna neuložená data budou ztracena“) → „Odejít“ (opustí stránku) / „Zůstat“ (setrvá) / X (zavře). Bez změn se modál nezobrazí.
+2. Uživatel klikne na „Uložit“ a chybí povinné položky → modál „Povinné položky“ s textem „Pro uložení nabídky je nutné vyplnit tyto povinné položky“ a seznamem (Název pozice, Kontaktní osoba) → „Ok“ → návrat do formuláře.
+3. Uživatel klikne na „Inzerovat“ a chybí povinné položky → modál „Povinné položky“ s textem „Pro inzerci nabídky je nutné vyplnit tyto povinné položky“ a seznamem (Profese, Kde se práce vykonává (Místo práce), Mzda) → „Ok“.
+4. Uložení nové nabídky jako konceptu → modál „Uložit do konceptů“ („Opravdu si přejete uložit tuto nabídku do konceptů?“) → „Zrušit“ / „Uložit“.
+5. Po úspěšném uložení → modál „Uložit změny“ se zelenou fajfkou a „Změny byly uloženy“ → „Zavřít“ (zůstane) / „Přejít na výpis“.
+6. U blokované nabídky s právem na odblokování po kliknutí na uložení → modál „Uložit změny“ („Opravdu si přejete uložit změny a pokračovat na odblokování nabídky?“) → „Zrušit“ / „Pokračovat“ → Odblokování nabídky.
+7. Při selhání ukládání → modál „Chyba: (0x200B)“ s „Ukládání nabídky selhalo“ → „Opakovat“ (znovu zkusí uložit).
+8. Uživatel klikne na „Inzerovat“ se všemi povinnými položkami → modál „Inzerovat“ („Opravdu si přejete přejít na výběr inzerce?“) → „Zrušit“ / „Uložit a přejít“ → výběr inzerce.
+
+
+**Pravidla**
+- Všechna modální okna mají stejnou hlavičku s názvem a zavíracím tlačítkem X.
+- „Odejít ze stránky“ se nezobrazí, pokud uživatel neprovedl žádnou změnu; přejde se rovnou na výběr inzerce.
+- Seznam povinných položek před uložením je jiný než před inzercí (před uložením: Název pozice, Kontaktní osoba; před inzercí: Profese, Kde se práce vykonává (Místo práce), Mzda). Povinné položky se kontrolují před každou akcí zvlášť.
+- Modál „Uložit změny a pokračovat na odblokování“ jen pro blokovanou nabídku s právem požádat o odblokování.
+- Po úspěšném uložení je nabídnuto pokračování „Přejít na výpis“.
+- Chybový stav ukládání nese kód chyby (0x200B) a umožňuje opakování.
+
+
+**Rozpory**
+- Text u „Chyba ukládání“ popisuje nadpis „Chyba ukládání“, ale screenshot má titulek „Chyba: (0x200B)“ – rozdíl v názvu (obsahově stejné).
+- Text u „Odejít ze stránky“ uvádí tlačítka „Odejít a Zůstat“ (potvrzuje screenshot); pravidlo říká, že bez změn se okno nezobrazí a přejde se rovnou na výběr inzerce – není popsáno, na jakou konkrétní akci (zda jen u Inzerovat, nebo i u jiných odchodů).
+- Není uvedeno, která pole tvoří úplný seznam povinných položek před uložením vs před inzercí (screenshoty ukazují jen příklad dvou/tří položek; na stránce Stavy a pravidla se mluví i o kontrole před zvýhodněním).
+- Není popsáno chování X u potvrzovacích modálů (zda = Zrušit/Zůstat).
+- Chybí modál pro úspěšné uložení konceptu vs změn (screenshot „Změny byly uloženy“ je společný).
+- Není popsán modál při chybě inzerce/odblokování, jen ukládání.
+
+
+## Stavy a pravidla (`business/nabidky-4To/stavy-a-pravidla`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/stavy-a-pravidla · důvěryhodnost: střední (jasný text a tabulka, ale bez jediného obrázku; v rozporu s textem na stránce Stavy nabídky ohledně akcí a dostupnosti Inzerovat u Konceptu)
+
+**Shrnutí**
+Stránka popisuje lištu akcí na stránce nabídky podle jejího stavu (Nová, Aktivní, Neaktivní, Koncept, Blokovaná) – tlačítka jsou prý v každém stavu stejná, mění se jen dostupnost a to, co se po stisknutí otevře. Doplňuje pravidla pro tlačítko Uložit (dirty-state), oddělené kontroly povinných položek před uložením, inzercí a zvýhodněním, chování u blokované nabídky a omezení u typu inzerce PLATINUM. Screenshoty nejsou – odkazuje na stránku Modální okna.
+
+
+**Uživatelský průběh**
+1. Uživatel otevře nabídku ve stavu Nová → lišta akcí „Náhled · Uložit · Inzerovat“.
+2. Klik na „Uložit“:
+   - pokud chybí povinné položky → modál „Povinné položky“ (seznam pro uložení) → Ok;
+   - pokud jde o novou nabídku → „Uložit do konceptů“ → potvrzení;
+   - při selhání → „Chyba: (0x200B)“ s Opakovat.
+3. Klik na „Inzerovat“ → pokud chybí povinné položky, modál „Povinné položky“ (seznam pro inzerci) → Ok; jinak potvrzení „Inzerovat“ („Opravdu si přejete přejít na výběr inzerce?“) → výběr inzerce.
+4. Nabídka ve stavu Aktivní → lišta „Náhled · Uložit · Zvýhodnit“ → klik na „Zvýhodnit“ zkontroluje povinné položky před zvýhodněním a přejde na zvýhodnění inzerce; pokud je typ inzerce PLATINUM, je „Zvýhodnit“ nedostupné (maximální typ).
+5. Nabídka ve stavu Neaktivní → lišta „Náhled · Uložit · Inzerovat“ → inzerce po kontrole povinných položek a potvrzení.
+6. Nabídka ve stavu Koncept → lišta „Náhled · Uložit · Inzerovat“ → pro uložení konceptu stačí název pozice; pro inzerci kontrola povinných položek a uložení změn.
+7. Nabídka ve stavu Blokovaná → nad lištou banner s důvodem blokace; lišta „Náhled · Uložit · Odblokovat inzerci“ → po uložení (s potvrzením „Uložit změny a pokračovat na odblokování“) → Odblokování nabídky.
+8. Po úspěšném uložení v libovolném stavu → potvrzení „Změny byly uloženy“ s tlačítky Zavřít / Přejít na výpis.
+9. Pokud uživatel neprovedl žádnou změnu → tlačítko Uložit je zašedlé s popiskem „Nebyla udělána žádná změna od posledního uložení uživatelem“.
+
+
+**Pravidla**
+- Uložit je dostupné jen při změně. Bez změny je tlačítko zašedlé s popiskem „Nebyla udělána žádná změna od posledního uložení uživatelem“.
+- Povinné položky se kontrolují před každou akcí zvlášť – jiný seznam chybí před uložením, před inzercí a před zvýhodněním.
+- Po úspěšném uložení se zobrazí potvrzení „Změny byly uloženy“ s volbou Přejít na výpis.
+- U blokované nabídky se nad lištou zobrazuje banner s důvodem blokace a po uložení se pokračuje na odblokování.
+- U typu inzerce PLATINUM je Zvýhodnit nedostupné – nabídka už je na maximálním typu.
+- Pro uložení konceptu stačí název pozice (poznámka v tabulce u stavu Koncept).
+
+
+**Rozpory**
+- Rozpor se stránkou `Stavy nabídky`: ta uvádí pro Koncept „Akce: Náhled, Upravit, Kopírovat, Smazat; Inzerovat je nedostupné“, ale tato stránka má v tabulce pro Koncept lištu „Náhled · Uložit · Inzerovat“ s poznámkou „Povinné položky pro uložení konceptu (stačí název pozice) a pro inzerci“. Tedy zda lze z konceptu rovnou inzerovat, nebo je Inzerovat nedostupné.
+- Stránka `Stavy nabídky` uvádí akce „Upravit, Zvýhodnit, Odpovědi, Kopírovat, Ukončit / Inzerovat / Smazat / Odblokovat nabídku“; tato stránka mluví jen o liště „Náhled · Uložit · Inzerovat/Zvýhodnit/Odblokovat inzerci“. Jde o dva různé modely (akce na kartě/výpisu vs lišta na stránce nabídky), ale nejsou explicitně provázané.
+- Terminologie: „Odblokovat inzerci“ (zde) vs „Odblokovat nabídku“ (Stavy nabídky).
+- Chybí stav „Nová“ na stránce Stavy nabídky (ta má jen 4 stavy); zde je Nová jako pátý řádek tabulky.
+- Chybí konkrétní seznam povinných položek před zvýhodněním (jen odkaz na Modální okna, kde však modál pro zvýhodnění není vyfocený).
+- Chybí vysvětlení, co je „přechod na zvýhodnění inzerce“ (zvýhodnění typu inzerce? VIP Plus?).
+- Bez screenshotů nelze ověřit vizuální podobu lišty a banneru; odkaz na `Možnosti podle stavu` (stránka mimo batch).
+
+
+## Průvodce (upgrade) (`business/nabidky-4To/pruvodce-upgrade`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/pruvodce-upgrade · důvěryhodnost: nízká (stránka obsahuje jen odložené zadání a placeholder „!!DOPLNIT!!“, žádné screenshoty; nejde o popis aktuální obrazovky, ale budoucího upgradu)
+
+**Shrnutí**
+Stránka dokumentuje odloženou budoucí funkci: tvorbu nabídky průvodcem krok za krokem (jako e-shopový košík) místo současné jednostránkové Nové nabídky. V aktuální verzi se nic z toho neděje – nová nabídka se vytváří na jedné stránce (viz Nová nabídka – stránka). Zadání průvodce má vzniknout až s upgradem.
+
+
+**Uživatelský průběh**
+Budoucí (upgrade, nikoli aktuální stav):
+1. Uživatel klikne na „Nová nabídka“ → místo jednostránkového formuláře se otevře průvodce s krokem 1 (Základní údaje) a nahoře stepperem kroků.
+2. Uživatel vyplní krok → po korektním vyplnění krok dostane akcent (fajfku).
+3. Uživatel může kliknout na jiný krok vpřed i vzad (volná navigace budoucími i minulými kroky).
+4. Kroky: Základní údaje → Místo práce → Popis → Parametry práce → Vzdělání, praxe a znalosti → Mzda a benefity → Inzerent a kontakt (dohromady 7 sekcí sdružujících oblasti; oproti dnešním 9 sekcím).
+5. V poslední sekci uživatel zvolí „Uložit do konceptů“ nebo „Inzerovat“.
+
+Aktuální stav: klik na „Nová nabídka“ → jednostránkový formulář (Nová nabídka – stránka), žádný stepper.
+
+
+**Pravidla**
+- „Tvorba nabídky průvodcem (krok za krokem) je odložena na upgrade.“
+- „V aktuální verzi se nová nabídka vytváří na jedné stránce – viz Nová nabídka – stránka.“
+- „!!DOPLNIT!! Zadání průvodce vznikne až s upgradem.“
+- Plánované chování: korektně vyplněné kroky dostanou akcent; lze klikat do budoucnosti i minulosti; v poslední sekci lze uložit do konceptů nebo inzerovat.
+- Konkrétní validační pravidla průvodce nejsou zadána.
+
+
+**Rozpory**
+- Stránka je záměrně neúplná: „!!DOPLNIT!! Zadání průvodce vznikne až s upgradem.“ – chybí kompletní zadání, obrazovky, validace.
+- Není jasné, zda má průvodce nahradit, nebo doplňovat současnou jednostránkovou Novou nabídku (text říká, že dnes je jednostránková a průvodce je odložen na upgrade).
+- Počet/pojmenování sekcí průvodce (7) se liší od dnešních 9 sekcí (např. „Vzdělání, praxe a znalosti“ spojuje Vzdělání, praxe + Znalost jazyků; chybí samostatné „Řidičské oprávnění“ – možná součást Parametrů práce, není uvedeno).
+- Není řečeno, zda průvodce bude dostupný i pro úpravu existující nabídky, nebo jen pro novou.
 
 
 ## Mzda a benefity (`business/nabidky-4To/mzda-a-benefity`)
@@ -3144,6 +3861,179 @@ Panel s upozorněním na blokované nabídky, který se zobrazuje nad výpisem n
 - Není jasné, zda panel vidí všichni uživatelé účtu, nebo jen uživatel s právem odblokovat.
 
 
+## Výpis blokovaných (`business/nabidky-4To/vypis-blokovanych`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/vypis-blokovanych · důvěryhodnost: střední — 1 přehledný dlouhý screenshot dokládá všechny stavy panelů, ale text tvrdí „u nabídky lze otevřít odblokování nebo upravit nabídku“, což na screenshotu není vidět jako tlačítka (jen ikona lupy).
+
+**Shrnutí**
+Výpis blokovaných nabídek s důvody blokace a možností nápravy. Každá karta nese barevný panel s důvodem blokace / stavem schvalování a informací, co se stane (lhůta do automatického ukončení inzerce nebo smazání nabídky). Blokovaná nabídka má 10 dní na nápravu, po 10 dnech se zneaktivní a do 30 dnů musí být vyřešena, jinak se nevratně smaže (soft delete).
+
+
+**Uživatelský průběh**
+1. Uživatel se dostane na Výpis blokovaných (z panelu na výpisu nabídek) → vidí info box s pravidly 10 dní / 30 dní a seznam blokovaných nabídek.
+2. U každé nabídky vidí barevný panel: důvod blokace + odkaz „nalezneta zde“ na důvody a řešení, nebo stav schvalování odblokování.
+3. U blokované nabídky může otevřít odblokování nebo upravit nabídku (dle textu; na screenshotu jen tlačítko lupy).
+4. Po odeslání žádosti se panel změní na oranžový „Nabídka byla odeslána ke schválení odblokování“ s info o 48 hodinách a zákazem úprav.
+5. Po 10 dnech bez nápravy se inzerce automaticky zneaktivní (štítek „Neaktivní“, panel „Zbývá 30 dní do automatického smazání“), po 30 dnech se nabídka nevratně smaže (soft delete).
+
+
+**Pravidla**
+- Blokovaná nabídka má 10 dní na nápravu.
+- Po 10 dnech se inzerce automaticky zneaktivní a nabídku nejde inzerovat, dokud se problém nevyřeší.
+- Do 30 dnů musí být vyřešena, jinak se nevratně smaže (soft delete – skryje se v business UI, v Adminu zůstává).
+- Schvalování odblokování může trvat až 48 hodin; do vyřízení nelze nabídku upravovat.
+- Po odblokování se inzerce spustí tam, kde skončila, a prodlouží se o dobu blokace (viz Proces blokace).
+- Blokovaná nabídka bez nároku na vrácení AB, pokud je inzerce ukončena (info box).
+
+
+**Rozpory**
+- Text: „u nabídky lze otevřít odblokování nebo upravit nabídku“ – na screenshotu nejsou vidět žádná taková tlačítka, pouze ikona lupy (pravděpodobně náhled/otevření). Není jasné, jak se odtud otevírá odblokování (možná přes Možnosti v náhledu).
+- Překlep v odkazu „nalezneta zde“ (správně „naleznete zde“).
+- Není popsáno, kdo vidí „Výpis blokovaných“ (právo odblokovat vs. bez práva) a zda se liší obsah karet.
+- Stránkování 1/892 je zjevně mockupová hodnota.
+- Chybí popis tlačítka lupy a chování karty po kliknutí.
+
+
+## Proces blokace (`business/nabidky-4To/proces-blokace`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/proces-blokace · důvěryhodnost: střední — pravidla jsou detailní v textu zadání, ale stránka má vnitřní rozpor (zda lze blokovanou nabídku upravovat) a screenshoty jsou jen dva (panel + výpis blokovaných, shodné s jinými stránkami).
+
+**Shrnutí**
+Vysvětluje, co znamená blokace nabídky (administrátorem) – nabídka je pozastavená, do vyřízení žádosti o odblokování ji nelze upravovat ani s ní dál pracovat. Určuje, kde se blokace projeví (panel nad výpisem, výpis blokovaných), co může uživatel v Možnostech a jaké jsou lhůty: 10 dní na nápravu, prodloužení inzerce o dobu blokace, po 10 dnech automatická deaktivace, 30 dní na vyřešení, jinak nevratné smazání (soft delete) + flag systém pro podobné nabídky.
+
+
+**Uživatelský průběh**
+1. Admin zablokuje nabídku → nabídka se pozastaví.
+2. Uživatel na výpisu nabídek vidí oranžový panel „Blokované nabídky“ s počtem a odkazem → klik → Výpis blokovaných.
+3. Na Výpisu blokovaných vidí důvod blokace a co dělat; může otevřít odblokování (má-li právo) nebo upravit nabídku.
+4. Uživatel provede nápravu a požádá o odblokování (proces na stránce Odblokování nabídky; tiket v Adminu).
+5. Pokud stihne nápravu do 10 dnů → inzerce se znovu spustí a prodlouží se o dobu blokace.
+6. Po 10 dnech bez nápravy → inzerce se automaticky zneaktivní; nabídku nelze inzerovat, dokud se problém nevyřeší.
+7. Inzerent má 30 dní na vyřešení blokace → jinak nevratné smazání (soft delete): v UI business účtu skrytá, v Adminu viditelná; data se použijí pro flag systém podobných nabídek.
+
+
+**Pravidla**
+- Blokace = pozastavení nabídky; do vyřízení žádosti o odblokování ji nelze upravovat ani s ní dál pracovat (úvodní text).
+- Blokovaná nabídka má dobu 10 dní; při včasné nápravě se inzerce znovu spustí a prodlouží o dobu blokace.
+- Po 10 dnech se inzerce automaticky zneaktivní a nabídka nejde inzerovat, dokud se problém nevyřeší.
+- Inzerent má 30 dní na vyřešení blokace, jinak nevratné smazání (soft delete – skryté v business UI, viditelné v Adminu).
+- Data smazané nabídky se použijí pro poloautomatizovaný flag systém (identická/velmi podobná nová nabídka → označení a informace adminovi).
+- V Možnostech: Náhled, Upravit, Odpovědi zůstávají dostupné (dle textu); Zvýhodnit, Kopírovat, Ukončit nedostupné; uživatel s právem vidí „Odblokovat nabídku“.
+
+
+**Rozpory**
+- **Vnitřní rozpor:** úvod říká „do vyřízení žádosti o odblokování ji nelze upravovat ani s ní dál pracovat“, ale sekce „Co může uživatel“ tvrdí „Náhled, Upravit a Odpovědi zůstávají dostupné“ a screenshot Možností (stránka Možnosti podle stavu) má u blokované bez práva „Upravit“ zešedlé a u s právem aktivní. Je třeba sjednotit, zda je „Upravit“ dostupné (a pro koho).
+- Stránka neobsahuje vlastní screenshot Možností blokované nabídky – odkazuje na jiné stránky.
+- Není popsáno, kdo a jak blokaci zadává v Adminu, ani detail „důvody a řešení blokace“ (odkaz „nalezneta zde“).
+- Není specifikováno, jak přesně funguje flag systém podobných nabídek (UI, notifikace).
+- Chybí popis prodloužení inzerce o dobu blokace (jak se projeví v datech Platnost).
+
+
+## Odblokování nabídky (`business/nabidky-4To/odblokovani-nabidky`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/odblokovani-nabidky · důvěryhodnost: střední — 10 screenshotů věrně dokumentuje dvoukrokový proces, ale na stránce je výslovně uveden rozpor s novějším mockupem FF Náhled nabídky (zjednodušený dialog s jinými názvy) a s vlastním popisem „bez práva“.
+
+**Shrnutí**
+Proces odblokování nabídky, kterou administrátor zablokoval. Žádost podává uživatel s právem odblokování; proces může převzít jiný uživatel nebo administrátor. Sestává z modalu Možnosti → zahájení procesu (potvrzení) → formuláře žádosti (kroky řešení, poznámka, potvrzení) → odeslání žádosti → převzetí procesu / administrátorský zásah. Žádost může trvat až 48 hodin a do vyřízení nelze nabídku upravovat (resp. pouze přebírající uživatel).
+
+
+**Uživatelský průběh**
+1. Uživatel s právem otevře Možnosti u blokované nabídky → klikne „Odblokovat nabídku“ (nebo přichází z hlášky „Nabídka je zablokována“ tlačítkem „Přejít“) → otevře se dialog „Odblokování nabídky – zahájení“.
+2. Dialog ukáže obchodní zástupce, důvod pozastavení, pokyn přejít na další krok. Tlačítko „Zahájit proces“ je neaktivní, dokud uživatel nezaškrtne „Potvrzuji, že chci začít proces odblokování nabídky a uvědomuji si, že do konce procesu ji nebude moci nikdo jiný upravovat.“
+3. Po zaškrtnutí a kliknutí „Zahájit proces“ → přejde na krok „Formulář žádosti“ s pokyny „Řešení“ (4 kroky, odkaz „Přejít na úpravu nabídky >“), upozorněním „Tato akce může trvat až 48 hodin, do vyřízení žádosti nebude možné nabídku upravovat“, polem „Poznámka“ a checkboxem „Potvrzuji, že jsem odstranil důvody blokace nabídky“.
+4. Uživatel opraví nabídku, zaškrtne potvrzení, případně vyplní poznámku a klikne „Odeslat žádost“ (tlačítko aktivní po zaškrtnutí; „Zpět“ se vrací na krok 1).
+5. Systém žádost odešle → dialog „Žádost o odblokování této nabídky byla úspěšně odeslána“ + „Obchodní zástupce“ → „Ok“.
+6. Do vyřízení (až 48 hodin) nelze nabídku upravovat. Pokud proces převezme jiný uživatel, ten vidí dialog „Nabídka je v procesu odblokování. Nabídku může upravovat pouze tento uživatel“ + jméno přebírajícího.
+7. Administrátor vidí stejný stav + „Jako administrátor můžete odblokování a opravu nabídky převzít.“ → zaškrtne „Potvrzuji, že chci převzít proces odblokování nabídky František Omáčka již nebude moct řešit odblokování této nabídky.“ → tlačítko „Převzít“ se aktivuje → převezme proces.
+8. Při pokusu o práci se zablokovanou nabídkou se ukáže hláška „Nabídka je zablokována. Přejete si přejít na proces odblokování nabídky?“ → „Zavřít“ / „Přejít“ → „Přejít“ vede na proces odblokování.
+9. Bez pr …
+
+
+**Pravidla**
+- Bez zaškrtnutí potvrzení nelze v procesu pokračovat (Zahájit proces neaktivní).
+- Žádost může trvat až 48 hodin.
+- Do vyřízení žádosti nelze nabídku upravovat (pouze přebírající uživatel).
+- Proces může převzít jiný uživatel nebo administrátor; převzetím dosavadní řešitel ztrácí možnost pokračovat.
+- Oprávnění: „Odblokovat nabídku“ jen uživatel s právem; bez práva položka chybí a akce jsou nedostupné.
+- Schvalovací proces probíhá skrze tikety v Adminu (zadání).
+- Poznámka k variantě dialogu: novější mockup FF Náhled nabídky má zjednodušený dialog s jediným potvrzením „Opravdu si přejete zažádat o odblokování nabídky a spuštění dokončení její inzerce?“ a tlačítky „Zpět“ / „Odblokovat inzerci“; dokumentace popisuje úplný dvoukrokový proces. Doporučení: ponechat dvoukrokový proces a sjednotit názvy na „Odblokovat nabídku“ a „Odeslat žádost“.
+
+
+**Rozpory**
+- Novější mockup FF Náhled nabídky má zjednodušený jedno-krokový dialog „…Odblokovat inzerci“ místo dvoukrokového procesu – zdokumentovaný rozpor, doporučeno ponechat dvoukrokový.
+- Vlastní text stránky: „Výsledek: bez práva položka Odblokovat nabídku chybí a všechny akce jsou nedostupné“ vs. screenshot i text stránky Možnosti: Náhled a Odpovědi zůstávají aktivní, Upravit je nedostupné. Proces blokace naopak tvrdí, že Upravit zůstává dostupné.
+- Drobné překlepy v UI: „Pro zahrání procesu…“ na obr. 3 (správně „zahájení“), „Přejít na úpravu nabídky >“; „František Omáčka“ vs. v Možnostech „Vendelín Pizděc“ (různé příklady).
+- Není popsána validace/chyba při neúspěšném odeslání žádosti, ani co se stane po schválení/neschválení (viz Výpis blokovaných – stav „nebylo schváleno“).
+- Není jasné, zda je pole Poznámka povinné, ani zda je vázané na změnu nabídky.
+- Chybí popis administrátorského prostředí (tiket) – odkazováno jen v zadání.
+
+
+## Inzerce (`business/nabidky-4To/inzerce`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/inzerce · důvěryhodnost: střední — 6 screenshotů pokrývá všechny stavy, ale text se v několika bodech rozchází s tím, co je na obrázcích (zejména „Vyčerpaný limit“ a „tlačítko Pokračovat je nedostupné“ u nedostatku AB).
+
+**Shrnutí**
+Obrazovka „Inzerce nabídky“ – výběr typu inzerce (balíčku BRONZE, SILVER, GOLD, PLATINUM) pro nabídku a potvrzení pokračování. Zobrazuje rekapitulaci nabídky, stav peněženky v ActiBonech (AB) a dostupnost jednotlivých typů podle stavu peněženky, limitů vystavení (členství) a práv podúčtu utrácet ActiBony. Po „Pokračovat“ následuje rekapitulace inzerce.
+
+
+**Uživatelský průběh**
+1. Uživatel otevře akci Inzerovat u nabídky (z Možností) → zobrazí se „Inzerce nabídky“ s rekapitulací nabídky, stavem peněženky a typy inzerce.
+2. Podle stavu peněženky/limitů/práv:
+   - dostupné typy lze vybrat radio tlačítkem (výchozí BRONZE, pokud je dostupný);
+   - u omezeného počtu vystavení BRONZE ukazuje „(můžete využít 3x)“;
+   - při vyčerpaném limitu BRONZE zešedne s „Dosaženo limitu v rámci členství“ a „(můžete využít 0x)“, uživatel musí zvolit placený typ;
+   - při nedostatku AB jsou dražší typy zešedlé s „Nedostatek ActiBonů“; admin může kliknout „Dobít ActiBony“ (běžný uživatel tlačítko nevidí);
+   - bez práva utrácet AB jsou placené typy zešedlé s „Nemáte práva na utrácení AB“.
+3. Uživatel klikne „Pokračovat“ → pokračuje na Rekapitulaci inzerce (modální okno „Inzerovat“ s cenou a potvrzením).
+
+
+**Pravidla**
+- Typy inzerce: BRONZE (zdarma, 30 dní), SILVER (300 AB, 30 dní + TOP 4×), GOLD (1 500 AB, + grafické zvýraznění 14 dní), PLATINUM (3 000 AB, + grafické zvýraznění 30 dní jako TIP + horká nabídka 14 dní).
+- Dostupnost typů se řídí stavem peněženky a právy podúčtu.
+- BRONZE má limit vystavení v rámci členství (ukázka 3×; po vyčerpání 0× s hláškou „Dosaženo limitu v rámci členství“).
+- Nedostatek AB: typy s cenou nad stav peněženky jsou nedostupné s hláškou „Nedostatek ActiBonů“; admin má možnost „Dobít ActiBony“.
+- Bez práva utrácet AB: placené typy nedostupné s hláškou „Nemáte práva na utrácení AB“.
+- Po potvrzení se ActiBony odečtou (viz Rekapitulace inzerce).
+
+
+**Rozpory**
+- **Vyčerpaný limit:** text popisuje červené hlášení „Inzerce již byla vyčerpána“, nedostupné volby a nemožnost pokračovat; screenshot 073 ukazuje jen zešedlý BRONZE s oranžovým „Dosaženo limitu v rámci členství“ a ostatní typy včetně Pokračovat dostupné. Pravděpodobně starší text vs. novější mockup.
+- **Omezený počet vystavení:** text říká „informace o omezení nad seznamem typů inzerce“; screenshot 072 má poznámku „(můžete využít 3x)“ přímo v řádku BRONZE.
+- **Nedostatek AB:** text tvrdí „tlačítko Pokračovat je nedostupné“; na screenshotu 074 i 075 je „Pokračovat“ tyrkysové (aktivní). Není jasné, zda je aktivní, protože je vybraný dostupný typ (SILVER/BRONZE).
+- Screenshot 075 má dva vizuálně vyplněné radio bodíky (BRONZE i SILVER) – chyba mockupu.
+- Text uvádí „stejný stav pro běžného uživatele“ – screenshot 075 nemá tlačítko Dobít, potvrzeno.
+- Chybí popis, kde se peněženka dobíjí („Dobít ActiBony“ vede kam?), a jaké jsou ceny/limity při jiných členských úrovních.
+- Není popsán přesný mechanismus „omezený počet vystavení“ (proč 3×, čí je to benefit).
+
+
+## Modální okno - Rekapitulace inzerce (`business/nabidky-4To/modalni-okno-rekapitulace-inzerce`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/modalni-okno-rekapitulace-inzerce · důvěryhodnost: vysoká — 1 čitelný screenshot modalu přesně odpovídá textu (až na drobné rozdíly v popisu značek).
+
+**Shrnutí**
+Rekapitulace inzerce před vystavením nabídky – potvrzovací modální okno „Inzerovat“, které shrne zvolený typ inzerce, délku vystavení, doplňky (TOP, grafické zvýraznění, horká nabídka) a cenu v ActiBonech. Po potvrzení se ActiBony odečtou a nabídka se vystaví.
+
+
+**Uživatelský průběh**
+1. Na obrazovce Inzerce uživatel vybere typ inzerce a klikne „Pokračovat“ → otevře se modální okno „Inzerovat“ s rekapitulací.
+2. Uživatel zkontroluje typ inzerce, délku vystavení, TOP, grafické zvýraznění, horkou nabídku a cenu v AB.
+3. Klikne „Zrušit“ (nebo X) → modal se zavře bez vystavení, vrací se na výběr inzerce.
+4. Klikne „Inzerovat“ → systém ověří cenu proti typu a ceníku, odečte ActiBony → nabídka se vystaví a přejde do aktivního/inzerovaného stavu (navazující obrazovky nejsou na této stránce).
+
+
+**Pravidla**
+- Cena musí odpovídat zvolenému typu a aktuálnímu ceníku.
+- Po potvrzení se ActiBony odečtou.
+- Zobrazené benefity odpovídají zvolenému typu inzerce (PLATINUM = 30 dní, TOP 4×, grafické zvýraznění/TIP, horká nabídka 14 dní, 3 000 AB – viz stránka Inzerce).
+
+
+**Rozpory**
+- Text uvádí „grafické zvýraznění (✓)“ – ve skutečnosti je popisek „Grafické zvýraznění (TIP)“ a hodnota je ✓. Kosmetický rozdíl.
+- Není zobrazena chybová větev (nedostatek AB mezi krokem Pokračovat a potvrzením, souběžná změna ceníku).
+- Není popsána obrazovka po potvrzení (přesměrování, success hláška) – odkaz na „Potvrzující stránka inzerce“.
+- Formát „3 000 AB“ vs. jinde „3 000 AB“ – konzistentní, jen „4x“ vs. „4×“.
+
+
 ## Potvrzující stránka - Inzerce (`business/nabidky-4To/potvrzujici-stranka-inzerce`)
 
 - URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/potvrzujici-stranka-inzerce · důvěryhodnost: střední (text i screenshot potvrzují existenci potvrzovací stránky po vystavení inzerce, ale přesné znění hlášení, formát data i název režimu se mezi textem a screenshotem rozcházejí)
@@ -3169,3 +4059,391 @@ Potvrzovací (success) stránka, která se zobrazí po úspěšném vystavení i
 - Text tvrdí, že datum je datum vystavení; screenshot ukazuje `do 01.03.2025` (pravděpodobně konec inzerce, formát „do“). Není jasné, které datum se má zobrazovat.
 - Screenshot nemá podtitul „Business“ pod logem, přestože jde o přihlášenou Business obrazovku (možná starší/obecný layout hlavičky).
 - Text zmiňuje „režim“ v uvozovkách jako ‚PLATINUM‘, screenshot používá dvojité uvozovky `"BRONZE"` – sjednotit.
+
+
+## Zvýhodnění (`business/nabidky-4To/zvyhodneni`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/zvyhodneni · důvěryhodnost: střední (šest screenshotů velmi přesně ukazuje všechny stavy; text je stručný a v dílčích detailech se rozchází – viz Rozpory)
+
+**Shrnutí**
+Stránka „Zvýhodnění inzerce“ slouží k navýšení typu inzerce u již aktivní nabídky (BRONZE → SILVER/GOLD/PLATINUM, SILVER → GOLD/PLATINUM) s doplatkem v ActiBonech (AB) a s kompenzací za dosud nevyčerpanou část stávající inzerce. Zobrazuje aktuální režim, přehled vyšších režimů s cenami a podmínkami, stav peněženky a při nedostatku AB nebo chybějícím právu utrácet AB blokuje volbu a nabízí dobití (jen admin). Po potvrzení uživatele vede na rekapitulaci a potvrzovací stránku zvýhodnění.
+
+
+**Uživatelský průběh**
+1. Uživatel na aktivní nabídce zvolí akci Zvýhodnit → systém otevře stránku `Zvýhodnění inzerce` s aktuálním režimem a nabídkou vyšších režimů.
+2. Kontrola stavu:
+   - Aktuální režim PLATINUM → zobrazí se „Máte maximální možnou inzerci PLATINUM“, konec (nelze zvýhodnit).
+   - Účet bez práva utrácet AB → režimy disabled s hláškou `Namáte práva na útracení AB`, konec.
+   - Stav peněženky < cena vybraného režimu → režimy disabled s hláškou `Nedostatek ActiBonů`; admin může kliknout na `Dobít ActiBony` (přejde na dobití peněženky), běžný uživatel jen vidí hlášku.
+3. Výběr vyššího režimu (radio) → přepočte se cena (původní cena přeškrtnutá, nová cena = cena režimu − kompenzace 10 AB × zbývající dny, celkem 120 AB) → tlačítko `Pokračovat` je aktivní.
+4. Klik `Pokračovat` → otevře se modální okno `Rekapitulace zvýhodnění` (viz stránka Modální okno - Rekapitulace zvýhodnění) s rekapitulací (typ inzerce, délka vystavení, TOP, TIP, horká nabídka, cena inzerce, kompenzace, cena celkem) a tlačítky `Zrušit` / `Inzerovat`.
+5. Potvrzení `Inzerovat` → systém strhne AB, ukončí/obnoví inzerci v novém režimu → zobrazí se `Potvrzující stránka - Zvýhodnění` (fajfka, režim, datum, název pozice, tlačítko `Přejít na výpis nabídek`).
+6. Větev `Zrušit` v rekapitulaci → návrat zpět (na stránku Zvýhodnění / bez změny).
+7. Větev `Dobít ActiBony` → dobití peněženky ActiBony (mimo tuto stránku) → po dobití lze režim zvolit.
+
+
+**Pravidla**
+- Zvýhodnit lze jen na vyšší režim než aktuální; BRONZE má na výběr SILVER/GOLD/PLATINUM, SILVER jen GOLD/PLATINUM, PLATINUM nic (maximální režim).
+- Ceny režimů (bez kompenzace): SILVER 500 AB, GOLD 1 500 AB, PLATINUM 3 000 AB. V přeškrtnuté/kompenzované variantě: BRONZE→SILVER 300 AB − 120 AB = 180 AB; SILVER→GOLD 1 500 − 120 = 1 380 AB; SILVER→PLATINUM 3 000 − 120 = 2 880 AB. (Pozor: na stránce Zvýhodnění je u vybraného SILVER uvedeno 300 AB jako přeškrtnutá cena, jinde viz Rozpory.)
+- Kompenzace = 10 AB za každý zbývající den stávající inzerce (v příkladu 12 zbývajících dní → 120 AB).
+- Režimy se zobrazují jako disabled, pokud:
+  - stav peněženky nestačí na cenu (hláška `Nedostatek ActiBonů`; admin navíc `Dobít ActiBony`);
+  - uživatel nemá právo utrácet AB (hláška `Namáte práva na útracení AB`, bez tlačítka dobití).
+- Při aktuálním PLATINUM se nezobrazují žádné režimy (jen informace o maximální inzerci).
+
+
+**Rozpory**
+- Text u PLATINUM uvádí hlášení „Nelze navýšit“; screenshot (obr. 3) říká `Máte maximální možnou inzerci PLATINUM`.
+- Text popisuje stav „Nedostatek ActiBonů“ stejně pro admina i uživatele („stejný stav pro běžného uživatele“), ale screenshoty se liší: admin (obr. 4) má u každého režimu tlačítko `Dobít ActiBony`, běžný uživatel (obr. 5) ne.
+- Ceny v režimu nedostatku AB (obr. 4–5) jsou uvedeny bez přeškrtnutí a bez kompenzace (500 / 1 500 / 3 000 AB), ačkoli v obr. 1–2 je u vyšších režimů vidět přeškrtnutá cena a dopočet kompenzace (např. BRONZE→SILVER přeškrtnuto 300 AB, ale u nedostatku 500 AB). Není jasné, zda se kompenzace v nedostatkovém stavu neodečítá, nebo jde jen o starší screenshot.
+- Popisky režimů v obr. 4–6 jsou jiné než v obr. 1–2 („TOP 4x“ u všech, „Grafické zvýraznění 14 dní“ místo „jako TIP“, „Grafické zvýraznění 30 dní jako TIP“).
+- Breadcrumb se liší: obr. 1–3 `ActiJobs - Nabídky - Inzerce`, obr. 4–6 `ActiJobs - Nabídky - Zvýhodnění`.
+- Text uvádí „Aktuální režim“ a „Výběr nové inzerce“; screenshoty mají nadpis „Zvýhodnění inzerce“ a v PLATINUM stavu „Výběr inzerce“.
+- Překlep v screenshotu: `Namáte práva na útracení AB` (správně „Nemáte práva na utrácení AB“).
+- Není vysvětleno, jak se počítá 300 AB u BRONZE→SILVER (cena SILVER je jinde 500 AB); možná jde o starou cenu nebo slevu.
+
+
+## Potvrzující stránka - Zvýhodnění (`business/nabidky-4To/potvrzujici-stranka-zvyhodneni`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/potvrzujici-stranka-zvyhodneni · důvěryhodnost: střední (screenshot potvrzuje vzhled stránky, ale znění/format data se liší od textu; text sám upozorňuje na nekonzistenci „vystavena“ vs „zvýhodněna“)
+
+**Shrnutí**
+Potvrzovací (success) stránka po zvýhodnění nabídky – stejný layout jako potvrzení inzerce, jen s breadcrumbem `Zvýhodnění`. Zobrazí fajfku, hlášení o vystavení v novém režimu (PLATINUM) s datem, název pozice a tlačítko `Přejít na výpis nabídek`. Slouží jako konečný stav po dokončení zvýhodnění (po modální rekapitulaci a potvrzení `Inzerovat`).
+
+
+**Uživatelský průběh**
+1. Uživatel na stránce Zvýhodnění vybere vyšší režim → `Pokračovat` → modální okno Rekapitulace zvýhodnění → `Inzerovat`.
+2. Systém strhne ActiBony a provede zvýhodnění → přesměruje na tuto potvrzovací stránku → zobrazí fajfku, nový režim, datum a název pozice.
+3. Klik `Přejít na výpis nabídek` → návrat na výpis nabídek.
+4. Žádná jiná akce (jen patička/breadcrumb).
+
+
+**Pravidla**
+- Po zvýhodnění se zobrazí nový režim a datum platnosti inzerce (screenshot `do 01.03.202` – neúplné datum).
+- Text upozorňuje, že hlášení má správně říkat „zvýhodněna“ místo „vystavena“ a má se sjednotit s textem v rekapitulaci; ve screenshotu je „vystavena“.
+- Žádné validace na stránce.
+
+
+**Rozpory**
+- Text vs screenshot: znění hlášení (`úspěšně vystavena v režimu ‚PLATINUM‘ od 01.03.2022` vs `vystavena jako "PLATINUM" do 01.03.202`).
+- Screenshot má uříznutý rok (`01.03.202`), pravděpodobně chyba renderu/oseknutí data – není jasné, zda je to jen screenshot, nebo reálný bug.
+- Text říká „sjednotit s textem v rekapitulaci“, ale rekapitulace na screenshotu (`FSXimage.png`) mluví o „inzerovat tuto nabídku“ („Aktuální inzerát bude ukončen a znovu vystaven“), ne o zvýhodnění.
+- Datum `do` vs text `od` – rozpor v interpretaci data (konec vs začátek platnosti).
+
+
+## Modální okno - Rekapitulace zvýhodnění (`business/nabidky-4To/modalni-okno-rekapitulace-zvyhodneni`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/modalni-okno-rekapitulace-zvyhodneni · důvěryhodnost: střední (screenshot ukazuje přesné složení modalu, ale text popisuje mírně odlišné znění otázky i některé hodnoty – viz Rozpory)
+
+**Shrnutí**
+Potvrzovací modální okno `Inzerovat` (rekapitulace zvýhodnění), které se otevře po kliknutí na `Pokračovat` na stránce Zvýhodnění. Shrne, že aktuální inzerát bude ukončen a znovu vystaven, a vypíše parametry nové inzerce (typ, délka, TOP, TIP, horká nabídka) včetně ceny inzerce, kompenzace za nevyčerpanou část a celkové ceny. Tlačítky `Zrušit` / `Inzerovat` uživatel potvrdí nebo zruší zvýhodnění.
+
+
+**Uživatelský průběh**
+1. Na stránce Zvýhodnění uživatel vybere režim a klikne `Pokračovat` → otevře se modal `Inzerovat` s rekapitulací.
+2. Uživatel zkontroluje parametry (typ, délka, TOP, TIP, horká nabídka) a ceny (cena inzerce − kompenzace = cena celkem).
+3. Klik `Inzerovat` → systém strhne `Cena celkem` AB, ukončí stávající inzerát a vystaví nový v režimu PLATINUM → potvrzovací stránka `Potvrzující stránka - Zvýhodnění`.
+4. Klik `Zrušit` nebo křížek X → zavře modal bez změny (zpět na stránku Zvýhodnění).
+5. Validace: celková cena nesmí být záporná (kompenzace se počítá z dosud nevyčerpané části aktuální inzerce).
+
+
+**Pravidla**
+- Kompenzace = odečtení za již zaplacenou (nevyčerpanou) inzerci; v příkladu `- 300 AB` z ceny `3 000 AB` → `2 700 AB`.
+- Celková cena nesmí být záporná (poznámka pro vývoj).
+- Po potvrzení se aktuální inzerát ukončí a znovu vystaví v novém režimu.
+- Zobrazené parametry musejí odpovídat zvolenému režimu (viz Rozpory u TOP 4x vs. 8x).
+
+
+**Rozpory**
+- Text uvádí otázku „Opravdu si přejete zvýhodnit tuto nabídku?“; screenshot má `Opravdu si přejete inzerovat tuto nabídku ?` (a nadpis `Inzerovat`).
+- Text popisuje položky „délka vystavení, automatický TOP, grafické zvýraznění, horká nabídka, Cena inzerce, Kompenzace, Cena celkem“ – screenshot to potvrzuje, ale řádek se jmenuje `Horká nabídky` (překlep) a `Grafické zvýraznění (TIP)`.
+- Kompenzace ve screenshotu je `- 300 AB`, na stránce Zvýhodnění je uváděna kompenzace 120 AB (12 dní × 10 AB) a přeškrtnutá cena 3 000 → 2 880 AB. Hodnoty nejsou konzistentní.
+- `Automatický TOP 4x` u PLATINUM v modalu vs. `Automatický TOP 8x` u PLATINUM na stránce Zvýhodnění (obr. 1–2) a `4x` v nedostatkových screenshotech (obr. 4–5).
+- Text tvrdí, že v rekapitulaci je text „zvýhodněna“, se kterým se má sjednotit potvrzovací stránka; screenshot rekapitulace ale obsahuje „inzerovat“ / „ukončen a znovu vystaven“.
+
+
+## Výpis (`business/odpovedi-8NE/vypis`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/odpovedi-8NE/page/vypis · důvěryhodnost: střední (10 screenshotů věrně dokumentuje výpis i filtry; text je stručný, popisky obrázků 1 a 2 jsou prohozené a několik textů neodpovídá screenshotům – viz Rozpory)
+
+**Shrnutí**
+Výpis odpovědí (uchazečů) na inzerované nabídky v Business sekci `Odpovědi`. Odpovědi jsou rozdělené do pěti kategorií podle stavu zpracování (Neposouzení, Předvybraní, Užší výběr, Vybraní, Zamítnutí), dají se filtrovat podle nabídky / kontaktní osoby / firmy / inzertního profilu a zobrazují se jako karty uchazečů s datem odpovědi, pozicí, místem, firmou, kontaktní osobou a počtem příloh. Odtud se kliknutím na odpověď otevírá detail odpovědi (full modální okno / stránka).
+
+
+**Uživatelský průběh**
+1. Přihlášený Business uživatel otevře `ActiJobs - Odpovědi` → systém zobrazí výpis odpovědí; výchozí stav může být prázdný (`Zatím zde nemáte žádné odpovědi`) nebo naplněný se seznamem uchazečů.
+2. Přepnutí záložky kategorie (`Neposouzení` / `Předvybraní` / `Užší výběr` / `Vybraní` / `Zamítnutí`) → seznam se přefiltruje na odpovědi v daném stavu; u `Vybraní` se zobrazí řádek akcí `Uchazeč nastoupil / Byl přijat` / `Uchazeč nenastoupil / Nebyl přijat` a u karet akční tlačítka.
+3. Klik na řádek/uchazeče → otevře se `Detail - Full modální okno` (případně `Detail - Stránka` pro sdílený odkaz).
+4. Filtrování:
+   - Otevření selectu `- Vyberte nabídku nebo kontaktní osobu -` / modalu `Filtry` → výběr nabídky / kontaktní osoby / inzertního profilu / firmy (viz Modální okno filtrů).
+   - Po výběru nabídky → zobrazí se karta nabídky s místem a firmou + `Termín inzerce` select a checkbox `Zobrazit pouze mnou vystavené nabídky (termíny)`; výpis se zúží a zjednoduší.
+   - Po výběru kontaktní osoby / firmy / inzertního profilu → zobrazí se `Náhled nabídky` (lupa) a výpis se přefiltruje.
+   - Klik na X u vybraného filtru → filtr se zruší a vrátí se výchozí výpis.
+   - Zaškrtnutí `Zobrazit pouze odpovědi aktivních inzercí` → skryje odpovědi na neaktivní inzerce.
+5. Paginace `1 2 3 4 5` / `< >` → přechod na jinou stránku výpisu.
+6. Klik na `Náhled nabídky` → náhled nabídky (public/business náhled).
+
+
+**Pravidla**
+- Odpověď patří vždy do právě jedné z kategorií podle stavu zpracování; počty v záložkách odpovídají počtu odpovědí v kategorii (ve screenshotu ukázková čísla 4/48/48/48/48, celkem `48 Uchazečů`).
+- Výchozí stav filtru = všechny odpovědi; prázdný výsledek → `Zatím zde nemáte žádné odpovědi`.
+- Checkbox `Zobrazit pouze odpovědi aktivních inzercí` omezuje výpis na aktivní inzerce; u filtru Nabídka existuje varianta `Zobrazit pouze mnou vystavené nabídky (termíny)` (filtruje podle historie inzerce, ne aktuálního stavu).
+- Filtr `Termín inzerce` lze vybrat jen u konkrétní nabídky.
+- Některé filtry mohou být disabled, pokud účet nemá oprávnění vidět odpovědi všech uživatelů.
+- Akce u karty ve stavu Vybraní: fajfka = `Uchazeč nastoupil / Byl přijat`, X = `Uchazeč nenastoupil / Nebyl přijat`.
+
+
+**Rozpory**
+- Dossier popisky obrázků 1 a 2 jsou prohozené: `business-084-clean.png` je prázdný stav, `business-085-clean.png` je naplněný výpis.
+- Text uvádí prázdný stav hlášením „Zatím zde nejsou žádné odpovědi“; screenshot má `Zatím zde nemáte žádné odpovědi`.
+- Obr. 3 je označen „Výpis – rozbalené filtry“, ale zobrazuje záložku `Vybraní` s akcemi nastoupil/nenastoupil, žádné rozbalené filtry.
+- Text u filtru Nabídka: „seznam nabídek; u nabídky lze zvolit termín inzerce (‚Zvolte termín nahoře‘)“ – screenshot má `- Vyberte termín -` a titulek `Termín inzerce`, ne „Zvolte termín nahoře“.
+- Text u filtru Kontaktní osoba/Firma/Inzertní profil popisuje jen seznam hodnot, ale screenshoty zachycují i varianty po výběru filtru s odkazem `Náhled nabídky` a bez některých řádků v kartách.
+- Text u typu „Práce s cestováním“ uvádí „Praha, 10 (okresy)“, screenshot má `Praha, Středočeský kraj`.
+- Datum v naplněném výpisu je oříznuté (`25.11.2018 08:2`) – může být jen chyba screenshotu/šířky sloupce.
+- Počty v záložkách jsou v ukázce nerealistické (48 u všech kategorií kromě 4) – demo data.
+
+
+## Detail - Full modální okno (`business/odpovedi-8NE/detail-full-modalni-okno`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/odpovedi-8NE/page/detail-full-modalni-okno · důvěryhodnost: střední (6 screenshotů věrně ukazuje všech pět stavů a modál dalších odpovědí; text je stručný a v popisu tlačítek se částečně rozchází s obrázky)
+
+**Shrnutí**
+Fullscreen modální okno `Odpověď` s detailem odpovědi uchazeče, které se otevírá kliknutím na odpověď ve výpisu. Zobrazuje kontakt na uchazeče, datum odpovědi, stav (a historii stavů), přílohy, zprávu, nabídku a tlačítka pro zpracování; v patičce lze přepínat na předchozí/další odpověď. Stavově se mění dostupné akce (Zpracovat → volby dalšího stavu; Vybraný → Nastoupil / Nenastoupil; Zamítnutý → jen čtení).
+
+
+**Uživatelský průběh**
+1. Uživatel ve výpisu klikne na odpověď → otevře se full modální okno `Odpověď` s detailem uchazeče.
+2. Prohlížení: kopírování telefonu/e-mailu (ikona kopírování), otevření přílohy `Životopis` / externího odkazu, čtení zprávy, náhled nabídky (lupa).
+3. Klik `Zobrazit` v pruhu `Tento uchazeč již odpovídal na vaše nabídky` → otevře se modál `Odpovědi na jiné nabídky` (seznam nabídek a datum odpovědi) → X zavře.
+4. Přepínání odpovědí: `< Předchozí` / `Další >` v patičce → načte detail předchozího/dalšího uchazeče.
+5. Zpracování podle stavu:
+   - Stav Neposouzený/Předvybraný/Užší výběr → klik `Zpracovat` → otevře se modál `Zpracování uchazeče` s nabídkou přechodů (Předvybrat / Užší výběr / Zamítnout; pro Užší výběr Vybrat / Zamítnout) → potvrzení s checkboxem nevratnosti → hotovo (viz Modální okna zpracování uchazeče).
+   - Stav Vybraný → klik `Nastoupil / Byl přijat` → potvrzovací modál (checkbox nevratnosti) → `Označit` → hotovo `Tento uchazeč byl označen jako "Uchazeč nastoupil / Byl přijat"`; nebo klik `Nenastoupil / Nebyl přijat` → potvrzovací modál s důvodem (`Vybrali jsme jiného kandidáta` / `Kandidát nabídku nepřijal`) a checkboxem → `Označit` → hotovo.
+   - Stav Nastoupil / Nenastoupil / Zamítnutý → žádné akce zpracování, jen Předchozí/Další a zavření X.
+6. Zavření X → návrat na výpis odpovědí.
+
+
+**Pravidla**
+- Přílohy jsou dostupné jen po omezenou dobu (`Přílohy budou dostupné do 12.06.2025`); po zamítnutí `Přílohy již nejsou dostupné` (odkazy neaktivní/přeškrtnuté).
+- Stav určuje dostupné akce: Neposouzený/Předvybraný/Užší výběr → `Zpracovat`; Vybraný → `Nastoupil / Byl přijat` a `Nenastoupil / Nebyl přijat`; Nastoupil/Nenastoupil/Zamítnutý → jen navigace.
+- Přechody stavů jsou nevratné (potvrzuje checkbox v navazujících modálech).
+- "Tento uchazeč již odpovídal na vaše nabídky" je informační pruh s odkazem `Zobrazit` na další odpovědi uchazeče.
+
+
+**Rozpory**
+- Text tvrdí, že v detailu jsou „tlačítka pro zpracování (Užší výběr / Zamítnout)“; screenshot (obr. 1) má jediné tlačítko `Zpracovat`, které otevírá modál se seznamem možností.
+- Text popisuje otevření modálu „Odpovědi na jiné nabídky“ klikem na „odkaz s počtem dalších odpovědí“; screenshot má odkaz `Zobrazit` v pruhu `Tento uchazeč již odpovídal na vaše nabídky` (bez počtu).
+- Text uvádí název stavu `Vybraný`; screenshot badge má `Vybraní`.
+- Překlepy v UI: `Před 21 minutam`, `Častečně vyžaduje cestování`.
+- V obr. 1 jsou najednou zobrazeny tři badge stavů (`Neposouzený`, `Předvybraný`, `Užší výběr`) – není vysvětleno, zda jde o výběr cílového stavu, historii, nebo jen ukázku všech stavů v mockupu.
+- U zamítnutého (obr. 5) text zmiňuje „další zpracování už není dostupné“ – screenshot to potvrzuje (žádná tlačítka).
+
+
+## Detail - Stránka (`business/odpovedi-8NE/detail-stranka-YrI`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/odpovedi-8NE/page/detail-stranka-YrI · důvěryhodnost: střední (7 screenshotů věrně zachycuje stavy na samostatné stránce i chybové stavy; text se však v některých zněních a prvcích rozchází se screenshoty – viz Rozpory)
+
+**Shrnutí**
+Samostatná stránka s detailem odpovědi (stejný obsah jako full modální okno), určená pro sdílení odkazu na konkrétní odpověď. Obsahuje hlavičku s názvem nabídky, údaje uchazeče, stav, přílohy, zprávu, nabídku a akce podle stavu. Navíc řeší chybové stavy: neexistující odpověď (404 `Stránka neexistuje`) a nedostatečná oprávnění (varovný banner + skryté osobní údaje).
+
+
+**Uživatelský průběh**
+1. Uživatel otevře přímý odkaz na detail odpovědi → systém ověří existenci odpovědi a oprávnění.
+   - Odpověď neexistuje / smazána / bez přístupu → stránka `404 Stránka neexistuje` s tlačítkem `Přejít na výpis odpovědí`.
+   - Uživatel nemá právo zobrazit odpovědi všech uživatelů / odpověď patří jiné kontaktní osobě → žlutý banner `Nemáte dostatečné oprávnění k této odpovědi / Tato odpověď patří kontaktní osobě: …` + redigované osobní údaje, zůstává nabídka.
+   - Oprávněný uživatel → zobrazí se karta detailu.
+2. Klik na kopírování telefonu/e-mailu, přílohu `Životopis`, externí odkaz → odpovídající akce (kopírování / otevření).
+3. Podle stavu:
+   - Neposouzený/Předvybraný/Užší výběr → klik `Zpracovat` → modály zpracování uchazeče (Předvybrat / Užší výběr / Zamítnout; pro Užší výběr Vybrat / Zamítnout).
+   - Vybraný → klik `Nastoupil / Byl přijat` nebo `Nenastoupil / Nebyl přijat` → potvrzovací modály (checkbox nevratnosti, u nenastoupil výběr důvodu).
+   - Nastoupil/Nenastoupil/Zamítnutý → jen čtení.
+4. Po dokončení zpracování na této stránce mají poslední modály jiná tlačítka než ve full modálním okně (poznámka na Podkladech: na konci procesu zpracování jsou jiné tlačítka než u detailu ve Full modálním okně – viz stránka Podklady/Odpovědi a Modální okna zpracování uchazeče).
+
+
+**Pravidla**
+- Stránka slouží pro sdílení odkazů na konkrétní odpověď (trvalý odkaz).
+- Existence/oprávnění: pokud odpověď neexistuje nebo je smazaná / bez přístupu → `Stránka neexistuje` (404) s odkazem na výpis odpovědí.
+- Oprávnění se řídí právy podúčtu – viz Práva uživatele; bez práva vidět odpovědi všech uživatelů se zobrazí banner `Nemáte dostatečné oprávnění k této odpovědi` (s uvedením kontaktní osoby, které odpověď patří) a osobní údaje se redigují.
+- Přílohy po zamítnutí nejsou dostupné (šedé/přeškrtnuté).
+- Stavové akce stejné jako v modálním okně: Zpracovat pro první tři stavy, Nastoupil/Nenastoupil pro Vybraného, nic pro koncové stavy.
+
+
+**Rozpory**
+- Text uvádí hlášení „K této stránce nemáte dostatečná oprávnění“; screenshot má `Nemáte dostatečné oprávnění k této odpovědi` + `Tato odpověď patří kontaktní osobě: Františka Omáčková`.
+- Text u 404 tvrdí „s odkazem na výpis nabídek“; screenshot má tlačítko `Přejít na výpis odpovědí`.
+- Text u detailu zmiňuje „Odpovědi uchazeče, Odpovědi uchazeče na další nabídky“; na screenshotech stránky tato sekce/pruh `Tento uchazeč již odpovídal na vaše nabídky` vůbec není (na rozdíl od full modálního okna).
+- Text popisuje hlavičku s názvem nabídky, ale screenshoty hlavičku s názvem nabídky nemají – nahoře je breadcrumb `ActiJobs - Odpovědi - Detail odpovědi` a karta začíná jménem uchazeče; název nabídky je až v sekci Nabídka.
+- Text uvádí stav `Vybraný`; screenshot badge má `Vybraný` (na rozdíl od modálního okna, kde je `Vybraní`).
+- Text tvrdí, že „Stejný detail odpovědi jako v modálním okně“ – liší se v akčních prvcích (Zpracovat je uvnitř karty, chybí pruh dalších odpovědí, chybí X).
+- Překlep v UI: `Před 21 minutam`.
+
+
+## Modální okno filtrů (`business/odpovedi-8NE/modalni-okno-filtru`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/odpovedi-8NE/page/modalni-okno-filtru · důvěryhodnost: střední (6 screenshotů přesně ukazuje záložky, vyhledávání, řádky i termíny inzerce; textové popisky obrázků 3 a 5 jsou nepřesné/prohozené a liší se i názvy firem)
+
+**Shrnutí**
+Modální okno `Filtry` pro výpis odpovědí. Umožňuje vybrat hodnotu filtru z kategorií `Nabídka`, `Kontaktní osoba`, `Inzertní profil` a `Firma`; každá kategorie má dole vyhledávací pole a seznam hodnot. Z nabídky lze navíc otevřít výběr `Termín inzerce` (historie inzerce konkrétní nabídky). Filtry mohou být v některých situacích disabled (např. účet bez oprávnění vidět odpovědi všech uživatelů).
+
+
+**Uživatelský průběh**
+1. Uživatel ve výpisu odpovědí otevře filtr (select / modální okno `Filtry`) → zobrazí se modál `Filtry` se záložkou `Nabídka`.
+2. Přepnutí záložky (`Nabídka` / `Kontaktní osoba` / `Inzertní profil` / `Firma`) → seznam hodnot se změní; vyhledávací pole zůstává s placeholderem `Název nabídky`.
+3. Zadání textu do vyhledávání → filtruje seznam hodnot (vyhledávání podle názvu).
+4. Klik na řádek hodnoty → vybere filtr a zavře modál / promítne se do výpisu odpovědí (viz Výpis – filtry Nabídka / Kontaktní osoba / Firma / Inzertní profil).
+5. Větev Nabídka: po výběru nabídky se na výpisu zpřístupní `Termín inzerce` → výběr termínu (historie inzerce dané nabídky) → filtr výpisu.
+6. Zavření X → zavře modál bez změny.
+7. Disabled větev: pokud účet nemá oprávnění vidět odpovědi všech uživatelů, některá záložka (např. `Kontaktní osoba`) je disabled a nelze ji vybrat.
+
+
+**Pravidla**
+- Filtry mohou být disabled, např. pokud účet nemá oprávnění vidět odpovědi všech uživatelů (obr. 4 – disabled `Kontaktní osoba`).
+- Termín inzerce lze vybrat jen u konkrétní nabídky – filtruje se podle historie inzerce, ne podle aktuálního stavu (poznámka pro vývoj).
+- Termíny mají stav barevnou tečkou (teal = aktuální/aktivní `od …`, červená = ukončené `od … - do …`; význam není v textu výslovně popsán, ale odpovídá to aktivní vs. ukončené inzerci).
+- Vyhledávání filtruje hodnoty v aktivní záložce podle názvu.
+
+
+**Rozpory**
+- Text k obr. 3 uvádí firmy „AmRest a.s., AmRest Restaurace a.s.“; screenshot `DtUimage.png` má `Amrest a.s.` a `Americké restaurace a.s.`.
+- Text k obr. 5 uvádí „seznam firem (Pizza Hut, KFC, Burger King, AmRest)“; screenshot `wh6image.png` je záložka `Inzertní profil` s dvojicemi profil / firma (`Amrest s.r.o.` vs `Americké restaurace a.s.`).
+- Text k obr. 1 uvádí příklad „Pizza Hut…“ v seznamu nabídek; screenshot nabídky má jen `Provozní v hotelové restauraci` (Pizza Hut je firma, ne název nabídky).
+- Text k obr. 4 popisuje jen jako „jiná varianta seznamu nabídek“; ve skutečnosti jde o variantu s disabled záložkou `Kontaktní osoba`.
+- Placeholder `Název nabídky` zůstává i na záložkách Kontaktní osoba / Inzertní profil / Firma – pravděpodobná UI nekonzistence.
+- Význam barevných teček u Termínu inzerce není v textu vysvětlen (teal vs červená).
+- Vztah mezi `Amrest s.r.o.` (inzertní profil) a `Amrest a.s.` (firma) není v ukázkách vysvětlen – demo data nejsou konzistentní.
+
+
+## Modální okna zpracování uchazeče (`business/odpovedi-8NE/modalni-okna-zpracovani-uchazece`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/odpovedi-8NE/page/modalni-okna-zpracovani-uchazece · důvěryhodnost: střední (24 screenshotů detailně pokrývá celý stavový automat; text je stručný a popisky několika obrázků jsou přiřazené k jiným stavům, než co je na obrázku skutečně vidět)
+
+**Shrnutí**
+Sada modálních oken pro zpracování uchazeče (odpovědi), kterými se uchazeč posouvá mezi sekcemi `Neposouzení` → `Předvybraní` → `Užší výběr` → `Vybraní` → `Nastoupil / Byl přijat` nebo `Nenastoupil / Nebyl přijat`, případně `Zamítnutí`. Každý přechod má výběrový modál (`Zpracování uchazeče`), potvrzovací modál (často s povinným checkboxem nevratnosti a u zamítnutí/nenastoupil s volbou informování/důvodu) a výsledkový (done) modál s volbou `Přejít na výpis` / `Další uchazeč` / `Zavřít`.
+
+
+**Uživatelský průběh**
+1. Uživatel v detailu odpovědi klikne `Zpracovat` (stav Neposouzený/Předvybraný/Užší výběr) → otevře se modál `Zpracování uchazeče` s možnostmi podle aktuálního stavu:
+   - Neposouzený → Předvybrat / Užší výběr / Zamítnout
+   - Předvybraný → Užší výběr / Zamítnout
+   - Užší výběr → Vybrat / Zamítnout
+2. Klik na možnost → potvrzovací modál s otázkou `Opravdu si přejete přesunout tohoto uchazeče do sekce "<Sekce>" ?` a jménem.
+   - Pokud je vyžadován checkbox nevratnosti → tlačítko `Přesunout` je disabled, dokud uživatel nezaškrtne `Uvědomuji si, že tato akce je nevratná`.
+   - U Zamítnutí navíc volba `Informovat uchazeče se zpožděním 24h` / `Informovat uchazeče ihned`.
+3. Klik `Přesunout` → systém přesune uchazeče a zobrazí done modál `Tento uchazeč byl přesunut do sekce "<Sekce>"` s volbou:
+   - `Zavřít` / `Přejít na výpis` (nebo `Zpět na výpis` / `Přejít na výpis`),
+   - `Zpět na výpis` / `Další uchazeč`,
+   - `Zpět na výpis` / `Nemáte další uchazeče` (disabled, pokud není další uchazeč).
+4. Větev Vybraný:
+   - V detailu klik `Nastoupil / Byl přijat` → potvrzovací modál (volitelně checkbox nevratnosti) → `Označit` → done modál `Tento uchazeč byl označen jako "Uchazeč nastoupil / Byl přijat"` + `Ok`.
+   - Klik `Nenastoupil / Nebyl přijat` → potvrzovací modál s volbou důvodu (`Vybrali jsme jiného kandidáta` / `Kandidát nabídku nepřijal`) a checkboxem → `Označit` → done modál `Tento uchazeč byl označen jako "Uchazeč nenastoupil / Nebyl přijat"` + `Ok`.
+5. Klik `Zrušit` / `Zpět` / X → návrat bez změny stavu.
+6. Klik `Ok` / `Zavřít` / `Zpět na výpis` → návrat na výpis odpovědí; `Další uchazeč` → otevře detail dalšího uchazeče; `Přejít na výpis` → výpis odpovědí.
+7. Poznámka z Podkladů: na konci procesu zpracování na stránce Detail jsou v posledním okně jiná tlačítka než u d …
+
+
+**Pravidla**
+- Přechody mezi sekcemi jsou nevratné – potvrzuje se zaškrtávacím polem `Uvědomuji si, že tato akce je nevratná` (tlačítko disabled do zaškrtnutí). V některých screenshotech checkbox chybí (varianty bez checkboxu) – pravděpodobně se zobrazuje podmíněně.
+- Informování uchazeče e-mailem: u zamítnutí volba ihned / se zpožděním 24 h; done modál ukazuje `Uchazeč bude o zamítnutí informován za 24h`. U užšího výběru text `Uchazeč bude informován, že postoupil do užšího výběru…`.
+- Po každé akci se nabízí přechod na výpis nebo na dalšího uchazeče – tok musí zůstat plynulý; pokud není další uchazeč, tlačítko `Další uchazeč` se změní na `Nemáte další uchazeče` a je disabled.
+- U nenastoupení nutný výběr důvodu (jedno radio vždy předvybrané: `Vybrali jsme jiného kandidáta`).
+- U vybraní info `Kategorie vybraní` vysvětluje význam kategorie.
+- Stavový automat: Neposouzení → {Předvybraní, Užší výběr, Zamítnutí}; Předvybraní → {Užší výběr, Zamítnutí}; Užší výběr → {Vybraní, Zamítnutí}; Vybraní → {Nastoupil / Byl přijat, Nenastoupil / Nebyl přijat}; Zamítnutí a konce = terminální.
+
+
+**Rozpory**
+- Popisky obrázků v dossieru jsou u několika záměněné:
+  - obr. 5 „Předvybraný – hotovo“ (`S0Jimage.png`) je ve skutečnosti `Vybrat uchazeče` / přesun do `Vybraní`;
+  - obr. 7 „Užší výběr – potvrzení s checkboxem“ (`9oRimage.png`) je ve skutečnosti `Zamítnout uchazeče` (radio 24h/ihned, bez checkboxu);
+  - checkbox varianta Užší výběru (`9v9image.png`) je až na stránce Podklady/Odpovědi, ne v této sadě.
+- Text tvrdí, že „Užší výběr“ potvrzení má povinné zaškrtnutí „Uvědomuji si, že tuto akce je nevratná!“ – na obr. 8 (`kpVimage.png`) checkbox není; existuje ale varianta s checkboxem na Podkladech (`9v9image.png`) s textem `Uvědomuji si, že tato akce je nevratná` (jiné znění než v textu: „tuto akce“ vs „tato akce“).
+- Text tvrdí, že „Přesun do Předvybraný … hlášení … s tlačítky Zavřít a Přejít na výpis“; v této sadě je done Předvybraný jen se `Zpět na výpis` / `Další uchazeč` (`HB9image.png`), varianta `Zavřít`/`Přejít na výpis` je na Podkladech (`3BRimage.png`).
+- Text popisuje „Přehled zpracování: aktuální stav (zvýrazněný)“ – na screenshotech nejsou stavy zvýrazněné, pouze seznam dostupných akcí podle aktuálního stavu.
+- Některé potvrzovací modály mají checkbox nevratnosti a disabled tlačítko, jiné (varianty) bez checkboxu a tlačítko aktivní – není popsáno, na čem závisí (pravděpodobně oprávnění/role nebo starší vs. novější návrh).
+- Text u Zamítnutí uvádí tlačítka `Zpět na výpis` a `Nemáte další uchazeče` (neaktivní, pokud už žádný další není) – screenshot `EaIimage.png` to potvrzuje; další varianty jsou `Zavřít`/`Přejít na výpis` a `Zpět na výpis`/`Další uchazeč`.
+- Překlepy v UI: `Tento chazeč` (HB9), `nejsplíše` (kpV/28e), `Uvědomuji si, že tato akce je nevratná` vs text „tuto akce“.
+
+
+## Inzertní profil (`business/podklady/inzertni-profil`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/podklady/page/inzertni-profil · důvěryhodnost: vysoká pro flow (56 screenshotů pokrývá celý životní cyklus nastavení, editace, loga i chyb); nízká pro textovou specifikaci (stránka obsahuje jen názvy sekcí/obrazků bez popisného textu) a v datech jsou nekonzistence (KFC vs Amrest, různé názvy firem)
+
+**Shrnutí**
+Sada podkladových screenshotů k obrazovce `Detail profilu` inzertního profilu (v knize Podklady, bez doprovodného textu). Pokrývá nastavení profilu (aktivace/deaktivace/smazání), menu Možnosti a Úprava základních údajů, změnu Firma (včetně ukončení aktivních nabídek), změnu Název profilu (dle firmy / vlastní se schvalovacím procesem), Úprava dalších údajů (typ profilu, počet zaměstnanců, obory činností), správu loga (přidání, úprava, ořez 1:1/2:1, mazání, zablokované logo) a chybové stavy na Detailu profilu (neschválený název, zablokované logo, neschválené odblokování loga).
+
+
+**Uživatelský průběh**
+1. Uživatel na `Detail profilu` klikne na ozubené kolo → `Nastavení` → podle stavu:
+   - `Deaktivovat` → potvrzení `Opravdu si přejete deaktivovat tento profil ?` → `Pokračovat` → done `Tento profil byl úspěšně deaktivován` → `Ok`.
+   - `Aktivovat` → potvrzení → `Pokračovat` → done `Tento profil byl úspěšně aktivován` → `Ok`.
+   - `Smazat` → potvrzení `Opravdu si přejete smazat tento profil ?` → `Pokračovat` → done `Tento profil byl úspěšně smazán` → `Ok`.
+   - Pokud profil čeká na schválení → `Aktivovat`/`Smazat` disabled s oranžovou hláškou.
+2. Klik na `Možnosti` (na detailu) → modal `Možnosti` (Logo / Firma / Název profilu / Další údaje; po odeslání názvu ke schválení jsou Firma a Název profilu disabled).
+3. `Logo` → menu `Upravit`/`Smazat`/`Zpět`:
+   - `Upravit` → `Úprava loga` → `Upravit stávající logo` → ořez 1:1/2:1 + zoom → `Pokračovat` → `Souhrn` → `Uložit` → done `Logo bylo úspěšně uloženo`.
+   - Pokud je logo zablokované → místo Upravit červeně `Zablokované logo` → nahrát nové logo → ořez → `Souhrn` s info `Ověření nového loga` → `Uložit` → logo odesláno ke schválení → done `Logo bylo úspěšně uloženo`.
+   - `Smazat` → `Opravdu si přejete smazat logo ?` → `Smazat` → done.
+   - Přidání loga (prázdný profil): `Přidání loga` → nahrát soubor → ořez → `Souhrn` → `Uložit` → done `Logo bylo úspěšně přidáno`.
+4. `Úprava základních údajů` → `Firma` / `Název profilu` / `Další údaje` (nebo přímo z `Možnosti`):
+   - `Firma`: výběr jiné firmy → `Pokračovat` → potvrzení se seznamem přechodu a checkboxem `Souhlasím s ukončení aktivních nabídek tohoto profilu` → `Změnit` → done `Změna firmy u tohoto profilu proběhla úspěšně a nabídky byly ukončeny`.
+   - `Název profilu`: záložka `Dle firmy` (radio ze seznamu variant) nebo `Vlastní` (input + ověření: název*, odkaz k ověření, p …
+
+
+**Pravidla**
+- Logo: povolené formáty `jpg, jpeg, png`, max. velikost souboru 5 MB, min. velikost 300×300 px; ořez 1:1 nebo 2:1.
+- Změna firmy u profilu s aktivními nabídkami → po uložení se aktivní nabídky ukončí; nutný souhlas checkboxem `Souhlasím s ukončení aktivních nabídek tohoto profilu`; potvrzení zobrazí přechod stará → nová firma.
+- Vlastní název profilu → odesílá se ke schválení (všední dny, max. 24 h); po dobu schvalování nelze název upravit; do schválení jsou `Firma` a `Název profilu` v Možnostech disabled.
+- Neschválený název → banner `Název "<X>" nebyl schválen` s kontaktem `overeni@actijobs.com` / `+420 123 456 789`.
+- Zablokované logo → nelze upravit stávající, lze nahrát nové → odesílá se ke schválení (max. 24 h ve všední dny), během schvalování nelze logo změnit ani smazat.
+- Změna typu profilu (Přímý zaměstnavatel ↔ Personální/pracovní agentura) → nutné ukončit všechny inzerované nabídky profilu; checkbox `Souhlasím s ukončení inzerovaných nabídek tohoto profilu`; tlačítko `Ukončit` červené.
+- Profil čekající na schválení: `Aktivovat`/`Smazat` disabled s hláškou „…bude možné až po schválení profilu“.
+- Zobrazení loga: tři místa (`V detailu inzerenta`, `V inzerátu`, `Jako významný zaměstnavatel`) – v ukázce zapnuto jen `V detailu inzerenta`.
+
+
+**Rozpory**
+- Stránka nemá téměř žádný text – všechny popisy jsou jen názvy sekcí typu „Nastavení - První krok“, „Možnosti - První krok“; skutečné chování je pouze na screenshatech.
+- Obr. 20 (`s0Jimage.png`) je omylem vložený screenshot z flow Odpovědi (`Vybrat uchazeče` / Lenka Malá), do Inzertního profilu nepatří.
+- Demo data jsou nekonzistentní: detail profilu má v obr. 54 název `KFC`, ale pole i logo jsou `Amrest`/`Amrest a.s.`; v obr. 15–16 mají obě firmy stejné IČO i DIČ `25469874`; v obr. 25 je potvrzení `Restaurace Amrest`, ale done obr. 26 ukazuje `Amrest`; v obr. 18 je `Restaurace Amrest`.
+- Obr. 35: interval `2 499 - 2 599`? přesně `2 499 - 2 999` překrývá předchozí `2 000 - 2 499` – pravděpodobný překlep v datech (správně 2 500 – 2 999).
+- Text „Uprava dalších údajů“ bez diakritiky (překlep v UI).
+- Není popsáno, jaké právo/role jsou potřeba pro jednotlivé akce (aktivace, změna firmy, změna typu profilu) – pouze stavy disabled podle schvalování.
+- Není vysvětlen rozdíl mezi `Možnosti` (modal) a `Úprava základních údajů` (modal) – oba obsahují Firma/Název profilu/Další údaje (Možnosti navíc Logo).
+- Není popsáno, kdy je profil ve stavu „čeká na schválení“ (po odeslání vlastního názvu nebo loga) a jak dlouho trvá, jen text o max. 24 h ve všední dny.
+- Chybí popis, co přesně znamenají tři řádky `Zobrazení loga` (`V detailu inzerenta`, `V inzerátu`, `Jako významný zaměstnavatel`) a kdo je přepíná (v ukázce jsou needitovatelné řádky s info ikonami).
+
+
+## Odpovědi (`business/podklady/odpovedi`)
+
+- URL: https://bookstack.vpn.actijobs.com/books/podklady/page/odpovedi · důvěryhodnost: střední (45 screenshotů je převážně duplicitní sada k knize Odpovědi – obsahují ale několik unikátních variant, které v knize Odpovědi chybí; text stránky tvoří jen názvy sekcí a jedna poznámka o rozdílu tlačítek)
+
+**Shrnutí**
+Podkladová stránka (kniha Podklady), která shromažďuje screenshoty celého flow `Odpovědi` – výpis odpovědí (default/prázdný/vybraní), typy nabídek ve výpisu, filtry a termíny inzerce, potvrzení a výsledkové stavy `Uchazeč nastoupil / byl přijat` a `Uchazeč nenastoupil / nebyl přijat` a všechna okna zpracování uchazeče. Většina obrázků se opakuje v knize Odpovědi, ale tato stránka přidává chybějící varianty (checkbox u Užšího výběru, výsledkové modály se `Nemáte další uchazeče` / `Zavřít` / `Přejít na výpis`) a poznámku, že na konci zpracování na stránce Detail jsou jiná tlačítka než v posledním okně Full modálního detailu.
+
+
+**Uživatelský průběh**
+1. `Výpis odpovědí` – výchozí/prázdný stav nebo naplněný výpis; přepínání záložek včetně `Vybraní` s akcemi nastoupil/nenastoupil.
+2. `Filtr` – otevření modalu `Filtry` → záložky Nabídka / Kontaktní osoba / Inzertní profil / Firma → vyhledávání a výběr hodnoty; u Nabídky navíc `Termín inzerce`; disabled záložka při chybějícím oprávnění.
+3. `Detail odpovědi → Zpracovat → Modál Zpracování uchazeče` → výběr cílové sekce podle aktuálního stavu (Neposouzený: Předvybrat/Užší výběr/Zamítnout; Předvybraný: Užší výběr/Zamítnout; Užší výběr: Vybrat/Zamítnout).
+4. Potvrzovací modál (s checkboxem nevratnosti nebo bez; u Zamítnutí radio `Informovat uchazeče se zpožděním 24h` / `Informovat uchazeče ihned`; u Nenastoupil radio důvodu) → `Zpět` / `Přesunout`|`Označit`.
+5. Done modál s fajfkou a výsledkem → tlačítka podle varianty:
+   - `Zpět na výpis` / `Další uchazeč`,
+   - `Zpět na výpis` / `Nemáte další uchazeče` (disabled),
+   - `Zavřít` / `Přejít na výpis`,
+   - `Zpět na výpis` / `Přejít na výpis`,
+   - u Nastoupil/Nenastoupil jen `Ok`.
+6. Návrat na výpis / další uchazeč / detail.
+7. Poznámka: při zpracování na stránce Detail (ne ve Full modálním okně) mají poslední (done) modály jiná tlačítka.
+
+
+**Pravidla**
+- Stejná pravidla jako v knize Odpovědi: přechody mezi sekcemi jsou nevratné (checkbox nevratnosti, disabled potvrzovací tlačítko do zaškrtnutí), informování e-mailem volitelné (ihned / +24 h), po akci nabídnout výpis nebo dalšího uchazeče; `Nemáte další uchazeče` je disabled varianta `Další uchazeč`.
+- Unikátní zjištění: checkbox nevratnosti existuje i pro `Užší výběr` (varianta `9v9image.png`), ne jen pro Vybraní, Zamítnutí, Nastoupil a Nenastoupil; zároveň existují varianty bez checkboxu (pravděpodobně podmíněné oprávněním/role).
+- Na konci procesu na stránce Detail jsou jiná tlačítka než ve Full modálním okně (explicitní poznámka v textu stránky).
+
+
+**Rozpory**
+- Stránka je duplicitní sbírka screenshotů k knize Odpovědi – většina obrázků se opakuje; unikátní jsou hlavně varianty `9v9`, `1Sq`, `25f`, `Mvw`, `3BR` (checkbox u Užšího výběru, `Nemáte další uchazeče`, `Zavřít`/`Přejít na výpis` u Předvybraného).
+- Text poznámky obsahuje překlep `vyskočínám` a je nejasný: „Pokud klikneme na tlačítko zpracování na Stránce detail ( vyskočínám na konci procesů zpracování v posledním okně jsou jiné tlačítka než u detailu ve Full modalním okně“ – chybí popis, která konkrétní tlačítka se liší (podle screenshotů jde o rozdíl mezi `Zpět na výpis`/`Další uchazeč` vs. `Zavřít`/`Přejít na výpis`/`Nemáte další uchazeče`).
+- Název obr. 2 „Výpis + Prázdné filtry“ je zavádějící – zobrazuje naplněný výpis s prázdnými filtry.
+- Datum v kartách je oříznuté (`25.11.2018 08:2`), v `ax7nabidka` je `08:25`.
+- Stejné nekonzistence jako v knize Odpovědi: text vs. screenshoty u empty state (`nejsou` vs `nemáte`), `Praha, 10 (okresy)` vs `Praha, Středočeský kraj`, popisky některých obrázků v knize Odpovědi prohozené.

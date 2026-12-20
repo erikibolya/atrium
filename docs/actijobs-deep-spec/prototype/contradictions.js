@@ -64,6 +64,46 @@ window.PROTOTYPE_CONTRADICTIONS = [
   "text": "- Obr. 8 (zamítnutí se smazáním) má tlačítko **Zamítnout** správně, na rozdíl od obdobného screenshotu u Nahlášeného inzerátu (kde je „Schválit“) – mezi stránkami nekonzistentní.\n- Stavový screenshot zamítnutí (obr. 13) zobrazuje současně dvě varianty výsledku (zůstala blokovaná / byla smazána) – pravděpodobně mockup obou stavů v jednom; není popsáno, jak se liší zobrazení v reálu.\n- Důvod zamítnutí zůstává v souhrnu varianty smazání jako „Důvod smazání nabídky“ – není vysvětlen vztah mezi polem Důvod zamítnutí žádosti a Důvodem smazání (zda se přepíše, nebo jde o dvě pole).\n- Text „Volba Bez možnosti odblokování (smazat) znamená, že firma už nebude moci požádat o odblokování; nabídka se přesune do koše a po 30 dnech se automaticky smaže“ – na screenshotu je varování „Firma xyz sro…“, což je zřejmě placeholder.\n- Není popsáno, kde přesně inzerent žádost o odblokování zadává (která obrazovka Business).\n- Není popsán důvod, proč po vyřízení je v patičce „Zpět“ (obr. 12/13) místo „Zavřít“ jako u Nahlášeného inzerátu."
  },
  {
+  "id": "admin/tikety-r16/tikety-overeni-identity-firmy",
+  "app": "admin",
+  "title": "Tikety – Ověření identity firmy",
+  "book": "Tikety",
+  "url": "https://bookstack.vpn.actijobs.com/books/tikety-r16/page/tikety-overeni-identity-firmy",
+  "text": "- Zamítací souhrn (obr. 7) má tlačítko **Schválit**, ačkoli jde o zamítnutí – nejednotné s Nahlášeným inzerátem/Odblokováním (tam „Zamítnout“), pravděpodobně copy chyba.\n- Text detailu zmiňuje „IČ“, screenshot používá label „IČ“; popis tiketu se v obr. 1 a ostatních liší („schválit automaticky / schválit manuálně“ vs. „ověřit automaticky / ověřit manuálně“).\n- Volba „Datovou schránkou (potvrzovací kod)“ – není popsáno, kde se zadává potvrzovací kód, kdo ho generuje a jak se validuje.\n- Není popsán postup vystavení dobropisu a „odebrání firmy z účtu“ (jen odkaz na detail firmy).\n- „Členství bude prodlouženo do 12.10.2024“ – není vysvětleno pravidlo výpočtu data prodloužení.\n- Text: „Zároveň je potřeba vystavit dobropis, uhradit částku a odebrat firmu z účtu“ vs. banner „uhradit plnou částku“; formulace se mírně liší.\n- Není vysvětleno, odkud se bere „Důvod neověření identity“ (text pokrývá „například podle názvu bankovního účtu nebo údajů v rejstříku“)."
+ },
+ {
+  "id": "admin/tikety-r16/tikety-prevzeti-jiz-zaregistrovane-firmy",
+  "app": "admin",
+  "title": "Tikety – Převzetí již zaregistrované firmy",
+  "book": "Tikety",
+  "url": "https://bookstack.vpn.actijobs.com/books/tikety-r16/page/tikety-prevzeti-jiz-zaregistrovane-firmy",
+  "text": "- **Nápověda je nedokončená** (useknutý bod 1, prázdné Rozhodnutí), což potvrzuje i stránka Tikety – Obecné („chybí dokončená Nápověda“); text stránky ji ale popisuje jako hotovou.\n- Obr. 1 a obr. 9 odkazují na stejný soubor (duplicitní screenshot), obr. 9 je popsaný jako „Tiket Převzetí firmy – Přiřazený“.\n- V souhrnu schválení (obr. 5) chybí číslo tiketu, které mají ostatní typy; liší se i popis tiketu („Převzetí firmy“ vs. „Převzetí již zaregistrované firmy“).\n- Text Nápovědy na screenshotu říká „otevři detail inzerena“ (překlep) a „postupuj …“ bez pokračování – chybí postup, jak přesně ověřit vlastnictví.\n- Hodnota „Ověření inzerenta“ je „Ano / Název bankovního účtu“ – není popsáno, co znamenají obě části (zda Ano = ověřeno a způsob = název účtu).\n- Není popsáno, co se stane s původním vlastníkem firmy po schválení převzetí.\n- Není popsáno, kde uživatel žádá o převzetí (registrační formulář na Business/Public)."
+ },
+ {
+  "id": "admin/tikety-r16/tikety-schvaleni-fakturacnich-udaju",
+  "app": "admin",
+  "title": "Tikety – Schválení fakturačních údajů",
+  "book": "Tikety",
+  "url": "https://bookstack.vpn.actijobs.com/books/tikety-r16/page/tikety-schvaleni-fakturacnich-udaju",
+  "text": "- Zamítací souhrn (obr. 7) má tlačítko **Schválit** místo Zamítnout (stejná nekonzistence jako u Ověření identity firmy).\n- Text detailu říká „upravené údaje – původní a nové DIČ“, ale název tiketu je obecně „fakturačních údajů“ – není popsáno, zda lze měnit i jiná pole (adresa, název, IČO) a zda se zobrazují stejně (na screenshotu jen DIČ).\n- Není popsáno, kde přesně firma úpravu žádá (pravděpodobně Business – fakturační údaje/inzerent, kde je tlačítko „»“).\n- Není popsáno, co se stane se schválenými údaji (zda se přepíšou původní fakturační údaje firmy) – jen „bude schválena“.\n- Chybí důvod zamítnutí v souhrnu zamítnutí (na rozdíl od Převzetí firmy, kde se důvod v souhrnu zobrazuje) – na screenshotu obr. 7 důvod není."
+ },
+ {
+  "id": "admin/tikety-r16/tikety-schvaleni-loga",
+  "app": "admin",
+  "title": "Tikety – Schválení loga",
+  "book": "Tikety",
+  "url": "https://bookstack.vpn.actijobs.com/books/tikety-r16/page/tikety-schvaleni-loga",
+  "text": "- **Hlavičky Nápovědy (obr. 2) a stavových obrazovek (obr. 11, 12) nesou „Odblokování loga“** místo „Schválení loga“ – pravděpodobně kopírování z tiketu Odblokování nabídky / starší verze; v rozporu s názvem tiketu i s titulkem detailu.\n- **Zamítací souhrn (obr. 7)** má label „Důvod zamítnutí nového názvu inzertního profilu“ a tlačítko „Schválit“ – obojí chybně (copy-paste z tiketu Schválení názvu).\n- Text stránky říká, že v sekci Logo jsou varianty „Námi smazané“ a „Nové“; starší obecný detail na stránce Tikety – Obecné (obr. 1 tam) má label „Zablokované“ – rozpor mezi stránkami.\n- Podtitul „Jazyk komunikace: Němčina“ v modalu Důvod – není vysvětleno, co znamená (pravděpodobně jazyk, ve kterém se odešle e-mail inzerentovi) a jak se určuje.\n- Není popsáno, co se stane s původním logem po schválení nového (zda se „Námi smazané“ jen archivuje).\n- Není popsán rozdíl mezi „Zběžná kontrola loga“ a „Schválení loga“ (dvě různé typy v seznamu typů).\n- U vyřízených stavů (obr. 11/12) je řádek „Převzal Lukáš Mára“ místo „Vyřídil“ – drobná nekonzistence labelu.\n- Věrnost screenshotů: jde o mockupy (KFC logo na Amrest účtu)."
+ },
+ {
+  "id": "admin/tikety-r16/tikety-schvaleni-nazvu-inzertniho-profilu",
+  "app": "admin",
+  "title": "Tikety – Schválení názvu inzertního profilu",
+  "book": "Tikety",
+  "url": "https://bookstack.vpn.actijobs.com/books/tikety-r16/page/tikety-schvaleni-nazvu-inzertniho-profilu",
+  "text": "- Zamítací souhrn (obr. 7) má tlačítko **Schválit** místo Zamítnout – stejná nekonzistence jako u Ověření identity firmy, Fakturačních údajů a Schválení loga.\n- Screenshot detailu (obr. 1) obsahuje duplicitní odkazy na ověření i duplicitní poznámku inzerenta – pravděpodobně mockup; není popsáno, kolik odkazů/poznámek může inzerent zadat.\n- Podtitul „Jazyk komunikace: Němčina“ není vysvětlen (pravděpodobně jazyk e-mailu inzerentovi).\n- Není popsán rozdíl mezi „Zběžná kontrola názvu profilu“ a „Schválení názvu inzertního profilu“.\n- Není popsáno, kde inzerent nový název zadává (která obrazovka Business), ani zda se nový název po schválení propíše do nabídek.\n- Obr. 9 je duplicitní soubor s obr. 1."
+ },
+ {
   "id": "admin/tikety-r16/tikety-zbezna-kontrola-loga",
   "app": "admin",
   "title": "Tikety – Zběžná kontrola loga",
@@ -128,6 +168,46 @@ window.PROTOTYPE_CONTRADICTIONS = [
   "text": "- **Validace u větve výpadek:** hvězdičky u Výpadek od/do a Členství/Inzerci naznačují povinnost, ale chybí screenshot validace prázdných dat výpadku; u výpadkové větve se důvod nevyplňuje.\n- **Co dělá pole Členství/Inzerci při výpadku:** v obr. 1 je editovatelné (11) a Celkem = 11 + 3; text říká jen, že se přičtou 3 dny. Není jasné, zda jde o základní dny, které admin může měnit, nebo jen dopočet.\n- **Výsledkový text:** „Všem inzerentům bylo úspěšně prodloužené členství a inzerce nabídek“ (gramatika mockupu).\n- **Popis hotovo – vlastní** v textu říká jen „bylo prodlouženo členství“ (bez inzerce) – odpovídá screenshotu, protože inzerce byla 0; není doloženo, jak vypadá hotovo při vlastním prodloužení s oběma službami > 0.\n- **Důvod u výpadku:** text říká, že důvod je povinný jen při vlastním prodloužení; u výpadku se neukládá (není potvrzeno, zda se automaticky negeneruje nějaký důvod).\n- **Jak se pozná „výpadek“:** admin zadává ručně datum od–do; není popsáno, zda se podle něj něco validuje (např. překryv, budoucnost) ani jaká je délka výpadku vs fixní 3 dny.\n- **Po dokončení:** není doloženo, zda se modal zavře na výpis, nebo zda se stav propíše do karet inzerentů.\n- **Terminologie:** „Inzerci nabídek“ (4. pád v labelu) vs „Inzerce nabídek“ v textu."
  },
  {
+  "id": "admin/inzerenti-vap/inzerenti-pridat-actibony",
+  "app": "admin",
+  "title": "Inzerenti – Přidat ActiBony",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/inzerenti-pridat-actibony",
+  "text": "- **0 AB ve formuláři vs 5 000 AB v potvrzení/hotovo** – mockup nekonzistence (přiznáno v Poznámce).\n- **Hotovo zobrazuje „Členství o 183 dní“** – omylem převzato z Prodloužit služby (přiznáno v Poznámce); správně by výsledek neměl mít řádek o členství.\n- **Chybí validační stav** (prázdný počet, 0, nečíselná hodnota, prázdný důvod) a chybí stav „žádní inzerenti v zemi“.\n- **Měna vs AB:** text říká, že země určuje měnu, ve které se ActiBony připisují; screenshoty zobrazují jen jednotku „AB“ a částku bez měnového symbolu – není jasné, jak se měna projeví v UI (přepočet 1 AB = 1 CZK/EUR?).\n- **Slovenská větev není nakreslená** (žádný screenshot s EUR/ Slovenskem ve formuláři/potvrzení).\n- **Terminologie:** „Česká Republika“ (velké R) vs „České Republiky“ v potvrzení (2. pád) vs jinde „Česká republika“.\n- **Co se stane po Ok** a zda se transakce propíše všem inzerentům (včetně neověřených/nedokončených) není na stránce vysvětleno."
+ },
+ {
+  "id": "admin/inzerenti-vap/detail-inzerenta-stavy",
+  "app": "admin",
+  "title": "Detail inzerenta – Stavy",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/detail-inzerenta-stavy",
+  "text": "- **Tlačítko „Historie“:** text i jeden z odstavců tvrdí, že je jen u stavu Neověřený, ale screenshot „Nepodařilo se ověřit“ (obr. 3) jasně ukazuje oranžové „Historie“ vedle „Možnosti“. Text u stavu Nepodařilo se ověřit navíc říká „Dole je tlačítko Možnosti“ a Historie nezmiňuje.\n- **Název počítadla:** u Ověřeného/Zablokovaného/Smazaného je „Účetnictví“, u Neověřeného/Nepodařilo se ověřit/Nedokončené registrace „Objednávky a faktury“ – může být záměr (jiná dostupná entita podle stavu), nebo terminologická nekonzistence; text to nijak nevysvětluje.\n- **Šipky » u Členství/ActiBony:** u Ověřeného, Zablokovaného a Smazaného mají hodnoty „PREMIUM »“ a „25 600 AB »“, ale u Nepodařilo se ověřit „PREMIUM“ a „25 600 AB“ bez šipky (i když v menu Možnosti jsou dostupné). U Neověřeného je „Žádné“/„0“ bez šipky. Není jasné, zda jde o mockup nekonzistenci.\n- **Smazaný uživatelem:** screenshot je jen výřez pruhu, chybí celý detail (chip, tlačítko Obnovit?, data, Možnosti) – nelze potvrdit, že je zbytek stejný jako u Smazaný.\n- **Text u Smazaný říká „Data jsou stejná jako u ověřeného účtu“** – screenshot to potvrzuje; u „Smazaný uživatelem“ to text neříká.\n- **Chybí výsledné stavy inline akcí** (Ověřit / Odblokovat / Obnovit) – nejsou doložené potvrzení, změna chipu ani e-mail.\n- **Chybí obsah tlačítka Historie, tabů Nabídky/Odpovědi/Uživatelé/Subjekty/Inzertní profily** a vysvětlení, proč jsou některé počty bez odkazu (0 obyčejně, 1x/3x teal odkazy).\n- **Koš u platebních účtů** naznačuje mazání účtu, ale není doloženo potvrzení ani oprávnění.\n- **„Ziskový subjekt“ / „Česká Republika“** – mockup hodnoty, ne číselníky."
+ },
+ {
+  "id": "admin/inzerenti-vap/moznosti-inzerenta",
+  "app": "admin",
+  "title": "Možnosti inzerenta",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/moznosti-inzerenta",
+  "text": "- **Chybí screenshot pro „Nepodařilo se ověřit“** – tvrzení o shodné nabídce s Neověřeným je jen textové.\n- **Odpovědi u Neověřeného:** poznámka „Možné až po dokončení registrace“, i když registrace je již dokončená (text to sám označuje za nesrovnalost); správně by mělo být stejně jako u ostatních „Možné až po ověření identity“.\n- **Terminologie akcí:** „Zablokovat účet“ (detail/menu) vs „Odblokovat inzerenta“ vs „Obnovit inzerenta“ vs „Smazat účet“ – míchá účet/inzerent; navíc v detailu je inline tlačítko „Odblokovat“/„Obnovit“ (bez slova inzerenta).\n- **Chybějící položka „Platební údaje“** v menu, i když jsou platební údaje součástí detailu.\n- **Odblokovat inzerenta vs Zablokovat účet:** u Zablokovaného chybí možnost znovu zablokovat nebo ověřit; u Smazaného chybí Smazat účet.\n- **Přihlásit se za firmu je dostupné i u Nedokončené registrace, Neověřeného, Zablokovaného** (šedé jen u Smazaného) – není vysvětleno, zda je impersonace bezpečná u neověřených účtů.\n- **Chybí potvrzení a výsledky akcí** (Zablokovat účet, Smazat účet, Odblokovat, Obnovit, Ověřit účet, Přihlásit se za firmu) – nejsou na žádném screenshotu.\n- **Chybí chování po kliknutí na dostupnou položku menu** (zda modal zmizí a otevře se tab, nebo jen změní obsah).\n- **U Smazaného** je v Akcích jen Obnovit inzerenta + šedé Přihlásit se za firmu; chybí potvrzení, že Smazat účet opravdu není dostupné ani v jiné podobě."
+ },
+ {
+  "id": "admin/inzerenti-vap/detail-inzerenta-clenstvi",
+  "app": "admin",
+  "title": "Detail inzerenta – Členství",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/detail-inzerenta-clenstvi",
+  "text": "- **Chybí celá obrazovka** – „soubor 02. - Detail - Členství nebyl dodán“; jde o největší mezeru této stránky.\n- Nevíme: jak vypadá přehled členství a platnost, jak je řešená historie změn, jaká pole má formulář úpravy/prodloužení, jaké jsou validace, potvrzení, výsledkové obrazovky a chybové stavy.\n- Není jasné, zda je tab Členství jen pro čtení, nebo zda umožňuje i ruční změnu typu členství (nejen prodloužení).\n- Není doloženo, zda se úprava členství liší podle stavu účtu (ověřený vs ostatní) – menu Možnosti ukazuje Členství nedostupné u neověřených stavů, ale nebylo to ověřeno na samotné obrazovce.\n- Není vazba na stránku „Detail inzerenta – Fakturační údaje“ (zmíněná v Souvisejících na stránce Stavy), která v batchi není."
+ },
+ {
+  "id": "admin/inzerenti-vap/detail-inzerenta-actibony",
+  "app": "admin",
+  "title": "Detail inzerenta – ActiBony",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/detail-inzerenta-actibony",
+  "text": "- **Breadcrumb „Firmy · Detail firmy · ActiBony“** místo „Inzerenti · Detail inzerenta · ActiBony“ (přiznáno v textu).\n- **Checkbox „Potvrzuji, že chci odebrat AB“ i při přidávání** (obr. 3, 4) – přiznáno v textu; správně má být u přidávání „…přidat AB“.\n- **„Této firmě…“** v potvrzení a výsledku vs akce na účtu inzerenta (přiznáno v textu).\n- **Nesedící součty:** Zakoupených 11 500 000 + Získaných 13 000 − Využitých 1 500 000 = 10 013 000 ≠ Zůstatek 10 123 523; Souhrn placených inzercí má stejná čísla jako ActiBony (zjevně mockup data). Přiznáno v textu.\n- **Souhrn placených inzercí** používá produktové kódy SILVER/GOLD/PLATINUM bez vysvětlení a jeho „Celkem“ je stejné jako Zůstatek ActiBonů – není jasné, co karta reálně počítá.\n- **Chybí validace formuláře** (prázdný/nečíselný počet, popis) a ošetření odebrání nad rámec zůstatku.\n- **Chybí interakce s režimem „Odebrat AB“ ve formuláři** – screenshot formuláře ukazuje jen vybraný „Přidat AB“; není doloženo, zda se při přepnutí mění placeholder/popis nebo tlačítko.\n- **Chování „Zobrazit vše“** (kolik transakcí, stránkování/filtr) není doloženo; „Editovat AB“ je jen v hlavičce karty Transakce (text říká „Nahoře“).\n- **Po „Ok“** není doloženo, zda se přepočítají souhrny a přibude transakce v seznamu.\n- **Uživatel u transakce** je „František Konopásek“ – není jasné, zda jde o admina, který akci provedl, nebo o inzerenta."
+ },
+ {
   "id": "admin/inzerenti-vap/detail-inzerenta-subjekty",
   "app": "admin",
   "title": "Detail inzerenta – Subjekty",
@@ -174,6 +254,62 @@ window.PROTOTYPE_CONTRADICTIONS = [
   "book": "Inzerenti",
   "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/detail-inzerenta-fakturacni-udaje",
   "text": "- **Na Obr. 4 (ověřeno bankovním účtem)** je vedle původního města fialově „Praha 5 - Radlice“, ale u DIČ oranžově „CZ27604977“ – dvě různé barvy pro ruční úpravu vs čekající změnu (text to takto vysvětluje: fialová = manuálně upravená, oranžová = čeká na schválení).\n- **Poznámky upozorňují** na štítek „Kod odeslán“ bez diakritiky a na tvar „Opravdu si přejete upravit tyto údaje?“ bez mezery před otazníkem.\n- Na screenshotu Obr. 1 je typ firmy „Ziskový subjekt“, text neuvádí konkrétní hodnoty.\n- Není popsáno, kdo a jak schvaluje čekající oranžové změny (jak dlouho trvá schválení, kdo je schvaluje) – pouze legenda.\n- RAW data jsou zobrazená jen schematicky (JSON na screenshotu je drobný, klíče jako Ico, Dic, DatumZapisu, StavSubjektu, Adresa…)."
+ },
+ {
+  "id": "admin/inzerenti-vap/detail-inzerenta-platebni-udaje",
+  "app": "admin",
+  "title": "Detail inzerenta – Platební údaje",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/detail-inzerenta-platebni-udaje",
+  "text": "- Text přiznává překlep v potvrzení („firmě toto firmě“) i vzorovou firmu ABC a.s. v dialogu duplicity – screenshoty to potvrzují.\n- Text popisuje „Přidání účtu – číslo účtu“ se dvěma stavy (chyba, vyplněno), IBAN obdobně; vše sedí.\n- Není popsáno, kde přesně se v detailu inzerenta platební údaje zobrazují (seznam existujících účtů) – tato stránka dokumentuje jen dialogy.\n- Není vysvětleno, proč se v potvrzení zobrazuje pole „Název účtu“ s hodnotou „-“ (pravděpodobně volitelné pojmenování účtu)."
+ },
+ {
+  "id": "admin/inzerenti-vap/objednavky-vypis-a-filtry",
+  "app": "admin",
+  "title": "Objednávky – Výpis a filtry",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/objednavky-vypis-a-filtry",
+  "text": "- Text zmiňuje filtry **Stav, Platební metoda, Datum od/do** – na screenshotech filtrů jsou jen Stát, Firma/IČO, Číslo promokódu, Datum od, Položky; chybí screenshoty pro Stav, Platební metodu, Datum do (a Promokód je pojmenován „Číslo promokódu“).\n- Obr. 2 je z globálního Účetnictví (bez breadcrumbu inzerenta, s firmou v kartě), Obr. 1 je z detailu inzerenta – mírně odlišné rozvržení hlavičky i obsahu karty.\n- Hledání dokladu je jen odkázáno na stránku Doklady, bez vlastního screenshots.\n- Počty (16 / 125 698) a stránkování 1/3 jsou mockup."
+ },
+ {
+  "id": "admin/inzerenti-vap/objednavky-stavy",
+  "app": "admin",
+  "title": "Objednávky – Stavy",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/objednavky-stavy",
+  "text": "- Text u Zaplacené zmiňuje „možnost storna“ – na screenshotu není tlačítko storna vidět, je skryté v menu Možnosti.\n- Text u Čeká na platbu – Proforma popisuje „vystavená proforma faktura s platebními údaji a QR kódem“ – screenshot to potvrzuje.\n- Nadpisy sekcí se drobně liší (Cena celkem s DPH vs Cena celkem, Dph 21 % vs DPH 21 %).\n- Obr. 4 (nezaplacený dobropis) ukazuje K úhradě 49 608,79 Kč, což je jiná částka než souhrn objednávky 9 678,79 Kč – jde o mockupovou nekonzistenci (částka dobropisu).\n- Obr. 1 a 2 mají číslo objednávky 203012569, Obr. 3 a 4 CZ2030120234897.\n- Chybí popis přechodů mezi stavy (kdo/kdy mění stav) – plyne z kontextu plateb a dobropisů."
+ },
+ {
+  "id": "admin/inzerenti-vap/doklady",
+  "app": "admin",
+  "title": "Doklady",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/doklady",
+  "text": "- Text popisuje „seznam dokladů s číslem, datem, částkou a stavem“ v okně dokladů, ale screenshot Obr. 1 ukazuje modal akcí k jednomu dokladu (Zobrazit/PDF/ISDOC); seznam dokladů je v detailu objednávky (jen čísla a odkazy). Text je mírně nepřesný / zjednodušený.\n- V hledání je vstup „PF70301202351“, ale výsledky jsou dvě objednávky bez zobrazené částky (jen čísla dokladů a stav) – text říká „Výsledek: nalezené doklady s částkami a stavem“; na screenshotu částky vidět nejsou (jen stav).\n- Stránkování 1/3 je pod modálem, neuvnitř (mockup).\n- Chybí popis „detailu dokladu“ jako samostatné obrazovky (modal jen nabízí akce)."
+ },
+ {
+  "id": "admin/inzerenti-vap/prevystaveni-a-dobropis",
+  "app": "admin",
+  "title": "Převystavení a dobropis",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/prevystaveni-a-dobropis",
+  "text": "- **Obr. 8 vs text:** text popisuje „vybraný účet, banka a e-mail“, screenshot ukazuje prázdný účet a e-mail s hláškou o smazaném účtu.\n- **Tlačítka dobropisu:** v kroku 1–2 dobropisového formuláře je tlačítko pojmenované „Převystavit fakturu“ (zřejmě copy chyba ze šablony převystavení), v potvrzení je „Vystavit dobropis“.\n- **Potvrzení dobropisu (Obr. 9)** ukazuje „Platební brána“, i když formulář měl aktivní „Číslo účtu“ – mockup nekonzistence.\n- **Částky:** K vrácení 49 608,79 Kč (Obr. 10–12) vs K úhradě −21 778,79 Kč (Obr. 9) vs souhrn objednávky 9 678,79 Kč – mockupová data.\n- Text zmiňuje vrubopis jen v Možnostech, chybí jeho obrazovka.\n- Překlep v podtitulu „vyrovnat se tak z odběratelem“ (správně s odběratelem)."
+ },
+ {
+  "id": "admin/inzerenti-vap/vyber-existujiciho-uctu",
+  "app": "admin",
+  "title": "Výběr existujícího účtu",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/vyber-existujiciho-uctu",
+  "text": "- **Popisky vs obsah screenshotů:** text oddíl „Seznam účtů“ popisuje „číslo účtu, označení (FIO) a název banky u každého účtu“ – to odpovídá Obr. 3 (modal Výběr účtu), ale Obr. 1 je prázdný formulář. Oddíl „Vybraný účet“ popisuje „číslo účtu, FIO a číslo/Kód banky (Komerční banka)“ – opět jde o řádky v modalu Obr. 3. Obr. 2 je „Vyplněný účet“ (vložený do formuláře).\n- V Obr. 2 není vidět pole Kód banky (oproti Obr. 1), pravděpodobně se po vložení existujícího účtu skryje nebo je nahrazeno křížkem.\n- Text zmiňuje „Vybrat z existujících účtů“ jako odkaz ve formuláři – potvrzeno na Obr. 1 a 2."
+ },
+ {
+  "id": "admin/inzerenti-vap/vypis-uctu-transakce",
+  "app": "admin",
+  "title": "Výpis účtu – Transakce",
+  "book": "Inzerenti",
+  "url": "https://bookstack.vpn.actijobs.com/books/inzerenti-vap/page/vypis-uctu-transakce",
+  "text": "- Číselné údaje v přepínači Příchozí/Odchozí jsou nekonzistentní mezi screenshoty (počty 4 552 365 / 695 vs částky 57 899 Kč / 695 Kč) – jde o mockup.\n- Všechny karty jsou v mockupu identické (Dobra firma, stejné datum, účet, VS, částka).\n- Text zmiňuje „filtr“ (`Záložky Příchozí, Odchozí a Ignorované, filtr a seznam transakcí`), na screenshotech je vidět jen lupa (hledání) a přepínač směru, nikoli samostatné tlačítko filtru.\n- Chybí popis akcí nad transakcí (párování s objednávkou, označení jako ignorované) – na screenshotech nejsou vidět žádná akční tlačítka na kartě; pravděpodobně v modalu „Okna transakcí“ (odkaz na stránku Výpis účtu – Okna transakcí).\n- Levá navigace na screenshotu neobsahuje „Inflera“/breadcrumb na Obr. 2–4 (jsou oříznuté) – drobnost."
  },
  {
   "id": "admin/inzerenti-vap/vypis-uctu-okna-transakci",
@@ -326,6 +462,454 @@ window.PROTOTYPE_CONTRADICTIONS = [
   "book": "Účetnictví",
   "url": "https://bookstack.vpn.actijobs.com/books/ucetnictvi/page/vyber-existujiciho-uctu",
   "text": "- Text nadpisu **„Seznam účtů“** u obr. 1 popisuje „co je vidět: číslo účtu, označení (FIO) a název banky u každého účtu“ – to je ale na obr. 3 (modal), obr. 1 je formulář s odkazem.\n- Text **„Vybraný účet: Co je vidět: číslo účtu, FIO a číslo/Kód banky (Komerční banka)“** míří zřejmě na řádky v modalu (dva účty, FIO a Komerční banka), ne na „vybraný účet“ v podobě formuláře (obr. 2).\n- Primární tlačítko formuláře je zde **„Pokračovat“**, na stránce Převystavení a dobropis (stejný formulář) **„Převystavit fakturu“** – nekonzistentní label mezi iterationmi.\n- Po výběru účtu z modalu se skrývá pole „Kód banky“ a checkbox „Uložit tento účet“ (na obr. 2 nejsou) – není dokumentováno, zda je to pravidlo.\n- Není popsáno, kde se existující účty spravují (odkud se plní seznam) ani zda jsou vázané na firmu/odběratele.\n- Chybí chování při prázdném seznamu účtů a validace vstupu."
+ },
+ {
+  "id": "admin/ucetnictvi/vypis-uctu-transakce",
+  "app": "admin",
+  "title": "Výpis účtu – Transakce",
+  "book": "Účetnictví",
+  "url": "https://bookstack.vpn.actijobs.com/books/ucetnictvi/page/vypis-uctu-transakce",
+  "text": "- Text: „Záložky Příchozí, Odchozí a Ignorované, filtr a seznam transakcí.“ – ve skutečnosti jsou jen dvě hlavní záložky (Příchozí, Odchozí), Ignorované je podzáložka Příchozích a místo filtru je ikona **lupy** (hledání). Filtr není na screenshotu vidět.\n- Všechny čtyři screenshoty mají **shodná mock data** (Dobra firma, 9 999 Kč, 4 karty) bez ohledu na režim; nelze z nich poznat skutečné vizuální rozdíly mezi nespárovanou/spárovanou/ignorovanou kartou (např. jestli je u spárovaných zobrazena objednávka – detail je až na stránce Okna transakcí).\n- Text u Odchozích říká „vratky, dobropisy“ – screenshot ukazuje stejné karty jako příchozí (jen bez názvu účtu). Typ pohybu v detailu je mock „Okamžitá příchozí platba“.\n- Nahoře je přepínač státu Slovensko, ale sidebar obsahuje jen „Uživatelé“ (starší/kompaktnější verze menu než u objednávek).\n- Není popsáno chování tlačítka lupy (rozbalení pole? filtr?)."
+ },
+ {
+  "id": "admin/ucetnictvi/vypis-uctu-okna-transakci",
+  "app": "admin",
+  "title": "Výpis účtu – Okna transakcí",
+  "book": "Účetnictví",
+  "url": "https://bookstack.vpn.actijobs.com/books/ucetnictvi/page/vypis-uctu-okna-transakci",
+  "text": "- Text u detailu uvádí méně polí, než je na screenshotu (chybí ID operace, ID pokynu, Reference plátce, Upřesnění, Zpráva pro příjem).\n- Text: „Přiřazení platby … potvrzení a tlačítka Zpět a Přiřadit“ – checkbox s nevratností je na screenshotu nezaškrtnutý, ale tlačítko Přiřadit je vizuálně aktivní; není jasné, zda je checkbox opravdu blokující validace.\n- Text: „Výsledek: … a informace, že objednávka byla označena jako zaplacena a služby spuštěny“ – odpovídá.\n- Všech 13 screenshotů používá stejná mock data (55 695 Kč, CZ2030120234897, Dobra firma, Creditas) bez ohledu na režim; u odchozí transakce je „Typ pohybu“ stále „Okamžitá příchozí platba“ – zjevně mock.\n- Text „Ignorování transakce … upozorněním, že ignorovat lze jen transakce vrácené nebo nesedící na převod“ – screenshot říká „které vracíte nebo se jedná o převod prostředků ActiUnit“ (jiná formulace).\n- Některé screenshoty jsou z 2026-11 a ignorované z 2026-12 (v2) – drobná změna designu (tlačítko Obnovit).\n- Chybí informace o tom, zda lze spárování zrušit, a co se stane s objednávkou po obnovení transakce."
+ },
+ {
+  "id": "admin/promokody/promokody-vypis",
+  "app": "admin",
+  "title": "Promokódy – Výpis",
+  "book": "Promokódy",
+  "url": "https://bookstack.vpn.actijobs.com/books/promokody/page/promokody-vypis",
+  "text": "- **Počty vs. karty:** záložky „Aktivní (4)“ a „Ukončené (4)“, ale zobrazeno je 6 karet; na obou screenshotech stejné.\n- **Typová nekonzistence:** karta `SKPROMO3000` 20 % „Jakýkoliv nákup“ má štítek **ActiBony** (karta 1), zatímco stejná karta č. 4 má štítek **Sleva**. Karta 5 `CZROBEX4000` 20 % má štítek Sleva. Pravděpodobně mock chyba.\n- Text: „Typ — štítek Sleva nebo ActiBony; u specifických firem označení firmy, u vlastních kódů Na míru s cenou (např. PREMIUM 500 000 AB / 350 000 Kč).“ – screenshot karty Na míru má hodnoty „PREMIUM, 500 000 AB“ a „350 000 Kč“ (čárka místo lomítka) + štítek Robex s.r.o + Na míru.\n- Starší design (2026-11, rok 2018 v datech, sidebar bez Tikety/Účetnictví/Nastavení, „Promo kody“ bez diakritiky) vs. novější stránky Tvorba/Detail (2026-11 také, ale s jiným formulářem).\n- Není popsáno, co dělá select země (jaké možnosti), ani zda existuje stránkování (na screenshotu není).\n- Klikatelnost karty není na screenshotu vizuálně zvýrazněná (text říká „Otevírá se kliknutím na kód ve výpisu“)."
+ },
+ {
+  "id": "admin/promokody/promokody-detail-kodu",
+  "app": "admin",
+  "title": "Promokódy – Detail kódu",
+  "book": "Promokódy",
+  "url": "https://bookstack.vpn.actijobs.com/books/promokody/page/promokody-detail-kodu",
+  "text": "- Text uvádí typy promokódu „(Sleva %, ActiBony, Na míru)“ – screenshot detailu ukazuje jen variantu Sleva %; detaily pro ActiBony a Na míru nejsou na této stránce vyfocené (částečně je ukazují Potvrzovací okna).\n- Text u Možností u aktivního kódu: „Ukončit promokód“, screenshot potvrzuje.\n- V textu je slepenec „ZadáníPromokódy jsou immutable…“ – jde jen o chybu formátování, pravidlo je jasné.\n- Není popsán výsledek akce „Kopírovat promokód“ (toast?) ani přesný obsah seznamu „Využití promokódu“ (je na stránce Přidání firmy).\n- Není popsáno, zda ukončení kódu ovlivní již přidělené firmy nebo probíhající nákupy."
+ },
+ {
+  "id": "admin/promokody/promokody-tvorba-kodu",
+  "app": "admin",
+  "title": "Promokódy – Tvorba kódu",
+  "book": "Promokódy",
+  "url": "https://bookstack.vpn.actijobs.com/books/promokody/page/promokody-tvorba-kodu",
+  "text": "- Text zmiňuje varianty ActiBony podmíněné nákupem a balíčkem AB a „Vybraná firma“ – na stránce nejsou screenshoty (details na Potvrzovacích oknech částečně ukazují podmínky).\n- Není popsáno, co se stane při odškrtnutí „Automaticky generovat název kodu“ (ruční název) – screenshoty mají vždy zaškrtnuto.\n- Není popsána validace vstupů (rozsahy %, počet dní, cena, datum > dnes, minimální/maximální hodnoty).\n- UI používá „kodu“ bez diakritiky v „Automaticky generovat název kodu“ / „Tvorba promo kodu“, ale jinde „kód“ – kosmetika.\n- Chybí výchozí hodnoty pro „Typ“ a „Země“ – z obrazovek nelze jednoznačně určit default."
+ },
+ {
+  "id": "admin/promokody/promokody-rady-kodu",
+  "app": "admin",
+  "title": "Promokódy – Řady kódů",
+  "book": "Promokódy",
+  "url": "https://bookstack.vpn.actijobs.com/books/promokody/page/promokody-rady-kodu",
+  "text": "- **Rozpor se screenshoty potvrzovacích oken** (stránka Promokódy – Potvrzovací okna): screenshoty ukazují kódy `912-09-24-PS-AB-30000`, `912-09-24-PS-20%` a `912-09-24-PS-NM-Googleczechrepublik` – tedy před `AB`/`NM` je navíc `-PS-`. To neodpovídá formátu bez `PS` pro AB/NM (`...-AB-30000`, `...-NM-Google`). Možná je `PS` ve skutečnosti pole „promo sleva/slevový“ řady nebo jde o nekonzistenci mock dat.\n- **Rozpor s výpisem** (Promokódy – Výpis): karty ukazují kódy `SKPROMO3000`, `CZROBEX4000`, `SKPROMO5000` – zcela mimo dokumentovaný formát (pravděpodobně starší demo data).\n- Pojem „iso státu — číselné označení země (např. 912)“ je nejasný: 912 není ISO ani standardní numerický kód ČR/SK; není vysvětleno, odkud se číslo bere.\n- Chybí ošetření diakritiky/mezer v názvu firmy (screenshot `Googleczechrepublik` bez mezer a s malými písmeny vs. příklad `Google`).\n- Není popsáno, co se stane při kolizi kódu (stejný stát/měsíc/rok/typ/hodnota) a zda je řada unikátní."
+ },
+ {
+  "id": "admin/promokody/promokody-potvrzovaci-okna",
+  "app": "admin",
+  "title": "Promokódy – Potvrzovací okna",
+  "book": "Promokódy",
+  "url": "https://bookstack.vpn.actijobs.com/books/promokody/page/promokody-potvrzovaci-okna",
+  "text": "- **Titulek modalu je „Detail kódu“** i pro potvrzení vytvoření a výsledek – mate s detailem existujícího kódu (stránka Promokódy – Detail kódu má stejný titulek).\n- **Kódy vs. Řady kódů:** screenshoty mají `912-09-24-PS-AB-30000` a `912-09-24-PS-NM-...` (s `-PS-`), dokumentovaný formát je `...-AB-30000` a `...-NM-Google` bez `PS`; u Slevy `912-09-24-PS-20%` sedí.\n- **Stejný kód pro různé podmínky:** všechny tři ActiBony varianty mají identický kód `912-09-24-PS-AB-30000` a obě slevové varianty `912-09-24-PS-20%` – mock nerespektuje podmínku v kódu.\n- Text u Nabídky na míru: „firma (Google Czech Republic)“ a „cena bez DPH 350 000 Kč“; screenshot: „Google Czech Republic a.s.“, IČO 569852143, název kódu `Googleczechrepublik` (bez mezer).\n- Text: „ActiBony nepodmíněně: podmínka Ne a červená poznámka…“ – screenshot poznámku zobrazuje spíš magenta/růžově; popis podmínky „Ne“ vs. formulář „Nepodmíněně“ vs. výpis „Nepodmíněný“ – tři různé labely téhož.\n- Chybí potvrzení pro kombinaci Nabídka na míru s Typem zaměstnavatele Vybraná firma? (zde je Firma vyplněná automaticky u Na míru) a pro ruční název kódu."
+ },
+ {
+  "id": "admin/promokody/promokody-pridani-firmy",
+  "app": "admin",
+  "title": "Promokódy – Přidání firmy",
+  "book": "Promokódy",
+  "url": "https://bookstack.vpn.actijobs.com/books/promokody/page/promokody-pridani-firmy",
+  "text": "- **IČO firmy Amora**: v seznamu i v Nastavení `45273634`, v potvrzovacím modalu `27604977` (mock nekonzistence; v seznamu mají všechny firmy stejné IČO/DIČ).\n- **Tlačítko Pokračovat**: text tvrdí „Stav: IČO je vyplněné a tlačítko Pokračovat je aktivní“ (pro obr. 2), ale na obr. 1 je Pokračovat vykreslené stejně teal jako na obr. 2 – nelze vizuálně ověřit disabled stav.\n- **Hledání**: label je „Firma podle IČO“, ale obr. 3 ukazuje hledání podle začátku názvu („A“). Není popsán průběh po stisku Pokračovat s vyplněným IČO (zda rovnou najde firmu nebo přejde na seznam).\n- **Odkud se modal otevírá**: text to neříká přímo, jen „Přidání konkrétní firmy k promokódu… (v tvorbě kódu volba Vybraná firma)“; obr. 5 ukazuje kartu Nastavení.\n- Chybí popis validace neplatného/neexistujícího IČO a chování při více výsledcích.\n- Na obr. 5 je pole „Platnost do *“ zešedlé, ačkoli je povinné – nejasné, zda se aktivuje až po jiné volbě."
+ },
+ {
+  "id": "admin/zpravy/zpravy-k-odeslani",
+  "app": "admin",
+  "title": "Zprávy k odeslání",
+  "book": "Zprávy",
+  "url": "https://bookstack.vpn.actijobs.com/books/zpravy/page/zpravy-k-odeslani",
+  "text": "- Text: „tlačítko Odeslat je neaktivní“ (nezaškrtnuté potvrzení) vs. screenshot #4: Odeslat je teal stejně jako v #5 (disabled stav není vizuálně odlišený).\n- Počty: záložka „K odeslání (4)“, nad seznamem „125 698 zpráv“, na stránce 3 řádky, stránkování 1/3 – mock nekonzistence.\n- Potvrzení zobrazuje jen stát „Česká Republika“ a počty pro firmy/uchazeče; text neříká, jak se chovají další státy ani co znamená 10 235 / 63 254 vs. 125 698.\n- Text výslovně uvádí otevřený bod: **mazání/odvolání zprávy k odeslání před odesláním není dořešeno**; ve výpisu/ detailu není žádné tlačítko Smazat.\n- Ikona kopírování v hlavičce detailu není v textu vysvětlená (pravděpodobně kopie zprávy).\n- Není popsáno, zda výběr příjemců „Firma“/„Uchazeč“ ovlivní počty v potvrzení (screenshot potvrzuje oba najednou)."
+ },
+ {
+  "id": "admin/zpravy/odeslane-zpravy",
+  "app": "admin",
+  "title": "Odeslané zprávy",
+  "book": "Zprávy",
+  "url": "https://bookstack.vpn.actijobs.com/books/zpravy/page/odeslane-zpravy",
+  "text": "- **Počty**: záložka „Odeslané (4)“, „125 698 zpráv“, 6 řádků, stránkování 1/3 – mock nekonzistence.\n- **Ikony @ a ✉ v detailu**: nejsou v textu vysvětlené (pravděpodobně počet oslovených účtů vs. odeslaných e-mailů; hodnoty 300 / 1000 jsou shodné pro Firmy i Uchazeče).\n- **Datum v seznamu odeslaných** je bez popisku, kdežto u K odeslání je „Poslední úprava“ – drobný rozdíl.\n- **Filtr**: checkboxy jsou „Firmám“/„Uchazečům“, ale štítky v seznamu jsou „Uchazečům“/„Firmám“; není popsáno chování při zadání jen jednoho data nebo neplatného rozmezí.\n- Není popsáno, zda detail odeslané zprávy umožňuje něco dalšího (kopírovat, přeposlat) – na screenshotu jen ikona kopírování v hlavičce."
+ },
+ {
+  "id": "admin/zpravy/nova-zprava",
+  "app": "admin",
+  "title": "Nová zpráva",
+  "book": "Zprávy",
+  "url": "https://bookstack.vpn.actijobs.com/books/zpravy/page/nova-zprava",
+  "text": "- **Blok „Kód“ vs. „Promo kód“**: tato stránka (text i screenshoty #5/#6) uvádí blok **Kód**; stránka Editor zpráv uvádí a zobrazuje **Promo kód**. Pravděpodobně starší/novější verze editoru.\n- **Tlačítko Uložit vs. Hotovo**: zde „Uložit“, na stránce Editor zpráv „Hotovo“.\n- **Proměnné**: tato stránka je nezmiňuje; Editor zpráv ukazuje vkládání proměnných `@DatumOd`, `@DatumDo`.\n- Není popsána validace prázdného názvu při kliku na Vytvořit, chování × (neuložené změny) ani maximální počet bloků.\n- Screenshot #7 „Náhled“ má stále dole tlačítko „Uložit“ (ne Hotovo)."
+ },
+ {
+  "id": "admin/zpravy/editor-zprav",
+  "app": "admin",
+  "title": "Editor zpráv",
+  "book": "Zprávy",
+  "url": "https://bookstack.vpn.actijobs.com/books/zpravy/page/editor-zprav",
+  "text": "- **Lišta přidání bloku vs. existující bloky**: dole je tlačítko **Kód**, ale blok v editoru se jmenuje **Promo kód**; text stránky uvádí bloky „Text, Rich text, Seznam, Promo kód a Tlačítko“. Není vysvětleno, co blok Promo kód dělá (jaké pole obsahuje – na screenshotu prázdný).\n- **Hotovo vs. Uložit**: zde Hotovo, na stránce Nová zpráva Uložit.\n- **Kód vs. Promo kód**: Nová zpráva má blok Kód, Editor zpráv Promo kód.\n- Screenshot #1 má URL řádek? Ne (jen vzhled editoru); v sekci Smluvní dokumenty je vidět, že editor běží na `http://www.actijobs.cz`.\n- Text nepopisuje validace (povinný předmět, prázdné bloky) ani co se stane s neuloženými změnami při kliku ×."
+ },
+ {
+  "id": "admin/nastaveni-O0t/smluvni-dokumenty-vypis-a-detail",
+  "app": "admin",
+  "title": "Smluvní dokumenty – Výpis a detail",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/smluvni-dokumenty-vypis-a-detail",
+  "text": "- **#15 výsledek**: „Česká Republika NL-BE“ – kód země neodpovídá zemi (mock chyba).\n- **Checkbox „Zobrazit dokument i v odpovědi uchazeče“**: je jen v prázdném formuláři #13, chybí ve vyplněném #14, přesto ho text zmiňuje právě u vyplněného; výchozí stav Typ klienta je v #13 (Firmy off, Uchazeči on) vs. #14 (Firmy on, Uchazeči off).\n- **#8 text**: „Tato země bylo úspěšně přidána“ (screenshot) vs. „Tato země byla úspěšně přidána“ (text).\n- **Detail neaktivní**: text „dokument má jen země, bez dalších překladů a verzí“ vs. screenshot se sekcemi Další překlady a Verze dokumentu (prázdné s ＋).\n- **Dva identické neaktivní dokumenty** „Obchodní podmínky pro zaměstnavatele / Švýcarsko“ v #1 (jeden bez chipů, druhý s DE-CH, FR-CH).\n- **Tykání vs. vykání** v modalech („smažeš“, „Potvrzuji“ vs. „přejete“).\n- Chybí popis, co přesně dělá „Aktivní/Neaktivní“ přechod (jak se dokument stane aktivním), a co dělá tlačítko „…“ u verze (viz stránka Verze).\n- Ikona diamantu u CS-CZ/DE-CH v chipu země není v tomto textu vysvětlená (vysvětluje ji Nápověda na stránce Verze: originální jazyková verze)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/smluvni-dokumenty-verze",
+  "app": "admin",
+  "title": "Smluvní dokumenty – Verze",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/smluvni-dokumenty-verze",
+  "text": "- **#6 titulek „Smazat verzi“** u výsledku vystavení („Tato verze byla úspěšně vystavena“) – zjevně starý modal.\n- **„Navyplněný jazyk“** v textu („stav překladu po doplnění“) je nejasný pojem; screenshot #23 „Překlad – navyplněný“ ukazuje prázdný náhled s „＋ Vytvořit dokument“. Pravděpodobně překlep (možná „nevyplněný“ / „napůl vyplněný“).\n- **Terminologie překladů**: text „Navázaný jazyk“, Nápověda „Provázaný jazyk z jiné země“, editor „automaticky převzatá z jazykové verze“.\n- **Tykání v modalech** („Opravdu si přejěš…“, „Vystavit můžeš…“, „Ukládáš úpravy…“) – na screenshotu je u „přejěš“ vidět překlep („přejěš“ místo „přeješ“).\n- **Tlačítko „…“ vs. lupa** v seznamu verzí: starší varianta má u řádku jen Vystavena lupu, novější „…“.\n- Text „Verze čekající na platnost: Výsledek: Tato verze byla úspěšně smazána…“ je v sylabu vět uvozen matoucně (výsledek je před popsáním oken).\n- Chybí popis, kdo a jak zakládá novou verzi (zda ＋ ihned vytvoří Verze N+1), a jak se počítá datum „od–do“ (validita verze)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/typy-dokumentu",
+  "app": "admin",
+  "title": "Typy dokumentu",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/typy-dokumentu",
+  "text": "- **Kód jazyka**: formulář používá label **CZ-CS**, výpis i ostatní stránky **CS-CZ** (pravděpodobně překlep v UI).\n- **Jazyky**: výpis má chipy CS-CZ, SK-SK, DE-DE, NL-BE, FR-BE, DE-BE, DE-AT, ale formulář edituje jen CZ-CS, SK-SK, EN-GB, DE-DE (EN-GB v chipové liště není, NL-BE/FR-BE/DE-AT ve formuláři nejsou) – vysvětleno jen částečně helperem o navázaných lokalizacích (DE-BE, DE-CH).\n- **Popis prázdného stavu v textu** omylem opakuje text přehledu místo „žádný typ dokumentu“.\n- **#15 gramatika**: „Toto typ dokumentu byl úspěšně smazán“.\n- **#10 „Opravdu si přejěš…“** (tykání, překlep).\n- Text u úpravy typu nepopisuje, co přesně znamená „…“ menu (na screenshotech Možnosti Editovat/Smazat) a zda lze měnit i přiřazení k dokumentům."
+ },
+ {
+  "id": "admin/nastaveni-O0t/lokalizace",
+  "app": "admin",
+  "title": "Lokalizace",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/lokalizace",
+  "text": "- **Label tlačítka přidání**: na výpisu „＋ Přidat jazyk“ (#1), v prázdném stavu „＋ Přidat lokalizaci“ (#2).\n- **Tlačítko „Vystavit“ v kroku Výběr typu** (#21, #23, #26) místo očekávaného „Pokračovat“ / „Přidat“ – pravděpodobně copy-paste chyba z verzí; v #22 (Originál) je správně „Pokračovat“.\n- **Text výsledku přidání**: #25 „Tento jazyk byl úspěšně přidán“ vs. #28 „Tato lokalizace byla úspěšně přidána“ (dva různé běhy / starší screenshot).\n- **Kód jazyka FR**: v #1 „FR - FR“ s mezerami, jinde „CS-CZ“/“DE-DE“ bez mezer; v kroku přidání jsou kódy také s mezerami („CS - CZ“, „DE - AT“).\n- **Počet kroků**: text popisuje průběh „výběr jazyka, navázání na originál a potvrzení vytvoření lokalizace“; screenshoty ukazují 9 očíslovaných kroků (dva různé průběhy – Originál a Navázaná přes různé validace).\n- **Důvod blokace odpublikování**: screenshot uvádí stát „Švýcarsko“, ale lokalizace je Deutsch DE-DE – může jít o mock data; není vysvětleno, jak se lokalizace přiřazuje ke státům (stránka Smluvní dokumenty – detail, sekce Země).\n- Text „Navyplněný“ se této stránky netýká; terminologie „Navázaná“ vs. „Provázaný jazyk“ na stránce Verze.\n- Chybí popis vyhledávání v seznamu lokalizací a co přesně znamená „Převést na originál“ pro existující originály (kolik originálů může být)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/staty-vypis",
+  "app": "admin",
+  "title": "Státy – Výpis",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/staty-vypis",
+  "text": "- Na stránce chybí contact sheet; k dispozici je jen 1 screenshot, který je plně čitelný.\n- Není vyfocené, co se stane po kliknutí na **„＋ Přidat stát“** (dialog/pole) – ani text to nepopisuje.\n- Text ukazuje na stránky Státy – Bankovní údaje a Fakturační údaje, ale ne na samostatnou stránku „Státy – Formáty faktur / Sazby DPH / Platební metody / Měna“ (ty existují v knize Nastavení).\n- Chybí informace o pořadí/řazení států, počtu a tom, zda lze stát smazat (na výpisu žádná akce není)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/staty-detail-statu",
+  "app": "admin",
+  "title": "Státy – Detail státu",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/staty-detail-statu",
+  "text": "- **Výchozí jazyk pro ČR = Deutsch DE - CHF** ve screenshotu (mock hodnota; nesedí k České Republice).\n- Text v seznamu sekcí uvádí u Fakturačních údajů „přepínač Fakturace v režimu OSS (Slovenská DPH)“ – na screenshotu je u ČR zapnutý, na stránce Fakturační údaje je v jedné variantě vypnutý.\n- Text nepopisuje, zda sekce „API služby“ obsahuje i tlačítko tužky (na screenshotu není vidět) a jak se ukládají toggly (ihned vs. tlačítko Uložit – na screenshotu žádné Uložit není).\n- Chybí popis, co dělá ikona × u platebních metod (okamžité odebrání bez potvrzení?) a jak se metody přidávají (viz stránka Státy – Platební metody).\n- V mocku je u „Fakturační údaje ActiUnit“ tlačítko tužka i přes toggle OSS zvlášť."
+ },
+ {
+  "id": "admin/nastaveni-O0t/staty-bankovni-udaje",
+  "app": "admin",
+  "title": "Státy – Bankovní údaje",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/staty-bankovni-udaje",
+  "text": "- **#11 porovnání účtů**: původní i nový účet mají shodné hodnoty (FIO, Jobs.cz, 2900480379/2010, stejný IBAN/SWIFT) – mock; není vidět, jak vypadá skutečně odlišný nový účet.\n- **#14 výsledek**: po aktualizaci tokenu se zobrazí „Bankovní účet byl změněn“ (ne „Token byl aktualizován“) – text to zmiňuje („stejné potvrzení po aktualizaci tokenu“).\n- **#4 ikona**: u chyby „účet je již používán“ je růžový kruh s ✓ (podobně jako u chyb), ne ✗ jako u neplatného tokenu.\n- Není popsáno, jaké banky lze v selectu Banka vybrat (na screenshotu jen FIO) ani jak se token získává.\n- Není popsáno, jak se z tokenu pozná název účtu / IBAN / SWIFT (mock hodnoty).\n- Není popsáno, zda lze bankovní údaje odebrat nebo změnit banku na jinou."
+ },
+ {
+  "id": "admin/nastaveni-O0t/staty-fakturacni-udaje",
+  "app": "admin",
+  "title": "Státy – Fakturační údaje",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/staty-fakturacni-udaje",
+  "text": "- **#9 vs. #7/#8**: v potvrzení je město `Praha 6 - Dejvice` a DIČ `CZ27604797`, ale formulář ukazuje `Praha 5 - Smíchov` / `Praha 5 - Radlice` a DIČ `CZ Neuvedeno` / `CZ 27604745` – screenshoty jsou z různých běhů/mock dat.\n- **#2 bez tlačítek**: modal „Přidat fakturační údaje“ nemá viditelné potvrzovací tlačítko (na rozdíl od jiných modalů); není jasné, zda akci spouští jen ikona obnovení.\n- **#7/#8 popis „Přepínač Fakturace v režimu OSS (Slovenská DPH) je vypnutý/zapnutý“** sedí; na stránce Státy – Detail státu je ale OSS u ČR zobrazené jako zapnuté.\n- Text: „s volbami Ponechat a Vypnout“ sedí; u OSS vypnutí není vysvětleno, co se stane s existujícími více DIČ/městy.\n- Text u úpravy neříká, jak se přidává další DIČ/město (na screenshotu jen × pro odebrání).\n- Nadpisy „Stát“ jsou ve formuláři dva (select nahoře + readonly pole dole) – není vysvětlen rozdíl."
+ },
+ {
+  "id": "admin/nastaveni-O0t/staty-formaty-faktur",
+  "app": "admin",
+  "title": "Státy – Formáty faktur",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/staty-formaty-faktur",
+  "text": "- Text: „zaškrtávací pole PDF a ISDOC“ vs. screenshot: **„.PDF“** (s tečkou) a **„ISDOC“**.\n- Chybí screenshot detailu státu se štítky a informace, zda musí být vybrán alespoň jeden formát, jaké jsou výchozí hodnoty a zda změna vyžaduje potvrzení.\n- Není popsáno, zda klik na ✕ ukládá, nebo ruší změny.\n- Není uvedeno, kdo přesně může dialog otevřít (jaká admin role)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/staty-mena",
+  "app": "admin",
+  "title": "Státy – Měna",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/staty-mena",
+  "text": "- Text nadpis „Výběr měny“ vs. titulek modalu na screenshotu **„Měny“**.\n- Není popsáno, co se stane po kliknutí na jiný řádek (zda se dialog rovnou zavře, nebo jen přesune fajfka) ani zda existuje potvrzení.\n- Chybí screenshot detailu státu s vybranou měnou a stav bez zvolené měny.\n- Text neuvádí, zda lze měnu vybrat i pro stát, který nemá žádnou lokalizaci apod."
+ },
+ {
+  "id": "admin/nastaveni-O0t/staty-sazby-dph",
+  "app": "admin",
+  "title": "Státy – Sazby DPH",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/staty-sazby-dph",
+  "text": "- Chybí vyplněný stav, uložený výsledek, validace a chybové hlášky.\n- Není popsáno, co je „Digitální produkt“ věcně (jaká služba) a zda se sazba používá i jinde.\n- Není uvedeno, z koho detailu státu se dialog otevírá (jaké tlačítko/odkaz) a zda se hodnota zobrazuje v detailu státu.\n- Není jasné, kdo smí sazbu měnit (role admina)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/staty-platebni-metody",
+  "app": "admin",
+  "title": "Státy – Platební metody",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/staty-platebni-metody",
+  "text": "- Text: „přepínače u jednotlivých metod“ vs. screenshot: **checkboxy s fajfkou** (ne přepínače/toggle).\n- Interpunkce: text „Online bankovní převod – …“ (en dash) vs. screenshot „Online bankovní převod - …“ (hyphen).\n- Chybí stav po uložení, validace (min. 1 metoda), výchozí hodnoty pro nový stát.\n- Není ukázáno, jak se metody zobrazují v detailu státu ani jestli jsou specifické pro stát (název stránky „Státy – Platební metody“ naznačuje vazbu na stát)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/staty-api-sluzby",
+  "app": "admin",
+  "title": "Státy – API služby",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/staty-api-sluzby",
+  "text": "- Text: „s volbami Ponechat a Vypnout“ – screenshot potvrzuje.\n- Chybí screenshot **detailu státu** s přepínači všech 4 služeb (jak jsou uspořádané, jak vypadá zapnutý/vypnutý stav).\n- Zcela chybí průběh **zapnutí** API služby (potvrzení? hláška „Tato API služba byla úspěšně zapnuta“?).\n- Není popsáno, zda je vypnutí okamžité nebo s dopadem na běžící uživatele, ani oprávnění.\n- Otazník s mezerou „tuto službu ?“ je v UI screenshotů konzistentní (stejné i u jiných modals na této knize)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/staty-vychozi-jazyk",
+  "app": "admin",
+  "title": "Státy – Výchozí jazyk",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/staty-vychozi-jazyk",
+  "text": "- Není popsáno, **jak** se v dialogu přepíná mezi globálním seznamem (obr. 1) a seznamem lokalizací pro Švýcarsko (obr. 2) – oba mají titulek „Jazyky“, obr. 1 má „Zpět“, obr. 2 „Zavřít“; chybí vysvětlení (jiný vstup? odkaz? přepínač?).\n- Text u výsledku píše „Výsledek: stejné potvrzení pro English (EN - GB)“ – myšleno výsledkový modál (obr. 6).\n- Text popisuje tlačítka potvrzení jako „Přidat“ i u existující státní lokalizace Deutsch (DE - CHF), což je mírně neintuitivní, ale screenshot to potvrzuje.\n- Dvojitá mezera „ke  státu“ na obr. 3 (drobnost).\n- Chybí chování pro „Zpět“ u globálního seznamu (odkud se tam uživatel dostal) a validace, zda je výchozí jazyk povinný."
+ },
+ {
+  "id": "admin/nastaveni-O0t/banky-vypis",
+  "app": "admin",
+  "title": "Banky – Výpis",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/banky-vypis",
+  "text": "- Text: „menu Možnosti … Otevírá se kliknutím na řádek banky“ – screenshot seznamu má u řádků chevron „>“, samotné menu nad konkrétní bankou není vyfoceno (nelze potvrdit, zda se otevírá klikem kamkoli na řádek).\n- Select státu: nejsou vyfocené ostatní státy ani chování při jejich změně.\n- Otevřený dotaz ze zadání: **databáze bank – možná tahat z nějakého API?** (zdroj číselníku není rozhodnutý).\n- Chybí informace o oprávněních, stránkování, řazení či duplicitách bank.\n- „Logo napis“ je zjevně placeholder v hlavičce."
+ },
+ {
+  "id": "admin/nastaveni-O0t/banky-pridani-banky",
+  "app": "admin",
+  "title": "Banky – Přidání banky",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/banky-pridani-banky",
+  "text": "- Label na obrázcích **„Kod banky“** (bez diakritiky) vs. text **„Kód banky“**.\n- Název banky: formulář **„Air bank“**, potvrzení **„Air Bank“** – text v odstavci říká „Air bank, 3030, AIRACZPP“ a potvrzení „Air Bank / 3030 / AIRACZPP“, takže text obě varianty věrně přebírá; nejde vysvětleno, zda systém mění velikost písmen.\n- Tlačítko výsledku **„Ok“** vs. **„OK“** na jiných stránkách (Výchozí jazyk, API služby, Měny).\n- Chybí validace (prázdná pole, formát kódu/SWIFT, duplicita) a chování tlačítka **Zrušit** / **✕** (zda se rovnou zavře).\n- Není vyfocený návrat do seznamu bank s novou bankou."
+ },
+ {
+  "id": "admin/nastaveni-O0t/banky-uprava-banky",
+  "app": "admin",
+  "title": "Banky – Úprava banky",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/banky-uprava-banky",
+  "text": "- Název banky: formulář **„Nova Bank“** vs. potvrzení **„Nova bank“**; text v odstavci „Nova Bank“ a v potvrzení „Nova bank“ – přebírá obě varianty (mock nekonzistence).\n- Label **„Kod banky“** na screenshotech vs. **„Kód banky“** v textu.\n- V potvrzení má název banky **vínovou/růžovou barvu** (jinde v potvrzení přidání banky je tmavý) – není vysvětleno, zda jde o zvýraznění změny, nebo mock chybu.\n- Formulace „Opravdu si přejete **přidat úpravu** údajů banky ?“ je gramaticky zvláštní (šablona po přidání).\n- Tlačítko **„Ok“** vs. „OK“ jinde.\n- Chybí validace, chybové stavy a screenshot návratu do seznamu po uložení.\n- V seznamu souvisejících odkazů je dvakrát „Banky – Výpis“ (duplicita v původní stránce)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/banky-smazani-banky",
+  "app": "admin",
+  "title": "Banky – Smazání banky",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/banky-smazani-banky",
+  "text": "- Výsledkový modál má titulek **„Úprava banky“**, přestože jde o smazání (pravděpodobně zkopírovaná šablona z úpravy banky).\n- Hláška **„Úprava údajů banky byla smazána“** je textově nekonzistentní (správně „Banka byla smazána“); text stránky ji ale cituje stejně.\n- Název banky je v potvrzení i výsledku **„Air bank“** (malé b), zatímco v seznamu bank je **„Air Bank“**.\n- Tlačítko **„Ok“** vs. „OK“ jinde.\n- Chybí chování při **Zpět**, chybové stavy (vazby banky) a screenshot seznamu po smazání.\n- Text: „Výsledek: potvrzení smazání s hláškou…“ – nejde o potvrzení, ale o výsledkový modál (terminologie)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/meny-vypis",
+  "app": "admin",
+  "title": "Měny – Výpis",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/meny-vypis",
+  "text": "- Screenshoty výpisu měn **nezachycují select státu**, i když text říká „číselník měn pro daný stát“ (na rozdíl od Bank – Výpis, kde select státu je). Není jasné, zda výpis měn je per stát, nebo globální.\n- V rozcestníku má položka **Měny** popis **„Název, Kód, SWIFT“** – měny SWIFT nemají; pravděpodobně zkopírováno z Bank.\n- Otevřený dotaz ze zadání: **databáze měn – možná tahat z API?**\n- Chybí oprávnění, řazení, duplicity, chování při pokusu přidat již existující měnu.\n- Screenshoty jsou oříznuté (bez top baru/sidebaru) – nelze ověřit, zda je sidebar stejný jako u Bank."
+ },
+ {
+  "id": "admin/nastaveni-O0t/meny-pridani-meny",
+  "app": "admin",
+  "title": "Měny – Přidání měny",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/meny-pridani-meny",
+  "text": "- Text nadpis „Výběr měny“ vs. titulek modalu **„Měny“**.\n- Text tvrdí „potvrzení se nezobrazuje“ a „výběrem řádku se měna přidá ihned“ – screenshot zachycuje jen otevřený seznam, samotný klik a výsledek nejsou vyfocené.\n- Není vysvětleno, jak se modál chová u již přidané měny (skrytá/disabled/duplicita).\n- Není uvedeno, zda je přidání měny vázané na zvolený stát (na modalu není select státu)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/meny-smazani-meny",
+  "app": "admin",
+  "title": "Měny – Smazání měny",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/meny-smazani-meny",
+  "text": "- Není vysvětleno, **kdy** se zobrazí chybový modál místo potvrzovacího – na prvních dvou screenshotech je stejná měna (Česká koruna CZK) jednou ne-smazatelná (obr. 1) a podruhé v potvrzovacím dialogu (obr. 2). Jde o dva různé scénáře (státy ji používají / nepoužívají), ale není řečeno, zda se využití kontroluje před potvrzením, nebo až po něm.\n- Tlačítka potvrzení jsou **Zrušit / Smazat** (měny) vs. **Zpět / Smazat** (banky) – nejednotné pojmenování.\n- Chybí chování po **OK** u chyby (jen zavření) a screenshot výpisu po smazání.\n- Není popsáno, zda blokaci smazání způsobují jen státy (v textu ano), nebo i měnové kurzy."
+ },
+ {
+  "id": "admin/nastaveni-O0t/menove-kurzy-vypis",
+  "app": "admin",
+  "title": "Měnové kurzy – Výpis",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/menove-kurzy-vypis",
+  "text": "- Screenshot neobsahuje levé menu ani topbar, nelze z něj potvrdit aktivní položku menu ani admin shell (na rozdíl od jiných admin stránek).\n- Není vyobrazeno, jak se otevírá úprava kurzu (klik na řádek vs. tlačítko tužka) – text jen odkazuje na stránku „Měnové kurzy – Úprava kurzu“.\n- Není popsáno, jak funguje přepínač měny v hlavičce (dropdown seznam měn) – je vidět jen chevron.\n- Text uvádí zdroj „uměle dopočítané“, screenshot „Uměle dopočítáno“; jde jen o jiný tvar slova.\n- Není vysvětleno, proč má HUF 0,065 (jiné měřítko) a jak se počítá „uměle dopočítaný“ kurz."
+ },
+ {
+  "id": "admin/nastaveni-O0t/menove-kurzy-uprava-kurzu",
+  "app": "admin",
+  "title": "Měnové kurzy – Úprava kurzu",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/menove-kurzy-uprava-kurzu",
+  "text": "- Text varování: „ručně upravený kurz bude při nejbližší aktualizaci přepsán přes API“ vs. screenshot: „Pokud editujete kurz bude při nejbližším updatu přepsán přes API“ (jiná formulace, navíc gramatická chyba „Pokud editujete“).\n- Chybí screenshot vstupní editace kurzu před potvrzením (odkud se dialog otevírá – z výpisu klikem na řádek? tlačítkem?).\n- Není popsána validace vstupní hodnoty ani chování při nečíselném zadání.\n- Není jasné, zda pole `24,50` v potvrzovacím dialogu je editable (vypadá jako input), nebo jen read-only zobrazení hodnoty.\n- Není vysvětleno, co přesně znamená „Zpět“ ve výsledkovém okně (na screenshotu výsledek `OK` nemá Zpět)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/profese",
+  "app": "admin",
+  "title": "Profese",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/profese",
+  "text": "- Žádné screenshoty – veškeré vizuální detaily modulu je nutné číst z navazujících stránek.\n- Text zmiňuje „kartu Profese“ na rozcestníku Datové zdroje, ale vzhled karty ani rozcestníku zde není doložen.\n- Všeobecné poznámky o překlepech (`třetí úroveń`, `Uprava názvu`) a skrytých textech ukazují, že mockupy nejsou finální; je potřeba je brát jako zdroj stavu, nikoli arbitrární design.\n- Odkaz `Nastavení – Datové zdroje` je v seznamu Související uveden dvakrát (duplicita)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/profese-vypis-a-hierarchie",
+  "app": "admin",
+  "title": "Profese – Výpis a hierarchie",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/profese-vypis-a-hierarchie",
+  "text": "- **Copy-paste chyby v datech mockupu (obr. 2):** popisky příkladů u podkategorií `Ekonomicko-administrativní práce` (Osobní bankéř…), `Management v administrativě` (Řidič autobusu…) a `Organizačně-administrativní práce` (Hutník, Kovář…) jsou zřejmě převzaté z jiných kategorií 1. úrovně; text to nezmiňuje.\n- Text zmiňuje název mockupu „Výpis - třetí úroveń“ s překlepem, na screenshotu ale žádný takový nadpis není (jen breadcrumb `Profese`).\n- Text uvádí, že prázdný stav používá tykání `Přidej`, jinde je `Přidat` – na screenshotu potvrzeno (`Přidej…` vs `+ Přidat položku`).\n- Není vysvětlena funkce ikony lupy u každého řádku (otevře detail? filtruje? hledá?).\n- Není vyobrazeno UI pro `Řazení` (drag&drop, modal, režim?) ani pro přepínač země (seznam zemí).\n- Není vyobrazen průběh vyhledávání (co se stane při nenalazení) ani chování `Skrýt nepublikované` na datech (všechny viditelné položky vypadají publikovaně).\n- V mockupu je vybrána země `Slovensko`, ale všechny názvy jsou česky – datová nekonzistence mockupu.\n- Odlišné zobrazení ikon: kategorie mají teal outline složku, profese tmavou outline osobu."
+ },
+ {
+  "id": "admin/nastaveni-O0t/profese-uprava-nazvu",
+  "app": "admin",
+  "title": "Profese – Úprava názvu",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/profese-uprava-nazvu",
+  "text": "- Není jasné, zda je EN povinné: prázdné pole je růžově zvýrazněné jako povinné, ale v dialogu není žádná vysvětlující hláška ani chybový stav při pokusu o uložení.\n- Chybí screenshot výsledku uložení (success modal / návrat do detailu) a chování při nevalidním vstupu.\n- Dialog nemá samostatný nadpis s názvem upravované entity (jen typ: profese/kategorie) – není vidět, které profesi/kategorii přesně měním (uživatel to pozná jen podle předvyplněných hodnot).\n- Název mockupu „Okno - Uprava názvu“ bez diakritiky (vada mockupu, ne produktu).\n- Není popsáno omezení délky ani znakové sady polí."
+ },
+ {
+  "id": "admin/nastaveni-O0t/profese-detail-profese-a-aliasy",
+  "app": "admin",
+  "title": "Profese – Detail profese a aliasy",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/profese-detail-profese-a-aliasy",
+  "text": "- **Rozpor názvu:** hlavička detailu a první dvě obrazovky aliasů používají `Dělník ve výrobě`, formulář/souhrn/potvrzení používají `Dělník`.\n- **Překlep v potvrzení:** `Tyto aliasy by k profesi \"Dělník\" úspěšně uloženy` (chybí „ly“ ve slově „byly“).\n- Text zmiňuje skryté texty „Přehled uživatelů a jejich práv“ a „Každý uživatel je zároveň kontaktní osoba…“ v podkladech – na žádném obrázku nejsou; v exportu se nezobrazují.\n- Není zdokumentováno, jak přesně se dialog aliasů otevírá (tlačítko `+` v sekci Aliasy na screenshotu vyplněného detailu není vidět – je vidět jen u prázdného stavu; u vyplněného jsou tam čipy, takže `+` pravděpodobně mizí nebo je jinde).\n- Není vysvětlen rozdíl mezi `Specifické vazby` a `Skryté vazby` (business význam, kde se skryté vazby používají).\n- Není vyobrazen dialog pro přidání vazeb (rodič/potomek) ani důsledek odebrání `×` (okamžité vs. s potvrzením).\n- Není popsáno, zda lze aliasy zadat i pro SK (v ukázce chybí) a jak se řeší duplicity.\n- Chybí chování při neuložení / chybové hlášky."
+ },
+ {
+  "id": "admin/nastaveni-O0t/profese-detail-kategorie",
+  "app": "admin",
+  "title": "Profese – Detail kategorie",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/profese-detail-kategorie",
+  "text": "- Dialog má název v jednotném čísle `Výběr popisku kategorie`, sekce detailu `Popisek kategorie` (text to sám uvádí jako poznámku).\n- V dialogu se míchají kategorie (složka) a profese (osoba) – text potvrzuje, účel mixu není vysvětlen (pravděpodobně výběr „popisků“ = reprezentativních položek kategorie).\n- Dialog je otevřený pro kategorii `Doprava`, ale detail na screenshotu je `Bankovnictví` – mock data nesouvisí.\n- Není vysvětleno, co dělá toggle `Hlavní kategorie` (zda odznačení z kategorie udělá podkategorii, nebo jen příznak) a zda řádek `Hlavní kategorie` je vždy přítomný.\n- Text říká, že kategorie se přidávají jako hlavní kategorie, ale karta `Potomci` má tlačítko `+` se složkou (přidání podkategorie) – není popsán postup, jak se podkategorie vytvoří/zařadí.\n- Není vyobrazen výsledek po `Hotovo` v dialogu popisků (jak vypadá naplněná sekce – odpovídá stavu A).\n- Chybí validace (max počet popisků, povinnost) a chování při odznačení/odebrání."
+ },
+ {
+  "id": "admin/nastaveni-O0t/profese-pridani-profese-nebo-kategorie",
+  "app": "admin",
+  "title": "Profese – Přidání profese nebo kategorie",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/profese-pridani-profese-nebo-kategorie",
+  "text": "- Názvy dialogů: tlačítko `Přidat položku` (jednotné číslo), dialog `Přidat položky` (množné), formuláře `Přidat profesi`/`Přidat kategorii`. Text na tuto nekonzistenci sám upozorňuje.\n- V potvrzení je mezera před otazníkem (`... ?`), stejně jako v potvrzení výsledku.\n- Výsledek u profese používá singulár `Tato profese byla úspěšně přidána…` i když lze přidat více profesí najednou – jak text vypadá pro více položek, není jasné (u kategorií je plurál `Tyto kategorie byly…`).\n- Není vyobrazen validační stav prázdného pole ani duplicit; není jasné, zda prázdná odrážka na konci je jen vizuální chování textarea a při uložení se ignoruje (v ukázce zůstává).\n- Není popsáno, jak se zadává název v jiných jazycích při vytvoření (pravděpodobně jen CS, ostatní `Nevyplněno` v detailu).\n- Skryté texty „Přehled uživatelů a jejich práv“ a „Každý uživatel je zároveň kontaktní osoba…“ v podkladech, v exportu nejsou."
+ },
+ {
+  "id": "admin/nastaveni-O0t/profese-publikace-odpublikace-a-zamek",
+  "app": "admin",
+  "title": "Profese – Publikace, odpublikace a zámek",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/profese-publikace-odpublikace-a-zamek",
+  "text": "- **Překlepy potvrzené screenshoty:** `Zároven byly zahrnuty všichni potomci` (má být „Zároveň“); u odpublikace je tlačítko `Publikovat` místo `Odpublikovat`; výsledek odemknutí profese má titulek `Zamknout profese`; výsledek odemknutí kategorie má titulek `Odemknout profese` (místo kategorie).\n- Text popisuje varování/akci `Odpublikovat` v potvrzení, ale screenshot má `Publikovat` – text sám překlep přiznává v Poznámkách.\n- Chybí chování při odškrtnutí checkboxu `Zahrnout v této operaci všechny potomky` – výsledkový text `Zároven byly zahrnuty všichni potomci` je zobrazen jen se zaškrtnutým polem; text říká, že se vždy zobrazí informace o zahrnutí potomků. Není vyobrazen výsledek bez potomků.\n- Počet potomků `(176)` je ve všech mock uplech stejný bez ohledu na entitu (Dělník vs Bankovnictví) – mock data.\n- `Defaultní stav`: v obr. 17 je oko šedé a zámek šedý odemčený; není popsáno, zda je default stav vždy „Nepublikováno – Odemčeno“ s disabled akcemi, nebo samostatný pátý stav (legenda ho uvádí jako samostatný řádek).\n- V zamčeném stavu zůstává tužka (úprava) aktivní teal – není jasné, zda zámek blokuje jen publikaci, nebo má blokovat i editaci.\n- Není vysvětleno, kdo/co zámek chrání (jiný admin? API? import?).\n- Není popsáno, zda publikace vyžaduje vyplněné všechny povinné překlady (default stav to naznačuje, ale pravidlo není explicitní)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/profese-vybery-kategorii-a-profesi",
+  "app": "admin",
+  "title": "Profese – Výběry kategorií a profesí",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/profese-vybery-kategorii-a-profesi",
+  "text": "- Text používá názvy `Výběr kategorie` / `Výběr profese`, ale titulky dialogů na screenshotech jsou jen `Kategorie` a `Profese`.\n- Počet vybraných položek: text říká „Počet vybraných kategorií se zobrazuje v odznaku u názvu dialogu“. U vybrané kategorie je odznak `1`; u vybrané profese (obr. 7) žádný odznak není – buď se odznak týká jen kategorií (jak text říká), nebo jde o nekonzistenci.\n- Význam počtů v závorkách: text říká „počet položek v dané kategorii“, ale všechny kategorie i mezilehlé profese mají `(75)` a až nejnižší profese mají `(7)/(0)/(9)` – může jít o počet inzerátů/zařazení, není vysvětleno.\n- Placeholder `Např. Řidič, Programátor, Hutnictví ...` je v dialogu `Kategorie` (kategorie podle něj vypadají jako profese) – text to sám vytýká.\n- V dialogu Kategorie chybí na 1. úrovni `Zpět`, na 2. úrovni je – text přiznává jako nekonzistenci.\n- Text `Znalost cizých jazyků` (překlep) je v podkladech, v exportu dialogu se nezobrazuje.\n- Není vyobrazeno, zda `Hotovo` v dialogu Kategorie ukládá rovnou do detailu (pravděpodobně) a zda více vybraných kategorií najednou (odznak >1) je možné.\n- Růžový podtitulek `Depař` u `Dozorčí přepravy/depa` není vysvětlen (možná štítek/upozornění).\n- Není popsáno, co lze vybrat v dialogu Profese na 1. úrovni (jen vnoření, nebo i checkbox u něčeho)."
+ },
+ {
+  "id": "admin/nastaveni-O0t/seznamy",
+  "app": "admin",
+  "title": "Seznamy",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/seznamy",
+  "text": "- Zcela chybí zadání: nevíme, jaké seznamy, jaké obrazovky, žádná pravidla ani vazby.\n- Není jasné, zda jde o skutečnou produktovou stránku, nebo jen pomocný rozcestník v dokumentaci.\n- Chybí obrázek – nelze nic vizuálního modelovat."
+ },
+ {
+  "id": "admin/nastaveni-O0t/firmy",
+  "app": "admin",
+  "title": "Firmy",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/firmy",
+  "text": "- Žádný screenshot – vzhled rozcestníku Firmy není zdokumentován.\n- Chybí stránka `Obory činností` v tomto batchi (odkaz existuje, obsah neznámý).\n- Sekce `Typy zaměstnavatele` je neúplná (čeká na zadání).\n- Není jasné, zda je `Firmy` skutečná obrazovka v aplikaci, nebo jen kapitola/rozcestník v dokumentaci."
+ },
+ {
+  "id": "admin/nastaveni-O0t/pravni-formy",
+  "app": "admin",
+  "title": "Právní formy",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/pravni-formy",
+  "text": "- **Překlepy v potvrzeních:** `prání formu` místo `právní formu` (přidání, úprava, smazání); u úpravy a smazání navíc mezera před `?`; text je sám zmiňuje.\n- **Název mockupu:** `Okna - Úpráva právní formy` (správně Úprava) – vada mockupu.\n- **Tlačítko `Smazat` je aktivní i bez zaškrtnutí pole** – text to uvádí jako poznámku; zda je akce reálně povolená/blokovaná, není na screenshotu vidět (tlačítko je červené v obou stavech).\n- **Patička výsledků:** po úspěšném přidání, úpravě i smazání je v patce `Zpět` a `Uložit` místo `Ok`/`Zavřít` – text to uvádí jako vadu. Není jasné, co `Zpět` ve výsledku dělá (vrací na formulář s daty?).\n- V podkladech je `zároveń` místo `zároveň` (v exportu se nezobrazuje).\n- Breadcrumb používá singular `Právní forma`, nadpis stránky/knihy `Právní formy`, tlačítko `+ Přidat položku` (obecné, ne `+ Přidat právní formu`).\n- Není vyobrazena validace povinných polí (hvězdičky) ani chybové hlášky; nejsou zobrazeny jiné země než `Česká Republika`.\n- Není vysvětleno, zda je číslo právní formy unikátní klíč a zda ho lze při úpravě měnit (v ukázce beze změny).\n- Není popsán formát zkratek (`s.r.o; s r o` – středník, mezery; po úpravě `s.r.o.`).\n- Vizuální rozdíl proti modulu Profese: tlačítko `+ Přidat položku` je pod kartou (zde), v Profesích uvnitř karty; potvrzovací dialogy nemají checkbox potomků.\n- Text zmiňuje „V levém menu je Učetnictví bez diakritiky a Promo kódy“ – na screenshotu potvrzeno `Učetnictví`."
+ },
+ {
+  "id": "admin/nastaveni-O0t/obory-cinnosti",
+  "app": "admin",
+  "title": "Obory činností",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/obory-cinnosti",
+  "text": "- **Nejasný význam dialogu `Kategorie`:** text ho popisuje jako „Výběr kategorie“ otevíraný (pravděpodobně) z `+ Přidat položku`, ale obsahuje profese v placeholderu (`Řidič, Programátor, Hutnictví`) a seznam připomíná kategorie/profese, ne obory činností. Jak přesně výběr kategorie vytvoří nový obor činnosti (a co se stane po `Hotovo`) není na screenshotu doloženo – chybí výsledkový stav přidání.\n- **Terminologie:** prázdný stav říká `kategorie firem`, jinde `obor činnosti`/`kategorie`; titulek výsledku úpravy `Uprava názvu profilu` (bez diakritiky, „profilu“).\n- **Překlepy v UI:** `tutento`, `zaroveń`, chybějící čárka za „kategorii“, mezera před `?` (`…činnosti ?`), `Učetnictví` v levém menu.\n- **Aktivní tlačítko `Smazat` bez zaškrtnutí:** dokumentace tvrdí, že tlačítko je aktivní i bez zaškrtnutí; screenshoty ukazují stejnou růžovou barvu v obou stavech, ale není doloženo, zda klik skutečně smaže, nebo jen zobrazí chybu.\n- **Chybí:** chybový stav validace prázdného `Nový název`, ošetření duplicitního názvu, výsledek přidání položky, vyhledávání výsledky v dialogu Kategorie, stránkování dlouhého seznamu (jen scroll).\n- **Menší rozpor v obsahu menu:** starší screenshoty jiných admin stránek neuvádějí `Zprávy`/`Služby`; zde (a v `Levé menu – finální podoba`) menu obsahuje Dashboard, Tikety, Inzerenti, Uchazeči, Inzerce, Učetnictví, Promo kódy, Zprávy, Služby, Nastavení."
+ },
+ {
+  "id": "admin/nastaveni-O0t/nabidky",
+  "app": "admin",
+  "title": "Nabídky",
+  "book": "Nastavení",
+  "url": "https://bookstack.vpn.actijobs.com/books/nastaveni-O0t/page/nabidky",
+  "text": "- Zcela chybí zadání, obrazovky, pravidla, vazby na konkrétní pole nabídky v Business/Admin.\n- Text je zplácaný bez mezer (`benefity.Stav: čeká na zadání.Souvisí: …`) – jen důkaz raného placeholderu.\n- Není jasné, zda jde o jeden číselník „Nabídky“, nebo o sadu číselníků pro vlastnosti nabídek (podobně jako Profese/Seznamy)."
+ },
+ {
+  "id": "admin/sluzby/clenstvi",
+  "app": "admin",
+  "title": "Členství",
+  "book": "Služby",
+  "url": "https://bookstack.vpn.actijobs.com/books/sluzby/page/clenstvi",
+  "text": "- Chybí veškeré obrazovky, pole, pravidla i vztah k ActiBonům a Ceníkům.\n- Nejasné, zda „Členství – chybí podklad 02. - Detail - Členství“ v otevřených bodech patří k tomuto modulu Služby, nebo k detailu inzerenta."
+ },
+ {
+  "id": "admin/sluzby/actibony",
+  "app": "admin",
+  "title": "ActiBony",
+  "book": "Služby",
+  "url": "https://bookstack.vpn.actijobs.com/books/sluzby/page/actibony",
+  "text": "- Zcela chybí UI, formuláře, pravidla výpočtu a vztah k peněženkám/inzerentům.\n- V dokumentaci je zmínka, že `Peněženka` byla přejmenována na `ActiBony` (viz otevřené body – zastaralé zadání 6.3), ale tato stránka to nerozvádí."
+ },
+ {
+  "id": "admin/sluzby/typy-inzerci",
+  "app": "admin",
+  "title": "Typy inzercí",
+  "book": "Služby",
+  "url": "https://bookstack.vpn.actijobs.com/books/sluzby/page/typy-inzerci",
+  "text": "- Zcela chybí UI, výčet typů, jejich vlastnosti, validace, vazby na ceníky a inzerci.\n- Není jasný rozdíl mezi stránkou `Typy inzercí` a `Inzerce` („Inzerce – nastavení inzerce – pravidla, druhy a parametry inzerce“)."
+ },
+ {
+  "id": "admin/sluzby/ceniky",
+  "app": "admin",
+  "title": "Ceníky",
+  "book": "Služby",
+  "url": "https://bookstack.vpn.actijobs.com/books/sluzby/page/ceniky",
+  "text": "- Zcela chybí UI, struktura ceníků, měny, DPH, platnost, vazby na typy inzercí/členství.\n- Není jasné, zda jde o jeden globální ceník, nebo ceníky podle zemí/typů."
+ },
+ {
+  "id": "admin/sluzby/inzerce",
+  "app": "admin",
+  "title": "Inzerce",
+  "book": "Služby",
+  "url": "https://bookstack.vpn.actijobs.com/books/sluzby/page/inzerce",
+  "text": "- Zcela chybí UI, výčet parametrů, pravidel a druhů.\n- Možný překryv s `Typy inzercí` a s kapitolou `Nastavení – Datové zdroje → Nabídky` (vlastnosti nabídek); vztah není vysvětlen.\n- Záměna názvu `Inzerce` (Služby vs kniha Inzerce v adminu)."
+ },
+ {
+  "id": "admin/navigace-adminu/leve-menu-finalni-podoba",
+  "app": "admin",
+  "title": "Levé menu – finální podoba",
+  "book": "Navigace adminu",
+  "url": "https://bookstack.vpn.actijobs.com/books/navigace-adminu/page/leve-menu-finalni-podoba",
+  "text": "- V levém menu je `Učetnictví` bez diakritiky (správně „Účetnictví“).\n- Položka je `Promo kódy`, modul se jinde jmenuje `Promokódy` – sjednotit.\n- Názvy v rozcestnících vs kapitolách knihy Nastavení: `Kurzy` vs `Měnové kurzy`, `Smluvní dokumenty` vs `Dokumenty`, `Profese a kategorie` vs `Profese`, chybějící kapitola pro `Hostované služby (CRON)`.\n- Chybí dle dokumentace: hover stav, klávesová navigace, responzivita, viditelnost podle rolí, ikony/badge (nejsou v podkladech).\n- V některých starších screenech (např. admin/inzerce) menu obsahovalo jen 8 položek + `Uživatelé` dole; tato finální verze má 10 položek včetně `Zprávy` a `Služby` a bez `Uživatelé`."
+ },
+ {
+  "id": "admin/navigace-adminu/rozcestnik-nastaveni",
+  "app": "admin",
+  "title": "Rozcestník Nastavení",
+  "book": "Navigace adminu",
+  "url": "https://bookstack.vpn.actijobs.com/books/navigace-adminu/page/rozcestnik-nastaveni",
+  "text": "- **Banky a Měny mají stejný popis `Název, Kód, SWIFT`** – SWIFT patří bankám, ne měnám (text to označuje za chybu).\n- **Hostované služby (CRON)** mají v popisu placeholder `Něco, Něco atp.` a v knize Nastavení pro ně zatím není kapitola (viz Otevřené body).\n- **Kurzy vs Měnové kurzy** – sjednotit název s kapitolou v knize Nastavení.\n- **Smluvní dokumenty** – karta odpovídá kapitole `Dokumenty` (obsahuje stránky Smluvní dokumenty, Smluvní dokumenty – Verze, Typy dokumentu); zvážit sjednocení názvu.\n- Chybí prázdný nebo chybový stav rozcestníku; v podkladech je jen plný seznam.\n- Chybí hover stav karet a responzivní chování."
+ },
+ {
+  "id": "admin/navigace-adminu/rozcestnik-datove-zdroje",
+  "app": "admin",
+  "title": "Rozcestník Datové zdroje",
+  "book": "Navigace adminu",
+  "url": "https://bookstack.vpn.actijobs.com/books/navigace-adminu/page/rozcestnik-datove-zdroje",
+  "text": "- V popisu karty je `Nazev` bez diakritiky (správně `Název`) – potvrzeno screenshotem.\n- Karta `Profese a kategorie` odpovídá kapitole `Profese` v knize Nastavení; sjednotit název.\n- Skupina `Firmy` je v rozcestníku jen vizuální oddělovač, v knize Nastavení jde o stránku `Firmy` v kapitole Datové zdroje – nejednotné.\n- Není doložen prázdný/chybový stav ani hover stav karet.\n- Text kapitoly `Datové zdroje` v otevřených bodech zmiňuje stránky Profese, Seznamy, Firmy a Nabídky, zatímco rozcestník ukazuje jen Profese a kategorie / Firmy (Právní formy, Obory činností) – mapa stránek knihy vs karet rozcestníku si plně neodpovídá."
  },
  {
   "id": "business/registrace/registrace",
@@ -861,7 +1445,7 @@ window.PROTOTYPE_CONTRADICTIONS = [
   "title": "Správa zasílaných e-mailů",
   "book": "Můj účet",
   "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/sprava-zasilanych-e-mailu",
-  "text": "- Název: stránka i nadpis tvrdí „Správa zasílaných e-mailů“, screenshot breadcrumb i veřejný nadpis mají „zasíláných emailů“ (krátké í) – sjednotit.\n- Skupinový přepínač u „Informační emaily“ je na obou screenshotMch vizuálně vypnutý (bílý obrys), ale podpoložky jsou zapnuté (teal). Není vysvětleno chování master toggle (tri-state? nezávislý? jen dekorativní?).\n- Text říká, že veřejná varianta je pro „uživatele, který není přihlášen nebo je přihlášen jako jiný uživatel“ – není popsáno, jak se pozná/ověří vlastník odkazu (token v URL?) a zda lze nastavení měnit bez přihlášení.\n- Chybí popis ukládání (auto-save po přepnutí? žádné tlačítko Uložit na screenshotu) a chybových stavů.\n- V obrázku 1 je „Copyright © 2015 ActiUnit s.r.o.“, v obrázku 2 „©2023 ActiJobs.com“ – různé patičky (starší vs. novější screenshot)."
+  "text": "- Název: stránka i nadpis tvrdí „Správa zasílaných e-mailů“, screenshot breadcrumb i veřejný nadpis mají „zasíláných emailů“ (krátké í) – sjednotit.\n- Skupinový přepínač u „Informační emaily“ je na obou screenech vizuálně vypnutý (bílý obrys), ale podpoložky jsou zapnuté (teal). Není vysvětleno chování master toggle (tri-state? nezávislý? jen dekorativní?).\n- Text říká, že veřejná varianta je pro „uživatele, který není přihlášen nebo je přihlášen jako jiný uživatel“ – není popsáno, jak se pozná/ověří vlastník odkazu (token v URL?) a zda lze nastavení měnit bez přihlášení.\n- Chybí popis ukládání (auto-save po přepnutí? žádné tlačítko Uložit na screenshotu) a chybových stavů.\n- V obrázku 1 je „Copyright © 2015 ActiUnit s.r.o.“, v obrázku 2 „©2023 ActiJobs.com“ – různé patičky (starší vs. novější screenshot)."
  },
  {
   "id": "business/muj-ucet-sUe/sprava-zarizeni",
@@ -878,6 +1462,78 @@ window.PROTOTYPE_CONTRADICTIONS = [
   "book": "Můj účet",
   "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/zruseni-uctu",
   "text": "- „Stav: čeká na podklad“ – celá stránka je jen slovní koncept; chybí obrazovky, kroky několikařázového potvrzení, texty hlášek i tlačítek.\n- Není dopsáno, co se stane po uplynutí 30 dnů.\n- Není popsáno, co se během uspání stane s daty účtu (zda jsou viditelná pro uchazeče, zda inzeráty zmizí).\n- Není popsáno oprávnění: kdo smí účet zrušit (admin vs. každý uživatel vs. podúčet).\n- Text „na venek“ je překlep (správně „navenek“)."
+ },
+ {
+  "id": "business/muj-ucet-sUe/vypis-2Ca",
+  "app": "business",
+  "title": "Výpis",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/vypis-2Ca",
+  "text": "- Text říká „Schvalování probíhá ve **všech** dnech“, screenshoty (056, detail 065/067/069, modal 059/061) ukazují „ve **všední** dny“ – věcný rozpor (víkendy ano/ne).\n- Obrázek 2: karta „Burger King“ má v pruhu „Název \"Starbucks\" nebyl schválen“ a karta „????“ má „Profil nebyl schválen“ – mock data jsou záměrně promíchaná (název v pruhu neodpovídá názvu karty), je potřeba brát jako ilustraci stavů, ne dat.\n- Text u varianty „Profil nebyl schválen“ říká „důvody jsou uvedeny v pruhu“, ale screenshot ukazuje v pruhu jen obecný text o nemožnosti ověření názvu + kontakty (stejný text jako u „Název … nebyl schválen“).\n- Odkaz „více zde ›“ nemá v dossieru uvedený cíl.\n- Není popsáno, kolik profilů může účet mít (limit) a zda lze profily řadit/stránkovat (při 5 kartách ne).\n- Modal Možnosti na screenshotu je pro neaktivní profil (Aktivovat), chybí screenshot aktivního profilu s „Deaktivovat“ (text to tvrdí)."
+ },
+ {
+  "id": "business/muj-ucet-sUe/pridat-profil",
+  "app": "business",
+  "title": "Přidat profil",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/pridat-profil",
+  "text": "- Doba schválení: stránka i detail (061) říkají max. 48 h, modal na screenshotu 059 říká „maximálně 24h“; text stránky Detail i Stavy a pravidla tvrdí, že 48 h je všude.\n- „ve všední dny“ na screenshotu 059/061 vs. text „ve všech dnech“ (a „ve všechny dny“).\n- Tlačítko „Pokračovat“ je na screenshotu 057 (prázdný formulář) teal – text tvrdí, že je aktivní až po vyplnění povinných údajů; chybí screenshot disabled stavu.\n- Nekonzistentní mock data mezi krokem 2 (058), rekapitulací (059) a detailem (061): odkazy, poznámka, název profilu v Základních údajích, počet zaměstnanců, obory, label Firma vs. Zaměstnavatel.\n- Není popsáno: validace formátu URL u Odkazu k ověření, limity délek, chybové hlášky, chování „+ Přidat další“ (max. počet odkazů, odebírání), co dělá info ikona u Název profilu, co je „Více info“ odkaz.\n- Není popsán proces ověření „Odkazu k ověření“ a „Poznámky k ověření“ (jen že se odesílají ke schválení spolu s profilem).\n- Chybí popis, co se stane při zavření X u potvrzovacího modalu (vrátí se formulář?) a u success modalu."
+ },
+ {
+  "id": "business/muj-ucet-sUe/detail",
+  "app": "business",
+  "title": "Detail",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/detail",
+  "text": "- Doba schvalování: stránka Stavy a pravidla i banner na detailu říkají 48 h, ale modal u zablokovaného loga (stránka Logo – úprava zablokovaného, obr. qUTimage) uvádí 24 h (a potvrzení názvu na Přidat profil též 24 h).\n- Text „ve všech dnech“ vs. screenshoty „ve všední dny“.\n- Breadcrumb u obrázků 12–14 je „… - Inzertní profil“ místo „… - Detail profilu“.\n- Obr. 13: text říká, že u čekajícího nového loga nelze logo změnit ani smazat, ale screenshot zobrazuje ikony tužky a koše; není jasné, zda jsou disabled nebo jen vizuálně přítomné.\n- „Zobrazení loga“: text mluví o „přepínačích“ V detailu inzerenta / V inzerátu / Jako významný zaměstnavatel, ale na screenshotu jde o stavové značky ✓/✗ s info ikonou; není jasné, zda jsou klikací (a kdo je mění), ani co přesně znamenají (otevřená otázka i v textu).\n- Hlavička vs. Základní údaje: v aktivním/neaktivním detailu (062/063) je v hlavičce „KFC“, ale Název profilu „Amrest a.s.“; u neschváleného názvu text tvrdí, že profil používá původní název, ale hlavička ukazuje KFC.\n- Chybí screenshot Úpravy základních údajů u neaktivního profilu (v původní dokumentaci omylem screenshot Možností) – uvádí stránka Stavy a pravidla.\n- Stránka Stavy a pravidla tvrdí, že chybí obrazový podklad pro „Nový název nebyl schválen“, ale tato stránka Detail už obrázek 16 (business-070) obsahuje – open question je zastaralá.\n- Hlášky „po schválení profil“ (bez „u“) a „Možné až po schválení názvu profilu“ (místo „profilu“) – nekonzistence textací.\n- Text stránky Detail nepopisuje interakci s kliknutím na tlačítko Možnosti u neaktivního profilu a u stavů se zablokovaným logem (jen že je dostupné).\n- Otevřené otázky přímo v textu: dopad přepínačů V detailu inzerenta / V inzerátu / Jako významný zaměstnavatel; co se stane s nabídkami a odpověďmi při smazání profilu.\n- Odkazy na stránky, které nejsou v tomto batchi (Nastavení profilu – aktivace/deaktivace/smazání, Název profilu – změna, Firma – změna, Další údaje – úprava) – chování modalů není v dossieru doloženo."
+ },
+ {
+  "id": "business/muj-ucet-sUe/moznosti",
+  "app": "business",
+  "title": "Možnosti",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/moznosti",
+  "text": "- Text hlášky „Možné až po schválení názvu profilu“ je v rozporu s logikou (blokace kvůli schvalování profilu, ne jen názvu) – sama stránka Detail to označuje jako nekonzistenci.\n- Stránka nepopisuje, zda se u zablokovaného loga / čekajícího nového loga / čekajícího nového názvu mění nabídka Možností (detail ukazuje jen běžné a „čeká na schválení profilu“ stavy).\n- Není popsáno, co se stane po kliknutí na disabled položku (žádná akce?) a zda jde o tlačítko nebo jen řádek.\n- Rozcestník „Procesy“ na stránce obsahuje i „Nastavení profilu – aktivace, deaktivace, smazání“ a „Stavy a pravidla (interní)“, které na screenshotu modalu nejsou – jsou to jen odkazy v dokumentaci, ne položky UI."
+ },
+ {
+  "id": "business/muj-ucet-sUe/stavy-a-pravidla",
+  "app": "business",
+  "title": "Stavy a pravidla",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/stavy-a-pravidla",
+  "text": "- **Tabulka vs. Detail u stavu Neaktivní**: tabulka zakazuje Aktivovat, Firma i Název s hláškou „až po schválení profilu“; stránka Detail ale popisuje Neaktivní (již schválený) profil s modalem Nastavení „Aktivovat“ a Možnosti dostupnými. Tabulka tak slučuje „Neaktivní“ s „ještě neschválený/čeká na schválení“, což je v rozporu s rozdělením stavů (Neaktivní × Odeslán ke schválení).\n- **Chybějící řádek** „Nový název nebyl schválen“ v tabulce stavů; navíc otevřená otázka „Chybí obrazový podklad pro stav Nový název nebyl schválen“ je zastaralá – stránka Detail už obsahuje obrázek business-070 (Detail – nový název nebyl schválen).\n- **48 h vs. 24 h**: stránka tvrdí 48 h u profilu, názvu i loga (a „poslední rozhodnutí má být 48 h všude“), ale screenshoty modalů (Logo – úprava zablokovaného qUTimage, Přidat profil 059) ukazují 24 h.\n- **„ve všech dnech“ vs. „ve všední dny“**: stránka tvrdí všechny dny, screenshoty bannerů a modalů ukazují „ve všední dny“.\n- **Chybí obrazový podklad pro Úpravu základních údajů u neaktivního profilu** – potvrzeno, na stránce Detail takový screenshot není.\n- Otevřené otázky vypsané na stránce: chybí validace formuláře Nový profil (chybové hlášky, formát odkazu, limity délek); není vysvětlený dopad checkboxů V detailu inzerenta / V inzerátu / Jako významný zaměstnavatel; není popsaný proces ověření u „Odkazu k ověření“ a „Poznámky k ověření“; mazání profilu nemá popsané potvrzení ani důsledky (co s nabídkami a odpověďmi); není stanoven limit počtu profilů na účet.\n- Pravidlo „e-mail + hláška na portálu“ při blokaci – e-mailová notifikace není na žádném screenshotu doložena.\n- „Změna typu profilu → ukončení inzerovaných nabídek → teprve potom výběr typu“ – není doloženo UI (žádný screenshot).\n- Text „Schválení profilem adminem“ je překlep (správně „profilem“? míněno „adminem“)."
+ },
+ {
+  "id": "business/muj-ucet-sUe/logo-pridani",
+  "app": "business",
+  "title": "Logo – přidání",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/logo-pridani",
+  "text": "- Minimální velikost: modal „Minimální velikost loga 300x300px“ vs. placeholder na detailu „Minimální velikost fotografie 300x300px“ (terminologie).\n- Není popsána chybová hláška/UI při nevalidním souboru (špatný formát, >5 MB, <300×300 px) – jen seznam validací.\n- Není popsáno, co se stane při „Zpět“ z kroku 2 (vrátí se prázdná dropzóna, nebo zůstane náhled?) a při Zrušit po nahrání souboru.\n- Není popsáno, kdo/co rozhoduje o tom, že profil „má zablokované logo“ vs. „bez loga“ – plyne to ze stavu profilu.\n- Vstupní bod textu „Možnosti → Logo → Upravit“ – u profilu bez loga je položka v modalu Logo stále „Upravit“ (ne „Přidat“), mírně neintuitivní."
+ },
+ {
+  "id": "business/muj-ucet-sUe/logo-uprava",
+  "app": "business",
+  "title": "Logo – úprava",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/logo-uprava",
+  "text": "- Otevřená otázka přímo v textu: tlačítko „Zrušit“ (screenshot) vs. „Zpět“ (původní podklady) při vstupu z okna Možnosti – potvrdit.\n- Chybí popis reakce na nevalidní soubor (chybová hláška, zda lze pokračovat se starým logem).\n- Není popsáno, zda „Upravit stávající logo“ jde i u loga, které bylo dříve zablokováno, nebo jen u běžného (u zablokovaného text říká, že volba není dostupná).\n- Není popsáno, co přesně znamená „logo není zablokované“ v kontextu stavu profilu (Aktivní/Neaktivní/čeká na schválení).\n- Stránka neuvádí, zda změna loga u profilu, který logo mění poprvé po schválení, podléhá nějaké kontrole (pravidla na stránce Stavy a pravidla: zpětná kontrola, tiket jen při nápravě po blokaci)."
+ },
+ {
+  "id": "business/muj-ucet-sUe/logo-uprava-zablokovaneho",
+  "app": "business",
+  "title": "Logo – úprava zablokovaného",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/logo-uprava-zablokovaneho",
+  "text": "- **24 h vs. 48 h**: info box na screenshotu i text stránky uvádějí 24 h; stránky Detail / Stavy a pravidla a rozhodnutí říkají 48 h všude – sjednotit UI text.\n- **Hláška „Logo bylo úspěšně uloženo“** u odeslání ke schválení – má být „Logo bylo odesláno ke schválení“ (nekonzistence k rozhodnutí).\n- Stránka Detail (obr. 067) ukazuje banner „Nové logo bylo odesláno ke schválení / … 48h“, zatímco tento proces v souhrnu slibuje 24 h.\n- Chybí popis chybových hlášek při nevalidním souboru.\n- Není popsáno, zda lze zablokované logo smazat (tlačítko Smazat je v modalu Logo přítomné; matice ve Stavy a pravidla u „Logo zablokováno“ povoluje Logo včetně smazání; u „Nové logo čeká na schválení“ je smazání uzamčeno).\n- Není popsáno, co se stane, když uživatel místo nahrání nového loga klikne na Zablokované logo (není akce) nebo na odkaz „Důvody a řešení“ v detailu."
+ },
+ {
+  "id": "business/muj-ucet-sUe/logo-smazani",
+  "app": "business",
+  "title": "Logo – smazání",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/logo-smazani",
+  "text": "- Text popisuje tlačítko Smazat jako „červené“; na screenshotu je spíš světle červené/růžové (podobný odstín jako Neaktivní štítek) – kosmetická neshoda.\n- Není popsáno, zda se při smazání loga zobrazí ještě nějaká následná ztráta (např. v inzerátech) a zda smazání loga ovlivní příznaky „Zobrazení loga“.\n- Není popsán případ, kdy logo nejde smazat (blokace schvalováním) – text pouze odkazuje na Stavy a pravidla; chybí screenshot disabled stavu.\n- Není popsáno, zda smazání podléhá schválení (u běžného loga ne, u zablokovaného dle matice ano je povoleno)."
  },
  {
   "id": "business/muj-ucet-sUe/firma-zmena",
@@ -928,6 +1584,62 @@ window.PROTOTYPE_CONTRADICTIONS = [
   "text": "- Všechny screenshoty mají jako datum „Před 3 hodinami“/stejné číslo `#0000006` a stejná data (mockup) – u detailu událostí chybí pole Datum vyřízení/Vytvořeno, které mají jiné typy událostí (Schválení loga).\n- Stav „Vyřízeno“ je na obrazovkách jen jako druhý štítek vedle Schváleno/Zamítnuto, ale `Události – Výpis` ho uvádí jako samostatný stav – není jasné, zda může být událost jen ve stavu `Vyřízeno` bez Schváleno/Zamítnuto.\n- Kdo a kde akci Schválit/Zamítnout provádí (admin sekce) není na této stránce popsáno.\n- V oznámení se používá odkaz na `Nabídky - Blokované nabídky`, ale v UI knihy Nabídky se kategorie jmenuje `Blokované` / panel blokovaných nabídek – sjednotit název.\n- Text uvádí „záložka/sekce“ v uvozovkách; screenshoty ukazují tlačítko `Blokované nabídky` jen ve stavu smazaná, v zamítnutém stavu je jen textový odkaz."
  },
  {
+  "id": "business/muj-ucet-sUe/udalosti-overeni-identity-firmy",
+  "app": "business",
+  "title": "Události – Ověření identity firmy",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/udalosti-overeni-identity-firmy",
+  "text": "- Text u stavu Schváleno zmiňuje „datum vyřízení a řešitel“ – na screenshotu datum vyřízení chybí (na rozdíl od události Schválení loga, kde je `Vytvořeno`/`Vyřízeno`).\n- Popisek důvodu se v každém stavu jmenuje jinak (`Důvod neověření identity`, `Důvod neschválení identity`, `Důvod automatického neschválení identity`) – sjednotit.\n- U schváleného stavu je zobrazen „Důvod neschválení identity“, i když byla žádost schválena – pravděpodobně jde o původní důvod automatického neúspěchu; nejasné, zda má pole u schváleného stavu být.\n- Chybí popis, co přesně uživatel při registraci vyplňuje a jak „platební metoda“ ověřuje identitu (mimo rozsah stránky).\n- Všechny stavy mají stejné číslo `#0000006` a stejná data (mockup)."
+ },
+ {
+  "id": "business/muj-ucet-sUe/udalosti-prevzeti-jiz-zaregistrovane-firmy",
+  "app": "business",
+  "title": "Události – Převzetí již zaregistrované firmy",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/udalosti-prevzeti-jiz-zaregistrovane-firmy",
+  "text": "- Text uvádí, že detail zobrazuje „datum vyřízení a řešitel“ u Schváleno – screenshot datum vyřízení nemá.\n- Text uvádí „ověření inzerenta“ v seznamu polí – na screenshotu není jako samostatné pole (nejspíš jde o e-mail/telefon).\n- Mockup: firma k převzetí `Google Czech Republic s.r.o.` má stejnou adresu/IČO/DIČ jako Amrest v jiných událostech (Platnéřská 191/6, IČO 27604977) – mockup data.\n- Není popsáno, jaké podmínky vedou ke Schválení vs Zamítnutí převzetí (jen důvod zamítnutí „má ověřenou identitu a majitele“).\n- Chybí vazba na obrazovku registrace, kam se po schválení pokračuje (mimo stránku)."
+ },
+ {
+  "id": "business/muj-ucet-sUe/udalosti-schvaleni-fakturacnich-udaju",
+  "app": "business",
+  "title": "Události – Schválení fakturačních údajů",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/udalosti-schvaleni-fakturacnich-udaju",
+  "text": "- Text zmiňuje tlačítko `Zobrazit fakturační údaje` jen u stavu Schváleno, ale screenshot ho má ve všech třech stavech – sjednotit popis.\n- Rozdíl mezi textem a screenshotem: text „otevře detail“ vs. tlačítko v hlavičce sekce `Upravované údaje`; cílový detail fakturačních údajů není v této stránce specifikován.\n- Text uvádí „původní a nové DIČ“; screenshot ukazuje formát `- DIČ: …` / `+ DIČ: …` bez vysvětlení legendy (lze odvodit mínus=staré, plus=nové).\n- Mockup: všechny stavy mají stejné číslo události `#0000006` a stejná data; chybí pole data vytvoření/vyřízení (na rozdíl od Schválení loga).\n- Není popsáno, které další fakturační údaje (kromě DIČ) lze měnit a zda lze měnit více údajů najednou."
+ },
+ {
+  "id": "business/muj-ucet-sUe/udalosti-schvaleni-loga",
+  "app": "business",
+  "title": "Události – Schválení loga",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/udalosti-schvaleni-loga",
+  "text": "- Mockup: zamítnuté logo je stejné KFC logo jako schválené, přesto je důvodem „erotický symbol“ – jen ukázková data.\n- Ve stavu `Vyřizuje se` je `Vytvořeno` bez času (`01.02.2025`), v ostatních stavech s časem (`01.02.2025 - 11:32`) – sjednotit formát.\n- Badge zvonku v hlavičce se liší mezi screenshoty (24 vs 26) – mockup.\n- Text i screenshot potvrzují „datum vyřízení“ jen po vyřízení; nejasné, zda se datum vyřízení plní automaticky při rozhodnutí.\n- Není popsána validace samotného nahrání loga (formáty, velikost) – patří k procesu nahrání loga."
+ },
+ {
+  "id": "business/muj-ucet-sUe/udalosti-schvaleni-nazvu-inzertniho-profilu",
+  "app": "business",
+  "title": "Události – Schválení názvu inzertního profilu",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/udalosti-schvaleni-nazvu-inzertniho-profilu",
+  "text": "- Popisek sekce odkazů se liší: ve Schváleno je „Odkazy na ověření názvu profilu“, ve Vyřizuje se „Vaše odkazy na ověření názvu profilu“, v Zamítnuto „Odkazy na ověření názvu profilu“ – sjednotit.\n- V zamítnutém stavu je diff otočený (`+ KFC` / `- Kentucky fried chicken`), ve schváleném `- KFC` / `+ Kentucky fried chicken` – odvoditelné jako „aktuální vs. požadovaný“, ale není to nikde popsáno; doporučit vysvětlující legendu.\n- Mockup: oba odkazy mají stejnou hodnotu `www.amrest.cz/KFC` (test „Přidat další“).\n- Chybí datum vytvoření/vyřízení (na rozdíl od Schválení loga) – sjednotit napříč detaily událostí.\n- Není popsána lhůta schvalování (24 h vs 48 h z `Název profilu – změna`)."
+ },
+ {
+  "id": "business/muj-ucet-sUe/udalosti-vypis",
+  "app": "business",
+  "title": "Události – Výpis",
+  "book": "Můj účet",
+  "url": "https://bookstack.vpn.actijobs.com/books/muj-ucet-sUe/page/udalosti-vypis",
+  "text": "- Text uvádí stav `Vyřízeno` jako samostatný stav („událost je uzavřená“), ale na screenshotu je `Vyřízeno` vždy jako druhý štítek vedle `Schváleno`/`Zamítnuto`, nikdy samostatně – není jasné, zda existuje událost jen ve stavu `Vyřízeno`.\n- Relativní čas `Před 3 hodinami` vs. absolutní data `DD.MM.RRRR` – není popsáno pravidlo přepnutí formátu.\n- Není popsán prázdný stav výpisu ani chování při 0 událostech.\n- Není popsáno řazení (odhad: nejnovější první) ani možnost filtrovat podle typu/stavu.\n- Chybí vysvětlení badge `26` u zvonku (počet neupozornění? notifikací?).\n- Mockup: stránkování `1 / 892` je zřejmě převzaté z knihy Nabídky (stejné číslo 892 jako u výpisu nabídek)."
+ },
+ {
+  "id": "business/nabidky-4To/vypis",
+  "app": "business",
+  "title": "Výpis",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/vypis",
+  "text": "- Text: „stránkováním a tlačítkem Načíst další“ vs. screenshoty: stránkování `< 1 / 892 >`, žádné `Načíst další`.\n- Text: karta obsahuje „mzdové rozpětí“, „informaci o publikaci (Hotová nabídka, Vytvořeno, Aktualizováno)“ a „tři tečky pro možnosti“ – na screenshotu nic z toho není: je tam štítek balíčku (PLATINUM/BRONZE/GOLD/SILVER), štítek `do 16.12.2023 (26 dní)` / `16.12.2023` a jen lupa (bez tří teček).\n- Text: „tlačítko Zrušit filtry“ – na screenshotu filtry jen jako štítky s `×`, tlačítko Zrušit filtry není.\n- Text: kategorie Blokované = „seznam nabídek se stavem blokace“ – screenshot blokované ukazuje oranžový panel a běžné aktivní karty bez stavu `Blokovaná`; badge Aktivní je `1569/1` (neznámý význam, pravděpodobně 1 blokovaná navíc).\n- Screenshot Koncepty: hlavička říká „4 nabídky“, ale viditelné jsou 3 karty; záložka říká 19.\n- Text: Koncepty mají „akce“ (množné číslo) – screenshot má jen lupu.\n- Počet „4 nabídky“ na stránce při stránkování 1/892 (892 stran × 4 = 3568, ale součet záložek 1569+569+19=2157) – mockup čísla nesedí.\n- Lokalita „Německo, Belgie, Holansko“ – překlep (Holandsko) v mockupu.\n- Chybí popis, jak přesně se otevírá panel blokovaných nabídek (klik na `1 nabídku`? nebo záložka?) a kde je tlačítko pro přechod na `Blokované` (na screenshotu není 4. záložka, jen oranžový panel).\n- Text řadí „Blokované“ mezi kategorie vedle Aktivní/Neaktivní/Koncepty, ale UI ho řeší oranžovým panelem."
+ },
+ {
   "id": "business/nabidky-4To/nahled-nabidky",
   "app": "business",
   "title": "Náhled nabídky",
@@ -950,6 +1662,86 @@ window.PROTOTYPE_CONTRADICTIONS = [
   "book": "Nabídky",
   "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/filtry-a-hledani",
   "text": "- Label „Inzertní profil“ je oranžový (odlišný od ostatních černých labelů) – význam není vysvětlen (možná zvýraznění/placeholder chyba mockupu).\n- V modálu „Kontaktní osoba“ mají všechny tři osoby e-maily s prefixem „frantisek.“ (mockup data), přestože jména jsou Karel/Adam – pravděpodobně kopírovaný placeholder.\n- Text říká „tlačítko Zobrazit nabídky“, screenshoty mají dynamický počet „Zobrazit 135 nabídek“.\n- Není popsáno, jak se chová filtr „Typ úvazku“ položka „Brigáda“ (oranžová) – zda je to jen vizuální odlišení nebo speciální hodnota.\n- Není jasné, zda hledání „Hledání“ je nad všemi stavy (screenshot obsahuje Aktivní, Neaktivní i Koncept) nebo jen nad aktuální záložkou – screenshot ukazuje mix stavů v jednom výsledku, tedy hledání napříč stav.\n- Chybí popis chování při nula výsledcích hledání a chování po aplikaci filtrů (reset, počet stránek)."
+ },
+ {
+  "id": "business/nabidky-4To/nova-nabidka-stranka",
+  "app": "business",
+  "title": "Nová nabídka – stránka",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/nova-nabidka-stranka",
+  "text": "- Chybí tlačítko „VIP Plus“ na screenshotu celého formuláře (text ho uvádí jako akci); není jasné, zda je samostatné, nebo jen v jiném stavu/úpravě.\n- Odlišné názvy sekcí mezi textem a screenshotem (Vzdělání a praxe vs Vzdělání a praxe uchazeče; Jazyky vs Znalost jazyků; Řidičské oprávnění a vozidlo uchazeče vs Řidičské oprávnění; Mzda a benefity vs Nabízená mzda a benefity).\n- „Nová nabídka – stránka“ popisuje zároveň „úpravu“? Text řeší jen novou nabídku, ale lišta akcí se mění podle stavu (Aktivní → Zvýhodnit, Blokovaná → Odblokovat inzerci) – řešeno na stránce Stavy a pravidla.\n- Na screenshotu je u „Benefity“ zkomolený placeholder („Brainstorm na prezentaci atp.“) – mockup.\n- „V Inzerent a kontakt“ screenshot ukazuje selecty Inzerent/Kontaktní osoba a Způsob kontaktu; stránka „Inzerent a kontakt“ v batchi není, podrobnosti jinde.\n- Chybí popis chování validace přímo v polích (inline chyby) vs jen souhrnný modál povinných položek."
+ },
+ {
+  "id": "business/nabidky-4To/zakladni-udaje",
+  "app": "business",
+  "title": "Základní údaje",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/zakladni-udaje",
+  "text": "- Text v poznámkách zmiňuje překlep v mockupu „Základní útaje“ (v exportu/screenshotu je vidět „Základní údaje“).\n- Text v poznámkách zmiňuje překlep „Dipečer lodní dopravy“ v popisu kategorie (screenshot kategorie Doprava ukazuje drobný popis; na contact sheetu je „Dipečer“ zmíněn jen v poznámkách, obr. 4 popis nečitelný).\n- Poznámka „Skrytý text – v podkladech je Znalost cizých jazyků (cizích), v exportu se nezobrazuje“ – nesouvisí přímo s obrázkem.\n- Tlačítko „Smazat“ v dialogu bez výsledku vs „Přidat jako klíčové slovo“ v Hledání na Public – zadání říká sjednotit (rozpor v UX mezi Business a Public).\n- V obr. 8 se dvakrát opakuje „Specialista doručovacích služeb“ s různými počty (65 / 5) – pravděpodobně mockup duplicita.\n- Není popsáno, co se stane při pokusu přidat 6. profesi (limit 5) – jen počítadlo."
+ },
+ {
+  "id": "business/nabidky-4To/kde-se-prace-vykonava",
+  "app": "business",
+  "title": "Kde se práce vykonává",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/kde-se-prace-vykonava",
+  "text": "- V obr. 11 je text checkboxu s „???“ („zobrazí se pouze město nebo jeho čtvrť) ???“) – nedokončené zadání.\n- V obr. 11 jsou šedé nápovědné řádky (Řidič/Místo častého návratu/Obchodní zástupce…) nejasné – vypadají jako vysvětlivky/placeholder, ne finální volby.\n- V příkladu 1 (obr. 12) je v „Kam bude uchazeč cestovat“ Rakousko, ale ve „Vybrané lokality a okolí“ Česká Republika (text to tak popisuje jako „vybraný stát Rakousko a lokalita Česká Republika“) – může být mockup nekonzistence.\n- Text u „V okolí místa časté docházky“ říká „Volitelně lze skrýt přesnou adresu v inzerátu“; screenshot má checkbox s otazníky a odlišnou formulací než u pravidelného pracoviště („celou adresu“ vs „celou adresu (zobrazí se pouze město nebo jeho čtvrť)“).\n- V obr. 13 jsou u „Vybrané lokality a okolí“ zobrazeny jen Jihomoravský a Zlínský kraj, přestože stát Rakousko je nahoře – Rakousko se v seznamu vybraných lokalit neobjevuje; není jasné, zda stát bez lokalit nestačí.\n- Modul místa práce je „stejný jako na veřejné části“ – na této stránce není popsáno, jak přesně se přebírá."
+ },
+ {
+  "id": "business/nabidky-4To/nastaveni-a-parametry-prace",
+  "app": "business",
+  "title": "Nastavení a parametry práce",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/nastaveni-a-parametry-prace",
+  "text": "- V plném formuláři (stránka Nová nabídka – stránka, screenshot nova-cely-formular.png) je pole nazvané „Směnnost a styl práce“ s placeholderem „Flexibilní pracovní doba, Noční provoz, Možnost napracovat hodiny, Práce o víkendu/svátcích atp.“ a „Práce vhodná i pro“ s placeholderem „Studenti, Důchodci, OZP atp.“ – tedy starší/jiné názvy a popisy než na této stránce („Směnnost a organizace práce“, přesné číselníkové hodnoty). Rozpor mezi mockupy.\n- Sekce „Zajištěné ubytování“ nemá v modálu tlačítko Hotovo (radio výběr), není popsáno, zda se zavírá kliknutím na volbu nebo X.\n- Text „Pravidla“ neříká, zda je pole „Směnnost a organizace práce“ povinné (v screenshotu má hvězdičku *, ale pravidla uvádějí jako povinné jen Pracovní úvazek a Smluvní vztah). Rozpor/nejasnost.\n- „Práce vhodná i pro“ je označeno bez hvězdičky, ale v plném formuláři sekce „Nastavení a parametry práce *“ má hvězdičku celá – není jasné, které podpole je povinné.\n- Validace čísla hodin (rozsah, max) není specifikována."
+ },
+ {
+  "id": "business/nabidky-4To/vzdelani-a-praxe",
+  "app": "business",
+  "title": "Vzdělání a praxe",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/vzdelani-a-praxe",
+  "text": "- Text v nadpisu i popisu používá „Vzdělání a praxe“, screenshot karty má „Vzdělání a praxe uchazeče“ (a plný formulář také). Drobný rozpor v názvu sekce.\n- Modál „Minimální vzdělání“ nemá potvrzovací tlačítko – není přímo ze screenshotu potvrzeno, zda klik na řádek rovnou vybere a zavře, nebo zda je potřeba jiná akce.\n- Není popsáno, zda se výběr vzdělání dá zrušit/vymazat (žádné X v selectu na screenshotu)."
+ },
+ {
+  "id": "business/nabidky-4To/znalost-jazyku",
+  "app": "business",
+  "title": "Znalost jazyků",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/znalost-jazyku",
+  "text": "- Duplicitní úroveň „A2 – Mírně pokročilý“ a „A2 – Začátečník“ – dle poznámky má být jedna A1 (mockup chyba).\n- Popis volby „Jako jeden z možných jazyků“ v modálu končí „???“ (nedokončený text).\n- V obr. 4 je v Požadovaných jazycích Bulharština, v obr. 6 Čeština (mockup nekonzistence); text obou variant zmiňuje.\n- Text pravidla říká „Ke každému jazyku se zadává úroveň (C2 až A2)“, ale rozsah má být C2–A1 (A2 je v mockupu dvakrát).\n- V náhledu (stránka Náhled nabídky) jsou „Jazyky výhodou“ zobrazeny bez úrovně (jen Němčina, Italština), zatímco zde se ke každému jazyku zadává úroveň – není jasné, zda se úroveň u výhod zobrazuje.\n- Modál „Úroveň jazyku“ má tlačítko „Zpět“ místo „Hotovo“ – není popsán návrat/validace.\n- Překlepy v podkladech: „Alespoń“, „cizých“ (mimo screenshoty)."
+ },
+ {
+  "id": "business/nabidky-4To/ridicske-opravneni-a-vozidlo-uchazece",
+  "app": "business",
+  "title": "Řidičské oprávnění a vozidlo uchazeče",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/ridicske-opravneni-a-vozidlo-uchazece",
+  "text": "- Číselník „Řidičské oprávnění“ v modálu míchá skutečné skupiny ŘP (A, B, BE) s druhy vozidel (Osobní auto Střední/Vyšší třída, Pickup, Dodávka, Pickup/Dodávka, Nákladní auto…, Kamion) – pravděpodobně mockup chyba; text to popisuje stejně jako screenshot, takže rozpor není mezi textem a obrázkem, ale v návrhu číselníku.\n- Text možnosti uvádí „A – Motocykly, B – Osobní vozidla, BE – Osobní vozidla + přípojné vozidlo, Osobní auto (Střední třída)…“ stejně jako screenshot (bez interpunkce „A - Motocykly“).\n- V náhledu je štítek „Skupina B / Osobní automobil“, což neodpovídá hodnotám číselníku zde („B - Osobní vozidla“) – mockup.\n- Není popsáno, při které z voleb „Vlastní vozidlo uchazeče“ se pole „Možné druhy vozidla“ přesně zobrazí (screenshot vyplněného příkladu má „Požadujeme“; logicky asi Požadujeme a Může využívat vlastní vozidlo, ne Nepožadujeme).\n- Modál „Vlastní vozidlo uchazeče“ bez tlačítka Hotovo (radio výběr).\n- Překlep „způsobolosti“ v mockupu."
+ },
+ {
+  "id": "business/nabidky-4To/modalni-okna",
+  "app": "business",
+  "title": "Modální okna",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/modalni-okna",
+  "text": "- Text u „Chyba ukládání“ popisuje nadpis „Chyba ukládání“, ale screenshot má titulek „Chyba: (0x200B)“ – rozdíl v názvu (obsahově stejné).\n- Text u „Odejít ze stránky“ uvádí tlačítka „Odejít a Zůstat“ (potvrzuje screenshot); pravidlo říká, že bez změn se okno nezobrazí a přejde se rovnou na výběr inzerce – není popsáno, na jakou konkrétní akci (zda jen u Inzerovat, nebo i u jiných odchodů).\n- Není uvedeno, která pole tvoří úplný seznam povinných položek před uložením vs před inzercí (screenshoty ukazují jen příklad dvou/tří položek; na stránce Stavy a pravidla se mluví i o kontrole před zvýhodněním).\n- Není popsáno chování X u potvrzovacích modálů (zda = Zrušit/Zůstat).\n- Chybí modál pro úspěšné uložení konceptu vs změn (screenshot „Změny byly uloženy“ je společný).\n- Není popsán modál při chybě inzerce/odblokování, jen ukládání."
+ },
+ {
+  "id": "business/nabidky-4To/stavy-a-pravidla",
+  "app": "business",
+  "title": "Stavy a pravidla",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/stavy-a-pravidla",
+  "text": "- Rozpor se stránkou `Stavy nabídky`: ta uvádí pro Koncept „Akce: Náhled, Upravit, Kopírovat, Smazat; Inzerovat je nedostupné“, ale tato stránka má v tabulce pro Koncept lištu „Náhled · Uložit · Inzerovat“ s poznámkou „Povinné položky pro uložení konceptu (stačí název pozice) a pro inzerci“. Tedy zda lze z konceptu rovnou inzerovat, nebo je Inzerovat nedostupné.\n- Stránka `Stavy nabídky` uvádí akce „Upravit, Zvýhodnit, Odpovědi, Kopírovat, Ukončit / Inzerovat / Smazat / Odblokovat nabídku“; tato stránka mluví jen o liště „Náhled · Uložit · Inzerovat/Zvýhodnit/Odblokovat inzerci“. Jde o dva různé modely (akce na kartě/výpisu vs lišta na stránce nabídky), ale nejsou explicitně provázané.\n- Terminologie: „Odblokovat inzerci“ (zde) vs „Odblokovat nabídku“ (Stavy nabídky).\n- Chybí stav „Nová“ na stránce Stavy nabídky (ta má jen 4 stavy); zde je Nová jako pátý řádek tabulky.\n- Chybí konkrétní seznam povinných položek před zvýhodněním (jen odkaz na Modální okna, kde však modál pro zvýhodnění není vyfocený).\n- Chybí vysvětlení, co je „přechod na zvýhodnění inzerce“ (zvýhodnění typu inzerce? VIP Plus?).\n- Bez screenshotů nelze ověřit vizuální podobu lišty a banneru; odkaz na `Možnosti podle stavu` (stránka mimo batch)."
+ },
+ {
+  "id": "business/nabidky-4To/pruvodce-upgrade",
+  "app": "business",
+  "title": "Průvodce (upgrade)",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/pruvodce-upgrade",
+  "text": "- Stránka je záměrně neúplná: „!!DOPLNIT!! Zadání průvodce vznikne až s upgradem.“ – chybí kompletní zadání, obrazovky, validace.\n- Není jasné, zda má průvodce nahradit, nebo doplňovat současnou jednostránkovou Novou nabídku (text říká, že dnes je jednostránková a průvodce je odložen na upgrade).\n- Počet/pojmenování sekcí průvodce (7) se liší od dnešních 9 sekcí (např. „Vzdělání, praxe a znalosti“ spojuje Vzdělání, praxe + Znalost jazyků; chybí samostatné „Řidičské oprávnění“ – možná součást Parametrů práce, není uvedeno).\n- Není řečeno, zda průvodce bude dostupný i pro úpravu existující nabídky, nebo jen pro novou."
  },
  {
   "id": "business/nabidky-4To/mzda-a-benefity",
@@ -1014,6 +1806,134 @@ window.PROTOTYPE_CONTRADICTIONS = [
   "book": "Nabídky",
   "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/vypis-panel-blokovanych",
   "text": "- Text: „oranžový panel s počtem blokovaných nabídek a odkazem Zobrazit všechny“ vs. screenshot: „Máte k řešení 1 nabídku“ (žádný text „Zobrazit všechny“).\n- Text tvrdí zobrazení „ve všech kategoriích (aktivní, neaktivní, koncepty)“ – screenshot dokládá jen Aktivní.\n- Není popsán případ více blokovaných nabídek (gramatika „1 nabídku“ vs. „N nabídek“).\n- Není jasné, zda panel vidí všichni uživatelé účtu, nebo jen uživatel s právem odblokovat."
+ },
+ {
+  "id": "business/nabidky-4To/vypis-blokovanych",
+  "app": "business",
+  "title": "Výpis blokovaných",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/vypis-blokovanych",
+  "text": "- Text: „u nabídky lze otevřít odblokování nebo upravit nabídku“ – na screenshotu nejsou vidět žádná taková tlačítka, pouze ikona lupy (pravděpodobně náhled/otevření). Není jasné, jak se odtud otevírá odblokování (možná přes Možnosti v náhledu).\n- Překlep v odkazu „nalezneta zde“ (správně „naleznete zde“).\n- Není popsáno, kdo vidí „Výpis blokovaných“ (právo odblokovat vs. bez práva) a zda se liší obsah karet.\n- Stránkování 1/892 je zjevně mockupová hodnota.\n- Chybí popis tlačítka lupy a chování karty po kliknutí."
+ },
+ {
+  "id": "business/nabidky-4To/proces-blokace",
+  "app": "business",
+  "title": "Proces blokace",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/proces-blokace",
+  "text": "- **Vnitřní rozpor:** úvod říká „do vyřízení žádosti o odblokování ji nelze upravovat ani s ní dál pracovat“, ale sekce „Co může uživatel“ tvrdí „Náhled, Upravit a Odpovědi zůstávají dostupné“ a screenshot Možností (stránka Možnosti podle stavu) má u blokované bez práva „Upravit“ zešedlé a u s právem aktivní. Je třeba sjednotit, zda je „Upravit“ dostupné (a pro koho).\n- Stránka neobsahuje vlastní screenshot Možností blokované nabídky – odkazuje na jiné stránky.\n- Není popsáno, kdo a jak blokaci zadává v Adminu, ani detail „důvody a řešení blokace“ (odkaz „nalezneta zde“).\n- Není specifikováno, jak přesně funguje flag systém podobných nabídek (UI, notifikace).\n- Chybí popis prodloužení inzerce o dobu blokace (jak se projeví v datech Platnost)."
+ },
+ {
+  "id": "business/nabidky-4To/odblokovani-nabidky",
+  "app": "business",
+  "title": "Odblokování nabídky",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/odblokovani-nabidky",
+  "text": "- Novější mockup FF Náhled nabídky má zjednodušený jedno-krokový dialog „…Odblokovat inzerci“ místo dvoukrokového procesu – zdokumentovaný rozpor, doporučeno ponechat dvoukrokový.\n- Vlastní text stránky: „Výsledek: bez práva položka Odblokovat nabídku chybí a všechny akce jsou nedostupné“ vs. screenshot i text stránky Možnosti: Náhled a Odpovědi zůstávají aktivní, Upravit je nedostupné. Proces blokace naopak tvrdí, že Upravit zůstává dostupné.\n- Drobné překlepy v UI: „Pro zahrání procesu…“ na obr. 3 (správně „zahájení“), „Přejít na úpravu nabídky >“; „František Omáčka“ vs. v Možnostech „Vendelín Pizděc“ (různé příklady).\n- Není popsána validace/chyba při neúspěšném odeslání žádosti, ani co se stane po schválení/neschválení (viz Výpis blokovaných – stav „nebylo schváleno“).\n- Není jasné, zda je pole Poznámka povinné, ani zda je vázané na změnu nabídky.\n- Chybí popis administrátorského prostředí (tiket) – odkazováno jen v zadání."
+ },
+ {
+  "id": "business/nabidky-4To/inzerce",
+  "app": "business",
+  "title": "Inzerce",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/inzerce",
+  "text": "- **Vyčerpaný limit:** text popisuje červené hlášení „Inzerce již byla vyčerpána“, nedostupné volby a nemožnost pokračovat; screenshot 073 ukazuje jen zešedlý BRONZE s oranžovým „Dosaženo limitu v rámci členství“ a ostatní typy včetně Pokračovat dostupné. Pravděpodobně starší text vs. novější mockup.\n- **Omezený počet vystavení:** text říká „informace o omezení nad seznamem typů inzerce“; screenshot 072 má poznámku „(můžete využít 3x)“ přímo v řádku BRONZE.\n- **Nedostatek AB:** text tvrdí „tlačítko Pokračovat je nedostupné“; na screenshotu 074 i 075 je „Pokračovat“ tyrkysové (aktivní). Není jasné, zda je aktivní, protože je vybraný dostupný typ (SILVER/BRONZE).\n- Screenshot 075 má dva vizuálně vyplněné radio bodíky (BRONZE i SILVER) – chyba mockupu.\n- Text uvádí „stejný stav pro běžného uživatele“ – screenshot 075 nemá tlačítko Dobít, potvrzeno.\n- Chybí popis, kde se peněženka dobíjí („Dobít ActiBony“ vede kam?), a jaké jsou ceny/limity při jiných členských úrovních.\n- Není popsán přesný mechanismus „omezený počet vystavení“ (proč 3×, čí je to benefit)."
+ },
+ {
+  "id": "business/nabidky-4To/modalni-okno-rekapitulace-inzerce",
+  "app": "business",
+  "title": "Modální okno - Rekapitulace inzerce",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/modalni-okno-rekapitulace-inzerce",
+  "text": "- Text uvádí „grafické zvýraznění (✓)“ – ve skutečnosti je popisek „Grafické zvýraznění (TIP)“ a hodnota je ✓. Kosmetický rozdíl.\n- Není zobrazena chybová větev (nedostatek AB mezi krokem Pokračovat a potvrzením, souběžná změna ceníku).\n- Není popsána obrazovka po potvrzení (přesměrování, success hláška) – odkaz na „Potvrzující stránka inzerce“.\n- Formát „3 000 AB“ vs. jinde „3 000 AB“ – konzistentní, jen „4x“ vs. „4×“."
+ },
+ {
+  "id": "business/nabidky-4To/potvrzujici-stranka-inzerce",
+  "app": "business",
+  "title": "Potvrzující stránka - Inzerce",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/potvrzujici-stranka-inzerce",
+  "text": "- Text vs screenshot: znění hlášení (`úspěšně vystavena v režimu ‚PLATINUM‘ od 01.02.2012` vs `vystavena jako \"BRONZE\" do 01.03.2025`).\n- Text tvrdí, že datum je datum vystavení; screenshot ukazuje `do 01.03.2025` (pravděpodobně konec inzerce, formát „do“). Není jasné, které datum se má zobrazovat.\n- Screenshot nemá podtitul „Business“ pod logem, přestože jde o přihlášenou Business obrazovku (možná starší/obecný layout hlavičky).\n- Text zmiňuje „režim“ v uvozovkách jako ‚PLATINUM‘, screenshot používá dvojité uvozovky `\"BRONZE\"` – sjednotit."
+ },
+ {
+  "id": "business/nabidky-4To/zvyhodneni",
+  "app": "business",
+  "title": "Zvýhodnění",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/zvyhodneni",
+  "text": "- Text u PLATINUM uvádí hlášení „Nelze navýšit“; screenshot (obr. 3) říká `Máte maximální možnou inzerci PLATINUM`.\n- Text popisuje stav „Nedostatek ActiBonů“ stejně pro admina i uživatele („stejný stav pro běžného uživatele“), ale screenshoty se liší: admin (obr. 4) má u každého režimu tlačítko `Dobít ActiBony`, běžný uživatel (obr. 5) ne.\n- Ceny v režimu nedostatku AB (obr. 4–5) jsou uvedeny bez přeškrtnutí a bez kompenzace (500 / 1 500 / 3 000 AB), ačkoli v obr. 1–2 je u vyšších režimů vidět přeškrtnutá cena a dopočet kompenzace (např. BRONZE→SILVER přeškrtnuto 300 AB, ale u nedostatku 500 AB). Není jasné, zda se kompenzace v nedostatkovém stavu neodečítá, nebo jde jen o starší screenshot.\n- Popisky režimů v obr. 4–6 jsou jiné než v obr. 1–2 („TOP 4x“ u všech, „Grafické zvýraznění 14 dní“ místo „jako TIP“, „Grafické zvýraznění 30 dní jako TIP“).\n- Breadcrumb se liší: obr. 1–3 `ActiJobs - Nabídky - Inzerce`, obr. 4–6 `ActiJobs - Nabídky - Zvýhodnění`.\n- Text uvádí „Aktuální režim“ a „Výběr nové inzerce“; screenshoty mají nadpis „Zvýhodnění inzerce“ a v PLATINUM stavu „Výběr inzerce“.\n- Překlep v screenshotu: `Namáte práva na útracení AB` (správně „Nemáte práva na utrácení AB“).\n- Není vysvětleno, jak se počítá 300 AB u BRONZE→SILVER (cena SILVER je jinde 500 AB); možná jde o starou cenu nebo slevu."
+ },
+ {
+  "id": "business/nabidky-4To/potvrzujici-stranka-zvyhodneni",
+  "app": "business",
+  "title": "Potvrzující stránka - Zvýhodnění",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/potvrzujici-stranka-zvyhodneni",
+  "text": "- Text vs screenshot: znění hlášení (`úspěšně vystavena v režimu ‚PLATINUM‘ od 01.03.2022` vs `vystavena jako \"PLATINUM\" do 01.03.202`).\n- Screenshot má uříznutý rok (`01.03.202`), pravděpodobně chyba renderu/oseknutí data – není jasné, zda je to jen screenshot, nebo reálný bug.\n- Text říká „sjednotit s textem v rekapitulaci“, ale rekapitulace na screenshotu (`FSXimage.png`) mluví o „inzerovat tuto nabídku“ („Aktuální inzerát bude ukončen a znovu vystaven“), ne o zvýhodnění.\n- Datum `do` vs text `od` – rozpor v interpretaci data (konec vs začátek platnosti)."
+ },
+ {
+  "id": "business/nabidky-4To/modalni-okno-rekapitulace-zvyhodneni",
+  "app": "business",
+  "title": "Modální okno - Rekapitulace zvýhodnění",
+  "book": "Nabídky",
+  "url": "https://bookstack.vpn.actijobs.com/books/nabidky-4To/page/modalni-okno-rekapitulace-zvyhodneni",
+  "text": "- Text uvádí otázku „Opravdu si přejete zvýhodnit tuto nabídku?“; screenshot má `Opravdu si přejete inzerovat tuto nabídku ?` (a nadpis `Inzerovat`).\n- Text popisuje položky „délka vystavení, automatický TOP, grafické zvýraznění, horká nabídka, Cena inzerce, Kompenzace, Cena celkem“ – screenshot to potvrzuje, ale řádek se jmenuje `Horká nabídky` (překlep) a `Grafické zvýraznění (TIP)`.\n- Kompenzace ve screenshotu je `- 300 AB`, na stránce Zvýhodnění je uváděna kompenzace 120 AB (12 dní × 10 AB) a přeškrtnutá cena 3 000 → 2 880 AB. Hodnoty nejsou konzistentní.\n- `Automatický TOP 4x` u PLATINUM v modalu vs. `Automatický TOP 8x` u PLATINUM na stránce Zvýhodnění (obr. 1–2) a `4x` v nedostatkových screenshotech (obr. 4–5).\n- Text tvrdí, že v rekapitulaci je text „zvýhodněna“, se kterým se má sjednotit potvrzovací stránka; screenshot rekapitulace ale obsahuje „inzerovat“ / „ukončen a znovu vystaven“."
+ },
+ {
+  "id": "business/odpovedi-8NE/vypis",
+  "app": "business",
+  "title": "Výpis",
+  "book": "Odpovědi",
+  "url": "https://bookstack.vpn.actijobs.com/books/odpovedi-8NE/page/vypis",
+  "text": "- Dossier popisky obrázků 1 a 2 jsou prohozené: `business-084-clean.png` je prázdný stav, `business-085-clean.png` je naplněný výpis.\n- Text uvádí prázdný stav hlášením „Zatím zde nejsou žádné odpovědi“; screenshot má `Zatím zde nemáte žádné odpovědi`.\n- Obr. 3 je označen „Výpis – rozbalené filtry“, ale zobrazuje záložku `Vybraní` s akcemi nastoupil/nenastoupil, žádné rozbalené filtry.\n- Text u filtru Nabídka: „seznam nabídek; u nabídky lze zvolit termín inzerce (‚Zvolte termín nahoře‘)“ – screenshot má `- Vyberte termín -` a titulek `Termín inzerce`, ne „Zvolte termín nahoře“.\n- Text u filtru Kontaktní osoba/Firma/Inzertní profil popisuje jen seznam hodnot, ale screenshoty zachycují i varianty po výběru filtru s odkazem `Náhled nabídky` a bez některých řádků v kartách.\n- Text u typu „Práce s cestováním“ uvádí „Praha, 10 (okresy)“, screenshot má `Praha, Středočeský kraj`.\n- Datum v naplněném výpisu je oříznuté (`25.11.2018 08:2`) – může být jen chyba screenshotu/šířky sloupce.\n- Počty v záložkách jsou v ukázce nerealistické (48 u všech kategorií kromě 4) – demo data."
+ },
+ {
+  "id": "business/odpovedi-8NE/detail-full-modalni-okno",
+  "app": "business",
+  "title": "Detail - Full modální okno",
+  "book": "Odpovědi",
+  "url": "https://bookstack.vpn.actijobs.com/books/odpovedi-8NE/page/detail-full-modalni-okno",
+  "text": "- Text tvrdí, že v detailu jsou „tlačítka pro zpracování (Užší výběr / Zamítnout)“; screenshot (obr. 1) má jediné tlačítko `Zpracovat`, které otevírá modál se seznamem možností.\n- Text popisuje otevření modálu „Odpovědi na jiné nabídky“ klikem na „odkaz s počtem dalších odpovědí“; screenshot má odkaz `Zobrazit` v pruhu `Tento uchazeč již odpovídal na vaše nabídky` (bez počtu).\n- Text uvádí název stavu `Vybraný`; screenshot badge má `Vybraní`.\n- Překlepy v UI: `Před 21 minutam`, `Častečně vyžaduje cestování`.\n- V obr. 1 jsou najednou zobrazeny tři badge stavů (`Neposouzený`, `Předvybraný`, `Užší výběr`) – není vysvětleno, zda jde o výběr cílového stavu, historii, nebo jen ukázku všech stavů v mockupu.\n- U zamítnutého (obr. 5) text zmiňuje „další zpracování už není dostupné“ – screenshot to potvrzuje (žádná tlačítka)."
+ },
+ {
+  "id": "business/odpovedi-8NE/detail-stranka-YrI",
+  "app": "business",
+  "title": "Detail - Stránka",
+  "book": "Odpovědi",
+  "url": "https://bookstack.vpn.actijobs.com/books/odpovedi-8NE/page/detail-stranka-YrI",
+  "text": "- Text uvádí hlášení „K této stránce nemáte dostatečná oprávnění“; screenshot má `Nemáte dostatečné oprávnění k této odpovědi` + `Tato odpověď patří kontaktní osobě: Františka Omáčková`.\n- Text u 404 tvrdí „s odkazem na výpis nabídek“; screenshot má tlačítko `Přejít na výpis odpovědí`.\n- Text u detailu zmiňuje „Odpovědi uchazeče, Odpovědi uchazeče na další nabídky“; na screenshotech stránky tato sekce/pruh `Tento uchazeč již odpovídal na vaše nabídky` vůbec není (na rozdíl od full modálního okna).\n- Text popisuje hlavičku s názvem nabídky, ale screenshoty hlavičku s názvem nabídky nemají – nahoře je breadcrumb `ActiJobs - Odpovědi - Detail odpovědi` a karta začíná jménem uchazeče; název nabídky je až v sekci Nabídka.\n- Text uvádí stav `Vybraný`; screenshot badge má `Vybraný` (na rozdíl od modálního okna, kde je `Vybraní`).\n- Text tvrdí, že „Stejný detail odpovědi jako v modálním okně“ – liší se v akčních prvcích (Zpracovat je uvnitř karty, chybí pruh dalších odpovědí, chybí X).\n- Překlep v UI: `Před 21 minutam`."
+ },
+ {
+  "id": "business/odpovedi-8NE/modalni-okno-filtru",
+  "app": "business",
+  "title": "Modální okno filtrů",
+  "book": "Odpovědi",
+  "url": "https://bookstack.vpn.actijobs.com/books/odpovedi-8NE/page/modalni-okno-filtru",
+  "text": "- Text k obr. 3 uvádí firmy „AmRest a.s., AmRest Restaurace a.s.“; screenshot `DtUimage.png` má `Amrest a.s.` a `Americké restaurace a.s.`.\n- Text k obr. 5 uvádí „seznam firem (Pizza Hut, KFC, Burger King, AmRest)“; screenshot `wh6image.png` je záložka `Inzertní profil` s dvojicemi profil / firma (`Amrest s.r.o.` vs `Americké restaurace a.s.`).\n- Text k obr. 1 uvádí příklad „Pizza Hut…“ v seznamu nabídek; screenshot nabídky má jen `Provozní v hotelové restauraci` (Pizza Hut je firma, ne název nabídky).\n- Text k obr. 4 popisuje jen jako „jiná varianta seznamu nabídek“; ve skutečnosti jde o variantu s disabled záložkou `Kontaktní osoba`.\n- Placeholder `Název nabídky` zůstává i na záložkách Kontaktní osoba / Inzertní profil / Firma – pravděpodobná UI nekonzistence.\n- Význam barevných teček u Termínu inzerce není v textu vysvětlen (teal vs červená).\n- Vztah mezi `Amrest s.r.o.` (inzertní profil) a `Amrest a.s.` (firma) není v ukázkách vysvětlen – demo data nejsou konzistentní."
+ },
+ {
+  "id": "business/odpovedi-8NE/modalni-okna-zpracovani-uchazece",
+  "app": "business",
+  "title": "Modální okna zpracování uchazeče",
+  "book": "Odpovědi",
+  "url": "https://bookstack.vpn.actijobs.com/books/odpovedi-8NE/page/modalni-okna-zpracovani-uchazece",
+  "text": "- Popisky obrázků v dossieru jsou u několika záměněné:\n  - obr. 5 „Předvybraný – hotovo“ (`S0Jimage.png`) je ve skutečnosti `Vybrat uchazeče` / přesun do `Vybraní`;\n  - obr. 7 „Užší výběr – potvrzení s checkboxem“ (`9oRimage.png`) je ve skutečnosti `Zamítnout uchazeče` (radio 24h/ihned, bez checkboxu);\n  - checkbox varianta Užší výběru (`9v9image.png`) je až na stránce Podklady/Odpovědi, ne v této sadě.\n- Text tvrdí, že „Užší výběr“ potvrzení má povinné zaškrtnutí „Uvědomuji si, že tuto akce je nevratná!“ – na obr. 8 (`kpVimage.png`) checkbox není; existuje ale varianta s checkboxem na Podkladech (`9v9image.png`) s textem `Uvědomuji si, že tato akce je nevratná` (jiné znění než v textu: „tuto akce“ vs „tato akce“).\n- Text tvrdí, že „Přesun do Předvybraný … hlášení … s tlačítky Zavřít a Přejít na výpis“; v této sadě je done Předvybraný jen se `Zpět na výpis` / `Další uchazeč` (`HB9image.png`), varianta `Zavřít`/`Přejít na výpis` je na Podkladech (`3BRimage.png`).\n- Text popisuje „Přehled zpracování: aktuální stav (zvýrazněný)“ – na screenshotech nejsou stavy zvýrazněné, pouze seznam dostupných akcí podle aktuálního stavu.\n- Některé potvrzovací modály mají checkbox nevratnosti a disabled tlačítko, jiné (varianty) bez checkboxu a tlačítko aktivní – není popsáno, na čem závisí (pravděpodobně oprávnění/role nebo starší vs. novější návrh).\n- Text u Zamítnutí uvádí tlačítka `Zpět na výpis` a `Nemáte další uchazeče` (neaktivní, pokud už žádný další není) – screenshot `EaIimage.png` to potvrzuje; další varianty jsou `Zavřít`/`Přejít na výpis` a `Zpět na výpis`/`Další uchazeč`.\n- Překlepy v UI: `Tento chazeč` (HB9), `nejsplíše` (kpV/28e), `Uvědomuji si, že tato akce je nevratná` vs text „tuto akce“."
+ },
+ {
+  "id": "business/podklady/inzertni-profil",
+  "app": "business",
+  "title": "Inzertní profil",
+  "book": "Podklady",
+  "url": "https://bookstack.vpn.actijobs.com/books/podklady/page/inzertni-profil",
+  "text": "- Stránka nemá téměř žádný text – všechny popisy jsou jen názvy sekcí typu „Nastavení - První krok“, „Možnosti - První krok“; skutečné chování je pouze na screenshatech.\n- Obr. 20 (`s0Jimage.png`) je omylem vložený screenshot z flow Odpovědi (`Vybrat uchazeče` / Lenka Malá), do Inzertního profilu nepatří.\n- Demo data jsou nekonzistentní: detail profilu má v obr. 54 název `KFC`, ale pole i logo jsou `Amrest`/`Amrest a.s.`; v obr. 15–16 mají obě firmy stejné IČO i DIČ `25469874`; v obr. 25 je potvrzení `Restaurace Amrest`, ale done obr. 26 ukazuje `Amrest`; v obr. 18 je `Restaurace Amrest`.\n- Obr. 35: interval `2 499 - 2 599`? přesně `2 499 - 2 999` překrývá předchozí `2 000 - 2 499` – pravděpodobný překlep v datech (správně 2 500 – 2 999).\n- Text „Uprava dalších údajů“ bez diakritiky (překlep v UI).\n- Není popsáno, jaké právo/role jsou potřeba pro jednotlivé akce (aktivace, změna firmy, změna typu profilu) – pouze stavy disabled podle schvalování.\n- Není vysvětlen rozdíl mezi `Možnosti` (modal) a `Úprava základních údajů` (modal) – oba obsahují Firma/Název profilu/Další údaje (Možnosti navíc Logo).\n- Není popsáno, kdy je profil ve stavu „čeká na schválení“ (po odeslání vlastního názvu nebo loga) a jak dlouho trvá, jen text o max. 24 h ve všední dny.\n- Chybí popis, co přesně znamenají tři řádky `Zobrazení loga` (`V detailu inzerenta`, `V inzerátu`, `Jako významný zaměstnavatel`) a kdo je přepíná (v ukázce jsou needitovatelné řádky s info ikonami)."
+ },
+ {
+  "id": "business/podklady/odpovedi",
+  "app": "business",
+  "title": "Odpovědi",
+  "book": "Podklady",
+  "url": "https://bookstack.vpn.actijobs.com/books/podklady/page/odpovedi",
+  "text": "- Stránka je duplicitní sbírka screenshotů k knize Odpovědi – většina obrázků se opakuje; unikátní jsou hlavně varianty `9v9`, `1Sq`, `25f`, `Mvw`, `3BR` (checkbox u Užšího výběru, `Nemáte další uchazeče`, `Zavřít`/`Přejít na výpis` u Předvybraného).\n- Text poznámky obsahuje překlep `vyskočínám` a je nejasný: „Pokud klikneme na tlačítko zpracování na Stránce detail ( vyskočínám na konci procesů zpracování v posledním okně jsou jiné tlačítka než u detailu ve Full modalním okně“ – chybí popis, která konkrétní tlačítka se liší (podle screenshotů jde o rozdíl mezi `Zpět na výpis`/`Další uchazeč` vs. `Zavřít`/`Přejít na výpis`/`Nemáte další uchazeče`).\n- Název obr. 2 „Výpis + Prázdné filtry“ je zavádějící – zobrazuje naplněný výpis s prázdnými filtry.\n- Datum v kartách je oříznuté (`25.11.2018 08:2`), v `ax7nabidka` je `08:25`.\n- Stejné nekonzistence jako v knize Odpovědi: text vs. screenshoty u empty state (`nejsou` vs `nemáte`), `Praha, 10 (okresy)` vs `Praha, Středočeský kraj`, popisky některých obrázků v knize Odpovědi prohozené."
  },
  {
   "id": "public/registrace-a-prihlaseni-0wt/registrace",
@@ -1430,5 +2350,45 @@ window.PROTOTYPE_CONTRADICTIONS = [
   "book": "Nápověda a FAQ",
   "url": "https://bookstack.vpn.actijobs.com/books/napoveda-a-faq/page/projit-cely-system-a-udelat-napovedy-krome-ceniku-a-tiketu",
   "text": "- Není to produktová specifikace – chybí popis, rozsah jednotlivých nápověd, forma (tooltip, modální okno, stránka, text v UI) i cílové obrazovky.\n- Není známo, co přesně znamená „kromě ceníku a tiketů“ (které moduly jsou vynechané a proč).\n- Není jasné, zda úkol patří do produktové dokumentace ActiJobs (shelf public), nebo jde o omylem zařazený interní task.\n- Chybí jakýkoli termín, zodpovědná osoba nebo odkaz na tiket."
+ },
+ {
+  "id": "zadani/zadani-projektu/rozcestnik",
+  "app": "zadani",
+  "title": "Rozcestník",
+  "book": "Zadání projektu",
+  "url": "https://bookstack.vpn.actijobs.com/books/zadani-projektu/page/rozcestnik",
+  "text": "- Odkaz `Inzertní profily (návrh)` míří na knihu `muj-ucet-sUe/chapter/inzertni-profily`; v textu je kapitola označena jako nově zpracovaná.\n- `Refactored` komponenty mají být jediné povolené z Au.Net.UI (kontext pro tooling/design system).\n- Jinak bez rozporů (meta stránka)."
+ },
+ {
+  "id": "zadani/zadani-projektu/prehled-a-kontext",
+  "app": "zadani",
+  "title": "Přehled a kontext",
+  "book": "Zadání projektu",
+  "url": "https://bookstack.vpn.actijobs.com/books/zadani-projektu/page/prehled-a-kontext",
+  "text": "- Žádné rozpory v textu.\n- Otevřené: kvalita doprogramovaného rozšíření .NET identity (posoudit, zda používat); stav dokončení Au.Net.UI (dodělává se).\n- Gating pravidlo pro vývojáře: custom komponenty jen výjimečně, jinak Au.Net.UI (`Refactored`), případně se zeptat."
+ },
+ {
+  "id": "zadani/zadani-projektu/pravidla-spoluprace-a-dokumentace",
+  "app": "zadani",
+  "title": "Pravidla spolupráce a dokumentace",
+  "book": "Zadání projektu",
+  "url": "https://bookstack.vpn.actijobs.com/books/zadani-projektu/page/pravidla-spoluprace-a-dokumentace",
+  "text": "- AiDevBoard je v této kapitole popsán jako součást doporučení („Celkově by bylo dobré vygenerovat přehledový web“), v otevřených bodech je uvedeno, že není součástí zadání, ale je doporučený nástroj – mírný rozdíl v závaznosti.\n- MCP server pro automatické promítání je jen pravděpodobný návrh, ne hotové rozhodnutí.\n- Není určen konkrétní opensource nástroj pro flow."
+ },
+ {
+  "id": "zadani/otevrene-body-a-nalezy/otevrene-body-k-doplneni",
+  "app": "zadani",
+  "title": "Otevřené body k doplnění",
+  "book": "Otevřené body a nálezy",
+  "url": "https://bookstack.vpn.actijobs.com/books/otevrene-body-a-nalezy/page/otevrene-body-k-doplneni",
+  "text": "- Stránka je sama souhrnem otevřených otázek; klíčové produktové nejasnosti k rozhodnutí:\n  - Události: vzniká při zablokování nabídky z Admin tiketu `Nahlášený inzerát` samostatná Business událost, nebo se projeví jinak?\n  - Zprávy: jak smazat/odvolat zprávu zařazenou k odeslání před jejím odesláním?\n  - Business: tahat Banky/Měny/Kurzy z API? Obsah Admin dashboardu (KPI, souhrny, moduly) je otevřený, návrh ve vývoji; Business Homepage a přihlášení nedopracované.\n  - Datové zdroje: stránky Profese, Seznamy, Firmy, Nabídky čekají na zadání (pozn.: kapitola Datové zdroje je jinde zmíněna jako „zpracováno“ pro Státy/Banky/Měny, ale Datové zdroje samotné čekají).\n  - Inzerenti: zadání 6.3 je zastaralé (záložky vs jednostránkový detail s menu Možnosti; Peněženka → ActiBony; Firmy → Subjekty; chybí Odpovědi a Objednávky a faktury).\n  - Rozpor v názvosloví: `Promokódy` vs `Promo kódy`; `Členství – chybí podklad 02. - Detail - Členství` – může jít o detail inzerenta, ne stránku Služby Členství.\n  - Některé stránky označené jako „zpracováno“ mají přesto výslovně uvedené chybějící podklady (např. Státy, Banky, Měny)."
+ },
+ {
+  "id": "zadani/otevrene-body-a-nalezy/nalezy-z-dokumentace",
+  "app": "zadani",
+  "title": "Nálezy z dokumentace",
+  "book": "Otevřené body a nálezy",
+  "url": "https://bookstack.vpn.actijobs.com/books/otevrene-body-a-nalezy/page/nalezy-z-dokumentace",
+  "text": "- Stránka je sama soupisem rozporů; mezi nejdůležitější produktová rozhodnutí patří:\n  - Business vs Public rozdílné kategorie e-mailů (Informační vs Marketingové; Slevové kódy/Nové funkce vs Nová funkce/Nový produkt) – je to záměr?\n  - Bankovní údaje – dva stejné výsledky „Bankovní účet byl změněn“ (změna účtu i aktualizace tokenu) – záměr?\n  - Odblokování – dva různé dialogy (dvoukrokový vs jedno potvrzení) – sjednotit.\n  - Čas schvalování 24 h vs 48 h – sjednotit.\n  - „Pouze pokud je inzerce za AB“ – nejasná formulace.\n  - Zablokování nabídky vs Business událost (viz Otevřené body).\n  - Rozdílné chování Hledání bez výsledku (Smazat vs Přidat jako klíčové slovo).\n- Datované bloky obsahují i interní poznámky („v exportu se nezobrazují“, „vzorová data“), které nejsou součástí UI."
  }
 ];

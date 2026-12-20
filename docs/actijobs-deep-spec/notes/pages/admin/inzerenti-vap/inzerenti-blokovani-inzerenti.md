@@ -35,7 +35,7 @@ Seznam zablokovaných inzerentů, otevíraný z výpisu kliknutím na oranžový
 2. Admin může použít pole Hledání (placeholder „Firma, profil, ičo“) – chování filtru není na této stránce popsáno.
 3. U karty admin klikne na odkaz „naleznete zde“ v oranžovém pruhu → otevře se dialog „Důvod blokace“ s textem a tlačítkem „Zavřít“ (obr. 2).
 4. Admin klikne „Zavřít“ (nebo X) → zpět na seznam.
-5. Odblokování: admin otevře detail inzerenta (stav Zablokovaný) → tlačítko „Možnosti“ → akce „Odblokovat inzerenta“ (viz Možnosti inzerenta, obr. 4) → inzerent přestane být blokovaný (výsledný stav/通知 není na této stránce doložen).
+5. Odblokování: admin otevře detail inzerenta (stav Zablokovaný) → tlačítko „Možnosti“ → akce „Odblokovat inzerenta“ (viz Možnosti inzerenta, obr. 4) → inzerent přestane být blokovaný (výsledný stav není na této stránce doložen).
 
 ## Formuláře, pole a tabulky
 - **Hledání:** jedno pole „Firma, profil, ičo“.

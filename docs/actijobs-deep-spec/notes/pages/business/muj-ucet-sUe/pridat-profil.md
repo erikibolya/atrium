@@ -5,7 +5,7 @@
 - **Důvěryhodnost:** střední – postup a všechny 4 obrazovky jsou doložené 5 screenshoty, ale v datech screenshotů jsou nekonzistence (24h vs. 48h, „ve všední dny“ vs. „ve všech dnech“, rozpor mezi vyplněným formulářem a rekapitulací i detailem).
 
 ## Shrnutí
-Proces vytvoření nového inzertního profilu (profi, který nemá logo). Z výpisu profilů tlačítkem „+ Přidat profil“ se otevře full modální okno „Nový profil“ s formulářem, po „Pokračovat“ potvrzovací modal „Inzertní profil“ s rekapitulací, po „Vytvořit“ success modal a uživatel zůstává na detailu nového profilu ve stavu Neaktivní + odeslán ke schválení.
+Proces vytvoření nového inzertního profilu (profil, který nemá logo). Z výpisu profilů tlačítkem „+ Přidat profil“ se otevře full modální okno „Nový profil“ s formulářem, po „Pokračovat“ potvrzovací modal „Inzertní profil“ s rekapitulací, po „Vytvořit“ success modal a uživatel zůstává na detailu nového profilu ve stavu Neaktivní + odeslán ke schválení.
 
 ## Aktéři a oprávnění
 - **Přihlášený uživatel firemního účtu** – zakládá profil pro firmy registrované na svém účtu; vybírá firmu z účtu, zadává název, typ, počet zaměstnanců, obory; nemůže měnit schvalovací proces.

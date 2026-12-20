@@ -79,7 +79,7 @@ Všechny modaly: bílý modal na šedém pozadí, titulek **„Detail transakce�
 
 ## Pravidla a validace
 - **Ignorovat** lze jen transakce, které uživatel vrací nebo jde o převod prostředků ActiUnit (varování v potvrzení); ignorované lze kdykoli **Obnovit** a přesunout zpět do sekce Nespárované.
-- **Spárování je nevratné** – checkbox „Potvrzuji, že jsem zkontroloval všechny údaje… (AKCE JE NEVRATNÁ)“ je podmínkou; tlačítko Přiřadit je na screenshotech vizuálně aktivní i bez zaškrtnutí (checkbox nezaškrtnutý a Přidat teal), validace tedy není na screenshotu vidět – text ji nezmiňuje.
+- **Spárování je nevratné** – checkbox „Potvrzuji, že jsem zkontroloval všechny údaje… (AKCE JE NEVRATNÁ)“ je podmínkou; tlačítko Přiřadit je na screenshotech vizuálně aktivní i bez zaškrtnutí (checkbox nezaškrtnutý a Přiřadit teal), validace tedy není na screenshotu vidět – text ji nezmiňuje.
 - **Neshoda částek:** pokud částka transakce neodpovídá částce objednávky, zobrazí se oranžové upozornění „Částky nesouhlasí“ a částky červeně; přiřazení je i tak možné (částečná úhrada / jiná částka).
 - **Důsledek spárování:** objednávka se označí jako zaplacená a služby se spustí.
 - Ignorované transakce mají místo Ignorovat/Spárovat jen Obnovit; spárované a odchozí jen Zavřít.

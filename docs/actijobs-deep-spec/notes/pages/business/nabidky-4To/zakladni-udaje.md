@@ -19,7 +19,7 @@ První sekce formuláře Nová nabídka – obsahuje název pozice (povinný, li
 
 **Vyplněný stav** (obr. 2):
 - „Název pozice *“ = „Kuchař v horském hotelu“, počítadlo „23/65“.
-- „Profese *“ = štítek „Kuchař/ka“ s křížkem pro odebrání, počítadlo „1/5“ a odkaz „+ Přidat další“ (v textu + Přidat další). Vpravo zvonek/ikona?
+- „Profese *“ = štítek „Kuchař/ka“ s křížkem pro odebrání, počítadlo „1/5“ a odkaz „+ Přidat další“ (v textu + Přidat další).
 - Pod polem šedý panel „Zařazení nabídky“: cesta „Gastronomie a pohostinství › Kuchaři a Kuchařky › Kuchař/ka“ s ikonami složek.
 
 **Dialog „Profese“ – procházení strukturou**:

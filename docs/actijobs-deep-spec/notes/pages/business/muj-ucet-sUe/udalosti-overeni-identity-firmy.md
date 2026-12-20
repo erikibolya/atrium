@@ -73,7 +73,7 @@ Detail události `Ověření identity firmy`, která vzniká při registraci, kd
 - Chybí popis, co přesně uživatel při registraci vyplňuje a jak „platební metoda“ ověřuje identitu (mimo rozsah stránky).
 - Všechny stavy mají stejné číslo `#0000006` a stejná data (mockup).
 
-## Poznámka pro kroková vizualizace
+## Poznámka pro krokovou vizualizaci
 - Uzel `Registrace firmy` → podmínka `Automatické ověření identity selhalo` → `Událost Ověření identity firmy – Vyřizuje se` (oznámení „se právě schvaluje“).
 - Z detailu hrana `Chat` → `Chat`.
 - Hrana `Vyřízení ověřovatelem` → větvení: `Schválit` → `Detail – Schváleno + Vyřízeno`; `Zamítnout` → `Detail – Zamítnuto + Vyřízeno (důvod + vysvětlení)`.

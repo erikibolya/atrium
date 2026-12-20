@@ -63,7 +63,7 @@ Uživatelský/firemní účet (e-mail), e-mailové kategorie (systémové / info
 
 ## Obrázky (co na nich skutečně je)
 1. **Správa zasílaných e-mailů – Business** – `C:/Users/eriki/AppData/Local/Temp/opencode/bookstack-images/uploads/images/gallery/2026-12/nast-email-business-v2.png` – https://bookstack.vpn.actijobs.com/uploads/images/gallery/2026-12/nast-email-business-v2.png – přihlášený Business shell, tři karty, toggly, breadcrumb „Správa zasíláných emailů“. Potvrzuje text.
-2. **Správa zasílaných e-mailů – nepřihlášený** – `.../2026-12/nast-email-business-unauthed.png` – https://bookstack.vpn.actijobs.com/uploads/images/gallery/2026-12/nast-email-business-unauthed.png – veřejná varianta „Nastavení zasílaných emailů“, e-mail účtu, tlačítko „Přejít na hlavní stránku“, firemní box ©2023. Potvrzuje text。
+2. **Správa zasílaných e-mailů – nepřihlášený** – `.../2026-12/nast-email-business-unauthed.png` – https://bookstack.vpn.actijobs.com/uploads/images/gallery/2026-12/nast-email-business-unauthed.png – veřejná varianta „Nastavení zasílaných emailů“, e-mail účtu, tlačítko „Přejít na hlavní stránku“, firemní box ©2023. Potvrzuje text.
 
 ## Rozpory a otevřené otázky
 - Název: stránka i nadpis tvrdí „Správa zasílaných e-mailů“, screenshot breadcrumb i veřejný nadpis mají „zasíláných emailů“ (krátké í) – sjednotit.
@@ -74,3 +74,6 @@ Uživatelský/firemní účet (e-mail), e-mailové kategorie (systémové / info
 
 ## Poznámka pro krokovou vizualizaci
 Uzly: `Můj účet → Nastavení účtu → Správa zasíláných e-mailů (přihlášený)`; `Karta Systémové emaily (bez toggle)`; `Karta Informační emaily → Slevové kódy a akce / Nové funkce a produkty`; `Karta Funkční emaily → Oznámení o nových odpovědích uchazečů`; `Odkaz „Zrušit odběr emailů“ v e-mailu → Veřejné nastavení (nepřihlášený)`; `Tlačítko Přejít na hlavní stránku → Hlavní stránka`. Hrany: přepnutí toggle → uložení stavu on/off; pokus o vypnutí systémového e-mailu nemá uzel (nelze).
+
+## Tooling potřeba v Atrium
+Karty s přepínači (toggle) vázanými na stav účtu, read-only sekce (systémové e-maily bez ovládacího prvku), veřejná varianta obrazovky bez shellu s e-mailem účtu a tlačítkem pro návrat na hlavní stránku; potřeba doložit chování skupinového přepínače (master toggle).

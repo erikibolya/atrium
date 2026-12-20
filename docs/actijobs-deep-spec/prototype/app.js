@@ -69,6 +69,23 @@
     "admin-messages:message-new": "Založí novou zprávu",
     "admin-messages:message-editor": "Upraví obsah zprávy",
     "admin-messages:message-send": "Odešle zprávu",
+    "admin-candidates:candidates": "Otevře výpis uchazečů",
+    "admin-candidates:candidates-filter": "Zúží výpis filtrem",
+    "admin-candidates:candidates-sort": "Změní řazení výpisu",
+    "admin-candidates:candidate-answers": "Otevře odpovědi uchazeče",
+    "admin-candidates:candidate-saved": "Zobrazí uložené nabídky",
+    "admin-candidates:candidate-agents": "Zobrazí ActiAgenty",
+    "admin-accounting:orders": "Otevře objednávky a faktury",
+    "admin-accounting:orders-filter": "Filtruje objednávky",
+    "admin-accounting:order-state": "Otevře stav objednávky",
+    "admin-accounting:account": "Přepne na výpis účtu",
+    "admin-accounting:account-window": "Přiřadí transakci k objednávce",
+    "admin-accounting:docs": "Vyhledá doklad",
+    "admin-accounting:reinvoice": "Převystaví fakturu / vystaví dobropis",
+    "admin-promos:promos-list": "Otevře promokódy",
+    "admin-promos:promo-create": "Vytvoří nový kód",
+    "admin-promos:promo-detail": "Otevře detail kódu",
+    "admin-promos:promo-end": "Ukončí kód",
   };
   const stepActionLabel = (scenario, step) => STEP_ACTIONS[`${scenario.id}:${step.id}`] || step.title;
   const esc = (value) =>
