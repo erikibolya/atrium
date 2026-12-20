@@ -343,6 +343,86 @@ function cleanSectionLines(lines) {
 
 const WAITING_PATTERN = /čeká na zadání|čeká na podklad|chodí podklad|doplnit|placeholder|DOPLNIT|není dořešen|chybí podklad/i;
 
+function curatedScaffoldRoute(app, bookSlug, page) {
+  const title = page.title.toLocaleLowerCase("cs");
+  if (app === "public") {
+    if (bookSlug === "home") return "/";
+    if (bookSlug === "hledani") return "/hledani";
+    if (bookSlug === "registrace-a-prihlaseni") return /přihlášení|prihlaseni/.test(title) ? "/prihlaseni" : "/registrace";
+    if (bookSlug === "nabidky") return /detail|náhled|nahled/.test(title) ? "/nabidka/{AdvertisementId:long}" : "/hledani";
+    if (bookSlug === "odpoved") return "/nabidka/{AdvertisementId:long}";
+    if (bookSlug === "muj-ucet-oX5") {
+      if (/přidání agenta|pridani agenta/.test(title)) return "/ucet/agenti/novy";
+      if (/úprava agenta|uprava agenta|nastavení agenta|nastaveni agenta/.test(title)) return "/ucet/agenti/aktualizace/{AgentId:int}";
+      if (/actiagent|výpis/.test(title) && /agent/.test(title)) return "/ucet/agenti";
+      if (/nastavení|nastaveni|správa|rozez|rozcestník|zrušení|zruseni/.test(title)) return "/ucet/nastaveni";
+      return "/ucet";
+    }
+    return null;
+  }
+  if (app === "business") {
+    if (bookSlug === "registrace") return "/registrace";
+    if (bookSlug === "predstrankapro-firmy-a-home") {
+      if (/předstránka|predstranka|pro firmy/.test(title)) return "/";
+      if (/přihlášení|prihlaseni/.test(title)) return "/prihlaseni";
+      return "/ucet";
+    }
+    if (bookSlug === "nabidky-4To") {
+      if (/výpis|vypis|stavy|filtry|blokované|blokovane|blokace|odblokování|odblokovani/.test(title)) return "/nabidky/{PreselectedOfferState:int?}";
+      if (/nová nabídka|nova nabidka|základní údaje|zakladni udaje|kde se práce|nastavení a parametry|nastaveni a parametry|vzdělání|vzdelani|znalost jazyků|znalost jazyku|řidičské|ridicske|mzda a benefity|inzerent a kontakt|popis nabídky|modální okna|modalni okna/.test(title)) return "/nabidky/vlozit/{OfferId:long?}";
+      if (/zvýhodnění|zvysovani|zvyhodneni/.test(title)) return "/nabidky/aktualizace/{OfferId:long}/zvýhodněni";
+      if (/inzerce/.test(title)) return "/nabidky/inzerovat/{OfferId:long}";
+      return "/nabidky";
+    }
+    if (bookSlug === "odpovedi-8NE") return "/odpovedi/{OfferId:long?}/{AdvertisementId:long?}";
+    if (bookSlug === "muj-ucet-sUe") {
+      if (/nový uživatel|novy uzivatel/.test(title)) return "/ucet/uzivatele/pridani";
+      if (/uživatel|uzivatele/.test(title)) return "/ucet/uzivatele";
+      if (/objednávk|objednavk/.test(title)) return "/ucet/objednavky";
+      if (/faktura/.test(title)) return "/ucet/firmy-udaje";
+      if (/actibon|peněženk|penezenk/.test(title)) return "/ucet/penezenka";
+      if (/zrušení účtu|zruseni uctu/.test(title)) return "/ucet/nastaveni/zrusit-ucet";
+      if (/nastavení účtu|nastaveni uctu/.test(title)) return "/ucet/nastaveni";
+      if (/logo|inzertní profil|inzertni profil|profil|firma – změna|firma – zmena|název profilu|nazev profilu|další údaje|dalsi udaje/.test(title)) return "/profily-zamestnavatele/detail";
+      return "/ucet";
+    }
+    return null;
+  }
+  if (app === "admin") {
+    if (bookSlug === "homepage") return "/dashboard";
+    if (bookSlug === "tikety-r16") return "/tikety";
+    if (bookSlug === "inzerenti-vap") return "/firmy";
+    if (bookSlug === "uchazeci") return "/uzivatele";
+    if (bookSlug === "inzerce") return "/inzerce";
+    if (bookSlug === "ucetnictvi") return "/platby";
+    if (bookSlug === "promokody") return /tvorba/.test(title) ? "/promo/vytvorit/{Id:long?}" : "/promo";
+    if (bookSlug === "sluzby") return "/editace-polozek/clenstvi-inzerce-actibony-ceniky";
+    if (bookSlug === "nastaveni-O0t") {
+      if (/banky|banka/.test(title)) return "/nastaveni/banky";
+      if (/státy|staty/.test(title)) return "/nastaveni/staty/{SupportedCountryId:int?}";
+      if (/profese/.test(title)) return "/editace-polozek/profese-kategorie/vypis-profesi-a-kategorii";
+      if (/právní formy|pravni formy/.test(title)) return "/editace-polozek/nastaveni-firem/pravni-formy";
+      if (/obory činností|obory cinnosti/.test(title)) return "/editace-polozek/nastaveni-firem/kategorie-firem";
+      return "/nastaveni";
+    }
+    if (bookSlug === "navigace-adminu") return /datové zdroje|datove zdroje/.test(title) ? "/editace-polozek" : "/nastaveni";
+    return null;
+  }
+  return null;
+}
+
+function findRazorPageForRoute(app, route) {
+  if (!route || !repoScaffold?.ui?.razor_pages) return null;
+  const project = app === "admin" ? "Admin.Client" : app === "business" ? "Business.Client" : "Public.Client";
+  return (
+    repoScaffold.ui.razor_pages.find(
+      (page) =>
+        page.project === project &&
+        (page.route === route || (Array.isArray(page.routes) && page.routes.includes(route))),
+    ) ?? null
+  );
+}
+
 function buildScreenForPage(page, app, bookSlug) {
   const parsed = parseSections(page);
   const intro = parsed.find((section) => !section.heading)?.lines.join(" ") ?? "";
@@ -491,10 +571,23 @@ function buildScreenForPage(page, app, bookSlug) {
     });
   }
 
+  const curatedRoute = curatedScaffoldRoute(app, bookSlug, page);
+  const scaffoldRazor = findRazorPageForRoute(app, curatedRoute);
   const sourceRefs = [
     { kind: "bookstack", label: `BookStack: ${page.title}`, url: page.url },
     { kind: "repository", label: `Scaffold ${APP_META[app].name}`, path: appLayoutPath(app) },
   ];
+  if (scaffoldRazor) {
+    sourceRefs.push({
+      kind: "repository",
+      label: `Razor: ${scaffoldRazor.path}`,
+      path: scaffoldRazor.path,
+      note: curatedRoute ?? undefined,
+    });
+  }
+  const scaffoldNote = scaffoldRazor
+    ? `Scaffold route: ${curatedRoute} (${scaffoldRazor.path}${scaffoldRazor.components?.length ? `; komponenty: ${scaffoldRazor.components.slice(0, 4).join(", ")}` : ""})`
+    : "";
   const imageRefs = (page.images ?? [])
     .slice(0, 4)
     .map((image) => `${clamp(image.alt || "screenshot", 60)} | ${image.src}`);
@@ -505,7 +598,7 @@ function buildScreenForPage(page, app, bookSlug) {
   const screen = {
     id: screenIdFor(page),
     app_key: app,
-    route: `/${app}/${bookSlug}/${page.slug}`,
+    route: scaffoldRazor && curatedRoute ? curatedRoute : `/${app}/${bookSlug}/${page.slug}`,
     title: page.title,
     summary: summaryText,
     layout,
@@ -514,7 +607,7 @@ function buildScreenForPage(page, app, bookSlug) {
     sections,
     actions: finalActions,
     states: states.length ? states : undefined,
-    notes: notesLine ? clamp(notesLine, 300) : hasWaiting ? "V podkladech je otevřený bod / čeká na doplnění." : undefined,
+    notes: [notesLine ? clamp(notesLine, 260) : hasWaiting ? "V podkladech je otevřený bod / čeká na doplnění." : "", scaffoldNote].filter(Boolean).join(" · ").slice(0, 520) || undefined,
     source_refs: sourceRefs,
     image_refs: imageRefs,
     nav_key: app === "admin" ? page.bookSlug : undefined,

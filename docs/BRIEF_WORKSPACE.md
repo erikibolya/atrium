@@ -236,9 +236,10 @@ The v2 slice turns the workspace into a source-driven functional map + mockup pi
 Honest limitations of v2: BookStack page text is parsed structurally and representative
 screenshots were inspected for shell/layout alignment, but all 1,393 images were not OCR'd; mockup
 content is a static wireframe from source text (sample rows are explicitly labelled when the page
-has no concrete data); route `/app/book/page` identities are scaffold paths, not guaranteed final
-ASP.NET routes; AI generation/analyze jobs, artifact-store prototype storage and progressive wave
-materialisation remain later slices. No ActiJobs tasks were created or processed.
+has no concrete data); 252 of 299 screens are mapped to actual Razor routes/paths from the repo
+scaffold (`/hledani`, `/tikety`, `/nabidky/...`, `/ucet/...`) and the remaining 47 keep synthetic
+`/app/book/page` identities; AI generation/analyze jobs, artifact-store prototype storage and
+progressive wave materialisation remain later slices. No ActiJobs tasks were created or processed.
 
 ## 6. Mock project and first implementation slice
 

@@ -36,6 +36,12 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     expect((master.spec_edges ?? []).length).toBeGreaterThanOrEqual(600);
     expect((master.spec_nodes ?? []).filter((node) => node.kind === "integration").length).toBeGreaterThanOrEqual(20);
     expect((master.spec_edges ?? []).filter((edge) => edge.kind === "cross_app").length).toBeGreaterThanOrEqual(50);
+    const scaffoldMapped = (master.screens ?? []).filter((screen) =>
+      (screen.source_refs ?? []).some((ref) => ref.label.startsWith("Razor:")),
+    );
+    expect(scaffoldMapped.length).toBeGreaterThanOrEqual(200);
+    expect(master.screens?.find((screen) => screen.book_slug === "hledani")?.route).toBe("/hledani");
+    expect(master.screens?.find((screen) => screen.book_slug === "home")?.route).toBe("/");
     expect(master.diagrams?.length).toBeGreaterThanOrEqual(4);
     expect(master.data_models?.[0]?.entities?.length).toBe(40);
     expect(master.data_models?.[0]?.relations?.length).toBeGreaterThanOrEqual(50);

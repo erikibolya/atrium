@@ -74,8 +74,9 @@ to files for offline review.
 - Some BookStack pages are placeholders (`služby/*`, `Homepage admina`, etc.); the generator marks
   them `needs_decision` / `partial` and uses a clearly labelled sample layout block when the page
   has no concrete block structure.
-- Route strings `/app/book/page` are scaffold identities, not guaranteed final ASP.NET routes; the
-  repo scaffold JSON contains the actual controller/Razor route inventory for later mapping.
+- 252 of 299 screens map to actual Razor routes/paths from `repo-scaffold.json` and carry a
+  `Razor: <path>` source ref; the remaining 47 (mostly placeholders or cross-app Zadaní) keep
+  synthetic `/app/book/page` scaffold identities.
 - Cross-app flows come from `bookstack-structure.json`; missing target pages are skipped and the
   export validation will fail on dangling references.
 - Generation/analyze jobs, artifact-store prototype storage and wave materialisation remain later
