@@ -816,6 +816,10 @@ Shape types:
   web captures, tool outputs) is returned as data with clear boundaries and never interpreted as
   instructions by server-side automation. Token/scope errors follow §3.3 (401/403/404); rate
   limits and payload caps apply identically to REST.
+- Brief v2 workspace limits: 8 MiB serialized workspace JSON (DB check raised by migration
+  `0041_brief_workspace_v2.sql`), 12 MiB Brief HTTP JSON body cap, and MCP request/response caps
+  of 12 MiB / 8 MiB so full multi-app brief workspaces can be read and draft-updated through
+  `atrium_brief_get` / `atrium_brief_update_draft`.
 
 ## 10. Change control
 

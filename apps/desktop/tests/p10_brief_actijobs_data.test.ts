@@ -73,17 +73,17 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
         expect(nodeIds.has(edge.from), `edge from ${edge.id}`).toBe(true);
         expect(nodeIds.has(edge.to), `edge to ${edge.id}`).toBe(true);
       }
-      const highlightedAction = required.find(
-        (node) => node.kind === "action" && node.screen_id && node.element_id,
-      );
-      if (highlightedAction) {
-        const screen = (workspace.screens ?? []).find((item) => item.id === highlightedAction.screen_id);
-        expect(screen).toBeTruthy();
+      const screenById = new Map((workspace.screens ?? []).map((screen) => [screen.id, screen]));
+      const interactive = required.filter((node) => ["action", "rule", "state"].includes(node.kind));
+      expect(interactive.length).toBeGreaterThan(50);
+      for (const node of interactive) {
+        const screen = screenById.get(node.screen_id!);
+        expect(screen, `${node.id} -> ${node.screen_id}`).toBeTruthy();
         const html = renderWireframeHtml(screen!, {
-          highlightElementId: highlightedAction.element_id,
-          highlightLabel: highlightedAction.title,
+          highlightElementId: node.element_id,
+          highlightLabel: node.title,
         });
-        expect(html).toContain("data-atrium-highlight=\"true\"");
+        expect(html, `${node.id} highlight`).toContain("data-atrium-highlight=\"true\"");
       }
       for (const screen of workspace.screens ?? []) {
         expect(screen.sections.length, screen.id).toBeGreaterThan(0);

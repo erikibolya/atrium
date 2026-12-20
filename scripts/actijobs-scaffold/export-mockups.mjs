@@ -41,6 +41,7 @@ for (const [variantName, variant] of Object.entries(built.variants)) {
     if (!nodeIds.has(edge.from)) errors.push(`${variantName}: edge ${edge.id} missing from ${edge.from}`);
     if (!nodeIds.has(edge.to)) errors.push(`${variantName}: edge ${edge.id} missing to ${edge.to}`);
   }
+  const screenById = new Map(w.screens.map((screen) => [screen.id, screen]));
   for (const screen of w.screens) {
     if (!screen.sections?.length) errors.push(`${variantName}: screen ${screen.id} has no sections`);
     if (!(screen.source_refs?.length ?? 0)) errors.push(`${variantName}: screen ${screen.id} has no source refs`);
@@ -49,6 +50,22 @@ for (const [variantName, variant] of Object.entries(built.variants)) {
     if (bytes > WIREFRAME_HTML_MAX_BYTES) errors.push(`${variantName}: screen ${screen.id} HTML ${bytes} exceeds cap`);
     if (!html.includes("<!doctype html>")) errors.push(`${variantName}: screen ${screen.id} missing doctype`);
     if (!html.includes("Statický HTML náčrt")) errors.push(`${variantName}: screen ${screen.id} missing static wireframe banner`);
+  }
+  for (const node of w.spec_nodes) {
+    if (!["action", "rule", "state"].includes(node.kind)) continue;
+    const screen = screenById.get(node.screen_id);
+    if (!screen) {
+      errors.push(`${variantName}: ${node.kind} ${node.id} has no linked screen`);
+      continue;
+    }
+    const html = renderWireframeHtml(screen, {
+      appName: screen.app_key,
+      highlightElementId: node.element_id,
+      highlightLabel: node.title,
+    });
+    if (!html.includes('data-atrium-highlight="true"')) {
+      errors.push(`${variantName}: ${node.kind} ${node.id} mockup has no highlight anchor`);
+    }
   }
   const pages = w.spec_nodes.filter((node) => node.kind === "page");
   const actions = w.spec_nodes.filter((node) => node.kind === "action");

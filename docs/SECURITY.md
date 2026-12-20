@@ -80,6 +80,8 @@ Boundary rules:
   Brief clickable prototypes load from the read-only `atriumproto:` Tauri protocol in a
   `sandbox="allow-scripts"` iframe (no `allow-same-origin`) with a `default-src 'none'` /
   `connect-src 'none'` response CSP and a 45 KiB payload cap; the app CSP only adds the frame source.
+- Brief workspace JSON is bounded to 8 MiB (REST body 12 MiB, MCP request/response 12/8 MiB);
+  generated wireframe HTML is compacted to stay under 45 KiB and never embeds remote assets/scripts.
 
 ## 4. Risks and mitigations
 

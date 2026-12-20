@@ -432,6 +432,7 @@ function buildScreenForPage(page, app, bookSlug) {
   const states = extractStates(page, parsed);
   const fields = ["form", "wizard"].includes(layout) ? extractFields(page) : [];
   const sections = [];
+  const sectionByHeading = new Map();
   let sectionCounter = 1;
   const nextId = () => `sec-${sectionCounter++}`;
 
@@ -483,6 +484,7 @@ function buildScreenForPage(page, app, bookSlug) {
       if (items.length > 1 && items.length <= 8) sectionSpec.items = items;
     }
     sections.push(sectionSpec);
+    sectionByHeading.set(heading, sectionSpec.id);
   }
 
   if (fields.length > 0) {
@@ -612,7 +614,7 @@ function buildScreenForPage(page, app, bookSlug) {
     image_refs: imageRefs,
     nav_key: app === "admin" ? page.bookSlug : undefined,
   };
-  return { screen, layout, sections, finalActions, states, parsed, hasWaiting };
+  return { screen, layout, sections, finalActions, states, parsed, hasWaiting, sectionByHeading };
 }
 
 function appLayoutPath(app) {
@@ -825,17 +827,24 @@ function buildBookstackModel() {
     candidates.slice(0, 18).forEach((candidate, index) => {
       let elementId;
       const matchingActionIndex = info.finalActions.findIndex((label) => candidate.text.toLowerCase().includes(label.toLowerCase()));
-      if (matchingActionIndex >= 0) {
+      const heroActionLimit = info.layout === "public_home" ? (info.sections.find((section) => section.kind === "hero")?.actions?.length ?? 2) : Number.MAX_SAFE_INTEGER;
+      if (matchingActionIndex >= 0 && matchingActionIndex < heroActionLimit) {
         elementId = `act-${matchingActionIndex}`;
       } else {
-        // Link to a matching section title when possible.
-        const sectionHit = info.sections.find(
-          (section) =>
-            section.title &&
-            candidate.heading &&
-            section.title.toLowerCase().includes(candidate.heading.toLowerCase().split(" ")[0] ?? "___"),
-        );
-        if (sectionHit) elementId = sectionHit.id;
+        const lookupKeys = [candidate.heading, candidate.sourceHeading].filter(Boolean);
+        let mapped = null;
+        for (const key of lookupKeys) {
+          mapped = info.sectionByHeading.get(key) ?? null;
+          if (mapped) break;
+        }
+        if (!mapped) {
+          const headingToken = (candidate.heading || candidate.sourceHeading || "").toLowerCase().split(/\s+/)[0] ?? "";
+          const sectionHit = info.sections.find(
+            (section) => headingToken.length >= 3 && section.title && section.title.toLowerCase().includes(headingToken),
+          );
+          mapped = sectionHit?.id ?? info.sections[0]?.id ?? "sec-1";
+        }
+        elementId = mapped;
       }
       const actionNode = {
         id: `act-${page.bookSlug}-${page.slug}-${index}`,
