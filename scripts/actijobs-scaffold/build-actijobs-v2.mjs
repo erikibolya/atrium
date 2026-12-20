@@ -844,6 +844,34 @@ function findCandidateAnchor(sectionSpec, candidate) {
   return null;
 }
 
+function disambiguateCandidateTitles(candidates) {
+  const counts = new Map();
+  for (const candidate of candidates) {
+    const key = normalizeAnchorText(candidate.title);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const used = new Set();
+  const result = [];
+  for (const candidate of candidates) {
+    const key = normalizeAnchorText(candidate.title);
+    const duplicate = (counts.get(key) ?? 0) > 1;
+    let base = candidate.title;
+    if (duplicate) {
+      const heading = clamp(normalizeAnchorText(candidate.heading || candidate.sourceHeading), 44);
+      base = clamp(heading ? `${candidate.title} – ${candidate.heading || candidate.sourceHeading}` : candidate.title, 104);
+    }
+    let title = base;
+    let suffix = 2;
+    while (used.has(normalizeAnchorText(title))) {
+      title = clamp(`${base} (${suffix})`, 104);
+      suffix += 1;
+    }
+    used.add(normalizeAnchorText(title));
+    result.push(title === candidate.title ? candidate : { ...candidate, title });
+  }
+  return result;
+}
+
 function extractPageActionCandidates(page, parsed, screenInfo) {
   const candidates = [];
   const seen = new Set();
@@ -1020,7 +1048,9 @@ function buildBookstackModel() {
     };
     nodes.push(pageNode);
 
-    const candidates = extractPageActionCandidates(page, info.parsed, info);
+    const candidates = disambiguateCandidateTitles(
+      extractPageActionCandidates(page, info.parsed, info),
+    );
     actionCandidatesByPage.set(pid, candidates);
     const usedActionLabels = new Set();
     candidates.slice(0, 18).forEach((candidate, index) => {

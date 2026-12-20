@@ -75,6 +75,16 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
       node.screen_id === tableScreen?.id && node.title.includes("Aktivníano"),
     );
     expect(noisyTableActions).toEqual([]);
+    // Interactive children under one page must have unique visible titles.
+    const childTitleKeys = new Set<string>();
+    const duplicateTitles: string[] = [];
+    for (const node of master.spec_nodes ?? []) {
+      if (!["action", "rule", "state"].includes(node.kind)) continue;
+      const key = `${node.parent_id}|${String(node.title).trim().toLocaleLowerCase("cs")}`;
+      if (childTitleKeys.has(key)) duplicateTitles.push(key);
+      childTitleKeys.add(key);
+    }
+    expect(duplicateTitles).toEqual([]);
     // Generic fallback action bars respect the screen layout instead of always showing Filtry/Hledat.
     const publicSettings = master.screens?.find(
       (screen) => screen.id === "screen-muj-ucet-oX5-profil-uchazece",
