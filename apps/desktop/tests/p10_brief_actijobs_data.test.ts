@@ -65,6 +65,7 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     expect(master.screens?.find((screen) => screen.book_slug === "home")?.route).toBe("/");
     expect(master.diagrams?.length).toBeGreaterThanOrEqual(4);
     expect(master.data_models?.[0]?.entities?.length).toBe(40);
+    expect(master.data_models?.[0]?.entities?.reduce((total, entity) => total + (entity.columns?.length ?? 0), 0)).toBe(611);
     expect(master.data_models?.[0]?.relations?.length).toBeGreaterThanOrEqual(50);
     expect(master.overview?.apps?.map((app) => app.key)).toEqual(["admin", "business", "public"]);
     const adminApp = master.overview?.apps?.find((app) => app.key === "admin");

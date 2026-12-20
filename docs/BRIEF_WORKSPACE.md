@@ -209,8 +209,9 @@ The v2 slice turns the workspace into a source-driven functional map + mockup pi
   map** with bounded drill-down (portfolio → app → book → page → action/rule/state), breadcrumbs,
   search, filters, cross-app boundary nodes and linked mockup inspector; **Catalog** virtualized
   tree with editable detail and mockup; **Flows & algorithms**/curated diagrams on React Flow;
-  **Data model** ER React Flow canvas with entity cards, PK/FK/type markers, cardinality edges,
-  neighborhood scope for large models, search, inspector/table editing; **Prototype** gallery for
+  **Data model** ER React Flow canvas with 40 entity cards / all 611 EF columns (PK/FK/type
+  markers), 60 cardinality edges, neighborhood scope for large models, search (also read-only),
+  inspector/table editing and relation column refs kept in sync on rename; **Prototype** gallery for
   searchable 299 screens with preview/fullscreen/HTML code/copy/download; existing Plan and
   Sources/Agents tabs.
 - **Source pipeline** (offline, deterministic, read-only against sources):

@@ -1215,16 +1215,14 @@ function buildDataModelFromScaffold(scaffold) {
     const prioritized = [
       ...rawColumns.filter((column) => column.key),
       ...rawColumns.filter((column) => !column.key && column.fk_hint),
-      ...rawColumns.filter((column) => !column.key && !column.fk_hint && !column.owned && !String(column.notes ?? "").includes("owned")),
+      ...rawColumns.filter((column) => !column.key && !column.fk_hint),
     ];
     const chosen = [];
     const seenColumns = new Set();
     for (const column of prioritized) {
       if (seenColumns.has(column.name)) continue;
-      if (chosen.length >= 9 && !column.key && !column.fk_hint) break;
       chosen.push(column);
       seenColumns.add(column.name);
-      if (chosen.length >= 11) break;
     }
     mappedEntities.push({
       id: entityId,
@@ -1240,6 +1238,7 @@ function buildDataModelFromScaffold(scaffold) {
         default: null,
         notes: [
           column.fk_hint ? `FK → ${column.fk_hint}` : "",
+          column.owned ? "owned" : "",
           column.notes ? String(column.notes) : "",
         ]
           .filter(Boolean)
@@ -1269,7 +1268,7 @@ function buildDataModelFromScaffold(scaffold) {
     id: "dm-actijobs",
     title: "ActiJobs – datový model (repo scaffold)",
     description:
-      "Entity a vazby extrahované read-only z EF modelů v Repo ActiJobs (Database/Models, Admin.Database/Models, DbContexty). Zobrazeny jsou klíčové sloupce (PK/FK + reprezentativní hodnoty), plný počet sloupců je v repo-scaffold.json.",
+      "Entity a vazby extrahované read-only z EF modelů v Repo ActiJobs (Database/Models, Admin.Database/Models, DbContexty). Zahrnuty jsou všechny sloupce (PK/FK první, celkem 611) a 60 vazeb mezi 40 entitami; zdrojový scaffold je v repo-scaffold.json.",
     entities: mappedEntities,
     relations,
   };
