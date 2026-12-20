@@ -42,7 +42,7 @@ serveru. Datové briefy v produkci jsou ze seedu `49ff328` (master rev 15, app r
 
 ## Ověření
 
-- Desktop: 58 souborů / 450 testů zelených, `tsc --noEmit` čistý, produkční Vite build OK.
+- Desktop: 58 souborů / **452 testů zelených**, `tsc --noEmit` čistý, produkční Vite build OK.
 - Rust: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` čisté;
   `cargo test -p atrium-core -p atrium-contracts` zelené; `p8_01_http` 4/4 (včetně malformed v2 422).
 - Generátor: `export-mockups.mjs` validation OK (reference, anchors, 45 KiB cap); master 3.73 MB.
@@ -52,7 +52,8 @@ serveru. Datové briefy v produkci jsou ze seedu `49ff328` (master rev 15, app r
 - Live desktop (instalovaný `C:\Users\eriki\AppData\Local\Atrium\atrium-desktop.exe`): Overview,
   Functional map (469 uzlů, 100% coverage), Catalog (expand all 469 řádků, shared selection),
   mockup iframe `atriumproto://`, ER (46 entit v modelu, fokus 13), Prototype gallery (52 screens),
-  Agents & sources (10 zdrojů, usage counts). Desktop po testu zastaven, port 9222 bez listeneru;
+  Agents & sources (10 zdrojů, usage counts); app karta Publicu „Otevřít v katalogu“ otevře Catalog
+  filtrovaný na `public` (selected `public-root`, 469/469 uzlů). Desktop po testu zastaven, port 9222 bez listeneru;
   live znovu ověřena tabulka „Stavy a pravidla“ v Business prototypu (iframe HTML 19 958 B,
   `<table>` s 8 řádky, bez zploštěného `Aktivníano` textu); live ověřen i per-item highlight
   v Public Catalogu (`act-registrace-a-prihlaseni-0wt-registrace-5` → `sec-2-item-0` s třídou
