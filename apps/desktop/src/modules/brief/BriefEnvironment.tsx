@@ -206,6 +206,15 @@ export function BriefEnvironment({
         >
           {title}
         </h2>
+        {workspace.app_scope ? (
+          <Badge
+            variant="outline"
+            data-brief-app-scope={workspace.app_scope}
+            title={t("brief.env.map.app")}
+          >
+            {workspace.app_scope}
+          </Badge>
+        ) : null}
         <Badge
           variant={modeTone}
           data-brief-mode-badge={mode ?? "unknown"}

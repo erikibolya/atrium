@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 // @ts-expect-error - plain Node scaffold script without emitted TypeScript declarations
 import { buildActijobsV2 as buildRaw } from "../../../scripts/actijobs-scaffold/build-actijobs-v2.mjs";
+// @ts-expect-error - plain Node scaffold script without emitted TypeScript declarations
+import { buildDemoV2 } from "../../../scripts/brief-demo/build-demo-v2.mjs";
 import type { BriefWorkspaceView } from "../src/modules/brief/types";
 import { renderWireframeHtml, WIREFRAME_HTML_MAX_BYTES } from "../src/modules/brief/wireframe";
 
@@ -32,6 +34,8 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     expect(master.screens?.length).toBe(299);
     expect((master.spec_nodes ?? []).length).toBeGreaterThanOrEqual(2200);
     expect((master.spec_edges ?? []).length).toBeGreaterThanOrEqual(600);
+    expect((master.spec_nodes ?? []).filter((node) => node.kind === "integration").length).toBeGreaterThanOrEqual(20);
+    expect((master.spec_edges ?? []).filter((edge) => edge.kind === "cross_app").length).toBeGreaterThanOrEqual(50);
     expect(master.diagrams?.length).toBeGreaterThanOrEqual(4);
     expect(master.data_models?.[0]?.entities?.length).toBe(40);
     expect(master.data_models?.[0]?.relations?.length).toBeGreaterThanOrEqual(50);
@@ -63,6 +67,18 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
         expect(nodeIds.has(edge.from), `edge from ${edge.id}`).toBe(true);
         expect(nodeIds.has(edge.to), `edge to ${edge.id}`).toBe(true);
       }
+      const highlightedAction = required.find(
+        (node) => node.kind === "action" && node.screen_id && node.element_id,
+      );
+      if (highlightedAction) {
+        const screen = (workspace.screens ?? []).find((item) => item.id === highlightedAction.screen_id);
+        expect(screen).toBeTruthy();
+        const html = renderWireframeHtml(screen!, {
+          highlightElementId: highlightedAction.element_id,
+          highlightLabel: highlightedAction.title,
+        });
+        expect(html).toContain("data-atrium-highlight=\"true\"");
+      }
       for (const screen of workspace.screens ?? []) {
         expect(screen.sections.length, screen.id).toBeGreaterThan(0);
         expect(screen.source_refs?.length ?? 0, screen.id).toBeGreaterThan(0);
@@ -86,9 +102,22 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
       expect((workspace.spec_nodes ?? []).some((node) => node.kind === "external")).toBe(true);
       expect((workspace.overview?.sources ?? []).every((source) => source.kind !== "prompt")).toBe(true);
       expect(workspace.overview?.team_notes?.join(" ")).toContain("loop");
+      expect((workspace.plan?.tasks ?? []).length).toBeLessThan((built.variants.master.workspace.plan?.tasks ?? []).length);
+      expect((workspace.plan?.waves ?? []).length).toBeLessThan((built.variants.master.workspace.plan?.waves ?? []).length);
     }
     const adminNodes = built.variants.admin.workspace.spec_nodes ?? [];
     expect(adminNodes.every((node) => node.kind === "external" || node.app_key === "admin" || node.app_key === "cross")).toBe(true);
     expect(built.sizes.master).toBeLessThan(8 * 1024 * 1024);
+  });
+
+  it("builds the curated mock demonstration workspace from the same source pipeline", () => {
+    const demo = buildDemoV2() as { workspace: BriefWorkspaceView; stats: { nodes: number; screens: number; bytes: number } };
+    expect(demo.workspace.mode).toBe("mock");
+    expect(demo.stats.screens).toBe(104);
+    expect(demo.stats.nodes).toBeGreaterThanOrEqual(1000);
+    expect(demo.stats.bytes).toBeLessThan(4 * 1024 * 1024);
+    expect((demo.workspace.overview?.team_notes ?? []).join(" ")).toContain("Mock");
+    expect((demo.workspace.overview?.apps ?? []).every((app) => !app.project_id && !app.brief_id)).toBe(true);
+    expect((demo.workspace.spec_edges ?? []).filter((edge) => edge.kind === "cross_app").length).toBeGreaterThan(0);
   });
 });

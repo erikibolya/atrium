@@ -18,6 +18,12 @@ try {
 } catch {
   repoScaffold = null;
 }
+let bookstackStructure = null;
+try {
+  bookstackStructure = JSON.parse(fs.readFileSync(path.join(here, "bookstack-structure.json"), "utf8"));
+} catch {
+  bookstackStructure = null;
+}
 
 const APP_ORDER = ["admin", "business", "public"];
 const APP_META = {
@@ -276,7 +282,13 @@ function inferLayout(page, bookSlug, app) {
   }
   if (app === "business") {
     if (/předstránka|predstranka|přehled uživatele|členství|clenstvi/.test(title)) return "dashboard";
+    if (/pro firmy/.test(title)) return "public_home";
     if (/ceník|cenik|porovnání|porovnani/.test(title)) return "pricing";
+    if (/nákup služeb|nakup sluzeb|souhrn|rekapitulace|objednávka|objednavka|offline převod|offline prevod|nabídka na míru|nabidka na miru|průvodce|pruvodce|inzerce|zvýhodnění|zvysovani|zvýhodněni|proces nákupu|proces nakupu/.test(title) && !/stránky|stranky|stavy|podmíněný|podmineny/.test(title)) return "wizard";
+    if (/rozcestník|rozcestnik/.test(title)) return "settings";
+    if (/smazat|zrušení účtu|zruseni uctu|nelze přidat|nelze pridat|nepodařilo se ověřit|nepodarilo se overit|kopírování nabídky|kopirovani nabidky|potvrzující stránka|potvrzujici stranka|podmíněný|podmineny|nepodmíněný|nepodmineny|nedokončená online platba|nedokoncena online platba/.test(title)) return "modal";
+    if (/logo|firma – změna|firma – zmena|další údaje|dalsi udaje/.test(title)) return "form";
+    if (/stavy a pravidla|stavy nabídky|stavy nabidky/.test(title)) return "detail";
     if (/nová nabídka|nova nabidka|základní údaje|kde se práce|nastavení a parametry|vzdělání|znalost jazyků|řidičské|mzda a benefity|inzerent a kontakt|popis nabídky|dokončení registrace|vyplnění státu|společnost byla/.test(title)) {
       return /dokončení registrace|vyplnění státu|společnost byla|společnost nebyla/.test(title) ? "wizard" : "form";
     }
@@ -287,7 +299,11 @@ function inferLayout(page, bookSlug, app) {
     return /formulář|formular|editor|základní|popis/.test(text.slice(0, 500)) ? "form" : "generic";
   }
   // admin
+  if (/homepage/.test(title)) return "dashboard";
   if (/rozcestník|rozcestnik|přehled nastavení|navigace/.test(title)) return "settings";
+  if (/tikety – |tikety - |inzerce – odpovědi|inzerce - odpovedi|objednávky – stavy|objednavky - stavy|převystavení a dobropis|prevystaveni a dobropis|služby|sluzby|členství|clenstvi|actibony|typy inzercí|typy inzerci|ceníky|ceniky/.test(title)) return "detail";
+  if (/řady kódů|rady kodu|zprávy k odeslání|zpravy k odeslani|odeslané zprávy|odeslane zpravy/.test(title)) return "list";
+  if (/odblokovat nabídku/.test(title)) return "modal";
   if (/smazání|smazani|potvrzovací|potvrzovaci|modální|modalni|okna|potvrzení|potvrzeni/.test(title)) return "modal";
   if (/přidání|pridani|úprava|uprava|tvorba|editor|založení|zalozeni|detailu|nastavení účtu|zmena|změna/.test(title) && !/detail/.test(title)) return "form";
   if (/výpis|vypis|hledání|hledani|hierarchie|seznam|přehled|prehled|filtry/.test(title)) return "list";
@@ -837,21 +853,77 @@ function buildBookstackModel() {
     }
   }
 
+  // Platform / cross-app integration root (always present; repo projects are attached below).
+  nodes.push({
+    id: "platform-root",
+    parent_id: "shelf-zadani",
+    app_key: "cross",
+    kind: "platform",
+    title: "ActiJobs – platforma, integrace a cross-app toky",
+    summary: "Sdílená knihovna Au.Net/Au.Net.UI, identity, úložiště, integrace a kurátorské cross-app procesy mezi Admin, Business a Public.",
+    detail:
+      "Repo scaffold obsahuje solution projekty, sdílené Au.Net balíčky, DbContexty, controllery a Blazor klienty. Cross-app toky jsou odvozené z strukturované mapy BookStacku (bookstack-structure.json) včetně citací a otevřených otázek.",
+    status: "documented",
+    source_refs: [{ kind: "repository", label: "Repo ActiJobs (solution a projekty)", path: "Release.sln" }],
+    order: 90,
+  });
+
+  // Curated cross-app flows from the structured BookStack domain map (source-backed).
+  let xrefIndex = 0;
+  for (const reference of bookstackStructure?.cross_app_references ?? []) {
+    const fromPages = (reference.from ?? [])
+      .map((ref) => pageByBookAndSlug.get(`${ref.book}/${ref.page}`))
+      .filter(Boolean);
+    const toPages = (reference.to ?? [])
+      .map((ref) => pageByBookAndSlug.get(`${ref.book}/${ref.page}`))
+      .filter(Boolean);
+    if (fromPages.length === 0 || toPages.length === 0) continue;
+    const fromPage = fromPages[0];
+    const fromApp = SHELF_META[fromPage.shelf]?.app ?? "cross";
+    const targetPages = toPages.filter((page) => (SHELF_META[page.shelf]?.app ?? "cross") !== fromApp).slice(0, 3);
+    if (targetPages.length === 0) continue;
+    const xrefId = `xref-${reference.id}`;
+    const refUrls = new Map();
+    for (const page of [...fromPages, ...toPages].slice(0, 5)) {
+      refUrls.set(page.url, { kind: "bookstack", label: `BookStack: ${page.title}`, url: page.url });
+    }
+    nodes.push({
+      id: xrefId,
+      parent_id: "platform-root",
+      app_key: "cross",
+      kind: "integration",
+      title: clamp(reference.flow ?? reference.id, 140),
+      summary: clamp(reference.gap ?? "Cross-app proces mezi aplikacemi ActiJobs.", 220),
+      detail: `Cross-app tok: ${reference.flow ?? reference.id}${reference.evidence ? `
+Důkazy: ${clamp(reference.evidence, 420)}` : ""}${reference.gap ? `
+Otevřená otázka: ${clamp(reference.gap, 260)}` : ""}`,
+      status: reference.gap ? "needs_decision" : "documented",
+      source_refs: [...refUrls.values()],
+      tags: ["cross_app", "integration"],
+      order: 100 + xrefIndex,
+    });
+    xrefIndex += 1;
+    addEdge({
+      id: `edge-xref-in-${reference.id}`,
+      from: pageNodeId(fromPage),
+      to: xrefId,
+      kind: "cross_app",
+      label: `↗ ${clamp(APP_META[fromApp]?.label ?? "Cross-app", 20)} → ${clamp(APP_META[SHELF_META[targetPages[0].shelf]?.app ?? "cross"]?.label ?? "Společné", 20)}`,
+    });
+    for (const target of targetPages) {
+      const toApp = SHELF_META[target.shelf]?.app ?? "cross";
+      addEdge({
+        id: `edge-xref-out-${reference.id}-${pageNodeId(target)}`,
+        from: xrefId,
+        to: pageNodeId(target),
+        kind: "cross_app",
+        label: `↗ ${APP_META[toApp]?.label ?? "Společné"}: ${clamp(target.title, 42)}`,
+      });
+    }
+  }
+
   // Support / integration nodes (architecture / platform) anchored in repo scaffold.
   if (repoScaffold) {
-    nodes.push({
-      id: "platform-root",
-      parent_id: "shelf-zadani",
-      app_key: "cross",
-      kind: "platform",
-      title: "ActiJobs – platforma a integrace",
-      summary: "Sdílená knihovna Au.Net/Au.Net.UI, identity, PostgreSQL, MongoDB, Redis, Aspire, Infisical, platební a e-mailové integrace.",
-      detail:
-        "Repo scaffold obsahuje solution projekty, sdílené Au.Net balíčky, 3 DbContexty, controllery a Blazor klienty. Platformní integrace jsou popsány v BookStack Zadání a v PLAN.md.",
-      status: "documented",
-      source_refs: [{ kind: "repository", label: "Repo ActiJobs (solution a projekty)", path: "Release.sln" }],
-      order: 90,
-    });
     for (const project of repoScaffold.projects ?? []) {
       if (!/Server|AppHost|Blazor|Database/i.test(project.name)) continue;
       nodes.push({
@@ -1196,6 +1268,7 @@ function makeBaseOverview({ appFilter, projectRefs }) {
           `${APP_META[appKey].name} je samostatný Atrium subprojekt; loop je pozastaven a nejsou vytvořené žádné úkoly.`,
           APP_META[appKey].team,
           "Cross-app kroky odkazují na ostatní aplikace ActiJobs; v master briefu jsou dostupné i jejich detaily.",
+          "Plán tohoto app briefu obsahuje discovery + vlny této aplikace; integrační/release vlna a plán ostatních aplikací jsou v master briefu.",
         ],
   };
 }
@@ -1279,7 +1352,25 @@ function buildWorkspaceVariant({ appFilter, model, projectRefs }) {
   }
 
   const diagrams = [...(demoWorkspace.diagrams ?? []), CROSS_APP_DIAGRAM];
-  const plan = buildPlan();
+  const fullPlan = buildPlan();
+  const plan = isMaster
+    ? fullPlan
+    : (() => {
+        const appWaveIds = {
+          admin: new Set(["aj-w0", "aj-w3"]),
+          business: new Set(["aj-w0", "aj-w2"]),
+          public: new Set(["aj-w0", "aj-w1"]),
+        }[appFilter] ?? new Set();
+        const waves = (fullPlan.waves ?? []).filter((wave) => appWaveIds.has(wave.id));
+        const milestones = (fullPlan.milestones ?? [])
+          .map((milestone) => ({
+            ...milestone,
+            wave_ids: (milestone.wave_ids ?? []).filter((id) => appWaveIds.has(id)),
+          }))
+          .filter((milestone) => (milestone.wave_ids?.length ?? 0) > 0);
+        const tasks = (fullPlan.tasks ?? []).filter((task) => appWaveIds.has(task.wave_id));
+        return { ...fullPlan, milestones, waves, tasks };
+      })();
   const specStats = {
     nodes: nodes.length,
     edges: edges.length,

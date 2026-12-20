@@ -794,16 +794,38 @@ export function BriefEnvironmentPrototypeGallery({
                     {t("brief.env.prototype.imagesCount", { count: imageRefs.length })}
                   </h3>
                   <ul className="mt-1 space-y-1">
-                    {imageRefs.map((ref, index) => (
-                      <li
-                        key={`${ref}-${index}`}
-                        data-brief-gallery-image-ref={index}
-                        title={ref}
-                        className="truncate font-mono text-[10px] text-secondary"
-                      >
-                        {ref}
-                      </li>
-                    ))}
+                    {imageRefs.map((ref, index) => {
+                      const separator = ref.indexOf(" | ");
+                      const label = separator >= 0 ? ref.slice(0, separator) : ref;
+                      const rawUrl = separator >= 0 ? ref.slice(separator + 3) : ref;
+                      const href = safeHttpUrl(rawUrl);
+                      return (
+                        <li
+                          key={`${ref}-${index}`}
+                          data-brief-gallery-image-ref={index}
+                          title={ref}
+                          className="truncate font-mono text-[10px] text-secondary"
+                        >
+                          {href ? (
+                            <a
+                              href={href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              data-brief-gallery-image-link="true"
+                              className="inline-flex max-w-full items-center gap-1 text-link underline-offset-2 hover:underline"
+                            >
+                              <ExternalLink className="size-2.5 shrink-0" aria-hidden="true" />
+                              <span className="truncate">
+                                {label}
+                                {label !== href ? ` · ${href}` : ""}
+                              </span>
+                            </a>
+                          ) : (
+                            ref
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               ) : null}

@@ -193,7 +193,15 @@ function renderSection(
       ${section.title ? `<h2>${escapeHtml(clampText(section.title, 140))}</h2>` : ""}
       ${text}
       ${items.length ? `<p class="w-hero-sub">${escapeHtml(items.slice(0, 3).join(" · "))}</p>` : ""}
-      <div class="w-hero-actions">${actions.map((action, index) => `<button type="button" class="w-btn${index === 0 ? " w-primary" : ""}" data-action="${escapeHtml(action)}">${escapeHtml(action)}</button>`).join("")}</div>
+      <div class="w-hero-actions">${actions
+        .map((action, index) => {
+          const id = `act-${index}`;
+          const isHighlight =
+            options.highlightElementId === id ||
+            Boolean(options.highlightLabel && action.toLocaleLowerCase("cs").includes(options.highlightLabel.toLocaleLowerCase("cs")));
+          return `<button type="button" class="w-btn${index === 0 ? " w-primary" : ""}${isHighlight ? " wireframe-highlight" : ""}" data-action="${escapeHtml(action)}" data-atrium-el="${id}"${isHighlight ? ' data-atrium-highlight="true"' : ""}>${escapeHtml(action)}</button>`;
+        })
+        .join("")}</div>
     </section>`;
   }
   if (kind === "notice") {
@@ -312,6 +320,9 @@ button,input,select{font:inherit}.w-top{display:flex;align-items:center;justify-
 .w-bc{font-size:11px;color:#7b8a92;margin-bottom:8px;overflow-wrap:anywhere;max-width:100%}.w-bc strong{color:#0f8f91}.w-toast{position:fixed;right:16px;bottom:16px;background:#23323a;color:#fff;border-radius:4px;padding:9px 13px;font-size:12px;opacity:0;transform:translateY(8px);transition:.18s;pointer-events:none;max-width:320px}.w-toast.show{opacity:1;transform:none}/* atrium-allow-raw-color */
 .w-search{border:1px solid #cfdadd;border-radius:4px;padding:8px 10px;width:100%;margin:8px 0;font-size:12px}/* atrium-allow-raw-color */
 
+.w-sf{border-top:1px solid #e4e8ea;background:#fff;padding:12px 24px;text-align:center;color:#0f8f91;font-size:11px}/* atrium-allow-raw-color */
+.w-sf button{border:0;background:transparent;color:#0f8f91;margin:0 6px;font-size:11px;cursor:pointer}/* atrium-allow-raw-color */
+.w-sf small{display:block;color:#8a979d;margin-top:5px;font-size:9px}/* atrium-allow-raw-color */
 @media(max-width:760px){.w-admin-wrap{display:block}.w-side{width:100%;display:flex;overflow:auto;padding:0;border-right:0;border-bottom:1px solid #e4e8ea}.w-side button{white-space:nowrap;width:auto;padding:9px 12px}.w-main,.w-content{padding:14px}.w-form-grid{grid-template-columns:1fr}.w-top{padding:9px 14px}.w-top-links{display:none}}/* atrium-allow-raw-color */
 `;
 
@@ -405,12 +416,23 @@ function renderAdminSidebar(screen: WireframeScreenSpec): string {
     .join("")}</aside>`;
 }
 
+function renderSiteFooter(appKey: string): string {
+  if (appKey === "public") {
+    return `<div class="w-sf"><button type="button" data-action="Pro firmy">Pro firmy</button><button type="button" data-action="Přihlášení">Přihlášení</button><button type="button" data-action="Registrace">Registrace</button><button type="button" data-action="Podmínky užívání">Podmínky užívání</button><button type="button" data-action="Vložit nabídku">Vložit nabídku</button><button type="button" data-action="Obchodní podmínky">Obchodní podmínky</button><button type="button" data-action="Kontakt">Kontakt</button><small>Copyright © 2015 ActiUnit s.r.o. · ActiUnit</small></div>`;
+  }
+  if (appKey === "business") {
+    return `<div class="w-sf"><button type="button" data-action="Pro uchazeče">Pro uchazeče</button><button type="button" data-action="Obchodní podmínky">Obchodní podmínky</button><button type="button" data-action="Ceník">Ceník</button><button type="button" data-action="Kontakt">Kontakt</button><small>Copyright © 2015 ActiUnit s.r.o. · ActiUnit</small></div>`;
+  }
+  return "";
+}
+
 function renderHtml(screen: WireframeScreenSpec, options: WireframeRenderOptions): string {
   const appKey = screen.app_key || "cross";
   const bare = screen.layout === "search_modal";
   const top = bare ? "" : renderTopbar(appKey, screen, options);
   const body = renderBody(screen, options);
   const shell = appKey === "admin" && !bare ? `<div class="w-admin-wrap">${renderAdminSidebar(screen)}<div class="w-main">${body}</div></div>` : body;
+  const siteFooter = bare ? "" : renderSiteFooter(appKey);
   const footer = renderFooter(screen, options);
   return `<!doctype html>
 <html lang="cs">
@@ -421,7 +443,7 @@ function renderHtml(screen: WireframeScreenSpec, options: WireframeRenderOptions
 <style>${WIREFRAME_CSS}</style>
 </head>
 <body class="${escapeHtml(layoutClass(screen.layout ?? "generic"))} app-${escapeHtml(appKey)}">
-${top}${shell}${footer}
+${top}${shell}${siteFooter}${footer}
 <div class="w-toast" id="w-toast" role="status" aria-live="polite"></div>
 <script>${WIREFRAME_JS}</script>
 </body>
