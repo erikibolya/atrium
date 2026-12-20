@@ -3,7 +3,7 @@
 Větev: `feat/brief-workspace-v2` (lokálně, nepushed). Produkce: https://atrium.ibolya.cz.
 Server image `atrium-server:a12a541`, commit `a12a541` (backend validace/caps); poslední lokální
 commity (`bba8155`, `9aa80b0`, `cf23f56`) jsou desktop/data změny bez potřeby dalšího restartu
-serveru. Datové briefy v produkci jsou ze seedu `fd9663e` (master rev 11, app rev 10, mock rev 10).
+serveru. Datové briefy v produkci jsou ze seedu `bb10066` (master rev 12, app rev 11, mock rev 11).
 
 ## Hotovo
 
@@ -43,7 +43,7 @@ serveru. Datové briefy v produkci jsou ze seedu `fd9663e` (master rev 11, app r
 - Rust: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` čisté;
   `cargo test -p atrium-core -p atrium-contracts` zelené; `p8_01_http` 4/4 (včetně malformed v2 422).
 - Generátor: `export-mockups.mjs` validation OK (reference, anchors, 45 KiB cap); master 3.73 MB.
-- Produkce: `/health/ready` ready; server image `atrium-server:a12a541`; DB briefy v2 rev 10/11,
+- Produkce: `/health/ready` ready; server image `atrium-server:a12a541`; DB briefy v2 rev 11/12,
   5× paused, 0 tasků; seed idempotentní; MCP `initialize` + 31 tools + `atrium_brief_get`
   (1,019,608 B odpověď, workspace 3.73 MB) s dočasným read-only PAT, token revokován.
 - Live desktop (instalovaný `C:\Users\eriki\AppData\Local\Atrium\atrium-desktop.exe`): Overview,
@@ -51,7 +51,9 @@ serveru. Datové briefy v produkci jsou ze seedu `fd9663e` (master rev 11, app r
   mockup iframe `atriumproto://`, ER (40 entit v modelu, fokus 13), Prototype gallery (52 screens),
   Agents & sources (10 zdrojů, usage counts). Desktop po testu zastaven, port 9222 bez listeneru;
   live znovu ověřena tabulka „Stavy a pravidla“ v Business prototypu (iframe HTML 19 958 B,
-  `<table>` s 8 řádky, bez zploštěného `Aktivníano` textu).
+  `<table>` s 8 řádky, bez zploštěného `Aktivníano` textu); live ověřen i per-item highlight
+  v Public Catalogu (`act-registrace-a-prihlaseni-0wt-registrace-5` → `sec-2-item-0` s třídou
+  `wireframe-highlight` v mockup iframe).
 
 ## Známé limity / další slice
 
