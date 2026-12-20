@@ -881,16 +881,61 @@ function buildBookstackModel() {
       if (matchingActionIndex >= 0 && matchingActionIndex < Math.min(heroActionLimit, 6)) {
         elementId = `act-${matchingActionIndex}`;
       } else {
+        const normalizeKey = (value) => String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
         const lookupKeys = [candidate.heading, candidate.sourceHeading].filter(Boolean);
         let mapped = null;
         for (const key of lookupKeys) {
-          mapped = info.sectionByHeading.get(key) ?? null;
+          mapped =
+            info.sectionByHeading.get(key) ??
+            info.sectionByHeading.get(String(key).replace(/\s+/g, " ").trim()) ??
+            null;
           if (mapped) break;
         }
+        const headingText = normalizeKey(candidate.heading || candidate.sourceHeading);
+        if (!mapped && headingText) {
+          const sectionHit = info.sections.find((section) => {
+            const titleKey = normalizeKey(section.title);
+            return (
+              titleKey.length >= 3 &&
+              (titleKey === headingText ||
+                titleKey.startsWith(headingText.slice(0, 28)) ||
+                headingText.startsWith(titleKey))
+            );
+          });
+          mapped = sectionHit?.id ?? null;
+        }
         if (!mapped) {
-          const headingToken = (candidate.heading || candidate.sourceHeading || "").toLowerCase().split(/\s+/)[0] ?? "";
+          const tokens = `${candidate.title ?? ""} ${candidate.text ?? ""}`
+            .toLowerCase()
+            .split(/[^\p{L}\p{N}]+/u)
+            .filter((token) => token.length >= 5);
+          let best = null;
+          let bestScore = 0;
+          for (const section of info.sections) {
+            const haystack = normalizeKey(
+              [
+                section.title,
+                section.text,
+                ...(section.items ?? []),
+                ...(section.actions ?? []),
+                ...(section.fields ?? []),
+              ].join(" "),
+            );
+            const score = [...new Set(tokens)].filter((token) => haystack.includes(token)).length;
+            if (score > bestScore) {
+              best = section;
+              bestScore = score;
+            }
+          }
+          mapped = bestScore >= 2 ? best?.id : null;
+        }
+        if (!mapped) {
+          const headingToken = headingText.split(/\s+/)[0] ?? "";
           const sectionHit = info.sections.find(
-            (section) => headingToken.length >= 3 && section.title && section.title.toLowerCase().includes(headingToken),
+            (section) =>
+              headingToken.length >= 3 &&
+              section.title &&
+              normalizeKey(section.title).includes(headingToken),
           );
           mapped = sectionHit?.id ?? info.sections[0]?.id ?? "sec-1";
         }
