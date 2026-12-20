@@ -225,11 +225,13 @@ The v2 slice turns the workspace into a source-driven functional map + mockup pi
     per-node static HTML files; `seed-v2.mjs` seeds the master project + three app subprojects
     with loops paused and zero tasks.
 - **ActiJobs structure**: master project `ActiJobs` (`actijobs`) holds architecture/cross-app
-  brief (2,270 nodes, 299 screens, 612 edges, 15 cross-app edges, 40 entities, 60 relations,
-  17 plan tasks); independent subprojects `actijobs-admin` (838 nodes / 114 screens),
-  `actijobs-business` (953 / 128), `actijobs-public` (412 / 52) each have their own default
-  team, paused loop, app-scoped brief with external cross-app reference nodes and the shared ER
-  model. Mock demo `actijobs-briefing-demo` gets a curated 104-screen / 1,096-node subset.
+  brief (2,300 nodes, 299 screens, 697 edges, 100 cross-app edges including 26 curated
+  integration-flow nodes, 40 entities, 60 relations, 17 plan tasks); independent subprojects
+  `actijobs-admin` (851 nodes / 114 screens, 7 app tasks), `actijobs-business`
+  (962 / 128, 6 tasks), `actijobs-public` (419 / 52, 6 tasks) each have their own default team,
+  paused loop, app-scoped brief with external cross-app reference nodes, app-scoped plan waves
+  and the shared ER model. Mock demo `actijobs-briefing-demo` gets a curated 104-screen /
+  1,099-node subset.
 
 Honest limitations of v2: BookStack page text is parsed structurally and representative
 screenshots were inspected for shell/layout alignment, but all 1,393 images were not OCR'd; mockup
