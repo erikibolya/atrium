@@ -557,6 +557,9 @@ function extractPageActionCandidates(page, parsed, screenInfo) {
   const add = (sentence, heading, kindHint) => {
     const clean = sentence.replace(/\s+/g, " ").replace(/^[-•]\s*/, "").trim();
     if (clean.length < 16 || /^https?:\/\//i.test(clean)) return;
+    // Documentation meta-notes belong in open questions, not in the clickable function tree.
+    if (/^(Stav dokumentace|Stav k \d|Poznámky:|Terminologie|Odkaz doplníme)/i.test(clean)) return;
+    if (/v podkladech (je|chybí|není)|v mockupu (je|chybí|není)|chybí (podklad|obrazovka|stav|funkcionalita)|stránka zatím/i.test(clean)) return;
     const key = clean.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
@@ -608,7 +611,7 @@ function extractPageActionCandidates(page, parsed, screenInfo) {
     }
   }
   // cap per page to stay bounded while keeping good coverage
-  return candidates.slice(0, 12);
+  return candidates.slice(0, 20);
 }
 
 function buildBookstackModel() {
@@ -726,7 +729,7 @@ function buildBookstackModel() {
     const candidates = extractPageActionCandidates(page, info.parsed, info);
     actionCandidatesByPage.set(pid, candidates);
     const usedActionLabels = new Set();
-    candidates.slice(0, 10).forEach((candidate, index) => {
+    candidates.slice(0, 18).forEach((candidate, index) => {
       let elementId;
       const matchingActionIndex = info.finalActions.findIndex((label) => candidate.text.toLowerCase().includes(label.toLowerCase()));
       if (matchingActionIndex >= 0) {

@@ -38,9 +38,9 @@ What seeding creates:
 
 - `ActiJobs` (`actijobs`) — master brief "architektura a integrace" with the complete 2,300-node
   functional map (299 screens, 697 edges, 100 cross-app links, 40-entity ER model, 17-task plan).
-- `ActiJobs Admin` / `actijobs-admin` — 114 screens, 851 nodes; own default team, paused loop.
-- `ActiJobs Business` / `actijobs-business` — 128 screens, 962 nodes; own default team, paused loop.
-- `ActiJobs Public` / `actijobs-public` — 52 screens, 419 nodes; own default team, paused loop.
+- `ActiJobs Admin` / `actijobs-admin` — 114 screens, 936 nodes; own default team, paused loop.
+- `ActiJobs Business` / `actijobs-business` — 128 screens, 1,138 nodes; own default team, paused loop.
+- `ActiJobs Public` / `actijobs-public` — 52 screens, 447 nodes; own default team, paused loop.
 - App briefs include external cross-app reference nodes and app-scoped plan waves (discovery +
   app waves); integration/release wave lives in the master brief.
 - `scripts/brief-demo/seed.mjs` seeds the mock project from a curated 104-screen subset built by
