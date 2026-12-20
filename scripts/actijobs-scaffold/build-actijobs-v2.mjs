@@ -1348,12 +1348,27 @@ function makeBaseOverview({ appFilter, projectRefs }) {
       "BookStack obrázky jsou součást zadání; některé starší screenshoty se liší od finální navigace – rozhoduje text a finální navigace Adminu.",
     ],
     sources: buildOverviewSources(appFilter),
-    open_questions: [
-      ...new Set([
-        ...(APP_OPEN_QUESTIONS[appKey] ?? []),
-        ...(isMaster ? APP_OPEN_QUESTIONS.cross : []),
-      ]),
-    ].slice(0, 18),
+    open_questions: (() => {
+      const appLabel = isMaster || appKey === "cross" ? "" : APP_META[appKey]?.label ?? "";
+      const structured = (bookstackStructure?.open_questions ?? [])
+        .filter((entry) => {
+          if (!entry?.item) return false;
+          const entryApp = String(entry.app ?? "");
+          if (isMaster || appKey === "cross") return true;
+          return entryApp === "all" || entryApp.includes(appLabel) || entryApp === appLabel;
+        })
+        .map((entry) => {
+          const source = entry.source ? ` [${clamp(entry.source, 60)}]` : "";
+          return clamp(`${entry.item}${source}`, 260);
+        });
+      return [
+        ...new Set([
+          ...(APP_OPEN_QUESTIONS[appKey] ?? []),
+          ...(isMaster ? APP_OPEN_QUESTIONS.cross : []),
+          ...structured,
+        ]),
+      ].slice(0, isMaster ? 32 : 24);
+    })(),
     team_notes: isMaster
       ? [
           "Admin, Business a Public mají v Atrium vlastní subprojekt (actijobs-admin / actijobs-business / actijobs-public) s vlastním týmem a pozastaveným loopem.",

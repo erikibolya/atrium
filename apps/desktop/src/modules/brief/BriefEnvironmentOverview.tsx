@@ -194,8 +194,8 @@ export function BriefEnvironmentOverview({
               <Panel bordered data-brief-open-questions="true">
                 <PanelHeader title={t("brief.env.overview.openQuestions")} actions={<Badge variant="outline">{openQuestions.length}</Badge>} />
                 <PanelBody className="p-3">
-                  <ul role="list" className="space-y-1 text-[11px] leading-snug text-secondary">
-                    {openQuestions.slice(0, 10).map((question, index) => (
+                  <ul role="list" className="max-h-64 space-y-1 overflow-y-auto pr-1 text-[11px] leading-snug text-secondary">
+                    {openQuestions.slice(0, 32).map((question, index) => (
                       <li key={`${question}-${index}`} className="flex gap-1.5">
                         <span aria-hidden="true" className="text-muted">•</span>
                         <span>{question}</span>
