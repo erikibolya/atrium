@@ -173,36 +173,47 @@ function parseSections(page) {
   const headings = (page.headings ?? [])
     .filter((heading) => heading.level > 1)
     .map((heading) => ({ ...heading, text: heading.text.replace(/\s+/g, " ").trim() }));
+  const tableRowMap = new Map();
+  for (const [tableIndex, table] of (page.tables ?? []).entries()) {
+    for (const row of table ?? []) {
+      const key = (row ?? []).join("").replace(/\s+/g, " ").trim();
+      if (key && !tableRowMap.has(key)) tableRowMap.set(key, tableIndex);
+    }
+  }
   let headingIndex = 0;
   const sections = [];
-  let current = { heading: "", level: 0, lines: [] };
+  let current = { heading: "", level: 0, lines: [], tableIndices: new Set() };
   const titleHeading = page.title.replace(/\s+/g, " ").trim();
   for (const line of lines) {
     const nextHeading = headingIndex < headings.length ? headings[headingIndex] : null;
     if (nextHeading) {
       const headingText = nextHeading.text;
       if (line === headingText) {
-        if (current.heading || current.lines.length) sections.push(current);
-        current = { heading: headingText, level: nextHeading.level, lines: [], id: nextHeading.id || "" };
+        if (current.heading || current.lines.length || current.tableIndices.size) sections.push(current);
+        current = { heading: headingText, level: nextHeading.level, lines: [], tableIndices: new Set(), id: nextHeading.id || "" };
         headingIndex += 1;
         continue;
       }
       if (headingText.length >= 3 && line.startsWith(headingText) && line.length > headingText.length) {
         const remainder = line.slice(headingText.length).trim();
         if (remainder.length >= 4 && (/^[A-ZÁ-Ž„(]/.test(remainder) || /^(Co je vidět|Stav:|Poznámky|Položky|Akce|Možnosti)/i.test(remainder))) {
-          if (current.heading || current.lines.length) sections.push(current);
-          current = { heading: headingText, level: nextHeading.level, lines: [remainder], id: nextHeading.id || "" };
+          if (current.heading || current.lines.length || current.tableIndices.size) sections.push(current);
+          current = { heading: headingText, level: nextHeading.level, lines: [remainder], tableIndices: new Set(), id: nextHeading.id || "" };
           headingIndex += 1;
           continue;
         }
       }
+    }
+    if (tableRowMap.has(line)) {
+      current.tableIndices.add(tableRowMap.get(line));
+      continue;
     }
     if (!current.heading && (line === titleHeading || (page.headings?.[0] && line === page.headings[0].text))) {
       continue;
     }
     current.lines.push(line);
   }
-  if (current.heading || current.lines.length) sections.push(current);
+  if (current.heading || current.lines.length || current.tableIndices.size) sections.push(current);
   return sections;
 }
 
@@ -503,7 +514,10 @@ function buildScreenForPage(page, app, bookSlug) {
     if (!heading || /^související$/i.test(heading) || usedHeadings.has(heading)) continue;
     usedHeadings.add(heading);
     const lines = cleanSectionLines(section.lines).filter((line) => line !== heading);
-    if (lines.length === 0) continue;
+    const structuredTables = [...(section.tableIndices ?? [])]
+      .map((tableIndex) => page.tables?.[tableIndex])
+      .filter((table) => Array.isArray(table) && table.length > 0);
+    if (lines.length === 0 && structuredTables.length === 0) continue;
     let kind = sectionKindFor(heading, layout, app);
     if (looksLikeStateHeading(heading) && !/^(stavy|stav)\b/i.test(heading)) {
       kind = "text";
@@ -514,9 +528,22 @@ function buildScreenForPage(page, app, bookSlug) {
     const text = lines.join(" ").trim();
     const sectionSpec = {
       id: nextId(),
-      kind,
+      kind: structuredTables.length > 0 && lines.length === 0 ? "table" : kind,
       title: clamp(heading, 80),
     };
+    if (structuredTables.length > 0) {
+      const table = structuredTables[0].map((row) =>
+        (Array.isArray(row) ? row : [String(row ?? "")]).map((cell) => clamp(cell, 180)),
+      );
+      sectionSpec.table = {
+        headers: (table[0] ?? []).slice(0, 8),
+        rows: table.slice(1),
+      };
+      if (lines.length > 0) sectionSpec.text = clamp(text, 360);
+      sections.push(sectionSpec);
+      sectionByHeading.set(heading, sectionSpec.id);
+      continue;
+    }
     if (kind === "form") {
       const extracted = extractFields({ text: lines.join(" ") });
       sectionSpec.fields = [...new Set([...(extracted.length ? extracted : []), ...fields])].slice(0, 8);

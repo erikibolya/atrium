@@ -136,6 +136,50 @@ describe("Brief v2 static wireframe generator", () => {
     expect(html).toContain("Statický HTML náčrt");
   });
 
+  it("renders structured BookStack tables with escaped headers/cells and bounded rows", () => {
+    const withTable = screen({
+      sections: [
+        {
+          id: "sec-states",
+          kind: "table",
+          title: "Tabulka stavů",
+          table: {
+            headers: ["Stav", "Akce <script>alert(1)</script>"],
+            rows: [
+              ["Aktivní", "ano (Deaktivovat)"],
+              ["Neaktivní", "ne"],
+              ...Array.from({ length: 20 }, (_, index) => [`Stav ${index}`, "ano"]),
+            ],
+          },
+        },
+      ],
+    });
+    const html = renderWireframeHtml(withTable);
+    expect(html).toContain('data-brief-table="true"');
+    expect(html).toContain("<table class=\"w-datatable\"");
+    expect(html).toContain("<th>Stav</th>");
+    expect(html).toContain("Akce &lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).toContain("<td>Aktivní</td>");
+    expect(html).toContain("Zobrazeno prvních 12 z 22 řádků tabulky.");
+    expect((html.match(/<tr>/g) ?? []).length).toBe(13);
+    expect(new TextEncoder().encode(html).length).toBeLessThanOrEqual(WIREFRAME_HTML_MAX_BYTES);
+
+    const malformedTable = screen({
+      sections: [
+        {
+          id: "sec-bad",
+          kind: "table",
+          table: { headers: "bad", rows: { broken: true } } as unknown as {
+            headers?: string[];
+            rows?: string[][];
+          },
+        },
+      ],
+    });
+    expect(() => renderWireframeHtml(malformedTable)).not.toThrow();
+  });
+
   it("survives malformed screens without throwing and clamps every field", () => {
     const malformed = {
       id: 42,

@@ -36,10 +36,10 @@ ATRIUM_PASSWORD_FILE=... node scripts/actijobs-scaffold/seed.mjs   # delegates t
 
 What seeding creates:
 
-- `ActiJobs` (`actijobs`) — master brief "architektura a integrace" with the complete 2,647-node
+- `ActiJobs` (`actijobs`) — master brief "architektura a integrace" with the complete 2,640-node
   functional map (299 screens, 766 edges, 84 cross-app links, 40-entity ER model, 17-task plan).
 - `ActiJobs Admin` / `actijobs-admin` — 114 screens, 1,008 nodes; own default team, paused loop.
-- `ActiJobs Business` / `actijobs-business` — 128 screens, 1,185 nodes; own default team, paused loop.
+- `ActiJobs Business` / `actijobs-business` — 128 screens, 1,179 nodes; own default team, paused loop.
 - `ActiJobs Public` / `actijobs-public` — 52 screens, 469 nodes; own default team, paused loop.
 - App briefs include external cross-app reference nodes and app-scoped plan waves (discovery +
   app waves); integration/release wave lives in the master brief.
@@ -59,8 +59,9 @@ It renders a self-contained wireframe with:
 - the actual BookStack page title, summary, headings, lists, actions, states and source references;
 - deterministic static JS hooks (`data-action`, `data-tab`, `data-filter`, toast) and a highlight
   anchor (`data-atrium-highlight`) for the selected action/rule/state node;
-- a strict 45 KiB cap: oversized pages are compacted deterministically before insertion into the
-  `atriumproto:` sandbox preview protocol.
+- structured BookStack tables are rendered as real HTML tables (headers/rows, bounded and
+  escaped); a strict 45 KiB cap: oversized pages are compacted deterministically before insertion
+  into the `atriumproto:` sandbox preview protocol.
 
 Screens store compact specs (`screens[]` in workspace JSON), not N duplicated HTML blobs. The
 browser renders HTML on demand for the selected screen/node; the export script writes the same HTML

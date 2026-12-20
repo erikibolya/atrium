@@ -14,6 +14,11 @@ export interface WireframeSourceRef {
   note?: string;
 }
 
+export interface WireframeTableSpec {
+  headers?: string[];
+  rows?: string[][];
+}
+
 export interface WireframeSectionSpec {
   id: string;
   kind: string;
@@ -23,6 +28,7 @@ export interface WireframeSectionSpec {
   fields?: string[];
   actions?: string[];
   highlight?: boolean;
+  table?: WireframeTableSpec;
 }
 
 export interface WireframeScreenSpec {
@@ -131,6 +137,35 @@ function activeAdminNav(screen: WireframeScreenSpec): string {
 function layoutClass(layout: string): string {
   const safe = layout.replace(/[^a-z0-9_]/gi, "_");
   return `layout-${safe}`;
+}
+
+function renderDataTable(table: WireframeTableSpec | undefined): string {
+  if (!table || typeof table !== "object") return "";
+  const rawHeaders = Array.isArray(table.headers) ? table.headers : [];
+  const rawRows: unknown[] = Array.isArray(table.rows) ? (table.rows as unknown[]) : [];
+  const headers = rawHeaders.slice(0, 8).map((header) => clampText(header, 80));
+  const rows = rawRows
+    .filter((row): row is unknown[] => Array.isArray(row))
+    .slice(0, 12)
+    .map((row) => row.slice(0, 8).map((cell) => clampText(cell, 160)));
+  if (headers.length === 0 && rows.length === 0) return "";
+  const columnCount = Math.max(headers.length, ...rows.map((row) => row.length), 1);
+  const head = headers.length
+    ? `<thead><tr>${Array.from({ length: columnCount }, (_, index) => `<th>${escapeHtml(headers[index] ?? "")}</th>`).join("")}</tr></thead>`
+    : "";
+  const body = rows.length
+    ? `<tbody>${rows
+        .map(
+          (row) =>
+            `<tr>${Array.from({ length: columnCount }, (_, index) => `<td>${escapeHtml(row[index] ?? "")}</td>`).join("")}</tr>`,
+        )
+        .join("")}</tbody>`
+    : "";
+  const hiddenNote =
+    rawRows.length > rows.length
+      ? `<p class="w-muted">Zobrazeno prvních ${rows.length} z ${rawRows.length} řádků tabulky.</p>`
+      : "";
+  return `<div class="w-datatable-wrap"><table class="w-datatable" data-brief-table="true">${head}${body}</table></div>${hiddenNote}`;
 }
 
 function renderPlaceholderList(items: string[], sectionId: string, highlight: boolean): string {
@@ -244,8 +279,12 @@ function renderSection(
       .join("")}</div></section>`;
   }
   if (kind === "list" || kind === "table" || kind === "rows") {
+    const dataTable = renderDataTable(section.table);
     return `<section class="w-section" data-atrium-el="${escapeHtml(section.id)}"${highlightAttr}>${title}${text}${
-      items.length ? renderPlaceholderList(items, `${section.id}-list`, false) : `<div class="w-empty">Zatím zde nejsou žádné položky.</div>`
+      dataTable ||
+      (items.length
+        ? renderPlaceholderList(items, `${section.id}-list`, false)
+        : `<div class="w-empty">Zatím zde nejsou žádné položky.</div>`)
     }${renderActions(actions, options.highlightElementId, options.highlightLabel)}</section>`;
   }
   if (kind === "tabs") {
@@ -306,6 +345,7 @@ button,input,select{font:inherit}.w-top{display:flex;align-items:center;justify-
 .w-section{background:#fff;border:1px solid #e1e6e9;border-radius:4px;padding:16px 18px;margin:12px 0;overflow-wrap:anywhere;min-width:0}.w-section h3{margin:0 0 10px;font-size:14px;color:#26343b}.w-section p{margin:0 0 8px;color:#4e5e66;font-size:13px}.w-muted{color:#7d8a91;font-size:12px}.w-list{margin:8px 0 0;padding-left:18px;color:#42515a;font-size:13px}.w-list li{margin:4px 0}/* atrium-allow-raw-color */
 .w-notice{border:1px solid #f0d7a6;background:#fff9ec;color:#7d5a13;border-radius:4px;padding:9px 12px;margin:10px 0;font-size:12px}.w-empty{border:1px dashed #d6dfe2;color:#7d8a91;padding:18px;text-align:center;border-radius:4px;font-size:12px;margin-top:8px}/* atrium-allow-raw-color */
 .w-table{border:1px solid #e4e8ea;border-radius:4px;overflow:hidden;word-break:break-word}.w-tr{display:grid;grid-template-columns:1.6fr 1fr 20px;gap:10px;align-items:center;padding:9px 12px;border-bottom:1px solid #edf0f2;font-size:12px}.w-tr:last-child{border-bottom:0}.w-th{background:#f7f9fa;color:#708089;font-size:10px;text-transform:uppercase;letter-spacing:.05em}.w-chev{color:#8ca0a6;font-size:15px;text-align:right}/* atrium-allow-raw-color */
+.w-datatable-wrap{overflow-x:auto;margin-top:8px}.w-datatable{width:100%;border-collapse:collapse;font-size:12px}.w-datatable th,.w-datatable td{border:1px solid #e4e8ea;padding:6px 8px;text-align:left;vertical-align:top;overflow-wrap:anywhere}.w-datatable th{background:#f7f9fa;color:#708089;font-size:10px;text-transform:uppercase;letter-spacing:.05em}/* atrium-allow-raw-color */
 .w-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}.w-stat{border:1px solid #e4e8ea;border-radius:4px;padding:10px 12px;background:#fbfcfc}.w-stat span{display:block;color:#708089;font-size:11px}.w-stat strong{display:block;font-size:19px;color:#1a9a9b;margin-top:2px}/* atrium-allow-raw-color */
 .w-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}.w-card{border:1px solid #e1e6e9;border-radius:4px;padding:11px 12px;background:#fff;display:flex;gap:10px;align-items:flex-start;text-align:left}.w-clickable{cursor:pointer;width:100%;font:inherit}.w-card strong{display:block;font-size:13px;color:#26343b}.w-card small{display:block;color:#7d8a91;font-size:11px;margin-top:2px}.w-card-icon{width:24px;height:24px;flex:0 0 24px;border-radius:4px;background:#eef7f7;color:#1a9a9b;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700}.w-card .w-chev{margin-left:auto}/* atrium-allow-raw-color */
 .w-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;margin-top:8px}.w-field{display:grid;gap:4px;font-size:11px;color:#62727a;font-weight:600}.w-field.w-full{grid-column:1/-1}.w-field input,.w-field select{border:1px solid #cfdadd;border-radius:4px;padding:7px 9px;background:#fff;color:#27353c;font-size:12px;width:100%}/* atrium-allow-raw-color */
@@ -471,6 +511,14 @@ function shrinkScreen(screen: WireframeScreenSpec, level: number): WireframeScre
       items: section.items ? section.items.slice(0, maxItems).map((item) => clampText(item, 100)) : undefined,
       fields: section.fields ? section.fields.slice(0, maxItems).map((item) => clampText(item, 80)) : undefined,
       actions: section.actions ? section.actions.slice(0, 4).map((item) => clampText(item, 50)) : undefined,
+      table: section.table
+        ? {
+            headers: (section.table.headers ?? []).slice(0, 8).map((item) => clampText(item, 60)),
+            rows: (section.table.rows ?? [])
+              .slice(0, level === 1 ? 8 : level === 2 ? 5 : 4)
+              .map((row) => row.slice(0, 8).map((cell) => clampText(cell, 90))),
+          }
+        : undefined,
     })),
   };
 }
@@ -519,6 +567,17 @@ export function renderWireframeHtml(screen: WireframeScreenSpec, options: Wirefr
       actions: Array.isArray(section.actions)
         ? section.actions.filter((item): item is string => typeof item === "string").slice(0, 6).map((item) => clampText(item, 60))
         : undefined,
+      table:
+        section.table && typeof section.table === "object"
+          ? {
+              headers: stringArray(section.table.headers).slice(0, 8).map((item) => clampText(item, 80)),
+              rows: Array.isArray(section.table.rows)
+                ? (section.table.rows as unknown[])
+                    .filter((row): row is unknown[] => Array.isArray(row))
+                    .map((row) => row.slice(0, 8).map((cell) => clampText(cell, 160)))
+                : [],
+            }
+          : undefined,
     })),
     actions: stringArray(screen.actions).slice(0, 8).map((action) => clampText(action, 60)),
     source_refs: rawRefs.slice(0, 5).map((ref) => ({

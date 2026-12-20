@@ -204,6 +204,11 @@ export type BriefWireframeLayout =
   | "generic"
   | string;
 
+export interface BriefWireframeTable {
+  headers?: string[];
+  rows?: string[][];
+}
+
 export interface BriefWireframeSection {
   id: string;
   kind: string;
@@ -213,6 +218,7 @@ export interface BriefWireframeSection {
   fields?: string[];
   actions?: string[];
   highlight?: boolean;
+  table?: BriefWireframeTable;
 }
 
 export interface BriefScreenSpec {

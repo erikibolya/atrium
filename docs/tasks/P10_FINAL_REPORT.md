@@ -10,19 +10,21 @@ serveru. Datové briefy v produkci jsou ze seedu `9aa80b0` (master rev 10, app r
 - **Multi-app ActiJobs**: master projekt `ActiJobs` + nezávislé subprojekty `actijobs-admin`,
   `actijobs-business`, `actijobs-public` s vlastními týmy, pauznutými loopy, app-scoped briefy,
   plánovými vlnami a mockupy; všech 5 ActiJobs projektů je `paused`, 0 tasků.
-- **Funkční pavouk**: 2,647 uzlů v masteru (299 page/screen, 1,351 action, 205 rule, 258 state,
+- **Funkční pavouk**: 2,640 uzlů v masteru (299 page/screen, 1,345 action, 205 rule, 257 state,
   58 integration, 32 platform projects, 384 API actions), 766 hran (84 cross-app); React Flow +
   dagre drill-down po vrstvách portfolio → app → book → page → akce/pravidla/stavy, vyhledávání,
   filtry, incoming/outgoing cross-app externí uzly v rozsahu vlastní aplikace.
-- **Katalog**: virtualizovaný strom 469/1,008/1,185/2,647 uzlů (1,500-node syntetický test),
+- **Katalog**: virtualizovaný strom 469/1,008/1,179/2,640 uzlů (1,500-node syntetický test),
   klávesnice včetně Home/End focusu, editace detailu, sdílený výběr s mapou, mockup v panelu.
 - **ER model**: React Flow canvas, 40 entit, všech 611 EF sloupců, 60 vazeb, PK/FK/unique/nullable
   markery, kardinalita včetně `many_to_one`, search i read-only, collapse/focus, editor + tabulka,
   rename sloupce udrží vazby.
 - **Statické HTML wireframy**: deterministický `wireframe.ts` (Admin/Business/Public shelly,
   tokeny `#1A9A9B`/`#922176`, Open Sans, 45 KiB cap včetně CSP meta, malformed-data guardy);
-  všech 299 screens a 1,814 interaktivních uzlů má anchor; 1,393/1,393 BookStack image refs;
-  galerie 299 screens (virtualizace, preview, fullscreen, reload, HTML code/copy/download).
+  všech 299 screens a 1,807 interaktivních uzlů má anchor; 1,393/1,393 BookStack image refs;
+  5 stránek s BookStack tabulkami se renderuje jako skutečné HTML tabulky (hlavičky/řádky, escapování,
+  řádkový limit) místo zploštěného textu; galerie 299 screens (virtualizace, preview, fullscreen,
+  reload, HTML code/copy/download).
 - **BookStack + repo stopa**: 299 stránek / 29 knih / 4 police, 26 kurátorovaných cross-app toků,
   268/299 screens mapováno na 54 reálných Razor routes (`Razor:` ref na page/action nodech),
   klikatelné source linky, 57 otevřených otázek v masteru, mock 13 knih / 15 zdrojů / 57 otázek.

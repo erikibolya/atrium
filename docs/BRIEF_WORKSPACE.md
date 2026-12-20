@@ -228,19 +228,19 @@ The v2 slice turns the workspace into a source-driven functional map + mockup pi
     per-node static HTML files; `seed-v2.mjs` seeds the master project + three app subprojects
     with loops paused and zero tasks.
 - **ActiJobs structure**: master project `ActiJobs` (`actijobs`) holds architecture/cross-app
-  brief (2,647 nodes: 299 screens/pages, 1,351 actions, 205 rules, 258 states, 58 integration
+  brief (2,640 nodes: 299 screens/pages, 1,345 actions, 205 rules, 257 states, 58 integration
   nodes, 32 platform projects, 384 API actions; 766 edges, 84 cross-app edges including 26 curated
   integration-flow nodes, 40 entities, 60 relations, 17 plan tasks); independent subprojects
-  `actijobs-admin` (1,008 nodes / 114 screens, 7 app tasks), `actijobs-business` (1,185 / 128,
+  `actijobs-admin` (1,008 nodes / 114 screens, 7 app tasks), `actijobs-business` (1,179 / 128,
   6 tasks), `actijobs-public` (469 / 52, 6 tasks)
   each have their own default team, paused loop, app-scoped brief with external cross-app
   reference nodes, app-scoped plan waves and the shared ER model. Mock demo
-  `actijobs-briefing-demo` gets a curated 104-screen / 1,242-node subset.
+  `actijobs-briefing-demo` gets a curated 104-screen / 1,241-node subset.
 
 Honest limitations of v2: BookStack page text is parsed structurally and representative
 screenshots were inspected for shell/layout alignment, but all 1,393 images were not OCR'd; mockup
-content is a static wireframe from source text (sample rows are explicitly labelled when the page
-has no concrete data); 268 of 299 screens are mapped to actual Razor routes/paths from the repo
+content is a static wireframe from source text (five pages with BookStack tables render real
+HTML tables with headers/rows; sample rows are explicitly labelled when the page has no concrete data); 268 of 299 screens are mapped to actual Razor routes/paths from the repo
 scaffold (`/hledani`, `/tikety`, `/nabidky/...`, `/ucet/...`) and the remaining 31 keep synthetic
 `/app/book/page` identities; AI generation/analyze jobs, artifact-store prototype storage and
 progressive wave materialisation remain later slices. No ActiJobs tasks were created or processed.

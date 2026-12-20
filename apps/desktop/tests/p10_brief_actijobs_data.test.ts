@@ -37,13 +37,13 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     expect(master.schema_version).toBe(2);
     expect(master.app_scope).toBe("cross");
     expect(master.screens?.length).toBe(299);
-    expect(master.spec_nodes?.length).toBe(2647);
+    expect(master.spec_nodes?.length).toBe(2640);
     expect(master.spec_edges?.length).toBe(766);
     expect((master.spec_edges ?? []).filter((edge) => edge.kind === "cross_app").length).toBe(84);
     expect(master.spec_nodes?.filter((node) => node.kind === "page").length).toBe(299);
-    expect(master.spec_nodes?.filter((node) => node.kind === "action").length).toBe(1351);
+    expect(master.spec_nodes?.filter((node) => node.kind === "action").length).toBe(1345);
     expect(master.spec_nodes?.filter((node) => node.kind === "rule").length).toBe(205);
-    expect(master.spec_nodes?.filter((node) => node.kind === "state").length).toBe(258);
+    expect(master.spec_nodes?.filter((node) => node.kind === "state").length).toBe(257);
     expect(master.spec_nodes?.filter((node) => node.kind === "integration").length).toBe(58);
     // Master has a single drill-down root; the "Zadání / platforma" branch hangs under it.
     expect(master.spec_nodes?.filter((node) => !node.parent_id).map((node) => node.id)).toEqual([
@@ -64,6 +64,17 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     expect(master.screens?.find((screen) => screen.book_slug === "hledani")?.route).toBe("/hledani");
     expect(master.screens?.find((screen) => screen.book_slug === "home")?.route).toBe("/");
     expect(master.diagrams?.length).toBeGreaterThanOrEqual(4);
+    // Structured BookStack tables are preserved as real table sections, not flattened into prose.
+    const tableScreen = master.screens?.find((screen) => screen.id === "screen-muj-ucet-sUe-stavy-a-pravidla");
+    const tableSection = tableScreen?.sections.find((section) => section.kind === "table");
+    expect(tableSection?.table?.headers).toHaveLength(7);
+    expect(tableSection?.table?.rows?.length).toBe(7);
+    expect(tableSection?.table?.headers).toContain("Stav profilu");
+    expect(master.screens?.filter((screen) => screen.sections.some((section) => section.table)).length).toBe(5);
+    const noisyTableActions = master.spec_nodes?.filter((node) =>
+      node.screen_id === tableScreen?.id && node.title.includes("Aktivníano"),
+    );
+    expect(noisyTableActions).toEqual([]);
     expect(master.data_models?.[0]?.entities?.length).toBe(40);
     expect(master.data_models?.[0]?.entities?.reduce((total, entity) => total + (entity.columns?.length ?? 0), 0)).toBe(611);
     expect(master.data_models?.[0]?.relations?.length).toBeGreaterThanOrEqual(50);
@@ -129,7 +140,7 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
   it("creates app-scoped workspaces with incoming and outgoing external references within own scope", () => {
     for (const [scope, key, expectedNodes, expectedScreens] of [
       ["admin", "admin", 1008, 114],
-      ["business", "business", 1185, 128],
+      ["business", "business", 1179, 128],
       ["public", "public", 469, 52],
     ] as const) {
       const workspace = built.variants[key].workspace;
@@ -175,7 +186,7 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     };
     expect(demo.workspace.mode).toBe("mock");
     expect(demo.stats.screens).toBe(104);
-    expect(demo.stats.nodes).toBe(1242);
+    expect(demo.stats.nodes).toBe(1241);
     expect(demo.stats.edges).toBe(284);
     expect(demo.stats.books).toBe(13);
     expect(demo.stats.bytes).toBeLessThan(4 * 1024 * 1024);
