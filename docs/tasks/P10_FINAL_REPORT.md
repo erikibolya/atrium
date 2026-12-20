@@ -3,7 +3,7 @@
 Větev: `feat/brief-workspace-v2` (lokálně, nepushed). Produkce: https://atrium.ibolya.cz.
 Server image `atrium-server:a12a541`, commit `a12a541` (backend validace/caps); poslední lokální
 commity (`bba8155`, `9aa80b0`, `cf23f56`) jsou desktop/data změny bez potřeby dalšího restartu
-serveru. Datové briefy v produkci jsou ze seedu `9aa80b0` (master rev 10, app rev 9, mock rev 8).
+serveru. Datové briefy v produkci jsou ze seedu `9aa80b0` (master rev 10, app rev 9, mock rev 9).
 
 ## Hotovo
 
@@ -41,7 +41,8 @@ serveru. Datové briefy v produkci jsou ze seedu `9aa80b0` (master rev 10, app r
   `cargo test -p atrium-core -p atrium-contracts` zelené; `p8_01_http` 4/4 (včetně malformed v2 422).
 - Generátor: `export-mockups.mjs` validation OK (reference, anchors, 45 KiB cap); master 3.73 MB.
 - Produkce: `/health/ready` ready; server image `atrium-server:a12a541`; DB briefy v2 rev 9/10,
-  5× paused, 0 tasků; seed idempotentní.
+  5× paused, 0 tasků; seed idempotentní; MCP `initialize` + 31 tools + `atrium_brief_get`
+  (1,019,608 B odpověď, workspace 3.73 MB) s dočasným read-only PAT, token revokován.
 - Live desktop (instalovaný `C:\Users\eriki\AppData\Local\Atrium\atrium-desktop.exe`): Overview,
   Functional map (469 uzlů, 100% coverage), Catalog (expand all 469 řádků, shared selection),
   mockup iframe `atriumproto://`, ER (40 entit v modelu, fokus 13), Prototype gallery (52 screens),
