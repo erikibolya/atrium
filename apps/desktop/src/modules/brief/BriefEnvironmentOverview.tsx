@@ -16,6 +16,7 @@ import {
   Textarea,
 } from "@atrium/ui";
 
+import { buildSpecIndex, specCoverage } from "./spec";
 import {
   linesFromText,
   mutateWorkspace,
@@ -47,6 +48,13 @@ export function BriefEnvironmentOverview({
     0,
   );
   const planTasks = workspace.plan?.tasks ?? [];
+  const openQuestions = overview.open_questions ?? [];
+  const teamNotes = overview.team_notes ?? [];
+  const isV2 = (workspace.spec_nodes?.length ?? 0) > 0 || (workspace.screens?.length ?? 0) > 0;
+  const specIndex = React.useMemo(() => buildSpecIndex(workspace), [workspace]);
+  const coverage = React.useMemo(() => specCoverage(workspace, specIndex), [workspace, specIndex]);
+  const coveragePercent =
+    coverage.totalNodes > 0 ? Math.round((coverage.nodesWithScreen / coverage.totalNodes) * 100) : 0;
 
   const updateOverview = (mutator: (draft: NonNullable<typeof workspace.overview>) => void) => {
     onChange(
@@ -64,38 +72,28 @@ export function BriefEnvironmentOverview({
     constraints.length > 0 ||
     sources.length > 0;
 
-  const counts: Array<{ key: string; label: string; value: number }> = [
-    {
-      key: "steps",
-      label: t("brief.env.overview.count.steps", { count: steps.length }),
-      value: steps.length,
-    },
-    {
-      key: "diagrams",
-      label: t("brief.env.overview.count.diagrams", { count: diagrams.length }),
-      value: diagrams.length,
-    },
-    {
-      key: "data_models",
-      label: t("brief.env.overview.count.dataModels", { count: dataModels.length }),
-      value: dataModels.length,
-    },
-    {
-      key: "entities",
-      label: t("brief.env.overview.count.entities", { count: entityCount }),
-      value: entityCount,
-    },
-    {
-      key: "tasks",
-      label: t("brief.env.overview.count.tasks", { count: planTasks.length }),
-      value: planTasks.length,
-    },
-    {
-      key: "sources",
-      label: t("brief.env.overview.count.sources", { count: sources.length }),
-      value: sources.length,
-    },
-  ];
+  const counts: Array<{ key: string; label: string; value: number }> = isV2
+    ? [
+        { key: "functions", label: t("brief.env.overview.count.functions", { count: coverage.totalNodes }), value: coverage.totalNodes },
+        { key: "screens", label: t("brief.env.overview.count.screens", { count: coverage.screens }), value: coverage.screens },
+        { key: "actions", label: t("brief.env.overview.count.actions", { count: coverage.actionNodes }), value: coverage.actionNodes },
+        { key: "rules", label: t("brief.env.overview.count.rules", { count: coverage.ruleNodes }), value: coverage.ruleNodes },
+        { key: "states", label: t("brief.env.overview.count.states", { count: coverage.stateNodes }), value: coverage.stateNodes },
+        { key: "edges", label: t("brief.env.overview.count.edges", { count: coverage.totalEdges }), value: coverage.totalEdges },
+        { key: "cross_links", label: t("brief.env.overview.count.crossLinks", { count: coverage.crossAppEdges }), value: coverage.crossAppEdges },
+        { key: "diagrams", label: t("brief.env.overview.count.diagrams", { count: diagrams.length }), value: diagrams.length },
+        { key: "entities", label: t("brief.env.overview.count.entities", { count: entityCount }), value: entityCount },
+        { key: "tasks", label: t("brief.env.overview.count.tasks", { count: planTasks.length }), value: planTasks.length },
+        { key: "sources", label: t("brief.env.overview.count.sources", { count: sources.length }), value: sources.length },
+      ]
+    : [
+        { key: "steps", label: t("brief.env.overview.count.steps", { count: steps.length }), value: steps.length },
+        { key: "diagrams", label: t("brief.env.overview.count.diagrams", { count: diagrams.length }), value: diagrams.length },
+        { key: "data_models", label: t("brief.env.overview.count.dataModels", { count: dataModels.length }), value: dataModels.length },
+        { key: "entities", label: t("brief.env.overview.count.entities", { count: entityCount }), value: entityCount },
+        { key: "tasks", label: t("brief.env.overview.count.tasks", { count: planTasks.length }), value: planTasks.length },
+        { key: "sources", label: t("brief.env.overview.count.sources", { count: sources.length }), value: sources.length },
+      ];
 
   return (
     <div className="space-y-3" data-brief-overview="true">
@@ -140,6 +138,74 @@ export function BriefEnvironmentOverview({
           </Badge>
         ))}
       </div>
+
+      {isV2 ? (
+        <div className="grid gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]" data-brief-v2-summary="true">
+          <Panel bordered data-brief-coverage="true">
+            <PanelHeader
+              title={t("brief.env.overview.coverage")}
+              actions={<Badge variant={coveragePercent >= 90 ? "success" : "warning"}>{coveragePercent}%</Badge>}
+            />
+            <PanelBody className="space-y-2 p-3">
+              <p className="text-xs text-secondary">
+                {t("brief.env.overview.coverageValue", {
+                  covered: coverage.nodesWithScreen - (coverage.byKind.external ?? 0),
+                  total: coverage.totalNodes - (coverage.byKind.external ?? 0),
+                })}
+              </p>
+              <div className="h-2 overflow-hidden rounded-full border border-subtle bg-panel-raised" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={coveragePercent}>
+                <div className="h-full bg-brand" style={{ width: `${coveragePercent}%` }} />
+              </div>
+              <div className="flex flex-wrap gap-1.5 text-[11px] text-secondary">
+                {Object.entries(coverage.byKind)
+                  .sort((left, right) => right[1] - left[1])
+                  .slice(0, 8)
+                  .map(([kind, value]) => (
+                    <span key={kind} className="rounded-sm border border-subtle bg-panel-raised px-1.5 py-0.5">
+                      {kind}: {value}
+                    </span>
+                  ))}
+              </div>
+              <p className="text-[11px] text-muted">
+                {t("brief.env.overview.count.crossLinks", { count: coverage.crossAppEdges })} ·{" "}
+                {t("brief.env.overview.count.sources", { count: coverage.sourceRefs })}
+              </p>
+            </PanelBody>
+          </Panel>
+          <div className="space-y-3">
+            {teamNotes.length > 0 ? (
+              <Panel bordered data-brief-team-notes="true">
+                <PanelHeader title={t("brief.env.overview.teamNotes")} />
+                <PanelBody className="p-3">
+                  <ul role="list" className="space-y-1 text-[11px] leading-snug text-secondary">
+                    {teamNotes.map((note, index) => (
+                      <li key={`${note}-${index}`} className="flex gap-1.5">
+                        <span aria-hidden="true" className="text-muted">•</span>
+                        <span>{note}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </PanelBody>
+              </Panel>
+            ) : null}
+            {openQuestions.length > 0 ? (
+              <Panel bordered data-brief-open-questions="true">
+                <PanelHeader title={t("brief.env.overview.openQuestions")} actions={<Badge variant="outline">{openQuestions.length}</Badge>} />
+                <PanelBody className="p-3">
+                  <ul role="list" className="space-y-1 text-[11px] leading-snug text-secondary">
+                    {openQuestions.slice(0, 10).map((question, index) => (
+                      <li key={`${question}-${index}`} className="flex gap-1.5">
+                        <span aria-hidden="true" className="text-muted">•</span>
+                        <span>{question}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </PanelBody>
+              </Panel>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {!hasOverviewContent ? (
         <p
@@ -331,6 +397,21 @@ export function BriefEnvironmentOverview({
                     <p className="mt-0.5 text-[11px] leading-snug text-secondary">
                       <span className="text-muted">{t("brief.env.overview.appTech")}: </span>
                       {app.tech}
+                    </p>
+                  ) : null}
+                  {app.project_slug || app.project_id ? (
+                    <p className="mt-1 text-[11px] leading-snug text-secondary">
+                      <span className="text-muted">{t("brief.env.overview.appProject")}: </span>
+                      <span className="font-mono">{app.project_slug ?? app.project_id}</span>
+                      {app.brief_id ? (
+                        <span className="ml-1 break-all font-mono text-[10px] text-muted">· {app.brief_id}</span>
+                      ) : null}
+                    </p>
+                  ) : null}
+                  {app.team ? (
+                    <p className="mt-0.5 text-[11px] leading-snug text-secondary">
+                      <span className="text-muted">{t("brief.env.overview.appTeam")}: </span>
+                      {app.team}
                     </p>
                   ) : null}
                 </li>

@@ -8,7 +8,8 @@ Implemented now:
 - migration `0040_brief_workspace.sql` adds bounded `workspace jsonb` to `brief_documents` and
   immutable `brief_revisions`;
 - existing Brief `GET/PATCH` endpoints carry `workspace` (optimistic revision conflict, review
-  read-only guard, revision snapshots and restore; 4 MiB JSON request cap, 2 MiB workspace cap);
+  read-only guard, revision snapshots and restore; 12 MiB JSON request cap, 8 MiB workspace cap;
+  MCP request/response caps raised to 12 MiB / 8 MiB for full Brief v2 workspaces);
 - MCP tools `atrium_brief_list`, `atrium_brief_get` and `atrium_brief_update_draft` (draft-only,
   expected revision, never approve/publish);
 - Atrium Desktop Brief environment with seven sections (overview, steps, diagrams, data model,
@@ -118,7 +119,7 @@ BriefWorkspace
 
 Validation limits (bounded like existing brief content): unique ids, reference integrity, plain
 text only (no raw HTML except the isolated prototype field), max steps/diagrams/nodes/entities/
-columns/tasks, max text lengths, max workspace JSON size (2 MiB in Slice 1). In Slice 1 the
+columns/tasks, max text lengths, max workspace JSON size (8 MiB for Brief v2). In Slice 1 the
 self-contained prototype HTML lives bounded in `prototype.html` inside the workspace (local preview
 limit 45 KiB). Atrium Desktop serves it from the read-only `atriumproto:` Tauri protocol into a
 `sandbox="allow-scripts"` iframe (no `allow-same-origin`) with its own restrictive CSP

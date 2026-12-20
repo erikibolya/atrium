@@ -24,8 +24,9 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 
 /// Maximum JSON body accepted by the P2-07 task/run/loop/review endpoints (64 KiB).
 pub const MAX_API_JSON_BODY_BYTES: usize = 64 * 1024;
-/// Maximum JSON body accepted by Brief workspace create/update endpoints (4 MiB).
-pub const MAX_BRIEF_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum JSON body accepted by Brief workspace create/update endpoints (12 MiB; leaves room
+/// for the 8 MiB workspace plus brief fields and JSON escaping).
+pub const MAX_BRIEF_JSON_BODY_BYTES: usize = 12 * 1024 * 1024;
 
 /// Converts an internal error into a fixed `500 internal_error`, logging only redacted text.
 pub fn internal_error(context: &'static str, error: &dyn std::fmt::Display) -> ApiError {

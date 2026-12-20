@@ -88,12 +88,21 @@ export interface BriefWorkspaceApp {
   name: string;
   purpose?: string;
   tech?: string;
+  /** Atrium project backing this app (sub-project for multi-app products). */
+  project_id?: string;
+  project_slug?: string;
+  /** Brief inside the app project that owns the app-scoped workspace. */
+  brief_id?: string;
+  route_base?: string;
+  team?: string;
+  note?: string;
 }
 
 export interface BriefWorkspaceSource {
   kind: string;
   label: string;
   url?: string;
+  path?: string;
   note?: string;
 }
 
@@ -103,6 +112,125 @@ export interface BriefWorkspaceOverview {
   tech_stack?: string[];
   constraints?: string[];
   sources?: BriefWorkspaceSource[];
+  open_questions?: string[];
+  team_notes?: string[];
+  overview_note?: string;
+}
+
+export type BriefSpecNodeKind =
+  | "portfolio"
+  | "app"
+  | "shelf"
+  | "book"
+  | "page"
+  | "module"
+  | "feature"
+  | "screen"
+  | "action"
+  | "rule"
+  | "state"
+  | "api"
+  | "data"
+  | "decision"
+  | "external"
+  | "integration"
+  | string;
+
+export interface BriefWorkspaceSourceRef {
+  kind: string;
+  label: string;
+  url?: string;
+  path?: string;
+  note?: string;
+}
+
+export interface BriefSpecNode {
+  id: string;
+  parent_id?: string;
+  app_key?: string;
+  kind: BriefSpecNodeKind;
+  title: string;
+  summary?: string;
+  detail?: string;
+  route?: string;
+  actor?: string;
+  trigger?: string;
+  outcome?: string;
+  status?: string;
+  source_refs?: BriefWorkspaceSourceRef[];
+  screen_id?: string;
+  element_id?: string;
+  tags?: string[];
+  order?: number;
+}
+
+export type BriefSpecEdgeKind =
+  | "hierarchy"
+  | "navigation"
+  | "triggers"
+  | "branches_to"
+  | "reads"
+  | "writes"
+  | "requires"
+  | "returns"
+  | "cross_app"
+  | "related"
+  | string;
+
+export interface BriefSpecEdge {
+  id: string;
+  from: string;
+  to: string;
+  kind?: BriefSpecEdgeKind;
+  label?: string;
+}
+
+export type BriefWireframeLayout =
+  | "admin_shell"
+  | "business_shell"
+  | "public_shell"
+  | "public_home"
+  | "search_modal"
+  | "auth"
+  | "detail"
+  | "form"
+  | "wizard"
+  | "list"
+  | "dashboard"
+  | "settings"
+  | "pricing"
+  | "modal"
+  | "help"
+  | "generic"
+  | string;
+
+export interface BriefWireframeSection {
+  id: string;
+  kind: string;
+  title?: string;
+  text?: string;
+  items?: string[];
+  fields?: string[];
+  actions?: string[];
+  highlight?: boolean;
+}
+
+export interface BriefScreenSpec {
+  id: string;
+  app_key: string;
+  route: string;
+  title: string;
+  summary?: string;
+  layout: BriefWireframeLayout;
+  book_slug?: string;
+  page_slug?: string;
+  sections: BriefWireframeSection[];
+  actions?: string[];
+  states?: string[];
+  notes?: string;
+  source_refs?: BriefWorkspaceSourceRef[];
+  image_refs?: string[];
+  nav_key?: string;
 }
 
 export type BriefWorkspaceStepStatus =
@@ -260,6 +388,7 @@ export interface BriefWorkspaceActivity {
 export interface BriefWorkspaceView {
   schema_version?: number;
   mode?: BriefWorkspaceMode;
+  app_scope?: string;
   overview?: BriefWorkspaceOverview;
   steps?: BriefWorkspaceStep[];
   diagrams?: BriefWorkspaceDiagram[];
@@ -267,6 +396,16 @@ export interface BriefWorkspaceView {
   prototype?: BriefWorkspacePrototype | null;
   plan?: BriefWorkspacePlan | null;
   activity?: BriefWorkspaceActivity[];
+  /** v2 functional map: hierarchical nodes, cross links and linked static wireframe specs. */
+  spec_nodes?: BriefSpecNode[];
+  spec_edges?: BriefSpecEdge[];
+  screens?: BriefScreenSpec[];
+  wireframe_version?: number;
+  portfolio?: {
+    parent_project_id?: string;
+    parent_brief_id?: string;
+    note?: string;
+  };
 }
 
 export interface BriefContentView {

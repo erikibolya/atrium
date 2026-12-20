@@ -715,9 +715,12 @@ async fn brief_workspace_roundtrips_revisions_and_restores() {
     let project = seed_project(&app.pool, "p10-workspace", owner).await;
     let session = login(&app, "p10-owner@example.test").await;
     let workspace = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "mode": "mock",
         "overview": {"summary": format!("Demo workspace {}", "x".repeat(70_000)), "apps": [{"key": "public", "name": "Public"}]},
+        "spec_nodes": [{"id": "fn-home", "kind": "page", "title": "Home", "screen_id": "screen-home"}],
+        "spec_edges": [{"id": "e1", "from": "fn-home", "to": "fn-home", "kind": "navigation"}],
+        "screens": [{"id": "screen-home", "app_key": "public", "route": "/home", "title": "Home", "layout": "public_home", "sections": [{"id": "sec-1", "kind": "hero", "text": "Hero"}]}],
         "steps": [{"id": "s1", "title": "Home", "summary": "Search jobs", "status": "done"}],
         "diagrams": [{
             "id": "d1", "title": "Flow", "kind": "application_flow",
@@ -739,6 +742,11 @@ async fn brief_workspace_roundtrips_revisions_and_restores() {
     .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.text);
     assert_eq!(created.body["workspace"]["mode"], "mock");
+    assert_eq!(created.body["workspace"]["spec_nodes"][0]["title"], "Home");
+    assert_eq!(
+        created.body["workspace"]["screens"][0]["sections"][0]["kind"],
+        "hero"
+    );
     assert_eq!(created.body["workspace"]["steps"][0]["title"], "Home");
     let brief_id = created.body["id"].as_str().unwrap().to_owned();
 
@@ -789,4 +797,17 @@ async fn brief_workspace_roundtrips_revisions_and_restores() {
     )
     .await;
     invalid.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    let oversized = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/briefs"),
+        headers_with(&session, &[]),
+        Some(&json!({
+            "title": "Oversized workspace",
+            "workspace": {"schema_version": 2, "padding": "x".repeat(8 * 1024 * 1024 + 10)}
+        })),
+    )
+    .await;
+    oversized.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
 }

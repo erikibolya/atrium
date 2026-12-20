@@ -13,11 +13,14 @@ import {
 import { Badge, Button, cn, type BadgeVariant } from "@atrium/ui";
 
 import { BriefEnvironmentAgents } from "./BriefEnvironmentAgents";
+import { BriefEnvironmentCatalog } from "./BriefEnvironmentCatalog";
 import { BriefEnvironmentDataModel } from "./BriefEnvironmentDataModel";
 import { BriefEnvironmentDiagrams } from "./BriefEnvironmentDiagrams";
+import { BriefEnvironmentFlowMap } from "./BriefEnvironmentFlowMap";
 import { BriefEnvironmentOverview } from "./BriefEnvironmentOverview";
 import { BriefEnvironmentPlan } from "./BriefEnvironmentPlan";
 import { BriefEnvironmentPrototype } from "./BriefEnvironmentPrototype";
+import { BriefEnvironmentPrototypeGallery } from "./BriefEnvironmentPrototypeGallery";
 import { BriefEnvironmentSteps } from "./BriefEnvironmentSteps";
 import type { BriefMessageKey } from "./catalog";
 import type {
@@ -32,6 +35,8 @@ export { buildPrototypeSrcDoc, PROTOTYPE_CSP, workspaceHasContent } from "./work
 
 type WorkspaceTab =
   | "overview"
+  | "map"
+  | "catalog"
   | "steps"
   | "diagrams"
   | "data_models"
@@ -58,13 +63,26 @@ const MODE_TONE: Record<BriefWorkspaceMode, BadgeVariant> = {
   mock: "warning",
 };
 
-const TABS: Array<{
+type TabDefinition = {
   id: WorkspaceTab;
   labelKey: BriefMessageKey;
   icon: React.ComponentType<{ className?: string; "aria-hidden"?: boolean | "true" }>;
-}> = [
+};
+
+const LEGACY_TABS: TabDefinition[] = [
   { id: "overview", labelKey: "brief.env.nav.overview", icon: LayoutDashboard },
   { id: "steps", labelKey: "brief.env.nav.steps", icon: ListTree },
+  { id: "diagrams", labelKey: "brief.env.nav.diagrams", icon: Workflow },
+  { id: "data_models", labelKey: "brief.env.nav.dataModels", icon: Database },
+  { id: "prototype", labelKey: "brief.env.nav.prototype", icon: Monitor },
+  { id: "plan", labelKey: "brief.env.nav.plan", icon: ClipboardList },
+  { id: "agents", labelKey: "brief.env.nav.agents", icon: Bot },
+];
+
+const V2_TABS: TabDefinition[] = [
+  { id: "overview", labelKey: "brief.env.nav.overview", icon: LayoutDashboard },
+  { id: "map", labelKey: "brief.env.nav.map", icon: Workflow },
+  { id: "catalog", labelKey: "brief.env.nav.catalog", icon: ListTree },
   { id: "diagrams", labelKey: "brief.env.nav.diagrams", icon: Workflow },
   { id: "data_models", labelKey: "brief.env.nav.dataModels", icon: Database },
   { id: "prototype", labelKey: "brief.env.nav.prototype", icon: Monitor },
@@ -111,7 +129,13 @@ export function BriefEnvironment({
   onBack,
   onSwitchToClassic,
 }: BriefEnvironmentProps) {
+  const isV2 = (workspace.spec_nodes?.length ?? 0) > 0 || (workspace.screens?.length ?? 0) > 0;
+  const tabs = isV2 ? V2_TABS : LEGACY_TABS;
   const [activeTab, setActiveTab] = React.useState<WorkspaceTab>("overview");
+
+  React.useEffect(() => {
+    if (!tabs.some((tab) => tab.id === activeTab)) setActiveTab("overview");
+  }, [tabs, activeTab]);
 
   const mode = workspace.mode;
   const modeLabel = mode ? t(MODE_LABEL_KEYS[mode] ?? "brief.env.mode.unknown") : t("brief.env.mode.unknown");
@@ -127,6 +151,10 @@ export function BriefEnvironment({
     switch (activeTab) {
       case "overview":
         return <BriefEnvironmentOverview {...sectionProps} />;
+      case "map":
+        return <BriefEnvironmentFlowMap {...sectionProps} />;
+      case "catalog":
+        return <BriefEnvironmentCatalog {...sectionProps} />;
       case "steps":
         return <BriefEnvironmentSteps {...sectionProps} />;
       case "diagrams":
@@ -134,7 +162,11 @@ export function BriefEnvironment({
       case "data_models":
         return <BriefEnvironmentDataModel {...sectionProps} />;
       case "prototype":
-        return <BriefEnvironmentPrototype {...sectionProps} />;
+        return (workspace.screens?.length ?? 0) > 0 ? (
+          <BriefEnvironmentPrototypeGallery {...sectionProps} />
+        ) : (
+          <BriefEnvironmentPrototype {...sectionProps} />
+        );
       case "plan":
         return <BriefEnvironmentPlan {...sectionProps} />;
       case "agents":
@@ -256,7 +288,7 @@ export function BriefEnvironment({
           className="w-44 shrink-0 overflow-auto border-r border-subtle bg-panel p-2"
         >
           <div role="tablist" aria-orientation="vertical" className="space-y-1">
-            {TABS.map((tab) => {
+            {tabs.map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
               return (

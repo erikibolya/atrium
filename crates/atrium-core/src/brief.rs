@@ -33,8 +33,9 @@ pub const MAX_SHAPES_PER_SKETCH: usize = 200;
 pub const MAX_TITLE_CHARS: usize = 200;
 /// Maximum brief markdown/description characters.
 pub const MAX_DESCRIPTION_CHARS: usize = 32_000;
-/// Maximum serialized workspace JSON bytes.
-pub const MAX_WORKSPACE_BYTES: usize = 2_097_152;
+/// Maximum serialized workspace JSON bytes (8 MiB; supports multi-app functional maps and
+/// structured mockup specs with thousands of nodes).
+pub const MAX_WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum node title characters.
 pub const MAX_NODE_TITLE_CHARS: usize = 200;
 /// Maximum node text characters.

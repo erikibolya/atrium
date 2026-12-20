@@ -9,7 +9,12 @@
 
 import fs from "node:fs";
 import process from "node:process";
-import { demoProject, demoWorkspace } from "./actijobs-workspace.mjs";
+import { demoProject } from "./actijobs-workspace.mjs";
+import { buildDemoV2 } from "./build-demo-v2.mjs";
+
+const { workspace: demoWorkspace, stats: demoStats } = buildDemoV2();
+const demoDescription =
+  "Mockovací projekt pro ladění Atrium Brief Workspace v2. Kurátorovaný výběr ze scaffoldingu ActiJobs (BookStack + repo) pro ladění funkční mapy, ER modelu a mockup galerie; nejde o spuštění reálných úkolů.";
 
 const BASE = (process.env.ATRIUM_URL ?? "https://atrium.ibolya.cz").replace(/\/$/, "");
 const EMAIL = process.env.ATRIUM_EMAIL ?? "admin@ibolya.cz";
@@ -83,7 +88,7 @@ if (!project) {
     body: {
       name: demoProject.name,
       slug: demoProject.slug,
-      description: demoProject.description,
+      description: demoDescription,
       default_branch: demoProject.default_branch,
     },
   });
@@ -119,7 +124,7 @@ if (!brief) {
     csrfToken,
     body: {
       title,
-      description: demoProject.description,
+      description: demoDescription,
       workspace: demoWorkspace,
     },
   });
@@ -132,7 +137,7 @@ if (!brief) {
     csrfToken,
     body: {
       title,
-      description: demoProject.description,
+      description: demoDescription,
       workspace: demoWorkspace,
       expected_revision: brief.revision,
     },
@@ -141,4 +146,4 @@ if (!brief) {
   console.log(`updated brief ${brief.id} to revision ${brief.revision}`);
 }
 
-console.log(JSON.stringify({ project_id: project.id, brief_id: brief.id, revision: brief.revision }, null, 2));
+console.log(JSON.stringify({ project_id: project.id, brief_id: brief.id, revision: brief.revision, stats: demoStats }, null, 2));

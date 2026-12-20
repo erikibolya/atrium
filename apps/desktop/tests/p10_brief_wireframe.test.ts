@@ -1,0 +1,154 @@
+import { describe, expect, it } from "vitest";
+import {
+  renderWireframeHtml,
+  WIREFRAME_HTML_MAX_BYTES,
+  type WireframeScreenSpec,
+} from "../src/modules/brief/wireframe";
+
+function screen(overrides: Partial<WireframeScreenSpec> = {}): WireframeScreenSpec {
+  return {
+    id: "screen-admin-tikety-vypis",
+    app_key: "admin",
+    route: "/admin/tikety-r16/tikety-vypis-tiketu",
+    title: "Tikety – Výpis tiketů",
+    summary: "Výpis tiketů je výchozí obrazovka správy tiketů.",
+    layout: "list",
+    sections: [
+      { id: "sec-1", kind: "text", title: "Stavy tiketů", text: "Nahoře jsou přepínače stavů a tlačítko Filtry." },
+      { id: "sec-2", kind: "list", title: "Tikety", items: ["T-000001 – Nevyřízené", "T-000006 – Přiřazené"] },
+      { id: "sec-3", kind: "cards", title: "Akce", items: ["Převzít", "Vyřešit", "Předat"] },
+    ],
+    actions: ["Filtry", "Hledat"],
+    states: ["Nevyřízené", "Přiřazené"],
+    source_refs: [{ kind: "bookstack", label: "BookStack: Tikety – Výpis tiketů", url: "https://bookstack.example/page" }],
+    ...overrides,
+  };
+}
+
+describe("Brief v2 static wireframe generator", () => {
+  it("renders a faithful admin shell with BookStack labels, actions and source footer", () => {
+    const html = renderWireframeHtml(screen());
+    expect(html).toContain("<!doctype html>");
+    expect(html).toContain("ActiJobs Admin");
+    expect(html).toContain("Dashboard");
+    expect(html).toContain("Tikety");
+    expect(html).toContain("Inzerenti");
+    expect(html).toContain("Účetnictví");
+    expect(html).toContain("Nastavení");
+    expect(html).toContain('class="active">Tikety</button>');
+    expect(html).toContain("Tikety – Výpis tiketů");
+    expect(html).toContain("T-000001");
+    expect(html).toContain("Filtry");
+    expect(html).toContain("data-action=");
+    expect(html).toContain("Statický HTML náčrt");
+    expect(html).toContain("BookStack: Tikety – Výpis tiketů");
+    expect(html).toContain("Tikety");
+  });
+
+  it("renders public home hero, public detail and business shell according to app and layout", () => {
+    const home = renderWireframeHtml(
+      screen({
+        app_key: "public",
+        layout: "public_home",
+        title: "Home",
+        sections: [
+          { id: "sec-1", kind: "hero", title: "Vyberte si z aktuálních nabídek práce", text: "Hero popis", actions: ["Hledat práci", "Všechny nabídky"] },
+          { id: "sec-2", kind: "cards", title: "Doporučené nabídky", items: ["Sekretářka – Praha", "Řidič kamionů – Brno"] },
+        ],
+        actions: ["Hledat práci", "Všechny nabídky"],
+      }),
+      { appName: "ActiJobs Public" },
+    );
+    expect(home).toContain("Hledat práci");
+    expect(home).toContain("Všechny nabídky");
+    expect(home).toContain("Pro firmy");
+    expect(home).not.toContain('<div class="w-admin-wrap">');
+
+    const business = renderWireframeHtml(
+      screen({
+        app_key: "business",
+        layout: "dashboard",
+        title: "Aktivní členství – pohled administrátora",
+        sections: [{ id: "sec-1", kind: "stats", items: ["Aktivní nabídky | 8", "Koncepty | 4"] }],
+        actions: ["Nová nabídka"],
+      }),
+      { appName: "ActiJobs Business" },
+    );
+    expect(business).toContain("ActiJobs");
+    expect(business).toContain("Business");
+    expect(business).toContain("Členství CLASSIC");
+    expect(business).toContain("Aktivní nabídky");
+    expect(business).toContain("Nová nabídka");
+
+    const search = renderWireframeHtml(
+      screen({
+        app_key: "public",
+        layout: "search_modal",
+        title: "Hledání",
+        sections: [{ id: "sec-1", kind: "form", title: "Jakou hledám práci", fields: ["Profese", "Lokalita"] }],
+        actions: ["Zobrazit nabídky"],
+      }),
+    );
+    expect(search).toContain("close");
+    expect(search).toContain("Jakou hledám práci");
+    expect(search).toContain("Profese");
+  });
+
+  it("escapes untrusted content and highlights a linked action or section", () => {
+    const html = renderWireframeHtml(
+      screen({
+        title: "<script>alert('x')</script>",
+        sections: [
+          { id: "sec-1", kind: "text", title: "Bezpečnost", text: "<img src=x onerror=alert(1)>" },
+          { id: "sec-2", kind: "list", title: "Položky", items: ["<b>Item</b>"] },
+        ],
+        actions: ["Filtry", "Smazat"],
+      }),
+      { highlightElementId: "act-1", highlightLabel: "Smazat" },
+    );
+    expect(html).not.toContain("<script>alert('x')</script>");
+    expect(html).not.toContain("<img src=x");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).toContain("wireframe-highlight");
+    expect(html).toContain('data-atrium-highlight="true"');
+    expect(html).toContain("Smazat");
+    expect(html).toContain("Zdůrazněný krok");
+  });
+
+  it("is deterministic and compacts oversized screens below the 45 KiB preview cap", () => {
+    const first = renderWireframeHtml(screen());
+    const second = renderWireframeHtml(screen());
+    expect(first).toBe(second);
+
+    const huge = screen({
+      sections: Array.from({ length: 40 }, (_, sectionIndex) => ({
+        id: `sec-${sectionIndex}`,
+        kind: "list",
+        title: `Sekce ${sectionIndex} ${"Dlouhý nadpis ".repeat(10)}`,
+        text: "Popis ".repeat(80),
+        items: Array.from({ length: 30 }, (_, itemIndex) => `Položka ${itemIndex} ${"text ".repeat(30)}`),
+      })),
+    });
+    const html = renderWireframeHtml(huge);
+    expect(new TextEncoder().encode(html).length).toBeLessThanOrEqual(WIREFRAME_HTML_MAX_BYTES);
+    expect(html).toContain("Statický HTML náčrt");
+  });
+
+  it("exposes interactive data-action, tab, filter and close hooks in the static JS", () => {
+    const html = renderWireframeHtml(
+      screen({
+        layout: "modal",
+        sections: [
+          { id: "sec-1", kind: "tabs", items: ["Přehled", "Historie"] },
+          { id: "sec-2", kind: "modal", title: "Potvrzení", text: "Opravdu?", actions: ["Potvrdit", "Zrušit"] },
+        ],
+      }),
+    );
+    expect(html).toContain("data-tab=");
+    expect(html).toContain("data-action=");
+    expect(html).toContain("Potvrzení");
+    expect(html).toContain("w-toast");
+    expect(html).toContain("data-filter");
+  });
+});

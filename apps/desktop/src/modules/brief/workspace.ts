@@ -81,6 +81,11 @@ export function workspaceHasContent(workspace?: BriefWorkspaceView | null): bool
   if ((workspace.data_models?.length ?? 0) > 0) return true;
   if (prototypeHasContent(workspace.prototype)) return true;
   if (planHasContent(workspace.plan)) return true;
+  if ((workspace.spec_nodes?.length ?? 0) > 0) return true;
+  if ((workspace.spec_edges?.length ?? 0) > 0) return true;
+  if ((workspace.screens?.length ?? 0) > 0) return true;
+  if ((workspace.overview?.open_questions?.length ?? 0) > 0) return true;
+  if (workspace.app_scope) return true;
   return false;
 }
 
