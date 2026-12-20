@@ -3,7 +3,7 @@
 Větev: `feat/brief-workspace-v2` (lokálně, nepushed). Produkce: https://atrium.ibolya.cz.
 Server image `atrium-server:a12a541`, commit `a12a541` (backend validace/caps); poslední lokální
 commity (`bba8155`, `9aa80b0`, `cf23f56`) jsou desktop/data změny bez potřeby dalšího restartu
-serveru. Datové briefy v produkci jsou ze seedu `6ca134a` (master rev 14, app rev 13, mock rev 13).
+serveru. Datové briefy v produkci jsou ze seedu `49ff328` (master rev 15, app rev 14, mock rev 14).
 
 ## Hotovo
 
@@ -21,8 +21,8 @@ serveru. Datové briefy v produkci jsou ze seedu `6ca134a` (master rev 14, app r
   rename sloupce udrží vazby.
 - **Statické HTML wireframy**: deterministický `wireframe.ts` (Admin/Business/Public shelly,
   tokeny `#1A9A9B`/`#922176`, Open Sans, 45 KiB cap včetně CSP meta, malformed-data guardy);
-  všech 299 screens a 1,807 interaktivních uzlů má anchor (697 item anchorů, 7 řádkových
-  tabulkových anchorů, 430 action-bar anchorů, 673 sekčních anchorů); 1,393/1,393 BookStack image refs;
+  všech 299 screens a 1,807 interaktivních uzlů má anchor (698 item anchorů, 7 řádkových
+  tabulkových anchorů, 431 action-bar anchorů, 671 sekčních anchorů); 1,393/1,393 BookStack image refs;
   5 stránek s BookStack tabulkami se renderuje jako skutečné HTML tabulky (hlavičky/řádky, escapování,
   řádkový limit) místo zploštěného textu; galerie 299 screens (virtualizace, preview, fullscreen,
   reload, HTML code/copy/download).
@@ -43,7 +43,7 @@ serveru. Datové briefy v produkci jsou ze seedu `6ca134a` (master rev 14, app r
 - Rust: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` čisté;
   `cargo test -p atrium-core -p atrium-contracts` zelené; `p8_01_http` 4/4 (včetně malformed v2 422).
 - Generátor: `export-mockups.mjs` validation OK (reference, anchors, 45 KiB cap); master 3.73 MB.
-- Produkce: `/health/ready` ready; server image `atrium-server:a12a541`; DB briefy v2 rev 13/14,
+- Produkce: `/health/ready` ready; server image `atrium-server:a12a541`; DB briefy v2 rev 14/15,
   5× paused, 0 tasků; seed idempotentní; MCP `initialize` + 31 tools + `atrium_brief_get`
   (1,019,608 B odpověď, workspace 3.73 MB) s dočasným read-only PAT, token revokován.
 - Live desktop (instalovaný `C:\Users\eriki\AppData\Local\Atrium\atrium-desktop.exe`): Overview,

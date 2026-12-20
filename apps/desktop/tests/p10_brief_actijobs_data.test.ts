@@ -110,7 +110,7 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
       ["action", "rule", "state"].includes(node.kind),
     );
     const elementIds = interactiveNodes.map((node) => node.element_id ?? "");
-    expect(elementIds.filter((id) => id.includes("-item-")).length).toBe(697);
+    expect(elementIds.filter((id) => id.includes("-item-")).length).toBe(698);
     expect(elementIds.filter((id) => id.includes("-row-")).length).toBe(7);
     expect(elementIds.filter((id) => id === "sec-1").length).toBeLessThan(320);
     const entities = master.data_models?.[0]?.entities ?? [];
