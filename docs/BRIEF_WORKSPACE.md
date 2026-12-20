@@ -210,7 +210,7 @@ The v2 slice turns the workspace into a source-driven functional map + mockup pi
   map** with bounded drill-down (portfolio → app → book → page → action/rule/state), breadcrumbs,
   search, filters, cross-app boundary nodes and linked mockup inspector; **Catalog** virtualized
   tree with editable detail and mockup; **Flows & algorithms**/curated diagrams on React Flow;
-  **Data model** ER React Flow canvas with 40 entity cards / all 611 EF columns (PK/FK/type
+  **Data model** ER React Flow canvas with 46 entity cards (40 core + 6 lookup stub entities) / all 611 core EF columns + 6 stub PK columns (PK/FK/type
   markers), 60 cardinality edges, neighborhood scope for large models, search (also read-only),
   inspector/table editing and relation column refs kept in sync on rename; **Prototype** gallery for
   searchable 299 screens with preview/fullscreen/HTML code/copy/download; existing Plan and
@@ -231,7 +231,7 @@ The v2 slice turns the workspace into a source-driven functional map + mockup pi
 - **ActiJobs structure**: master project `ActiJobs` (`actijobs`) holds architecture/cross-app
   brief (2,640 nodes: 299 screens/pages, 1,345 actions, 205 rules, 257 states, 58 integration
   nodes, 32 platform projects, 384 API actions; 766 edges, 84 cross-app edges including 26 curated
-  integration-flow nodes, 40 entities, 60 relations, 17 plan tasks); independent subprojects
+  integration-flow nodes, 46 entities (40 core + 6 lookup stubs), 70 relations, 17 plan tasks); independent subprojects
   `actijobs-admin` (1,008 nodes / 114 screens, 7 app tasks), `actijobs-business` (1,179 / 128,
   6 tasks), `actijobs-public` (469 / 52, 6 tasks)
   each have their own default team, paused loop, app-scoped brief with external cross-app

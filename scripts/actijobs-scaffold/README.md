@@ -10,7 +10,7 @@ Admin/Business/Public briefs + mock demonstration brief) and static HTML mockups
 | --- | --- |
 | `bookstack-pages.json` | Normalized snapshot of 4 shelves / 29 books / 299 BookStack pages (headings, lists, tables, links, image references, text), extracted through the logged-in browser session. |
 | `bookstack-structure.json` | Machine-friendly domain map: per-book/page hints, 26 curated cross-app flows with citations/gaps, 53 open questions/contradictions. |
-| `repo-scaffold.json` | Read-only scaffold of `D:\dev\ActiJobs`: 33 projects, 54 controllers / 384 actions, 116 Razor pages, 129 components, 23 menus / 100 items, 40 EF entities / 611 columns, design tokens/layout notes. |
+| `repo-scaffold.json` | Read-only scaffold of `D:\dev\ActiJobs`: 33 projects, 54 controllers / 384 actions, 116 Razor pages, 129 components, 23 menus / 100 items, 40 core EF entities / 611 columns + 6 lookup stub entities, 70 relations, design tokens/layout notes. |
 | `repo-scaffold-summary.md` | Human-readable summary of the repository scaffold. |
 | `../../docs/BOOKSTACK_ACTIJOBS_MAP.md` | Czech domain map of the BookStack assignment, screenshot observations and cross-app flows. |
 
@@ -37,7 +37,7 @@ ATRIUM_PASSWORD_FILE=... node scripts/actijobs-scaffold/seed.mjs   # delegates t
 What seeding creates:
 
 - `ActiJobs` (`actijobs`) — master brief "architektura a integrace" with the complete 2,640-node
-  functional map (299 screens, 766 edges, 84 cross-app links, 40-entity ER model, 17-task plan).
+  functional map (299 screens, 766 edges, 84 cross-app links, 46-entity ER model = 40 core + 6 lookup stubs, 70 relations, 17-task plan).
 - `ActiJobs Admin` / `actijobs-admin` — 114 screens, 1,008 nodes; own default team, paused loop.
 - `ActiJobs Business` / `actijobs-business` — 128 screens, 1,179 nodes; own default team, paused loop.
 - `ActiJobs Public` / `actijobs-public` — 52 screens, 469 nodes; own default team, paused loop.

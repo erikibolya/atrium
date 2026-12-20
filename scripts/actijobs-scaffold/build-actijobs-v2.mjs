@@ -1351,6 +1351,32 @@ function buildDataModelFromScaffold(scaffold) {
   const mappedEntities = [];
   const relations = [];
   let relationIndex = 1;
+  const lookupStubs = new Set();
+  const ensureLookupEntity = (targetName) => {
+    const existing = nameMap.get(targetName);
+    if (existing) return existing;
+    const id = `entity_${snakeCase(targetName)}`;
+    nameMap.set(targetName, id);
+    lookupStubs.add(targetName);
+    mappedEntities.push({
+      id,
+      name: targetName,
+      description: `Lookup / helper EF entita (${targetName}) – cíl navigace z repo scaffold; sloupce nejsou v repo-scaffold.json extrahované, zobrazen pouze stub PK sloupec.`,
+      columns: [
+        {
+          id: `${id}-id`,
+          name: "Id",
+          data_type: "unknown",
+          nullable: false,
+          primary_key: true,
+          unique: false,
+          default: null,
+          notes: "PK (stub lookup entity – sloupce mimo repo-scaffold extrakci)",
+        },
+      ],
+    });
+    return id;
+  };
   for (const entity of entities) {
     const entityId = nameMap.get(entity.name);
     const rawColumns = entity.columns ?? [];
@@ -1390,8 +1416,8 @@ function buildDataModelFromScaffold(scaffold) {
     });
     const seenRel = new Set();
     for (const relation of entity.relations ?? []) {
-      const targetId = nameMap.get(relation.to);
-      if (!targetId) continue;
+      if (!relation?.to) continue;
+      const targetId = ensureLookupEntity(relation.to);
       const key = `${entityId}|${targetId}|${relation.fk ?? relation.nav ?? ""}`;
       if (seenRel.has(key)) continue;
       seenRel.add(key);
@@ -1410,7 +1436,7 @@ function buildDataModelFromScaffold(scaffold) {
     id: "dm-actijobs",
     title: "ActiJobs – datový model (repo scaffold)",
     description:
-      "Entity a vazby extrahované read-only z EF modelů v Repo ActiJobs (Database/Models, Admin.Database/Models, DbContexty). Zahrnuty jsou všechny sloupce (PK/FK první, celkem 611) a 60 vazeb mezi 40 entitami; zdrojový scaffold je v repo-scaffold.json.",
+      "Entity a vazby extrahované read-only z EF modelů v Repo ActiJobs (Database/Models, Admin.Database/Models, DbContexty). Zahrnuto je 40 core entit se všemi 611 sloupci (PK/FK první), 6 lookup stub entit (EmployeeScope, AccommodationOption, Education, WorkExperience, FioAccount, ActiJobsQueuedEmailAttachments) a všech 70 vazeb ze scaffoldu; zdroj je repo-scaffold.json.",
     entities: mappedEntities,
     relations,
   };

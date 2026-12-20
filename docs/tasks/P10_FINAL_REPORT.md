@@ -16,7 +16,7 @@ serveru. Datové briefy v produkci jsou ze seedu `bb10066` (master rev 12, app r
   filtry, incoming/outgoing cross-app externí uzly v rozsahu vlastní aplikace.
 - **Katalog**: virtualizovaný strom 469/1,008/1,179/2,640 uzlů (1,500-node syntetický test),
   klávesnice včetně Home/End focusu, editace detailu, sdílený výběr s mapou, mockup v panelu.
-- **ER model**: React Flow canvas, 40 entit, všech 611 EF sloupců, 60 vazeb, PK/FK/unique/nullable
+- **ER model**: React Flow canvas, 46 entit (40 core + 6 lookup stubů), 611 core EF sloupců + 6 stub PK sloupců, všech 70 vazeb (0 dangling), PK/FK/unique/nullable
   markery, kardinalita včetně `many_to_one`, search i read-only, collapse/focus, editor + tabulka,
   rename sloupce udrží vazby.
 - **Statické HTML wireframy**: deterministický `wireframe.ts` (Admin/Business/Public shelly,
@@ -48,7 +48,7 @@ serveru. Datové briefy v produkci jsou ze seedu `bb10066` (master rev 12, app r
   (1,019,608 B odpověď, workspace 3.73 MB) s dočasným read-only PAT, token revokován.
 - Live desktop (instalovaný `C:\Users\eriki\AppData\Local\Atrium\atrium-desktop.exe`): Overview,
   Functional map (469 uzlů, 100% coverage), Catalog (expand all 469 řádků, shared selection),
-  mockup iframe `atriumproto://`, ER (40 entit v modelu, fokus 13), Prototype gallery (52 screens),
+  mockup iframe `atriumproto://`, ER (46 entit v modelu, fokus 13), Prototype gallery (52 screens),
   Agents & sources (10 zdrojů, usage counts). Desktop po testu zastaven, port 9222 bez listeneru;
   live znovu ověřena tabulka „Stavy a pravidla“ v Business prototypu (iframe HTML 19 958 B,
   `<table>` s 8 řádky, bez zploštěného `Aktivníano` textu); live ověřen i per-item highlight

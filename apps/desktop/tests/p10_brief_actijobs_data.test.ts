@@ -82,9 +82,35 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     expect(elementIds.filter((id) => id.includes("-item-")).length).toBe(704);
     expect(elementIds.filter((id) => id.includes("-row-")).length).toBe(7);
     expect(elementIds.filter((id) => id === "sec-1").length).toBeLessThan(320);
-    expect(master.data_models?.[0]?.entities?.length).toBe(40);
-    expect(master.data_models?.[0]?.entities?.reduce((total, entity) => total + (entity.columns?.length ?? 0), 0)).toBe(611);
-    expect(master.data_models?.[0]?.relations?.length).toBeGreaterThanOrEqual(50);
+    const entities = master.data_models?.[0]?.entities ?? [];
+    const lookupStubs = entities.filter((entity) =>
+      String(entity.description ?? "").startsWith("Lookup / helper EF entita"),
+    );
+    expect(entities.length).toBe(46);
+    expect(entities.length - lookupStubs.length).toBe(40);
+    expect(lookupStubs.map((entity) => entity.name).sort()).toEqual([
+      "AccommodationOption",
+      "ActiJobsQueuedEmailAttachments",
+      "Education",
+      "EmployeeScope",
+      "FioAccount",
+      "WorkExperience",
+    ]);
+    expect(entities.reduce((total, entity) => total + (entity.columns?.length ?? 0), 0)).toBe(617);
+    expect(
+      entities
+        .filter((entity) => !lookupStubs.includes(entity))
+        .reduce((total, entity) => total + (entity.columns?.length ?? 0), 0),
+    ).toBe(611);
+    const relations = master.data_models?.[0]?.relations ?? [];
+    expect(relations.length).toBe(70);
+    const entityIds = new Set(entities.map((entity) => entity.id));
+    expect(
+      relations.every(
+        (relation) =>
+          entityIds.has(relation.from_entity) && entityIds.has(relation.to_entity),
+      ),
+    ).toBe(true);
     expect(master.overview?.apps?.map((app) => app.key)).toEqual(["admin", "business", "public"]);
     const adminApp = master.overview?.apps?.find((app) => app.key === "admin");
     expect(adminApp?.project_slug).toBe("actijobs-admin");
