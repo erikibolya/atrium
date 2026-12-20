@@ -67,6 +67,7 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
   const [focusId, setFocusId] = React.useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = React.useState<string | null>(null);
   const [query, setQuery] = React.useState("");
+  const [resultsHidden, setResultsHidden] = React.useState(false);
   const [appFilter, setAppFilter] = React.useState("");
   const [kindFilter, setKindFilter] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState("");
@@ -92,8 +93,8 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
 
   const coverage = React.useMemo(() => specCoverage(workspace, index), [workspace, index]);
   const coveragePercent =
-    coverage.totalNodes > 0
-      ? Math.round((coverage.nodesWithScreen / coverage.totalNodes) * 100)
+    coverage.mockupEligible > 0
+      ? Math.round((coverage.mockupCovered / coverage.mockupEligible) * 100)
       : 0;
 
   const focusGraph = React.useMemo(
@@ -345,7 +346,7 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
 
   const trimmedQuery = query.trim();
   const searchActive =
-    trimmedQuery.length > 0 || Boolean(appFilter || kindFilter || statusFilter);
+    (trimmedQuery.length > 0 || Boolean(appFilter || kindFilter || statusFilter)) && !resultsHidden;
   const searchResults = React.useMemo(() => {
     if (!searchActive) return [];
     return searchSpecNodes(index, trimmedQuery, {
@@ -403,16 +404,16 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
           </div>
           <div
             data-map-coverage="true"
-            data-coverage-linked={coverage.nodesWithScreen}
-            data-coverage-total={coverage.totalNodes}
+            data-coverage-linked={coverage.mockupCovered}
+            data-coverage-total={coverage.mockupEligible}
             data-coverage-percent={coveragePercent}
             className="flex flex-wrap items-center gap-1.5 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-[11px] text-secondary"
           >
             <span className="font-medium text-primary">{t("brief.env.map.coverage")}</span>
             <span data-map-coverage-label="true">
               {t("brief.env.map.withMockup", {
-                linked: coverage.nodesWithScreen,
-                total: coverage.totalNodes,
+                linked: coverage.mockupCovered,
+                total: coverage.mockupEligible,
               })}
             </span>
             <Badge variant="outline" data-map-coverage-percent="true">
@@ -436,7 +437,10 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
               aria-label={t("brief.env.map.search")}
               placeholder={t("brief.env.map.searchPlaceholder")}
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setResultsHidden(false);
+              }}
               data-map-search="true"
               className="pl-7"
             />
@@ -446,7 +450,10 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
               aria-label={t("brief.env.map.app")}
               data-map-filter="app"
               value={appFilter}
-              onChange={(event) => setAppFilter(event.target.value)}
+              onChange={(event) => {
+                setAppFilter(event.target.value);
+                setResultsHidden(false);
+              }}
             >
               <option value="">{t("brief.env.map.allApps")}</option>
               {filterOptions.apps.map((appKey) => (
@@ -461,7 +468,10 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
               aria-label={t("brief.env.map.kind")}
               data-map-filter="kind"
               value={kindFilter}
-              onChange={(event) => setKindFilter(event.target.value)}
+              onChange={(event) => {
+                setKindFilter(event.target.value);
+                setResultsHidden(false);
+              }}
             >
               <option value="">{t("brief.env.map.allKinds")}</option>
               {filterOptions.kinds.map((kind) => (
@@ -476,7 +486,10 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
               aria-label={t("brief.env.map.status")}
               data-map-filter="status"
               value={statusFilter}
-              onChange={(event) => setStatusFilter(event.target.value)}
+              onChange={(event) => {
+                setStatusFilter(event.target.value);
+                setResultsHidden(false);
+              }}
             >
               <option value="">{t("brief.env.map.allStatuses")}</option>
               {filterOptions.statuses.map((status) => (
@@ -572,7 +585,10 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
                           type="button"
                           data-map-result={result.id}
                           data-map-result-kind={result.kind}
-                          onClick={() => handleOpenNode(result.id)}
+                          onClick={() => {
+                            handleOpenNode(result.id);
+                            setResultsHidden(true);
+                          }}
                           className="flex w-full min-w-0 flex-col gap-0.5 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-left hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                         >
                           <span className="flex min-w-0 items-center gap-1.5">
@@ -651,7 +667,7 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
                 nodeStrokeColor="var(--atrium-border-strong)"
                 nodeBorderRadius={4}
                 maskColor="var(--atrium-bg-canvas)"
-                style={{ backgroundColor: "var(--atrium-bg-panel)" }}
+                style={{ width: 132, height: 84, backgroundColor: "var(--atrium-bg-panel)" }}
               />
             </ReactFlow>
           </div>

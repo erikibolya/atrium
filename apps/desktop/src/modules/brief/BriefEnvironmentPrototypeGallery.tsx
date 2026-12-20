@@ -148,10 +148,12 @@ export function BriefEnvironmentPrototypeGallery({
     return counts;
   }, [workspace.spec_nodes]);
 
+  const preferredDefault =
+    screens.find((screen) => !["generic", "public_shell"].includes(screen.layout ?? "")) ?? screens[0];
   const selectedScreen =
     screens.find((screen) => screen.id === selectedId) ??
     filteredScreens.find((screen) => screen.id === selectedId) ??
-    screens[0] ??
+    preferredDefault ??
     null;
 
   const appName = selectedScreen
@@ -194,7 +196,8 @@ export function BriefEnvironmentPrototypeGallery({
       nextFiltered.length > 0 &&
       !nextFiltered.some((screen) => screen.id === selectedScreen?.id)
     ) {
-      setSelectedId(nextFiltered[0]!.id);
+      const nextDefault = nextFiltered.find((screen) => !["generic", "public_shell"].includes(screen.layout ?? "")) ?? nextFiltered[0]!;
+      setSelectedId(nextDefault.id);
       setCopyStatus("idle");
     }
     if (listRef.current) listRef.current.scrollTop = 0;

@@ -424,10 +424,10 @@ export function BriefEnvironmentCatalog({
             data-brief-catalog-coverage="true"
           >
             <span className="font-medium text-primary">{t("brief.env.map.coverage")}:</span>
-            <span data-brief-catalog-coverage-value={`${coverage.nodesWithScreen}/${coverage.totalNodes}`}>
+            <span data-brief-catalog-coverage-value={`${coverage.mockupCovered}/${coverage.mockupEligible}`}>
               {t("brief.env.map.withMockup", {
-                linked: coverage.nodesWithScreen,
-                total: coverage.totalNodes,
+                linked: coverage.mockupCovered,
+                total: coverage.mockupEligible,
               })}
             </span>
             {openQuestions > 0 ? (

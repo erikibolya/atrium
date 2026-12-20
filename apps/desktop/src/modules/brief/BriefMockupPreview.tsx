@@ -110,7 +110,7 @@ export function BriefMockupPreview({
             data-brief-mockup-frame="true"
             sandbox="allow-scripts"
             src={frameUrl}
-            className="h-full w-full border-0 bg-white"
+            className="h-full w-full border-0 bg-canvas"
           />
         ) : (
           <div

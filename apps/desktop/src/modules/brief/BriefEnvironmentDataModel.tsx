@@ -39,7 +39,7 @@ export function BriefEnvironmentDataModel({
   disabled,
   onChange,
 }: WorkspaceSectionProps) {
-  const models = workspace.data_models ?? [];
+  const models = React.useMemo(() => workspace.data_models ?? [], [workspace.data_models]);
   const [selectedModelId, setSelectedModelId] = React.useState<string | null>(
     models[0]?.id ?? null,
   );
@@ -50,8 +50,9 @@ export function BriefEnvironmentDataModel({
   const [selectedColumnId, setSelectedColumnId] = React.useState<string | null>(null);
   const [selectedRelationId, setSelectedRelationId] = React.useState<string | null>(null);
   const [collapsedIds, setCollapsedIds] = React.useState<ReadonlySet<string>>(
-    () => new Set<string>(),
+    () => new Set<string>((models[0]?.entities ?? []).length > 12 ? (models[0]?.entities ?? []).map((entity) => entity.id) : []),
   );
+  const [focusNeighborhood, setFocusNeighborhood] = React.useState(true);
 
   const model =
     models.find((candidate) => candidate.id === selectedModelId) ?? models[0] ?? null;
@@ -65,13 +66,32 @@ export function BriefEnvironmentDataModel({
     ? (selectedEntity.columns ?? []).find((column) => column.id === selectedColumnId) ?? null
     : null;
   const modelId = model?.id ?? null;
+  const focusActive = focusNeighborhood && entities.length > 16 && Boolean(selectedEntity);
+  const graphEntities = React.useMemo(() => {
+    if (!focusActive || !selectedEntity) return entities;
+    const keep = new Set<string>([selectedEntity.id]);
+    for (const relation of relations) {
+      if (relation.from_entity === selectedEntity.id) keep.add(relation.to_entity);
+      if (relation.to_entity === selectedEntity.id) keep.add(relation.from_entity);
+    }
+    return entities.filter((entity) => keep.has(entity.id));
+  }, [entities, relations, focusActive, selectedEntity]);
+  const graphEntityIds = React.useMemo(() => new Set(graphEntities.map((entity) => entity.id)), [graphEntities]);
+  const graphRelations = React.useMemo(
+    () => relations.filter((relation) => graphEntityIds.has(relation.from_entity) && graphEntityIds.has(relation.to_entity)),
+    [relations, graphEntityIds],
+  );
 
   React.useEffect(() => {
+    const initialEntities = models.find((candidate) => candidate.id === modelId)?.entities ?? [];
     setSelectedEntityId(null);
     setSelectedColumnId(null);
     setSelectedRelationId(null);
-    setCollapsedIds(new Set<string>());
+    setCollapsedIds(new Set<string>(initialEntities.length > 12 ? initialEntities.map((entity) => entity.id) : []));
+    setFocusNeighborhood(true);
     setView("visual");
+    // Only reset selection when switching models, never on ordinary workspace edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modelId]);
 
   const changeModel = (mutator: (draft: BriefWorkspaceDataModel) => void) => {
@@ -96,11 +116,18 @@ export function BriefEnvironmentDataModel({
     });
   };
 
-  const selectEntity = React.useCallback((entityId: string) => {
-    setSelectedEntityId(entityId);
-    setSelectedColumnId(null);
-    setSelectedRelationId(null);
-  }, []);
+  const selectEntity = React.useCallback(
+    (entityId: string) => {
+      setSelectedEntityId(entityId);
+      setSelectedColumnId(null);
+      setSelectedRelationId(null);
+      // In large focus mode keep only the inspected entity expanded so its columns stay readable.
+      if (entities.length > 12) {
+        setCollapsedIds(new Set(entities.filter((entity) => entity.id !== entityId).map((entity) => entity.id)));
+      }
+    },
+    [entities],
+  );
 
   const selectColumn = React.useCallback((entityId: string, columnId: string) => {
     setSelectedEntityId(entityId);
@@ -427,7 +454,24 @@ export function BriefEnvironmentDataModel({
             <Panel bordered data-brief-er-panel="true">
               <PanelHeader
                 title={t("brief.env.data.showGraph")}
-                actions={<Badge variant="outline">{entities.length}</Badge>}
+                actions={
+                  <div className="flex items-center gap-1.5">
+                    {entities.length > 16 ? (
+                      <Button
+                        size="xs"
+                        variant={focusNeighborhood ? "primary" : "secondary"}
+                        onClick={() => setFocusNeighborhood((value) => !value)}
+                        data-brief-er-focus-toggle="true"
+                        data-focus-active={focusNeighborhood ? "true" : "false"}
+                      >
+                        {focusNeighborhood
+                          ? t("brief.env.data.focusNeighborhood", { count: graphEntities.length })
+                          : t("brief.env.data.showAllEntities", { count: entities.length })}
+                      </Button>
+                    ) : null}
+                    <Badge variant="outline">{graphEntities.length}</Badge>
+                  </div>
+                }
               />
               <PanelBody className="p-2">
                 {entities.length === 0 ? (
@@ -436,8 +480,8 @@ export function BriefEnvironmentDataModel({
                   </p>
                 ) : (
                   <ErCanvas
-                    entities={entities}
-                    relations={relations}
+                    entities={graphEntities}
+                    relations={graphRelations}
                     allRelations={relations}
                     selectedEntityId={selectedEntity?.id ?? null}
                     selectedColumnId={selectedColumn?.id ?? null}

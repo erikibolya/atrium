@@ -270,7 +270,7 @@ describe("P10 Brief functional catalog", () => {
     // Coverage line: 3 of 8 nodes resolve to a linked screen/mockup.
     const coverage = document.querySelector<HTMLElement>('[data-brief-catalog-coverage="true"]');
     expect(coverage).toHaveTextContent("Mockup coverage");
-    expect(coverage).toHaveTextContent("3 / 8 nodes with linked mockup");
+    expect(coverage).toHaveTextContent("3 / 5 nodes with linked mockup");
     expect(
       document.querySelector('[data-brief-catalog-open-questions="1"]'),
     ).not.toBeNull();

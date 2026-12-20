@@ -52,7 +52,7 @@ const APP_META = {
       "Portál pro uchazeče o práci – registrace a přihlášení, home, hledání, výpis a detail nabídky, odpověď, ActiAgenti, zprávy a účet uchazeče.",
     tech: ".NET 10 · Blazor hybrid (Public.Client/Public.Server) · Au.Net.UI · PostgreSQL",
     team:
-      "Samostatný tým Publicu (vlastní Atrium subprojekt, loop a brief). Navazuje na Business (inzerce, odpovědi) a Admin (nahlášení, moderace, identity).)",
+      "Samostatný tým Publicu (vlastní Atrium subprojekt, loop a brief). Navazuje na Business (inzerce, odpovědi) a Admin (nahlášení, moderace, identity).",
   },
   cross: {
     name: "ActiJobs – společná platforma",
@@ -882,12 +882,28 @@ function buildBookstackModel() {
             ? "public"
             : "cross";
       const parentRoot = app === "cross" ? "platform-root" : `${app}-root`;
+      const apiRootId = `api-root-${app}`;
+      if (!nodes.some((node) => node.id === apiRootId)) {
+        nodes.push({
+          id: apiRootId,
+          parent_id: parentRoot,
+          app_key: app,
+          kind: "api",
+          title: `${app === "cross" ? "Sdílená platforma" : APP_META[app].name} – API vrstva`,
+          summary: "Controllery a endpointy načtené read-only z repo scaffoldingu.",
+          detail: "Skupina API controllerů (repo scaffold). Každý controller obsahuje své akce; endpointy nejsou vizuální obrazovky, proto nemají mockup.",
+          status: "documented",
+          source_refs: [{ kind: "repository", label: "Repo scaffold – controllery", path: "repo-scaffold.json" }],
+          tags: ["api"],
+          order: 900,
+        });
+      }
       const baseName = controller.class.replace(/Controller$/, "");
       const parentId = `api-${app}-${slugPart(baseName)}`;
       if (!nodes.some((node) => node.id === parentId)) {
         nodes.push({
           id: parentId,
-          parent_id: parentRoot,
+          parent_id: apiRootId,
           app_key: app,
           kind: "api",
           title: `${baseName} (API controller)`,
@@ -1164,7 +1180,12 @@ function makeBaseOverview({ appFilter, projectRefs }) {
       "BookStack obrázky jsou součást zadání; některé starší screenshoty se liší od finální navigace – rozhoduje text a finální navigace Adminu.",
     ],
     sources: buildOverviewSources(appFilter),
-    open_questions: [...(APP_OPEN_QUESTIONS[appKey] ?? []), ...(isMaster ? APP_OPEN_QUESTIONS.cross : [])].slice(0, 18),
+    open_questions: [
+      ...new Set([
+        ...(APP_OPEN_QUESTIONS[appKey] ?? []),
+        ...(isMaster ? APP_OPEN_QUESTIONS.cross : []),
+      ]),
+    ].slice(0, 18),
     team_notes: isMaster
       ? [
           "Admin, Business a Public mají v Atrium vlastní subprojekt (actijobs-admin / actijobs-business / actijobs-public) s vlastním týmem a pozastaveným loopem.",

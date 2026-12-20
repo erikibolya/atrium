@@ -54,7 +54,9 @@ export function BriefEnvironmentOverview({
   const specIndex = React.useMemo(() => buildSpecIndex(workspace), [workspace]);
   const coverage = React.useMemo(() => specCoverage(workspace, specIndex), [workspace, specIndex]);
   const coveragePercent =
-    coverage.totalNodes > 0 ? Math.round((coverage.nodesWithScreen / coverage.totalNodes) * 100) : 0;
+    coverage.mockupEligible > 0
+      ? Math.round((coverage.mockupCovered / coverage.mockupEligible) * 100)
+      : 0;
 
   const updateOverview = (mutator: (draft: NonNullable<typeof workspace.overview>) => void) => {
     onChange(
@@ -149,8 +151,8 @@ export function BriefEnvironmentOverview({
             <PanelBody className="space-y-2 p-3">
               <p className="text-xs text-secondary">
                 {t("brief.env.overview.coverageValue", {
-                  covered: coverage.nodesWithScreen - (coverage.byKind.external ?? 0),
-                  total: coverage.totalNodes - (coverage.byKind.external ?? 0),
+                  covered: coverage.mockupCovered,
+                  total: coverage.mockupEligible,
                 })}
               </p>
               <div className="h-2 overflow-hidden rounded-full border border-subtle bg-panel-raised" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={coveragePercent}>

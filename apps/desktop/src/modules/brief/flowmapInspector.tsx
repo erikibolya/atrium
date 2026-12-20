@@ -295,6 +295,31 @@ export function FlowMapInspector({
         </p>
       ) : null}
 
+      <section aria-label={t("brief.env.map.mockup")} data-map-section="mockup" className="space-y-1.5">
+        <h4 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+          {t("brief.env.map.mockup")}
+        </h4>
+        {externalNode ? (
+          <div
+            data-map-external-note="true"
+            className="rounded-sm border border-dashed border-strong bg-panel-raised p-2 text-[11px] leading-relaxed text-secondary"
+          >
+            <span className="font-medium text-primary">{t("brief.env.map.external")}</span>
+            {" — "}
+            {t("brief.env.mockup.empty")}
+          </div>
+        ) : (
+          <div data-map-mockup="true" data-map-mockup-screen={screen?.id ?? ""}>
+            <BriefMockupPreview
+              screen={screen}
+              node={node}
+              appName={screenAppName || appDisplay || appOptions[0]?.name}
+              t={t}
+            />
+          </div>
+        )}
+      </section>
+
       <section aria-label={t("brief.env.map.source")} className="space-y-1.5" data-map-section="sources">
         <h4 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
           {t("brief.env.map.source")}
@@ -399,30 +424,6 @@ export function FlowMapInspector({
         />
       </section>
 
-      <section aria-label={t("brief.env.map.mockup")} data-map-section="mockup" className="space-y-1.5">
-        <h4 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
-          {t("brief.env.map.mockup")}
-        </h4>
-        {externalNode ? (
-          <div
-            data-map-external-note="true"
-            className="rounded-sm border border-dashed border-strong bg-panel-raised p-2 text-[11px] leading-relaxed text-secondary"
-          >
-            <span className="font-medium text-primary">{t("brief.env.map.external")}</span>
-            {" — "}
-            {t("brief.env.mockup.empty")}
-          </div>
-        ) : (
-          <div data-map-mockup="true" data-map-mockup-screen={screen?.id ?? ""}>
-            <BriefMockupPreview
-              screen={screen}
-              node={node}
-              appName={screenAppName || appDisplay || appOptions[0]?.name}
-              t={t}
-            />
-          </div>
-        )}
-      </section>
     </div>
   );
 }

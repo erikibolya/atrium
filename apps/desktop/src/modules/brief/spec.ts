@@ -412,6 +412,10 @@ export interface SpecCoverage {
   screens: number;
   nodesWithScreen: number;
   nodesWithoutScreen: number;
+  /** Nodes that represent visual/behavioural steps and therefore should carry a mockup. */
+  mockupEligible: number;
+  /** Eligible nodes with an explicitly linked screen mockup. */
+  mockupCovered: number;
   nodesWithSources: number;
   totalEdges: number;
   crossAppEdges: number;
@@ -428,11 +432,19 @@ export function specCoverage(workspace: BriefWorkspaceView, index?: BriefSpecInd
   const byStatus: Record<string, number> = {};
   let nodesWithScreen = 0;
   let nodesWithSources = 0;
+  let mockupEligible = 0;
+  let mockupCovered = 0;
+  const mockupKinds = new Set(["page", "screen", "action", "rule", "state", "module", "feature", "decision"]);
   for (const node of built.nodes) {
     byKind[node.kind || "other"] = (byKind[node.kind || "other"] ?? 0) + 1;
     byApp[node.app_key || "cross"] = (byApp[node.app_key || "cross"] ?? 0) + 1;
     byStatus[node.status || "unspecified"] = (byStatus[node.status || "unspecified"] ?? 0) + 1;
-    if (resolveNodeScreen(built, node)) nodesWithScreen += 1;
+    const hasScreen = Boolean(resolveNodeScreen(built, node));
+    if (hasScreen) nodesWithScreen += 1;
+    if (mockupKinds.has(node.kind)) {
+      mockupEligible += 1;
+      if (hasScreen) mockupCovered += 1;
+    }
     if ((node.source_refs?.length ?? 0) > 0) nodesWithSources += 1;
   }
   const crossAppEdges = built.edges.filter((edge) => {
@@ -449,6 +461,8 @@ export function specCoverage(workspace: BriefWorkspaceView, index?: BriefSpecInd
     screens: built.screens.length,
     nodesWithScreen,
     nodesWithoutScreen: built.nodes.length - nodesWithScreen,
+    mockupEligible,
+    mockupCovered,
     nodesWithSources,
     totalEdges: built.edges.length,
     crossAppEdges,

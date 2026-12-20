@@ -4,6 +4,7 @@ import {
   BackgroundVariant,
   BaseEdge,
   Controls,
+  Handle,
   MiniMap,
   ReactFlow,
   MarkerType,
@@ -89,7 +90,7 @@ function BriefDiagramNodeComponent({
       data-diagram-node={id}
       data-diagram-kind={data.kind}
       className={cn(
-        "flex h-full w-full flex-col justify-center gap-0.5 overflow-hidden border px-2.5 py-1.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus-ring",
+        "relative flex h-full w-full flex-col justify-center gap-0.5 overflow-hidden border px-2.5 py-1.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus-ring",
         style.radiusClass,
       )}
       style={{
@@ -127,6 +128,22 @@ function BriefDiagramNodeComponent({
       {data.group ? (
         <span className="truncate text-[8px] uppercase tracking-wide text-muted">{data.group}</span>
       ) : null}
+      <Handle
+        id="target"
+        type="target"
+        position={Position.Left}
+        isConnectable={false}
+        className="!border-0 !bg-transparent !opacity-0"
+        style={{ width: HANDLE_SIZE, height: HANDLE_SIZE, opacity: 0, pointerEvents: "none" }}
+      />
+      <Handle
+        id="source"
+        type="source"
+        position={Position.Right}
+        isConnectable={false}
+        className="!border-0 !bg-transparent !opacity-0"
+        style={{ width: HANDLE_SIZE, height: HANDLE_SIZE, opacity: 0, pointerEvents: "none" }}
+      />
     </div>
   );
 }
@@ -396,6 +413,8 @@ export function BriefDiagramCanvas({
           maskColor="var(--atrium-bg-scrim)"
           maskStrokeColor="var(--atrium-border-strong)"
           style={{
+            width: 132,
+            height: 84,
             backgroundColor: "var(--atrium-bg-panel)",
             border: "1px solid var(--atrium-border-subtle)",
           }}

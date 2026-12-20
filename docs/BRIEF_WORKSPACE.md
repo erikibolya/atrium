@@ -177,6 +177,67 @@ P4-01 artifact store remains a Slice 2 target.
 - Every generation/materialisation records events, audit, provenance (model/worker/run), and
   secret-redaction; failures are typed and never fabricate artifacts or tasks.
 
+## 6.5 Brief Workspace v2 (implemented on `feat/brief-workspace-v2`)
+
+The v2 slice turns the workspace into a source-driven functional map + mockup pipeline:
+
+- **Library stack (ADR `docs/adr/P10-brief-visualization.md`)**: `@xyflow/react` 13 for the
+  functional spider map, curated diagrams and ER canvas; `@dagrejs/dagre` 3 for deterministic
+  focused layouts; `@tanstack/react-virtual` 3 for the virtualized catalog tree and screen gallery
+  (handles 1,000+ nodes / 299 screens without mounting every row). React Flow / dagre / virtual
+  bundles stay local (no CDN).
+- **Workspace v2 fields** (backward compatible; legacy briefs without them keep the old UI):
+  - `app_scope`, `spec_nodes[]` (`id, parent_id, app_key, kind, title, summary, detail, route,
+    actor, trigger, outcome, status, source_refs[], screen_id, element_id, tags[], order`) and
+    `spec_edges[]` (`id, from, to, kind, label`). Kinds: `portfolio`, `app`, `shelf`, `book`,
+    `page`, `action`, `rule`, `state`, `api`, `integration`, `platform`, `external`.
+  - `screens[]` of structured wireframe specs (`id, app_key, route, title, layout, sections[],
+    actions[], states[], notes, source_refs[], image_refs[]`) with deterministic HTML rendered on
+    demand by `apps/desktop/src/modules/brief/wireframe.ts`; no per-node HTML blobs duplicated in
+    the workspace.
+  - `wireframe_version`, `portfolio` links and `overview.open_questions` / `team_notes`; topology
+    helper `apps/desktop/src/modules/brief/spec.ts` builds indexes, focus subgraphs, search,
+    flattening and coverage.
+- **Limits**: workspace JSON cap 8 MiB (migration `0041_brief_workspace_v2.sql` raises the DB
+  check from 2 MiB), Brief HTTP body cap 12 MiB, MCP request/response caps 12 MiB / 8 MiB. Every
+  generated screen/wireframe stays under the 45 KiB `atriumproto:` sandbox cap; oversized pages are
+  compacted deterministically.
+- **UI**: Overview with function/screen/action/rule/state/edge/cross-app coverage (100% of
+  mockup-eligible nodes in ActiJobs), team/open-question panels and subproject cards; **Functional
+  map** with bounded drill-down (portfolio → app → book → page → action/rule/state), breadcrumbs,
+  search, filters, cross-app boundary nodes and linked mockup inspector; **Catalog** virtualized
+  tree with editable detail and mockup; **Flows & algorithms**/curated diagrams on React Flow;
+  **Data model** ER React Flow canvas with entity cards, PK/FK/type markers, cardinality edges,
+  neighborhood scope for large models, search, inspector/table editing; **Prototype** gallery for
+  searchable 299 screens with preview/fullscreen/HTML code/copy/download; existing Plan and
+  Sources/Agents tabs.
+- **Source pipeline** (offline, deterministic, read-only against sources):
+  - `scripts/actijobs-scaffold/bookstack-pages.json`: 4 shelves / 29 books / 299 pages / 1,393
+    image references extracted through the logged-in browser session, including headings, lists,
+    tables and links. `docs/BOOKSTACK_ACTIJOBS_MAP.md` + `bookstack-structure.json` capture the
+    structured domain map, cross-app flows, state machines, open questions and older-screenshot
+    navigation traps.
+  - `scripts/actijobs-scaffold/repo-scaffold.json` + `repo-scaffold-summary.md`: 33 projects,
+    54 controllers / 384 actions, 116 Razor pages, 129 components, 23 menus / 100 items, 40 EF
+    entities / 611 columns, palette/typography/layout notes read from `D:\dev\ActiJobs`.
+  - `build-actijobs-v2.mjs` builds master + Admin/Business/Public variants from those snapshots;
+    `export-mockups.mjs` validates references/citations/size caps and can export per-screen and
+    per-node static HTML files; `seed-v2.mjs` seeds the master project + three app subprojects
+    with loops paused and zero tasks.
+- **ActiJobs structure**: master project `ActiJobs` (`actijobs`) holds architecture/cross-app
+  brief (2,270 nodes, 299 screens, 612 edges, 15 cross-app edges, 40 entities, 60 relations,
+  17 plan tasks); independent subprojects `actijobs-admin` (838 nodes / 114 screens),
+  `actijobs-business` (953 / 128), `actijobs-public` (412 / 52) each have their own default
+  team, paused loop, app-scoped brief with external cross-app reference nodes and the shared ER
+  model. Mock demo `actijobs-briefing-demo` gets a curated 104-screen / 1,096-node subset.
+
+Honest limitations of v2: BookStack page text is parsed structurally and representative
+screenshots were inspected for shell/layout alignment, but all 1,393 images were not OCR'd; mockup
+content is a static wireframe from source text (sample rows are explicitly labelled when the page
+has no concrete data); route `/app/book/page` identities are scaffold paths, not guaranteed final
+ASP.NET routes; AI generation/analyze jobs, artifact-store prototype storage and progressive wave
+materialisation remain later slices. No ActiJobs tasks were created or processed.
+
 ## 6. Mock project and first implementation slice
 
 Create a seeded project **"ActiJobs – Briefing Demo"** (loop stopped, no runs, clearly marked

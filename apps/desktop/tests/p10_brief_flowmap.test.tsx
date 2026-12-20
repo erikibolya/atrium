@@ -475,10 +475,10 @@ describe("P10 Brief functional flow map", () => {
 
     const coverage = must(container, '[data-map-coverage="true"]');
     expect(coverage).toHaveAttribute("data-coverage-linked", "4");
-    expect(coverage).toHaveAttribute("data-coverage-total", "11");
-    expect(coverage).toHaveAttribute("data-coverage-percent", "36");
-    expect(coverage).toHaveTextContent("4 / 11 nodes with linked mockup");
-    expect(coverage).toHaveTextContent("36%");
+    expect(coverage).toHaveAttribute("data-coverage-total", "6");
+    expect(coverage).toHaveAttribute("data-coverage-percent", "67");
+    expect(coverage).toHaveTextContent("4 / 6 nodes with linked mockup");
+    expect(coverage).toHaveTextContent("67%");
     expect(coverage).toHaveTextContent("11 Nodes");
     expect(coverage).toHaveTextContent("3 Edges");
 
