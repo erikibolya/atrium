@@ -198,10 +198,12 @@ The v2 slice turns the workspace into a source-driven functional map + mockup pi
   - `wireframe_version`, `portfolio` links and `overview.open_questions` / `team_notes`; topology
     helper `apps/desktop/src/modules/brief/spec.ts` builds indexes, focus subgraphs, search,
     flattening and coverage.
-- **Limits**: workspace JSON cap 8 MiB (migration `0041_brief_workspace_v2.sql` raises the DB
-  check from 2 MiB), Brief HTTP body cap 12 MiB, MCP request/response caps 12 MiB / 8 MiB. Every
-  generated screen/wireframe stays under the 45 KiB `atriumproto:` sandbox cap; oversized pages are
-  compacted deterministically.
+- **Limits**: core workspace JSON cap 7 MiB (leaves headroom below the 8 MiB PostgreSQL jsonb
+  CHECK raised by migration `0041_brief_workspace_v2.sql`), Brief HTTP body cap 12 MiB, MCP
+  request/response caps 12 MiB / 10 MiB. Every generated screen/wireframe (including the injected
+  CSP meta) stays under the 45 KiB `atriumproto:` sandbox cap; oversized pages are compacted
+  deterministically. Validated v2 shape: unique ids, parent/screen/edge references, string fields
+  and node/edge/screen caps (422 on REST/MCP).
 - **UI**: Overview with function/screen/action/rule/state/edge/cross-app coverage (100% of
   mockup-eligible nodes in ActiJobs), team/open-question panels and subproject cards; **Functional
   map** with bounded drill-down (portfolio → app → book → page → action/rule/state), breadcrumbs,
@@ -225,19 +227,20 @@ The v2 slice turns the workspace into a source-driven functional map + mockup pi
     per-node static HTML files; `seed-v2.mjs` seeds the master project + three app subprojects
     with loops paused and zero tasks.
 - **ActiJobs structure**: master project `ActiJobs` (`actijobs`) holds architecture/cross-app
-  brief (2,605 nodes: 299 screens/pages, 1,372 actions, 209 rules, 258 states, 35 integration
-  nodes; 697 edges, 100 cross-app edges including 26 curated integration-flow nodes, 40 entities,
-  60 relations, 17 plan tasks); independent subprojects `actijobs-admin` (936 nodes / 114 screens,
-  7 app tasks), `actijobs-business` (1,138 / 128, 6 tasks), `actijobs-public` (447 / 52, 6 tasks)
+  brief (2,647 nodes: 299 screens/pages, 1,351 actions, 205 rules, 258 states, 58 integration
+  nodes, 32 platform projects, 384 API actions; 766 edges, 84 cross-app edges including 26 curated
+  integration-flow nodes, 40 entities, 60 relations, 17 plan tasks); independent subprojects
+  `actijobs-admin` (1,008 nodes / 114 screens, 7 app tasks), `actijobs-business` (1,185 / 128,
+  6 tasks), `actijobs-public` (469 / 52, 6 tasks)
   each have their own default team, paused loop, app-scoped brief with external cross-app
   reference nodes, app-scoped plan waves and the shared ER model. Mock demo
-  `actijobs-briefing-demo` gets a curated 104-screen / 1,212-node subset.
+  `actijobs-briefing-demo` gets a curated 104-screen / 1,242-node subset.
 
 Honest limitations of v2: BookStack page text is parsed structurally and representative
 screenshots were inspected for shell/layout alignment, but all 1,393 images were not OCR'd; mockup
 content is a static wireframe from source text (sample rows are explicitly labelled when the page
-has no concrete data); 252 of 299 screens are mapped to actual Razor routes/paths from the repo
-scaffold (`/hledani`, `/tikety`, `/nabidky/...`, `/ucet/...`) and the remaining 47 keep synthetic
+has no concrete data); 268 of 299 screens are mapped to actual Razor routes/paths from the repo
+scaffold (`/hledani`, `/tikety`, `/nabidky/...`, `/ucet/...`) and the remaining 31 keep synthetic
 `/app/book/page` identities; AI generation/analyze jobs, artifact-store prototype storage and
 progressive wave materialisation remain later slices. No ActiJobs tasks were created or processed.
 

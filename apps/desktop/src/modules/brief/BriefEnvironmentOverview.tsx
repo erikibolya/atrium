@@ -36,10 +36,10 @@ export function BriefEnvironmentOverview({
   const [repoUrl, setRepoUrl] = React.useState("");
 
   const overview = workspace.overview ?? {};
-  const apps = overview.apps ?? [];
-  const techStack = overview.tech_stack ?? [];
-  const constraints = overview.constraints ?? [];
-  const sources = overview.sources ?? [];
+  const apps = Array.isArray(overview.apps) ? overview.apps : [];
+  const techStack = Array.isArray(overview.tech_stack) ? overview.tech_stack : [];
+  const constraints = Array.isArray(overview.constraints) ? overview.constraints : [];
+  const sources = Array.isArray(overview.sources) ? overview.sources : [];
   const steps = workspace.steps ?? [];
   const diagrams = workspace.diagrams ?? [];
   const dataModels = workspace.data_models ?? [];
@@ -48,8 +48,8 @@ export function BriefEnvironmentOverview({
     0,
   );
   const planTasks = workspace.plan?.tasks ?? [];
-  const openQuestions = overview.open_questions ?? [];
-  const teamNotes = overview.team_notes ?? [];
+  const openQuestions = Array.isArray(overview.open_questions) ? overview.open_questions : [];
+  const teamNotes = Array.isArray(overview.team_notes) ? overview.team_notes : [];
   const isV2 = (workspace.spec_nodes?.length ?? 0) > 0 || (workspace.screens?.length ?? 0) > 0;
   const specIndex = React.useMemo(() => buildSpecIndex(workspace), [workspace]);
   const coverage = React.useMemo(() => specCoverage(workspace, specIndex), [workspace, specIndex]);
@@ -170,7 +170,7 @@ export function BriefEnvironmentOverview({
               </div>
               <p className="text-[11px] text-muted">
                 {t("brief.env.overview.count.crossLinks", { count: coverage.crossAppEdges })} ·{" "}
-                {t("brief.env.overview.count.sources", { count: coverage.sourceRefs })}
+                {t("brief.env.overview.count.sources", { count: sources.length })}
               </p>
             </PanelBody>
           </Panel>

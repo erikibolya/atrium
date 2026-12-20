@@ -391,7 +391,8 @@ export function cardinalityLabel(
   const value =
     cardinality === "one_to_one" ||
     cardinality === "one_to_many" ||
-    cardinality === "many_to_many"
+    cardinality === "many_to_many" ||
+    cardinality === "many_to_one"
       ? cardinality
       : "one_to_many";
   return short
@@ -405,6 +406,8 @@ export function cardinalityShort(value?: string | null): string {
       return "1 : 1";
     case "many_to_many":
       return "N : M";
+    case "many_to_one":
+      return "N : 1";
     default:
       return "1 : N";
   }

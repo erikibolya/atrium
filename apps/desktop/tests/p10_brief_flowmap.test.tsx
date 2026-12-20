@@ -390,10 +390,13 @@ function makeLargeWorkspace(childCount = 1500): BriefWorkspaceView {
   };
 }
 
-function renderMap(workspace: BriefWorkspaceView = makeFlowWorkspace()) {
+function renderMap(
+  workspace: BriefWorkspaceView = makeFlowWorkspace(),
+  translate: WorkspaceTranslate = t,
+) {
   return render(
     <ThemeProvider defaultTheme="atrium-dark">
-      <BriefEnvironmentFlowMap workspace={workspace} t={t} onChange={() => {}} />
+      <BriefEnvironmentFlowMap workspace={workspace} t={translate} onChange={() => {}} />
     </ThemeProvider>,
   );
 }
@@ -819,5 +822,37 @@ describe("P10 Brief functional flow map", () => {
       "node-1499",
     );
     expect(must(container, '[data-map-inspector-title="true"]')).toHaveTextContent("Function 1499");
+  });
+
+  it("renders Czech inspector field labels for actor, trigger, outcome and tags", async () => {
+    const csT: WorkspaceTranslate = (key, params) => translateBrief("cs", key, params);
+    const workspace = makeFlowWorkspace();
+    const publish = workspace.spec_nodes?.find((node) => node.id === "action-publish");
+    if (publish) {
+      publish.actor = "Zaměstnavatel";
+      publish.trigger = "Kliknutí na Publikovat";
+      publish.outcome = "Nabídka přejde do stavu Publikováno";
+      publish.tags = ["nabídky", "publikace"];
+    }
+    const { container } = renderMap(workspace, csT);
+    const searchInput = must<HTMLInputElement>(container, '[data-map-search="true"]');
+    fireEvent.change(searchInput, { target: { value: "Publish job" } });
+    await waitFor(() => {
+      expect(container.querySelector('[data-map-result="action-publish"]')).not.toBeNull();
+    });
+    fireEvent.click(must<HTMLButtonElement>(container, '[data-map-result="action-publish"]'));
+    await waitFor(() => {
+      expect(must(container, '[data-map-inspector="true"]')).toHaveAttribute(
+        "data-map-inspector-node",
+        "action-publish",
+      );
+    });
+    const inspector = must(container, '[data-map-inspector="true"]');
+    expect(within(inspector).getByText("Aktor")).toBeInTheDocument();
+    expect(within(inspector).getByText("Spouštěč")).toBeInTheDocument();
+    expect(within(inspector).getByText("Výsledek")).toBeInTheDocument();
+    expect(within(inspector).getByText("Štítky")).toBeInTheDocument();
+    expect(within(inspector).queryByText("Actor")).toBeNull();
+    expect(within(inspector).queryByText("Trigger")).toBeNull();
   });
 });

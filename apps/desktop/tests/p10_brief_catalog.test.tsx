@@ -1,6 +1,6 @@
 import * as React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ThemeProvider } from "@atrium/ui";
 
 import {
@@ -231,11 +231,31 @@ describe("P10 Brief functional catalog", () => {
       configurable: true,
       get: () => 720,
     });
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get() {
+        return Math.max(this.scrollTop + CATALOG_TREE_HEIGHT, 30 * 1500);
+      },
+    });
+    // jsdom has no Element.scrollTo; emulate it so virtualizer.scrollToIndex can move the viewport.
+    Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: function scrollTo(options: ScrollToOptions | number) {
+        const top = typeof options === "number" ? options : options?.top;
+        if (typeof top === "number") {
+          this.scrollTop = top;
+          this.dispatchEvent(new Event("scroll"));
+        }
+      },
+    });
   });
 
   afterEach(() => {
     delete (HTMLElement.prototype as unknown as { clientHeight?: unknown }).clientHeight;
     delete (HTMLElement.prototype as unknown as { clientWidth?: unknown }).clientWidth;
+    delete (HTMLElement.prototype as unknown as { scrollHeight?: unknown }).scrollHeight;
+    delete (HTMLElement.prototype as unknown as { scrollTo?: unknown }).scrollTo;
   });
 
   it("renders the hierarchy with indentation, counts, coverage, icons and expand/collapse", () => {
@@ -674,6 +694,48 @@ describe("P10 Brief functional catalog", () => {
     );
     expect(countText()).toBe("Showing 0 of 1500 nodes");
     expect(document.querySelectorAll("[data-brief-catalog-row]")).toHaveLength(0);
+  });
+
+  it("keeps DOM focus on the selected row across End/Home jumps in a 1,500-node tree", async () => {
+    const workspace = makeLargeWorkspace();
+    renderCatalog(workspace);
+    fireEvent.click(document.querySelector('[data-brief-catalog-expand-all="true"]') as HTMLElement);
+    await waitFor(() => expect(countText()).toBe("Showing 1500 of 1500 nodes"));
+
+    const rootRow = row("large-root");
+    rootRow.focus();
+    expect(document.activeElement).toBe(rootRow);
+    fireEvent.keyDown(rootRow, { key: "End" });
+    await waitFor(() => {
+      const selected = document.querySelector<HTMLElement>(
+        '[data-brief-catalog-row][data-selected="true"]',
+      );
+      expect(selected).not.toBeNull();
+      expect(document.activeElement).toBe(selected);
+      expect(selected?.getAttribute("data-brief-catalog-row")).toBe("leaf-1330");
+    });
+
+    const endRow = document.activeElement as HTMLElement;
+    fireEvent.keyDown(endRow, { key: "ArrowUp" });
+    await waitFor(() => {
+      const selected = document.querySelector<HTMLElement>(
+        '[data-brief-catalog-row][data-selected="true"]',
+      );
+      expect(document.activeElement).toBe(selected);
+      expect(selected?.getAttribute("data-brief-catalog-row")).not.toBe("leaf-1330");
+      expect(selected?.getAttribute("data-brief-catalog-row")).toBe("leaf-1329");
+    });
+
+    const movedRow = document.activeElement as HTMLElement;
+    fireEvent.keyDown(movedRow, { key: "Home" });
+    await waitFor(() => {
+      const selected = document.querySelector<HTMLElement>(
+        '[data-brief-catalog-row][data-selected="true"]',
+      );
+      expect(selected?.getAttribute("data-brief-catalog-row")).toBe("large-root");
+      expect(document.activeElement).toBe(selected);
+    });
+    expect(detailId()).toBe("large-root");
   });
 });
 

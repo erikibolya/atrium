@@ -141,7 +141,8 @@ export function FlowMapInspector({
   onDrillNode,
 }: FlowMapInspectorProps) {
   const screen = node ? resolveNodeScreen(index, node) : null;
-  const apps = workspace.overview?.apps ?? [];
+  const overview = workspace.overview && typeof workspace.overview === "object" ? workspace.overview : {};
+  const apps = Array.isArray(overview.apps) ? overview.apps : [];
 
   if (!node) {
     return (
@@ -170,7 +171,10 @@ export function FlowMapInspector({
   const shownChildren = children.slice(0, childCap);
   const hiddenChildCount = children.length - shownChildren.length;
   const related = relatedNodesFor(index, node.id);
-  const sourceRefs = node.source_refs ?? [];
+  const sourceRefs = Array.isArray(node.source_refs)
+    ? node.source_refs.filter((ref) => Boolean(ref && typeof ref === "object"))
+    : [];
+  const tags = Array.isArray(node.tags) ? node.tags.filter((tag) => typeof tag === "string") : [];
   const appOptions = apps.filter((app) => app.key === node.app_key || app.key === screen?.app_key);
   const appDisplay = appLabel || appOptions[0]?.name || "";
   const screenAppName = screen ? appNameFor(screen.app_key) : "";
@@ -251,27 +255,27 @@ export function FlowMapInspector({
         </dd>
         {node.actor ? (
           <>
-            <dt className="text-muted">Actor</dt>
+            <dt className="text-muted">{t("brief.env.field.actor")}</dt>
             <dd className="min-w-0 break-words text-primary">{node.actor}</dd>
           </>
         ) : null}
         {node.trigger ? (
           <>
-            <dt className="text-muted">Trigger</dt>
+            <dt className="text-muted">{t("brief.env.field.trigger")}</dt>
             <dd className="min-w-0 break-words text-primary">{node.trigger}</dd>
           </>
         ) : null}
         {node.outcome ? (
           <>
-            <dt className="text-muted">Outcome</dt>
+            <dt className="text-muted">{t("brief.env.field.outcome")}</dt>
             <dd className="min-w-0 break-words text-primary">{node.outcome}</dd>
           </>
         ) : null}
-        {node.tags && node.tags.length > 0 ? (
+        {tags.length > 0 ? (
           <>
-            <dt className="text-muted">Tags</dt>
+            <dt className="text-muted">{t("brief.env.field.tags")}</dt>
             <dd className="flex min-w-0 flex-wrap gap-1">
-              {node.tags.map((tag) => (
+              {tags.map((tag) => (
                 <Badge key={tag} variant="outline">
                   {tag}
                 </Badge>

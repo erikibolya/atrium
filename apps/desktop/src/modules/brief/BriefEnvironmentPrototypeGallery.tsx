@@ -115,7 +115,9 @@ export function BriefEnvironmentPrototypeGallery({
   workspace,
   t,
 }: WorkspaceSectionProps) {
-  const screens = workspace.screens ?? [];
+  const screens = (Array.isArray(workspace.screens) ? workspace.screens : []).filter(
+    (screen) => Boolean(screen && typeof screen === "object" && typeof screen.id === "string"),
+  );
   const [query, setQuery] = React.useState("");
   const [appFilter, setAppFilter] = React.useState("");
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
@@ -141,8 +143,8 @@ export function BriefEnvironmentPrototypeGallery({
 
   const linkedCounts = React.useMemo(() => {
     const counts = new Map<string, number>();
-    for (const node of workspace.spec_nodes ?? []) {
-      if (!node.screen_id) continue;
+    for (const node of Array.isArray(workspace.spec_nodes) ? workspace.spec_nodes : []) {
+      if (!node || typeof node !== "object" || !node.screen_id) continue;
       counts.set(node.screen_id, (counts.get(node.screen_id) ?? 0) + 1);
     }
     return counts;
@@ -156,8 +158,9 @@ export function BriefEnvironmentPrototypeGallery({
     preferredDefault ??
     null;
 
+  const apps = Array.isArray(workspace.overview?.apps) ? workspace.overview.apps : [];
   const appName = selectedScreen
-    ? workspace.overview?.apps?.find((app) => app.key === selectedScreen.app_key)?.name
+    ? apps.find((app) => app && app.key === selectedScreen.app_key)?.name
     : undefined;
 
   const srcDoc = React.useMemo(() => {
@@ -284,11 +287,17 @@ export function BriefEnvironmentPrototypeGallery({
     );
   }
 
-  const linkedNodes: BriefSpecNode[] = (workspace.spec_nodes ?? []).filter(
-    (node) => node.screen_id === selectedScreen.id,
-  );
-  const sourceRefs = selectedScreen.source_refs ?? [];
-  const imageRefs = selectedScreen.image_refs ?? [];
+  const linkedNodes: BriefSpecNode[] = (
+    Array.isArray(workspace.spec_nodes) ? workspace.spec_nodes : []
+  ).filter((node) => node && typeof node === "object" && node.screen_id === selectedScreen.id);
+  const sourceRefs = Array.isArray(selectedScreen.source_refs)
+    ? selectedScreen.source_refs.filter(
+        (ref) => Boolean(ref && typeof ref === "object" && typeof ref.label === "string"),
+      )
+    : [];
+  const imageRefs = Array.isArray(selectedScreen.image_refs)
+    ? selectedScreen.image_refs.filter((ref): ref is string => typeof ref === "string")
+    : [];
 
   const renderFrame = (mode: "inline" | "fullscreen", frameKey: string) =>
     frameUrl ? (
@@ -368,7 +377,7 @@ export function BriefEnvironmentPrototypeGallery({
                   data-brief-gallery-no-results="true"
                   className="p-3 text-center text-[11px] text-secondary"
                 >
-                  No matching screens.
+                  {t("brief.env.gallery.noResults")}
                 </div>
               ) : (
                 <div
@@ -430,7 +439,7 @@ export function BriefEnvironmentPrototypeGallery({
                               className="shrink-0"
                               data-brief-gallery-row-nodes={linkedCount}
                             >
-                              {linkedCount} linked
+                              {t("brief.env.gallery.linkedCount", { count: linkedCount })}
                             </span>
                           </span>
                         </button>
@@ -600,7 +609,7 @@ export function BriefEnvironmentPrototypeGallery({
                 {copyStatus === "copied"
                   ? t("brief.env.prototype.copied")
                   : copyStatus === "failed"
-                    ? "Copy failed."
+                    ? t("brief.env.gallery.copyFailed")
                     : ""}
               </div>
             </PanelBody>
@@ -636,13 +645,13 @@ export function BriefEnvironmentPrototypeGallery({
               <dl className="grid gap-2 sm:grid-cols-2">
                 <div data-brief-gallery-meta-summary="true">
                   <dt className="text-[10px] font-semibold uppercase tracking-wide text-muted">
-                    Summary
+                    {t("brief.env.field.summary")}
                   </dt>
                   <dd className="mt-0.5 text-secondary">{selectedScreen.summary || "—"}</dd>
                 </div>
                 <div data-brief-gallery-meta-layout="true">
                   <dt className="text-[10px] font-semibold uppercase tracking-wide text-muted">
-                    Layout
+                    {t("brief.env.field.layout")}
                   </dt>
                   <dd className="mt-0.5">
                     <Badge variant="outline" data-brief-gallery-meta-layout-badge="true">
@@ -652,7 +661,7 @@ export function BriefEnvironmentPrototypeGallery({
                 </div>
                 <div data-brief-gallery-meta-route="true">
                   <dt className="text-[10px] font-semibold uppercase tracking-wide text-muted">
-                    Route
+                    {t("brief.env.field.route")}
                   </dt>
                   <dd className="mt-0.5 font-mono text-[11px] text-secondary">
                     {selectedScreen.route}
@@ -660,7 +669,7 @@ export function BriefEnvironmentPrototypeGallery({
                 </div>
                 <div data-brief-gallery-meta-states="true">
                   <dt className="text-[10px] font-semibold uppercase tracking-wide text-muted">
-                    States
+                    {t("brief.env.field.states")}
                   </dt>
                   <dd className="mt-0.5 flex flex-wrap gap-1">
                     {(selectedScreen.states ?? []).length > 0 ? (
@@ -676,7 +685,7 @@ export function BriefEnvironmentPrototypeGallery({
                 </div>
                 <div data-brief-gallery-meta-actions="true" className="sm:col-span-2">
                   <dt className="text-[10px] font-semibold uppercase tracking-wide text-muted">
-                    Actions
+                    {t("brief.env.field.actions")}
                   </dt>
                   <dd className="mt-0.5 flex flex-wrap gap-1">
                     {(selectedScreen.actions ?? []).length > 0 ? (

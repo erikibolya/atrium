@@ -33,9 +33,21 @@ pub const MAX_SHAPES_PER_SKETCH: usize = 200;
 pub const MAX_TITLE_CHARS: usize = 200;
 /// Maximum brief markdown/description characters.
 pub const MAX_DESCRIPTION_CHARS: usize = 32_000;
-/// Maximum serialized workspace JSON bytes (8 MiB; supports multi-app functional maps and
-/// structured mockup specs with thousands of nodes).
-pub const MAX_WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum serialized workspace JSON bytes (7 MiB; leaves headroom below the 8 MiB PostgreSQL
+/// jsonb text CHECK so large multi-app workspaces validate before hitting the database).
+pub const MAX_WORKSPACE_BYTES: usize = 7 * 1024 * 1024;
+/// Maximum v2 function-map nodes in a brief workspace.
+pub const MAX_WORKSPACE_SPEC_NODES: usize = 20_000;
+/// Maximum v2 function-map edges in a brief workspace.
+pub const MAX_WORKSPACE_SPEC_EDGES: usize = 50_000;
+/// Maximum v2 screen specs in a brief workspace.
+pub const MAX_WORKSPACE_SCREENS: usize = 10_000;
+/// Maximum id length inside workspace v2 nodes/screens/edges.
+pub const MAX_WORKSPACE_ID_CHARS: usize = 200;
+/// Maximum title length inside workspace v2 nodes/screens.
+pub const MAX_WORKSPACE_TITLE_CHARS: usize = 600;
+/// Maximum free-text length inside workspace v2 nodes/sections.
+pub const MAX_WORKSPACE_TEXT_CHARS: usize = 32_000;
 /// Maximum node title characters.
 pub const MAX_NODE_TITLE_CHARS: usize = 200;
 /// Maximum node text characters.
@@ -1047,6 +1059,388 @@ fn validate_graph(errors: &mut Vec<BriefError>, graph: &BriefGraph, sketch_ids: 
     }
 }
 
+fn check_workspace_string(
+    errors: &mut Vec<BriefError>,
+    object: &serde_json::Value,
+    base: &str,
+    field: &str,
+    max_chars: usize,
+    required: bool,
+) {
+    let path = format!("{base}/{field}");
+    match object.get(field) {
+        Some(serde_json::Value::String(text)) => {
+            if required && text.trim().is_empty() {
+                push_issue(errors, path, "invalid_format", "Value must not be empty.");
+            } else if text.chars().count() > max_chars {
+                push_issue(
+                    errors,
+                    path,
+                    "too_long",
+                    format!("Value must be at most {max_chars} characters."),
+                );
+            }
+        }
+        Some(serde_json::Value::Null) if !required => {}
+        Some(_) => push_issue(errors, path, "invalid_type", "Value must be a string."),
+        None if required => push_issue(errors, path, "invalid_format", "Value is required."),
+        None => {}
+    }
+}
+
+fn validate_workspace_screen_sections(
+    errors: &mut Vec<BriefError>,
+    screen: &serde_json::Value,
+    base: &str,
+) {
+    let Some(sections_value) = screen.get("sections") else {
+        push_issue(
+            errors,
+            format!("{base}/sections"),
+            "invalid_format",
+            "Screen sections are required.",
+        );
+        return;
+    };
+    let Some(sections) = sections_value.as_array() else {
+        push_issue(
+            errors,
+            format!("{base}/sections"),
+            "invalid_type",
+            "Sections must be an array.",
+        );
+        return;
+    };
+    if sections.len() > 50 {
+        push_issue(
+            errors,
+            format!("{base}/sections"),
+            "too_long",
+            "A screen may have at most 50 sections.",
+        );
+    }
+    for (section_index, section) in sections.iter().enumerate() {
+        let section_base = format!("{base}/sections/{section_index}");
+        if !section.is_object() {
+            push_issue(
+                errors,
+                section_base,
+                "invalid_type",
+                "Section must be an object.",
+            );
+            continue;
+        }
+        check_workspace_string(
+            errors,
+            section,
+            &section_base,
+            "id",
+            MAX_WORKSPACE_ID_CHARS,
+            true,
+        );
+        check_workspace_string(errors, section, &section_base, "kind", 80, false);
+        check_workspace_string(
+            errors,
+            section,
+            &section_base,
+            "title",
+            MAX_WORKSPACE_TITLE_CHARS,
+            false,
+        );
+        check_workspace_string(
+            errors,
+            section,
+            &section_base,
+            "text",
+            MAX_WORKSPACE_TEXT_CHARS,
+            false,
+        );
+    }
+}
+
+fn validate_workspace_screens(
+    errors: &mut Vec<BriefError>,
+    workspace: &serde_json::Value,
+) -> BTreeSet<String> {
+    let mut screen_ids = BTreeSet::new();
+    let Some(screens_value) = workspace.get("screens") else {
+        return screen_ids;
+    };
+    let Some(screens) = screens_value.as_array() else {
+        push_issue(
+            errors,
+            "/workspace/screens",
+            "invalid_type",
+            "Workspace screens must be an array.",
+        );
+        return screen_ids;
+    };
+    if screens.len() > MAX_WORKSPACE_SCREENS {
+        push_issue(
+            errors,
+            "/workspace/screens",
+            "too_long",
+            format!("Workspace screens must be at most {MAX_WORKSPACE_SCREENS} items."),
+        );
+    }
+    for (index, screen) in screens.iter().enumerate() {
+        let base = format!("/workspace/screens/{index}");
+        if !screen.is_object() {
+            push_issue(errors, base, "invalid_type", "Screen must be an object.");
+            continue;
+        }
+        let before = errors.len();
+        check_workspace_string(errors, screen, &base, "id", MAX_WORKSPACE_ID_CHARS, true);
+        check_workspace_string(
+            errors,
+            screen,
+            &base,
+            "title",
+            MAX_WORKSPACE_TITLE_CHARS,
+            true,
+        );
+        check_workspace_string(errors, screen, &base, "app_key", 80, false);
+        check_workspace_string(errors, screen, &base, "route", 500, false);
+        check_workspace_string(errors, screen, &base, "layout", 80, false);
+        if errors.len() == before
+            && let Some(id) = screen.get("id").and_then(serde_json::Value::as_str)
+            && !screen_ids.insert(id.to_owned())
+        {
+            push_issue(
+                errors,
+                format!("{base}/id"),
+                "duplicate",
+                "Screen id must be unique.",
+            );
+        }
+        validate_workspace_screen_sections(errors, screen, &base);
+    }
+    screen_ids
+}
+
+fn validate_workspace_node_fields(
+    errors: &mut Vec<BriefError>,
+    node: &serde_json::Value,
+    base: &str,
+) -> bool {
+    let before = errors.len();
+    check_workspace_string(errors, node, base, "id", MAX_WORKSPACE_ID_CHARS, true);
+    check_workspace_string(errors, node, base, "kind", 80, true);
+    check_workspace_string(errors, node, base, "title", MAX_WORKSPACE_TITLE_CHARS, true);
+    check_workspace_string(
+        errors,
+        node,
+        base,
+        "summary",
+        MAX_WORKSPACE_TEXT_CHARS,
+        false,
+    );
+    check_workspace_string(
+        errors,
+        node,
+        base,
+        "detail",
+        MAX_WORKSPACE_TEXT_CHARS,
+        false,
+    );
+    check_workspace_string(
+        errors,
+        node,
+        base,
+        "parent_id",
+        MAX_WORKSPACE_ID_CHARS,
+        false,
+    );
+    check_workspace_string(
+        errors,
+        node,
+        base,
+        "screen_id",
+        MAX_WORKSPACE_ID_CHARS,
+        false,
+    );
+    errors.len() == before
+}
+
+fn validate_workspace_nodes(
+    errors: &mut Vec<BriefError>,
+    workspace: &serde_json::Value,
+    screen_ids: &BTreeSet<String>,
+) {
+    let Some(nodes_value) = workspace.get("spec_nodes") else {
+        return;
+    };
+    let Some(nodes) = nodes_value.as_array() else {
+        push_issue(
+            errors,
+            "/workspace/spec_nodes",
+            "invalid_type",
+            "Workspace spec_nodes must be an array.",
+        );
+        return;
+    };
+    if nodes.len() > MAX_WORKSPACE_SPEC_NODES {
+        push_issue(
+            errors,
+            "/workspace/spec_nodes",
+            "too_long",
+            format!("Workspace spec_nodes must be at most {MAX_WORKSPACE_SPEC_NODES} items."),
+        );
+    }
+    let mut node_ids = BTreeSet::new();
+    let mut parent_refs: Vec<(String, String)> = Vec::new();
+    let mut screen_refs: Vec<(String, String)> = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        let base = format!("/workspace/spec_nodes/{index}");
+        if !node.is_object() {
+            push_issue(errors, base, "invalid_type", "Spec node must be an object.");
+            continue;
+        }
+        if !validate_workspace_node_fields(errors, node, &base) {
+            continue;
+        }
+        if let Some(id) = node.get("id").and_then(serde_json::Value::as_str)
+            && !node_ids.insert(id.to_owned())
+        {
+            push_issue(
+                errors,
+                format!("{base}/id"),
+                "duplicate",
+                "Spec node id must be unique.",
+            );
+        }
+        if let Some(parent) = node.get("parent_id").and_then(serde_json::Value::as_str)
+            && !parent.trim().is_empty()
+        {
+            parent_refs.push((format!("{base}/parent_id"), parent.to_owned()));
+        }
+        if let Some(screen) = node.get("screen_id").and_then(serde_json::Value::as_str)
+            && !screen.trim().is_empty()
+        {
+            screen_refs.push((format!("{base}/screen_id"), screen.to_owned()));
+        }
+    }
+    for (path, parent) in parent_refs {
+        if !node_ids.contains(&parent) {
+            push_issue(
+                errors,
+                path,
+                "invalid_reference",
+                "Parent spec node does not exist.",
+            );
+        }
+    }
+    for (path, screen) in screen_refs {
+        if !screen_ids.contains(&screen) {
+            push_issue(
+                errors,
+                path,
+                "invalid_reference",
+                "Linked screen does not exist.",
+            );
+        }
+    }
+    validate_workspace_edges(errors, workspace, &node_ids);
+}
+
+fn validate_workspace_edges(
+    errors: &mut Vec<BriefError>,
+    workspace: &serde_json::Value,
+    node_ids: &BTreeSet<String>,
+) {
+    let Some(edges_value) = workspace.get("spec_edges") else {
+        return;
+    };
+    let Some(edges) = edges_value.as_array() else {
+        push_issue(
+            errors,
+            "/workspace/spec_edges",
+            "invalid_type",
+            "Workspace spec_edges must be an array.",
+        );
+        return;
+    };
+    if edges.len() > MAX_WORKSPACE_SPEC_EDGES {
+        push_issue(
+            errors,
+            "/workspace/spec_edges",
+            "too_long",
+            format!("Workspace spec_edges must be at most {MAX_WORKSPACE_SPEC_EDGES} items."),
+        );
+    }
+    let mut edge_ids = BTreeSet::new();
+    for (index, edge) in edges.iter().enumerate() {
+        let base = format!("/workspace/spec_edges/{index}");
+        if !edge.is_object() {
+            push_issue(errors, base, "invalid_type", "Spec edge must be an object.");
+            continue;
+        }
+        let before = errors.len();
+        check_workspace_string(errors, edge, &base, "id", MAX_WORKSPACE_ID_CHARS, true);
+        check_workspace_string(errors, edge, &base, "from", MAX_WORKSPACE_ID_CHARS, true);
+        check_workspace_string(errors, edge, &base, "to", MAX_WORKSPACE_ID_CHARS, true);
+        check_workspace_string(errors, edge, &base, "kind", 80, false);
+        check_workspace_string(
+            errors,
+            edge,
+            &base,
+            "label",
+            MAX_WORKSPACE_TITLE_CHARS,
+            false,
+        );
+        if errors.len() != before {
+            continue;
+        }
+        if let Some(id) = edge.get("id").and_then(serde_json::Value::as_str)
+            && !edge_ids.insert(id.to_owned())
+        {
+            push_issue(
+                errors,
+                format!("{base}/id"),
+                "duplicate",
+                "Spec edge id must be unique.",
+            );
+        }
+        for end in ["from", "to"] {
+            if let Some(id) = edge.get(end).and_then(serde_json::Value::as_str)
+                && !node_ids.contains(id)
+            {
+                push_issue(
+                    errors,
+                    format!("{base}/{end}"),
+                    "invalid_reference",
+                    "Referenced spec node does not exist.",
+                );
+            }
+        }
+    }
+}
+
+fn validate_workspace_v2(errors: &mut Vec<BriefError>, workspace: &serde_json::Value) {
+    let has_v2 = workspace
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|version| version >= 2)
+        || ["spec_nodes", "spec_edges", "screens"]
+            .iter()
+            .any(|key| workspace.get(*key).is_some());
+    if !has_v2 {
+        return;
+    }
+    let screen_ids = validate_workspace_screens(errors, workspace);
+    validate_workspace_nodes(errors, workspace, &screen_ids);
+    if let Some(overview) = workspace.get("overview")
+        && !overview.is_object()
+    {
+        push_issue(
+            errors,
+            "/workspace/overview",
+            "invalid_type",
+            "Workspace overview must be an object.",
+        );
+    }
+}
+
 /// Validates complete brief content, returning deterministic issues.
 #[must_use]
 pub fn validate_content(content: &BriefContent) -> Vec<BriefError> {
@@ -1078,6 +1472,8 @@ pub fn validate_content(content: &BriefContent) -> Vec<BriefError> {
             "too_long",
             format!("Workspace must be at most {MAX_WORKSPACE_BYTES} bytes."),
         );
+    } else {
+        validate_workspace_v2(&mut errors, &content.workspace);
     }
     errors.sort_by(|left, right| {
         (left.path.as_str(), left.code, left.message.as_str()).cmp(&(
@@ -2022,5 +2418,54 @@ mod tests {
         assert!(validate_idempotency_key("key-1").is_ok());
         assert!(validate_idempotency_key("  ").is_err());
         assert!(validate_idempotency_key(&"k".repeat(201)).is_err());
+    }
+
+    #[test]
+    fn workspace_v2_shape_validation_rejects_malformed_drafts() {
+        let valid = BriefContent {
+            title: "Brief".to_owned(),
+            workspace: serde_json::json!({
+                "schema_version": 2,
+                "overview": { "summary": "Demo" },
+                "screens": [{
+                    "id": "screen-home",
+                    "app_key": "public",
+                    "route": "/",
+                    "title": "Home",
+                    "layout": "public_home",
+                    "sections": [{ "id": "sec-1", "kind": "hero", "title": "Hero" }]
+                }],
+                "spec_nodes": [
+                    { "id": "page-home", "kind": "page", "title": "Home", "screen_id": "screen-home" },
+                    { "id": "act-search", "parent_id": "page-home", "kind": "action", "title": "Search", "screen_id": "screen-home" }
+                ],
+                "spec_edges": [
+                    { "id": "edge-1", "from": "page-home", "to": "act-search", "kind": "triggers" }
+                ]
+            }),
+            ..Default::default()
+        };
+        assert!(validate_content(&valid).is_empty());
+
+        let bad_shapes = BriefContent {
+            title: "Brief".to_owned(),
+            workspace: serde_json::json!({
+                "schema_version": 2,
+                "screens": {},
+                "spec_nodes": [null, { "id": "dup", "kind": "page", "title": "A", "screen_id": "missing" }, { "id": "dup", "kind": "page", "title": "B" }],
+                "spec_edges": [{ "id": "e", "from": "dup", "to": "missing" }]
+            }),
+            ..Default::default()
+        };
+        let errors = validate_content(&bad_shapes);
+        let paths: Vec<&str> = errors.iter().map(|error| error.path.as_str()).collect();
+        assert!(paths.contains(&"/workspace/screens"), "{paths:?}");
+        assert!(paths.contains(&"/workspace/spec_nodes/0"), "{paths:?}");
+        assert!(
+            paths.contains(&"/workspace/spec_nodes/1/screen_id"),
+            "{paths:?}"
+        );
+        assert!(paths.contains(&"/workspace/spec_nodes/2/id"), "{paths:?}");
+        assert!(paths.contains(&"/workspace/spec_edges/0/to"), "{paths:?}");
     }
 }

@@ -167,6 +167,43 @@ describe("Brief v2 spec index and focus graph", () => {
     ]);
   });
 
+  it("survives malformed workspace shapes from older or agent-written drafts", () => {
+    const malformed = {
+      schema_version: 2,
+      overview: { sources: "not-an-array", apps: {} },
+      spec_nodes: [
+        null,
+        42,
+        { id: "ok", kind: 7, title: "OK", source_refs: "broken", tags: { bad: true } },
+        { id: "ok", kind: "page", title: "dup" },
+        { title: "no id" },
+      ],
+      spec_edges: "broken",
+      screens: { id: "not-an-array" },
+    } as unknown as BriefWorkspaceView;
+    const index = buildSpecIndex(malformed);
+    expect(index.nodes.map((node) => node.id)).toEqual(["ok"]);
+    expect(index.nodes[0]?.kind).toBe("unknown");
+    expect(index.nodes[0]?.source_refs).toEqual([]);
+    expect(index.nodes[0]?.tags).toEqual([]);
+    expect(index.screens).toEqual([]);
+    expect(index.edges).toEqual([]);
+    expect(() => specCoverage(malformed, index)).not.toThrow();
+    expect(() => searchSpecNodes(index, "ok")).not.toThrow();
+
+    const brokenAll = {
+      schema_version: 2,
+      spec_nodes: { page: { id: "x" } },
+      spec_edges: [null, { id: "e" }],
+      screens: "nope",
+      overview: "bad",
+    } as unknown as BriefWorkspaceView;
+    const empty = buildSpecIndex(brokenAll);
+    expect(empty.nodes).toEqual([]);
+    expect(empty.screens).toEqual([]);
+    expect(empty.rootIds).toEqual([]);
+  });
+
   it("handles broken parent references and cycles without losing nodes", () => {
     const workspace: BriefWorkspaceView = {
       schema_version: 2,

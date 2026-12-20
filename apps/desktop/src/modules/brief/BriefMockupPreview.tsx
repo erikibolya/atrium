@@ -9,6 +9,7 @@ import {
   buildPrototypeSrcDoc,
   PROTOTYPE_PREVIEW_MAX_BYTES,
   prototypeHtmlBytes,
+  safeHttpUrl,
 } from "./workspace";
 import { renderWireframeHtml } from "./wireframe";
 
@@ -52,9 +53,13 @@ export function BriefMockupPreview({
 }: BriefMockupPreviewProps) {
   const [reloadKey, setReloadKey] = React.useState(0);
 
+  // Key regeneration by screen content, not object identity: workspace edits clone the whole
+  // workspace, so node-only edits must not rebuild/reload the iframe.
+  const screenSignature = React.useMemo(() => (screen ? JSON.stringify(screen) : ""), [screen]);
   const srcDoc = React.useMemo(
     () => (screen ? mockupSrcFor(screen, node, appName) : ""),
-    [screen, node?.id, node?.element_id, node?.title, appName],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [screenSignature, node?.id, node?.element_id, node?.title, appName],
   );
   const frameUrl = React.useMemo(() => (srcDoc ? mockupFrameUrlFor(srcDoc) : null), [srcDoc]);
 
@@ -121,14 +126,31 @@ export function BriefMockupPreview({
           </div>
         )}
       </div>
-      {(screen.source_refs?.length ?? 0) > 0 ? (
+      {Array.isArray(screen.source_refs) && screen.source_refs.length > 0 ? (
         <div className="flex shrink-0 flex-wrap gap-1 border-t border-subtle bg-panel-raised px-2 py-1">
-          {screen.source_refs!.slice(0, 3).map((ref, index) => (
-            <Badge key={`${ref.label}-${index}`} variant="outline" title={ref.url ?? ref.path ?? ref.label}>
-              <ExternalLink className="mr-1 size-2.5" aria-hidden="true" />
-              {ref.kind}
-            </Badge>
-          ))}
+          {screen.source_refs.slice(0, 4).map((ref, index) => {
+            const href = safeHttpUrl(ref.url);
+            return href ? (
+              <a
+                key={`${ref.label}-${index}`}
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-brief-mockup-source-link="true"
+                title={ref.label}
+                className="inline-flex items-center rounded-sm border border-subtle bg-panel px-1.5 py-0.5 text-[10px] text-link underline-offset-2 hover:underline"
+              >
+                <ExternalLink className="mr-1 size-2.5" aria-hidden="true" />
+                {ref.kind}
+                {ref.kind === "repository" ? `: ${ref.label.replace(/^(Razor|Scaffold)\s*/i, "").split("/").pop()}` : ""}
+              </a>
+            ) : (
+              <Badge key={`${ref.label}-${index}`} variant="outline" title={ref.path ?? ref.label}>
+                {ref.kind}
+                {ref.path ? `: ${ref.path.split("/").pop()}` : ""}
+              </Badge>
+            );
+          })}
         </div>
       ) : null}
     </div>

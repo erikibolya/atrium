@@ -625,7 +625,6 @@ function ErCanvasInner({
             aria-label={t("brief.env.data.filterPlaceholder")}
             placeholder={t("brief.env.data.searchPlaceholder")}
             value={query}
-            disabled={disabled}
             className="h-7 pl-6 text-xs"
             onChange={(event) => setQuery(event.target.value)}
           />

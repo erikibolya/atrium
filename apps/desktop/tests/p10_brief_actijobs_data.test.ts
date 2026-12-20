@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 // @ts-expect-error - plain Node scaffold script without emitted TypeScript declarations
 import { buildActijobsV2 as buildRaw } from "../../../scripts/actijobs-scaffold/build-actijobs-v2.mjs";
 // @ts-expect-error - plain Node scaffold script without emitted TypeScript declarations
@@ -25,21 +25,42 @@ function buildActijobsV2(refs: Record<string, { projectId: string; briefId: stri
 }
 
 describe("ActiJobs Brief v2 source-driven scaffold", () => {
+  let built: Built;
+
+  beforeAll(() => {
+    built = buildActijobsV2(projectRefs);
+  });
+
   it("builds master and three app-scoped portfolios from BookStack + repo sources", () => {
-    const built = buildActijobsV2(projectRefs);
     expect(Object.keys(built.variants)).toEqual(["master", "admin", "business", "public"]);
     const master = built.variants.master.workspace;
     expect(master.schema_version).toBe(2);
     expect(master.app_scope).toBe("cross");
     expect(master.screens?.length).toBe(299);
-    expect((master.spec_nodes ?? []).length).toBeGreaterThanOrEqual(2200);
-    expect((master.spec_edges ?? []).length).toBeGreaterThanOrEqual(600);
-    expect((master.spec_nodes ?? []).filter((node) => node.kind === "integration").length).toBeGreaterThanOrEqual(20);
-    expect((master.spec_edges ?? []).filter((edge) => edge.kind === "cross_app").length).toBeGreaterThanOrEqual(50);
+    expect(master.spec_nodes?.length).toBe(2647);
+    expect(master.spec_edges?.length).toBe(766);
+    expect((master.spec_edges ?? []).filter((edge) => edge.kind === "cross_app").length).toBe(84);
+    expect(master.spec_nodes?.filter((node) => node.kind === "page").length).toBe(299);
+    expect(master.spec_nodes?.filter((node) => node.kind === "action").length).toBe(1351);
+    expect(master.spec_nodes?.filter((node) => node.kind === "rule").length).toBe(205);
+    expect(master.spec_nodes?.filter((node) => node.kind === "state").length).toBe(258);
+    expect(master.spec_nodes?.filter((node) => node.kind === "integration").length).toBe(58);
+    // Master has a single drill-down root; the "Zadání / platforma" branch hangs under it.
+    expect(master.spec_nodes?.filter((node) => !node.parent_id).map((node) => node.id)).toEqual([
+      "portfolio-root",
+    ]);
+    expect(
+      master.spec_nodes?.find((node) => node.id === "shelf-zadani")?.parent_id,
+    ).toBe("portfolio-root");
+    expect((master.spec_nodes ?? []).filter((node) => node.id.startsWith("platform-project-")).length).toBe(32);
+    expect(
+      master.screens?.reduce((total, screen) => total + (screen.image_refs?.length ?? 0), 0),
+    ).toBe(1393);
     const scaffoldMapped = (master.screens ?? []).filter((screen) =>
       (screen.source_refs ?? []).some((ref) => ref.label.startsWith("Razor:")),
     );
-    expect(scaffoldMapped.length).toBeGreaterThanOrEqual(200);
+    expect(scaffoldMapped.length).toBe(268);
+    expect(new Set(scaffoldMapped.map((screen) => screen.route)).size).toBe(54);
     expect(master.screens?.find((screen) => screen.book_slug === "hledani")?.route).toBe("/hledani");
     expect(master.screens?.find((screen) => screen.book_slug === "home")?.route).toBe("/");
     expect(master.diagrams?.length).toBeGreaterThanOrEqual(4);
@@ -52,11 +73,11 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     expect(adminApp?.brief_id).toBe("brief-admin");
     expect(master.plan?.tasks?.length).toBeGreaterThanOrEqual(15);
     expect(master.plan?.tasks?.every((task) => master.plan?.waves?.some((wave) => wave.id === task.wave_id))).toBe(true);
+    expect(master.overview?.open_questions?.length).toBe(57);
   });
 
-  it("links every page/action/rule/state step to an existing screen and keeps source refs", () => {
-    const built = buildActijobsV2(projectRefs);
-    for (const variant of Object.values(built.variants)) {
+  it("links every page/action/rule/state step to an existing screen and keeps source refs including Razor refs", () => {
+    for (const [variantKey, variant] of Object.entries(built.variants)) {
       const workspace = variant.workspace;
       const screenIds = new Set((workspace.screens ?? []).map((screen) => screen.id));
       const nodeIds = new Set((workspace.spec_nodes ?? []).map((node) => node.id));
@@ -68,6 +89,15 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
         expect(node.screen_id, `${node.id} screen`).toBeTruthy();
         expect(screenIds.has(node.screen_id!), `${node.id} -> ${node.screen_id}`).toBe(true);
         expect(node.source_refs?.length ?? 0, `${node.id} sources`).toBeGreaterThan(0);
+        if (node.kind === "page") {
+          const screen = (workspace.screens ?? []).find((item) => item.id === node.screen_id);
+          if ((screen?.source_refs ?? []).some((ref) => ref.label.startsWith("Razor:"))) {
+            expect(
+              node.source_refs?.some((ref) => ref.label.startsWith("Razor:")),
+              `${variantKey} ${node.id} inherits Razor ref`,
+            ).toBe(true);
+          }
+        }
       }
       for (const edge of workspace.spec_edges ?? []) {
         expect(nodeIds.has(edge.from), `edge from ${edge.id}`).toBe(true);
@@ -95,35 +125,68 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     }
   });
 
-  it("creates app-scoped workspaces with external cross-app references and independent scopes", () => {
-    const built = buildActijobsV2(projectRefs);
-    for (const [scope, key] of [
-      ["admin", "admin"],
-      ["business", "business"],
-      ["public", "public"],
+  it("creates app-scoped workspaces with incoming and outgoing external references within own scope", () => {
+    for (const [scope, key, expectedNodes, expectedScreens] of [
+      ["admin", "admin", 1008, 114],
+      ["business", "business", 1185, 128],
+      ["public", "public", 469, 52],
     ] as const) {
       const workspace = built.variants[key].workspace;
       expect(workspace.app_scope).toBe(scope);
-      expect((workspace.spec_nodes ?? []).length).toBeGreaterThan(200);
-      expect((workspace.spec_nodes ?? []).some((node) => node.kind === "external")).toBe(true);
+      expect(workspace.spec_nodes?.length).toBe(expectedNodes);
+      expect(workspace.screens?.length).toBe(expectedScreens);
+      const nodeById = new Map((workspace.spec_nodes ?? []).map((node) => [node.id, node]));
+      const external = (workspace.spec_nodes ?? []).filter((node) => node.kind === "external");
+      expect(external.some((node) => node.tags?.includes("outgoing"))).toBe(true);
+      expect(external.some((node) => node.tags?.includes("incoming"))).toBe(true);
+      expect(workspace.spec_nodes?.filter((node) => node.app_key !== scope)).toEqual([]);
+      for (const node of external) {
+        expect(node.parent_id, `${node.id} parent`).toBeTruthy();
+        expect(nodeById.has(node.parent_id!), `${node.id} -> ${node.parent_id}`).toBe(true);
+        expect(node.source_refs?.length ?? 0).toBeGreaterThan(0);
+      }
+      // No edge in an app workspace may point at a dropped sibling target.
+      for (const edge of workspace.spec_edges ?? []) {
+        expect(nodeById.has(edge.from), `${scope} edge from ${edge.id}`).toBe(true);
+        expect(nodeById.has(edge.to), `${scope} edge to ${edge.id}`).toBe(true);
+      }
       expect((workspace.overview?.sources ?? []).every((source) => source.kind !== "prompt")).toBe(true);
       expect(workspace.overview?.team_notes?.join(" ")).toContain("loop");
       expect((workspace.plan?.tasks ?? []).length).toBeLessThan((built.variants.master.workspace.plan?.tasks ?? []).length);
       expect((workspace.plan?.waves ?? []).length).toBeLessThan((built.variants.master.workspace.plan?.waves ?? []).length);
     }
-    const adminNodes = built.variants.admin.workspace.spec_nodes ?? [];
-    expect(adminNodes.every((node) => node.kind === "external" || node.app_key === "admin" || node.app_key === "cross")).toBe(true);
+    const businessNodes = built.variants.business.workspace.spec_nodes ?? [];
+    const incoming = businessNodes.find((node) =>
+      node.kind === "external" &&
+      node.tags?.includes("incoming") &&
+      node.parent_id === "page-muj-ucet-sUe-moznosti-firmy",
+    );
+    expect(incoming?.title).toContain("Admin");
+    expect(incoming?.title).toContain("Detail inzerenta");
+    expect(incoming?.app_key).toBe("business");
     expect(built.sizes.master).toBeLessThan(8 * 1024 * 1024);
   });
 
   it("builds the curated mock demonstration workspace from the same source pipeline", () => {
-    const demo = buildDemoV2() as { workspace: BriefWorkspaceView; stats: { nodes: number; screens: number; bytes: number } };
+    const demo = buildDemoV2() as {
+      workspace: BriefWorkspaceView;
+      stats: { nodes: number; screens: number; edges: number; books: number; bytes: number };
+    };
     expect(demo.workspace.mode).toBe("mock");
     expect(demo.stats.screens).toBe(104);
-    expect(demo.stats.nodes).toBeGreaterThanOrEqual(1000);
+    expect(demo.stats.nodes).toBe(1242);
+    expect(demo.stats.edges).toBe(284);
+    expect(demo.stats.books).toBe(13);
     expect(demo.stats.bytes).toBeLessThan(4 * 1024 * 1024);
     expect((demo.workspace.overview?.team_notes ?? []).join(" ")).toContain("Mock");
     expect((demo.workspace.overview?.apps ?? []).every((app) => !app.project_id && !app.brief_id)).toBe(true);
-    expect((demo.workspace.spec_edges ?? []).filter((edge) => edge.kind === "cross_app").length).toBeGreaterThan(0);
+    expect((demo.workspace.spec_edges ?? []).filter((edge) => edge.kind === "cross_app").length).toBe(34);
+    expect((demo.workspace.spec_nodes ?? []).filter((node) => node.kind === "integration").length).toBe(21);
+    expect(demo.workspace.overview?.open_questions?.length).toBe(57);
+    // Demo overview sources must be the 13 included books (plus shelves/doc, never all 29 books).
+    expect(demo.workspace.overview?.sources?.length).toBe(15);
+    expect(
+      demo.workspace.overview?.sources?.filter((source) => source.label.startsWith("BookStack kniha:")).length,
+    ).toBe(13);
   });
 });

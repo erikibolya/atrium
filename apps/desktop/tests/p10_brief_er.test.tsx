@@ -510,6 +510,39 @@ describe("P10 Brief ER React Flow canvas", () => {
     });
   });
 
+  it("updates relation column references when a referenced column is renamed", async () => {
+    const user = userEvent.setup();
+    const { onChange } = renderWorkspace();
+
+    const order = nodeFor("order");
+    fireEvent.click(within(order).getByText("Order"));
+    await waitFor(() =>
+      expect(document.querySelector('[data-brief-entity-form="order"]')).not.toBeNull(),
+    );
+    expect(nodeFor("order").querySelector('[data-er-column-id="order-customer"]')).toHaveAttribute(
+      "data-column-fk",
+      "true",
+    );
+
+    const input = screen.getByLabelText("Column name order-customer");
+    await user.clear(input);
+    await user.type(input, "buyer_id");
+
+    // Intermediate empty values are fine, final value must propagate into relation refs.
+    await waitFor(() => {
+      const updated = latestWorkspace(onChange);
+      const relation = updated.data_models?.[0]?.relations?.find(
+        (candidate) => candidate.id === "rel-order-customer",
+      );
+      expect(relation?.from_columns).toEqual(["buyer_id"]);
+    });
+    expect(nodeFor("order")).toHaveTextContent("buyer_id");
+    expect(nodeFor("order").querySelector('[data-er-column-id="order-customer"]')).toHaveAttribute(
+      "data-column-fk",
+      "true",
+    );
+  });
+
   it("keeps table editing reachable through the Graph/Table toggle", async () => {
     const user = userEvent.setup();
     const { onChange } = renderWorkspace();
@@ -608,7 +641,10 @@ describe("P10 Brief ER React Flow canvas", () => {
 
   it("disables editing controls in read-only mode while keeping selection and filter usable", async () => {
     renderWorkspace(makeErWorkspace(), true);
-    expect(screen.getByPlaceholderText("Search entities or columns…")).toBeDisabled();
+    const search = screen.getByPlaceholderText("Search entities or columns…");
+    expect(search).not.toBeDisabled();
+    fireEvent.change(search, { target: { value: "customer" } });
+    await waitFor(() => expect(document.querySelector('[data-brief-er="true"]')).not.toBeNull());
     expect(screen.getByLabelText("Entity name")).toBeDisabled();
     expect(screen.getByRole("button", { name: "Add entity" })).toBeDisabled();
     expect(document.querySelector('[data-brief-add-relation="true"]')).toBeDisabled();

@@ -27,8 +27,93 @@ function compareNodes(left: BriefSpecNode, right: BriefSpecNode): number {
   return left.title.localeCompare(right.title, "cs");
 }
 
+function asObjectArray<T>(value: unknown): T[] {
+  return Array.isArray(value)
+    ? (value.filter((item) => item && typeof item === "object") as T[])
+    : [];
+}
+
+function isUsableNode(value: unknown): value is BriefSpecNode {
+  const node = value as BriefSpecNode | null;
+  return Boolean(
+    node &&
+      typeof node === "object" &&
+      typeof node.id === "string" &&
+      node.id.length > 0 &&
+      typeof node.title === "string",
+  );
+}
+
+function isUsableScreen(value: unknown): value is BriefScreenSpec {
+  const screen = value as BriefScreenSpec | null;
+  return Boolean(
+    screen &&
+      typeof screen === "object" &&
+      typeof screen.id === "string" &&
+      screen.id.length > 0 &&
+      typeof screen.title === "string",
+  );
+}
+
+function sanitizeRefs(value: unknown): BriefWorkspaceSourceRef[] {
+  return asObjectArray<BriefWorkspaceSourceRef>(value).filter(
+    (ref) => typeof ref.label === "string",
+  );
+}
+
+function normalizeNode(node: BriefSpecNode): BriefSpecNode {
+  const refsOk =
+    node.source_refs === undefined ||
+    (Array.isArray(node.source_refs) &&
+      node.source_refs.every(
+        (ref) => Boolean(ref && typeof ref === "object" && typeof ref.label === "string"),
+      ));
+  const tagsOk =
+    node.tags === undefined ||
+    (Array.isArray(node.tags) && node.tags.every((tag) => typeof tag === "string"));
+  if (refsOk && tagsOk && typeof node.kind === "string") return node;
+  return {
+    ...node,
+    kind: typeof node.kind === "string" ? node.kind : "unknown",
+    source_refs: sanitizeRefs(node.source_refs),
+    tags: tagsOk ? node.tags : Array.isArray(node.tags) ? node.tags.filter((tag) => typeof tag === "string") : [],
+  };
+}
+
+function normalizeScreen(screen: BriefScreenSpec): BriefScreenSpec {
+  const refsOk =
+    screen.source_refs === undefined ||
+    (Array.isArray(screen.source_refs) &&
+      screen.source_refs.every(
+        (ref) => Boolean(ref && typeof ref === "object" && typeof ref.label === "string"),
+      ));
+  if (refsOk && typeof screen.app_key === "string" && typeof screen.route === "string") {
+    return screen;
+  }
+  return {
+    ...screen,
+    app_key: typeof screen.app_key === "string" ? screen.app_key : "cross",
+    route: typeof screen.route === "string" ? screen.route : "/",
+    source_refs: sanitizeRefs(screen.source_refs),
+    sections: Array.isArray(screen.sections) ? screen.sections : [],
+    actions: Array.isArray(screen.actions) ? screen.actions.filter((item) => typeof item === "string") : [],
+    states: Array.isArray(screen.states) ? screen.states.filter((item) => typeof item === "string") : [],
+    image_refs: Array.isArray(screen.image_refs) ? screen.image_refs.filter((item) => typeof item === "string") : [],
+  };
+}
+
 export function buildSpecIndex(workspace: BriefWorkspaceView): BriefSpecIndex {
-  const nodes = [...(workspace.spec_nodes ?? [])];
+  // Be defensive against malformed agent drafts (server validates v2 shapes, but older/partial
+  // workspaces must never crash the desktop renderer).
+  const seenNodeIds = new Set<string>();
+  const nodes = asObjectArray<BriefSpecNode>((workspace as { spec_nodes?: unknown }).spec_nodes)
+    .filter(isUsableNode)
+    .map(normalizeNode)
+    .filter((node) => {
+      if (seenNodeIds.has(node.id)) return false;
+      seenNodeIds.add(node.id);
+      return true;
+    });
   const byId = new Map<string, BriefSpecNode>();
   for (const node of nodes) byId.set(node.id, node);
 
@@ -43,7 +128,22 @@ export function buildSpecIndex(workspace: BriefWorkspaceView): BriefSpecIndex {
   for (const list of childrenByParent.values()) list.sort(compareNodes);
   const rootIds = (childrenByParent.get(null) ?? []).map((node) => node.id);
 
-  const edges = [...(workspace.spec_edges ?? [])];
+  const edgeIds = new Set<string>();
+  const edges = asObjectArray<BriefSpecEdge>((workspace as { spec_edges?: unknown }).spec_edges).filter(
+    (edge) => {
+      if (
+        !edge ||
+        typeof edge.id !== "string" ||
+        typeof edge.from !== "string" ||
+        typeof edge.to !== "string" ||
+        edgeIds.has(edge.id)
+      ) {
+        return false;
+      }
+      edgeIds.add(edge.id);
+      return true;
+    },
+  );
   const incoming = new Map<string, BriefSpecEdge[]>();
   const outgoing = new Map<string, BriefSpecEdge[]>();
   for (const edge of edges) {
@@ -55,7 +155,15 @@ export function buildSpecIndex(workspace: BriefWorkspaceView): BriefSpecIndex {
     incoming.set(edge.to, inc);
   }
 
-  const screens = [...(workspace.screens ?? [])];
+  const seenScreenIds = new Set<string>();
+  const screens = asObjectArray<BriefScreenSpec>((workspace as { screens?: unknown }).screens)
+    .filter(isUsableScreen)
+    .map(normalizeScreen)
+    .filter((screen) => {
+      if (seenScreenIds.has(screen.id)) return false;
+      seenScreenIds.add(screen.id);
+      return true;
+    });
   const screensById = new Map<string, BriefScreenSpec>();
   for (const screen of screens) screensById.set(screen.id, screen);
 
@@ -69,7 +177,9 @@ export function buildSpecIndex(workspace: BriefWorkspaceView): BriefSpecIndex {
 
   const sourceSeen = new Set<string>();
   const sources: BriefWorkspaceSourceRef[] = [];
-  for (const source of workspace.overview?.sources ?? []) {
+  const overview = workspace.overview && typeof workspace.overview === "object" ? workspace.overview : {};
+  for (const source of asObjectArray<BriefWorkspaceSourceRef>((overview as { sources?: unknown }).sources)) {
+    if (!source || typeof source.label !== "string") continue;
     const key = `${source.kind}|${source.url ?? source.path ?? source.label}`;
     if (!sourceSeen.has(key)) {
       sourceSeen.add(key);
@@ -77,7 +187,8 @@ export function buildSpecIndex(workspace: BriefWorkspaceView): BriefSpecIndex {
     }
   }
   for (const node of nodes) {
-    for (const ref of node.source_refs ?? []) {
+    for (const ref of asObjectArray<BriefWorkspaceSourceRef>(node.source_refs)) {
+      if (!ref || typeof ref.label !== "string") continue;
       const key = `${ref.kind}|${ref.url ?? ref.path ?? ref.label}`;
       if (!sourceSeen.has(key)) {
         sourceSeen.add(key);
@@ -86,7 +197,8 @@ export function buildSpecIndex(workspace: BriefWorkspaceView): BriefSpecIndex {
     }
   }
   for (const screen of screens) {
-    for (const ref of screen.source_refs ?? []) {
+    for (const ref of asObjectArray<BriefWorkspaceSourceRef>(screen.source_refs)) {
+      if (!ref || typeof ref.label !== "string") continue;
       const key = `${ref.kind}|${ref.url ?? ref.path ?? ref.label}`;
       if (!sourceSeen.has(key)) {
         sourceSeen.add(key);

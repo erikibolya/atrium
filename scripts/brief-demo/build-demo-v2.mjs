@@ -34,7 +34,6 @@ export function buildDemoV2() {
     if (node.kind === "app") keep.add(node.id);
     if (node.kind === "shelf" && ["shelf-admin", "shelf-business", "shelf-public"].includes(node.id)) keep.add(node.id);
     if (node.kind === "book" && DEMO_BOOKS.has(node.id.replace(/^book-/, ""))) keep.add(node.id);
-    if (node.id.startsWith("platform-")) keep.add(node.id);
     if (node.kind === "api" && ["admin", "business", "public"].includes(node.app_key)) keep.add(node.id);
   }
   const addDescendants = (id) => {
@@ -51,6 +50,26 @@ export function buildDemoV2() {
   for (const node of source.spec_nodes) {
     if (node.kind === "api" && ["admin", "business", "public"].includes(node.app_key)) keep.add(node.id);
   }
+  // Keep curated cross-app integration-flow nodes when at least one endpoint page is in the demo.
+  for (const node of source.spec_nodes) {
+    if (!node.id.startsWith("xref-")) continue;
+    const linked = source.spec_edges.some(
+      (edge) =>
+        (edge.from === node.id && keep.has(edge.to)) || (edge.to === node.id && keep.has(edge.from)),
+    );
+    if (linked) keep.add(node.id);
+  }
+  const selectedBookTitles = new Set(
+    source.spec_nodes
+      .filter((node) => node.kind === "book" && keep.has(node.id))
+      .map((node) => node.title.replace(/^BookStack kniha:\s*/, "")),
+  );
+  const filteredSources = (source.overview.sources ?? []).filter((item) => {
+    if (item.kind !== "bookstack") return true;
+    if (item.label.startsWith("BookStack police:")) return /Admin|Business|Public/.test(item.label);
+    const title = item.label.replace(/^BookStack kniha:\s*/, "");
+    return selectedBookTitles.has(title);
+  });
 
   const nodes = source.spec_nodes.filter((node) => keep.has(node.id)).map((node) => ({ ...node }));
   const screenIds = new Set(nodes.map((node) => node.screen_id).filter(Boolean));
@@ -82,9 +101,10 @@ export function buildDemoV2() {
       team_notes: [
         "Mock projekt pro ladění UI: loop je pozastavený, žádné úkoly se nevytvářejí ani nespouštějí.",
         "Data jsou deterministicky odvozená ze zdrojového scaffoldingu ActiJobs (BookStack snapshot + repo-scaffold.json).",
-        "Pro kompletní 299 obrazovek a 2 200+ uzlů otevřete master projekt ActiJobs nebo jeho app subprojekty.",
+        "Pro kompletní 299 obrazovek a 2 600+ uzlů otevřete master projekt ActiJobs nebo jeho app subprojekty.",
       ],
-      open_questions: (source.overview.open_questions ?? []).slice(0, 10),
+      open_questions: [...(source.overview.open_questions ?? [])],
+      sources: filteredSources,
     },
     activity: [
       {

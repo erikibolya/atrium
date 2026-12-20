@@ -72,8 +72,18 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
   const [kindFilter, setKindFilter] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState("");
 
-  const index = React.useMemo(() => buildSpecIndex(workspace), [workspace]);
+  const index = React.useMemo(
+    () => buildSpecIndex(workspace),
+    // Rebuild only when graph inputs change, not on unrelated overview/metadata edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [workspace.spec_nodes, workspace.spec_edges, workspace.screens, workspace.overview?.sources],
+  );
   const hasNodes = index.nodes.length > 0;
+
+  React.useEffect(() => {
+    if (selectedNodeId && !index.byId.has(selectedNodeId)) setSelectedNodeId(null);
+    if (focusId && !index.byId.has(focusId)) setFocusId(null);
+  }, [index, selectedNodeId, focusId]);
 
   const appNames = React.useMemo(() => {
     const map = new Map<string, string>();

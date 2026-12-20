@@ -130,8 +130,8 @@ if (!brief) {
   });
   brief = created.body;
   console.log(`created brief ${brief.id} revision ${brief.revision}`);
-} else if (brief.status === "in_review") {
-  console.log(`brief ${brief.id} is in_review and read-only; skipping workspace update`);
+} else if (brief.status === "in_review" || brief.status === "approved" || brief.archived_at) {
+  console.log(`brief ${brief.id} is ${brief.status}${brief.archived_at ? " (archived)" : ""} and read-only; skipping workspace update`);
 } else {
   const updated = await request("PATCH", `/api/v1/projects/${project.id}/briefs/${brief.id}`, {
     csrfToken,

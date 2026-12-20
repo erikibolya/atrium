@@ -33,13 +33,83 @@ import {
   type WorkspaceSectionProps,
 } from "./workspace";
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object");
+}
+
+/** Defensive view model: malformed agent drafts must not crash the ER/graph renderer. */
+function normalizeDataModels(value: unknown): BriefWorkspaceDataModel[] {
+  if (!Array.isArray(value)) return [];
+  const seenModels = new Set<string>();
+  const models: BriefWorkspaceDataModel[] = [];
+  for (const rawModel of value) {
+    if (!isRecord(rawModel) || typeof rawModel.id !== "string" || seenModels.has(rawModel.id)) continue;
+    seenModels.add(rawModel.id);
+    const entities: BriefWorkspaceEntity[] = [];
+    const seenEntities = new Set<string>();
+    if (Array.isArray(rawModel.entities)) {
+      for (const rawEntity of rawModel.entities) {
+        if (!isRecord(rawEntity) || typeof rawEntity.id !== "string" || seenEntities.has(rawEntity.id)) continue;
+        seenEntities.add(rawEntity.id);
+        const columns: BriefWorkspaceColumn[] = [];
+        const seenColumns = new Set<string>();
+        if (Array.isArray(rawEntity.columns)) {
+          for (const rawColumn of rawEntity.columns) {
+            if (!isRecord(rawColumn) || typeof rawColumn.id !== "string" || seenColumns.has(rawColumn.id)) continue;
+            seenColumns.add(rawColumn.id);
+            columns.push({
+              ...(rawColumn as unknown as BriefWorkspaceColumn),
+              name: typeof rawColumn.name === "string" ? rawColumn.name : "",
+            });
+          }
+        }
+        entities.push({
+          ...(rawEntity as unknown as BriefWorkspaceEntity),
+          name: typeof rawEntity.name === "string" ? rawEntity.name : rawEntity.id,
+          columns,
+        });
+      }
+    }
+    const relations: BriefWorkspaceRelation[] = [];
+    const seenRelations = new Set<string>();
+    if (Array.isArray(rawModel.relations)) {
+      for (const rawRelation of rawModel.relations) {
+        if (
+          !isRecord(rawRelation) ||
+          typeof rawRelation.id !== "string" ||
+          typeof rawRelation.from_entity !== "string" ||
+          typeof rawRelation.to_entity !== "string" ||
+          seenRelations.has(rawRelation.id)
+        ) {
+          continue;
+        }
+        seenRelations.add(rawRelation.id);
+        relations.push({
+          ...(rawRelation as unknown as BriefWorkspaceRelation),
+          from_columns: Array.isArray(rawRelation.from_columns)
+            ? rawRelation.from_columns.filter((item): item is string => typeof item === "string")
+            : undefined,
+          to_columns: Array.isArray(rawRelation.to_columns)
+            ? rawRelation.to_columns.filter((item): item is string => typeof item === "string")
+            : undefined,
+        });
+      }
+    }
+    models.push({ ...(rawModel as unknown as BriefWorkspaceDataModel), entities, relations });
+  }
+  return models;
+}
+
 export function BriefEnvironmentDataModel({
   workspace,
   t,
   disabled,
   onChange,
 }: WorkspaceSectionProps) {
-  const models = React.useMemo(() => workspace.data_models ?? [], [workspace.data_models]);
+  const models = React.useMemo(
+    () => normalizeDataModels(workspace.data_models),
+    [workspace.data_models],
+  );
   const [selectedModelId, setSelectedModelId] = React.useState<string | null>(
     models[0]?.id ?? null,
   );
@@ -50,14 +120,19 @@ export function BriefEnvironmentDataModel({
   const [selectedColumnId, setSelectedColumnId] = React.useState<string | null>(null);
   const [selectedRelationId, setSelectedRelationId] = React.useState<string | null>(null);
   const [collapsedIds, setCollapsedIds] = React.useState<ReadonlySet<string>>(
-    () => new Set<string>((models[0]?.entities ?? []).length > 12 ? (models[0]?.entities ?? []).map((entity) => entity.id) : []),
+    () =>
+      new Set<string>(
+        (models[0]?.entities ?? []).length > 12
+          ? (models[0]?.entities ?? []).slice(1).map((entity) => entity.id)
+          : [],
+      ),
   );
   const [focusNeighborhood, setFocusNeighborhood] = React.useState(true);
 
   const model =
     models.find((candidate) => candidate.id === selectedModelId) ?? models[0] ?? null;
-  const entities = model?.entities ?? [];
-  const relations = model?.relations ?? [];
+  const entities = Array.isArray(model?.entities) ? model!.entities : [];
+  const relations = Array.isArray(model?.relations) ? model!.relations : [];
   const selectedEntity =
     entities.find((entity) => entity.id === selectedEntityId) ?? entities[0] ?? null;
   const selectedRelation =
@@ -87,7 +162,7 @@ export function BriefEnvironmentDataModel({
     setSelectedEntityId(null);
     setSelectedColumnId(null);
     setSelectedRelationId(null);
-    setCollapsedIds(new Set<string>(initialEntities.length > 12 ? initialEntities.map((entity) => entity.id) : []));
+    setCollapsedIds(new Set<string>(initialEntities.length > 12 ? initialEntities.slice(1).map((entity) => entity.id) : []));
     setFocusNeighborhood(true);
     setView("visual");
     // Only reset selection when switching models, never on ordinary workspace edits.
@@ -121,12 +196,15 @@ export function BriefEnvironmentDataModel({
       setSelectedEntityId(entityId);
       setSelectedColumnId(null);
       setSelectedRelationId(null);
-      // In large focus mode keep only the inspected entity expanded so its columns stay readable.
-      if (entities.length > 12) {
-        setCollapsedIds(new Set(entities.filter((entity) => entity.id !== entityId).map((entity) => entity.id)));
-      }
+      // Expand the inspected entity but never collapse the user's other expanded entities.
+      setCollapsedIds((previous) => {
+        if (!previous.has(entityId)) return previous;
+        const next = new Set(previous);
+        next.delete(entityId);
+        return next;
+      });
     },
-    [entities],
+    [],
   );
 
   const selectColumn = React.useCallback((entityId: string, columnId: string) => {
@@ -272,6 +350,31 @@ export function BriefEnvironmentDataModel({
     updateEntity(entityId, (draft) => {
       const column = (draft.columns ?? []).find((candidate) => candidate.id === columnId);
       if (column) mutator(column);
+    });
+  };
+
+  const renameColumn = (entityId: string, columnId: string, nextName: string) => {
+    const entity = entities.find((candidate) => candidate.id === entityId);
+    const column = entity?.columns?.find((candidate) => candidate.id === columnId);
+    const previousName = column?.name;
+    changeModel((draft) => {
+      const targetEntity = (draft.entities ?? []).find((candidate) => candidate.id === entityId);
+      const targetColumn = (targetEntity?.columns ?? []).find((candidate) => candidate.id === columnId);
+      if (targetColumn) targetColumn.name = nextName;
+      if (previousName === nextName) return;
+      // Keep relation column references in sync so FK markers/handles survive a rename.
+      draft.relations = (draft.relations ?? []).map((relation) => {
+        if (relation.from_entity !== entityId && relation.to_entity !== entityId) return relation;
+        return {
+          ...relation,
+          ...(relation.from_columns && relation.from_entity === entityId
+            ? { from_columns: relation.from_columns.map((value) => (value === previousName ? nextName : value)) }
+            : {}),
+          ...(relation.to_columns && relation.to_entity === entityId
+            ? { to_columns: relation.to_columns.map((value) => (value === previousName ? nextName : value)) }
+            : {}),
+        };
+      });
     });
   };
 
@@ -909,10 +1012,7 @@ export function BriefEnvironmentDataModel({
                               value={column.name}
                               disabled={disabled}
                               onChange={(event) => {
-                                const value = event.target.value;
-                                updateColumn(selectedEntity.id, column.id, (draft) => {
-                                  draft.name = value;
-                                });
+                                renameColumn(selectedEntity.id, column.id, event.target.value);
                               }}
                             />
                             <Input

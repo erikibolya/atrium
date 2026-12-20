@@ -14,6 +14,10 @@ const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard"
 const originalCreateObjectUrl = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
 const originalRevokeObjectUrl = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
 const originalExecCommand = Object.getOwnPropertyDescriptor(document, "execCommand");
+const originalAnchorClick = Object.getOwnPropertyDescriptor(
+  HTMLAnchorElement.prototype,
+  "click",
+);
 
 function restoreProperty(
   target: object,
@@ -32,13 +36,17 @@ afterEach(() => {
   restoreProperty(URL, "createObjectURL", originalCreateObjectUrl);
   restoreProperty(URL, "revokeObjectURL", originalRevokeObjectUrl);
   restoreProperty(document, "execCommand", originalExecCommand);
+  restoreProperty(HTMLAnchorElement.prototype, "click", originalAnchorClick);
 });
 
-function renderGallery(workspace: BriefWorkspaceView) {
+function renderGallery(
+  workspace: BriefWorkspaceView,
+  translate: typeof t = t,
+) {
   const onChange = vi.fn();
   const view = render(
     <ThemeProvider defaultTheme="atrium-dark">
-      <BriefEnvironmentPrototypeGallery workspace={workspace} t={t} onChange={onChange} />
+      <BriefEnvironmentPrototypeGallery workspace={workspace} t={translate} onChange={onChange} />
     </ThemeProvider>,
   );
   return { ...view, onChange };
@@ -616,5 +624,26 @@ describe("P10 Brief v2 prototype gallery", () => {
 
     fireEvent.change(search, { target: { value: "Workbook source 333" } });
     expect(document.querySelector('[data-brief-gallery-screen="screen-333"]')).not.toBeNull();
+  });
+
+  it("renders Czech v2 gallery labels, linked counts and empty-filter state", () => {
+    const { t: csT } = createBriefI18n("cs");
+    renderGallery(makeWorkspace(), csT);
+
+    expect(screen.getByText("Shrnutí")).toBeInTheDocument();
+    expect(screen.getByText("Rozvržení")).toBeInTheDocument();
+    expect(screen.getByText("Stavy")).toBeInTheDocument();
+    expect(screen.getByText("Akce")).toBeInTheDocument();
+    expect(
+      document.querySelector("[data-brief-gallery-row-nodes]")?.textContent ?? "",
+    ).toMatch(/navázaných/);
+    expect(screen.queryByText("Summary")).toBeNull();
+    expect(screen.queryByText("Layout")).toBeNull();
+
+    const search = screen.getByLabelText(csT("brief.env.prototype.searchPlaceholder"));
+    fireEvent.change(search, { target: { value: "neexistujici-obrazovka-xyz" } });
+    expect(document.querySelector('[data-brief-gallery-no-results="true"]')).toHaveTextContent(
+      "Žádná obrazovka neodpovídá.",
+    );
   });
 });

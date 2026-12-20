@@ -31,7 +31,6 @@ import {
 } from "./spec";
 import type { BriefSpecNode } from "./types";
 import {
-  mutateWorkspace,
   safeHttpUrl,
   workspaceStateLabel,
   workspaceStateTone,
@@ -114,7 +113,11 @@ export function BriefEnvironmentCatalog({
   disabled,
   onChange,
 }: WorkspaceSectionProps) {
-  const index = React.useMemo(() => buildSpecIndex(workspace), [workspace]);
+  const index = React.useMemo(
+    () => buildSpecIndex(workspace),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [workspace.spec_nodes, workspace.spec_edges, workspace.screens, workspace.overview?.sources],
+  );
 
   const [expanded, setExpanded] = React.useState<Set<string>>(() =>
     defaultExpandedIds(index),
@@ -131,6 +134,7 @@ export function BriefEnvironmentCatalog({
   const [revealRequest, setRevealRequest] = React.useState<{ id: string; nonce: number } | null>(
     null,
   );
+  const [pendingFocusId, setPendingFocusId] = React.useState<string | null>(null);
   const revealNonceRef = React.useRef(0);
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const initializedRef = React.useRef(index.nodes.length > 0);
@@ -243,6 +247,31 @@ export function BriefEnvironmentCatalog({
     setRevealRequest(null);
   }, [revealRequest, rows, virtualizer]);
 
+  // Reconcile local selection/focus when a reload/restore removes nodes.
+  React.useEffect(() => {
+    if (index.nodes.length === 0) return;
+    if (!selectedId || !index.byId.has(selectedId)) {
+      setSelectedId(index.rootIds[0] ?? index.nodes[0]?.id ?? null);
+      setPendingFocusId(null);
+    }
+  }, [index, selectedId]);
+
+  const virtualRangeKey = virtualizer
+    .getVirtualItems()
+    .map((item) => item.index)
+    .join(",");
+
+  // Focus a row only after virtualization has mounted it (Home/End/deep jumps mount asynchronously).
+  React.useLayoutEffect(() => {
+    if (!pendingFocusId) return;
+    const element = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-brief-catalog-row="${pendingFocusId}"]`,
+    );
+    if (!element) return;
+    element.focus({ preventScroll: true });
+    setPendingFocusId(null);
+  }, [pendingFocusId, virtualRangeKey, rows, selectedId]);
+
   const setNodeExpanded = (id: string, expand: boolean) => {
     setExpanded((previous) => {
       if (previous.has(id) === expand) return previous;
@@ -293,16 +322,14 @@ export function BriefEnvironmentCatalog({
     if (!target) return;
     setSelectedId(target.node.id);
     expandAncestors(target.node.id);
+    setPendingFocusId(target.node.id);
     virtualizer.scrollToIndex(rowIndex, { align: "auto" });
-    const element = scrollRef.current?.querySelector<HTMLElement>(
-      `[data-brief-catalog-index="${rowIndex}"]`,
-    );
-    element?.focus({ preventScroll: true });
   };
 
   const handleRowClick = (row: FlattenedSpecRow) => {
     setSelectedId(row.node.id);
     expandAncestors(row.node.id);
+    setPendingFocusId(null);
   };
 
   const revealNode = (id: string) => {
@@ -319,12 +346,19 @@ export function BriefEnvironmentCatalog({
 
   const updateNode = (nodeId: string, mutator: (draft: BriefSpecNode) => void) => {
     if (disabled) return;
-    onChange(
-      mutateWorkspace(workspace, (draft) => {
-        const target = (draft.spec_nodes ?? []).find((candidate) => candidate.id === nodeId);
-        if (target) mutator(target);
-      }),
-    );
+    // Path-copy only the changed node: preserve screens/edges/overview identities so the
+    // linked mockup iframe does not regenerate on every keystroke in a large v2 workspace.
+    const nodes = Array.isArray(workspace.spec_nodes) ? workspace.spec_nodes : [];
+    let changed = false;
+    const nextNodes = nodes.map((node) => {
+      if (!node || typeof node !== "object" || node.id !== nodeId) return node;
+      const copy = JSON.parse(JSON.stringify(node)) as BriefSpecNode;
+      mutator(copy);
+      changed = true;
+      return copy;
+    });
+    if (!changed) return;
+    onChange({ ...workspace, spec_nodes: nextNodes });
   };
 
   const handleRowKeyDown = (

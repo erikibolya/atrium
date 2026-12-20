@@ -1015,4 +1015,111 @@ describe("P10 Atrium Brief workspace environment", () => {
     await screen.findByLabelText("Brief graph canvas");
     expect(document.querySelector('[data-brief-workspace-view="environment"]')).toBeNull();
   });
+
+  it("opens, navigates and saves a Brief v2 workspace from the BriefModule", async () => {
+    const v2Workspace: BriefWorkspaceView = {
+      schema_version: 2,
+      mode: "mock",
+      overview: {
+        summary: "ActiJobs v2 integration brief",
+        apps: [{ key: "business", name: "ActiJobs Business" }],
+        open_questions: ["Who owns the approval flow?"],
+      },
+      spec_nodes: [
+        { id: "portfolio-root", kind: "portfolio", title: "ActiJobs portfolio", order: 0 },
+        {
+          id: "app-business",
+          parent_id: "portfolio-root",
+          app_key: "business",
+          kind: "app",
+          title: "Business app",
+          order: 1,
+        },
+        {
+          id: "page-home",
+          parent_id: "app-business",
+          app_key: "business",
+          kind: "page",
+          title: "Business dashboard",
+          summary: "Original summary",
+          status: "documented",
+          screen_id: "screen-home",
+          source_refs: [
+            { kind: "bookstack", label: "BookStack: Homepage", url: "https://bookstack.example/home" },
+            { kind: "repository", label: "Razor: Business/Pages/Home.razor", path: "Business/Pages/Home.razor" },
+          ],
+          order: 2,
+        },
+      ],
+      spec_edges: [],
+      screens: [
+        {
+          id: "screen-home",
+          app_key: "business",
+          route: "/ucet",
+          title: "Business dashboard",
+          layout: "dashboard",
+          sections: [{ id: "sec-1", kind: "header", title: "Dashboard", text: "Overview" }],
+          source_refs: [
+            { kind: "bookstack", label: "BookStack: Homepage", url: "https://bookstack.example/home" },
+            { kind: "repository", label: "Razor: Business/Pages/Home.razor", path: "Business/Pages/Home.razor" },
+          ],
+          states: ["active"],
+          actions: ["Open"],
+        },
+      ],
+    };
+    const api = seedApi(v2Workspace);
+    const { user } = await openEnvironment(api);
+
+    const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent?.trim());
+    expect(tabs).toEqual([
+      "Overview",
+      "Functional map",
+      "Catalog",
+      "Flows & algorithms",
+      "Data model",
+      "Prototype",
+      "Task plan",
+      "Agents & sources",
+    ]);
+
+    await user.click(screen.getByRole("tab", { name: "Functional map" }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-brief-map="true"]')).not.toBeNull(),
+    );
+    expect(document.querySelector('[data-brief-map="true"]')).toHaveAttribute(
+      "data-map-focus",
+      "portfolio-root",
+    );
+
+    await user.click(screen.getByRole("tab", { name: "Catalog" }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-brief-catalog-tree="true"]')).not.toBeNull(),
+    );
+    fireEvent.click(
+      document.querySelector('[data-brief-catalog-row="page-home"]') as HTMLElement,
+    );
+    const titleInput = await screen.findByLabelText("Step title");
+    expect(titleInput).toHaveValue("Business dashboard");
+    fireEvent.change(titleInput, { target: { value: "Business home" } });
+    expect(document.querySelector('[data-dirty="true"]')).not.toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.state.updateCalls).toBe(1));
+    const saved = api.state.briefs.get(BRIEF_ID)!;
+    expect(saved.workspace?.schema_version).toBe(2);
+    expect(saved.workspace?.spec_nodes?.find((node) => node.id === "page-home")?.title).toBe(
+      "Business home",
+    );
+    expect(saved.workspace?.screens).toHaveLength(1);
+    expect(saved.workspace?.screens?.[0]?.id).toBe("screen-home");
+    expect(api.state.updateInputs[0]?.workspace?.screens?.[0]?.sections?.[0]?.id).toBe("sec-1");
+
+    await user.click(screen.getByRole("tab", { name: "Prototype" }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-brief-gallery="true"]')).not.toBeNull(),
+    );
+    expect(document.querySelector('[data-brief-gallery-screen="screen-home"]')).not.toBeNull();
+  });
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildPrototypeSrcDoc } from "../src/modules/brief/workspace";
 import {
   renderWireframeHtml,
   WIREFRAME_HTML_MAX_BYTES,
@@ -133,6 +134,46 @@ describe("Brief v2 static wireframe generator", () => {
     const html = renderWireframeHtml(huge);
     expect(new TextEncoder().encode(html).length).toBeLessThanOrEqual(WIREFRAME_HTML_MAX_BYTES);
     expect(html).toContain("Statický HTML náčrt");
+  });
+
+  it("survives malformed screens without throwing and clamps every field", () => {
+    const malformed = {
+      id: 42,
+      title: null,
+      route: { path: "/bad" },
+      layout: "detail",
+      sections: { not: "an array" },
+      actions: "not-an-array",
+      states: { bad: true },
+      source_refs: [null, { kind: "doc", label: 123 }, { kind: "doc", label: "Valid" }],
+      image_refs: [null, 42, "https://example.com/a.png"],
+    } as unknown as WireframeScreenSpec;
+    expect(() => renderWireframeHtml(malformed, { appName: "ActiJobs" })).not.toThrow();
+    const html = renderWireframeHtml(malformed, { appName: "ActiJobs" });
+    expect(html).toContain("Náčrt obrazovky");
+    expect(html).toContain("Valid");
+    expect(new TextEncoder().encode(html).length).toBeLessThanOrEqual(WIREFRAME_HTML_MAX_BYTES);
+  });
+
+  it("keeps the final CSP-injected srcDoc under the 45 KiB cap even with long routes and ids", () => {
+    const oversized = screen({
+      route: `/${"very-long-route-segment/".repeat(260)}`,
+      page_slug: "slug-".repeat(80),
+      sections: Array.from({ length: 60 }, (_, sectionIndex) => ({
+        id: `sec-${sectionIndex}-${"id".repeat(120)}`,
+        kind: "list",
+        title: `Sekce ${sectionIndex} ${"Dlouhý nadpis ".repeat(8)}`,
+        text: "Popis ".repeat(90),
+        items: Array.from({ length: 30 }, (_, itemIndex) => `Položka ${itemIndex} ${"text ".repeat(30)}`),
+      })),
+    });
+    const html = renderWireframeHtml(oversized);
+    const srcDoc = buildPrototypeSrcDoc(html);
+    expect(new TextEncoder().encode(html).length).toBeLessThanOrEqual(WIREFRAME_HTML_MAX_BYTES);
+    expect(new TextEncoder().encode(srcDoc).length).toBeLessThanOrEqual(WIREFRAME_HTML_MAX_BYTES);
+    expect(srcDoc.match(/Content-Security-Policy/g) ?? []).toHaveLength(1);
+    expect(srcDoc).toContain("default-src 'none'");
+    expect(srcDoc).toContain("connect-src 'none'");
   });
 
   it("exposes interactive data-action, tab, filter and close hooks in the static JS", () => {

@@ -304,7 +304,7 @@ export interface BriefWorkspaceEntity {
   columns?: BriefWorkspaceColumn[];
 }
 
-export type BriefWorkspaceCardinality = "one_to_one" | "one_to_many" | "many_to_many";
+export type BriefWorkspaceCardinality = "one_to_one" | "one_to_many" | "many_to_many" | "many_to_one";
 
 export interface BriefWorkspaceRelation {
   id: string;

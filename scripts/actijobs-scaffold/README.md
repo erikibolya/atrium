@@ -36,11 +36,11 @@ ATRIUM_PASSWORD_FILE=... node scripts/actijobs-scaffold/seed.mjs   # delegates t
 
 What seeding creates:
 
-- `ActiJobs` (`actijobs`) — master brief "architektura a integrace" with the complete 2,300-node
-  functional map (299 screens, 697 edges, 100 cross-app links, 40-entity ER model, 17-task plan).
-- `ActiJobs Admin` / `actijobs-admin` — 114 screens, 936 nodes; own default team, paused loop.
-- `ActiJobs Business` / `actijobs-business` — 128 screens, 1,138 nodes; own default team, paused loop.
-- `ActiJobs Public` / `actijobs-public` — 52 screens, 447 nodes; own default team, paused loop.
+- `ActiJobs` (`actijobs`) — master brief "architektura a integrace" with the complete 2,647-node
+  functional map (299 screens, 766 edges, 84 cross-app links, 40-entity ER model, 17-task plan).
+- `ActiJobs Admin` / `actijobs-admin` — 114 screens, 1,008 nodes; own default team, paused loop.
+- `ActiJobs Business` / `actijobs-business` — 128 screens, 1,185 nodes; own default team, paused loop.
+- `ActiJobs Public` / `actijobs-public` — 52 screens, 469 nodes; own default team, paused loop.
 - App briefs include external cross-app reference nodes and app-scoped plan waves (discovery +
   app waves); integration/release wave lives in the master brief.
 - `scripts/brief-demo/seed.mjs` seeds the mock project from a curated 104-screen subset built by
@@ -74,9 +74,9 @@ to files for offline review.
 - Some BookStack pages are placeholders (`služby/*`, `Homepage admina`, etc.); the generator marks
   them `needs_decision` / `partial` and uses a clearly labelled sample layout block when the page
   has no concrete block structure.
-- 252 of 299 screens map to actual Razor routes/paths from `repo-scaffold.json` and carry a
-  `Razor: <path>` source ref; the remaining 47 (mostly placeholders or cross-app Zadaní) keep
-  synthetic `/app/book/page` scaffold identities.
+- 268 of 299 screens map to actual Razor routes/paths from `repo-scaffold.json` (54 distinct
+  routes) and carry a `Razor: <path>` source ref; the remaining 31 (mostly placeholders or
+  cross-app Zadaní) keep synthetic `/app/book/page` scaffold identities.
 - Cross-app flows come from `bookstack-structure.json`; missing target pages are skipped and the
   export validation will fail on dangling references.
 - Generation/analyze jobs, artifact-store prototype storage and wave materialisation remain later

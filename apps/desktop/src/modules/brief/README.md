@@ -8,12 +8,7 @@ label stays `brief`; route descriptor and i18n contracts are unchanged.
 - Project brief list/create/open with optimistic revisions (`ETag`/`If-Match` + `expected_revision`),
   explicit Save, `409 revision_conflict` banner preserving the local draft, soft archive and
   revision history/restore.
-- Accessible dependency-free SVG/DOM graph canvas (no `@xyflow/react` dependency added; the
-  package is not installed and a bounded SVG canvas keeps WebView/bundle size small): nodes
-  drag/keyboard-move/add/delete/connect, multi-select, zoom/pan/fit, undo/redo, inspector for
-  title/kind/text/acceptance criteria/structured dependency list with add select/remove/parent,
-  and a bounded normalized-coordinate sketch editor (rectangle/ellipse/line/arrow/text shapes
-  with plain labels and clamped 0..1 coordinate/geometry inputs).
+- Brief workspace v2: `spec_nodes/spec_edges/screens` functional map (React Flow + dagre), virtualized catalog, ER data-model canvas, curated diagrams and the 299-screen prototype gallery with a deterministic self-contained HTML wireframe generator (`wireframe.ts`). The legacy graph editor remains the fallback for v1/empty workspaces and keeps its accessible SVG/DOM canvas: nodes drag/keyboard-move/add/delete/connect, multi-select, zoom/pan/fit, undo/redo, inspector, and a bounded normalized-coordinate sketch editor. See `docs/BRIEF_WORKSPACE.md` and `docs/adr/P10-brief-visualization.md`.
 - Markdown/description rendered as plain React text (no `dangerouslySetInnerHTML`, no raw HTML).
 - Convert dialog: preview selected nodes (no writes), edit task/goal drafts, commit to Backlog
   tasks/goals idempotently, show linked tasks and open Hub via `onOpenTask`.

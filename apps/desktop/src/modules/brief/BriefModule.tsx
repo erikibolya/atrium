@@ -898,11 +898,16 @@ function BriefEditor({
   }, [api, project.id, initialBrief.id, content, revision, saving, locked, applyServerBrief, t]);
 
   const applyWorkspaceChange = React.useCallback((next: BriefWorkspaceView) => {
-    setContent((current) => {
-      const cloned = cloneContent(current);
-      cloned.workspace = next;
-      return cloned;
-    });
+    setContent((current) => ({
+      ...current,
+      // Workspace mutators already produce a new immutable workspace; graph/sketches are
+      // untouched here, so avoid a second full deep clone of a multi-megabyte workspace.
+      workspace: next,
+    }));
+    // Workspace edits are outside the classic graph undo stack; clear it so a later classic
+    // Undo cannot silently discard environment edits.
+    setUndoStack([]);
+    setRedoStack([]);
     setDirty(true);
     setNotice(null);
     setError(null);

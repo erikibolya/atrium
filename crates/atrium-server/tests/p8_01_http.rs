@@ -810,4 +810,22 @@ async fn brief_workspace_roundtrips_revisions_and_restores() {
     )
     .await;
     oversized.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    let malformed_v2 = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/briefs"),
+        headers_with(&session, &[]),
+        Some(&json!({
+            "title": "Malformed v2 workspace",
+            "workspace": {
+                "schema_version": 2,
+                "spec_nodes": {},
+                "spec_edges": [{"id": "edge", "from": "missing", "to": "missing"}],
+                "screens": []
+            }
+        })),
+    )
+    .await;
+    malformed_v2.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
 }

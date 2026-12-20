@@ -178,15 +178,29 @@ function parseSections(page) {
   let current = { heading: "", level: 0, lines: [] };
   const titleHeading = page.title.replace(/\s+/g, " ").trim();
   for (const line of lines) {
-    if (headingIndex < headings.length && line === headings[headingIndex].text) {
-      if (current.heading || current.lines.length) sections.push(current);
-      current = { heading: line, level: headings[headingIndex].level, lines: [], id: headings[headingIndex].id || "" };
-      headingIndex += 1;
-    } else if (!current.heading && (line === titleHeading || (page.headings?.[0] && line === page.headings[0].text))) {
-      continue;
-    } else {
-      current.lines.push(line);
+    const nextHeading = headingIndex < headings.length ? headings[headingIndex] : null;
+    if (nextHeading) {
+      const headingText = nextHeading.text;
+      if (line === headingText) {
+        if (current.heading || current.lines.length) sections.push(current);
+        current = { heading: headingText, level: nextHeading.level, lines: [], id: nextHeading.id || "" };
+        headingIndex += 1;
+        continue;
+      }
+      if (headingText.length >= 3 && line.startsWith(headingText) && line.length > headingText.length) {
+        const remainder = line.slice(headingText.length).trim();
+        if (remainder.length >= 4 && (/^[A-ZÁ-Ž„(]/.test(remainder) || /^(Co je vidět|Stav:|Poznámky|Položky|Akce|Možnosti)/i.test(remainder))) {
+          if (current.heading || current.lines.length) sections.push(current);
+          current = { heading: headingText, level: nextHeading.level, lines: [remainder], id: nextHeading.id || "" };
+          headingIndex += 1;
+          continue;
+        }
+      }
     }
+    if (!current.heading && (line === titleHeading || (page.headings?.[0] && line === page.headings[0].text))) {
+      continue;
+    }
+    current.lines.push(line);
   }
   if (current.heading || current.lines.length) sections.push(current);
   return sections;
@@ -272,42 +286,49 @@ function inferLayout(page, bookSlug, app) {
   const title = page.title.toLocaleLowerCase("cs");
   const book = bookSlug.toLocaleLowerCase("cs");
   const text = page.text.toLocaleLowerCase("cs");
+  if (app === "cross") {
+    return /otevřené|otevrene|nálezy|nalezy/.test(title) ? "list" : "detail";
+  }
   if (app === "public") {
     if (book === "home") return "public_home";
     if (book === "hledani") return "search_modal";
-    if (book === "registrace-a-prihlaseni" || title.includes("přihlášení") || title.includes("registrace")) return "auth";
+    if (book.startsWith("registrace-a-prihlaseni") || title.includes("přihlášení") || title.includes("registrace")) return "auth";
+    if (/modální|modalni|okno|dialog|nahlásit|nahlasit|sdílení|sdileni|telefonní|telefonni|potvrzení|potvrzeni/.test(title) && !/výpis|vypis/.test(title)) return "modal";
+    if (/přidání agenta|pridani agenta|úprava agenta|uprava agenta|nastavení agenta|nastaveni agenta|kontaktní údaje|kontaktni udaje|úprava kontaktních|uprava kontaktnich|přihlášení a registrace|změna hesla|zmena hesla|změna e-mailu|zmena e-mailu|zrušení účtu|zruseni uctu/.test(title)) return "form";
+    if (/rozcestník účtu|rozcestnik uctu|nastavení účtu|nastaveni uctu|správa zasílaných|sprava zasilanych|správa zařízení|sprava zarizeni|profil uchazeče|profil uchazece|nastavení agenta|nastaveni agenta/.test(title)) return /nastavení agenta|nastaveni agenta/.test(title) ? "form" : "settings";
+    if (/výpis|vypis|historie|zprávy|zpravy|seznam|poslední|posledni|zobrazené|zobrazene|odpovědi|odpovedi|agenti|actiagenti|uložené|ulozene/.test(title) && !/detail|nastavení|nastaveni|rozes|rozcestník|rozcestnik/.test(title)) return "list";
     if (/detail|odpověď|odpoved|nápověda|napoveda/.test(title) || book === "odpoved") return "detail";
-    if (/výpis|vypis|seznam|uchaze/.test(title)) return "list";
     return "public_shell";
   }
   if (app === "business") {
     if (/předstránka|predstranka|přehled uživatele|členství|clenstvi/.test(title)) return "dashboard";
     if (/pro firmy/.test(title)) return "public_home";
     if (/ceník|cenik|porovnání|porovnani/.test(title)) return "pricing";
+    if (/udalosti|událost/.test(title)) return /výpis|vypis/.test(title) ? "list" : "detail";
+    if (/přidat profil|pridat profil|úprava fakturačních|uprava fakturacnich|název profilu|nazev profilu|logo|firma – změna|firma – zmena|další údaje|dalsi udaje|úprava údajů|uprava udaju/.test(title)) return "form";
     if (/nákup služeb|nakup sluzeb|souhrn|rekapitulace|objednávka|objednavka|offline převod|offline prevod|nabídka na míru|nabidka na miru|průvodce|pruvodce|inzerce|zvýhodnění|zvysovani|zvýhodněni|proces nákupu|proces nakupu/.test(title) && !/stránky|stranky|stavy|podmíněný|podmineny/.test(title)) return "wizard";
-    if (/rozcestník|rozcestnik/.test(title)) return "settings";
+    if (/rozcestník|rozcestnik|nastavení účtu|nastaveni uctu/.test(title)) return "settings";
     if (/smazat|zrušení účtu|zruseni uctu|nelze přidat|nelze pridat|nepodařilo se ověřit|nepodarilo se overit|kopírování nabídky|kopirovani nabidky|potvrzující stránka|potvrzujici stranka|podmíněný|podmineny|nepodmíněný|nepodmineny|nedokončená online platba|nedokoncena online platba/.test(title)) return "modal";
-    if (/logo|firma – změna|firma – zmena|další údaje|dalsi udaje/.test(title)) return "form";
     if (/stavy a pravidla|stavy nabídky|stavy nabidky/.test(title)) return "detail";
     if (/nová nabídka|nova nabidka|základní údaje|kde se práce|nastavení a parametry|vzdělání|znalost jazyků|řidičské|mzda a benefity|inzerent a kontakt|popis nabídky|dokončení registrace|vyplnění státu|společnost byla/.test(title)) {
       return /dokončení registrace|vyplnění státu|společnost byla|společnost nebyla/.test(title) ? "wizard" : "form";
     }
-    if (/modální|modalni|okno|potvrzení|potvrzeni|smazání|smazani|ukončení|ukonceni|blokace|odblokování|odblokovani|aktivovat|deaktivovat|přidat profil|přidat actibony|prodloužit/.test(title)) return "modal";
+    if (/modální|modalni|okno|potvrzení|potvrzeni|smazání|smazani|ukončení|ukonceni|blokace|odblokování|odblokovani|aktivovat|deaktivovat|přidat actibony|prodloužit/.test(title)) return "modal";
     if (/výpis|vypis|seznam|filtry|hledání|hledani|přehled|prehled/.test(title)) return "list";
-    if (/detail|náhled|nahled|možnosti|moznosti|správa|nastavení|nastaveni|profil|účet|ucet|faktura|odpověď|odpoved|historie|záznam|udalost|událost|zpráva|zpravy/.test(title)) return "detail";
+    if (/detail|náhled|nahled|možnosti|moznosti|správa|nastavení|nastaveni|profil|účet|ucet|faktura|odpověď|odpoved|historie|záznam|zpráva|zpravy/.test(title)) return "detail";
     if (/registrace/.test(title)) return "wizard";
     return /formulář|formular|editor|základní|popis/.test(text.slice(0, 500)) ? "form" : "generic";
   }
   // admin
   if (/homepage/.test(title)) return "dashboard";
   if (/rozcestník|rozcestnik|přehled nastavení|navigace/.test(title)) return "settings";
-  if (/tikety – |tikety - |inzerce – odpovědi|inzerce - odpovedi|objednávky – stavy|objednavky - stavy|převystavení a dobropis|prevystaveni a dobropis|služby|sluzby|členství|clenstvi|actibony|typy inzercí|typy inzerci|ceníky|ceniky/.test(title)) return "detail";
+  if (/nová zpráva|nova zprava|editor zpráv|editor zprav/.test(title)) return "form";
   if (/řady kódů|rady kodu|zprávy k odeslání|zpravy k odeslani|odeslané zprávy|odeslane zpravy/.test(title)) return "list";
   if (/odblokovat nabídku/.test(title)) return "modal";
   if (/smazání|smazani|potvrzovací|potvrzovaci|modální|modalni|okna|potvrzení|potvrzeni/.test(title)) return "modal";
-  if (/přidání|pridani|úprava|uprava|tvorba|editor|založení|zalozeni|detailu|nastavení účtu|zmena|změna/.test(title) && !/detail/.test(title)) return "form";
+  if (/přidání|pridani|úprava|uprava|tvorba|editor|založení|zalozeni|detailu|nastavení účtu|zmena|změna/.test(title) && !/detail/.test(title) && !/nastavení –|nastavení -|nastavení portálu/.test(title)) return "form";
   if (/výpis|vypis|hledání|hledani|hierarchie|seznam|přehled|prehled|filtry/.test(title)) return "list";
-  if (/detail|možnosti|moznosti|nastavení|nastaveni|historie|profil|účtu|uctu|státu|statu|editor|zpráva|zpravy|obsah/.test(title)) return "detail";
+  if (/tikety – |tikety - |inzerce – odpovědi|inzerce - odpovedi|objednávky – stavy|objednavky - stavy|převystavení a dobropis|prevystaveni a dobropis|služby|sluzby|členství|clenstvi|actibony|typy inzercí|typy inzerci|ceníky|ceniky|detail|možnosti|moznosti|nastavení|nastaveni|historie|profil|účtu|uctu|státu|statu|zpráva|zpravy|obsah/.test(title)) return "detail";
   if (/nastavení|nastaveni|státy|staty|banky|měny|meny|kurzy|lokalizace|profese|právní|pravni|obory|dokumenty/.test(`${book} ${title}`)) return "settings";
   return /formulář|formular|pole|vyplňte/.test(text.slice(0, 600)) ? "form" : "generic";
 }
@@ -348,10 +369,16 @@ function curatedScaffoldRoute(app, bookSlug, page) {
   if (app === "public") {
     if (bookSlug === "home") return "/";
     if (bookSlug === "hledani") return "/hledani";
-    if (bookSlug === "registrace-a-prihlaseni") return /přihlášení|prihlaseni/.test(title) ? "/prihlaseni" : "/registrace";
-    if (bookSlug === "nabidky") return /detail|náhled|nahled/.test(title) ? "/nabidka/{AdvertisementId:long}" : "/hledani";
+    if (bookSlug.startsWith("registrace-a-prihlaseni")) return /přihlášení|prihlaseni/.test(title) ? "/prihlaseni" : "/registrace";
+    if (bookSlug === "nabidky") {
+      if (/detail inzerenta|detail-inzerenta|inzerenta/.test(title)) return null;
+      return /detail|náhled|nahled/.test(title) ? "/nabidka/{AdvertisementId:long}" : "/hledani";
+    }
     if (bookSlug === "odpoved") return "/nabidka/{AdvertisementId:long}";
     if (bookSlug === "muj-ucet-oX5") {
+      if (/změna hesla|zmena hesla/.test(title)) return "/ucet/nastaveni/zmena-hesla";
+      if (/změna e-mailu|zmena e-mailu|změna emailu|zmena emailu/.test(title)) return "/ucet/nastaveni/zmena-emailu";
+      if (/zrušení účtu|zruseni uctu/.test(title)) return "/ucet/nastaveni/zrusit-ucet";
       if (/přidání agenta|pridani agenta/.test(title)) return "/ucet/agenti/novy";
       if (/úprava agenta|uprava agenta|nastavení agenta|nastaveni agenta/.test(title)) return "/ucet/agenti/aktualizace/{AgentId:int}";
       if (/actiagent|výpis/.test(title) && /agent/.test(title)) return "/ucet/agenti";
@@ -375,7 +402,9 @@ function curatedScaffoldRoute(app, bookSlug, page) {
       return "/nabidky";
     }
     if (bookSlug === "odpovedi-8NE") return "/odpovedi/{OfferId:long?}/{AdvertisementId:long?}";
+    if (bookSlug === "nakup-sluzeb") return /nedokončená|nedokoncena|offline|stav/.test(title) ? "/ucet/stav-objednavky" : "/ucet/objednavka-sluzeb";
     if (bookSlug === "muj-ucet-sUe") {
+      if (/událost|udalost/.test(title)) return "/ucet";
       if (/nový uživatel|novy uzivatel/.test(title)) return "/ucet/uzivatele/pridani";
       if (/uživatel|uzivatele/.test(title)) return "/ucet/uzivatele";
       if (/objednávk|objednavk/.test(title)) return "/ucet/objednavky";
@@ -391,16 +420,37 @@ function curatedScaffoldRoute(app, bookSlug, page) {
   if (app === "admin") {
     if (bookSlug === "homepage") return "/dashboard";
     if (bookSlug === "tikety-r16") return "/tikety";
-    if (bookSlug === "inzerenti-vap") return "/firmy";
+    if (bookSlug === "inzerenti-vap") {
+      if (/actibony|actibon/.test(title)) return "/firmy/detail/{AccountId:int}/actibony";
+      if (/faktura/.test(title)) return "/firmy/detail/{AccountId:int}/fakturacni-udaje";
+      if (/členství|clenstvi/.test(title)) return "/firmy/detail/{AccountId:int}/clenstvi";
+      if (/objednávky|objednavky|doklady|transakce|účetnictví|ucetnictvi|výpis účtu|vypis uctu/.test(title)) return "/firmy/detail/{AccountId:int}/objednavky-a-faktury";
+      if (/nabídky|nabidky|inzerce|inzerentní|inzerentni/.test(title) && /detail|možnosti|moznosti|nabídky|nabidky|inzerce|historie/.test(title)) return "/firmy/detail/{AccountId:int}/nabidky/{PreselectedOfferState:int?}";
+      if (/uživatel|uzivatele/.test(title)) return "/firmy/detail/{UserId}";
+      return "/firmy";
+    }
     if (bookSlug === "uchazeci") return "/uzivatele";
     if (bookSlug === "inzerce") return "/inzerce";
     if (bookSlug === "ucetnictvi") return "/platby";
     if (bookSlug === "promokody") return /tvorba/.test(title) ? "/promo/vytvorit/{Id:long?}" : "/promo";
-    if (bookSlug === "sluzby") return "/editace-polozek/clenstvi-inzerce-actibony-ceniky";
+    if (bookSlug === "sluzby") {
+      if (/členství|clenstvi/.test(title)) return "/editace-polozek/clenstvi-inzerce-actibony-ceniky/editace-clenstvi";
+      if (/typy inzercí|typy inzerci/.test(title)) return "/editace-polozek/clenstvi-inzerce-actibony-ceniky/editace-typu-inzerci";
+      if (/ceníky|ceniky/.test(title)) return "/editace-polozek/clenstvi-inzerce-actibony-ceniky/cenik-inzerci/{SupportedCountryId:int}";
+      if (/actibony/.test(title)) return "/editace-polozek/clenstvi-inzerce-actibony-ceniky/editace-cenik-balicku-actibonu/{SupportedCountryId:int}";
+      return "/editace-polozek/clenstvi-inzerce-actibony-ceniky";
+    }
     if (bookSlug === "nastaveni-O0t") {
+      if (/^firmy$|firmy –|firmy -/.test(title)) return "/editace-polozek/nastaveni-firem";
       if (/banky|banka/.test(title)) return "/nastaveni/banky";
       if (/státy|staty/.test(title)) return "/nastaveni/staty/{SupportedCountryId:int?}";
-      if (/profese/.test(title)) return "/editace-polozek/profese-kategorie/vypis-profesi-a-kategorii";
+      if (/profese|kategorie/.test(title)) {
+        if (/detail-profese|detail profese|detail profes/.test(title)) return "/editace-polozek/profese-kategorie/hierarchie-profesi-a-kategorii/{ParrentId:int}/detail-profese/{Id:int}/";
+        if (/detail-kategorie|detail kategorie/.test(title)) return "/editace-polozek/profese-kategorie/hierarchie-profesi-a-kategorii/detail-kategorie/{Id:int}/{ParrentId:int?}";
+        if (/přidání|pridani/.test(title)) return "/editace-polozek/profese-kategorie/hierarchie-profesi-a-kategorii/{Id:int?}";
+        if (/preklady|překlady/.test(title)) return "/editace-polozek/profese-kategorie/preklady-profesi-a-kategorii";
+        return "/editace-polozek/profese-kategorie/vypis-profesi-a-kategorii";
+      }
       if (/právní formy|pravni formy/.test(title)) return "/editace-polozek/nastaveni-firem/pravni-formy";
       if (/obory činností|obory cinnosti/.test(title)) return "/editace-polozek/nastaveni-firem/kategorie-firem";
       return "/nastaveni";
@@ -448,7 +498,7 @@ function buildScreenForPage(page, app, bookSlug) {
   }
 
   const usedHeadings = new Set();
-  for (const section of contentSections.slice(0, 9)) {
+  for (const section of contentSections.slice(0, 14)) {
     const heading = section.heading.replace(/\s+/g, " ").trim();
     if (!heading || /^související$/i.test(heading) || usedHeadings.has(heading)) continue;
     usedHeadings.add(heading);
@@ -590,9 +640,9 @@ function buildScreenForPage(page, app, bookSlug) {
   const scaffoldNote = scaffoldRazor
     ? `Scaffold route: ${curatedRoute} (${scaffoldRazor.path}${scaffoldRazor.components?.length ? `; komponenty: ${scaffoldRazor.components.slice(0, 4).join(", ")}` : ""})`
     : "";
-  const imageRefs = (page.images ?? [])
-    .slice(0, 4)
-    .map((image) => `${clamp(image.alt || "screenshot", 60)} | ${image.src}`);
+  const imageRefs = (page.images ?? []).map(
+    (image) => `${clamp(image.alt || "screenshot", 60)} | ${image.src}`,
+  );
 
   const notesLine = contentSections.filter((section) => /^poznámky$/i.test(section.heading)).flatMap((section) => section.lines).join(" ");
   const hasWaiting = WAITING_PATTERN.test(`${page.title} ${page.text.slice(0, 800)}`);
@@ -742,7 +792,7 @@ function buildBookstackModel() {
     summary:
       "ActiJobs se skládá ze tří na sebe navazujících aplikací (Admin, Business, Public) nad sdílenou platformou Au.Net/Au.Net.UI. Každá aplikace má vlastní subprojekt, tým, brief a mockupy; cross-app kroky jsou propojené.",
     detail:
-      "Master brief zastřešuje architekturu a cross-app toky. App briefy (Admin, Business, Public) obsahují detailní funkční pavouk, screen specifikace a statické HTML náčrty. BookStack zdroj: 29 knih / 299 stránek / 1393 obrázků; repo scaffold: 40 entit, 388 controller akcí, 116 Razor stránek.",
+      "Master brief zastřešuje architekturu a cross-app toky. App briefy (Admin, Business, Public) obsahují detailní funkční pavouk, screen specifikace a statické HTML náčrty. BookStack zdroj: 29 knih / 299 stránek / 1393 obrázků; repo scaffold: 40 entit, 384 controller akcí, 116 Razor stránek.",
     status: "documented",
     source_refs: [
       { kind: "repository", label: "Repo ActiJobs (read-only scaffold)", path: "D:\\dev\\ActiJobs" },
@@ -815,7 +865,7 @@ function buildBookstackModel() {
       route: screen.route,
       status: info.hasWaiting ? "needs_decision" : page.textLength < 140 ? "partial" : "documented",
       screen_id: screen.id,
-      source_refs: [{ kind: "bookstack", label: sourceRefLabelForHeading(page, ""), url: page.url }],
+      source_refs: [...screen.source_refs],
       tags: [app, page.bookSlug],
       order: page.pageIndex,
     };
@@ -828,7 +878,7 @@ function buildBookstackModel() {
       let elementId;
       const matchingActionIndex = info.finalActions.findIndex((label) => candidate.text.toLowerCase().includes(label.toLowerCase()));
       const heroActionLimit = info.layout === "public_home" ? (info.sections.find((section) => section.kind === "hero")?.actions?.length ?? 2) : Number.MAX_SAFE_INTEGER;
-      if (matchingActionIndex >= 0 && matchingActionIndex < heroActionLimit) {
+      if (matchingActionIndex >= 0 && matchingActionIndex < Math.min(heroActionLimit, 6)) {
         elementId = `act-${matchingActionIndex}`;
       } else {
         const lookupKeys = [candidate.heading, candidate.sourceHeading].filter(Boolean);
@@ -865,6 +915,7 @@ function buildBookstackModel() {
             label: sourceRefLabelForHeading(page, candidate.heading),
             url: page.url,
           },
+          ...screen.source_refs.filter((ref) => ref.kind === "repository"),
         ],
         tags: [candidate.kind],
         order: index,
@@ -889,7 +940,10 @@ function buildBookstackModel() {
         status: "documented",
         screen_id: screen.id,
         element_id: "act-0",
-        source_refs: [{ kind: "bookstack", label: sourceRefLabelForHeading(page, ""), url: page.url }],
+        source_refs: [
+          { kind: "bookstack", label: sourceRefLabelForHeading(page, ""), url: page.url },
+          ...screen.source_refs.filter((ref) => ref.kind === "repository"),
+        ],
         tags: ["action"],
         order: 0,
       });
@@ -985,11 +1039,13 @@ function buildBookstackModel() {
     if (fromPages.length === 0 || toPages.length === 0) continue;
     const fromPage = fromPages[0];
     const fromApp = SHELF_META[fromPage.shelf]?.app ?? "cross";
-    const targetPages = toPages.filter((page) => (SHELF_META[page.shelf]?.app ?? "cross") !== fromApp).slice(0, 3);
+    const uniqueFrom = [...new Map(fromPages.map((page) => [page.url, page])).values()];
+    const uniqueTo = [...new Map(toPages.map((page) => [page.url, page])).values()];
+    const targetPages = uniqueTo.filter((page) => (SHELF_META[page.shelf]?.app ?? "cross") !== fromApp);
     if (targetPages.length === 0) continue;
     const xrefId = `xref-${reference.id}`;
     const refUrls = new Map();
-    for (const page of [...fromPages, ...toPages].slice(0, 5)) {
+    for (const page of [...uniqueFrom, ...uniqueTo].slice(0, 12)) {
       refUrls.set(page.url, { kind: "bookstack", label: `BookStack: ${page.title}`, url: page.url });
     }
     nodes.push({
@@ -1008,20 +1064,23 @@ Otevřená otázka: ${clamp(reference.gap, 260)}` : ""}`,
       order: 100 + xrefIndex,
     });
     xrefIndex += 1;
-    addEdge({
-      id: `edge-xref-in-${reference.id}`,
-      from: pageNodeId(fromPage),
-      to: xrefId,
-      kind: "cross_app",
-      label: `↗ ${clamp(APP_META[fromApp]?.label ?? "Cross-app", 20)} → ${clamp(APP_META[SHELF_META[targetPages[0].shelf]?.app ?? "cross"]?.label ?? "Společné", 20)}`,
-    });
-    for (const target of targetPages) {
+    for (const source of uniqueFrom) {
+      const sourceApp = SHELF_META[source.shelf]?.app ?? "cross";
+      addEdge({
+        id: `edge-xref-in-${reference.id}-${pageNodeId(source)}`,
+        from: pageNodeId(source),
+        to: xrefId,
+        kind: sourceApp === fromApp ? "related" : "cross_app",
+        label: `↗ ${clamp(APP_META[sourceApp]?.label ?? "Cross-app", 20)} → ${clamp(APP_META[SHELF_META[targetPages[0].shelf]?.app ?? "cross"]?.label ?? "Společné", 20)}`,
+      });
+    }
+    for (const target of uniqueTo) {
       const toApp = SHELF_META[target.shelf]?.app ?? "cross";
       addEdge({
         id: `edge-xref-out-${reference.id}-${pageNodeId(target)}`,
         from: xrefId,
         to: pageNodeId(target),
-        kind: "cross_app",
+        kind: toApp === fromApp ? "related" : "cross_app",
         label: `↗ ${APP_META[toApp]?.label ?? "Společné"}: ${clamp(target.title, 42)}`,
       });
     }
@@ -1030,7 +1089,7 @@ Otevřená otázka: ${clamp(reference.gap, 260)}` : ""}`,
   // Support / integration nodes (architecture / platform) anchored in repo scaffold.
   if (repoScaffold) {
     for (const project of repoScaffold.projects ?? []) {
-      if (!/Server|AppHost|Blazor|Database/i.test(project.name)) continue;
+      if (/[.]Tests?$|Tests$/i.test(project.name)) continue;
       nodes.push({
         id: `platform-project-${slugPart(project.name)}`,
         parent_id: "platform-root",
@@ -1091,7 +1150,7 @@ Otevřená otázka: ${clamp(reference.gap, 260)}` : ""}`,
           tags: ["controller"],
         });
       }
-      for (const action of (controller.actions ?? []).slice(0, 14)) {
+      for (const action of controller.actions ?? []) {
         const name = action.name || action.http || "Akce";
         if (!name) continue;
         nodes.push({
@@ -1376,7 +1435,7 @@ function makeBaseOverview({ appFilter, projectRefs }) {
           ...(isMaster ? APP_OPEN_QUESTIONS.cross : []),
           ...structured,
         ]),
-      ].slice(0, isMaster ? 32 : 24);
+      ];
     })(),
     team_notes: isMaster
       ? [
@@ -1408,7 +1467,8 @@ function buildWorkspaceVariant({ appFilter, model, projectRefs }) {
   if (isMaster) {
     // Re-parent app roots under portfolio root.
     nodes = nodes.map((node) =>
-      APP_ORDER.includes(node.id.replace(/-root$/, "")) && node.id.endsWith("-root")
+      node.id === "shelf-zadani" ||
+      (APP_ORDER.includes(node.id.replace(/-root$/, "")) && node.id.endsWith("-root"))
         ? { ...node, parent_id: "portfolio-root" }
         : node,
     );
@@ -1420,37 +1480,53 @@ function buildWorkspaceVariant({ appFilter, model, projectRefs }) {
     ];
     edges = [...edges, ...rootEdges.filter((edge) => !edges.some((item) => item.id === edge.id))];
   } else {
-    // Include lightweight external reference nodes for cross-app edges touching this app.
+    // Include lightweight external reference nodes for cross-app edges in both directions.
+    // External nodes stay in the current app scope (so app filters/counts do not leak sibling
+    // apps); the target/source app is recorded in tags and node text.
     const ownIds = new Set(nodes.map((node) => node.id));
     const nodeById = new Map(model.nodes.map((node) => [node.id, node]));
     const externalNodes = [];
     const remappedEdges = [];
+    const ensureExternal = (edge, kind) => {
+      const outsideId = kind === "target" ? edge.to : edge.from;
+      const outside = nodeById.get(outsideId);
+      if (!outside) return null;
+      const extId = `ext-${edge.from}-${edge.to}`;
+      if (!ownIds.has(extId)) {
+        ownIds.add(extId);
+        const outsideApp = outside.app_key ?? "cross";
+        const appLabel = APP_META[outsideApp]?.label ?? "Společné";
+        const parentId = kind === "target" ? edge.from : edge.to;
+        externalNodes.push({
+          id: extId,
+          parent_id: parentId,
+          app_key: appFilter,
+          kind: "external",
+          title: kind === "target"
+            ? `↗ ${appLabel}: ${clamp(outside.title, 96)}`
+            : `↗ ${appLabel} → tento krok: ${clamp(outside.title, 82)}`,
+          summary: clamp(kind === "target" ? `Odchozí cross-app odkaz na ${outside.title}` : `Příchozí cross-app odkaz z ${outside.title}`, 160),
+          detail: kind === "target"
+            ? `Tento krok odkazuje do jiné aplikace (${appLabel}). Detail cílového kroku je v master briefu nebo v příslušném app subprojektu.`
+            : `Do tohoto kroku vede odkaz z jiné aplikace (${appLabel}). Zdrojový krok je detailně popsán v master briefu nebo v příslušném app subprojektu.`,
+          status: "documented",
+          source_refs: outside.source_refs ?? [],
+          tags: ["external", outsideApp, kind === "target" ? "outgoing" : "incoming"],
+        });
+      }
+      return extId;
+    };
     for (const edge of model.edges) {
       const fromOwn = ownIds.has(edge.from);
       const toOwn = ownIds.has(edge.to);
       if (fromOwn && toOwn) {
         remappedEdges.push(edge);
       } else if (fromOwn && !toOwn) {
-        const target = nodeById.get(edge.to);
-        if (!target) continue;
-        const extId = `ext-${edge.from}-${edge.to}`;
-        if (!ownIds.has(extId)) {
-          ownIds.add(extId);
-          const targetApp = target.app_key ?? "cross";
-          externalNodes.push({
-            id: extId,
-            parent_id: edge.from,
-            app_key: targetApp,
-            kind: "external",
-            title: `↗ ${APP_META[targetApp]?.label ?? targetApp}: ${clamp(target.title, 90)}`,
-            summary: clamp(`Cross-app odkaz na ${target.title}`, 150),
-            detail: `Tento krok odkazuje do jiné aplikace (${APP_META[targetApp]?.label ?? targetApp}). Detail cílového kroku je v master briefu nebo v příslušném app subprojektu.`,
-            status: "documented",
-            source_refs: target.source_refs ?? [],
-            tags: ["external", targetApp],
-          });
-        }
-        remappedEdges.push({ ...edge, to: extId });
+        const extId = ensureExternal(edge, "target");
+        if (extId) remappedEdges.push({ ...edge, to: extId });
+      } else if (!fromOwn && toOwn) {
+        const extId = ensureExternal(edge, "source");
+        if (extId) remappedEdges.push({ ...edge, from: extId });
       }
     }
     nodes = [...nodes, ...externalNodes];
@@ -1522,8 +1598,12 @@ function buildWorkspaceVariant({ appFilter, model, projectRefs }) {
         id: "a-bookstack-crawl",
         at: "2026-12-20T00:45:00.000Z",
         actor: "Atrium scaffold",
-        action: "Načteno 299 stránek / 1393 obrázků BookStacku",
-        detail: "Všechny čtyři police (Admin, Business, Public, Zadání) byly přečteny včetně textů, tabulek, seznamů, odkazů a odkazů na screenshoty; zdrojový snapshot je scripts/actijobs-scaffold/bookstack-pages.json.",
+        action: appKey === "cross"
+          ? "Načteno 299 stránek / 1393 obrázků BookStacku"
+          : `Načteno ${screens.length} obrazovek aplikace z BookStacku`,
+        detail: appKey === "cross"
+          ? "Všechny čtyři police (Admin, Business, Public, Zadání) byly přečteny včetně textů, tabulek, seznamů, odkazů a odkazů na screenshoty; zdrojový snapshot je scripts/actijobs-scaffold/bookstack-pages.json."
+          : `App brief obsahuje ${screens.length} obrazovek této aplikace; úplný zdrojový snapshot má 299 stránek / 1393 obrázků (scripts/actijobs-scaffold/bookstack-pages.json).`,
       },
       {
         id: "a-repo-scaffold",
