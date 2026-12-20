@@ -3,7 +3,7 @@
 Větev: `feat/brief-workspace-v2` (lokálně, nepushed). Produkce: https://atrium.ibolya.cz.
 Server image `atrium-server:a12a541`, commit `a12a541` (backend validace/caps); poslední lokální
 commity (`bba8155`, `9aa80b0`, `cf23f56`) jsou desktop/data změny bez potřeby dalšího restartu
-serveru. Datové briefy v produkci jsou ze seedu `5789f52` (master rev 13, app rev 12, mock rev 12).
+serveru. Datové briefy v produkci jsou ze seedu `6ca134a` (master rev 14, app rev 13, mock rev 13).
 
 ## Hotovo
 
@@ -43,7 +43,7 @@ serveru. Datové briefy v produkci jsou ze seedu `5789f52` (master rev 13, app r
 - Rust: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` čisté;
   `cargo test -p atrium-core -p atrium-contracts` zelené; `p8_01_http` 4/4 (včetně malformed v2 422).
 - Generátor: `export-mockups.mjs` validation OK (reference, anchors, 45 KiB cap); master 3.73 MB.
-- Produkce: `/health/ready` ready; server image `atrium-server:a12a541`; DB briefy v2 rev 12/13,
+- Produkce: `/health/ready` ready; server image `atrium-server:a12a541`; DB briefy v2 rev 13/14,
   5× paused, 0 tasků; seed idempotentní; MCP `initialize` + 31 tools + `atrium_brief_get`
   (1,019,608 B odpověď, workspace 3.73 MB) s dočasným read-only PAT, token revokován.
 - Live desktop (instalovaný `C:\Users\eriki\AppData\Local\Atrium\atrium-desktop.exe`): Overview,
