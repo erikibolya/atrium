@@ -1186,9 +1186,7 @@ function buildBookstackModel() {
   for (const page of PAGES) {
     const fromId = pageNodeId(page);
     const fromApp = SHELF_META[page.shelf]?.app ?? "cross";
-    let added = 0;
     for (const link of page.links ?? []) {
-      if (added >= 8) break;
       let target = null;
       if (link.href.startsWith("/books/")) {
         const [bookSlug, kind, slug] = link.href.replace(/^\/books\//, "").split("/");
@@ -1210,7 +1208,6 @@ function buildBookstackModel() {
         kind,
         label: kind === "cross_app" ? `↗ ${APP_META[targetApp]?.label ?? "Společné"}: ${clamp(target.title, 48)}` : clamp(target.title, 56),
       });
-      added += 1;
     }
     // Cross-app references in text (e.g. "Admin – Detail tiketu", "Business – Můj účet → Události") tried by known page titles.
     if (fromApp !== "cross") {

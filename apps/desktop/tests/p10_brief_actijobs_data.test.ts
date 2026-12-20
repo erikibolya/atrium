@@ -38,7 +38,7 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     expect(master.app_scope).toBe("cross");
     expect(master.screens?.length).toBe(299);
     expect(master.spec_nodes?.length).toBe(2640);
-    expect(master.spec_edges?.length).toBe(766);
+    expect(master.spec_edges?.length).toBe(777);
     expect((master.spec_edges ?? []).filter((edge) => edge.kind === "cross_app").length).toBe(84);
     expect(master.spec_nodes?.filter((node) => node.kind === "page").length).toBe(299);
     expect(master.spec_nodes?.filter((node) => node.kind === "action").length).toBe(1345);
@@ -261,7 +261,7 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     expect(demo.workspace.mode).toBe("mock");
     expect(demo.stats.screens).toBe(104);
     expect(demo.stats.nodes).toBe(1241);
-    expect(demo.stats.edges).toBe(284);
+    expect(demo.stats.edges).toBe(293);
     expect(demo.stats.books).toBe(13);
     expect(demo.stats.bytes).toBeLessThan(4 * 1024 * 1024);
     expect((demo.workspace.overview?.team_notes ?? []).join(" ")).toContain("Mock");

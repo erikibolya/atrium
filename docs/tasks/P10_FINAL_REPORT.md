@@ -11,7 +11,7 @@ serveru. Datové briefy v produkci jsou ze seedu `5e7a9b3` (master rev 16, app r
   `actijobs-business`, `actijobs-public` s vlastními týmy, pauznutými loopy, app-scoped briefy,
   plánovými vlnami a mockupy; všech 5 ActiJobs projektů je `paused`, 0 tasků.
 - **Funkční pavouk**: 2,640 uzlů v masteru (299 page/screen, 1,345 action, 205 rule, 257 state,
-  58 integration, 32 platform projects, 384 API actions), 766 hran (84 cross-app); React Flow +
+  58 integration, 32 platform projects, 384 API actions), 777 hran (84 cross-app, všech 615 unikátních page linků); React Flow +
   dagre drill-down po vrstvách portfolio → app → book → page → akce/pravidla/stavy, vyhledávání,
   filtry, incoming/outgoing cross-app externí uzly v rozsahu vlastní aplikace; všechny
   interaktivní potomky v rámci stránky mají unikátní viditelné názvy (0 duplicit).

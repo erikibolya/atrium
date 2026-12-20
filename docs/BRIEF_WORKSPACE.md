@@ -230,7 +230,7 @@ The v2 slice turns the workspace into a source-driven functional map + mockup pi
     with loops paused and zero tasks.
 - **ActiJobs structure**: master project `ActiJobs` (`actijobs`) holds architecture/cross-app
   brief (2,640 nodes: 299 screens/pages, 1,345 actions, 205 rules, 257 states, 58 integration
-  nodes, 32 platform projects, 384 API actions; 766 edges, 84 cross-app edges including 26 curated
+  nodes, 32 platform projects, 384 API actions; 777 edges (all 615 unique BookStack page-to-page links), 84 cross-app edges including 26 curated
   integration-flow nodes, 46 entities (40 core + 6 lookup stubs), 70 relations, 17 plan tasks); independent subprojects
   `actijobs-admin` (1,008 nodes / 114 screens, 7 app tasks), `actijobs-business` (1,179 / 128,
   6 tasks), `actijobs-public` (469 / 52, 6 tasks)

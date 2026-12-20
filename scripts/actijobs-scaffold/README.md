@@ -37,7 +37,7 @@ ATRIUM_PASSWORD_FILE=... node scripts/actijobs-scaffold/seed.mjs   # delegates t
 What seeding creates:
 
 - `ActiJobs` (`actijobs`) — master brief "architektura a integrace" with the complete 2,640-node
-  functional map (299 screens, 766 edges, 84 cross-app links, 46-entity ER model = 40 core + 6 lookup stubs, 70 relations, 17-task plan).
+  functional map (299 screens, 777 edges incl. all 615 unique page links, 84 cross-app links, 46-entity ER model = 40 core + 6 lookup stubs, 70 relations, 17-task plan).
 - `ActiJobs Admin` / `actijobs-admin` — 114 screens, 1,008 nodes; own default team, paused loop.
 - `ActiJobs Business` / `actijobs-business` — 128 screens, 1,179 nodes; own default team, paused loop.
 - `ActiJobs Public` / `actijobs-public` — 52 screens, 469 nodes; own default team, paused loop.
