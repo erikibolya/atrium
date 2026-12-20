@@ -2468,4 +2468,47 @@ mod tests {
         assert!(paths.contains(&"/workspace/spec_nodes/2/id"), "{paths:?}");
         assert!(paths.contains(&"/workspace/spec_edges/0/to"), "{paths:?}");
     }
+
+    #[test]
+    fn workspace_cap_boundary_accepts_exact_7_mib_and_rejects_one_byte_over() {
+        let cap = MAX_WORKSPACE_BYTES;
+        assert!(cap <= 7 * 1024 * 1024);
+        assert!(cap < 8 * 1024 * 1024);
+        let skeleton = serde_json::json!({ "schema_version": 2, "padding": "" });
+        let overhead = serde_json::to_vec(&skeleton)
+            .expect("serialize skeleton")
+            .len();
+        let pad = MAX_WORKSPACE_BYTES - overhead;
+        let exact = BriefContent {
+            title: "Boundary".to_owned(),
+            workspace: serde_json::json!({ "schema_version": 2, "padding": "x".repeat(pad) }),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_vec(&exact.workspace)
+                .expect("serialize exact workspace")
+                .len(),
+            MAX_WORKSPACE_BYTES
+        );
+        assert!(validate_content(&exact).is_empty());
+
+        let over = BriefContent {
+            title: "Boundary".to_owned(),
+            workspace: serde_json::json!({ "schema_version": 2, "padding": "x".repeat(pad + 1) }),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_vec(&over.workspace)
+                .expect("serialize oversized workspace")
+                .len(),
+            MAX_WORKSPACE_BYTES + 1
+        );
+        let errors = validate_content(&over);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.path == "/workspace" && error.code == "too_long"),
+            "{errors:?}"
+        );
+    }
 }

@@ -157,3 +157,28 @@ fn conversion_and_review_dtos_validate_and_events_are_open_strings() {
         assert!(atrium_contracts::events::EventType::parse(name).is_ok());
     }
 }
+
+#[test]
+fn mcp_brief_update_draft_input_validates_workspace_object_and_cap() {
+    let parse = |workspace: serde_json::Value| {
+        serde_json::from_value::<atrium_contracts::mcp::BriefUpdateDraftInput>(json!({
+            "project_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+            "brief_id": "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10",
+            "expected_revision": 1,
+            "workspace": workspace
+        }))
+        .expect("valid input envelope")
+    };
+    let valid = parse(json!({ "schema_version": 2, "spec_nodes": [] }));
+    assert!(valid.validate().is_ok());
+    let non_object = parse(json!("not-an-object"));
+    assert!(non_object.validate().is_err());
+    let oversized = parse(json!({
+        "padding": "x".repeat(atrium_contracts::brief::MAX_BRIEF_WORKSPACE_BYTES)
+    }));
+    assert!(oversized.validate().is_err());
+    let bad_id = parse(json!({}));
+    let mut bad_id = bad_id;
+    bad_id.brief_id = "not-a-uuid".to_owned();
+    assert!(bad_id.validate().is_err());
+}
