@@ -531,6 +531,10 @@ const en = {
 
   "brief.env.agents.title": "Agents & sources",
   "brief.env.agents.sources": "Sources",
+  "brief.env.agents.sourceFilter": "Filter sources…",
+  "brief.env.agents.sourceUsage": "{nodes} nodes · {screens} screens",
+  "brief.env.agents.sourceNoMatch": "No sources match the filter.",
+  "brief.env.agents.sourceCount": "{shown} of {total} sources",
   "brief.env.agents.activity": "Activity log",
   "brief.env.agents.activityEmpty": "No activity yet.",
   "brief.env.agents.api": "Agent API / MCP",
@@ -1071,6 +1075,10 @@ const cs: Record<BriefMessageKey, string> = {
 
   "brief.env.agents.title": "Agenti a zdroje",
   "brief.env.agents.sources": "Zdroje",
+  "brief.env.agents.sourceFilter": "Filtrovat zdroje…",
+  "brief.env.agents.sourceUsage": "{nodes} uzlů · {screens} obrazovek",
+  "brief.env.agents.sourceNoMatch": "Žádný zdroj neodpovídá filtru.",
+  "brief.env.agents.sourceCount": "{shown} z {total} zdrojů",
   "brief.env.agents.activity": "Protokol aktivity",
   "brief.env.agents.activityEmpty": "Zatím žádná aktivita.",
   "brief.env.agents.api": "Agentní API / MCP",

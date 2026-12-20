@@ -21,6 +21,9 @@ export interface WorkspaceSectionProps {
   t: WorkspaceTranslate;
   disabled?: boolean;
   onChange: (next: BriefWorkspaceView) => void;
+  /** Shared node selection across the Functional map and Catalog tabs (optional for legacy). */
+  selectedNodeId?: string | null;
+  onSelectNode?: (nodeId: string | null) => void;
 }
 
 export function cloneWorkspace(workspace?: BriefWorkspaceView | null): BriefWorkspaceView {

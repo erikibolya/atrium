@@ -132,6 +132,7 @@ export function BriefEnvironment({
   const isV2 = (workspace.spec_nodes?.length ?? 0) > 0 || (workspace.screens?.length ?? 0) > 0;
   const tabs = isV2 ? V2_TABS : LEGACY_TABS;
   const [activeTab, setActiveTab] = React.useState<WorkspaceTab>("overview");
+  const [sharedNodeId, setSharedNodeId] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (!tabs.some((tab) => tab.id === activeTab)) setActiveTab("overview");
@@ -147,10 +148,17 @@ export function BriefEnvironment({
       t,
       disabled: locked,
       onChange: onWorkspaceChange,
+      selectedNodeId: sharedNodeId,
+      onSelectNode: setSharedNodeId,
     };
     switch (activeTab) {
       case "overview":
-        return <BriefEnvironmentOverview {...sectionProps} />;
+        return (
+          <BriefEnvironmentOverview
+            {...sectionProps}
+            onNavigateTab={(tab) => setActiveTab(tab as WorkspaceTab)}
+          />
+        );
       case "map":
         return <BriefEnvironmentFlowMap {...sectionProps} />;
       case "catalog":

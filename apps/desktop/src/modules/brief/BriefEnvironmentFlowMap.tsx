@@ -63,9 +63,23 @@ const FLOWMAP_LEGEND_KINDS = [
   "external",
 ] as const;
 
-export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps) {
+export function BriefEnvironmentFlowMap({
+  workspace,
+  t,
+  selectedNodeId: sharedSelectedNodeId,
+  onSelectNode,
+}: WorkspaceSectionProps) {
   const [focusId, setFocusId] = React.useState<string | null>(null);
-  const [selectedNodeId, setSelectedNodeId] = React.useState<string | null>(null);
+  const [internalSelectedNodeId, setInternalSelectedNodeId] = React.useState<string | null>(null);
+  const selectedNodeId =
+    sharedSelectedNodeId !== undefined ? sharedSelectedNodeId : internalSelectedNodeId;
+  const setSelectedNodeId = React.useCallback(
+    (nextId: string | null) => {
+      if (sharedSelectedNodeId === undefined) setInternalSelectedNodeId(nextId);
+      onSelectNode?.(nextId);
+    },
+    [onSelectNode, sharedSelectedNodeId],
+  );
   const [query, setQuery] = React.useState("");
   const [resultsHidden, setResultsHidden] = React.useState(false);
   const [appFilter, setAppFilter] = React.useState("");
@@ -83,12 +97,13 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
   React.useEffect(() => {
     if (selectedNodeId && !index.byId.has(selectedNodeId)) setSelectedNodeId(null);
     if (focusId && !index.byId.has(focusId)) setFocusId(null);
-  }, [index, selectedNodeId, focusId]);
+  }, [index, selectedNodeId, focusId, setSelectedNodeId]);
 
   const appNames = React.useMemo(() => {
     const map = new Map<string, string>();
-    for (const app of workspace.overview?.apps ?? []) {
-      if (app.key) map.set(app.key, app.name || app.key);
+    const apps = Array.isArray(workspace.overview?.apps) ? workspace.overview.apps : [];
+    for (const app of apps) {
+      if (app && app.key) map.set(app.key, app.name || app.key);
     }
     return map;
   }, [workspace]);
@@ -134,7 +149,7 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
       }
       setSelectedNodeId(node.id);
     },
-    [index],
+    [index, setSelectedNodeId],
   );
 
   const handleOpenNode = React.useCallback(
@@ -155,7 +170,7 @@ export function BriefEnvironmentFlowMap({ workspace, t }: WorkspaceSectionProps)
       setFocusId(nextFocusId);
       setSelectedNodeId(node.id);
     },
-    [index],
+    [index, setSelectedNodeId],
   );
 
   const handleCanvasKeyDown = React.useCallback(

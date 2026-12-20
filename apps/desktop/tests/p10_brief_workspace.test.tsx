@@ -1024,6 +1024,18 @@ describe("P10 Atrium Brief workspace environment", () => {
         summary: "ActiJobs v2 integration brief",
         apps: [{ key: "business", name: "ActiJobs Business" }],
         open_questions: ["Who owns the approval flow?"],
+        sources: [
+          {
+            kind: "bookstack",
+            label: "BookStack kniha: Homepage",
+            url: "https://bookstack.vpn.actijobs.com/books/homepage",
+          },
+          {
+            kind: "repository",
+            label: "Repo ActiJobs (read-only scaffold)",
+            path: "D:\\dev\\ActiJobs",
+          },
+        ],
       },
       spec_nodes: [
         { id: "portfolio-root", kind: "portfolio", title: "ActiJobs portfolio", order: 0 },
@@ -1045,7 +1057,7 @@ describe("P10 Atrium Brief workspace environment", () => {
           status: "documented",
           screen_id: "screen-home",
           source_refs: [
-            { kind: "bookstack", label: "BookStack: Homepage", url: "https://bookstack.example/home" },
+            { kind: "bookstack", label: "BookStack: Homepage", url: "https://bookstack.vpn.actijobs.com/books/homepage/page/home" },
             { kind: "repository", label: "Razor: Business/Pages/Home.razor", path: "Business/Pages/Home.razor" },
           ],
           order: 2,
@@ -1061,7 +1073,7 @@ describe("P10 Atrium Brief workspace environment", () => {
           layout: "dashboard",
           sections: [{ id: "sec-1", kind: "header", title: "Dashboard", text: "Overview" }],
           source_refs: [
-            { kind: "bookstack", label: "BookStack: Homepage", url: "https://bookstack.example/home" },
+            { kind: "bookstack", label: "BookStack: Homepage", url: "https://bookstack.vpn.actijobs.com/books/homepage/page/home" },
             { kind: "repository", label: "Razor: Business/Pages/Home.razor", path: "Business/Pages/Home.razor" },
           ],
           states: ["active"],
@@ -1084,13 +1096,20 @@ describe("P10 Atrium Brief workspace environment", () => {
       "Agents & sources",
     ]);
 
-    await user.click(screen.getByRole("tab", { name: "Functional map" }));
+    // Overview counters navigate to the related workspace section.
+    fireEvent.click(
+      document.querySelector('[data-brief-count-nav="functions"]') as HTMLElement,
+    );
     await waitFor(() =>
       expect(document.querySelector('[data-brief-map="true"]')).not.toBeNull(),
     );
     expect(document.querySelector('[data-brief-map="true"]')).toHaveAttribute(
       "data-map-focus",
       "portfolio-root",
+    );
+    expect(screen.getByRole("tab", { name: "Functional map" })).toHaveAttribute(
+      "aria-selected",
+      "true",
     );
 
     await user.click(screen.getByRole("tab", { name: "Catalog" }));
@@ -1116,10 +1135,37 @@ describe("P10 Atrium Brief workspace environment", () => {
     expect(saved.workspace?.screens?.[0]?.id).toBe("screen-home");
     expect(api.state.updateInputs[0]?.workspace?.screens?.[0]?.sections?.[0]?.id).toBe("sec-1");
 
+    // Shared selection: the node chosen in Catalog opens in the Functional map inspector.
+    await user.click(screen.getByRole("tab", { name: "Functional map" }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-map-inspector="true"]')).toHaveAttribute(
+        "data-map-inspector-node",
+        "page-home",
+      ),
+    );
+
     await user.click(screen.getByRole("tab", { name: "Prototype" }));
     await waitFor(() =>
       expect(document.querySelector('[data-brief-gallery="true"]')).not.toBeNull(),
     );
     expect(document.querySelector('[data-brief-gallery-screen="screen-home"]')).not.toBeNull();
+
+    await user.click(screen.getByRole("tab", { name: "Agents & sources" }));
+    const sourceSearch = await screen.findByLabelText("Filter sources…");
+    expect(document.querySelector('[data-brief-agent-source-count="true"]')).toHaveTextContent(
+      "2 of 2 sources",
+    );
+    fireEvent.change(sourceSearch, { target: { value: "Homepage" } });
+    expect(document.querySelector('[data-brief-agent-source-count="true"]')).toHaveTextContent(
+      "1 of 2 sources",
+    );
+    expect(document.querySelectorAll("[data-brief-agent-source]")).toHaveLength(1);
+    expect(
+      document.querySelector('[data-brief-agent-source-usage="true"]'),
+    ).toHaveTextContent("1 nodes · 1 screens");
+    fireEvent.change(sourceSearch, { target: { value: "neexistujici-zdroj" } });
+    expect(document.querySelector('[data-brief-agent-source-empty="true"]')).toHaveTextContent(
+      "No sources match the filter.",
+    );
   });
 });

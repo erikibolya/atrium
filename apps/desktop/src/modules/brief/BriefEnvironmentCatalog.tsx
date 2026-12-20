@@ -112,6 +112,8 @@ export function BriefEnvironmentCatalog({
   t,
   disabled,
   onChange,
+  selectedNodeId: sharedSelectedNodeId,
+  onSelectNode,
 }: WorkspaceSectionProps) {
   const index = React.useMemo(
     () => buildSpecIndex(workspace),
@@ -122,9 +124,19 @@ export function BriefEnvironmentCatalog({
   const [expanded, setExpanded] = React.useState<Set<string>>(() =>
     defaultExpandedIds(index),
   );
-  const [selectedId, setSelectedId] = React.useState<string | null>(
-    () => index.rootIds[0] ?? index.nodes[0]?.id ?? null,
+  const [selectedId, setSelectedIdState] = React.useState<string | null>(() =>
+    sharedSelectedNodeId && index.byId.has(sharedSelectedNodeId)
+      ? sharedSelectedNodeId
+      : index.rootIds[0] ?? index.nodes[0]?.id ?? null,
   );
+  const setSelectedId = React.useCallback(
+    (nextId: string | null, notify = true) => {
+      setSelectedIdState(nextId);
+      if (notify) onSelectNode?.(nextId);
+    },
+    [onSelectNode],
+  );
+  const lastSharedSelectionRef = React.useRef<string | null>(null);
   const [query, setQuery] = React.useState("");
   const [appFilter, setAppFilter] = React.useState("");
   const [kindFilter, setKindFilter] = React.useState("");
@@ -236,7 +248,7 @@ export function BriefEnvironmentCatalog({
     if (index.nodes.length === 0) return;
     initializedRef.current = true;
     setExpanded(defaultExpandedIds(index));
-    setSelectedId(index.rootIds[0] ?? index.nodes[0]?.id ?? null);
+    setSelectedIdState(index.rootIds[0] ?? index.nodes[0]?.id ?? null);
   }, [index]);
 
   React.useEffect(() => {
@@ -247,14 +259,36 @@ export function BriefEnvironmentCatalog({
     setRevealRequest(null);
   }, [revealRequest, rows, virtualizer]);
 
+  // Reflect a node selected in the Functional map (shared selection) once.
+  React.useEffect(() => {
+    if (sharedSelectedNodeId === lastSharedSelectionRef.current) return;
+    lastSharedSelectionRef.current = sharedSelectedNodeId ?? null;
+    if (!sharedSelectedNodeId || !index.byId.has(sharedSelectedNodeId)) return;
+    setSelectedIdState(sharedSelectedNodeId);
+    const ancestors = expandedAncestorsFor(index, sharedSelectedNodeId);
+    if (ancestors.length > 0) {
+      setExpanded((previous) => {
+        let next: Set<string> | null = null;
+        for (const ancestorId of ancestors) {
+          if (previous.has(ancestorId)) continue;
+          if (!next) next = new Set(previous);
+          next.add(ancestorId);
+        }
+        return next ?? previous;
+      });
+    }
+    setPendingFocusId(sharedSelectedNodeId);
+  }, [sharedSelectedNodeId, index]);
+
   // Reconcile local selection/focus when a reload/restore removes nodes.
   React.useEffect(() => {
     if (index.nodes.length === 0) return;
     if (!selectedId || !index.byId.has(selectedId)) {
-      setSelectedId(index.rootIds[0] ?? index.nodes[0]?.id ?? null);
+      // Never bounce an externally removed selection back into the parent.
+      setSelectedId(index.rootIds[0] ?? index.nodes[0]?.id ?? null, false);
       setPendingFocusId(null);
     }
-  }, [index, selectedId]);
+  }, [index, selectedId, setSelectedId]);
 
   const virtualRangeKey = virtualizer
     .getVirtualItems()

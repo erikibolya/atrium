@@ -30,7 +30,8 @@ export function BriefEnvironmentOverview({
   t,
   disabled,
   onChange,
-}: WorkspaceSectionProps) {
+  onNavigateTab,
+}: WorkspaceSectionProps & { onNavigateTab?: (tab: string) => void }) {
   const [wizard, setWizard] = React.useState<"new" | "adopt" | null>(null);
   const [prompt, setPrompt] = React.useState("");
   const [repoUrl, setRepoUrl] = React.useState("");
@@ -129,16 +130,62 @@ export function BriefEnvironmentOverview({
       </div>
 
       <div className="flex flex-wrap gap-1.5" data-brief-overview-counts="true">
-        {counts.map((count) => (
-          <Badge
-            key={count.key}
-            variant="outline"
-            data-brief-count={count.key}
-            data-count-value={count.value}
-          >
-            {count.label}
-          </Badge>
-        ))}
+        {counts.map((count) => {
+          const targetTab = isV2
+            ? ({
+                functions: "map",
+                screens: "prototype",
+                actions: "catalog",
+                rules: "catalog",
+                states: "catalog",
+                edges: "map",
+                cross_links: "map",
+                diagrams: "diagrams",
+                entities: "data_models",
+                tasks: "plan",
+                sources: "agents",
+              } as Record<string, string>)[count.key]
+            : ({
+                steps: "steps",
+                diagrams: "diagrams",
+                data_models: "data_models",
+                entities: "data_models",
+                tasks: "plan",
+                sources: "agents",
+              } as Record<string, string>)[count.key];
+          const badge = (
+            <Badge
+              key={count.key}
+              variant="outline"
+              data-brief-count={count.key}
+              data-count-value={count.value}
+            >
+              {count.label}
+            </Badge>
+          );
+          if (!onNavigateTab || !targetTab) return badge;
+          return (
+            <button
+              key={count.key}
+              type="button"
+              data-brief-count-nav={count.key}
+              data-brief-count-target={targetTab}
+              aria-label={`${count.label} — ${targetTab}`}
+              title={targetTab}
+              onClick={() => onNavigateTab(targetTab)}
+              className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+            >
+              <Badge
+                variant="outline"
+                data-brief-count={count.key}
+                data-count-value={count.value}
+                className="cursor-pointer hover:bg-hover"
+              >
+                {count.label}
+              </Badge>
+            </button>
+          );
+        })}
       </div>
 
       {isV2 ? (
