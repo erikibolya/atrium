@@ -3,7 +3,7 @@
 Větev: `feat/brief-workspace-v2` (lokálně, nepushed). Produkce: https://atrium.ibolya.cz.
 Server image `atrium-server:a12a541`, commit `a12a541` (backend validace/caps); poslední lokální
 commity (`bba8155`, `9aa80b0`, `cf23f56`) jsou desktop/data změny bez potřeby dalšího restartu
-serveru. Datové briefy v produkci jsou ze seedu `49ff328` (master rev 15, app rev 14, mock rev 14).
+serveru. Datové briefy v produkci jsou ze seedu `5e7a9b3` (master rev 16, app rev 15, mock rev 15).
 
 ## Hotovo
 
@@ -13,7 +13,8 @@ serveru. Datové briefy v produkci jsou ze seedu `49ff328` (master rev 15, app r
 - **Funkční pavouk**: 2,640 uzlů v masteru (299 page/screen, 1,345 action, 205 rule, 257 state,
   58 integration, 32 platform projects, 384 API actions), 766 hran (84 cross-app); React Flow +
   dagre drill-down po vrstvách portfolio → app → book → page → akce/pravidla/stavy, vyhledávání,
-  filtry, incoming/outgoing cross-app externí uzly v rozsahu vlastní aplikace.
+  filtry, incoming/outgoing cross-app externí uzly v rozsahu vlastní aplikace; všechny
+  interaktivní potomky v rámci stránky mají unikátní viditelné názvy (0 duplicit).
 - **Katalog**: virtualizovaný strom 469/1,008/1,179/2,640 uzlů (1,500-node syntetický test),
   klávesnice včetně Home/End focusu, editace detailu, sdílený výběr s mapou, mockup v panelu.
 - **ER model**: React Flow canvas, 46 entit (40 core + 6 lookup stubů), 611 core EF sloupců + 6 stub PK sloupců, všech 70 vazeb (0 dangling), PK/FK/unique/nullable
@@ -46,7 +47,7 @@ serveru. Datové briefy v produkci jsou ze seedu `49ff328` (master rev 15, app r
 - Rust: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` čisté;
   `cargo test -p atrium-core -p atrium-contracts` zelené; `p8_01_http` 4/4 (včetně malformed v2 422).
 - Generátor: `export-mockups.mjs` validation OK (reference, anchors, 45 KiB cap); master 3.73 MB.
-- Produkce: `/health/ready` ready; server image `atrium-server:a12a541`; DB briefy v2 rev 14/15,
+- Produkce: `/health/ready` ready; server image `atrium-server:a12a541`; DB briefy v2 rev 15/16,
   5× paused, 0 tasků; seed idempotentní; MCP `initialize` + 31 tools + `atrium_brief_get`
   (1,019,608 B odpověď, workspace 3.73 MB) s dočasným read-only PAT, token revokován.
 - Live desktop (instalovaný `C:\Users\eriki\AppData\Local\Atrium\atrium-desktop.exe`): Overview,
