@@ -30,7 +30,8 @@ serveru. Datové briefy v produkci jsou ze seedu `49ff328` (master rev 15, app r
   (virtualizace, preview, fullscreen, reload, HTML code/copy/download).
 - **BookStack + repo stopa**: 299 stránek / 29 knih / 4 police, 26 kurátorovaných cross-app toků,
   268/299 screens mapováno na 54 reálných Razor routes (`Razor:` ref na page/action nodech),
-  klikatelné source linky, 57 otevřených otázek v masteru, mock 13 knih / 15 zdrojů / 57 otázek.
+  klikatelné source linky, 57 otevřených otázek v masteru, mock 13 knih / 15 zdrojů / 57 otázek;
+  app karty v Overview mají deep-link do Catalogu předfiltrovaného na danou aplikaci.
 - **Backend ochrana**: core validace v2 tvaru (unique ids, parent/screen/edge refs, caps) → 422
   na REST/MCP; workspace cap 7 MiB (DB CHECK 8 MiB), MCP response cap 10 MiB; 45 KiB boundary test;
   desktops defensivní filtrace malformed workspace.

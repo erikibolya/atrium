@@ -114,6 +114,7 @@ export function BriefEnvironmentCatalog({
   onChange,
   selectedNodeId: sharedSelectedNodeId,
   onSelectNode,
+  appFilterRequest,
 }: WorkspaceSectionProps) {
   const index = React.useMemo(
     () => buildSpecIndex(workspace),
@@ -138,7 +139,7 @@ export function BriefEnvironmentCatalog({
   );
   const lastSharedSelectionRef = React.useRef<string | null>(null);
   const [query, setQuery] = React.useState("");
-  const [appFilter, setAppFilter] = React.useState("");
+  const [appFilter, setAppFilter] = React.useState(() => appFilterRequest?.appKey ?? "");
   const [kindFilter, setKindFilter] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState("");
   const [withMockup, setWithMockup] = React.useState(false);
@@ -258,6 +259,27 @@ export function BriefEnvironmentCatalog({
     virtualizer.scrollToIndex(targetIndex, { align: "center" });
     setRevealRequest(null);
   }, [revealRequest, rows, virtualizer]);
+
+  // Apply an app-card drill-down from Overview (pre-filter Catalog and select the app root).
+  React.useEffect(() => {
+    if (!appFilterRequest?.appKey) return;
+    setQuery("");
+    setKindFilter("");
+    setStatusFilter("");
+    setWithMockup(false);
+    setWithSources(false);
+    setAppFilter(appFilterRequest.appKey);
+    const appNode =
+      index.nodes.find(
+        (node) => node.kind === "app" && node.app_key === appFilterRequest.appKey,
+      ) ?? null;
+    if (appNode) {
+      setSelectedIdState(appNode.id);
+      setPendingFocusId(appNode.id);
+    }
+    // Only re-apply when a new drill-down request arrives.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [appFilterRequest]);
 
   // Reflect a node selected in the Functional map (shared selection) once.
   React.useEffect(() => {

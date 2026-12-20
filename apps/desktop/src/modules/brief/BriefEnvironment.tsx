@@ -133,10 +133,18 @@ export function BriefEnvironment({
   const tabs = isV2 ? V2_TABS : LEGACY_TABS;
   const [activeTab, setActiveTab] = React.useState<WorkspaceTab>("overview");
   const [sharedNodeId, setSharedNodeId] = React.useState<string | null>(null);
+  const [appFilterRequest, setAppFilterRequest] = React.useState<{
+    appKey: string;
+    nonce: number;
+  } | null>(null);
 
   React.useEffect(() => {
     if (!tabs.some((tab) => tab.id === activeTab)) setActiveTab("overview");
   }, [tabs, activeTab]);
+
+  React.useEffect(() => {
+    if (activeTab !== "catalog") setAppFilterRequest(null);
+  }, [activeTab]);
 
   const mode = workspace.mode;
   const modeLabel = mode ? t(MODE_LABEL_KEYS[mode] ?? "brief.env.mode.unknown") : t("brief.env.mode.unknown");
@@ -150,6 +158,7 @@ export function BriefEnvironment({
       onChange: onWorkspaceChange,
       selectedNodeId: sharedNodeId,
       onSelectNode: setSharedNodeId,
+      appFilterRequest,
     };
     switch (activeTab) {
       case "overview":
@@ -157,6 +166,14 @@ export function BriefEnvironment({
           <BriefEnvironmentOverview
             {...sectionProps}
             onNavigateTab={(tab) => setActiveTab(tab as WorkspaceTab)}
+            onOpenApp={(appKey) => {
+              if (!isV2) return;
+              setAppFilterRequest((previous) => ({
+                appKey,
+                nonce: (previous?.nonce ?? 0) + 1,
+              }));
+              setActiveTab("catalog");
+            }}
           />
         );
       case "map":

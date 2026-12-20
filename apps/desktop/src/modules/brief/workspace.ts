@@ -24,6 +24,8 @@ export interface WorkspaceSectionProps {
   /** Shared node selection across the Functional map and Catalog tabs (optional for legacy). */
   selectedNodeId?: string | null;
   onSelectNode?: (nodeId: string | null) => void;
+  /** Request from the Overview app cards to open Catalog pre-filtered to one application. */
+  appFilterRequest?: { appKey: string; nonce: number } | null;
 }
 
 export function cloneWorkspace(workspace?: BriefWorkspaceView | null): BriefWorkspaceView {

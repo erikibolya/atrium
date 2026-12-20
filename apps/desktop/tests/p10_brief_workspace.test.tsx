@@ -1096,6 +1096,25 @@ describe("P10 Atrium Brief workspace environment", () => {
       "Agents & sources",
     ]);
 
+    // App cards deep-link into Catalog pre-filtered to the selected application.
+    fireEvent.click(document.querySelector('[data-brief-app-open="business"]') as HTMLElement);
+    await waitFor(() =>
+      expect(document.querySelector('[data-brief-catalog-tree="true"]')).not.toBeNull(),
+    );
+    expect(screen.getByRole("tab", { name: "Catalog" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      document.querySelector<HTMLSelectElement>('[data-brief-catalog-filter="app"]')?.value,
+    ).toBe("business");
+    expect(document.querySelector('[data-brief-catalog-row="page-home"]')).not.toBeNull();
+    expect(document.querySelector('[data-brief-catalog-row="app-business"]')).toHaveAttribute(
+      "data-selected",
+      "true",
+    );
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+
     // Overview counters navigate to the related workspace section.
     fireEvent.click(
       document.querySelector('[data-brief-count-nav="functions"]') as HTMLElement,

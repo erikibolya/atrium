@@ -31,7 +31,11 @@ export function BriefEnvironmentOverview({
   disabled,
   onChange,
   onNavigateTab,
-}: WorkspaceSectionProps & { onNavigateTab?: (tab: string) => void }) {
+  onOpenApp,
+}: WorkspaceSectionProps & {
+  onNavigateTab?: (tab: string) => void;
+  onOpenApp?: (appKey: string) => void;
+}) {
   const [wizard, setWizard] = React.useState<"new" | "adopt" | null>(null);
   const [prompt, setPrompt] = React.useState("");
   const [repoUrl, setRepoUrl] = React.useState("");
@@ -471,6 +475,16 @@ export function BriefEnvironmentOverview({
                       <span className="text-muted">{t("brief.env.overview.appTeam")}: </span>
                       {app.team}
                     </p>
+                  ) : null}
+                  {onOpenApp && isV2 && app.key ? (
+                    <button
+                      type="button"
+                      data-brief-app-open={app.key}
+                      onClick={() => onOpenApp(app.key)}
+                      className="mt-1.5 inline-flex items-center gap-1 rounded-sm border border-subtle bg-panel px-1.5 py-0.5 text-[10px] font-medium text-link hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                    >
+                      {t("brief.env.overview.openCatalog")}
+                    </button>
                   ) : null}
                 </li>
               ))}
