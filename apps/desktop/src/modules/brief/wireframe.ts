@@ -162,7 +162,7 @@ function renderDataTable(
         .map((row, rowIndex) => {
           const elementId = `${sectionId}-row-${rowIndex}`;
           const lit = highlightElementId === elementId;
-          return `<tr data-atrium-el="${escapeHtml(elementId)}"${lit ? ' class="wireframe-highlight" data-atrium-highlight="true"' : ""}>${Array.from(
+          return `<tr data-filter-item="true" data-atrium-el="${escapeHtml(elementId)}"${lit ? ' class="wireframe-highlight" data-atrium-highlight="true"' : ""}>${Array.from(
             { length: columnCount },
             (_, index) => `<td>${escapeHtml(row[index] ?? "")}</td>`,
           ).join("")}</tr>`;
@@ -492,8 +492,16 @@ function renderBody(screen: WireframeScreenSpec, options: WireframeRenderOptions
   const bodySections = sections.map((section) => renderSection(section, options)).join("");
   const head = `<div class="w-page-head"><div><div class="w-bc">${escapeHtml(screen.route)}${screen.page_slug ? ` · <strong>${escapeHtml(screen.page_slug)}</strong>` : ""}</div><h1>${escapeHtml(clampText(screen.title, 140))}</h1>${screen.summary ? `<p>${escapeHtml(clampText(screen.summary, 320))}</p>` : ""}</div><div>${(screen.states ?? []).slice(0, 3).map((state, index) => `<span class="w-pill${index > 0 ? " warn" : ""}">${escapeHtml(clampText(state, 30))}</span>`).join(" ")}</div></div>${highlightNote}`;
   const actionBar = actionList.length ? renderActions(actionList, options.highlightElementId, options.highlightLabel) : "";
+  const hasFilterableRows = sections.some(
+    (section) =>
+      ["list", "table", "rows"].includes(section.kind || "") &&
+      ((section.items?.length ?? 0) > 0 || (section.table?.rows?.length ?? 0) > 0),
+  );
+  const filterInput = hasFilterableRows
+    ? `<input type="search" class="w-search" data-filter="true" placeholder="Filtrovat položky náčrtu…" aria-label="Filtrovat položky náčrtu">`
+    : "";
   const footer = `<div class="w-footer" style="border:0;padding:0;background:transparent;margin-top:12px">${screen.notes ? `<p class="w-muted" style="margin:0 0 6px">${escapeHtml(clampText(screen.notes, 400))}</p>` : ""}</div>`;
-  const content = `${head}${actionBar}${bodySections}${footer}`;
+  const content = `${head}${actionBar}${filterInput}${bodySections}${footer}`;
 
   if (screen.layout === "search_modal") {
     return `<div class="w-top"><div class="w-logo">Hledání</div><button type="button" class="w-burger" data-close="1" aria-label="Zavřít hledání">×</button></div><main class="w-content" style="max-width:1040px"><div class="w-section" style="padding:0 18px">${content}</div></main>`;

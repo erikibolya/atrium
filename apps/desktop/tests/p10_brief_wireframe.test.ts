@@ -157,6 +157,9 @@ describe("Brief v2 static wireframe generator", () => {
     const html = renderWireframeHtml(withTable);
     expect(html).toContain('data-brief-table="true"');
     expect(html).toContain("<table class=\"w-datatable\"");
+    expect(html).toContain('data-filter="true"');
+    expect(html).toContain("Filtrovat položky náčrtu…");
+    expect(html).toContain('<tr data-filter-item="true"');
     expect(html).toContain("<th>Stav</th>");
     expect(html).toContain("Akce &lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).not.toContain("<script>alert(1)</script>");
@@ -208,7 +211,7 @@ describe("Brief v2 static wireframe generator", () => {
       highlightElementId: "sec-rules-row-1",
     });
     expect(rowHtml).toContain('data-atrium-el="sec-rules-row-1"');
-    expect(rowHtml).toMatch(/<tr data-atrium-el="sec-rules-row-1" class="wireframe-highlight" data-atrium-highlight="true">/);
+    expect(rowHtml).toMatch(/<tr data-filter-item="true" data-atrium-el="sec-rules-row-1" class="wireframe-highlight" data-atrium-highlight="true">/);
     expect(rowHtml.match(/data-atrium-highlight="true"/g) ?? []).toHaveLength(1);
     expect(rowHtml).toContain("<td>Blokovaná</td>");
 
