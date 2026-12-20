@@ -86,6 +86,26 @@ describe("ActiJobs Brief v2 source-driven scaffold", () => {
     );
     expect(adminDashboard?.layout).toBe("dashboard");
     expect(adminDashboard?.actions).toEqual(["Přehled", "Nastavení"]);
+    // Every screen resolves to a concrete layout; no generic/public_shell fallbacks remain.
+    expect(
+      (master.screens ?? []).filter((screen) =>
+        ["public_shell", "generic"].includes(screen.layout),
+      ),
+    ).toEqual([]);
+    expect(
+      master.screens?.find((screen) => screen.id === "screen-muj-ucet-oX5-zmena-emailu")
+        ?.layout,
+    ).toBe("form");
+    expect(
+      master.screens?.find((screen) => screen.id === "screen-napoveda-a-faq-faq")?.layout,
+    ).toBe("help");
+    expect(
+      master.screens?.find((screen) => screen.id === "screen-inzerenti-vap-inzerenti-smazani-inzerenti")
+        ?.layout,
+    ).toBe("list");
+    expect(
+      master.screens?.find((screen) => screen.id === "screen-cenik-info-a-napoveda")?.layout,
+    ).toBe("modal");
     const interactiveNodes = (master.spec_nodes ?? []).filter((node) =>
       ["action", "rule", "state"].includes(node.kind),
     );

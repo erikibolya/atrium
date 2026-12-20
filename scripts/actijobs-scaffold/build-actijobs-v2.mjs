@@ -304,9 +304,12 @@ function inferLayout(page, bookSlug, app) {
     if (book === "home") return "public_home";
     if (book === "hledani") return "search_modal";
     if (book.startsWith("registrace-a-prihlaseni") || title.includes("přihlášení") || title.includes("registrace")) return "auth";
+    if (book === "napoveda-a-faq") return "help";
     if (/modální|modalni|okno|dialog|nahlásit|nahlasit|sdílení|sdileni|telefonní|telefonni|potvrzení|potvrzeni/.test(title) && !/výpis|vypis/.test(title)) return "modal";
-    if (/přidání agenta|pridani agenta|úprava agenta|uprava agenta|nastavení agenta|nastaveni agenta|kontaktní údaje|kontaktni udaje|úprava kontaktních|uprava kontaktnich|přihlášení a registrace|změna hesla|zmena hesla|změna e-mailu|zmena e-mailu|zrušení účtu|zruseni uctu/.test(title)) return "form";
-    if (/rozcestník účtu|rozcestnik uctu|nastavení účtu|nastaveni uctu|správa zasílaných|sprava zasilanych|správa zařízení|sprava zarizeni|profil uchazeče|profil uchazece|nastavení agenta|nastaveni agenta/.test(title)) return /nastavení agenta|nastaveni agenta/.test(title) ? "form" : "settings";
+    if (/přidání agenta|pridani agenta|úprava agenta|uprava agenta|nastavení agenta|nastaveni agenta|kontaktní údaje|kontaktni udaje|úprava kontaktních|uprava kontaktnich|přihlášení a registrace|změna hesla|zmena hesla|změna e-mailu|zmena e-mailu|změna emailu|zmena emailu|zrušení účtu|zruseni uctu/.test(title)) return "form";
+    if (/rozcestník|rozcestnik|nastavení účtu|nastaveni uctu|správa zasílaných|sprava zasilanych|správa zařízení|sprava zarizeni|profil uchazeče|profil uchazece|nastavení agenta|nastaveni agenta/.test(title)) return /nastavení agenta|nastaveni agenta/.test(title) ? "form" : "settings";
+    if (/^stavy\b|stavy -|stavy výpisu|stavy vypisu/.test(title)) return "list";
+    if (/výběr z actiagenta|vyber z actiagenta/.test(title)) return "detail";
     if (/výpis|vypis|historie|zprávy|zpravy|seznam|poslední|posledni|zobrazené|zobrazene|odpovědi|odpovedi|agenti|actiagenti|uložené|ulozene/.test(title) && !/detail|nastavení|nastaveni|rozes|rozcestník|rozcestnik/.test(title)) return "list";
     if (/detail|odpověď|odpoved|nápověda|napoveda/.test(title) || book === "odpoved") return "detail";
     return "public_shell";
@@ -316,6 +319,9 @@ function inferLayout(page, bookSlug, app) {
     if (/pro firmy/.test(title)) return "public_home";
     if (/ceník|cenik|porovnání|porovnani/.test(title)) return "pricing";
     if (/udalosti|událost/.test(title)) return /výpis|vypis/.test(title) ? "list" : "detail";
+    if (book === "cenik" && /info a nápověda|info a napoveda/.test(title)) return "modal";
+    if (/stavy summary|summary listu/.test(title)) return "list";
+    if (book === "podklady" && /odpovědi|odpovedi|výpis|vypis/.test(title)) return "list";
     if (/přidat profil|pridat profil|úprava fakturačních|uprava fakturacnich|název profilu|nazev profilu|logo|firma – změna|firma – zmena|další údaje|dalsi udaje|úprava údajů|uprava udaju/.test(title)) return "form";
     if (/nákup služeb|nakup sluzeb|souhrn|rekapitulace|objednávka|objednavka|offline převod|offline prevod|nabídka na míru|nabidka na miru|průvodce|pruvodce|inzerce|zvýhodnění|zvysovani|zvýhodněni|proces nákupu|proces nakupu/.test(title) && !/stránky|stranky|stavy|podmíněný|podmineny/.test(title)) return "wizard";
     if (/rozcestník|rozcestnik|nastavení účtu|nastaveni uctu/.test(title)) return "settings";
@@ -331,6 +337,8 @@ function inferLayout(page, bookSlug, app) {
     return /formulář|formular|editor|základní|popis/.test(text.slice(0, 500)) ? "form" : "generic";
   }
   // admin
+  if (book === "inzerenti-vap" && /smazaní|smazani/.test(title)) return "list";
+  if (book === "sluzby" && /nastavení inzerce|nastaveni inzerce/.test(text)) return "settings";
   if (/homepage/.test(title)) return "dashboard";
   if (/rozcestník|rozcestnik|přehled nastavení|navigace/.test(title)) return "settings";
   if (/nová zpráva|nova zprava|editor zpráv|editor zprav/.test(title)) return "form";
