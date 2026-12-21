@@ -45,10 +45,15 @@ aplikacemi a datový model.
 
 ## Otevření prototypu
 
-- přímo soubor: `prototype/index.html` (assety jsou v `prototype/assets/` jako WebP,
-  funguje i přes `file://`),
-- nebo lokální server: `python -m http.server 8895` v této složce a
-  `http://127.0.0.1:8895/prototype/index.html`.
+- **`prototype/index.html` je plně samostatný soubor** (CSS, JS, data i screenshoty jsou
+  vložené přímo v něm) – stačí ho otevřít dvojklikem v prohlížeči, funguje i přes `file://`
+  bez lokálního serveru a bez složky `assets/`.
+- `prototype/index.modular.html` je původní modulární verze (načítá `style.css`, `app.js`,
+  `data.js`, `contradictions.js`, `tooling.js` a `assets/*.webp`) – ta potřebuje lokální
+  server: `python -m http.server 8895` v této složce a
+  `http://127.0.0.1:8895/prototype/index.modular.html`.
+- Při úpravě modulárních souborů lze samostatný `index.html` přegenerovat vložením CSS/JS
+  a převodem odkazů `assets/...` na data URI.
 
 Ovládání: nahoře přepínač aplikací Public / Business / Admin, vlevo průběhy uživatele;
 klik na krok otevře skutečný screenshot a detail (co uživatel vidí / co může udělat /
