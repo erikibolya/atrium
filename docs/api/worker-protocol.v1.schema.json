@@ -3054,9 +3054,23 @@
           "$ref": "#/$defs/RunTaskLimits",
           "description": "Caps and wall timeouts for agent/verify/reviewer phases."
         },
+        "model": {
+          "description": "Assigned agent override or builder role model (`provider/model#variant`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "project": {
           "$ref": "#/$defs/RunTaskProject",
           "description": "Project settings/default branch/verify/review policy."
+        },
+        "reviewer_model": {
+          "description": "Independent reviewer role model. Absent means the worker default.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "reviewer_template": {
           "$ref": "#/$defs/ReviewerTemplate",

@@ -7,7 +7,8 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
 
 - [x] [Headless access](HEADLESS.cs.md): CLI HTTPS, MCP project check, loop control
   and daily token limits tested locally.
-- [ ] Confirm live OpenCode connection with a project PAT before pilot dispatch.
+- [x] Confirm live OpenCode MCP and REST project reads with a project PAT.
+- [ ] Before pilot dispatch verify worker versions, model availability and review policy.
 
 - One repo, Rust workspace + Tauri desktop + TS extension. ADRs in `docs/ADR.md` are binding
   until revised; record deviations there.

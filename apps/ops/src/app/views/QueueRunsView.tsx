@@ -71,16 +71,17 @@ interface RunsState {
 }
 
 export function QueueRunsView({
+  initialProjectId = "",
   api,
   permissions,
   refreshKey,
   onAuthError,
   renderAction,
-}: OpsViewProps) {
+}: OpsViewProps & { initialProjectId?: string }) {
   const i18n = useOpsI18n();
   const { t, formatNumber, formatDuration, formatDateTime } = i18n;
   const [category, setCategory] = React.useState<OpsRunCategory | "all">("all");
-  const [projectId, setProjectId] = React.useState<string>("");
+  const [projectId, setProjectId] = React.useState(initialProjectId);
   const [selectedRunId, setSelectedRunId] = React.useState<string | undefined>(undefined);
   const queueQuery = useOpsQuery((signal) => api.getQueue(signal), [api, refreshKey], onAuthError);
 
@@ -151,7 +152,7 @@ export function QueueRunsView({
   const loopRenderer = isBuiltInOpsActionRenderer(renderAction) ? renderAction : undefined;
 
   return (
-    <div data-testid="ops-queue-runs" className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2">
+    <div data-testid="ops-queue-runs" className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2 max-2xl:[&>[data-slot=panel]]:shrink-0">
       <h1 className="text-sm font-semibold text-primary">{t("queue.title")}</h1>
       <ErrorStateBoundary
         loading={queueQuery.loading}
@@ -328,6 +329,9 @@ export function QueueRunsView({
               onChange={(event) => setProjectId(event.target.value)}
             >
               <option value="">{t("runs.projectAll")}</option>
+              {projectId && !projects.some(project => project.project_id === projectId) && (
+                <option value={projectId}>{projectId}</option>
+              )}
               {projects.map((project) => (
                 <option key={project.project_id} value={project.project_id}>
                   {project.project_name}
@@ -488,7 +492,7 @@ export function QueueRunsView({
               aria-label={t("runs.detailTitle")}
               className="min-w-0 rounded-sm border border-subtle bg-panel p-2"
             >
-              <div className="mb-1 flex items-center justify-between gap-2">
+              <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-[11px] font-semibold uppercase tracking-wide text-secondary">
                   {t("runs.detailTitle")}
                 </h2>

@@ -102,7 +102,7 @@ async fn full_run_task_success_commits_verifies_reviews_and_cleans_worktree() {
         .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
     agent_script.model = Some("anthropic/claude-test".to_owned());
     agent_script.duration_ms = Some(450);
-    let reviewer_script = FakeScript::success(approve_json());
+    let reviewer_script = FakeScript::success(approve_json()).with_usage(30, 9, 750);
     let fake = Arc::new(FakeRuntime::with_scripts(vec![
         agent_script,
         reviewer_script,
@@ -125,7 +125,7 @@ async fn full_run_task_success_commits_verifies_reviews_and_cleans_worktree() {
         execution
             .usage
             .map(|u| (u.input_tokens, u.output_tokens, u.cost_micros)),
-        Some((120, 45, 12_500))
+        Some((150, 54, 13_250))
     );
     let result = expect_run_result(&execution);
     let task_branch = task_branch_name(TASK_ID).expect("task branch");
@@ -946,8 +946,9 @@ async fn reviewer_timeout_is_infrastructure_retryable_not_configuration_failure(
     let env = TestEnv::new("reviewer-timeout");
     let repo = env.init_repo(PROJECT_ID);
     let agent_script = FakeScript::success("Implemented the feature.")
+        .with_usage(10, 4, 500)
         .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
-    let mut reviewer_script = FakeScript::default();
+    let mut reviewer_script = FakeScript::default().with_usage(3, 1, 80);
     reviewer_script.stream_error = Some(OpenCodeError::timeout("wait", Duration::from_mins(15)));
     let fake = Arc::new(FakeRuntime::with_scripts(vec![
         agent_script,
@@ -970,6 +971,12 @@ async fn reviewer_timeout_is_infrastructure_retryable_not_configuration_failure(
     assert_eq!(execution.status, CommandResultStatus::Failed);
     let error = execution.error.as_ref().expect("error");
     assert_eq!(error.code, "reviewer_timeout");
+    // Stream errors abort before the session returns reviewer stats.
+    let usage = execution.usage.expect("builder usage");
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cost_micros),
+        (10, 4, 500)
+    );
     assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
     assert!(error.retryable);
     let result = expect_run_result(&execution);
@@ -1056,14 +1063,48 @@ async fn reviewer_mutation_is_rejected_without_approval_and_preserves_worktree()
 }
 
 #[tokio::test]
+async fn failed_reviewer_session_includes_reported_usage() {
+    let env = TestEnv::new("reviewer-failed-usage");
+    let _repo = env.init_repo(PROJECT_ID);
+    let runtime = Arc::new(FakeRuntime::with_scripts(vec![
+        FakeScript::success("Implemented the feature.")
+            .with_usage(10, 4, 500)
+            .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n"),
+        FakeScript::failed("ProviderError", "Review interrupted").with_usage(3, 1, 80),
+    ]));
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(run_task_payload(Some(&verify_ok_command()))),
+        Cancellation::new(),
+    );
+    let (execution, _) = run_context(
+        AtriumExecutor::with_runtime(runtime),
+        context,
+        &mut receiver,
+    )
+    .await;
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let result = expect_run_result(&execution);
+    let reviewer = result.reviewer.as_ref().expect("reviewer outcome");
+    assert!(reviewer.failure.is_some());
+    let usage = execution.usage.expect("combined usage");
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cost_micros),
+        (13, 5, 580)
+    );
+}
+
+#[tokio::test]
 async fn reviewer_reject_fails_run_with_task_attributable_review_rejected() {
     let env = TestEnv::new("reviewer-reject");
     let repo = env.init_repo(PROJECT_ID);
     let agent_script = FakeScript::success("Implemented the feature.")
+        .with_usage(10, 4, 500)
         .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
     let fake = Arc::new(FakeRuntime::with_scripts(vec![
         agent_script,
-        FakeScript::success(reject_json()),
+        FakeScript::success(reject_json()).with_usage(u64::MAX, u64::MAX, u64::MAX),
     ]));
     let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
     let services = env.services();
@@ -1082,6 +1123,11 @@ async fn reviewer_reject_fails_run_with_task_attributable_review_rejected() {
     assert_eq!(execution.status, CommandResultStatus::Failed);
     let error = execution.error.as_ref().expect("error");
     assert_eq!(error.code, "review_rejected");
+    let usage = execution.usage.expect("usage including rejected review");
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cost_micros),
+        (u64::MAX, u64::MAX, u64::MAX)
+    );
     assert_eq!(error.classification, ProtocolFailureClass::Task);
     let result = expect_run_result(&execution);
     let failure = result.failure.as_ref().expect("failure");

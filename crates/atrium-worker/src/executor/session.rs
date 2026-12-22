@@ -69,6 +69,8 @@ pub(super) struct SessionRequest {
     pub(super) run_root: PathBuf,
     pub(super) title: String,
     pub(super) prompt: String,
+    /// Phase-specific `provider/model#variant`; `None` keeps the runtime default.
+    pub(super) model: Option<String>,
     pub(super) timeout: Duration,
     pub(super) source: &'static str,
 }
@@ -183,7 +185,7 @@ async fn run_prompt_session_inner(
                 working_directory: request.working_directory.clone(),
                 title: request.title.clone(),
                 agent: None,
-                model: None,
+                model: request.model.clone(),
             },
             cancel.clone(),
         )

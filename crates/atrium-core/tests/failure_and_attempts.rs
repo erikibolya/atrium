@@ -195,6 +195,52 @@ fn verify_failed_with_lock_feedback_is_reclassified_as_infrastructure() {
 }
 
 #[test]
+fn missing_project_inputs_spend_the_verify_attempt_and_count_toward_the_gate() {
+    let claimed = AttemptBudget::new(1, 3).claim().expect("last attempt");
+    for output in [
+        "error: couldn't read `src/template.html`: No such file or directory (os error 2)",
+        "error: failed to read `crates/foo/Cargo.toml`\n\nCaused by:\n  No such file or directory (os error 2)",
+        "tests/publish.sh: fixture not found",
+        "assertion failed: exit code 1270",
+        r#"{"exit_code":1271}"#,
+    ] {
+        assert!(
+            !RunFailureClassifier::contains_missing_toolchain_marker(output),
+            "{output}"
+        );
+        let reason = FailureReason::VerifyFailed;
+        let result = claimed.apply_failure(reason, Some(output));
+        assert_eq!(result.failure_class, FailureClass::TaskAttributable);
+        assert_eq!(result.budget, claimed);
+        assert_eq!(result.block_reason, Some(BlockReason::MaxAttempts));
+        assert!(
+            RepeatedFailureGate::new(1)
+                .observe(reason, Some(output))
+                .is_tripped()
+        );
+    }
+}
+
+#[test]
+fn missing_executable_diagnostics_preserve_the_agent_attempt() {
+    for output in [
+        "error: could not execute process `rustc -vV` (never executed)\n\nCaused by:\n  No such file or directory (os error 2)",
+        "/bin/sh: cargo: not found",
+        r#"{"exit_code":  127,"stage":"verify"}"#,
+    ] {
+        assert!(
+            RunFailureClassifier::contains_missing_toolchain_marker(output),
+            "{output}"
+        );
+        let claimed = AttemptBudget::new(1, 3).claim().expect("last attempt");
+        let result = claimed.apply_failure(FailureReason::VerifyFailed, Some(output));
+        assert_eq!(result.next_status, TaskStatus::Ready);
+        assert_eq!(result.budget.agent_attempts, 0);
+        assert_eq!(result.budget.infrastructure_attempts, 1);
+    }
+}
+
+#[test]
 fn verify_failed_with_missing_toolchain_marker_is_reclassified_as_infrastructure() {
     for feedback in [
         "Verify command failed with exit code Some(127).",

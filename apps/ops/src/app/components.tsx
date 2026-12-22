@@ -252,7 +252,7 @@ export function KeyValue({
   mono?: boolean;
 }) {
   return (
-    <div className="grid grid-cols-[minmax(7.5rem,auto)_minmax(0,1fr)] gap-x-2 gap-y-0.5 py-0.5 text-xs">
+    <div className="grid grid-cols-1 sm:grid-cols-[minmax(7.5rem,auto)_minmax(0,1fr)] gap-x-2 gap-y-0.5 py-0.5 text-xs wrap-anywhere">
       <dt className="text-muted">{label}</dt>
       <dd className={cn("min-w-0 break-words text-primary", mono && "font-mono text-[11px]")}>
         {children}

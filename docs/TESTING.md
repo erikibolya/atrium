@@ -10,6 +10,10 @@ MCP negotiation, scoped loop reads, pause/resume, daily budget changes and stale
 `p3_07_http.rs` covers OpenCode metadata and protocol negotiation. `cli_transport.rs`
 checks HTTPS, redirects, HTTP loopback and response limits.
 
+Pilot runtime: `worker_session_models.rs`, `p2_02_worker_db.rs`, `p2_06_worker_merge.rs`,
+`p2_06_worker_run_task.rs` and `p9_06_autonomy_safeguards.rs` cover model selection,
+merge recovery and failure handling. `p8_01_http.rs` covers Brief classification and indexing.
+
 1. **Core rule tests (`atrium-core`)** — pure unit/property tests for task/run transitions,
    fair-share allocation, failure classification, retry/review gates, knowledge rules, renderer
    manifest validation and annotation coordinate math. Deterministic, no DB/network, run fast.

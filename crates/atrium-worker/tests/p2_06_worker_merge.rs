@@ -156,6 +156,37 @@ async fn merge_success_advances_dev_and_cleans_worktree_and_branch() {
 }
 
 #[tokio::test]
+async fn merge_replay_after_cleanup_recognizes_the_integrated_head() {
+    let setup = prepare_task_branch(TestEnv::new("merge-replay"));
+    let services = setup.env.services();
+    let payload = merge_run_payload(Some(&setup.task_head), Some(&setup.base), "dev");
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    let mut dev_head = None;
+    for status in ["merged", "already_merged"] {
+        let (context, mut receiver) = context_for(
+            &services,
+            CommandPayload::MergeRun(payload.clone()),
+            Cancellation::new(),
+        );
+        let (execution, _) = run_context(merge_executor(), context, &mut receiver).await;
+        let result = expect_merge_result(&execution);
+        assert_eq!(
+            execution.status,
+            CommandResultStatus::Succeeded,
+            "{result:?}"
+        );
+        assert!(result.merged);
+        assert_eq!(result.post_merge_status.as_deref(), Some(status));
+        assert!(!setup.env.branch_exists(&setup.repo, &task_branch));
+        assert!(!setup.worktree.exists());
+        let head = setup.env.head_of(&setup.repo, "dev");
+        assert_eq!(result.target_head.as_ref(), Some(&head));
+        assert_eq!(result.merge_commit.as_ref(), Some(&head));
+        assert_eq!(&head, dev_head.get_or_insert_with(|| head.clone()));
+    }
+}
+
+#[tokio::test]
 async fn merge_conflict_leaves_target_and_task_branch_unchanged() {
     let env = TestEnv::new("merge-conflict");
     let repo = env.init_repo(PROJECT_ID);

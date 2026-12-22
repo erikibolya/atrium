@@ -57,6 +57,39 @@ async fn seed_base(pool: &PgPool) -> (Uuid, Uuid, Uuid, Uuid) {
 }
 
 #[tokio::test]
+async fn brief_primary_is_unique_per_project_and_excludes_references() {
+    let Some(db) = migrated_test_db_or_skip("brief_primary").await else {
+        return;
+    };
+    let pool = db.pool();
+    let (_, project, _, other) = seed_base(pool).await;
+    let insert = "INSERT INTO brief_documents (id, project_id, title, is_primary, is_reference)
+                  VALUES ($1, $2, 'Read-only', true, $3)";
+    for id in [project, other] {
+        sqlx::query(insert)
+            .bind(Uuid::now_v7())
+            .bind(id)
+            .bind(false)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    for (reference, code) in [(false, "23505"), (true, "23514")] {
+        let error = sqlx::query(insert)
+            .bind(Uuid::now_v7())
+            .bind(project)
+            .bind(reference)
+            .execute(pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some(code)
+        );
+    }
+}
+
+#[tokio::test]
 async fn brief_migration_applies_cleanly_and_is_immutable_and_guarded() {
     let Some(db) = migrated_test_db_or_skip("brief_migration_applies_cleanly").await else {
         return;

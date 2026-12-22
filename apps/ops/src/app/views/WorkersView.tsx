@@ -159,7 +159,7 @@ export function WorkersView({
       >
         {listQuery.data ? (
           <div className="flex flex-col gap-2">
-          <div className="grid min-h-[24rem] grid-cols-1 gap-2 xl:grid-cols-[minmax(0,1fr)_22rem]">
+          <div className="grid min-h-[24rem] grid-cols-1 gap-2 max-xl:shrink-0 xl:grid-cols-[minmax(0,1fr)_22rem]">
             <OpsPanel
               title={t("workers.title")}
               icon={<Server aria-hidden="true" />}

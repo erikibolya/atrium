@@ -97,11 +97,11 @@ interface LogsState {
   error?: unknown;
 }
 
-export function LogsView({ api, refreshKey, onAuthError }: OpsViewProps) {
+export function LogsView({ api, refreshKey, onAuthError, initialProjectId = "" }: OpsViewProps & { initialProjectId?: string }) {
   const i18n = useOpsI18n();
   const { t, formatDateTime, formatBytes, formatNumber } = i18n;
-  const [draft, setDraft] = React.useState<LogFilters>(EMPTY_FILTERS);
-  const [applied, setApplied] = React.useState<LogFilters>(EMPTY_FILTERS);
+  const [draft, setDraft] = React.useState<LogFilters>({ ...EMPTY_FILTERS, projectId: initialProjectId });
+  const [applied, setApplied] = React.useState<LogFilters>(draft);
   const [selected, setSelected] = React.useState<OpsLogEntry | null>(null);
   const [copied, setCopied] = React.useState(false);
   const [state, setState] = React.useState<LogsState>({

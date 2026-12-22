@@ -1012,10 +1012,10 @@ async fn mcp_payload_cap_malformed_jsonrpc_unknown_tools_and_rate_limit() {
     )
     .await;
 
-    // Payload cap -> 413 payload_too_large with max_bytes.
+    // Payload cap -> 413 payload_too_large with max_bytes (12 MiB).
     let large_body = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{{\"pad\":\"{}\"}}}}",
-        "a".repeat(300 * 1024)
+        "a".repeat(13 * 1024 * 1024)
     );
     let too_large = send(
         app,
@@ -1032,7 +1032,7 @@ async fn mcp_payload_cap_malformed_jsonrpc_unknown_tools_and_rate_limit() {
     );
     assert_eq!(
         too_large.body["error"]["details"]["max_bytes"],
-        json!(256 * 1024)
+        json!(12 * 1024 * 1024)
     );
 
     // Malformed JSON and malformed JSON-RPC envelopes -> 400 envelope without secrets.

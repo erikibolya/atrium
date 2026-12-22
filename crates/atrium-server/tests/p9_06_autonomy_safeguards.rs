@@ -1118,6 +1118,92 @@ async fn autonomy_linked_run_never_auto_merges_under_full_autonomy() {
 }
 
 #[tokio::test]
+async fn autonomy_mid_session_cancellation_resets_both_failure_counts() {
+    let Some(db) = migrated_test_db_or_skip("autonomy_cancellation_reset").await else {
+        return;
+    };
+    let app = TestApp::new(&db, dt("2026-03-28T09:50:00.000Z"));
+    let email = "p906-cancel-owner@example.test";
+    let owner = seed_account(&app.pool, email, "owner").await;
+    let project = seed_project(&app.pool, "p906-cancel", "Cancel Gate", owner).await;
+    let session = login(&app, email).await;
+    create_once_schedule(
+        &app,
+        &session,
+        project,
+        "Cancellation window",
+        "2026-03-28T10:05:00.000Z",
+        30,
+        0,
+    )
+    .await;
+    autonomy::tick(&app.pool, dt("2026-03-28T10:05:00.000Z"))
+        .await
+        .unwrap();
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM autonomy_sessions WHERE project_id = $1")
+        .bind(project)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let task = insert_task(
+        &app.pool,
+        project,
+        "Cancelled run",
+        "blocked",
+        Some("programmer"),
+        None,
+        "2026-03-28T10:05:30Z",
+    )
+    .await;
+    let failure = ("failed", Some("task_attributable"), Some("verify_failed"));
+    for (attempt, (status, class, reason)) in [
+        (1, failure),
+        (2, ("failed", Some("infrastructure"), Some("lease_expired"))),
+        (3, ("cancelled", None, None)),
+        (4, failure),
+        (5, failure),
+    ] {
+        insert_run(
+            &app.pool,
+            task,
+            attempt,
+            status,
+            class,
+            reason,
+            None,
+            &format!("2026-03-28T10:06:0{attempt}Z"),
+        )
+        .await;
+    }
+    autonomy::tick(&app.pool, dt("2026-03-28T10:07:00.000Z"))
+        .await
+        .unwrap();
+    let state: String = sqlx::query_scalar("SELECT state FROM autonomy_sessions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "running", "only two failures since cancellation");
+    autonomy::tick(&app.pool, dt("2026-03-28T10:36:00.000Z"))
+        .await
+        .unwrap();
+    let report = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/projects/{project}/autonomy/sessions/{id}/report"),
+        session.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(report.status, StatusCode::OK, "{}", report.text);
+    let streak = &report.body["report"]["failure_streak"];
+    assert_eq!(streak["task_attributable_failures"], 2);
+    assert_eq!(streak["excluded_infrastructure_failures"], 0);
+    assert_eq!(streak["tripped"], false);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn autonomy_mid_session_failure_streak_and_review_mode_stop() {
     let Some(db) = migrated_test_db_or_skip("autonomy_mid_session_gates").await else {
         return;
@@ -1205,6 +1291,19 @@ async fn autonomy_mid_session_failure_streak_and_review_mode_stop() {
         "2026-03-28T10:09:00Z",
     )
     .await;
+    // A long gap of infrastructure failures must not hide either earlier task failure.
+    // Equal timestamps exercise the run-id tiebreaker across query pages.
+    sqlx::query(
+        "INSERT INTO runs (id, task_id, attempt_number, status, failure_class, failure_reason, \
+         started_at, finished_at, created_at, updated_at) \
+         SELECT gen_random_uuid(), $1, n, 'failed', 'infrastructure', 'lease_expired', \
+         $2, $2, $2, $2 FROM generate_series(5, 204) AS n",
+    )
+    .bind(fail_task)
+    .bind(dt("2026-03-28T10:09:30.000Z"))
+    .execute(&app.pool)
+    .await
+    .unwrap();
     autonomy::tick(&app.pool, dt("2026-03-28T10:10:00.000Z"))
         .await
         .expect("tick after two failures + infra");
@@ -1221,7 +1320,7 @@ async fn autonomy_mid_session_failure_streak_and_review_mode_stop() {
     insert_run(
         &app.pool,
         fail_task,
-        5,
+        205,
         "failed",
         Some("task_attributable"),
         Some("verify_failed"),
@@ -1260,18 +1359,10 @@ async fn autonomy_mid_session_failure_streak_and_review_mode_stop() {
     .await;
     assert_eq!(report.status, StatusCode::OK, "{}", report.text);
     assert_eq!(report.body["trigger"], "stop");
-    assert!(
-        report.body["report"]["failure_streak"]["task_attributable_failures"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 3
-    );
-    assert!(
-        report.body["report"]["failure_streak"]["excluded_infrastructure_failures"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 2
-    );
+    let streak = &report.body["report"]["failure_streak"];
+    assert_eq!(streak["task_attributable_failures"], 3);
+    assert_eq!(streak["excluded_infrastructure_failures"], 202);
+    assert_eq!(streak["tripped"], true);
     let pointer: Option<Uuid> = sqlx::query_scalar(
         "SELECT active_autonomy_session_id FROM project_loops WHERE project_id = $1",
     )

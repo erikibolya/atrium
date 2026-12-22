@@ -222,27 +222,48 @@ pub fn contains_msb_lock_marker(output: &str) -> bool {
 /// task-attributable verify failure.
 #[must_use]
 pub fn contains_missing_toolchain_marker(output: &str) -> bool {
-    const PHRASES: [&str; 5] = [
+    const PHRASES: [&str; 4] = [
         "command not found",
         "executable file not found",
         "is not recognized as an internal or external command",
         "cannot execute binary file",
-        "no such file or directory (os error 2)",
     ];
     let lower = output.to_ascii_lowercase();
     let shell_not_found = lower.lines().any(|line| {
-        (line.contains("sh:") || line.contains("bash:") || line.contains("zsh:"))
-            && line.contains("not found")
+        line.trim()
+            .strip_suffix(": not found")
+            .is_some_and(|prefix| {
+                prefix.split_once(':').is_some_and(|(shell, _)| {
+                    matches!(
+                        shell.rsplit('/').next(),
+                        Some("sh" | "bash" | "zsh" | "dash")
+                    )
+                })
+            })
     });
+    // Rust also reports ENOENT for missing source files, manifests and test fixtures.
+    // Only treat it as a toolchain failure with evidence of a process launch failure.
+    let launch_failed = lower.contains("no such file or directory (os error 2)")
+        && (lower.contains("could not execute process") || lower.contains("failed to spawn"));
     PHRASES.iter().any(|phrase| lower.contains(phrase))
         || shell_not_found
-        || lower.contains("\"exit_code\":127")
-        || lower.contains("\"exit_code\": 127")
+        || launch_failed
         || lower.contains("exit code some(127)")
-        || lower.contains("exit code 127")
-        || lower.contains("exit code: 127")
-        || lower.contains("exit status 127")
-        || lower.contains("exit status: 127")
+        || [
+            "\"exit_code\":",
+            "exit code ",
+            "exit code:",
+            "exit status ",
+            "exit status:",
+        ]
+        .iter()
+        .any(|marker| {
+            lower.split(marker).skip(1).any(|tail| {
+                tail.trim_start()
+                    .strip_prefix("127")
+                    .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+            })
+        })
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
