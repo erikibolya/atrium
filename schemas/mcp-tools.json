@@ -3695,6 +3695,16 @@
             "description": "Brief id (`UUIDv7` string).",
             "type": "string"
           },
+          "is_primary": {
+            "default": false,
+            "description": "Project's primary document.",
+            "type": "boolean"
+          },
+          "is_reference": {
+            "default": false,
+            "description": "Locked reference document.",
+            "type": "boolean"
+          },
           "project_id": {
             "$ref": "#/$defs/ProjectId",
             "description": "Owning project."
@@ -3874,6 +3884,16 @@
               "id": {
                 "description": "Brief id (`UUIDv7` string).",
                 "type": "string"
+              },
+              "is_primary": {
+                "default": false,
+                "description": "Project's primary document.",
+                "type": "boolean"
+              },
+              "is_reference": {
+                "default": false,
+                "description": "Locked reference document.",
+                "type": "boolean"
               },
               "project_id": {
                 "$ref": "#/$defs/ProjectId",
@@ -4836,6 +4856,16 @@
           "id": {
             "description": "Brief id (`UUIDv7` string).",
             "type": "string"
+          },
+          "is_primary": {
+            "default": false,
+            "description": "Project's primary document.",
+            "type": "boolean"
+          },
+          "is_reference": {
+            "default": false,
+            "description": "Locked reference document.",
+            "type": "boolean"
           },
           "project_id": {
             "$ref": "#/$defs/ProjectId",
