@@ -1442,7 +1442,9 @@ async fn cancellation_aborts_verify_command_promptly_and_returns_cancelled() {
     let task = tokio::spawn(async move { executor.handle(context).await });
 
     let mut seen_verify_started = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Worktree preparation runs Git before verify, which can take >5s under
+    // parallel Windows builds. Measure cancellation only from cancel_at below.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while !seen_verify_started {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(!remaining.is_zero(), "verify.started event not observed");
