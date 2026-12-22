@@ -388,7 +388,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                         {t(`audits.mode.${request.mode}`)}
                       </Badge>
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
                       <Badge variant="outline" data-audit-request-scope={request.scope}>
                         {t("audits.requestScope")}: {t(`audits.scope.${request.scope}`)}
                       </Badge>
@@ -439,7 +439,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                       </p>
                     ) : null}
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono text-[10px] text-muted">
+                      <span className="font-mono text-xs text-muted">
                         {t("audits.requestTask", { id: request.task_id })}
                       </span>
                       {request.report_id ? (
@@ -509,7 +509,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                     <p className="line-clamp-3 whitespace-pre-wrap break-words text-primary">
                       {report.summary}
                     </p>
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
                       <Badge variant="outline">
                         {t("audits.findings")}: {i18n.formatNumber(report.findings.length)}
                       </Badge>
@@ -574,7 +574,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
             ) : detail ? (
               <div className="grid gap-3" data-audit-detail={detail.id}>
                 <div>
-                  <h4 className="mb-1 text-[10px] uppercase tracking-wide text-muted">
+                  <h4 className="mb-1 text-xs uppercase tracking-wide text-muted">
                     {t("audits.summary")}
                   </h4>
                   <p className="whitespace-pre-wrap break-words text-primary">{detail.summary}</p>
@@ -592,7 +592,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                   </span>
                 </div>
                 <div>
-                  <h4 className="mb-1 text-[10px] uppercase tracking-wide text-muted">
+                  <h4 className="mb-1 text-xs uppercase tracking-wide text-muted">
                     {t("audits.scope")}
                   </h4>
                   <p className="whitespace-pre-wrap break-words text-primary">
@@ -600,10 +600,10 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                   </p>
                   {detail.scope.paths.length > 0 ? (
                     <div className="mt-1">
-                      <p className="text-[10px] uppercase tracking-wide text-muted">
+                      <p className="text-xs uppercase tracking-wide text-muted">
                         {t("audits.paths")}
                       </p>
-                      <ul className="list-disc pl-4 font-mono text-[11px] text-secondary">
+                      <ul className="list-disc pl-4 font-mono text-xs text-secondary">
                         {detail.scope.paths.map((path) => (
                           <li key={path} className="break-all">
                             {path}
@@ -615,7 +615,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                 </div>
 
                 <div>
-                  <h4 className="mb-1 text-[10px] uppercase tracking-wide text-muted">
+                  <h4 className="mb-1 text-xs uppercase tracking-wide text-muted">
                     {t("audits.findings")} ({i18n.formatNumber(detail.findings.length)})
                   </h4>
                   {detail.findings.length === 0 ? (
@@ -650,7 +650,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                               >
                                 {t(findingStatusKey[status])}
                               </Badge>
-                              <span className="font-mono text-[10px] text-muted">
+                              <span className="font-mono text-xs text-muted">
                                 {finding.finding_key}
                               </span>
                               {finding.title ? (
@@ -661,7 +661,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                               {finding.description}
                             </p>
                             <div>
-                              <p className="text-[10px] uppercase tracking-wide text-muted">
+                              <p className="text-xs uppercase tracking-wide text-muted">
                                 {t("audits.findingRemediation")}
                               </p>
                               <p className="whitespace-pre-wrap break-words text-secondary">
@@ -670,10 +670,10 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                             </div>
                             {finding.evidence_refs.length > 0 ? (
                               <div>
-                                <p className="text-[10px] uppercase tracking-wide text-muted">
+                                <p className="text-xs uppercase tracking-wide text-muted">
                                   {t("audits.evidenceRefs")}
                                 </p>
-                                <ul className="list-disc pl-4 font-mono text-[11px] text-secondary">
+                                <ul className="list-disc pl-4 font-mono text-xs text-secondary">
                                   {finding.evidence_refs.map((ref, index) => (
                                     <li key={`${finding.finding_key}-ref-${index}`} className="break-all">
                                       {ref}
@@ -713,7 +713,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                               <div className="grid gap-1.5 rounded-sm border border-subtle bg-canvas p-1.5">
                                 <label
                                   htmlFor={reasonId}
-                                  className="text-[11px] text-secondary"
+                                  className="text-xs text-secondary"
                                 >
                                   {t("audits.dismissReason")}
                                 </label>
@@ -810,7 +810,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
 
                 {detail.remediation_links.length > 0 ? (
                   <div data-audit-remediation-links="true">
-                    <h4 className="mb-1 text-[10px] uppercase tracking-wide text-muted">
+                    <h4 className="mb-1 text-xs uppercase tracking-wide text-muted">
                       {t("audits.remediationLinks")}
                     </h4>
                     <ul className="grid gap-1">
@@ -819,7 +819,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                           key={`${link.finding_key}-${link.remediation_task_id}`}
                           className="flex flex-wrap items-center gap-1.5"
                         >
-                          <span className="font-mono text-[11px] text-primary">
+                          <span className="font-mono text-xs text-primary">
                             {t("audits.remediationTask", {
                               key: link.finding_key,
                               task: link.remediation_task_id,
@@ -840,7 +840,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
 
                 {detail.artifact_refs.length > 0 ? (
                   <div>
-                    <h4 className="mb-1 text-[10px] uppercase tracking-wide text-muted">
+                    <h4 className="mb-1 text-xs uppercase tracking-wide text-muted">
                       {t("audits.artifactRefs")}
                     </h4>
                     <ul className="grid gap-1" data-audit-artifact-refs="true">
@@ -851,14 +851,14 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
                         >
                           <div className="flex flex-wrap items-center gap-1.5">
                             <Badge variant="outline">{ref.kind}</Badge>
-                            <span className="break-all font-mono text-[11px] text-primary">
+                            <span className="break-all font-mono text-xs text-primary">
                               {ref.path}
                             </span>
                             <span className="text-muted">
                               {ref.mime} · {i18n.formatNumber(ref.size_bytes)} B
                             </span>
                           </div>
-                          <p className="break-all font-mono text-[10px] text-muted">
+                          <p className="break-all font-mono text-xs text-muted">
                             {ref.sha256}
                           </p>
                         </li>

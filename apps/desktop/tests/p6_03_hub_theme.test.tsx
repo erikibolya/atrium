@@ -1,4 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
+import colors from "./fixtures/hub.theme.json";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
@@ -41,8 +42,8 @@ const oceanDoc: ThemeDocument = {
   description: "Cached custom theme",
   extends: "atrium-dark",
   tokens: {
-    surfaces: { "bg-window": "#071a24", "bg-panel": "#0b2430" },
-    brand: { brand: "#123456", "brand-hover": "#234567", "brand-active": "#345678" },
+    surfaces: colors.surfaces,
+    brand: colors.brand,
   },
 } as ThemeDocument;
 
@@ -62,7 +63,7 @@ describe("Hub theme settings and preferences sync", () => {
     await waitFor(() =>
       expect(document.documentElement.dataset.atriumTheme).toBe("custom-ocean"),
     );
-    expect(document.documentElement.style.getPropertyValue("--atrium-brand")).toBe("#123456");
+    expect(document.documentElement.style.getPropertyValue("--atrium-brand")).toBe(colors.brand.brand);
     expect(await screen.findByRole("tab", { name: /Motiv/ })).toBeInTheDocument();
     await user.click(screen.getByRole("tab", { name: /Motiv/ }));
     expect(
@@ -104,7 +105,8 @@ describe("Hub theme settings and preferences sync", () => {
       },
     });
     const cache = memoryCache(makePreferences({ revision: 1, theme_id: "atrium-dark" }));
-    render(<HubModule api={api} preferencesCache={cache} />);
+    const densities: string[] = [];
+    render(<HubModule api={api} preferencesCache={cache} onPreferencesSynced={prefs => densities.push(prefs.density)} />);
 
     // Server preference replaces cached preference and is written back to cache.
     await waitFor(() =>
@@ -136,7 +138,7 @@ describe("Hub theme settings and preferences sync", () => {
     await user.selectOptions(screen.getByLabelText("Density"), "comfortable");
     const accent = screen.getByLabelText("Accent override");
     await user.clear(accent);
-    await user.type(accent, "#ff00aa");
+    await user.type(accent, colors.accent);
     const inspectorWidth = screen.getByLabelText("Inspector width");
     await user.clear(inspectorWidth);
     await user.type(inspectorWidth, "360");
@@ -148,7 +150,7 @@ describe("Hub theme settings and preferences sync", () => {
     await waitFor(() => {
       expect(api.state.preferences.locale).toBe("cs");
       expect(api.state.preferences.density).toBe("comfortable");
-      expect(api.state.preferences.accent_override).toBe("#ff00aa");
+      expect(api.state.preferences.accent_override).toBe(colors.accent);
       expect(api.state.preferences.layout.inspector_width).toBe(360);
       expect(api.state.preferences.layout.inspector_percent).toBe(65);
     });
@@ -157,16 +159,17 @@ describe("Hub theme settings and preferences sync", () => {
       theme_id: "atrium-brand",
       locale: "cs",
       density: "comfortable",
-      accent_override: "#ff00aa",
+      accent_override: colors.accent,
       layout: { inspector_width: 360, inspector_percent: 65 },
     });
     // Accent override applies to the root brand token and UI switches to Czech.
     await waitFor(() =>
-      expect(document.documentElement.style.getPropertyValue("--atrium-brand")).toBe("#ff00aa"),
+      expect(document.documentElement.style.getPropertyValue("--atrium-brand")).toBe(colors.accent),
     );
     expect(await screen.findByRole("heading", { name: "Motiv a předvolby" })).toBeInTheDocument();
     expect(document.documentElement.lang).toBe("cs");
     await waitFor(() => expect(cache.load()?.locale).toBe("cs"));
+    expect(densities.at(-1)).toBe("comfortable");
     expect(cache.load()?.layout.inspector_width).toBe(360);
   });
 
@@ -240,7 +243,7 @@ describe("Hub theme settings and preferences sync", () => {
     const unknown = JSON.parse(JSON.stringify(dark)) as {
       tokens: { surfaces: Record<string, string> };
     };
-    unknown.tokens.surfaces["bg-window-typo"] = "#000000";
+    unknown.tokens.surfaces["bg-window-typo"] = colors.unknown;
     fireEvent.change(jsonArea, { target: { value: JSON.stringify(unknown) } });
     await user.click(screen.getByRole("button", { name: "Load JSON" }));
     const errorBox = await waitFor(() => {
@@ -259,7 +262,7 @@ describe("Hub theme settings and preferences sync", () => {
     };
     lowContrast.id = "custom-low-contrast";
     lowContrast.name = "Low Contrast Custom";
-    lowContrast.tokens.text["text-primary"] = "#333333";
+    lowContrast.tokens.text["text-primary"] = colors.lowContrast;
     fireEvent.change(jsonArea, { target: { value: JSON.stringify(lowContrast) } });
     await user.click(screen.getByRole("button", { name: "Load JSON" }));
     await waitFor(() =>
@@ -270,7 +273,7 @@ describe("Hub theme settings and preferences sync", () => {
     expect(screen.getByLabelText("surfaces.bg-window")).toHaveValue(
       dark.tokens.surfaces["bg-window"],
     );
-    expect(screen.getByLabelText("text.text-primary")).toHaveValue("#333333");
+    expect(screen.getByLabelText("text.text-primary")).toHaveValue(colors.lowContrast);
     const expectedFailure = screen.getByText(/text-primary on bg-window/);
     const parsed = validateTheme(lowContrast);
     expect(parsed.ok).toBe(true);
@@ -279,14 +282,14 @@ describe("Hub theme settings and preferences sync", () => {
       const firstFailure = report.results.find(
         (result) => !result.passes && result.foregroundToken === "text-primary" && result.backgroundToken === "bg-window",
       )!;
-      const exact = formatContrastRatio(contrastRatio("#333333", dark.tokens.surfaces["bg-window"]));
+      const exact = formatContrastRatio(contrastRatio(colors.lowContrast, dark.tokens.surfaces["bg-window"]));
       expect(firstFailure).toBeDefined();
       expect(exact).toBe("1.50:1");
       expect(expectedFailure).toHaveTextContent(exact);
       expect(expectedFailure).toHaveTextContent("(required 4.50:1)");
     }
     expect((document.querySelector("[data-theme-preview]") as HTMLElement).style.getPropertyValue("--atrium-text-primary")).toBe(
-      "#333333",
+      colors.lowContrast,
     );
 
     // Export JSON writes the canonical draft back to the textarea.
@@ -314,7 +317,7 @@ describe("Hub theme settings and preferences sync", () => {
     });
     expect(
       api.lastPutPreferencesInput?.custom_themes[0]?.tokens?.text?.["text-primary"],
-    ).toBe("#333333");
+    ).toBe(colors.lowContrast);
     const customRow = document.querySelector('[data-custom-theme="custom-low-contrast"]') as HTMLElement;
     expect(customRow).not.toBeNull();
     expect(within(customRow).getByText("Low Contrast Custom")).toBeInTheDocument();
@@ -324,7 +327,7 @@ describe("Hub theme settings and preferences sync", () => {
     await waitFor(() =>
       expect(document.documentElement.dataset.atriumTheme).toBe("custom-low-contrast"),
     );
-    expect(document.documentElement.style.getPropertyValue("--atrium-text-primary")).toBe("#333333");
+    expect(document.documentElement.style.getPropertyValue("--atrium-text-primary")).toBe(colors.lowContrast);
     expect(document.documentElement.style.getPropertyValue("--atrium-bg-window")).toBe(
       dark.tokens.surfaces["bg-window"],
     );

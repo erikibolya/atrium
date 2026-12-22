@@ -148,7 +148,7 @@ export function RemediationChatPanel({
       <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
         {t("task.section.chat")}
       </h3>
-      <p className="text-[11px] text-muted">{t("chat.hint")}</p>
+      <p className="text-xs text-muted">{t("chat.hint")}</p>
       {error ? (
         <div
           role="alert"
@@ -187,7 +187,7 @@ export function RemediationChatPanel({
               {statusLabel(t, chat.status)}
             </Badge>
             {chat.run_id ? (
-              <span className="font-mono text-[10px] text-muted">
+              <span className="font-mono text-xs text-muted">
                 {t("chat.runLinked", { id: chat.run_id })}
               </span>
             ) : null}
@@ -214,7 +214,7 @@ export function RemediationChatPanel({
                 data-chat-kind={message.kind}
                 className="rounded-sm border border-subtle bg-panel-raised p-2 text-xs"
               >
-                <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[10px] uppercase tracking-wide text-muted">
+                <div className="mb-1 flex flex-wrap items-center gap-1.5 text-xs uppercase tracking-wide text-muted">
                   <span>{authorLabel(t, message.author)}</span>
                   <span>{i18n.formatDate(message.created_at)}</span>
                 </div>
@@ -291,7 +291,7 @@ export function RemediationChatPanel({
             </div>
           ) : null}
           {status === "closed" ? (
-            <p className="text-[11px] text-muted" data-chat-closed-note="true">
+            <p className="text-xs text-muted" data-chat-closed-note="true">
               {t("chat.closed")}
             </p>
           ) : null}

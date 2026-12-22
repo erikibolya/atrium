@@ -17,7 +17,8 @@ import {
   RefreshCw,
   Timer,
 } from "lucide-react";
-import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { useHubProjects } from "./useHubProjects";
 import {
   Badge,
   Button,
@@ -43,6 +44,7 @@ import {
 } from "@atrium/ui";
 import { queryKeys } from "../../lib/events/reconcile";
 import { AuditsPanel } from "./AuditsPanel";
+import { ArchiveWarning } from "./ArchiveWarning";
 import { AutonomyPanel } from "./AutonomyPanel";
 import { BoardView } from "./BoardView";
 import type { HubMessageKey, TranslateParams } from "./catalog";
@@ -139,6 +141,7 @@ export function HubModule({
       >
         <HubLocaleBridge>
           <HubShell
+            key={selectedProjectId ?? "unselected"}
             api={api}
             initialProjectId={initialProjectId}
             controlledProjectId={selectedProjectId}
@@ -192,10 +195,7 @@ function HubShell({
   const [sessionLoading, setSessionLoading] = React.useState(true);
   const [sessionError, setSessionError] = React.useState<unknown>(null);
   const [reloadKey, setReloadKey] = React.useState(0);
-  const projectsQuery = useQuery({
-    queryKey: queryKeys.projects,
-    queryFn: () => api.listProjects(),
-  });
+  const projectsQuery = useHubProjects(api);
   const projects = projectsQuery.data ?? [];
   const loading = sessionLoading || projectsQuery.isPending;
   const loadError = sessionError ?? projectsQuery.error ?? null;
@@ -293,6 +293,11 @@ function HubShell({
   ]);
 
   const selectedProject = projects.find((project) => project.id === selectedProjectId);
+  const showProjectSlug = selectedProject && projects.some(
+    (project) =>
+      project.id !== selectedProject.id &&
+      project.name.trim().toLowerCase() === selectedProject.name.trim().toLowerCase(),
+  );
   const permissions = React.useMemo(
     () => derivePermissions(session, selectedProject),
     [session, selectedProject],
@@ -455,9 +460,19 @@ function HubShell({
               <FolderGit2 className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
               <h1
                 data-hub-project-name="true"
-                className="max-w-56 truncate text-sm font-semibold text-primary"
+                className="flex min-w-0 items-baseline gap-1.5 text-sm font-semibold text-primary"
               >
-                {selectedProject?.name ?? t("hub.projects.none")}
+                <span className="max-w-56 truncate" title={selectedProject?.name}>
+                  {selectedProject?.name ?? t("hub.projects.none")}
+                </span>
+                {selectedProject && showProjectSlug ? (
+                  <span
+                    className="max-w-56 truncate text-xs font-normal text-secondary"
+                    title={selectedProject.slug}
+                  >
+                    {selectedProject.slug}
+                  </span>
+                ) : null}
               </h1>
               {selectedProject?.status === "archived" ? (
                 <Badge variant="warning" data-project-archived="true">
@@ -472,12 +487,12 @@ function HubShell({
                   {t("common.working")}
                 </span>
               ) : null}
-              {connectionSlot ?? (
+              {connectionSlot !== undefined ? connectionSlot : (
                 <span
                   data-connection={offline ? "offline" : "online"}
                   title={t("hub.connection")}
                   className={cn(
-                    "inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px]",
+                    "inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-xs",
                     offline
                       ? "border-warning-border bg-warning-bg text-warning"
                       : "border-success-border bg-success-bg text-success",
@@ -576,37 +591,37 @@ function HubShell({
           </header>
 
           <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-2 py-1">
-            <TabsList aria-label={t("hub.nav.aria")}>
-              <TabsTrigger value="board" className="motion-reduce:transition-none">
+            <TabsList aria-label={t("hub.nav.aria")} className="h-auto min-w-0 flex-wrap gap-1">
+              <TabsTrigger value="board" className="text-sm motion-reduce:transition-none">
                 <FolderKanban className="size-3.5" aria-hidden="true" />
                 {t("hub.nav.board")}
               </TabsTrigger>
-              <TabsTrigger value="knowledge" className="motion-reduce:transition-none">
-                <BookOpen className="size-3.5" aria-hidden="true" />
-                {t("hub.nav.knowledge")}
-              </TabsTrigger>
-              <TabsTrigger value="runs" className="motion-reduce:transition-none">
+              <TabsTrigger value="runs" className="text-sm motion-reduce:transition-none">
                 <Activity className="size-3.5" aria-hidden="true" />
                 {t("hub.nav.runs")}
               </TabsTrigger>
-              <TabsTrigger value="autonomy" className="motion-reduce:transition-none">
-                <Timer className="size-3.5" aria-hidden="true" />
-                {t("hub.nav.autonomy")}
+              <TabsTrigger value="knowledge" className="text-sm motion-reduce:transition-none">
+                <BookOpen className="size-3.5" aria-hidden="true" />
+                {t("hub.nav.knowledge")}
               </TabsTrigger>
-              <TabsTrigger value="audits" className="motion-reduce:transition-none">
-                <ClipboardList className="size-3.5" aria-hidden="true" />
-                {t("hub.nav.audits")}
-              </TabsTrigger>
-              <TabsTrigger value="metrics" className="motion-reduce:transition-none">
-                <BarChart3 className="size-3.5" aria-hidden="true" />
-                {t("hub.nav.metrics")}
-              </TabsTrigger>
-              <TabsTrigger value="theme" className="motion-reduce:transition-none">
-                <Palette className="size-3.5" aria-hidden="true" />
-                {t("hub.nav.theme")}
-              </TabsTrigger>
+              <div role="group" aria-label={t("hub.nav.advanced")} className="flex flex-wrap gap-1 border-l border-subtle pl-1.5">
+                {([["autonomy", Timer], ["audits", ClipboardList], ["metrics", BarChart3], ["theme", Palette]] as const).map(([id, Icon]) => (
+                  <TabsTrigger
+                    key={id}
+                    value={id}
+                    aria-label={t(`hub.nav.${id}`)}
+                    title={t(`hub.nav.${id}`)}
+                    className="min-h-7 min-w-7 px-1.5 text-xs motion-reduce:transition-none"
+                  >
+                    <Icon className="size-3.5" aria-hidden="true" />
+                    <span className={view === id ? undefined : "hidden xl:inline"}>{t(`hub.nav.${id}`)}</span>
+                  </TabsTrigger>
+                ))}
+              </div>
             </TabsList>
           </div>
+
+          <ArchiveWarning query={projectsQuery} />
 
           {selectedProject?.status === "archived" ? (
             <div
@@ -650,7 +665,7 @@ function HubShell({
               />
             ) : null}
             <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-            {projects.length === 0 ? (
+            {projects.length === 0 && !projectsQuery.archiveError ? (
               <div
                 data-hub-state="empty"
                 className="m-3 grid gap-2 rounded-md border border-dashed border-default bg-panel p-4 text-sm text-secondary"

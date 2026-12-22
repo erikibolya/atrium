@@ -84,7 +84,10 @@
       </button>
     </div>
 
-    <p id="overlay-hint" class="overlay-hint" data-i18n="overlay.hint">Draw on the frozen page. Notes live in the Atrium Capture side panel.</p>
+    <div class="overlay-hint">
+      <output id="overlay-selected-tool" aria-live="polite"></output>
+      <span id="overlay-hint" data-i18n="overlay.hint">Draw on the frozen page. Notes live in the Atrium Capture side panel.</span>
+    </div>
     <p id="overlay-status" class="overlay-status" role="status" aria-live="polite"></p>
     <script type="module" src="overlay.js"></script>
   </body>

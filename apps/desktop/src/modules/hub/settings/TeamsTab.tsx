@@ -428,7 +428,7 @@ export function TeamsTab({ api, projectId, canManage }: TeamsTabProps) {
                     className="size-3 rounded-full border border-default"
                   />
                   <span className="font-medium text-primary">{team.name}</span>
-                  <span className="font-mono text-[10px] text-muted">{team.slug}</span>
+                  <span className="font-mono text-xs text-muted">{team.slug}</span>
                   <Badge variant="outline">{team.preset}</Badge>
                   <Badge variant="outline">{team.icon}</Badge>
                   {team.is_default ? (
@@ -445,7 +445,7 @@ export function TeamsTab({ api, projectId, canManage }: TeamsTabProps) {
                 {team.description ? (
                   <p className="whitespace-pre-wrap break-words text-secondary">{team.description}</p>
                 ) : null}
-                <p className="text-[11px] text-muted">
+                <p className="text-xs text-muted">
                   {t("teams.counts", {
                     agents: i18n.formatNumber(team.counts.agents),
                     active: i18n.formatNumber(team.counts.active_agents),
@@ -526,7 +526,7 @@ export function TeamsTab({ api, projectId, canManage }: TeamsTabProps) {
                     data-team-roles={team.id}
                     className="rounded-sm border border-subtle bg-panel-raised p-2"
                   >
-                    <p className="mb-1 text-[11px] font-semibold text-secondary">
+                    <p className="mb-1 text-xs font-semibold text-secondary">
                       {t("teams.teamRolesFor", { name: team.name })}
                     </p>
                     {rolesLoading ? (
@@ -544,7 +544,7 @@ export function TeamsTab({ api, projectId, canManage }: TeamsTabProps) {
                         {teamRoles.map((role) => (
                           <li key={role.id} className="flex flex-wrap items-center gap-1.5">
                             <span className="text-primary">{role.name}</span>
-                            <span className="font-mono text-[10px] text-muted">{role.key}</span>
+                            <span className="font-mono text-xs text-muted">{role.key}</span>
                             <Badge variant="outline">{role.agent_name}</Badge>
                           </li>
                         ))}
@@ -566,7 +566,7 @@ export function TeamsTab({ api, projectId, canManage }: TeamsTabProps) {
         >
           <div>
             <h3 className="text-xs font-semibold text-primary">{t("teams.draftTitle")}</h3>
-            <p className="text-[11px] text-muted">{t("teams.draftHint")}</p>
+            <p className="text-xs text-muted">{t("teams.draftHint")}</p>
           </div>
           <div className="grid gap-2 sm:grid-cols-2">
             <label className="grid gap-1 text-secondary" htmlFor="hub-team-draft-name">
@@ -639,10 +639,10 @@ export function TeamsTab({ api, projectId, canManage }: TeamsTabProps) {
                 <span className="font-mono">{draft.agent_name}</span>
               </p>
               <p className="whitespace-pre-wrap break-words text-primary">{draft.prompt}</p>
-              <p className="font-mono text-[10px]">
+              <p className="font-mono text-xs">
                 {JSON.stringify(draft.permissions)}
               </p>
-              <p className="text-[11px]">
+              <p className="text-xs">
                 {t("teams.draftSource", { source: draft.source })}
               </p>
               <p

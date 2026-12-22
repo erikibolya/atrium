@@ -19,6 +19,7 @@ export interface RuntimeHubProps {
   initialTaskId?: string | null;
   locale?: Locale;
   onOpenModule?: HubModuleProps["onOpenModule"];
+  onPreferencesSynced?: HubModuleProps["onPreferencesSynced"];
   /** Shared realtime connection slot shown inside the Hub header. */
   connectionSlot?: React.ReactNode;
 }
@@ -32,6 +33,7 @@ export function RuntimeHub({
   initialTaskId,
   locale = "en",
   onOpenModule,
+  onPreferencesSynced,
   connectionSlot,
 }: RuntimeHubProps) {
   const { t } = useI18n();
@@ -71,6 +73,7 @@ export function RuntimeHub({
           initialProjectId={selectedProjectId ?? undefined}
           initialTaskId={initialTaskId ?? undefined}
           onOpenModule={handleOpenModule}
+          onPreferencesSynced={onPreferencesSynced}
           connectionSlot={connectionSlot}
           className="min-h-0 flex-1"
         />

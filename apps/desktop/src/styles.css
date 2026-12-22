@@ -6,6 +6,23 @@
 /* Scan the shared UI package source in addition to the app source. */
 @source "../../../packages/ui/src";
 
+/* Honor the account density across modules and dialogs. Preserve larger custom type. */
+html[data-density="compact"] {
+  --desktop-caption: max(12px, var(--atrium-text-xs));
+  --desktop-body: max(13px, var(--atrium-text-sm));
+  --desktop-reading: max(14px, var(--atrium-text-base));
+}
+html[data-density="comfortable"] {
+  --desktop-caption: max(13px, var(--atrium-text-xs));
+  --desktop-body: max(14px, var(--atrium-text-sm));
+  --desktop-reading: max(16px, var(--atrium-text-base));
+}
+html[data-density] :is(.text-\[10px\], .text-\[11px\], .text-xs) {
+  font-size: var(--desktop-caption);
+}
+html[data-density] .text-sm { font-size: var(--desktop-body); }
+html[data-density] :is(body, .text-base) { font-size: var(--desktop-reading); }
+
 @layer base {
   html,
   body,

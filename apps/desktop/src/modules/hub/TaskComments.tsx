@@ -227,7 +227,7 @@ export function TaskComments({
             placeholder={t("comments.placeholder")}
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-[10px] leading-relaxed text-muted">{t("comments.plainText")}</p>
+            <p className="text-xs leading-relaxed text-muted">{t("comments.plainText")}</p>
             <Button
               type="button"
               variant="primary"
@@ -251,7 +251,7 @@ export function TaskComments({
           ) : null}
         </div>
       ) : (
-        <p className="mb-3 text-[10px] leading-relaxed text-muted">{t("comments.readOnly")}</p>
+        <p className="mb-3 text-xs leading-relaxed text-muted">{t("comments.readOnly")}</p>
       )}
 
       {commentsQuery.isPending ? (
@@ -299,10 +299,10 @@ export function TaskComments({
                   </span>
                   <span className="text-muted">{i18n.formatDate(comment.created_at)}</span>
                   {comment.edited_at && !comment.deleted ? (
-                    <span className="text-[10px] text-muted">{t("comments.edited")}</span>
+                    <span className="text-xs text-muted">{t("comments.edited")}</span>
                   ) : null}
                   {comment.deleted ? (
-                    <span className="rounded-sm border border-default px-1 text-[10px] text-muted">
+                    <span className="rounded-sm border border-default px-1 text-xs text-muted">
                       {t("comments.deleted")}
                     </span>
                   ) : null}

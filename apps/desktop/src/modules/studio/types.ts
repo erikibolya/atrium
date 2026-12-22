@@ -693,6 +693,7 @@ export interface StudioApi {
 
 /** Injected shell runtime context (navigation, session/projects, theme-agnostic). */
 export interface StudioRuntimeContext {
+  onSelectProject?: (projectId: string) => void;
   /** Preloaded session; when omitted the module loads `/api/v1/auth/session` via the API. */
   session?: StudioSessionView | null;
   /** Preloaded visible projects; when omitted the module loads `/api/v1/projects`. */

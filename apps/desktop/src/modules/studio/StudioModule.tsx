@@ -32,6 +32,9 @@ export interface StudioModuleProps {
   locale?: StudioLocale;
   initialProjectId?: string;
   initialStudyId?: string;
+  /** Source supplied by the shell; study responses do not include Brief links. */
+  briefSource?: { projectId: string; studyId: string; briefId: string; screenId?: string };
+  onOpenBrief?: (projectId: string, briefId?: string, screenId?: string) => void;
   /** Injected shell runtime context (preloaded session/projects, navigation, connection slot). */
   runtime?: StudioRuntimeContext;
   /** Injectable theme wrapper/controlled preference for the Studio subtree. */
@@ -96,10 +99,13 @@ export function StudioModule(props: StudioModuleProps) {
     <ThemeBoundary theme={theme}>
       <StudioI18nProvider locale={locale}>
         <StudioShell
+          key={initialProjectId}
           api={api}
           locale={locale}
           initialProjectId={initialProjectId}
           initialStudyId={initialStudyId}
+          briefSource={props.briefSource}
+          onOpenBrief={props.onOpenBrief}
           runtime={runtime}
           visualProofCompare={visualProofCompare}
           visualProofSlot={visualProofSlot}
@@ -118,6 +124,8 @@ function StudioShell({
   locale,
   initialProjectId,
   initialStudyId,
+  briefSource,
+  onOpenBrief,
   runtime,
   visualProofCompare,
   visualProofSlot,
@@ -130,6 +138,8 @@ function StudioShell({
   locale: StudioLocale;
   initialProjectId?: string;
   initialStudyId?: string;
+  briefSource?: StudioModuleProps["briefSource"];
+  onOpenBrief?: StudioModuleProps["onOpenBrief"];
   runtime?: StudioRuntimeContext;
   visualProofCompare?: StudioVisualProofComponent;
   visualProofSlot?: React.ReactNode | ((ctx: StudioVisualProofContext) => React.ReactNode);
@@ -268,7 +278,7 @@ function StudioShell({
         className,
       )}
     >
-      <header className="flex h-9 shrink-0 items-center gap-2 border-b border-subtle bg-toolbar px-2">
+      <header className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-3 py-1">
         <span
           data-slot="studio-brand-mark"
           className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm bg-brand text-on-brand"
@@ -286,6 +296,7 @@ function StudioShell({
             aria-label={t("studio.project.switchLabel")}
             value={selectedProject?.id ?? ""}
             onChange={(event) => {
+              runtime?.onSelectProject?.(event.target.value);
               setSelectedProjectId(event.target.value || undefined);
               setSelectedStudyId(undefined);
               setNotice(null);
@@ -315,7 +326,7 @@ function StudioShell({
             <span
               data-connection="online"
               title={t("studio.connection")}
-              className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-bg px-1.5 py-0.5 text-[10px] text-success"
+              className="inline-flex items-center gap-1 rounded-full border border-success-border bg-success-bg px-1.5 py-0.5 text-sm text-success"
             >
               <span aria-hidden="true" className="size-1.5 rounded-full bg-success" />
               {t("studio.connection.online")}
@@ -329,7 +340,7 @@ function StudioShell({
           role="status"
           aria-live="polite"
           data-studio-notice={notice.key}
-          className="border-b border-success-border bg-success-bg px-3 py-1 text-[11px] text-success"
+          className="border-b border-success-border bg-success-bg px-3 py-1 text-sm text-success"
         >
           {t(notice.key)}
         </div>
@@ -338,7 +349,7 @@ function StudioShell({
         <div
           role="status"
           data-studio-readonly="true"
-          className="border-b border-warning-border bg-warning-bg px-3 py-1 text-[11px] text-warning"
+          className="border-b border-warning-border bg-warning-bg px-3 py-1 text-sm text-warning"
         >
           {t("studio.project.readOnly")}
         </div>
@@ -446,6 +457,8 @@ function StudioShell({
           permissions={permissions}
           locale={locale}
           onBack={() => setSelectedStudyId(undefined)}
+          briefSource={briefSource}
+          onOpenBrief={onOpenBrief}
           {...(openTask ? { onOpenTask: openTask } : {})}
           {...(visualProofCompare ? { visualProofCompare } : {})}
           {...(visualProofSlot !== undefined ? { visualProofSlot } : {})}

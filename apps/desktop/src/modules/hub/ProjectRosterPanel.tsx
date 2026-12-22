@@ -375,7 +375,7 @@ export function ProjectRosterPanel({
             {state.label}
           </Badge>
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-secondary">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-secondary">
           <span className="truncate" data-agent-role={roleKey ?? ""}>
             {roleLabel}
           </span>
@@ -446,7 +446,7 @@ export function ProjectRosterPanel({
             ) : null}
           </div>
           <div className="flex items-center gap-1.5">
-            <span className="text-[11px] font-medium uppercase tracking-wide text-muted">
+            <span className="text-xs font-medium uppercase tracking-wide text-muted">
               {t("hub.roster.title")}
             </span>
             {data.activeRuns.length > 0 ? (
@@ -501,7 +501,7 @@ export function ProjectRosterPanel({
               </Button>
             </div>
           ) : archived ? (
-            <p data-roster-readonly-note="true" className="text-[11px] text-warning">
+            <p data-roster-readonly-note="true" className="text-xs text-warning">
               {t("hub.roster.readOnly")}
             </p>
           ) : null}
@@ -555,12 +555,12 @@ export function ProjectRosterPanel({
                       {group.team?.is_default ? (
                         <Badge variant="outline">{t("teams.default")}</Badge>
                       ) : null}
-                      <span className="shrink-0 font-mono text-[10px] text-muted">
+                      <span className="shrink-0 font-mono text-xs text-muted">
                         {group.agents.length}
                       </span>
                     </button>
                     {group.team ? (
-                      <p className="px-2 pb-1.5 text-[10px] leading-snug text-muted">
+                      <p className="px-2 pb-1.5 text-xs leading-snug text-muted">
                         {t("teams.counts", {
                           agents: i18n.formatNumber(group.team.counts?.agents ?? 0),
                           active: i18n.formatNumber(group.team.counts?.active_agents ?? 0),
@@ -573,7 +573,7 @@ export function ProjectRosterPanel({
                     {!isCollapsed ? (
                       <div id={panelId} className="space-y-1.5 px-2 pb-2">
                         {group.roles.length === 0 ? (
-                          <p className="text-[11px] text-muted">{t("hub.roster.emptyTeam")}</p>
+                          <p className="text-xs text-muted">{t("hub.roster.emptyTeam")}</p>
                         ) : (
                           group.roles.map((role) => {
                             const roleCollapseKey = `${group.id}:role:${role.key}`;
@@ -593,7 +593,7 @@ export function ProjectRosterPanel({
                                   aria-expanded={!roleCollapsed}
                                   aria-controls={rolePanelId}
                                   onClick={() => toggleCollapsed(roleCollapseKey)}
-                                  className="flex w-full items-center gap-1 rounded-t-sm px-1.5 py-1 text-left text-[10px] text-muted transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring motion-reduce:transition-none"
+                                  className="flex w-full items-center gap-1 rounded-t-sm px-1.5 py-1 text-left text-xs text-muted transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring motion-reduce:transition-none"
                                 >
                                   {roleCollapsed ? (
                                     <ChevronRight className="size-3 shrink-0" aria-hidden="true" />
@@ -614,7 +614,7 @@ export function ProjectRosterPanel({
                                       {i18n.formatNumber(role.activeRunCount)}
                                     </Badge>
                                   ) : null}
-                                  <span className="shrink-0 font-mono text-[10px] text-muted">
+                                  <span className="shrink-0 font-mono text-xs text-muted">
                                     {role.agents.length}
                                   </span>
                                 </button>
@@ -623,7 +623,7 @@ export function ProjectRosterPanel({
                                     {role.legacyRunCount > 0 ? (
                                       <p
                                         data-roster-legacy-fallback={role.legacyRunCount}
-                                        className="rounded-sm border border-warning-border bg-warning-bg px-1.5 py-1 text-[10px] text-warning"
+                                        className="rounded-sm border border-warning-border bg-warning-bg px-1.5 py-1 text-xs text-warning"
                                       >
                                         {t("hub.roster.legacyFallback", {
                                           count: i18n.formatNumber(role.legacyRunCount),

@@ -18,6 +18,7 @@ import {
   toCaptureApiError,
 } from "./errors";
 import { redactDesktopDraft, truncateText } from "./redaction";
+import { afterRecoveryWrites, RECOVERY_PREFIX } from "./recovery";
 import type {
   CaptureApi,
   CaptureDraftError,
@@ -83,6 +84,7 @@ export interface CaptureQueueOptions {
   /** Auto schedule retry timers and initial flush (default true). */
   autoSchedule?: boolean;
   onChange?: (snapshot: CaptureQueueSnapshot) => void;
+  onRecovery?: (draft: DesktopCaptureDraft) => Promise<void>;
 }
 
 function sortDrafts(drafts: DesktopCaptureDraft[]): DesktopCaptureDraft[] {
@@ -128,6 +130,7 @@ export class CaptureQueue {
   private readonly maxBackoffMs: number;
   private readonly autoSchedule: boolean;
   private readonly onChange?: (snapshot: CaptureQueueSnapshot) => void;
+  private readonly onRecovery?: (draft: DesktopCaptureDraft) => Promise<void>;
   private readonly listeners = new Set<(snapshot: CaptureQueueSnapshot) => void>();
   private readonly records = new Map<string, DesktopCaptureDraft>();
   private snapshot: CaptureQueueSnapshot = {
@@ -150,6 +153,7 @@ export class CaptureQueue {
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_BACKOFF_MAX_MS;
     this.autoSchedule = options.autoSchedule ?? true;
     this.onChange = options.onChange;
+    this.onRecovery = options.onRecovery;
   }
 
   getSnapshot(): CaptureQueueSnapshot {
@@ -196,6 +200,8 @@ export class CaptureQueue {
     let loaded: DesktopCaptureDraft[] = [];
     let storageError: string | null = null;
     try {
+      const writes = afterRecoveryWrites();
+      if (writes) await writes;
       loaded = await this.storage.list();
     } catch {
       storageError = "storage_error";
@@ -204,6 +210,10 @@ export class CaptureQueue {
     for (const candidate of loaded) {
       try {
         const draft = assertValidDesktopDraft(redactDesktopDraft(candidate));
+        if (draft.idempotency_key.startsWith(RECOVERY_PREFIX)) {
+          if (draft.upload_state === "local" && !draft.receipt) await this.onRecovery?.(draft);
+          continue;
+        }
         const normalized =
           draft.upload_state === "uploading"
             ? {

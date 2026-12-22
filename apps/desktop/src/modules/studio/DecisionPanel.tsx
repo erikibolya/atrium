@@ -241,19 +241,19 @@ export function DecisionPanel({
   if (humanOnlyBlocked) {
     return (
       <div data-decision-panel="true" className="grid gap-2">
-        <h3 className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+        <h3 className="inline-flex items-center gap-1 text-sm font-semibold text-primary">
           <Gavel className="size-3.5" aria-hidden="true" />
           {t("studio.decision.heading")}
         </h3>
         <div
           role="alert"
           data-decision-human-only="true"
-          className="flex items-start gap-2 rounded-sm border border-warning-border bg-warning-bg px-2 py-2 text-[11px] text-warning"
+          className="flex items-start gap-2 rounded-sm border border-warning-border bg-warning-bg px-2 py-2 text-sm text-warning"
         >
           <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
           <span>{t("studio.decision.humanOnly")}</span>
         </div>
-        <p className="text-[10px] text-muted">{t("studio.decision.noMerge")}</p>
+        <p className="text-xs text-muted">{t("studio.decision.noMerge")}</p>
       </div>
     );
   }
@@ -262,7 +262,7 @@ export function DecisionPanel({
     <div data-decision-panel="true" className="grid gap-3">
       <section className="grid gap-1.5">
         <div className="flex items-center justify-between gap-1">
-          <h3 className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          <h3 className="inline-flex items-center gap-1 text-sm font-semibold text-primary">
             <Gavel className="size-3.5" aria-hidden="true" />
             {t("studio.decision.heading")}
           </h3>
@@ -270,12 +270,12 @@ export function DecisionPanel({
             {t("studio.decision.humanOnlyShort")}
           </Badge>
         </div>
-        <p className="text-[10px] text-muted">{t("studio.decision.noMerge")}</p>
+        <p className="text-xs text-muted">{t("studio.decision.noMerge")}</p>
         {decideDisabled ? (
           <p
             role="alert"
             data-decision-gated="true"
-            className="rounded-sm border border-subtle bg-panel-raised px-2 py-1 text-[10px] text-secondary"
+            className="rounded-sm border border-subtle bg-panel-raised px-2 py-1 text-xs text-secondary"
           >
             {decideDeniedMessage(i18n, permissions.decideDeniedReason)}
           </p>
@@ -283,7 +283,7 @@ export function DecisionPanel({
       </section>
 
       <section className="grid gap-1.5" aria-label={t("studio.decision.variantSection")}>
-        <h4 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+        <h4 className="text-xs font-semibold text-secondary">
           {t("studio.decision.variantSection")}
         </h4>
         {!selectedVariant ? (
@@ -296,11 +296,11 @@ export function DecisionPanel({
                 {t(`studio.variant.state.${selectedVariant.state}` as const)}
               </Badge>
               {selectedVariant.state === "approved" ? (
-                <span className="text-[10px] text-success">{t("studio.decision.approvedBadge")}</span>
+                <span className="text-sm text-success">{t("studio.decision.approvedBadge")}</span>
               ) : null}
             </div>
             {study.selected_variant_id ? (
-              <p className="text-[10px] text-secondary">
+              <p className="text-xs text-secondary">
                 {t("studio.decision.selected", {
                   name: variantNames.get(study.selected_variant_id) ?? shortId(study.selected_variant_id),
                 })}
@@ -343,26 +343,26 @@ export function DecisionPanel({
                 </Button>
               </div>
             ) : selectedVariant.state === "ready" ? (
-              <p className="text-[10px] text-muted">{t("studio.decision.variantNotReady")}</p>
+              <p className="text-xs text-muted">{t("studio.decision.variantNotReady")}</p>
             ) : null}
           </div>
         )}
         {approvedNotice && !handoff ? (
-          <p role="status" className="text-[10px] text-secondary">
+          <p role="status" className="text-xs text-secondary">
             {t("studio.decision.approvedNoHandoff")}
           </p>
         ) : null}
       </section>
 
       <section className="grid gap-1.5" aria-label={t("studio.decision.handoffSection")}>
-        <h4 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+        <h4 className="text-xs font-semibold text-secondary">
           {t("studio.decision.handoffSection")}
         </h4>
         {handoff ? (
           <div
             data-handoff-result="true"
             data-handoff-pending-rebuild={handoff.handoff.pending_rebuild ? "true" : "false"}
-            className="grid gap-1 rounded-sm border border-success-border bg-success-bg px-2 py-1.5 text-[11px] text-success"
+            className="grid gap-1 rounded-sm border border-success-border bg-success-bg px-2 py-1.5 text-sm text-success"
           >
             <span className="inline-flex items-center gap-1 font-semibold">
               <CheckCircle2 className="size-3.5" aria-hidden="true" />
@@ -371,10 +371,10 @@ export function DecisionPanel({
             <span className="text-primary" data-handoff-task-title="true">
               {t("studio.decision.handoffTask", { title: handoff.implementation_task.title })}
             </span>
-            <span className="font-mono text-[10px] text-secondary" data-handoff-task-id={handoff.implementation_task.id}>
+            <span className="font-mono text-xs text-secondary" data-handoff-task-id={handoff.implementation_task.id}>
               {handoff.implementation_task.id}
             </span>
-            <span className="text-[10px] text-secondary">
+            <span className="text-xs text-secondary">
               {t("studio.decision.handoffReferences", {
                 count: handoff.handoff.references.length,
               })}
@@ -382,13 +382,13 @@ export function DecisionPanel({
             {handoff.handoff.pending_rebuild ? (
               <span
                 role="alert"
-                className="rounded-sm border border-warning-border bg-warning-bg px-1.5 py-0.5 text-[10px] text-warning"
+                className="rounded-sm border border-warning-border bg-warning-bg px-1.5 py-0.5 text-sm text-warning"
               >
                 {t("studio.decision.handoffPendingRebuild")}
               </span>
             ) : null}
             {handoff.replayed ? (
-              <span className="text-[10px] text-secondary">{t("studio.decision.handoffReplayed")}</span>
+              <span className="text-xs text-secondary">{t("studio.decision.handoffReplayed")}</span>
             ) : null}
             {onOpenTask ? (
               <div>
@@ -409,7 +409,7 @@ export function DecisionPanel({
           </div>
         ) : (
           <div className="grid gap-1.5 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5">
-            <p className="text-[10px] leading-relaxed text-secondary">
+            <p className="text-xs leading-relaxed text-secondary">
               {t("studio.decision.handoffDesc")}
             </p>
             {study.state === "approved" && approvedVariant ? (
@@ -427,7 +427,7 @@ export function DecisionPanel({
                 </Button>
               </div>
             ) : (
-              <p className="text-[10px] text-muted">{t("studio.decision.handoffNeedApproval")}</p>
+              <p className="text-xs text-muted">{t("studio.decision.handoffNeedApproval")}</p>
             )}
           </div>
         )}
@@ -435,7 +435,7 @@ export function DecisionPanel({
           <div
             role="alert"
             data-handoff-error="true"
-            className="grid gap-1 rounded-sm border border-danger-border bg-danger-bg px-2 py-1.5 text-[10px] text-danger"
+            className="grid gap-1 rounded-sm border border-danger-border bg-danger-bg px-2 py-1.5 text-sm text-danger"
           >
             <span>
               {t("studio.decision.handoffError")} {localizedError(i18n, handoffError)}
@@ -458,7 +458,7 @@ export function DecisionPanel({
       </section>
 
       <section className="grid gap-1.5" data-decision-history="true">
-        <h4 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+        <h4 className="text-xs font-semibold text-secondary">
           {t("studio.decision.history")}
         </h4>
         {sortedDecisions.length === 0 ? (
@@ -470,7 +470,7 @@ export function DecisionPanel({
                 key={decision.id}
                 data-decision-id={decision.id}
                 data-decision-kind={decision.decision}
-                className="grid gap-1 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-[10px]"
+                className="grid gap-1 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-xs"
               >
                 <span className="flex flex-wrap items-center gap-1.5">
                   <Badge variant="brand" className="px-1 py-0 text-[9px]">
@@ -492,7 +492,7 @@ export function DecisionPanel({
                   </span>
                 </span>
                 {decision.feedback ? (
-                  <span className="whitespace-pre-wrap break-words text-[11px] text-secondary">
+                  <span className="whitespace-pre-wrap break-words text-xs text-secondary">
                     {decision.feedback}
                   </span>
                 ) : null}
@@ -540,7 +540,7 @@ export function DecisionPanel({
               ))}
             </ul>
             {dialog?.type === "approve_variant" ? (
-              <label className="flex items-start gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-[11px] text-secondary">
+              <label className="flex items-start gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-xs text-secondary">
                 <input
                   type="checkbox"
                   checked={handoffOnApprove}
@@ -550,7 +550,7 @@ export function DecisionPanel({
                 />
                 <span className="grid gap-0.5">
                   <span className="text-primary">{t("studio.decision.handoffCheckbox")}</span>
-                  <span className="text-[10px] text-muted">{t("studio.decision.handoffHint")}</span>
+                  <span className="text-xs text-muted">{t("studio.decision.handoffHint")}</span>
                 </span>
               </label>
             ) : null}
@@ -572,7 +572,7 @@ export function DecisionPanel({
               />
             </label>
             {dialog?.type === "reject_variant" ? (
-              <p className="inline-flex items-center gap-1 text-[10px] text-muted">
+              <p className="inline-flex items-center gap-1 text-xs text-muted">
                 <AlertTriangle className="size-3 text-warning" aria-hidden="true" />
                 {t("studio.decision.requiresBullet")}
               </p>

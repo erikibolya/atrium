@@ -560,7 +560,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
               >
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="font-medium text-primary">{role.name}</span>
-                  <span className="font-mono text-[10px] text-muted">{role.key}</span>
+                  <span className="font-mono text-xs text-muted">{role.key}</span>
                   <Badge variant={role.team_id ? "info" : "outline"}>
                     {role.team_id
                       ? role.team_name || teamName(role.team_id) || role.team_id
@@ -582,7 +582,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                     </Button>
                   ) : null}
                 </div>
-                <p className="text-[11px] text-muted">
+                <p className="text-xs text-muted">
                   {role.agent_name || "—"}
                   {role.model ? ` · ${role.model}` : ""}
                   {Object.keys(role.permissions ?? {}).length > 0
@@ -608,7 +608,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
           <Badge variant="outline" data-agent-count={agents.length}>
             {i18n.formatNumber(agents.length)}
           </Badge>
-          <span className="text-[11px] text-muted" data-agent-capacity={activeCount}>
+          <span className="text-xs text-muted" data-agent-capacity={activeCount}>
             {t("agents.capacity", {
               active: i18n.formatNumber(activeCount),
               max: i18n.formatNumber(MAX_ACTIVE_AGENTS),
@@ -701,7 +701,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                       ? t("agents.statusActive")
                       : t("agents.statusDisabled")}
                   </Badge>
-                  <span className="font-mono text-[10px] text-muted">
+                  <span className="font-mono text-xs text-muted">
                     {agent.role_key ?? "—"}
                   </span>
                   {agent.role_key === "orchestrator" ? (
@@ -719,7 +719,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                   ) : null}
                   {agent.avatar ? <Badge variant="info">{agent.avatar}</Badge> : null}
                   {agent.model ? (
-                    <span className="text-[11px] text-muted">{agent.model}</span>
+                    <span className="text-xs text-muted">{agent.model}</span>
                   ) : null}
                 </div>
                 {canManage ? (

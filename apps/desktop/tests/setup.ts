@@ -18,6 +18,31 @@ if (typeof window !== "undefined") {
   if (typeof Element.prototype.scrollIntoView !== "function") {
     Element.prototype.scrollIntoView = vi.fn();
   }
+  if (!("DOMMatrixReadOnly" in window)) {
+    class DOMMatrixReadOnlyStub {
+      m22 = 1;
+      constructor(_transform?: string) {}
+    }
+    Object.defineProperty(window, "DOMMatrixReadOnly", {
+      writable: true,
+      configurable: true,
+      value: DOMMatrixReadOnlyStub,
+    });
+    Object.defineProperty(globalThis, "DOMMatrixReadOnly", {
+      writable: true,
+      configurable: true,
+      value: DOMMatrixReadOnlyStub,
+    });
+  }
+  const svgProto =
+    typeof SVGElement !== "undefined"
+      ? (SVGElement.prototype as unknown as {
+          getBBox?: () => { x: number; y: number; width: number; height: number };
+        })
+      : null;
+  if (svgProto && typeof svgProto.getBBox !== "function") {
+    svgProto.getBBox = () => ({ x: 0, y: 0, width: 120, height: 48 });
+  }
   if (!HTMLElement.prototype.hasPointerCapture) {
     HTMLElement.prototype.hasPointerCapture = vi.fn(() => false);
   }

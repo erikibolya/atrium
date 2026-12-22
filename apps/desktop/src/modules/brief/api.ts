@@ -2,6 +2,7 @@ import type {
   BriefApi,
   BriefApiErrorShape,
   BriefDocumentView,
+  BriefIndexEntry,
   BriefLinkKindView,
   BriefLinkView,
   BriefReviewView,
@@ -178,6 +179,10 @@ async function send<T>(
     response = await transport(request);
   } catch (error) {
     if (error instanceof BriefApiError) throw error;
+    // The Tauri proxy rejects HTTP errors before returning a response.
+    if (error instanceof Error && "status" in error && typeof error.status === "number") {
+      throw new BriefApiError(error.status, error as BriefApiErrorShape);
+    }
     throw new BriefApiError(null, {
       code: "network_error",
       message: error instanceof Error ? error.message : "Network request failed.",
@@ -199,6 +204,16 @@ function briefPath(projectId: string, briefId?: string, suffix = ""): string {
 /** Creates the wire-accurate Brief API over an injectable transport. */
 export function createBriefApi(transport: BriefTransport): BriefApi {
   return {
+    async listBriefIndex(projectId, cursor) {
+      return (await send<CursorPage<BriefIndexEntry>>(transport, {
+        method: "GET", path: briefPath(projectId, undefined, "/index"), query: { limit: 100, cursor },
+      })).data;
+    },
+    async classifyBrief(projectId, briefId, input) {
+      return (await send<BriefIndexEntry>(transport, {
+        method: "PATCH", path: briefPath(projectId, briefId, "/classification"), body: input,
+      })).data;
+    },
     async listBriefs(projectId, query = {}) {
       const { data } = await send<CursorPage<BriefDocumentView>>(transport, {
         method: "GET",
@@ -238,11 +253,11 @@ export function createBriefApi(transport: BriefTransport): BriefApi {
       });
       return data;
     },
-    async listRevisions(projectId, briefId) {
+    async listRevisions(projectId, briefId, query = {}) {
       const { data } = await send<CursorPage<BriefRevisionView>>(transport, {
         method: "GET",
         path: briefPath(projectId, briefId, "/revisions"),
-        query: { limit: 100 },
+        query: { limit: 100, ...query },
       });
       return data;
     },

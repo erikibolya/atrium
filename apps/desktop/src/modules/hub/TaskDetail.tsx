@@ -777,7 +777,7 @@ export function TaskDetail({
                       <span className="min-w-0 break-all text-primary">
                         {dependency?.title ?? t("task.dependency.unknown", { id: dependencyId })}
                       </span>
-                      <span className="font-mono text-[10px] text-muted">{dependencyId}</span>
+                      <span className="font-mono text-xs text-muted">{dependencyId}</span>
                       {dependency ? (
                         <Badge variant={taskStatusTone[dependency.status]}>
                           {t(`status.${dependency.status}`)}
@@ -785,7 +785,7 @@ export function TaskDetail({
                       ) : null}
                       <span
                         className={cn(
-                          "ml-auto text-[11px]",
+                          "ml-auto text-xs",
                           done ? "text-success" : "text-warning",
                         )}
                       >
@@ -881,7 +881,7 @@ export function TaskDetail({
                       <Badge variant="outline">{t(`feedback.source.${decision.source}`)}</Badge>
                       <span className="text-muted">{i18n.formatDate(decision.created_at)}</span>
                       {decision.feedback_signature ? (
-                        <span className="font-mono text-[10px] text-muted" title={decision.feedback_signature}>
+                        <span className="font-mono text-xs text-muted" title={decision.feedback_signature}>
                           {t("feedback.signature", { signature: decision.feedback_signature.slice(0, 12) })}
                         </span>
                       ) : null}
@@ -895,7 +895,7 @@ export function TaskDetail({
                         <ul className="list-disc pl-4 text-primary">
                           {decision.findings.map((finding, index) => (
                             <li key={`${decision.id}-${index}`} className="break-words">
-                              <span className="font-mono text-[10px] text-muted">
+                              <span className="font-mono text-xs text-muted">
                                 {finding.file}
                                 {finding.line ? `:${finding.line}` : ""} ({finding.severity})
                               </span>{" "}
@@ -970,7 +970,7 @@ export function TaskDetail({
                         {t(`status.${run.status}`)}
                       </Badge>
                       <span className="text-muted">{i18n.formatDate(run.created_at)}</span>
-                      <span className="ml-auto font-mono text-[10px] text-muted">
+                      <span className="ml-auto font-mono text-xs text-muted">
                         {run.worker_id ?? t("runs.unassigned")}
                       </span>
                     </button>
@@ -1328,7 +1328,7 @@ export function TaskDetail({
               <legend className="px-1 text-xs font-semibold text-secondary">
                 {t("task.editDependencies")}
               </legend>
-              <p className="text-[11px] text-muted">{t("task.editDependenciesHint")}</p>
+              <p className="text-xs text-muted">{t("task.editDependenciesHint")}</p>
               {dependencyCandidates.length === 0 ? (
                 <p className="text-xs text-muted">{t("task.editDependenciesEmpty")}</p>
               ) : (
@@ -1507,7 +1507,7 @@ function ArtifactEvidenceItem({
           </Badge>
         </>
       ) : null}
-      <div className="font-mono text-[10px] text-muted">{artifact.sha256}</div>
+      <div className="font-mono text-xs text-muted">{artifact.sha256}</div>
       <div className="mt-1">
         <Button
           variant="ghost"
@@ -1521,14 +1521,14 @@ function ArtifactEvidenceItem({
         </Button>
       </div>
       {error ? (
-        <p role="alert" className="mt-1 text-[11px] text-danger">
+        <p role="alert" className="mt-1 text-xs text-danger">
           {t("runs.artifactDetailsError")}
         </p>
       ) : null}
       {metadata ? (
         <div
           data-artifact-metadata={artifact.id}
-          className="mt-1 rounded-sm border border-subtle bg-panel px-2 py-1 text-[11px] text-secondary"
+          className="mt-1 rounded-sm border border-subtle bg-panel px-2 py-1 text-xs text-secondary"
         >
           <p>
             {t("runs.artifactKind")}: {metadata.kind ?? artifact.kind ?? "—"} · rev{" "}
@@ -1572,7 +1572,7 @@ function PanelSection({
 function MetaItem({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0">
-      <dt className="text-[10px] uppercase tracking-wide text-muted">{label}</dt>
+      <dt className="text-xs uppercase tracking-wide text-muted">{label}</dt>
       <dd className="break-words text-primary">{value}</dd>
     </div>
   );
@@ -1666,20 +1666,20 @@ function RunEvidencePanel({
             </h4>
             {evidence.prompt.agent_prompt_excerpt ? (
               <div data-run-prompt="agent">
-                <h5 className="text-[10px] uppercase tracking-wide text-muted">
+                <h5 className="text-xs uppercase tracking-wide text-muted">
                   {t("runs.agentPrompt")}
                 </h5>
-                <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[11px] text-primary">
+                <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-xs text-primary">
                   {evidence.prompt.agent_prompt_excerpt}
                 </pre>
               </div>
             ) : null}
             {evidence.prompt.reviewer_prompt_excerpt ? (
               <div data-run-prompt="reviewer">
-                <h5 className="text-[10px] uppercase tracking-wide text-muted">
+                <h5 className="text-xs uppercase tracking-wide text-muted">
                   {t("runs.reviewerPrompt")}
                 </h5>
-                <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[11px] text-primary">
+                <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-xs text-primary">
                   {evidence.prompt.reviewer_prompt_excerpt}
                 </pre>
               </div>
@@ -1687,10 +1687,10 @@ function RunEvidencePanel({
             {evidence.prompt.agent_citations.length > 0 ||
             evidence.prompt.reviewer_citations.length > 0 ? (
               <div data-run-citations="true">
-                <h5 className="text-[10px] uppercase tracking-wide text-muted">
+                <h5 className="text-xs uppercase tracking-wide text-muted">
                   {t("runs.knowledgeCitations")}
                 </h5>
-                <ul className="list-disc pl-4 text-[11px] text-primary">
+                <ul className="list-disc pl-4 text-xs text-primary">
                   {[
                     ...evidence.prompt.agent_citations,
                     ...evidence.prompt.reviewer_citations,
@@ -1709,7 +1709,7 @@ function RunEvidencePanel({
             {evidence.diff_stat ? (
               <div>
                 <h4 className="mb-1 text-xs font-semibold text-secondary">{t("runs.diffStat")}</h4>
-                <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[11px] text-primary">
+                <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-xs text-primary">
                   {evidence.diff_stat}
                 </pre>
               </div>
@@ -1717,7 +1717,7 @@ function RunEvidencePanel({
             {evidence.changed_files.length > 0 ? (
               <div>
                 <h4 className="mb-1 text-xs font-semibold text-secondary">{t("runs.changedFiles")}</h4>
-                <ul className="list-disc pl-4 font-mono text-[11px] text-primary">
+                <ul className="list-disc pl-4 font-mono text-xs text-primary">
                   {evidence.changed_files.map((file) => (
                     <li key={file} className="break-all">
                       {file}
@@ -1743,10 +1743,10 @@ function RunEvidencePanel({
               ) : null}
             </div>
             {evidence.verify.command ? (
-              <p className="font-mono text-[11px] text-secondary">{evidence.verify.command}</p>
+              <p className="font-mono text-xs text-secondary">{evidence.verify.command}</p>
             ) : null}
-            <h5 className="mt-1 text-[10px] uppercase tracking-wide text-muted">{t("runs.verifyOutput")}</h5>
-            <pre className="max-h-48 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[11px] text-primary">
+            <h5 className="mt-1 text-xs uppercase tracking-wide text-muted">{t("runs.verifyOutput")}</h5>
+            <pre className="max-h-48 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-xs text-primary">
               {evidence.verify.output ?? "—"}
             </pre>
           </div>
@@ -1881,14 +1881,14 @@ function RunEvidencePanel({
                 className="rounded-sm border border-subtle bg-panel-raised px-2 py-1"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-mono text-[10px] text-muted">#{event.seq}</span>
+                  <span className="font-mono text-xs text-muted">#{event.seq}</span>
                   <span className="font-medium text-primary">{event.type}</span>
                   <span className="text-muted">{i18n.formatDate(event.occurred_at)}</span>
                   <span className="ml-auto text-muted">
                     {event.actor.kind}: {event.actor.id}
                   </span>
                 </div>
-                <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-secondary">
+                <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-all font-mono text-xs text-secondary">
                   {truncateText(JSON.stringify(event.payload))}
                 </pre>
               </li>
@@ -1920,7 +1920,7 @@ function ReviewSummary({
       </div>
       {review.reviewer_verdict ? (
         <div className="rounded-sm border border-subtle bg-panel-raised p-2">
-          <p className="text-[10px] uppercase tracking-wide text-muted">{t("review.agentVerdict")}</p>
+          <p className="text-xs uppercase tracking-wide text-muted">{t("review.agentVerdict")}</p>
           <p className="text-primary">
             {t("review.reviewerVerdict")}:{" "}
             <span className="font-semibold">{String(review.reviewer_verdict)}</span>
@@ -1934,7 +1934,7 @@ function ReviewSummary({
             <ul className="mt-1 list-disc pl-4 text-secondary">
               {review.reviewer_findings.map((finding, index) => (
                 <li key={index} className="break-words">
-                  <span className="font-mono text-[10px] text-muted">
+                  <span className="font-mono text-xs text-muted">
                     {finding.file}
                     {finding.line ? `:${finding.line}` : ""} ({finding.severity})
                   </span>{" "}
@@ -1947,7 +1947,7 @@ function ReviewSummary({
       ) : null}
       {review.latest_decision ? (
         <div className="rounded-sm border border-subtle bg-panel-raised p-2" data-latest-decision={review.latest_decision.verdict}>
-          <p className="text-[10px] uppercase tracking-wide text-muted">{t("review.latestDecision")}</p>
+          <p className="text-xs uppercase tracking-wide text-muted">{t("review.latestDecision")}</p>
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge
               variant={

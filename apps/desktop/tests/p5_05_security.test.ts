@@ -181,11 +181,16 @@ describe("P5-05 desktop capture security gates (static)", () => {
       "@atrium/annotations",
       "@atrium/tokens",
       "@atrium/ui",
+      "@dagrejs/dagre",
       "@tanstack/react-query",
+      "@tanstack/react-virtual",
       "@tauri-apps/api",
+      "@xyflow/react",
+      "dompurify",
       "lucide-react",
       "react",
       "react-dom",
+      "zod",
     ]);
     const readme = readFileSync(path.join(captureUiRoot, "README.md"), "utf8");
     expect(readme).toContain("captureRouteDescriptor");

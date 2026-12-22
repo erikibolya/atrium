@@ -5,6 +5,11 @@ feature without an automated test; no bug fix without a regression test that fai
 
 ## Test layers
 
+Desktop 0.1.2: `scripts/desktop-release/tests/release-scripts.test.mjs` verifies version
+stamping against the package version, channel checks and artifact packaging.
+`brief-contents.test.tsx`, `brief_recovery.test.tsx`, `p10_brief_workspace.test.tsx`,
+`p6_03_hub_core_ui.test.tsx` and `capture-layout.test.ts` cover the main changes.
+
 Headless controls: `p2_07_cli.rs` runs the CLI against Axum and PostgreSQL, including
 MCP negotiation, scoped loop reads, pause/resume, daily budget changes and stale revisions.
 `p3_07_http.rs` covers OpenCode metadata and protocol negotiation. `cli_transport.rs`

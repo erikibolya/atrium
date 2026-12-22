@@ -1,4 +1,5 @@
 import * as React from "react";
+import { version as desktopVersion } from "../../../package.json";
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import {
   ExternalLink,
@@ -11,6 +12,12 @@ import {
 import {
   ActivityRail,
   AppShell,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   CommandPalette,
   CommandPaletteFooter,
   CommandPaletteGroup,
@@ -70,6 +77,8 @@ import {
 } from "../../modules/capture/connection";
 import {
   HubI18nProvider,
+  ArchiveWarning,
+  useHubProjects,
   ProjectSettingsDialog,
   createHubApi,
   derivePermissions,
@@ -409,6 +418,24 @@ export function RuntimeShell({
   const notificationsFetchedProjectRef = React.useRef<string | null>(null);
   const profile = auth.profile ?? undefined;
   const profileId = profile?.id;
+  const [activeModule, setActiveModule] = React.useState<ModuleId>(
+    () => moduleForWindowLabel(windowLabel).id,
+  );
+  const accountId = auth.session?.account.id;
+  const recoveryOwner = profileId && accountId ? JSON.stringify([profileId, profile?.server_url, accountId]) : undefined;
+  const densityKey = ["desktop-density", profileId, accountId] as const;
+  const density = useQuery({
+    queryKey: densityKey,
+    enabled: Boolean(profileId && accountId && activeModule !== "hub"),
+    queryFn: async () => (await hubApi.getPreferences()).preferences.density,
+    staleTime: 60_000,
+    retry: false,
+  });
+  React.useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.dataset.density = density.data ?? "comfortable";
+    return () => { delete root.dataset.density; };
+  }, [density.data]);
   const attentionQuery = useQuery({
     queryKey: queryKeys.needsAttention(selectedProjectId ?? undefined),
     queryFn: async () => {
@@ -456,9 +483,25 @@ export function RuntimeShell({
     attentionQuery.isError,
   ]);
   const [hubTaskId, setHubTaskId] = React.useState<string | null>(null);
-  const [activeModule, setActiveModule] = React.useState<ModuleId>(
-    () => moduleForWindowLabel(windowLabel).id,
-  );
+  const dirtyRef = React.useRef(false);
+  const discardRecoveryRef = React.useRef<(() => void) | null>(null);
+  const onDirtyChange = React.useCallback((dirty: boolean) => {
+    dirtyRef.current = dirty;
+  }, []);
+  const [pendingNavigation, setPendingNavigation] = React.useState<(() => void) | null>(null);
+  // Capture owns a local draft independent of the shell project. Remount only on discard.
+  const [captureGeneration, resetCapture] = React.useReducer((value: number) => value + 1, 0);
+  const navigate = React.useCallback((apply: () => void) => {
+    if (dirtyRef.current) {
+      setPendingNavigation((current) => current ?? apply);
+    } else {
+      apply();
+    }
+  }, []);
+  React.useLayoutEffect(() => {
+    dirtyRef.current = false;
+    setPendingNavigation(null);
+  }, [activeModule]);
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [projectSettingsOpen, setProjectSettingsOpen] = React.useState(false);
@@ -467,13 +510,16 @@ export function RuntimeShell({
   const [permissionState, setPermissionState] = React.useState("unavailable");
 
   // Shared project list (active + archived) with HubModule/RuntimeHub.
-  const projectsQuery = useQuery({
-    queryKey: queryKeys.projects,
-    queryFn: (): Promise<ProjectView[]> => hubApi.listProjects(),
-  });
+  const projectsQuery = useHubProjects(hubApi);
   const projects = projectsQuery.data ?? [];
+  const defaultProject = projects.find(project => project.status !== "archived") ?? projects[0];
+  const studioRouteProjectId = studioRouteParams.projectId ?? defaultProject?.id;
   const selectedProject =
     projects.find((project) => project.id === selectedProjectId) ?? null;
+  const briefProject = React.useMemo(
+    () => selectedProject ? { id: selectedProject.id, name: selectedProject.name } : null,
+    [selectedProject],
+  );
   const shellPermissions = React.useMemo(() => {
     const session = auth.session
       ? ({
@@ -503,12 +549,15 @@ export function RuntimeShell({
       return;
     }
     const next =
-      projects.find((project) => project.status !== "archived") ?? projects[0] ?? null;
+      (!selectedProjectId && windowLabel === "studio"
+        ? projects.find(project => project.id === studioRouteParams.projectId)
+        : undefined) ??
+      defaultProject;
     if (next && next.id !== selectedProjectId) {
       setSelectedProjectId(next.id);
       setHubTaskId(null);
     }
-  }, [projects, projectsQuery.isPending, selectedProjectId]);
+  }, [projects, projectsQuery.isPending, selectedProjectId, studioRouteParams, windowLabel, defaultProject]);
 
   React.useEffect(() => {
     document.title = activeModule === "hub" ? "Atrium" : moduleForLabel(activeModule).productName;
@@ -696,14 +745,22 @@ export function RuntimeShell({
         void runtime.native.windowOpen(action.window).catch(() => undefined);
         return;
       }
-      setActiveModule(moduleForWindowLabel(action.window).id);
-      if (action.project_id) setSelectedProjectId(action.project_id);
-      setHubTaskId(action.task_id ?? null);
-      toastRef.current({
-        title: translate(localeRef.current, "shell.deepLink.opened"),
-        description: action.task_id ?? action.run_id ?? action.round_id ?? action.project_id,
-        variant: "info",
-      });
+      const target = moduleForWindowLabel(action.window).id;
+      const open = () => {
+        setActiveModule(target);
+        if (action.project_id) setSelectedProjectId(action.project_id);
+        setHubTaskId(action.task_id ?? null);
+        toastRef.current({
+          title: translate(localeRef.current, "shell.deepLink.opened"),
+          description: action.task_id ?? action.run_id ?? action.round_id ?? action.project_id,
+          variant: "info",
+        });
+      };
+      if (target !== activeModule || (action.project_id && action.project_id !== selectedProjectRef.current)) {
+        navigate(open);
+      } else {
+        open();
+      }
     });
     register(SETTINGS_EVENTS.checkUpdates, () => {
       void runtime.native
@@ -723,23 +780,30 @@ export function RuntimeShell({
       disposed = true;
       for (const unsubscribe of unsubscribers) unsubscribe();
     };
-  }, [runtime.native, windowLabel]);
+  }, [runtime.native, windowLabel, activeModule, navigate]);
+
+  const openOps = async () => {
+    try {
+      const serverUrl = profile?.server_url;
+      if (!serverUrl) throw new Error("Missing server URL");
+      const context = selectedProject ? `?project_id=${encodeURIComponent(selectedProject.id)}` : "";
+      await runtime.native.externalOpen(`${serverUrl.replace(/\/+$/, "")}/ops${context}`);
+      toast({ title: t("shell.toast.ops"), description: t("shell.toast.opsBody"), variant: "info" });
+    } catch {
+      toast({
+        title: locale === "cs" ? "Atrium Ops se nepodařilo otevřít." : "Could not open Atrium Ops.",
+        variant: "danger",
+      });
+    }
+  };
 
   const handleSelectModule = (id: string) => {
     const module = moduleForLabel(id);
     if (module.id === "ops") {
-      const serverUrl = profile?.server_url;
-      if (serverUrl) {
-        void runtime.native.externalOpen(`${serverUrl}/ops`).catch(() => undefined);
-      }
-      toast({
-        title: t("shell.toast.ops"),
-        description: t("shell.toast.opsBody"),
-        variant: "info",
-      });
+      void openOps();
       return;
     }
-    setActiveModule(module.id);
+    if (module.id !== activeModule) navigate(() => setActiveModule(module.id));
   };
 
   const handleDetachModule = (id: string) => {
@@ -754,23 +818,27 @@ export function RuntimeShell({
   };
 
   const openHubTask = (projectId: string | undefined, taskId: string | undefined) => {
-    if (projectId) setSelectedProjectId(projectId);
-    if (taskId) setHubTaskId(taskId);
-    setActiveModule("hub");
+    navigate(() => {
+      if (projectId) setSelectedProjectId(projectId);
+      setHubTaskId(taskId ?? null);
+      setActiveModule("hub");
+    });
   };
 
   const handleShellSelectProject = (projectId: string) => {
     if (projectId === selectedProjectId) return;
-    setHubTaskId(null);
-    setSelectedProjectId(projectId);
-    const project = projects.find((item) => item.id === projectId);
-    if (project) {
-      toast({
-        title: t("shell.project.switched"),
-        description: t("shell.project.switchedBody", { project: project.name }),
-        variant: "success",
-      });
-    }
+    navigate(() => {
+      setHubTaskId(null);
+      setSelectedProjectId(projectId);
+      const project = projects.find((item) => item.id === projectId);
+      if (project) {
+        toast({
+          title: t("shell.project.switched"),
+          description: t("shell.project.switchedBody", { project: project.name }),
+          variant: "success",
+        });
+      }
+    });
   };
 
   const handleProjectCreated = (created: ProjectView) => {
@@ -779,8 +847,10 @@ export function RuntimeShell({
       return [created, ...list.filter((project) => project.id !== created.id)];
     });
     void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
-    setHubTaskId(null);
-    setSelectedProjectId(created.id);
+    navigate(() => {
+      setHubTaskId(null);
+      setSelectedProjectId(created.id);
+    });
     setCreateProjectOpen(false);
     toast({
       title: t("shell.project.created"),
@@ -832,7 +902,7 @@ export function RuntimeShell({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [windowLabel, runtime.native, profile?.server_url, t]);
+  }, [windowLabel, runtime.native, profile?.server_url, t, activeModule, navigate]);
 
   const handlePaletteTheme = (themeId: string, themeName: string) => {
     setPreference(themeId);
@@ -870,7 +940,7 @@ export function RuntimeShell({
   const accountLabel = t("shell.account.label", { name: displayName });
   const connection = combineConnectionState(accountConnection, projectConnection);
   const connectionTone = CONNECTION_TONE[connection];
-  const moduleConnectionSlot = connectionPill(
+  const moduleConnectionSlot = connection === "live" ? null : connectionPill(
     connection,
     t(connectionKey(connection)),
     locale,
@@ -890,6 +960,7 @@ export function RuntimeShell({
     projectLoadError: projectsQuery.isError ? "projects_load_failed" : null,
   };
   const studioRuntime = {
+    onSelectProject: handleShellSelectProject,
     session: studioSession,
     projects: studioProjects,
     locale,
@@ -1116,7 +1187,7 @@ export function RuntimeShell({
                   })}
                 </StatusBarItem>
                 <StatusBarItem className="hidden md:inline-flex">
-                  {t("shell.status.version", { version: "0.1.0" })}
+                  {t("shell.status.version", { version: desktopVersion })}
                 </StatusBarItem>
                 <StatusBarItem icon={<Layers aria-hidden="true" />}>
                   {t("shell.status.zoom")}
@@ -1126,6 +1197,9 @@ export function RuntimeShell({
           />
         }
       >
+        {activeModule !== "hub" && projectsQuery.archiveError && (
+          <HubI18nProvider locale={locale}><ArchiveWarning query={projectsQuery} /></HubI18nProvider>
+        )}
         {activeModule === "hub" ? (
           <RuntimeHub
             apiClient={apiClient}
@@ -1138,6 +1212,7 @@ export function RuntimeShell({
             initialTaskId={hubTaskId}
             locale={locale}
             onOpenModule={handleHubOpenModule}
+            onPreferencesSynced={prefs => queryClient.setQueryData(densityKey, prefs.density)}
             connectionSlot={moduleConnectionSlot}
           />
         ) : null}
@@ -1145,9 +1220,13 @@ export function RuntimeShell({
           <ModuleErrorBoundary key="design" title="Atrium Design" {...errorBoundaryLabels}>
             <StudioModule
               api={studioApi}
+              onOpenBrief={projectId => navigate(() => {
+                setSelectedProjectId(projectId);
+                setActiveModule("brief");
+              })}
               locale={locale}
-              initialProjectId={studioRouteParams.projectId ?? selectedProjectId ?? undefined}
-              initialStudyId={studioRouteParams.studyId}
+              initialProjectId={selectedProjectId ?? undefined}
+              initialStudyId={selectedProjectId === studioRouteProjectId ? studioRouteParams.studyId : undefined}
               runtime={studioRuntime}
               onHandoffCreated={() => {
                 void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
@@ -1159,6 +1238,10 @@ export function RuntimeShell({
         {activeModule === "capture" ? (
           <ModuleErrorBoundary key="capture" title="Atrium Capture" {...errorBoundaryLabels}>
             <CaptureModule
+              key={captureGeneration}
+              accountId={recoveryOwner}
+              discardRecoveryRef={discardRecoveryRef}
+              onDirtyChange={onDirtyChange}
               provider={captureDefaults.provider}
               api={captureDefaults.api}
               storage={captureDefaults.storage}
@@ -1184,15 +1267,17 @@ export function RuntimeShell({
         {activeModule === "brief" ? (
           <ModuleErrorBoundary key="brief" title="Atrium Brief" {...errorBoundaryLabels}>
             <BriefModule
+              discardRecoveryRef={discardRecoveryRef}
+              accountId={recoveryOwner}
+              canManageDocuments={shellPermissions.canManageSettings && selectedProject?.status === "active"}
+              onDirtyChange={onDirtyChange}
               authStatus={auth.phase}
               connection={briefConnectionState(connection)}
-              project={
-                selectedProject ? { id: selectedProject.id, name: selectedProject.name } : null
-              }
+              project={briefProject}
               locale={locale}
-              version="0.1.0"
+              version={desktopVersion}
               connectionSlot={moduleConnectionSlot}
-              onBackToHub={() => setActiveModule("hub")}
+              onBackToHub={() => handleSelectModule("hub")}
               api={briefApi}
               onOpenTask={(taskId) => openHubTask(selectedProjectId ?? undefined, taskId)}
               className="min-h-0 flex-1"
@@ -1200,6 +1285,31 @@ export function RuntimeShell({
           </ModuleErrorBoundary>
         ) : null}
       </AppShell>
+
+      <Dialog open={pendingNavigation !== null} onOpenChange={open => {
+        if (!open) setPendingNavigation(null);
+      }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {locale === "cs" ? "Zahodit neuložené změny?" : "Discard unsaved changes?"}
+            </DialogTitle>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setPendingNavigation(null)}>
+              {locale === "cs" ? "Pokračovat v úpravách" : "Keep editing"}
+            </Button>
+            <Button onClick={() => {
+              setPendingNavigation(null);
+              discardRecoveryRef.current?.();
+              if (activeModule === "capture") resetCapture();
+              pendingNavigation?.();
+            }}>
+              {locale === "cs" ? "Zahodit změny" : "Discard changes"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {notificationsOpen ? (
         <NotificationCenter

@@ -16,7 +16,7 @@ body {
 }
 
 body {
-  min-width: 260px;
+  overflow-wrap: anywhere;
   min-height: 100vh;
   display: flex;
   flex-direction: column;
@@ -558,6 +558,40 @@ code {
   border-top: 1px solid var(--atrium-border-subtle);
   color: var(--atrium-text-muted);
   font-size: var(--atrium-text-xs);
+}
+
+.diagnostics {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  padding: var(--atrium-space-2);
+  gap: var(--atrium-space-2);
+  border: 1px solid var(--atrium-border-default);
+  border-radius: var(--atrium-radius-sm);
+}
+
+.diagnostics legend {
+  color: var(--atrium-text-secondary);
+  font-weight: 600;
+}
+
+@media (max-width: 320px) {
+  .app-header, .header-actions, .card-head, .status-bar, .draft-list__item {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .panel-stack, .card {
+    padding: var(--atrium-space-2);
+  }
+
+  .timeline-range-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pill, .footnote, .context-line:not(.trace-lines) {
+    white-space: normal;
+  }
 }
 
 .record-card .card-head {

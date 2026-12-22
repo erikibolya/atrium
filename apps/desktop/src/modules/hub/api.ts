@@ -191,6 +191,12 @@ async function collectPages<T>(
  * module never handles raw credentials.
  */
 export function createHubApi(transport: HubTransport): HubApi {
+  const listArchivedProjects = () => collectPages<ProjectView>(
+    transport,
+    "/api/v1/projects",
+    { limit: 200, status: "archived" },
+    (body) => body as ProjectPage,
+  );
   return {
     async getSession(): Promise<SessionView> {
       const { data } = await send<SessionView>(transport, {
@@ -200,7 +206,8 @@ export function createHubApi(transport: HubTransport): HubApi {
       return data;
     },
 
-    async listProjects(): Promise<ProjectView[]> {
+    listArchivedProjects,
+    async listProjects(scope): Promise<ProjectView[]> {
       const [active, archived] = await Promise.all([
         collectPages<ProjectView>(
           transport,
@@ -208,12 +215,7 @@ export function createHubApi(transport: HubTransport): HubApi {
           { limit: 200 },
           (body) => body as ProjectPage,
         ),
-        collectPages<ProjectView>(
-          transport,
-          "/api/v1/projects",
-          { limit: 200, status: "archived" },
-          (body) => body as ProjectPage,
-        ).catch(() => [] as ProjectView[]),
+        scope === "active" ? [] : listArchivedProjects(),
       ]);
       const seen = new Set<string>();
       return [...active, ...archived].filter((project) => {

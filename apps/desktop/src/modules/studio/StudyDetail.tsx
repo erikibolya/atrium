@@ -47,6 +47,7 @@ import type {
 } from "./types";
 import { VariantStage } from "./VariantStage";
 import { VisualProofPanel } from "./VisualProofPanel";
+import type { StudioModuleProps } from "./StudioModule";
 
 export type StudyTab = "brief" | "render" | "comments" | "decision" | "proof";
 
@@ -57,6 +58,8 @@ export interface StudyDetailProps {
   permissions: StudioPermissions;
   locale: StudioLocale;
   onBack: () => void;
+  briefSource?: StudioModuleProps["briefSource"];
+  onOpenBrief?: StudioModuleProps["onOpenBrief"];
   onOpenTask?: (taskId: string, projectId?: string) => void;
   visualProofCompare?: StudioVisualProofComponent;
   visualProofSlot?: React.ReactNode | ((ctx: StudioVisualProofContext) => React.ReactNode);
@@ -77,6 +80,8 @@ export function StudyDetail({
   permissions,
   locale,
   onBack,
+  briefSource,
+  onOpenBrief,
   onOpenTask,
   visualProofCompare,
   visualProofSlot,
@@ -474,6 +479,9 @@ export function StudyDetail({
     );
   }
 
+  const source = briefSource?.projectId === projectId && briefSource.studyId === study.id
+    && briefSource.briefId.trim() ? briefSource : undefined;
+
   return (
     <div
       data-study-detail="loaded"
@@ -481,7 +489,7 @@ export function StudyDetail({
       data-study-state={study.state}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-window"
     >
-      <header className="flex h-9 shrink-0 items-center gap-1.5 border-b border-subtle bg-panel px-2">
+      <header className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-panel px-3 py-1">
         <Button
           variant="ghost"
           size="xs"
@@ -494,20 +502,32 @@ export function StudyDetail({
         </Button>
         <h2
           data-study-title="true"
-          className="max-w-56 truncate text-sm font-semibold text-primary"
+          className="min-w-0 text-base font-semibold text-primary [overflow-wrap:anywhere]"
         >
           {study.title}
         </h2>
         <Badge variant={studyStateBadge(study.state)} data-study-status={study.state}>
           {t(`studio.state.${study.state}` as const)}
         </Badge>
-        <span className="shrink-0 font-mono text-[10px] text-muted">
+        <span className="shrink-0 font-mono text-xs text-muted">
           {t("studio.study.revision", { revision: study.revision })}
         </span>
-        <Badge variant="outline" className="hidden lg:inline-flex">
-          {t("studio.study.humanOnly")}
-        </Badge>
-        <div className="ml-auto flex items-center gap-1">
+        <div className="ml-auto flex flex-wrap items-center gap-1">
+          {onOpenBrief ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                if (!source) onOpenBrief(projectId);
+                else if (source.screenId?.trim()) onOpenBrief(projectId, source.briefId, source.screenId);
+                else onOpenBrief(projectId, source.briefId);
+              }}
+            >
+              <ExternalLink className="size-3.5" aria-hidden="true" />
+              {source?.screenId?.trim() ? t("studio.study.sourceScreen")
+                : source ? t("studio.study.sourceDocument") : t("studio.study.projectBrief")}
+            </Button>
+          ) : null}
           {study.task_id && onOpenTask ? (
             <Button
               variant="ghost"
@@ -555,7 +575,7 @@ export function StudyDetail({
           role="status"
           aria-live="polite"
           data-studio-notice={notice.key}
-          className="border-b border-success-border bg-success-bg px-3 py-1 text-[11px] text-success"
+          className="border-b border-success-border bg-success-bg px-3 py-1 text-sm text-success"
         >
           {t(notice.key, notice.params)}
         </div>
@@ -594,20 +614,20 @@ export function StudyDetail({
               className="flex min-h-0 flex-1 flex-col"
             >
               <div className="flex shrink-0 items-center overflow-x-auto border-b border-subtle bg-panel-raised px-1.5 py-1">
-                <TabsList aria-label={t("studio.tabs.aria")} className="h-6">
-                  <TabsTrigger value="brief" data-tab="brief" className="h-5 px-1.5 text-[11px]">
+                <TabsList aria-label={t("studio.tabs.aria")} className="h-auto flex-wrap">
+                  <TabsTrigger value="brief" data-tab="brief" className="h-7 px-2 text-sm">
                     {t("studio.tabs.brief")}
                   </TabsTrigger>
-                  <TabsTrigger value="render" data-tab="render" className="h-5 px-1.5 text-[11px]">
+                  <TabsTrigger value="render" data-tab="render" className="h-7 px-2 text-sm">
                     {t("studio.tabs.render")}
                   </TabsTrigger>
-                  <TabsTrigger value="comments" data-tab="comments" className="h-5 px-1.5 text-[11px]">
+                  <TabsTrigger value="comments" data-tab="comments" className="h-7 px-2 text-sm">
                     {t("studio.tabs.comments")}
                   </TabsTrigger>
-                  <TabsTrigger value="decision" data-tab="decision" className="h-5 px-1.5 text-[11px]">
+                  <TabsTrigger value="decision" data-tab="decision" className="h-7 px-2 text-sm">
                     {t("studio.tabs.decision")}
                   </TabsTrigger>
-                  <TabsTrigger value="proof" data-tab="proof" className="h-5 px-1.5 text-[11px]">
+                  <TabsTrigger value="proof" data-tab="proof" className="h-7 px-2 text-sm">
                     {t("studio.tabs.proof")}
                   </TabsTrigger>
                 </TabsList>
@@ -615,6 +635,7 @@ export function StudyDetail({
               <TabsContent value="brief" className="min-h-0 flex-1 overflow-auto p-2">
                 <BriefPanel
                   study={study}
+                  sourceKind={source?.screenId?.trim() ? "screen" : source ? "document" : undefined}
                   rounds={rounds}
                   selectedRoundId={effectiveRoundId}
                   onSelectRound={(roundId) => {

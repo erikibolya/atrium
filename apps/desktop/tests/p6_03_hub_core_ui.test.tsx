@@ -2,13 +2,13 @@ import { describe, expect, it } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient } from "@tanstack/react-query";
-import { HubModule } from "../src/modules/hub";
+import { createFetchTransport, createHubApi, HubModule } from "../src/modules/hub";
 import type {
   AccountPreferencesView,
   PreferencesCache,
 } from "../src/modules/hub/types";
 import { HubApiError } from "../src/modules/hub/types";
-import { RealtimeQueryBridge } from "../src/lib/events/reconcile";
+import { queryKeys, RealtimeQueryBridge } from "../src/lib/events/reconcile";
 import type { EventEnvelope } from "../src/lib/events/types";
 import {
   createFakeHubApi,
@@ -57,6 +57,84 @@ function makeEnvelope(
     ...overrides,
   };
 }
+
+describe("Hub navigation and partial loading", () => {
+  it("keeps daily work first and lets keyboard users reach advanced sections and settings", async () => {
+    const user = userEvent.setup();
+    render(<HubModule api={createFakeHubApi()} preferencesCache={memoryCache()} connectionSlot={null} />);
+    const nav = await screen.findByRole("tablist", { name: "Hub sections" });
+    const tabs = within(nav).getAllByRole("tab");
+    expect(tabs.slice(0, 3).map(tab => tab.textContent)).toEqual(["Board", "Runs", "Knowledge"]);
+    expect(document.querySelector("[data-connection]")).toBeNull();
+    const advanced = within(nav).getByRole("group", { name: "Advanced" });
+    expect(within(advanced).getAllByRole("tab")).toHaveLength(4);
+    await user.click(within(nav).getByRole("tab", { name: "Knowledge" }));
+    await user.keyboard("{ArrowRight}");
+    expect(within(advanced).getByRole("tab", { name: "Autonomy" })).toHaveFocus();
+    expect(await screen.findByRole("tabpanel", { name: "Autonomy" })).toBeVisible();
+    await user.keyboard("{Home}");
+    expect(await screen.findByText("Add receipt PDF export")).toBeVisible();
+    const settings = await openProjectSettings(user);
+    expect(within(settings).getByRole("tab", { name: "General" })).toHaveClass("text-sm");
+    expect(settings.querySelector('[class*="text-[10px]"],[class*="text-[11px]"]')).toBeNull();
+  });
+
+  it("retries the archive independently without dropping the active board", async () => {
+    const user = userEvent.setup();
+    let activeCalls = 0;
+    let archiveCalls = 0;
+    let finishRetry!: () => void;
+    const retry = new Promise<void>(resolve => { finishRetry = resolve; });
+    const api = createFakeHubApi();
+    const wire = createHubApi(createFetchTransport({
+      baseUrl: "https://atrium.example.test",
+      fetchImpl: async (input) => {
+        if (String(input).includes("status=archived")) {
+          if (++archiveCalls === 1) return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+          await retry;
+          return Response.json({ items: [makeProject({ id: "archive", status: "archived" })], has_more: false });
+        }
+        activeCalls++;
+        return Response.json({ items: [makeProject()], has_more: false });
+      },
+    }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<HubModule api={{ ...wire, ...api, listProjects: wire.listProjects }} queryClient={client} preferencesCache={memoryCache()} />);
+    const card = await screen.findByText("Add receipt PDF export");
+    const warning = await screen.findByRole("alert");
+    expect(warning).toHaveTextContent("Could not load archived projects");
+    await user.click(within(warning).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(within(warning).getByRole("button", { name: "Retry" })).toBeDisabled());
+    expect(card).toBeVisible();
+    finishRetry();
+    await waitFor(() => expect(warning).not.toBeInTheDocument());
+    expect(card).toBeVisible();
+    expect(activeCalls).toBe(1);
+    expect(archiveCalls).toBe(2);
+    expect(client.getQueryData([...queryKeys.projects, "archived"])).toMatchObject([{ id: "archive" }]);
+  });
+
+  it("keeps active replacement projects accessible when the archive fails in settings", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi({
+      state: { projects: [makeProject(), makeProject({ id: "second", name: "Second project" })] },
+    });
+    const splitApi = {
+      ...api,
+      listArchivedProjects: async () => { throw new Error("unavailable"); },
+      listProjects: async (scope?: "active") => {
+        if (!scope) throw new Error("archive unavailable");
+        return api.listProjects();
+      },
+    };
+    render(<HubModule api={splitApi} preferencesCache={memoryCache()} />);
+    const dialog = await openProjectSettings(user);
+    await user.click(within(dialog).getByRole("button", { name: "Delete permanently" }));
+    const confirm = within(await screen.findByTestId("permanent-delete-dialog"));
+    expect(await confirm.findByRole("option", { name: "Second project" })).toBeInTheDocument();
+    expect(confirm.getByRole("alert")).toHaveTextContent("Could not load archived projects");
+  });
+});
 
 describe("Hub board/task realtime React Query integration", () => {
   it("refetches the board when the realtime bridge invalidates the project board query", async () => {
@@ -133,6 +211,27 @@ describe("Hub board/task realtime React Query integration", () => {
 });
 
 describe("Hub task authoring and editing", () => {
+  it("saves a specialist task to backlog without submitting intake or queuing work", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi();
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByText("Add receipt PDF export");
+    await user.click(screen.getByRole("button", {name:"New task"}));
+    const dialog = within(await screen.findByRole("dialog",{name:"New task"}));
+    await user.type(dialog.getByLabelText("Message"), "Pilot task\nCheck the worker.");
+    await user.click(dialog.getByRole("button",{name:"Advanced"}));
+    await user.selectOptions(dialog.getByLabelText("Role"), "programmer");
+    await user.type(dialog.getByLabelText("Acceptance criteria (optional)"),"Tests pass");
+    await user.click(dialog.getByRole("button",{name:"Save to backlog"}));
+    expect(await screen.findByText("Pilot task")).toBeVisible();
+    expect(api.state.board.items.find(t=>t.title==="Pilot task")).toMatchObject({
+      status:"backlog", description:"Check the worker.",
+    });
+    expect(api.calls.find(c=>c.method==="createTask")?.args[1]).toMatchObject({
+      role_key:"programmer", acceptance_criteria:"Tests pass",
+    });
+    expect(api.calls.some(c=>["queueTask","createIntake"].includes(c.method))).toBe(false);
+  });
   it("creates a task from the board dialog with all authored fields and refreshes the board", async () => {
     const user = userEvent.setup();
     const api = createFakeHubApi();

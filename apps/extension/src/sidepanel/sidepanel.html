@@ -109,16 +109,19 @@
           <span class="record-dot" aria-hidden="true"></span>
           <span id="record-indicator-text"></span>
         </div>
-        <label class="checkbox-field">
-          <input id="record-trace-consent" type="checkbox" />
-          <span data-i18n="record.traceConsent">Also capture a redacted action/network trace</span>
-        </label>
-        <p class="hint" data-i18n="record.traceOnlyHint">Trace capture records network metadata, console text and click/key timestamps only.</p>
+        <fieldset class="diagnostics">
+          <legend data-i18n="record.diagnostics">Diagnostics</legend>
+          <label class="checkbox-field">
+            <input id="record-trace-consent" type="checkbox" />
+            <span data-i18n="record.traceConsent">Also capture a redacted action/network trace</span>
+          </label>
+          <p class="hint" data-i18n="record.traceOnlyHint">Trace capture records network metadata, console text and click/key timestamps only.</p>
+          <button id="trace-start" class="button" type="button" data-i18n="record.traceStart">Capture trace</button>
+        </fieldset>
         <div class="button-row">
           <button id="record-start" class="button button--primary" type="button" data-i18n="record.start">Record tab</button>
           <button id="record-stop" class="button" type="button" data-i18n="record.stop" disabled>Stop</button>
           <button id="record-cancel" class="button button--danger" type="button" data-i18n="record.cancel" disabled>Cancel</button>
-          <button id="trace-start" class="button" type="button" data-i18n="record.traceStart">Capture trace</button>
         </div>
         <p class="hint" data-i18n="record.limitsHint">Bounded capture: up to 120 s, 1920×1080, 30 fps and the 500 MiB server cap.</p>
         <p id="record-debugger-banner" class="debugger-banner" role="status" aria-live="polite" hidden data-i18n="record.debuggerBanner">Debugger attached by Atrium Capture for trace capture.</p>

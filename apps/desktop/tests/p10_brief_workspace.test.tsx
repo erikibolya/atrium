@@ -2,7 +2,7 @@ import * as React from "react";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ThemeProvider } from "@atrium/ui";
@@ -256,7 +256,7 @@ function seedApi(workspace: BriefWorkspaceView = makeWorkspace()): FakeBriefApi 
 
 async function openEnvironment(
   api = seedApi(),
-  options: { locale?: "en" | "cs"; title?: string } = {},
+  options: { locale?: "en" | "cs"; title?: string; onDirtyChange?: (dirty: boolean) => void } = {},
 ) {
   const user = userEvent.setup();
   const title = options.title ?? BRIEF_TITLE;
@@ -268,6 +268,7 @@ async function openEnvironment(
         connection="online"
         project={PROJECT}
         locale={options.locale ?? "en"}
+        onDirtyChange={options.onDirtyChange}
       />
     </ThemeProvider>,
   );
@@ -282,6 +283,32 @@ async function openEnvironment(
 }
 
 describe("P10 Atrium Brief workspace environment", () => {
+  it("navigates the vertical sections by keyboard without modifying the brief", async () => {
+    const { user, api } = await openEnvironment();
+    const tabs = screen.getAllByRole("tab");
+    tabs[0]!.focus();
+    await user.keyboard("{ArrowDown}");
+    expect(tabs[1]).toHaveFocus();
+    expect(tabs[1]).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", tabs[1]!.id);
+    await user.keyboard("{End}");
+    expect(tabs.at(-1)).toHaveFocus();
+    await user.keyboard("{Home}");
+    expect(tabs[0]).toHaveFocus();
+    expect(api.state.updateCalls).toBe(0);
+  });
+  it("keeps the loaded brief list on unrelated shell refreshes", async () => {
+    const api = seedApi();
+    const list = vi.spyOn(api, "listBriefs");
+    const module = () => <ThemeProvider defaultTheme="atrium-dark">
+      <BriefModule api={api} authStatus="authenticated" connection="online" project={{ ...PROJECT }} />
+    </ThemeProvider>;
+    const view = render(module());
+    await screen.findByRole("button", { name: `Open brief: ${BRIEF_TITLE}` });
+    view.rerender(module());
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: `Open brief: ${BRIEF_TITLE}` })).toBeVisible();
+  });
   it("detects non-empty workspace content and falls back for empty objects", () => {
     expect(workspaceHasContent(undefined)).toBe(false);
     expect(workspaceHasContent({})).toBe(false);
@@ -477,6 +504,92 @@ describe("P10 Atrium Brief workspace environment", () => {
       "A hiring marketplace connecting local businesses with candidates.",
     );
     expect(api.state.updateCalls).toBe(1);
+  });
+
+  it("saves pending classic changes from the workspace and clears shell dirty state", async () => {
+    const changes: boolean[] = [];
+    const { api, user } = await openEnvironment(seedApi(), { onDirtyChange: d => changes.push(d) });
+    await user.click(screen.getByRole("button", { name: "Classic graph editor" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Mixed edits" } });
+    await user.click(screen.getByRole("button", { name: "Brief workspace" }));
+    await user.click(screen.getByRole("tab", { name: "Logical steps" }));
+    await user.click(document.querySelector('[data-brief-step-id="step-2"]') as HTMLElement);
+    fireEvent.change(screen.getByLabelText("Step title"), { target: { value: "Updated step" } });
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.state.briefs.get(BRIEF_ID)?.title).toBe("Mixed edits"));
+    expect(api.state.briefs.get(BRIEF_ID)?.workspace?.steps?.find(s => s.id === "step-2")?.title)
+      .toBe("Updated step");
+    expect(changes).toEqual([false, true, false]);
+    await user.click(screen.getByRole("button", { name: "Project contents" }));
+    expect(await screen.findByRole("button", { name: "Open brief: Mixed edits" })).toBeVisible();
+  });
+
+  it("keeps edits made while a save is in flight dirty until the following save", async () => {
+    const changes: boolean[] = [];
+    const { api, user } = await openEnvironment(seedApi(), { onDirtyChange: d => changes.push(d) });
+    const update = api.updateBrief.bind(api);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    api.updateBrief = async (...args) => {
+      await pending;
+      return update(...args);
+    };
+    await user.click(screen.getByRole("button", { name: "Classic graph editor" }));
+    const title = screen.getByLabelText("Title");
+    fireEvent.change(title, { target: { value: "First" } });
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByRole("button", { name: "Project contents" })).toBeDisabled();
+    fireEvent.change(title, { target: { value: "Second" } });
+    release();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Project contents" })).toBeEnabled());
+    expect(api.state.briefs.get(BRIEF_ID)?.title).toBe("First");
+    expect(title).toHaveValue("Second");
+    expect(changes.at(-1)).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.state.briefs.get(BRIEF_ID)?.title).toBe("Second"));
+    expect(changes.at(-1)).toBe(false);
+  });
+
+  it("guards Project contents in both editors and resets shell dirty state on discard", async () => {
+    const changes: boolean[] = [];
+    const { api, user } = await openEnvironment(seedApi(), { onDirtyChange: d => changes.push(d) });
+    await user.click(screen.getByRole("button", { name: "Classic graph editor" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Not saved" } });
+    await user.click(screen.getByRole("button", { name: "Project contents" }));
+    await user.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.getByLabelText("Title")).toHaveValue("Not saved");
+    expect(changes.at(-1)).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Brief workspace" }));
+    await user.click(screen.getByRole("button", { name: "Project contents" }));
+    await user.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(await screen.findByRole("button", { name: `Open brief: ${BRIEF_TITLE}` })).toBeVisible();
+    expect(api.state.updateCalls).toBe(0);
+    expect(changes.at(-1)).toBe(false);
+  });
+
+  it("opens the selected approved frame in Journeys and keeps it across tabs", async () => {
+    const { user } = await openEnvironment(seedApi({
+      schema_version: 2,
+      spec_nodes: [
+        { id: "flow", kind: "journey", title: "Flow", main: ["start"] },
+        { id: "start", kind: "state", title: "Start", parent_id: "flow", reference: "screen" },
+        { id: "screen", kind: "screen", title: "Form", frames: [
+          { image: 0, label: "Empty form" }, { image: 1, label: "Filled form" },
+        ] },
+      ],
+      journey_previews: ["UklGRg==", "UklGRw=="],
+      journey_designs: [
+        { node_id: "screen", frame: 0, approved: "<p>Empty</p>" },
+        { node_id: "screen", frame: 1, approved: "<p>Filled</p>" },
+      ],
+    }));
+    await user.click(screen.getByRole("tab", { name: "Prototype" }));
+    await user.selectOptions(screen.getByLabelText("Approved screens"), "1");
+    await user.click(screen.getByRole("tab", { name: "User journeys" }));
+    expect(screen.getByLabelText("Screen state")).toHaveValue("1");
+    expect(screen.getByAltText("Filled form")).toBeVisible();
+    await user.click(screen.getByRole("tab", { name: "Prototype" }));
+    expect(screen.getByLabelText("Approved screens")).toHaveValue("1");
   });
 
   it("switches to the classic graph editor and back while preserving workspace on save", async () => {
@@ -1014,5 +1127,178 @@ describe("P10 Atrium Brief workspace environment", () => {
     );
     await screen.findByLabelText("Brief graph canvas");
     expect(document.querySelector('[data-brief-workspace-view="environment"]')).toBeNull();
+  });
+
+  it("opens, navigates and saves a Brief v2 workspace from the BriefModule", async () => {
+    const v2Workspace: BriefWorkspaceView = {
+      schema_version: 2,
+      mode: "mock",
+      overview: {
+        summary: "ActiJobs v2 integration brief",
+        apps: [{ key: "business", name: "ActiJobs Business" }],
+        open_questions: ["Who owns the approval flow?"],
+        sources: [
+          {
+            kind: "bookstack",
+            label: "BookStack kniha: Homepage",
+            url: "https://bookstack.vpn.actijobs.com/books/homepage",
+          },
+          {
+            kind: "repository",
+            label: "Repo ActiJobs (read-only scaffold)",
+            path: "D:\\dev\\ActiJobs",
+          },
+        ],
+      },
+      spec_nodes: [
+        { id: "portfolio-root", kind: "portfolio", title: "ActiJobs portfolio", order: 0 },
+        {
+          id: "app-business",
+          parent_id: "portfolio-root",
+          app_key: "business",
+          kind: "app",
+          title: "Business app",
+          order: 1,
+        },
+        {
+          id: "page-home",
+          parent_id: "app-business",
+          app_key: "business",
+          kind: "page",
+          title: "Business dashboard",
+          summary: "Original summary",
+          status: "documented",
+          screen_id: "screen-home",
+          source_refs: [
+            { kind: "bookstack", label: "BookStack: Homepage", url: "https://bookstack.vpn.actijobs.com/books/homepage/page/home" },
+            { kind: "repository", label: "Razor: Business/Pages/Home.razor", path: "Business/Pages/Home.razor" },
+          ],
+          order: 2,
+        },
+      ],
+      spec_edges: [],
+      screens: [
+        {
+          id: "screen-home",
+          app_key: "business",
+          route: "/ucet",
+          title: "Business dashboard",
+          layout: "dashboard",
+          sections: [{ id: "sec-1", kind: "header", title: "Dashboard", text: "Overview" }],
+          source_refs: [
+            { kind: "bookstack", label: "BookStack: Homepage", url: "https://bookstack.vpn.actijobs.com/books/homepage/page/home" },
+            { kind: "repository", label: "Razor: Business/Pages/Home.razor", path: "Business/Pages/Home.razor" },
+          ],
+          states: ["active"],
+          actions: ["Open"],
+        },
+      ],
+    };
+    const api = seedApi(v2Workspace);
+    const { user } = await openEnvironment(api);
+
+    const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent?.trim());
+    expect(tabs).toEqual([
+      "Overview",
+      "User journeys",
+      "Functional map",
+      "Catalog",
+      "Flows & algorithms",
+      "Data model",
+      "Prototype",
+      "Task plan",
+      "Agents & sources",
+    ]);
+
+    // App cards deep-link into Catalog pre-filtered to the selected application.
+    fireEvent.click(document.querySelector('[data-brief-app-open="business"]') as HTMLElement);
+    await waitFor(() =>
+      expect(document.querySelector('[data-brief-catalog-tree="true"]')).not.toBeNull(),
+    );
+    expect(screen.getByRole("tab", { name: "Catalog" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      document.querySelector<HTMLSelectElement>('[data-brief-catalog-filter="app"]')?.value,
+    ).toBe("business");
+    expect(document.querySelector('[data-brief-catalog-row="page-home"]')).not.toBeNull();
+    expect(document.querySelector('[data-brief-catalog-row="app-business"]')).toHaveAttribute(
+      "data-selected",
+      "true",
+    );
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+
+    // Overview counters navigate to the related workspace section.
+    fireEvent.click(
+      document.querySelector('[data-brief-count-nav="functions"]') as HTMLElement,
+    );
+    await waitFor(() =>
+      expect(document.querySelector('[data-brief-map="true"]')).not.toBeNull(),
+    );
+    expect(document.querySelector('[data-brief-map="true"]')).toHaveAttribute(
+      "data-map-focus",
+      "portfolio-root",
+    );
+    expect(screen.getByRole("tab", { name: "Functional map" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    await user.click(screen.getByRole("tab", { name: "Catalog" }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-brief-catalog-tree="true"]')).not.toBeNull(),
+    );
+    fireEvent.click(
+      document.querySelector('[data-brief-catalog-row="page-home"]') as HTMLElement,
+    );
+    const titleInput = await screen.findByLabelText("Step title");
+    expect(titleInput).toHaveValue("Business dashboard");
+    fireEvent.change(titleInput, { target: { value: "Business home" } });
+    expect(document.querySelector('[data-dirty="true"]')).not.toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.state.updateCalls).toBe(1));
+    const saved = api.state.briefs.get(BRIEF_ID)!;
+    expect(saved.workspace?.schema_version).toBe(2);
+    expect(saved.workspace?.spec_nodes?.find((node) => node.id === "page-home")?.title).toBe(
+      "Business home",
+    );
+    expect(saved.workspace?.screens).toHaveLength(1);
+    expect(saved.workspace?.screens?.[0]?.id).toBe("screen-home");
+    expect(api.state.updateInputs[0]?.workspace?.screens?.[0]?.sections?.[0]?.id).toBe("sec-1");
+
+    // Shared selection: the node chosen in Catalog opens in the Functional map inspector.
+    await user.click(screen.getByRole("tab", { name: "Functional map" }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-map-inspector="true"]')).toHaveAttribute(
+        "data-map-inspector-node",
+        "page-home",
+      ),
+    );
+
+    await user.click(screen.getByRole("tab", { name: "Prototype" }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-brief-gallery="true"]')).not.toBeNull(),
+    );
+    expect(document.querySelector('[data-brief-gallery-screen="screen-home"]')).not.toBeNull();
+
+    await user.click(screen.getByRole("tab", { name: "Agents & sources" }));
+    const sourceSearch = await screen.findByLabelText("Filter sources…");
+    expect(document.querySelector('[data-brief-agent-source-count="true"]')).toHaveTextContent(
+      "2 of 2 sources",
+    );
+    fireEvent.change(sourceSearch, { target: { value: "Homepage" } });
+    expect(document.querySelector('[data-brief-agent-source-count="true"]')).toHaveTextContent(
+      "1 of 2 sources",
+    );
+    expect(document.querySelectorAll("[data-brief-agent-source]")).toHaveLength(1);
+    expect(
+      document.querySelector('[data-brief-agent-source-usage="true"]'),
+    ).toHaveTextContent("1 nodes · 1 screens");
+    fireEvent.change(sourceSearch, { target: { value: "neexistujici-zdroj" } });
+    expect(document.querySelector('[data-brief-agent-source-empty="true"]')).toHaveTextContent(
+      "No sources match the filter.",
+    );
   });
 });

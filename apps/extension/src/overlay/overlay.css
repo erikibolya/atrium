@@ -44,6 +44,9 @@ body {
 }
 
 .overlay-rail {
+  max-height: calc(100vh - 2 * var(--atrium-space-3));
+  overflow-y: auto;
+  scrollbar-width: thin;
   position: fixed;
   left: var(--atrium-space-3);
   top: 50%;
@@ -58,6 +61,10 @@ body {
   border: 1px solid var(--atrium-border-default);
   border-radius: var(--atrium-radius-md);
   box-shadow: var(--atrium-shadow-panel);
+}
+
+.overlay-rail > * {
+  flex-shrink: 0;
 }
 
 .rail-group {
@@ -207,6 +214,19 @@ body {
   font-size: var(--atrium-text-xs);
   text-align: center;
   pointer-events: none;
+}
+
+#overlay-selected-tool {
+  display: block;
+  color: var(--atrium-text-primary);
+  font-size: var(--atrium-text-sm);
+  font-weight: 600;
+}
+
+@media (max-width: 480px), (max-height: 360px) {
+  #overlay-hint {
+    display: none;
+  }
 }
 
 .overlay-status {

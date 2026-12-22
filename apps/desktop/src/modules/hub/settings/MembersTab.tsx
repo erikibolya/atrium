@@ -241,7 +241,7 @@ export function MembersTab({ api, projectId, canManage }: MembersTabProps) {
             >
               <div className="min-w-0 flex-1">
                 <p className="truncate font-medium text-primary">{memberLabel(member)}</p>
-                <p className="truncate font-mono text-[10px] text-muted">
+                <p className="truncate font-mono text-xs text-muted">
                   {member.account?.email ?? member.account_id}
                 </p>
               </div>

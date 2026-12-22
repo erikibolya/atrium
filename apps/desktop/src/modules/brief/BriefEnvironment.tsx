@@ -13,11 +13,16 @@ import {
 import { Badge, Button, cn, type BadgeVariant } from "@atrium/ui";
 
 import { BriefEnvironmentAgents } from "./BriefEnvironmentAgents";
+import { BriefEnvironmentCatalog } from "./BriefEnvironmentCatalog";
 import { BriefEnvironmentDataModel } from "./BriefEnvironmentDataModel";
 import { BriefEnvironmentDiagrams } from "./BriefEnvironmentDiagrams";
+import { BriefEnvironmentFlowMap } from "./BriefEnvironmentFlowMap";
+import { BriefJourneys } from "./BriefJourneys";
+import { ApprovedScreens } from "./JourneyDesign";
 import { BriefEnvironmentOverview } from "./BriefEnvironmentOverview";
 import { BriefEnvironmentPlan } from "./BriefEnvironmentPlan";
 import { BriefEnvironmentPrototype } from "./BriefEnvironmentPrototype";
+import { BriefEnvironmentPrototypeGallery } from "./BriefEnvironmentPrototypeGallery";
 import { BriefEnvironmentSteps } from "./BriefEnvironmentSteps";
 import type { BriefMessageKey } from "./catalog";
 import type {
@@ -31,7 +36,10 @@ import type { WorkspaceTranslate } from "./workspace";
 export { buildPrototypeSrcDoc, PROTOTYPE_CSP, workspaceHasContent } from "./workspace";
 
 type WorkspaceTab =
+  | "journeys"
   | "overview"
+  | "map"
+  | "catalog"
   | "steps"
   | "diagrams"
   | "data_models"
@@ -58,13 +66,27 @@ const MODE_TONE: Record<BriefWorkspaceMode, BadgeVariant> = {
   mock: "warning",
 };
 
-const TABS: Array<{
+type TabDefinition = {
   id: WorkspaceTab;
   labelKey: BriefMessageKey;
   icon: React.ComponentType<{ className?: string; "aria-hidden"?: boolean | "true" }>;
-}> = [
+};
+
+const LEGACY_TABS: TabDefinition[] = [
   { id: "overview", labelKey: "brief.env.nav.overview", icon: LayoutDashboard },
   { id: "steps", labelKey: "brief.env.nav.steps", icon: ListTree },
+  { id: "diagrams", labelKey: "brief.env.nav.diagrams", icon: Workflow },
+  { id: "data_models", labelKey: "brief.env.nav.dataModels", icon: Database },
+  { id: "prototype", labelKey: "brief.env.nav.prototype", icon: Monitor },
+  { id: "plan", labelKey: "brief.env.nav.plan", icon: ClipboardList },
+  { id: "agents", labelKey: "brief.env.nav.agents", icon: Bot },
+];
+
+const V2_TABS: TabDefinition[] = [
+  { id: "overview", labelKey: "brief.env.nav.overview", icon: LayoutDashboard },
+  { id: "journeys", labelKey: "brief.journey.title", icon: Network },
+  { id: "map", labelKey: "brief.env.nav.map", icon: Workflow },
+  { id: "catalog", labelKey: "brief.env.nav.catalog", icon: ListTree },
   { id: "diagrams", labelKey: "brief.env.nav.diagrams", icon: Workflow },
   { id: "data_models", labelKey: "brief.env.nav.dataModels", icon: Database },
   { id: "prototype", labelKey: "brief.env.nav.prototype", icon: Monitor },
@@ -111,7 +133,28 @@ export function BriefEnvironment({
   onBack,
   onSwitchToClassic,
 }: BriefEnvironmentProps) {
-  const [activeTab, setActiveTab] = React.useState<WorkspaceTab>("overview");
+  const isV2 = (workspace.spec_nodes?.length ?? 0) > 0 || (workspace.screens?.length ?? 0) > 0;
+  const hasJourneys = workspace.spec_nodes?.some(n => n.kind === "journey");
+  const tabs = isV2 ? V2_TABS : LEGACY_TABS;
+  const [activeTab, setActiveTab] = React.useState<WorkspaceTab>(() =>
+    hasJourneys ? "journeys" : "overview");
+  const [originals, setOriginals] = React.useState<Map<string, string>>();
+  const [selection, setSelection] = React.useState<{ id: string | null; frame?: number }>({ id: null });
+  const selectNode = React.useCallback((id: string | null, frame?: number) => {
+    setSelection({ id, frame });
+  }, []);
+  const [appFilterRequest, setAppFilterRequest] = React.useState<{
+    appKey: string;
+    nonce: number;
+  } | null>(null);
+
+  React.useEffect(() => {
+    if (!tabs.some((tab) => tab.id === activeTab)) setActiveTab("overview");
+  }, [tabs, activeTab]);
+
+  React.useEffect(() => {
+    if (activeTab !== "catalog") setAppFilterRequest(null);
+  }, [activeTab]);
 
   const mode = workspace.mode;
   const modeLabel = mode ? t(MODE_LABEL_KEYS[mode] ?? "brief.env.mode.unknown") : t("brief.env.mode.unknown");
@@ -121,12 +164,36 @@ export function BriefEnvironment({
     const sectionProps = {
       workspace,
       t,
-      disabled: locked,
+      disabled: locked || saving,
       onChange: onWorkspaceChange,
+      selectedNodeId: selection.id,
+      selectedFrame: selection.frame,
+      onSelectNode: selectNode,
+      appFilterRequest,
     };
     switch (activeTab) {
       case "overview":
-        return <BriefEnvironmentOverview {...sectionProps} />;
+        return (
+          <BriefEnvironmentOverview
+            {...sectionProps}
+            onNavigateTab={(tab) => setActiveTab(tab as WorkspaceTab)}
+            onOpenApp={(appKey) => {
+              if (!isV2) return;
+              setAppFilterRequest((previous) => ({
+                appKey,
+                nonce: (previous?.nonce ?? 0) + 1,
+              }));
+              setActiveTab("catalog");
+            }}
+          />
+        );
+      case "map":
+        return <BriefEnvironmentFlowMap {...sectionProps} />;
+      case "journeys":
+        return <BriefJourneys {...sectionProps} projectId={brief.project_id} briefId={brief.id}
+          originals={originals} setOriginals={setOriginals} />;
+      case "catalog":
+        return <BriefEnvironmentCatalog {...sectionProps} />;
       case "steps":
         return <BriefEnvironmentSteps {...sectionProps} />;
       case "diagrams":
@@ -134,7 +201,11 @@ export function BriefEnvironment({
       case "data_models":
         return <BriefEnvironmentDataModel {...sectionProps} />;
       case "prototype":
-        return <BriefEnvironmentPrototype {...sectionProps} />;
+        return <><ApprovedScreens {...sectionProps} />{(workspace.screens?.length ?? 0) > 0 ? (
+          <BriefEnvironmentPrototypeGallery {...sectionProps} />
+        ) : workspace.prototype || !workspace.journey_designs?.some(d => d.approved) ? (
+          <BriefEnvironmentPrototype {...sectionProps} />
+        ) : null}</>;
       case "plan":
         return <BriefEnvironmentPlan {...sectionProps} />;
       case "agents":
@@ -155,25 +226,43 @@ export function BriefEnvironment({
           variant="ghost"
           size="xs"
           onClick={onBack}
+          disabled={saving}
           data-brief-back-briefs="true"
         >
           <ArrowLeft className="size-3" aria-hidden="true" />
-          {t("brief.workspace.backToList")}
+          {t("brief.contents")}
         </Button>
-        <Button
+        {!hasJourneys && <Button
           variant="ghost"
           size="xs"
           onClick={() => setActiveTab("overview")}
           data-brief-back-overview="true"
         >
           {t("brief.env.backToOverview")}
-        </Button>
+        </Button>}
         <h2
           className="min-w-0 max-w-72 truncate text-xs font-semibold text-primary"
           data-brief-title="true"
         >
           {title}
         </h2>
+        {workspace.app_scope ? (
+          <Badge
+            variant="outline"
+            data-brief-app-scope={workspace.app_scope}
+            title={t("brief.env.map.app")}
+          >
+            {(
+              {
+                admin: "Admin",
+                business: "Business",
+                public: "Public",
+                cross: "Master",
+                mock: "Demo",
+              } as Record<string, string>
+            )[workspace.app_scope] ?? workspace.app_scope}
+          </Badge>
+        ) : null}
         <Badge
           variant={modeTone}
           data-brief-mode-badge={mode ?? "unknown"}
@@ -253,10 +342,10 @@ export function BriefEnvironment({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <nav
           aria-label={t("brief.env.nav.aria")}
-          className="w-44 shrink-0 overflow-auto border-r border-subtle bg-panel p-2"
+          className="w-40 shrink-0 overflow-auto border-r border-subtle bg-panel p-2 lg:w-48"
         >
           <div role="tablist" aria-orientation="vertical" className="space-y-1">
-            {TABS.map((tab) => {
+            {tabs.map((tab, index) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
               return (
@@ -266,18 +355,32 @@ export function BriefEnvironment({
                   role="tab"
                   id={`brief-env-tab-${tab.id}`}
                   aria-selected={isActive}
+                  tabIndex={isActive ? 0 : -1}
+                  onKeyDown={event => {
+                    if (event.altKey || event.ctrlKey || event.metaKey) return;
+                    const target = {
+                      ArrowDown: (index + 1) % tabs.length,
+                      ArrowUp: (index + tabs.length - 1) % tabs.length,
+                      Home: 0,
+                      End: tabs.length - 1,
+                    }[event.key];
+                    if (target === undefined) return;
+                    event.preventDefault();
+                    setActiveTab(tabs[target]!.id);
+                    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[target]?.focus();
+                  }}
                   aria-controls="brief-env-panel"
                   data-brief-nav={tab.id}
                   onClick={() => setActiveTab(tab.id)}
                   className={cn(
-                    "flex w-full items-center gap-2 rounded-sm border px-2 py-1.5 text-left text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
+                    "flex w-full items-center gap-2 rounded-md border px-2 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
                     isActive
                       ? "border-brand bg-selected text-primary"
                       : "border-transparent text-secondary hover:bg-hover hover:text-primary",
                   )}
                 >
                   <Icon className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span className="min-w-0 truncate">{t(tab.labelKey)}</span>
+                  <span className="min-w-0 break-words">{t(tab.labelKey)}</span>
                 </button>
               );
             })}

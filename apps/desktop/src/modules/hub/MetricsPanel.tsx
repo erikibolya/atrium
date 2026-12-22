@@ -320,7 +320,7 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
                       </div>
                       <div className="grid gap-2 sm:grid-cols-2">
                         <dl className="grid grid-cols-2 gap-x-2 gap-y-1">
-                          <dt className="col-span-2 text-[10px] uppercase tracking-wide text-muted">
+                          <dt className="col-span-2 text-xs uppercase tracking-wide text-muted">
                             {t("metrics.capacity")}
                           </dt>
                           <StatRow
@@ -346,7 +346,7 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
                           />
                         </dl>
                         <dl className="grid grid-cols-2 gap-x-2 gap-y-1">
-                          <dt className="col-span-2 text-[10px] uppercase tracking-wide text-muted">
+                          <dt className="col-span-2 text-xs uppercase tracking-wide text-muted">
                             {t("metrics.queue")}
                           </dt>
                           <StatRow
@@ -372,7 +372,7 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
                         </dl>
                       </div>
                       <dl className="grid grid-cols-3 gap-x-2 gap-y-1">
-                        <dt className="col-span-3 text-[10px] uppercase tracking-wide text-muted">
+                        <dt className="col-span-3 text-xs uppercase tracking-wide text-muted">
                           {t("metrics.roleRuns")}
                         </dt>
                         <StatRow
@@ -389,14 +389,14 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
                         />
                       </dl>
                       <div className="rounded-sm border border-subtle bg-panel p-2">
-                        <h5 className="text-[10px] uppercase tracking-wide text-muted">
+                        <h5 className="text-xs uppercase tracking-wide text-muted">
                           {t("metrics.hiringProjection")}
                         </h5>
                         <p className="mt-0.5 text-primary">
                           {t("metrics.rationale")}: {role.hiring_projection.rationale}
                         </p>
                         <dl className="mt-1 grid grid-cols-2 gap-x-2 gap-y-1">
-                          <dt className="col-span-2 text-[10px] uppercase tracking-wide text-muted">
+                          <dt className="col-span-2 text-xs uppercase tracking-wide text-muted">
                             {t("metrics.evidence")}
                           </dt>
                           <StatRow
@@ -470,7 +470,7 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
                     <div className="mt-2 overflow-auto">
                       <table className="w-full border-collapse text-left text-xs">
                         <caption className="sr-only">{t("metrics.chartLabel")}</caption>
-                        <thead className="text-[10px] uppercase tracking-wide text-muted">
+                        <thead className="text-xs uppercase tracking-wide text-muted">
                           <tr>
                             <th scope="col" className="px-1.5 py-1 font-semibold">
                               {t("metrics.bucketStart")}
@@ -563,7 +563,7 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
                     <div className="mt-2 overflow-auto">
                       <table className="w-full border-collapse text-left text-xs">
                         <caption className="sr-only">{t("metrics.perBucket")}</caption>
-                        <thead className="text-[10px] uppercase tracking-wide text-muted">
+                        <thead className="text-xs uppercase tracking-wide text-muted">
                           <tr>
                             <th scope="col" className="px-1.5 py-1 font-semibold">
                               {t("metrics.bucketStart")}
@@ -626,7 +626,7 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
                   </dl>
                   {metrics.failures.by_reason.length > 0 ? (
                     <div className="mt-2">
-                      <h4 className="text-[10px] uppercase tracking-wide text-muted">{t("metrics.byReason")}</h4>
+                      <h4 className="text-xs uppercase tracking-wide text-muted">{t("metrics.byReason")}</h4>
                       <ul className="mt-1 grid gap-0.5 text-xs">
                         {metrics.failures.by_reason.map((entry) => (
                           <li key={entry.reason} className="flex justify-between gap-2">
@@ -744,7 +744,7 @@ export function MetricsPanel({ api, projectId, onOpenModule }: MetricsPanelProps
 function MetricCard({ label, value }: { label: string; value: string }) {
   return (
     <div data-metric-card={label} className="rounded-md border border-subtle bg-panel px-3 py-2">
-      <p className="text-[10px] uppercase tracking-wide text-muted">{label}</p>
+      <p className="text-xs uppercase tracking-wide text-muted">{label}</p>
       <p className="mt-0.5 text-base font-semibold text-primary">{value}</p>
     </div>
   );

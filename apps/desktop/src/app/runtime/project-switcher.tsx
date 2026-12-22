@@ -44,23 +44,41 @@ export function ProjectSwitcher({
   const { t } = useI18n();
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
+  const [showArchived, setShowArchived] = React.useState(false);
 
   React.useEffect(() => {
-    if (!open) setQuery("");
+    if (!open) {
+      setQuery("");
+      setShowArchived(false);
+    }
   }, [open]);
 
+  // Filtering must not change the identity shown for a matching project.
+  const nameCounts = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const project of projects) {
+      const name = project.name.trim().toLowerCase();
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return counts;
+  }, [projects]);
+  const hasDuplicateName = (project: ProjectView) =>
+    (nameCounts.get(project.name.trim().toLowerCase()) ?? 0) > 1;
+  const labelFor = (project: ProjectView) =>
+    hasDuplicateName(project) ? `${project.name} · ${project.slug}` : project.name;
   const selectedProject =
     projects.find((project) => project.id === selectedProjectId) ?? null;
-  const projectLabel = selectedProject?.name ?? t("shell.project.none");
+  const projectLabel = selectedProject ? labelFor(selectedProject) : t("shell.project.none");
   const showSearch = projects.length >= PROJECT_SEARCH_THRESHOLD;
   const normalizedQuery = query.trim().toLowerCase();
+  const archivedCount = projects.filter(project => project.status === "archived").length;
   const filteredProjects = normalizedQuery
     ? projects.filter(
         (project) =>
           project.name.toLowerCase().includes(normalizedQuery) ||
           (project.slug ?? "").toLowerCase().includes(normalizedQuery),
       )
-    : projects;
+    : projects.filter(project => showArchived || project.status !== "archived" || project.id === selectedProjectId);
   const showSettingsAction = Boolean(selectedProject) && canManageProject;
   const showFooter = showSettingsAction || canCreateProject;
 
@@ -71,10 +89,15 @@ export function ProjectSwitcher({
           type="button"
           data-slot="project-switcher-trigger"
           aria-label={t("shell.project.switch", { project: projectLabel })}
+          title={projectLabel}
           className="inline-flex h-6 max-w-44 items-center gap-1 rounded-sm border border-subtle bg-panel px-1.5 text-xs text-secondary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
         >
           <FolderGit2 className="size-3 shrink-0 text-muted" aria-hidden="true" />
-          <span className="truncate">{projectLabel}</span>
+          <span className="truncate">{selectedProject?.name ?? projectLabel}</span>
+          {selectedProject?.status === "archived" && <span className="shrink-0">{t("shell.project.archived")}</span>}
+          {selectedProject && hasDuplicateName(selectedProject) ? (
+            <span className="truncate text-primary">· {selectedProject.slug}</span>
+          ) : null}
           <ChevronDown className="size-3 shrink-0 text-muted" aria-hidden="true" />
         </button>
       </DropdownMenuTrigger>
@@ -123,13 +146,21 @@ export function ProjectSwitcher({
                   <DropdownMenuRadioItem
                     key={project.id}
                     value={project.id}
-                    aria-label={project.name}
+                    aria-label={labelFor(project)}
+                    title={labelFor(project)}
                     data-project-id={project.id}
                     data-project-status={project.status}
                     data-active={active ? "true" : "false"}
                     className={cn("pr-2", active && "bg-selected")}
                   >
-                    <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate">{project.name}</span>
+                      {hasDuplicateName(project) ? (
+                        <span className="block break-all whitespace-normal text-xs text-secondary">
+                          {project.slug}
+                        </span>
+                      ) : null}
+                    </span>
                     {active ? (
                       <span
                         data-slot="project-active-marker"
@@ -157,6 +188,15 @@ export function ProjectSwitcher({
             )}
           </DropdownMenuRadioGroup>
         </div>
+        {archivedCount > 0 && !normalizedQuery && (
+          <DropdownMenuItem aria-expanded={showArchived} onSelect={event => {
+            event.preventDefault();
+            setShowArchived(value => !value);
+          }}>
+            <ChevronDown aria-hidden="true" className={cn("size-3", showArchived && "rotate-180")} />
+            {t("shell.project.archived")} · {archivedCount}
+          </DropdownMenuItem>
+        )}
         {showFooter ? (
           <>
             <DropdownMenuSeparator data-slot="project-actions-separator" />

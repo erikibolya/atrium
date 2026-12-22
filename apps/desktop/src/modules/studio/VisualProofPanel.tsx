@@ -54,7 +54,7 @@ export function VisualProofPanel({
 
   return (
     <div data-proof-panel="true" className="grid gap-2">
-      <h3 className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+      <h3 className="inline-flex items-center gap-1 text-sm font-semibold text-primary">
         <ImageIcon className="size-3.5" aria-hidden="true" />
         {t("studio.proof.heading")}
       </h3>
@@ -65,7 +65,7 @@ export function VisualProofPanel({
           data-proof-task={taskId ?? ""}
           className="rounded-sm border border-subtle bg-panel"
         >
-          <p className="border-b border-subtle bg-panel-raised px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
+          <p className="border-b border-subtle bg-panel-raised px-2 py-1 text-xs font-semibold text-secondary">
             {t("studio.proof.injected")}
           </p>
           <div className="p-2">
@@ -90,8 +90,8 @@ export function VisualProofPanel({
             <Puzzle className="size-3.5 text-muted" aria-hidden="true" />
             {t("studio.proof.seam")}
           </p>
-          <p className="text-[11px] leading-relaxed text-secondary">{t("studio.proof.seamHint")}</p>
-          <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-[10px]">
+          <p className="text-xs leading-relaxed text-secondary">{t("studio.proof.seamHint")}</p>
+          <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
             <dt className="text-muted">{t("studio.proof.heading")}</dt>
             <dd className="text-secondary">
               {taskId ? t("studio.proof.task", { id: shortId(taskId, 12) }) : t("studio.proof.noTask")}

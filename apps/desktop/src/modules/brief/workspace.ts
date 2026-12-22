@@ -21,6 +21,12 @@ export interface WorkspaceSectionProps {
   t: WorkspaceTranslate;
   disabled?: boolean;
   onChange: (next: BriefWorkspaceView) => void;
+  /** Shared node selection across the Functional map and Catalog tabs (optional for legacy). */
+  selectedNodeId?: string | null;
+  selectedFrame?: number;
+  onSelectNode?: (nodeId: string | null, frame?: number) => void;
+  /** Request from the Overview app cards to open Catalog pre-filtered to one application. */
+  appFilterRequest?: { appKey: string; nonce: number } | null;
 }
 
 export function cloneWorkspace(workspace?: BriefWorkspaceView | null): BriefWorkspaceView {
@@ -81,6 +87,11 @@ export function workspaceHasContent(workspace?: BriefWorkspaceView | null): bool
   if ((workspace.data_models?.length ?? 0) > 0) return true;
   if (prototypeHasContent(workspace.prototype)) return true;
   if (planHasContent(workspace.plan)) return true;
+  if ((workspace.spec_nodes?.length ?? 0) > 0) return true;
+  if ((workspace.spec_edges?.length ?? 0) > 0) return true;
+  if ((workspace.screens?.length ?? 0) > 0) return true;
+  if ((workspace.overview?.open_questions?.length ?? 0) > 0) return true;
+  if (workspace.app_scope) return true;
   return false;
 }
 
@@ -386,7 +397,8 @@ export function cardinalityLabel(
   const value =
     cardinality === "one_to_one" ||
     cardinality === "one_to_many" ||
-    cardinality === "many_to_many"
+    cardinality === "many_to_many" ||
+    cardinality === "many_to_one"
       ? cardinality
       : "one_to_many";
   return short
@@ -400,6 +412,8 @@ export function cardinalityShort(value?: string | null): string {
       return "1 : 1";
     case "many_to_many":
       return "N : M";
+    case "many_to_one":
+      return "N : 1";
     default:
       return "1 : N";
   }

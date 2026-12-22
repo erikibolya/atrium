@@ -196,7 +196,7 @@ export function RenderPanel({
     <div data-render-panel="true" className="grid gap-3">
       <section className="grid gap-1.5">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          <h3 className="inline-flex items-center gap-1 text-sm font-semibold text-primary">
             <Boxes className="size-3.5" aria-hidden="true" />
             {t("studio.render.heading")}
           </h3>
@@ -216,10 +216,10 @@ export function RenderPanel({
           ) : null}
         </div>
         {!briefApproved ? (
-          <p className="text-[10px] text-muted">{t("studio.render.noBriefApproved")}</p>
+          <p className="text-xs text-muted">{t("studio.render.noBriefApproved")}</p>
         ) : null}
         {!permissions.canWriteDesign ? (
-          <p className="rounded-sm border border-subtle bg-panel-raised px-2 py-1 text-[10px] text-secondary">
+          <p className="rounded-sm border border-subtle bg-panel-raised px-2 py-1 text-xs text-secondary">
             {writeDeniedMessage(i18n, permissions.writeDeniedReason)}
           </p>
         ) : null}
@@ -227,7 +227,7 @@ export function RenderPanel({
 
       {latestJob ? (
         <section className="grid gap-1.5" aria-label={t("studio.render.latest")}>
-          <h4 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+          <h4 className="text-xs font-semibold text-secondary">
             {t("studio.render.latest")}
           </h4>
           <div
@@ -239,17 +239,17 @@ export function RenderPanel({
               <Badge variant={jobStateBadge(latestJob.state)} data-job-badge="true">
                 {t(`studio.job.state.${latestJob.state}` as const)}
               </Badge>
-              <span className="font-mono text-[10px] text-muted">
+              <span className="font-mono text-xs text-muted">
                 {t("studio.render.jobId", { id: shortId(latestJob.id, 8) })}
               </span>
               <Badge variant="outline">{adapterLabel(latestJob.adapter)}</Badge>
               {latestJob.source_ref ? (
-                <span className="font-mono text-[10px] text-muted">
+                <span className="font-mono text-xs text-muted">
                   {t("studio.render.sourceRefLabel", { ref: latestJob.source_ref })}
                 </span>
               ) : null}
               {latestJob.source_commit ? (
-                <span className="font-mono text-[10px] text-muted">
+                <span className="font-mono text-xs text-muted">
                   {shortId(latestJob.source_commit, 12)}
                 </span>
               ) : null}
@@ -279,14 +279,14 @@ export function RenderPanel({
                   style={{ width: `${progressPercent(latestJob.state)}%` }}
                 />
               </div>
-              <p className="text-[10px] text-secondary">
+              <p className="text-xs text-secondary">
                 {t(`studio.render.progress.${latestJob.state}` as const)}
                 {latestJob.state === "running" || latestJob.state === "queued" ? (
                   <Clock className="ml-1 inline size-3 text-muted" aria-hidden="true" />
                 ) : null}
               </p>
             </div>
-            <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-[10px]">
+            <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
               <dt className="text-muted">{t("studio.render.attempts")}</dt>
               <dd className="font-mono text-secondary">
                 {t("studio.render.attemptsValue", {
@@ -311,14 +311,14 @@ export function RenderPanel({
               ) : null}
             </dl>
             {latestJob.artifact_refs.length > 0 ? (
-              <p className="text-[10px] text-secondary">
+              <p className="text-xs text-secondary">
                 {t("studio.render.artifacts", { count: latestJob.artifact_refs.length })}
               </p>
             ) : null}
             {latestJob.warnings.length > 0 ? (
               <div
                 data-render-warnings="true"
-                className="rounded-sm border border-warning-border bg-warning-bg px-2 py-1 text-[10px] text-warning"
+                className="rounded-sm border border-warning-border bg-warning-bg px-2 py-1 text-sm text-warning"
               >
                 <span className="font-semibold">{t("studio.render.warnings")}:</span>{" "}
                 {latestJob.warnings.join(" · ")}
@@ -328,7 +328,7 @@ export function RenderPanel({
               <div
                 data-render-failure="true"
                 role="alert"
-                className="grid gap-1 rounded-sm border border-danger-border bg-danger-bg px-2 py-1.5 text-[10px] text-danger"
+                className="grid gap-1 rounded-sm border border-danger-border bg-danger-bg px-2 py-1.5 text-sm text-danger"
               >
                 <span className="inline-flex items-center gap-1 font-semibold">
                   <AlertTriangle className="size-3" aria-hidden="true" />
@@ -398,7 +398,7 @@ export function RenderPanel({
 
       {sortedJobs.length > 1 ? (
         <section className="grid gap-1" data-render-history="true">
-          <h4 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+          <h4 className="text-xs font-semibold text-secondary">
             {t("studio.render.history")}
           </h4>
           <ul className="grid gap-1">
@@ -406,7 +406,7 @@ export function RenderPanel({
               <li
                 key={job.id}
                 data-render-job-history={job.id}
-                className="flex items-center justify-between gap-1 rounded-sm border border-subtle bg-panel px-2 py-1 text-[10px]"
+                className="flex items-center justify-between gap-1 rounded-sm border border-subtle bg-panel px-2 py-1 text-xs"
               >
                 <span className="inline-flex items-center gap-1 text-secondary">
                   <Badge variant={jobStateBadge(job.state)}>
@@ -422,7 +422,7 @@ export function RenderPanel({
         </section>
       ) : null}
 
-      {rounds.length === 0 ? <p className="text-[10px] text-muted">{t("studio.study.noRounds")}</p> : null}
+      {rounds.length === 0 ? <p className="text-xs text-muted">{t("studio.study.noRounds")}</p> : null}
 
       <Dialog open={requestOpen} onOpenChange={setRequestOpen}>
         <DialogContent className="max-w-lg">
@@ -467,10 +467,10 @@ export function RenderPanel({
                 />
               </label>
             </div>
-            <p className="text-[10px] text-muted">{t("studio.render.sourceHint")}</p>
+            <p className="text-xs text-muted">{t("studio.render.sourceHint")}</p>
             <fieldset className="grid gap-1">
               <legend className="text-xs text-secondary">{t("studio.render.variants")}</legend>
-              <p className="text-[10px] text-muted">{t("studio.render.variantsHint")}</p>
+              <p className="text-xs text-muted">{t("studio.render.variantsHint")}</p>
               <div className="flex flex-wrap gap-1.5">
                 {VIEWPORT_OPTIONS.map((option) => {
                   const name =
@@ -482,7 +482,7 @@ export function RenderPanel({
                   return (
                     <label
                       key={option.id}
-                      className="inline-flex items-center gap-1.5 rounded-sm border border-subtle bg-panel px-1.5 py-1 text-[11px] text-secondary"
+                      className="inline-flex items-center gap-1.5 rounded-sm border border-subtle bg-panel px-1.5 py-1 text-xs text-secondary"
                     >
                       <input
                         type="checkbox"
@@ -497,7 +497,7 @@ export function RenderPanel({
                         className="size-3 accent-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                       />
                       <span>{name}</span>
-                      <span className="font-mono text-[10px] text-muted">
+                      <span className="font-mono text-xs text-muted">
                         {option.width}×{option.height}
                       </span>
                     </label>

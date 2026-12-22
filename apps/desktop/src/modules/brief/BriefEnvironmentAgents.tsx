@@ -1,8 +1,27 @@
 import * as React from "react";
 import { ExternalLink } from "lucide-react";
-import { Badge, Panel, PanelBody, PanelHeader } from "@atrium/ui";
+import { Badge, Input, Panel, PanelBody, PanelHeader } from "@atrium/ui";
 
+import type { BriefWorkspaceSourceRef } from "./types";
 import { safeHttpUrl, type WorkspaceSectionProps } from "./workspace";
+
+function sourceMatchesRef(
+  source: BriefWorkspaceSourceRef,
+  ref: BriefWorkspaceSourceRef,
+): boolean {
+  if (!source || !ref || source.kind !== ref.kind) return false;
+  if (source.kind === "bookstack") {
+    if (!source.url || !ref.url) return false;
+    const prefix = source.url.replace(/\/$/, "");
+    return ref.url === prefix || ref.url.startsWith(`${prefix}/`);
+  }
+  if (source.kind === "repository" && source.label.startsWith("Repo ActiJobs")) {
+    return Boolean(ref.path) && ref.path !== "repo-scaffold.json";
+  }
+  const sourceKey = `${source.url ?? source.path ?? source.label}`;
+  const refKey = `${ref.url ?? ref.path ?? ref.label}`;
+  return sourceKey === refKey;
+}
 
 interface EndpointReference {
   method: string;
@@ -90,8 +109,56 @@ export function BriefEnvironmentAgents({
   workspace,
   t,
 }: WorkspaceSectionProps) {
-  const sources = workspace.overview?.sources ?? [];
-  const activity = workspace.activity ?? [];
+  const [query, setQuery] = React.useState("");
+  const sources = React.useMemo(
+    () =>
+      (Array.isArray(workspace.overview?.sources) ? workspace.overview.sources : []).filter(
+        (source): source is BriefWorkspaceSourceRef =>
+          Boolean(source && typeof source === "object" && typeof source.label === "string"),
+      ),
+    [workspace.overview?.sources],
+  );
+  const activity = Array.isArray(workspace.activity) ? workspace.activity : [];
+  const usage = React.useMemo(() => {
+    const nodesByIndex = new Map<number, number>();
+    const screensByIndex = new Map<number, number>();
+    const specs = Array.isArray(workspace.spec_nodes) ? workspace.spec_nodes : [];
+    const screens = Array.isArray(workspace.screens) ? workspace.screens : [];
+    sources.forEach((source, sourceIndex) => {
+      let nodes = 0;
+      for (const node of specs) {
+        const refs = Array.isArray(node?.source_refs) ? node.source_refs : [];
+        if (refs.some((ref) => sourceMatchesRef(source, ref as BriefWorkspaceSourceRef))) nodes += 1;
+      }
+      let linkedScreens = 0;
+      for (const screen of screens) {
+        const refs = Array.isArray(screen?.source_refs) ? screen.source_refs : [];
+        if (refs.some((ref) => sourceMatchesRef(source, ref as BriefWorkspaceSourceRef))) {
+          linkedScreens += 1;
+        }
+      }
+      nodesByIndex.set(sourceIndex, nodes);
+      screensByIndex.set(sourceIndex, linkedScreens);
+    });
+    return { nodesByIndex, screensByIndex };
+  }, [sources, workspace.spec_nodes, workspace.screens]);
+  const filteredSources = React.useMemo(() => {
+    const tokens = query
+      .trim()
+      .toLocaleLowerCase("cs")
+      .split(/\s+/)
+      .filter(Boolean);
+    if (tokens.length === 0) return sources.map((source, index) => ({ source, index }));
+    return sources
+      .map((source, index) => ({ source, index }))
+      .filter(({ source }) => {
+        const haystack = [source.kind, source.label, source.url, source.path, source.note]
+          .filter(Boolean)
+          .join(" ")
+          .toLocaleLowerCase("cs");
+        return tokens.every((token) => haystack.includes(token));
+      });
+  }, [sources, query]);
 
   return (
     <div className="space-y-3" data-brief-agents="true">
@@ -107,13 +174,44 @@ export function BriefEnvironmentAgents({
             {sources.length === 0 ? (
               <p className="text-[11px] text-muted">{t("brief.env.overview.sourcesEmpty")}</p>
             ) : (
+              <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    type="search"
+                    inputSize="sm"
+                    value={query}
+                    aria-label={t("brief.env.agents.sourceFilter")}
+                    placeholder={t("brief.env.agents.sourceFilter")}
+                    data-brief-agent-source-search="true"
+                    className="min-w-40 flex-1"
+                    onChange={(event) => setQuery(event.target.value)}
+                  />
+                  <Badge variant="outline" data-brief-agent-source-count="true">
+                    {t("brief.env.agents.sourceCount", {
+                      shown: filteredSources.length,
+                      total: sources.length,
+                    })}
+                  </Badge>
+                </div>
+                {filteredSources.length === 0 ? (
+                  <p
+                    data-brief-agent-source-empty="true"
+                    className="text-[11px] text-muted"
+                  >
+                    {t("brief.env.agents.sourceNoMatch")}
+                  </p>
+                ) : (
               <ul role="list" className="space-y-1.5">
-                {sources.map((source, index) => {
+                {filteredSources.map(({ source, index }) => {
                   const href = safeHttpUrl(source.url);
+                  const nodeCount = usage.nodesByIndex.get(index) ?? 0;
+                  const screenCount = usage.screensByIndex.get(index) ?? 0;
                   return (
                     <li
                       key={`${source.kind}-${source.label}-${index}`}
                       data-brief-agent-source={source.kind}
+                      data-brief-agent-source-nodes={nodeCount}
+                      data-brief-agent-source-screens={screenCount}
                       className="rounded-sm border border-subtle bg-panel-raised px-2 py-1.5"
                     >
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -134,6 +232,15 @@ export function BriefEnvironmentAgents({
                           </span>
                         )}
                       </div>
+                      <p
+                        className="mt-0.5 text-[10px] text-muted"
+                        data-brief-agent-source-usage="true"
+                      >
+                        {t("brief.env.agents.sourceUsage", {
+                          nodes: nodeCount,
+                          screens: screenCount,
+                        })}
+                      </p>
                       {source.url && !href ? (
                         <p className="mt-0.5 break-all font-mono text-[10px] text-muted">
                           {source.url}
@@ -148,6 +255,8 @@ export function BriefEnvironmentAgents({
                   );
                 })}
               </ul>
+                )}
+              </>
             )}
           </PanelBody>
         </Panel>

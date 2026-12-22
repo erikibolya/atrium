@@ -1107,7 +1107,7 @@ export function KnowledgePanel({
                 onChange={(event) => setEditReviewAfter(event.target.value)}
               />
             </label>
-            <span className="text-[10px] text-muted">{t("knowledge.reviewAfterHint")}</span>
+            <span className="text-xs text-muted">{t("knowledge.reviewAfterHint")}</span>
             {editError ? (
               <p role="alert" className="text-xs text-danger">
                 {editError}
@@ -1216,7 +1216,7 @@ export function KnowledgePanel({
           {historyData ? (
             <div className="grid gap-3 text-xs">
               <div>
-                <h4 className="mb-1 text-[10px] uppercase tracking-wide text-muted">
+                <h4 className="mb-1 text-xs uppercase tracking-wide text-muted">
                   {t("knowledge.versions")}
                 </h4>
                 {historyData.versions.length === 0 ? (
@@ -1241,7 +1241,7 @@ export function KnowledgePanel({
                 )}
               </div>
               <div>
-                <h4 className="mb-1 text-[10px] uppercase tracking-wide text-muted">
+                <h4 className="mb-1 text-xs uppercase tracking-wide text-muted">
                   {t("knowledge.history")}
                 </h4>
                 {historyData.history.length === 0 ? (
@@ -1314,18 +1314,18 @@ export function KnowledgePanel({
                     </p>
                     <div className="grid gap-1 sm:grid-cols-2">
                       <div>
-                        <p className="text-[10px] uppercase tracking-wide text-muted">
+                        <p className="text-xs uppercase tracking-wide text-muted">
                           {t("knowledge.compareBefore")}
                         </p>
-                        <pre className="whitespace-pre-wrap break-words font-mono text-[11px] text-danger">
+                        <pre className="whitespace-pre-wrap break-words font-mono text-xs text-danger">
                           {formatValue(change.before)}
                         </pre>
                       </div>
                       <div>
-                        <p className="text-[10px] uppercase tracking-wide text-muted">
+                        <p className="text-xs uppercase tracking-wide text-muted">
                           {t("knowledge.compareAfter")}
                         </p>
-                        <pre className="whitespace-pre-wrap break-words font-mono text-[11px] text-success">
+                        <pre className="whitespace-pre-wrap break-words font-mono text-xs text-success">
                           {formatValue(change.after)}
                         </pre>
                       </div>
@@ -1395,7 +1395,7 @@ function KnowledgeDocumentCard({ doc }: { doc: KnowledgeDocumentView }) {
           <Badge variant="info">{t("knowledge.origin.curator")}</Badge>
         ) : null}
       </div>
-      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted">
         <span>
           {t("knowledge.scope")}: {t(`knowledge.scope.${doc.scope}`)}
         </span>
@@ -1418,8 +1418,8 @@ function KnowledgeDocumentCard({ doc }: { doc: KnowledgeDocumentView }) {
       <p className="mt-1.5 whitespace-pre-wrap break-words text-primary">{doc.body}</p>
       {doc.citations.length > 0 ? (
         <div className="mt-1.5">
-          <p className="text-[10px] uppercase tracking-wide text-muted">{t("knowledge.citations")}</p>
-          <ul className="list-disc pl-4 text-[11px] text-secondary">
+          <p className="text-xs uppercase tracking-wide text-muted">{t("knowledge.citations")}</p>
+          <ul className="list-disc pl-4 text-xs text-secondary">
             {doc.citations.map((citation, index) => (
               <li key={`${doc.id}-citation-${index}`} className="break-all">
                 <span className="font-mono">{citation.kind}</span>:{" "}

@@ -169,6 +169,22 @@ async function renderAuthenticated(
 }
 
 describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
+  it("retries the archive from Brief without losing the active project", async () => {
+    const user = userEvent.setup();
+    let failed = true;
+    await renderAuthenticated({apiHandler: apiForProjects(request => {
+      if (!request.path.includes("status=archived")) return;
+      return failed ? {...ok({error:{code:"offline",message:"Offline"}}),status:503}
+        : ok({items:[ARCHIVED_PROJECT],has_more:false});
+    })}, {initialLabel:"brief"});
+    const warning = await screen.findByText("Could not load archived projects.");
+    const selected = await screen.findByRole("button", {name:/Switch project .*Checkout Revamp/});
+    failed = false;
+    await user.click(within(warning).getByRole("button",{name:"Retry"}));
+    await waitFor(() => expect(screen.queryByText("Could not load archived projects.")).toBeNull());
+    await user.click(selected);
+    expect(await screen.findByText(/Archived · 1/)).toBeVisible();
+  });
   it("renders title bar, activity rail, status bar and server projects with token classes and no inspector", async () => {
     const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
 
@@ -209,7 +225,7 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
 
     const status = screen.getByRole("contentinfo", { name: "Status bar" });
     expect(within(status).getByText("No active run")).toBeInTheDocument();
-    expect(within(status).getByText("v0.1.0")).toBeInTheDocument();
+    expect(within(status).getByText(`v${(await import("../package.json")).version}`)).toBeInTheDocument();
     expect(within(status).getByText("100%")).toBeInTheDocument();
     expect(within(status).getByText("0 unread")).toBeInTheDocument();
     expect(within(status).getByText("0 need attention")).toBeInTheDocument();
@@ -445,6 +461,8 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(billingItem).toHaveAttribute("data-active", "false");
     expect(within(billingItem).queryByText("Active")).not.toBeInTheDocument();
     expect(within(billingItem).getByText("Live")).toBeInTheDocument();
+    expect(screen.queryByRole("menuitemradio", { name: "Legacy Portal" })).toBeNull();
+    await user.click(screen.getByRole("menuitem", { name: /Archived/ }));
     const archivedItem = screen.getByRole("menuitemradio", { name: "Legacy Portal" });
     expect(archivedItem).toHaveAttribute("data-project-status", "archived");
     expect(within(archivedItem).getByText("Archived")).toBeInTheDocument();
@@ -498,6 +516,7 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     const activeItem = await screen.findByRole("menuitemradio", { name: "Checkout Revamp" });
     expect(within(activeItem).getByText("Aktuální")).toBeInTheDocument();
     expect(within(activeItem).getByText("Aktivní")).toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: /Archivováno/ }));
     expect(
       within(screen.getByRole("menuitemradio", { name: "Legacy Portal" })).getByText(
         "Archivováno",
@@ -685,7 +704,8 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     expect(document.title).toBe("Atrium Brief");
     expect(fake.calls.windowOpen).toEqual([]);
     await user.click(within(rail).getByRole("button", { name: "Ops" }));
-    expect(fake.calls.externalOpen).toEqual(["http://127.0.0.1:8080/ops"]);
+    expect(fake.calls.externalOpen).toEqual([`http://127.0.0.1:8080/ops?project_id=${PROJECTS[0]!.id}`]);
+    expect(document.documentElement).toHaveAttribute("data-density", "compact");
     const toast = document.querySelector('[data-slot="toast"]') as HTMLElement;
     expect(toast).toHaveTextContent("Atrium Ops");
     expect(fake.calls.windowOpen).toEqual([]);

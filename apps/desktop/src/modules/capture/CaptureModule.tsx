@@ -52,10 +52,12 @@ import { CaptureI18nProvider, useCaptureI18n } from "./i18n";
 import type { CaptureMessageKey, CaptureMessageParams } from "./catalog";
 import {
   applyDraftEdits,
+  defaultIdempotencyKey,
   draftTitle,
   createScreenshotDraft,
   createVideoDraft,
 } from "./draft";
+import { createRecoveryWriter, recoveryKey, recoveryScope, writeRecovery } from "./recovery";
 import { CaptureApiError, captureErrorLabel, toCaptureApiError } from "./errors";
 import {
   buildOfflineBundle,
@@ -187,6 +189,8 @@ function deriveCaptureActionTitle(
 }
 
 export interface CaptureModuleProps {
+  accountId?: string | null;
+  discardRecoveryRef?: React.MutableRefObject<(() => void) | null>;
   provider: CaptureProvider;
   api: CaptureApi;
   storage: CaptureDraftStorage;
@@ -194,6 +198,8 @@ export interface CaptureModuleProps {
   locale?: CaptureLocale;
   now?: () => Date;
   initialDraftId?: string;
+  /** Unsaved edits to annotations, summary or destination in the active editor. */
+  onDirtyChange?: (dirty: boolean) => void;
   /** Default true; tests can disable timer-driven retry scheduling. */
   autoFlush?: boolean;
   onOpenTask?: (task: { projectId: string; taskId: string }) => void;
@@ -204,20 +210,31 @@ export interface CaptureModuleProps {
 }
 
 export function CaptureModule(props: CaptureModuleProps) {
+  // The shell resolves the first project asynchronously. Keep setup and draft
+  // controls mounted through that initial load, then reset on project switches.
+  const projectId = props.runtime.activeProjectId ?? null;
+  const [project, setProject] = React.useState({ id: projectId, generation: 0 });
+  if (project.id !== projectId) {
+    setProject({ id: projectId, generation: project.generation + (project.id ? 1 : 0) });
+  }
+  const owner = recoveryScope(props.runtime, props.accountId);
   return (
     <CaptureI18nProvider locale={props.locale ?? "en"}>
-      <CaptureModuleInner {...props} />
+      <CaptureModuleInner key={`${owner ?? "unscoped"}:${project.generation}`} {...props} />
     </CaptureI18nProvider>
   );
 }
 
 function CaptureModuleInner({
+  accountId,
+  discardRecoveryRef,
   provider,
   api,
   storage,
   runtime,
   now: nowProp,
   initialDraftId,
+  onDirtyChange,
   autoFlush = true,
   onOpenTask,
   downloadBundle,
@@ -231,6 +248,23 @@ function CaptureModuleInner({
   // Runtime context ref so the queue always reads the latest shell status without recreation.
   const runtimeRef = React.useRef(runtime);
   runtimeRef.current = runtime;
+  const identity = recoveryScope(runtime, accountId);
+  const scope = React.useMemo(() => identity ? recoveryKey(identity).catch(() => null) : null, [identity]);
+  const [recoveries, setRecoveries] = React.useState<DesktopCaptureDraft[]>([]);
+  const [recoveryError, setRecoveryError] = React.useState(false);
+  const writer = React.useMemo(
+    () => createRecoveryWriter(storage, () => setRecoveryError(true)),
+    [storage],
+  );
+  React.useLayoutEffect(() => {
+    if (discardRecoveryRef) discardRecoveryRef.current = writer.discard;
+    window.addEventListener("pagehide", writer.flush);
+    return () => {
+      if (discardRecoveryRef) discardRecoveryRef.current = null;
+      window.removeEventListener("pagehide", writer.flush);
+      writer.flush();
+    };
+  }, [writer, discardRecoveryRef]);
 
   const queue = React.useMemo(
     () =>
@@ -240,8 +274,14 @@ function CaptureModuleInner({
         now,
         getContext: () => runtimeRef.current,
         autoSchedule: autoFlush,
+        onRecovery: async (draft) => {
+          const ownerKey = await scope;
+          if (!ownerKey || !draft.idempotency_key.startsWith(`${ownerKey}:`)) return;
+          setRecoveries((items) => items.some(item => item.draft_id === draft.draft_id)
+            ? items : [...items, draft]);
+        },
       }),
-    [storage, api, now, autoFlush],
+    [storage, api, now, autoFlush, scope],
   );
   const [queueSnapshot, setQueueSnapshot] = React.useState<CaptureQueueSnapshot>(
     queue.getSnapshot(),
@@ -371,7 +411,8 @@ function CaptureModuleInner({
   const [tool, setTool] = React.useState<CaptureTool>("select");
   const [colorKey, setColorKey] = React.useState<CaptureAnnotationColor["key"]>("red");
   const [zoom, setZoom] = React.useState(1);
-  const [dirty, setDirty] = React.useState(false);
+  const [pendingReplacement, setPendingReplacement] = React.useState<(() => void) | null>(null);
+  const [baselineProjectId, setBaselineProjectId] = React.useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = React.useState<string | null>(() => {
     const active = runtime.activeProjectId;
     if (active && runtime.projects.some((project) => project.id === active)) return active;
@@ -381,6 +422,37 @@ function CaptureModuleInner({
   const [saveBusy, setSaveBusy] = React.useState(false);
   const [saveError, setSaveError] = React.useState<unknown>(null);
   const [deleteTargetId, setDeleteTargetId] = React.useState<string | null>(null);
+  const [recovered, setRecovered] = React.useState(false);
+  const dirty = workingDraft !== null && (
+    recovered ||
+    summary !== workingDraft.summary ||
+    selectedProjectId !== baselineProjectId ||
+    editorState.annotations.length !== workingDraft.annotations.length ||
+    editorState.annotations.some((item, index) => {
+      const original = workingDraft.annotations[index];
+      return item !== original && JSON.stringify(item) !== JSON.stringify(original);
+    })
+  );
+  React.useLayoutEffect(() => {
+    if (!scope) return;
+    if (!dirty || !workingDraft) {
+      writer.discard();
+      return;
+    }
+    writer.schedule(scope, runtime.activeProjectId ?? null, workingDraft, {
+      annotations: editorState.annotations, summary, project_id: selectedProjectId,
+    }, now());
+  }, [scope, writer, dirty, workingDraft, editorState.annotations, summary, selectedProjectId, now, runtime.activeProjectId]);
+  // An image can finish decoding after the user edits the current draft.
+  const dirtyRef = React.useRef(dirty);
+  React.useLayoutEffect(() => {
+    dirtyRef.current = dirty;
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+  const requestReplacement = React.useCallback((replace: () => void) => {
+    if (dirtyRef.current) setPendingReplacement(() => replace);
+    else replace();
+  }, []);
 
   // One-step "Create task" / "Create design study" actions.
   const [actionBusy, setActionBusy] = React.useState<"task" | "design_study" | null>(null);
@@ -419,19 +491,20 @@ function CaptureModuleInner({
 
   const openDraftInEditor = React.useCallback(
     (draft: DesktopCaptureDraft, restored: boolean) => {
+      setRecovered(false);
       setWorkingDraft(draft);
       setEditorState(createEditorState(draft.annotations));
       setSummary(draft.summary);
-      setSelectedProjectId(
+      const projectId =
         draft.project_id ??
           (runtimeRef.current.activeProjectId &&
           runtimeRef.current.projects.some((p) => p.id === runtimeRef.current.activeProjectId)
             ? runtimeRef.current.activeProjectId
-            : null),
-      );
+            : null);
+      setSelectedProjectId(projectId);
+      setBaselineProjectId(projectId);
       setTool("select");
       setZoom(1);
-      setDirty(false);
       if (!restored) resetTransientMessages();
       else {
         setNotice(null);
@@ -456,12 +529,12 @@ function CaptureModuleInner({
   }, [initialDraftId, openDraftInEditor, queueSnapshot.drafts, queueSnapshot.loaded]);
 
   const startNewCapture = () => {
+    setRecovered(false);
     setWorkingDraft(null);
     setEditorState(createEditorState());
     setSummary("");
     setTool("select");
     setZoom(1);
-    setDirty(false);
     setSaveError(null);
     setActionError(null);
     setActionResult(null);
@@ -543,21 +616,23 @@ function CaptureModuleInner({
               : null),
           taskId: null,
         });
-        openDraftInEditor(draft, false);
-        setNotice({ key: "capture.import.success", tone: "success" });
+        requestReplacement(() => {
+          openDraftInEditor(draft, false);
+          setNotice({ key: "capture.import.success", tone: "success" });
+        });
       } catch (error) {
         setImportError(error);
       } finally {
         setImportBusy(false);
       }
     },
-    [importBusy, now, openDraftInEditor, selectedProjectId],
+    [importBusy, now, openDraftInEditor, requestReplacement, selectedProjectId],
   );
 
   React.useEffect(() => {
     if (typeof window === "undefined") return undefined;
     const handlePaste = (event: ClipboardEvent) => {
-      if (importBusy || bundleDialog || deleteTargetId) return;
+      if (importBusy || bundleDialog || deleteTargetId || pendingReplacement || saveBusy || actionBusy) return;
       const file = clipboardImageFile(event.clipboardData);
       if (!file) return;
       event.preventDefault();
@@ -570,7 +645,7 @@ function CaptureModuleInner({
     };
     window.addEventListener("paste", handlePaste);
     return () => window.removeEventListener("paste", handlePaste);
-  }, [bundleDialog, deleteTargetId, handleImportFile, importBusy, t]);
+  }, [actionBusy, bundleDialog, deleteTargetId, handleImportFile, importBusy, pendingReplacement, saveBusy, t]);
 
   const handleStartVideo = async () => {
     setVideoError(null);
@@ -687,17 +762,21 @@ function CaptureModuleInner({
       try {
         let result: { draft: DesktopCaptureDraft; forked: boolean };
         if (existing) {
-          if (!dirty) return existing;
+          if (!dirty && !queue.getSnapshot().storageError) return existing;
           result = await queue.editDraft(existing.draft_id, patch);
         } else {
           const edited = applyDraftEdits(workingDraft, patch, now());
           await queue.saveLocal(edited.draft);
           result = { draft: edited.draft, forked: false };
         }
+        if (queue.getSnapshot().storageError) {
+          throw new CaptureApiError({ code: "storage_error", message: "Draft could not be saved." });
+        }
+        setRecovered(false);
         setWorkingDraft(result.draft);
         setEditorState(createEditorState(result.draft.annotations));
         setSummary(result.draft.summary);
-        setDirty(false);
+        setBaselineProjectId(result.draft.project_id);
         if (result.forked) {
           setNotice({ key: "capture.submit.editForked", tone: "info" });
           setActionResult(null);
@@ -846,13 +925,15 @@ function CaptureModuleInner({
       setSummary(nextSummary);
       setActionResult(null);
       setActionError(null);
-      if (!workingDraft) return;
-      setDirty(true);
+      if (!workingDraft || (nextState.annotations === editorState.annotations && nextSummary === summary)) return;
       const existing = queueSnapshot.drafts.find(
         (draft) => draft.draft_id === workingDraft.draft_id,
       );
       if (!existing) return;
       if (existing.upload_state === "uploaded") {
+        // An automatic fork in the regular list would expose unsaved changes
+        // outside this identity. Scoped editors fork on explicit save instead.
+        if (scope) return;
         void (async () => {
           try {
             const result = await queue.editDraft(existing.draft_id, {
@@ -871,7 +952,7 @@ function CaptureModuleInner({
         void queue.cancel(existing.draft_id);
       }
     },
-    [queue, queueSnapshot.drafts, workingDraft],
+    [editorState.annotations, queue, queueSnapshot.drafts, scope, summary, workingDraft],
   );
 
   const handleAnnotationNoteChange = (annotationId: string, note: string) => {
@@ -899,7 +980,6 @@ function CaptureModuleInner({
 
   const handleProjectChange = (value: string) => {
     setSelectedProjectId(value === "" ? null : value);
-    setDirty(true);
     setActionResult(null);
     setActionError(null);
     if (workingDraft) {
@@ -995,7 +1075,7 @@ function CaptureModuleInner({
       <header className="flex h-9 shrink-0 items-center gap-2 border-b border-subtle bg-toolbar px-2.5">
         <ImageIcon className="size-4 text-brand" aria-hidden="true" />
         <h1 className="text-xs font-semibold text-primary">{t("capture.title")}</h1>
-        <span className="hidden truncate text-[11px] text-muted lg:inline">
+        <span className="hidden truncate text-xs text-muted lg:inline">
           {t("capture.subtitle")}
         </span>
         <div className="ml-auto flex items-center gap-1.5">
@@ -1004,7 +1084,7 @@ function CaptureModuleInner({
             role="status"
             aria-label={t("capture.connection.aria")}
             data-connection-state={runtime.connection}
-            className="inline-flex h-6 items-center gap-1 rounded-full border border-default bg-panel-raised px-2 text-[11px] text-secondary"
+            className="inline-flex h-6 items-center gap-1 rounded-full border border-default bg-panel-raised px-2 text-xs text-secondary"
           >
             <span
               aria-hidden="true"
@@ -1022,7 +1102,7 @@ function CaptureModuleInner({
           <span
             role="status"
             data-auth-state={runtime.authStatus}
-            className="inline-flex h-6 items-center gap-1 rounded-full border border-default bg-panel-raised px-2 text-[11px] text-secondary"
+            className="inline-flex h-6 items-center gap-1 rounded-full border border-default bg-panel-raised px-2 text-xs text-secondary"
           >
             <span
               aria-hidden="true"
@@ -1041,7 +1121,7 @@ function CaptureModuleInner({
       </header>
 
       {runtime.profileId || runtime.profileName ? (
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-panel px-2.5 py-1 text-[11px] text-muted">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-panel px-2.5 py-1 text-xs text-muted">
           <span>
             {runtime.profileName
               ? t("capture.status.profile", { profile: runtime.profileName })
@@ -1064,7 +1144,7 @@ function CaptureModuleInner({
         <div
           role="status"
           data-testid="capture-offline-banner"
-          className="flex shrink-0 items-center gap-2 border-b border-warning-border bg-warning-bg px-2.5 py-1 text-[11px] text-warning"
+          className="flex shrink-0 items-center gap-2 border-b border-warning-border bg-warning-bg px-2.5 py-1 text-xs text-warning"
         >
           <CircleAlert className="size-3.5 shrink-0" aria-hidden="true" />
           {t("capture.status.offlineBanner")}
@@ -1074,7 +1154,7 @@ function CaptureModuleInner({
         <div
           role="status"
           data-testid="capture-auth-banner"
-          className="flex shrink-0 items-center gap-2 border-b border-info-border bg-info-bg px-2.5 py-1 text-[11px] text-info"
+          className="flex shrink-0 items-center gap-2 border-b border-info-border bg-info-bg px-2.5 py-1 text-xs text-info"
         >
           <CircleAlert className="size-3.5 shrink-0" aria-hidden="true" />
           {t("capture.status.authBanner")}
@@ -1085,7 +1165,7 @@ function CaptureModuleInner({
           role={notice.tone === "danger" ? "alert" : "status"}
           data-testid="capture-notice"
           className={cn(
-            "shrink-0 border-b px-2.5 py-1 text-[11px]",
+            "shrink-0 border-b px-2.5 py-1 text-xs",
             NOTICE_CLASSES[notice.tone],
           )}
         >
@@ -1101,16 +1181,43 @@ function CaptureModuleInner({
           <PanelHeader
             title={t("capture.draft.title")}
             actions={
-              <Button variant="secondary" size="xs" onClick={startNewCapture}>
+              <Button variant="secondary" size="xs" onClick={() => requestReplacement(startNewCapture)}>
                 {t("capture.draft.new")}
               </Button>
             }
           />
           <PanelBody className="space-y-2 p-1.5">
+            {recoveryError && <p role="alert" className="text-xs text-danger">{t("capture.recovery.error")}</p>}
+            {queueSnapshot.loaded && recoveries.map((copy) => {
+              if (!copy.idempotency_key.endsWith(`:${runtime.activeProjectId ?? ""}`)) return null;
+              if (runtime.activeProjectId && !runtime.projects.some(p => p.id === runtime.activeProjectId)) return null;
+              if (copy.project_id && !runtime.projects.some(p => p.id === copy.project_id)) return null;
+              const remove = () => setRecoveries(items => items.filter(item => item !== copy));
+              return (
+                <section key={copy.draft_id} className="space-y-1 rounded-sm border border-warning-border bg-warning-bg p-2 text-xs">
+                  <p>{t("capture.recovery.found", { when: formatDate(copy.updated_at) })}</p>
+                  <div className="flex flex-wrap gap-1">
+                    <Button size="xs" onClick={() => requestReplacement(() => {
+                      initialRestoredRef.current = true;
+                      const id = newUuidV7(now().getTime());
+                      writer.resume(copy.draft_id);
+                      openDraftInEditor({ ...copy, draft_id: id, idempotency_key: defaultIdempotencyKey(id) }, false);
+                      setSelectedProjectId(copy.project_id);
+                      setRecovered(true);
+                      remove();
+                    })}>{t("capture.recovery.restore")}</Button>
+                    <Button size="xs" variant="danger" onClick={() => writeRecovery(async () => {
+                      await storage.delete(copy.draft_id);
+                      remove();
+                    }, () => setRecoveryError(true))}>{t("capture.recovery.discard")}</Button>
+                  </div>
+                </section>
+              );
+            })}
             {queueSnapshot.storageError ? (
               <p
                 role="alert"
-                className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-[11px] text-danger"
+                className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
               >
                 {t("capture.error.storage")}
               </p>
@@ -1123,7 +1230,7 @@ function CaptureModuleInner({
             ) : queueSnapshot.drafts.length === 0 ? (
               <div className="px-1 py-2 text-xs text-secondary" data-testid="capture-drafts-empty">
                 <p>{t("capture.draft.empty")}</p>
-                <p className="mt-1 text-[11px] text-muted">{t("capture.draft.offlineNote")}</p>
+                <p className="mt-1 text-xs text-muted">{t("capture.draft.offlineNote")}</p>
               </div>
             ) : (
               <ul role="list" aria-label={t("capture.draft.title")} className="space-y-1">
@@ -1149,11 +1256,11 @@ function CaptureModuleInner({
                         </span>
                         <Badge variant={badge.variant}>{t(badge.key)}</Badge>
                       </div>
-                      <p className="mt-0.5 truncate text-[10px] text-muted">
+                      <p className="mt-0.5 truncate text-xs text-muted">
                         {t("capture.draft.updated", { when: formatDate(draft.updated_at) })}
                       </p>
                       {itemError ? (
-                        <p className="mt-1 text-[10px] text-danger" data-testid="capture-draft-error">
+                        <p className="mt-1 text-xs text-danger" data-testid="capture-draft-error">
                           {captureErrorLabel(t, itemError)}
                         </p>
                       ) : null}
@@ -1162,7 +1269,7 @@ function CaptureModuleInner({
                           variant="secondary"
                           size="xs"
                           aria-label={`${t("capture.draft.restore")}: ${title}`}
-                          onClick={() => openDraftInEditor(draft, true)}
+                          onClick={() => requestReplacement(() => openDraftInEditor(draft, true))}
                         >
                           {t("capture.draft.restore")}
                         </Button>
@@ -1322,7 +1429,7 @@ function CaptureModuleInner({
                         onChange={(event) =>
                           handleAnnotationNoteChange(annotation.id, event.target.value)
                         }
-                        className="min-h-12 text-[11px]"
+                        className="min-h-12 text-xs"
                       />
                     </li>
                   );
@@ -1331,10 +1438,10 @@ function CaptureModuleInner({
             )}
 
             <section aria-label={t("capture.destination.title")} className="space-y-1.5 border-t border-subtle pt-2">
-              <h2 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+              <h2 className="text-xs font-semibold uppercase tracking-wide text-muted">
                 {t("capture.destination.title")}
               </h2>
-              <label htmlFor="capture-project" className="block text-[11px] font-medium text-secondary">
+              <label htmlFor="capture-project" className="block text-xs font-medium text-secondary">
                 {t("capture.destination.project")}
               </label>
               <Select
@@ -1351,13 +1458,13 @@ function CaptureModuleInner({
                 ))}
               </Select>
               {runtime.projects.length === 0 ? (
-                <p className="text-[11px] text-muted">{t("capture.destination.noProjects")}</p>
+                <p className="text-xs text-muted">{t("capture.destination.noProjects")}</p>
               ) : null}
             </section>
 
             <section aria-label={t("capture.actions.title")} className="space-y-1.5 border-t border-subtle pt-2">
               <div className="flex items-center justify-between gap-1">
-                <h2 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+                <h2 className="text-xs font-semibold uppercase tracking-wide text-muted">
                   {t("capture.actions.title")}
                 </h2>
                 {statusBadge ? (
@@ -1415,31 +1522,31 @@ function CaptureModuleInner({
                 </Button>
               </div>
               {saveError ? (
-                <p role="alert" className="text-[11px] text-danger">
+                <p role="alert" className="text-xs text-danger">
                   {captureErrorLabel(t, saveError)}
                 </p>
               ) : null}
               {actionError ? (
-                <p role="alert" data-testid="capture-action-error" className="text-[11px] text-danger">
+                <p role="alert" data-testid="capture-action-error" className="text-xs text-danger">
                   {captureErrorLabel(t, actionError)}
                 </p>
               ) : null}
               {statusError && statusDraft?.upload_state === "failed" ? (
-                <p role="alert" data-testid="capture-status-error" className="text-[11px] text-danger">
+                <p role="alert" data-testid="capture-status-error" className="text-xs text-danger">
                   {captureErrorLabel(t, statusError)}
                 </p>
               ) : null}
               {statusDraft?.upload_state === "queued" && waiting === "offline" ? (
-                <p className="text-[11px] text-warning">{t("capture.status.offlineBanner")}</p>
+                <p className="text-xs text-warning">{t("capture.status.offlineBanner")}</p>
               ) : null}
               {statusDraft?.upload_state === "queued" && waiting === "auth" ? (
-                <p className="text-[11px] text-warning">{t("capture.status.authBanner")}</p>
+                <p className="text-xs text-warning">{t("capture.status.authBanner")}</p>
               ) : null}
               {actionResult ? (
                 <div
                   role="status"
                   data-testid="capture-action-result"
-                  className="space-y-1 rounded-sm border border-success-border bg-success-bg p-1.5 text-[11px] text-secondary"
+                  className="space-y-1 rounded-sm border border-success-border bg-success-bg p-1.5 text-xs text-secondary"
                 >
                   <p className="font-medium text-primary">
                     {actionResult.kind === "task"
@@ -1512,6 +1619,21 @@ function CaptureModuleInner({
       />
 
       <ConfirmDialog
+        open={pendingReplacement !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingReplacement(null);
+        }}
+        tone="destructive"
+        title={t("capture.draft.discardTitle")}
+        description={t("capture.draft.discardDesc")}
+        confirmLabel={t("capture.draft.discardConfirm")}
+        cancelLabel={t("capture.draft.discardCancel")}
+        onConfirm={() => {
+          setPendingReplacement(null);
+          pendingReplacement?.();
+        }}
+      />
+      <ConfirmDialog
         open={deleteTargetId !== null}
         onOpenChange={(open) => {
           if (!open) setDeleteTargetId(null);
@@ -1556,7 +1678,7 @@ function CaptureModuleInner({
               data-testid="capture-offline-bundle-json"
               value={bundleDialog.json}
               rows={12}
-              className="font-mono text-[10px]"
+              className="font-mono text-xs"
             />
           ) : (
             <Textarea
@@ -1566,7 +1688,7 @@ function CaptureModuleInner({
               placeholder={t("capture.offline.importPlaceholder")}
               rows={12}
               onChange={(event) => setBundleImportText(event.target.value)}
-              className="font-mono text-[10px]"
+              className="font-mono text-xs"
             />
           )}
           {bundleError ? (

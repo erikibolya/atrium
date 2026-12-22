@@ -35,6 +35,7 @@ import { generateManifestFromArtifact, verifyManifestFile } from "../manifest.mj
 import { findBundleArtifacts, packageRelease } from "../package.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DESKTOP_VERSION = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "apps/desktop/package.json"), "utf8")).version;
 const FIXTURE_DIR = path.join(HERE, "fixtures/p6_07_test_only");
 const TEST_ARTIFACT = path.join(FIXTURE_DIR, "artifact.bin");
 const TEST_SIGNATURE = path.join(FIXTURE_DIR, "artifact.bin.sig");
@@ -67,7 +68,8 @@ function manifestFixture(overrides = {}) {
 }
 
 test("version metadata is consistent across package.json, Cargo.toml and tauri.conf.json", () => {
-  assert.equal(assertVersionsConsistent(REPO_ROOT), "0.1.0");
+  assert.match(DESKTOP_VERSION, /^\d+\.\d+\.\d+$/);
+  assert.equal(assertVersionsConsistent(REPO_ROOT), DESKTOP_VERSION);
   assert.equal(
     parseCargoPackageVersion('[package]\nname = "x"\nversion = "1.2.3"\n[dependencies]\nversion = "9.9.9"\n'),
     "1.2.3",
@@ -89,7 +91,7 @@ test("version stamping updates the three manifests in a temp tree and supports d
   );
   const dry = stampVersion(tmp, "0.2.0", { dryRun: true });
   assert.equal(dry.dryRun, true);
-  assert.equal(assertVersionsConsistent(tmp), "0.1.0");
+  assert.equal(assertVersionsConsistent(tmp), DESKTOP_VERSION);
   stampVersion(tmp, "0.2.0");
   assert.equal(assertVersionsConsistent(tmp), "0.2.0");
   assert.throws(() => stampVersion(tmp, "not-semver"), /invalid version/);
@@ -99,7 +101,7 @@ test("version stamping updates the three manifests in a temp tree and supports d
 test("repository release configuration check passes and flags no committed private keys", () => {
   const result = collectRepoChecks(REPO_ROOT);
   assert.deepEqual(result.errors, []);
-  assert.equal(result.info.version, "0.1.0");
+  assert.equal(result.info.version, DESKTOP_VERSION);
   assert.equal(result.info.channels.dev.endsWith("/atrium/dev/latest.json"), true);
   assert.equal(result.info.channels.stable.endsWith("/atrium/stable/latest.json"), true);
   const cli = spawnSync(
@@ -472,7 +474,7 @@ test("release build wrapper fails closed without updater config/signing and dry-
   const summary = JSON.parse(ok.stdout);
   assert.equal(summary.mode, "release");
   assert.equal(summary.channel, "stable");
-  assert.equal(summary.version, "0.1.0");
+  assert.equal(summary.version, DESKTOP_VERSION);
   assert.equal(summary.build_commit, TEST_COMMIT);
   assert.equal(summary.updater_endpoint, STABLE_ENDPOINT);
   assert.equal(summary.updater_pubkey_configured, true);

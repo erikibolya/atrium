@@ -51,14 +51,15 @@ describe("P8-01 Atrium Brief authoring workspace", () => {
     const { user, view } = await openWorkspace(api);
 
     // List previously had the seeded brief; create a second empty brief and return.
-    await user.click(screen.getByRole("button", { name: "All briefs" }));
-    await screen.findByRole("heading", { name: "Briefs" });
+    await user.click(screen.getByRole("button", { name: "Project contents" }));
+    await screen.findByRole("heading", { name: "Project contents" });
+    await user.click(screen.getByText("Create or import a document"));
     await user.type(screen.getByLabelText("Brief title"), "Second brief");
     await user.click(screen.getByRole("button", { name: "Create brief" }));
     await screen.findByLabelText("Brief graph canvas");
     expect(api.state.briefs.size).toBe(2);
 
-    await user.click(screen.getByRole("button", { name: "All briefs" }));
+    await user.click(screen.getByRole("button", { name: "Project contents" }));
     const openSeeded = await screen.findByRole("button", {
       name: "Open brief: Checkout brief",
     });
