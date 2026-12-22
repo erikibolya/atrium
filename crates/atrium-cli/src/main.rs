@@ -3,8 +3,8 @@
 //! ## Configuration and secret handling
 //!
 //! - Server URL: `--server URL` or `ATRIUM_SERVER_URL` (default `http://127.0.0.1:8080`). The
-//!   prototype network client speaks HTTP/1.1 over plaintext TCP for loopback/self-hosted local
-//!   use; HTTPS/TLS termination is a reverse-proxy concern left for a later CLI hardening pass.
+//!   client verifies HTTPS certificates with rustls, allows HTTP only on loopback, and never
+//!   follows redirects. Base URLs may include a path but no userinfo, query or fragment.
 //! - Bearer token: `ATRIUM_TOKEN` (environment) or `--token-file PATH` / `ATRIUM_TOKEN_FILE`
 //!   (whitespace-trimmed file contents). Tokens are never accepted as command-line arguments,
 //!   printed, or placed in URLs; API errors are redacted before display.
@@ -26,19 +26,20 @@
 
 #![allow(clippy::too_many_lines, clippy::semicolon_if_nothing_returned)]
 
+mod control;
 mod ops;
 
 use std::env;
 use std::fmt;
-use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use atrium_core::redaction::RedactionConfig;
+use reqwest::blocking::{Client, Response};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -75,6 +76,11 @@ COMMANDS:
                   [--review-policy human_approval|full_autonomy]
   project list [--limit N] [--status active|archived] [--q TEXT] [--cursor C]
   project show PROJECT_ID
+  mcp check PROJECT_ID                        Negotiate MCP and verify read access
+  loop show PROJECT_ID
+  loop pause|resume PROJECT_ID --expected-revision R
+  budget show PROJECT_ID
+  budget set-daily-tokens PROJECT_ID COUNT --expected-revision R
   task create --project PROJECT_ID --title TITLE [--description D] [--kind K]
                   [--priority P] [--parent TASK_ID] [--acceptance-criteria T]
                   [--retry-guidance T] [--role-key R]
@@ -106,8 +112,7 @@ COMMANDS:
                                                up (never targets live DBs or host services)
 
 Secrets are read from environment variables, stdin or a token file, never argv. Passwords use
---password-env VAR or --password-stdin. The prototype HTTP client supports http:// loopback/local
-servers only (terminate TLS in a reverse proxy for remote deployments).
+--password-env VAR or --password-stdin. Remote servers require HTTPS; HTTP is limited to loopback.
 
 Exit codes: 0 success, 2 usage, 3 configuration/auth/IO, 4 API, 5 transport, 6 verification
 failed, 7 backup tooling blocked (pg_dump/pg_restore unavailable).";
@@ -321,22 +326,21 @@ fn value_str<'a>(value: &'a Value, pointer: &str) -> &'a str {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal HTTP/1.1 client (plaintext TCP, Connection: close)
+// Blocking HTTP(S) transport
 // ---------------------------------------------------------------------------
 
 struct HttpResponse {
     status: u16,
-    headers: Vec<(String, String)>,
+    headers: HeaderMap,
     body: Vec<u8>,
 }
 
 impl HttpResponse {
     fn header_values(&self, name: &str) -> Vec<&str> {
-        let lower = name.to_ascii_lowercase();
         self.headers
+            .get_all(name)
             .iter()
-            .filter(|(key, _)| *key == lower)
-            .map(|(_, value)| value.as_str())
+            .filter_map(|value| value.to_str().ok())
             .collect()
     }
 }
@@ -344,33 +348,46 @@ impl HttpResponse {
 struct ApiClient {
     base: Url,
     token: Option<String>,
-    agent_label: &'static str,
+    http: Client,
 }
 
 impl ApiClient {
     fn new(server: &str, token: Option<String>) -> Result<Self, CliError> {
         let base = Url::parse(server)
             .map_err(|_| CliError::config("ATRIUM_SERVER_URL/--server is not a valid URL"))?;
-        if base.scheme() != "http" || base.host_str().is_none() {
+        // URL parsing normalizes empty userinfo and missing authority delimiters.
+        let authority = server
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split('/').next());
+        let loopback = match base.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain("localhost")) => true,
+            _ => false,
+        };
+        if !(base.scheme() == "https" || (base.scheme() == "http" && loopback))
+            || base.host().is_none()
+            || authority.is_none_or(|value| value.is_empty() || value.contains('@'))
+            || server.contains(['\\', '\r', '\n', '\t'])
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+        {
             return Err(CliError::config(
-                "CLI prototype supports http:// server URLs only (use a loopback/self-hosted \
-                 http endpoint or terminate TLS with a later client)",
+                "use an HTTPS server URL (HTTP only on loopback) without userinfo, query or fragment",
             ));
         }
-        Ok(Self {
-            base,
-            token,
-            agent_label: "atrium-cli/0.1",
-        })
-    }
-
-    fn path_with_base(&self, path: &str) -> String {
-        let prefix = self.base.path().trim_end_matches('/');
-        if prefix.is_empty() {
-            path.to_owned()
-        } else {
-            format!("{prefix}{path}")
-        }
+        let http = Client::builder()
+            .use_rustls_tls()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("atrium-cli/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|_| CliError::transport("HTTP client initialization failed"))?;
+        Ok(Self { base, token, http })
     }
 
     fn send(
@@ -382,48 +399,44 @@ impl ApiClient {
         content_type: Option<&str>,
         bearer: Option<&str>,
     ) -> Result<HttpResponse, CliError> {
-        let host = self
-            .base
-            .host_str()
-            .ok_or_else(|| CliError::config("server URL has no host"))?;
-        let port = self
-            .base
-            .port_or_known_default()
-            .ok_or_else(|| CliError::config("server URL has no port"))?;
-        let host_header = if port == 80 {
-            host.to_owned()
-        } else {
-            format!("{host}:{port}")
-        };
-        let full_path = self.path_with_base(path);
-        let mut request = format!(
-            "{method} {full_path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\n\
-             Accept: application/json\r\nConnection: close\r\n",
-            self.agent_label
-        );
-        let token_to_use = bearer.or(self.token.as_deref());
-        if let Some(token) = token_to_use {
-            let _ = write!(request, "Authorization: Bearer {token}\r\n");
+        let mut url = self.base.clone();
+        let (route, query) = path
+            .split_once('?')
+            .map_or((path, None), |(route, query)| (route, Some(query)));
+        url.set_path(&format!(
+            "{}{route}",
+            self.base.path().trim_end_matches('/')
+        ));
+        url.set_query(query);
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|_| CliError::usage("invalid HTTP method"))?;
+        let download = method == reqwest::Method::GET && route.starts_with("/api/v1/artifacts/");
+        let mut request = self
+            .http
+            .request(method, url)
+            .header(ACCEPT, "application/json");
+        if let Some(token) = bearer.or(self.token.as_deref()) {
+            request = request.bearer_auth(token);
         }
         if let Some(content_type) = content_type {
-            let _ = write!(request, "Content-Type: {content_type}\r\n");
+            request = request
+                .header(CONTENT_TYPE, content_type)
+                .body(body.to_vec());
         }
-        for (name, value) in extra_headers {
-            let _ = write!(request, "{name}: {value}\r\n");
+        for &(name, value) in extra_headers {
+            request = request.header(name, value);
         }
-        let _ = write!(request, "Content-Length: {}\r\n\r\n", body.len());
-        let mut stream = TcpStream::connect((host, port))
-            .map_err(|error| CliError::transport(format!("connection failed: {error}")))?;
-        stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(120)))
-            .ok();
-        stream
-            .write_all(request.as_bytes())
-            .and_then(|()| stream.write_all(body))
-            .and_then(|()| stream.flush())
-            .map_err(|error| CliError::transport(format!("request write failed: {error}")))?;
-        read_http_response(stream)
+        // reqwest errors may include the URL and query parameters.
+        let response = request.send().map_err(|error| {
+            CliError::transport(if error.is_timeout() {
+                "HTTP request timed out"
+            } else if error.is_connect() {
+                "connection or TLS handshake failed"
+            } else {
+                "HTTP request failed"
+            })
+        })?;
+        read_http_response(response, download)
     }
 
     fn json_request(
@@ -450,77 +463,35 @@ impl ApiClient {
     }
 }
 
-fn read_http_response(stream: TcpStream) -> Result<HttpResponse, CliError> {
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|error| CliError::transport(format!("response read failed: {error}")))?;
-    let mut parts = status_line.split_whitespace();
-    let _version = parts.next();
-    let status = parts
-        .next()
-        .and_then(|value| value.parse::<u16>().ok())
-        .ok_or_else(|| CliError::transport("malformed HTTP status line"))?;
-    let mut headers = Vec::new();
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|error| {
-            CliError::transport(format!("response header read failed: {error}"))
-        })?;
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = trimmed.split_once(':') {
-            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
-        }
+fn read_http_response(mut response: Response, download: bool) -> Result<HttpResponse, CliError> {
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(CliError::api(format!(
+            "HTTP {} redirect refused",
+            status.as_u16()
+        )));
     }
-    let header = |name: &str| -> Option<String> {
-        headers
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.clone())
-    };
-    let mut body = Vec::new();
-    let chunked = header("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
-    if chunked {
-        loop {
-            let mut size_line = String::new();
-            reader
-                .read_line(&mut size_line)
-                .map_err(|error| CliError::transport(format!("chunk read failed: {error}")))?;
-            let size_text = size_line.trim().split(';').next().unwrap_or_default();
-            let size = usize::from_str_radix(size_text, 16)
-                .map_err(|_| CliError::transport("malformed chunked response"))?;
-            if size == 0 {
-                break;
-            }
-            let start = body.len();
-            body.resize(start + size, 0);
-            reader
-                .read_exact(&mut body[start..])
-                .map_err(|error| CliError::transport(format!("chunk body read failed: {error}")))?;
-            let mut crlf = [0_u8; 2];
-            reader.read_exact(&mut crlf).map_err(|error| {
-                CliError::transport(format!("chunk terminator read failed: {error}"))
-            })?;
-        }
-    } else if let Some(length) =
-        header("content-length").and_then(|value| value.parse::<usize>().ok())
-    {
-        body.resize(length, 0);
-        reader
-            .read_exact(&mut body)
-            .map_err(|error| CliError::transport(format!("response body read failed: {error}")))?;
+    let limit = if !status.is_success() {
+        64 * 1024
+    } else if download {
+        atrium_server::artifacts::DEFAULT_ARTIFACT_MAX_BYTES
     } else {
-        reader
-            .read_to_end(&mut body)
-            .map_err(|error| CliError::transport(format!("response body read failed: {error}")))?;
+        16 * 1024 * 1024
+    };
+    if response.content_length().is_some_and(|size| size > limit) {
+        return Err(CliError::transport("response too large"));
+    }
+    let headers = std::mem::take(response.headers_mut());
+    let mut body = Vec::new();
+    response
+        .take(limit + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| CliError::transport("response body read failed"))?;
+    if body.len() as u64 > limit {
+        return Err(CliError::transport("response too large"));
     }
     Ok(HttpResponse {
-        status,
+        status: status.as_u16(),
         headers,
         body,
     })
@@ -1595,6 +1566,7 @@ fn run() -> Result<u8, CliError> {
     }
     let client = ApiClient::new(&options.server, token.clone())?;
     let (value, human_key): (Value, String) = match command {
+        "mcp" | "loop" | "budget" => (control::run(&client, command, args)?, command.to_owned()),
         "health" => (cmd_health(&client, args)?, "health".to_owned()),
         "token" => {
             let sub = args

@@ -3,6 +3,7 @@
 **/target
 Cargo.lock.bak
 .tools/
+/.opencode/opencode.jsonc
 
 # Node / desktop / extension
 node_modules/

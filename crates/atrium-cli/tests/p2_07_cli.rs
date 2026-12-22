@@ -330,6 +330,54 @@ async fn cli_prototype_seeds_and_drives_api_without_leaking_secrets() {
     let list_json = project_list.json();
     assert_eq!(list_json["items"][0]["id"], project_id_string);
     assert!(!project_list.stdout.contains(&pat));
+    let control = |command: &[&str]| {
+        let args = [base_args.as_slice(), &["--json"], command].concat();
+        let result = run_cli(&args, &[], None);
+        assert!(!result.stdout.contains(&pat) && !result.stderr.contains(&pat));
+        result
+    };
+    let check = control(&["mcp", "check", &project_id_string]);
+    assert!(check.success(), "{}", check.stderr);
+    assert_eq!(check.json()["project_id"], project_id_string);
+    assert_eq!(check.json()["protocol"], "2025-06-18");
+    let limits = control(&["budget", "show", &project_id_string]);
+    assert!(limits.success(), "{}", limits.stderr);
+    assert_eq!(limits.json()["project_id"], project_id_string);
+    let budget_rev = limits.json()["revision"].to_string();
+    let daily = [
+        "budget",
+        "set-daily-tokens",
+        &project_id_string,
+        "900000",
+        "--expected-revision",
+        &budget_rev,
+    ];
+    let saved = control(&daily);
+    assert!(saved.success(), "{}", saved.stderr);
+    assert_eq!(
+        control(&["budget", "show", &project_id_string]).json()["daily"]["limit_tokens"],
+        900_000
+    );
+    assert!(!control(&daily).success());
+    let show = || control(&["loop", "show", &project_id_string]).json();
+    let apply = |action: &str, rev: &Value| {
+        control(&[
+            "loop",
+            action,
+            &project_id_string,
+            "--expected-revision",
+            &rev.to_string(),
+        ])
+    };
+    let active = apply("resume", &show()["revision"]);
+    assert!(active.success(), "{}", active.stderr);
+    let revision = &active.json()["revision"];
+    assert!(apply("pause", revision).success());
+    assert_eq!(show()["state"], "paused");
+    assert!(!apply("resume", revision).success());
+    assert_eq!(show()["state"], "paused");
+    assert!(apply("resume", &show()["revision"]).success());
+    assert_eq!(show()["state"], "active");
     let project_show = run_cli(
         &[
             base_args[0],

@@ -37,6 +37,94 @@ async fn tools_list(app: &p207::TestApp, token: &str) -> Value {
 }
 
 #[tokio::test]
+async fn mcp_opencode_v2_negotiates_and_keeps_session_metadata_out_of_arguments() {
+    let Some(fx) = fixture("mcp_opencode_v2").await else {
+        return;
+    };
+    let (_, token) = create_pat_ext(
+        fx.db.pool(),
+        fx.owner,
+        &[fx.project],
+        &["project:read"],
+        true,
+        None,
+        "p307-opencode",
+    )
+    .await;
+    let app = &fx.app;
+    let mut headers = mcp_headers(&token);
+    let init = mcp_post(
+        app,
+        headers.clone(),
+        &rpc(
+            0,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "opencode", "version": "2.0.0"}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(init.status, StatusCode::OK, "{}", init.text);
+    assert_eq!(init.body["id"], 0);
+    assert_eq!(init.body["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init.header("mcp-protocol-version"), Some("2025-06-18"));
+    headers.insert(
+        "mcp-protocol-version",
+        HeaderValue::from_static("2025-06-18"),
+    );
+    let notification = mcp_post(
+        app,
+        headers.clone(),
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+    )
+    .await;
+    assert_eq!(notification.status, StatusCode::ACCEPTED);
+    assert_eq!(notification.bytes, [] as [u8; 0]);
+
+    let listed = mcp_post(app, headers.clone(), &rpc(1, "tools/list", json!({}))).await;
+    assert!(
+        listed.body["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .any(|tool| tool["name"] == "atrium_project_get")
+    );
+    let meta = json!({"ai.opencode/sessionID": "ses_opencode_test"});
+    let call = |id, arguments: Value| {
+        rpc(
+            id,
+            "tools/call",
+            json!({"name": "atrium_project_get", "arguments": arguments, "_meta": meta}),
+        )
+    };
+    let read = mcp_post(
+        app,
+        headers.clone(),
+        &call(2, json!({"project_id": fx.project})),
+    )
+    .await;
+    assert_eq!(assert_tool_ok(&read)["id"], fx.project.to_string());
+    assert!(!read.text.contains("ses_opencode_test"));
+    let invalid = mcp_post(
+        app,
+        headers.clone(),
+        &call(3, json!({"project_id": fx.project, "_meta": meta})),
+    )
+    .await;
+    assert_tool_error(&invalid, "malformed_request");
+    let hidden = mcp_post(
+        app,
+        headers,
+        &call(4, json!({"project_id": fx.other_project})),
+    )
+    .await;
+    assert_http_error(&hidden, StatusCode::NOT_FOUND, "not_found");
+}
+
+#[tokio::test]
 async fn mcp_transport_initialize_tools_list_and_read_tools_happy_path() {
     let Some(fx) = fixture("mcp_transport_initialize_tools_list_and_read_tools_happy_path").await
     else {

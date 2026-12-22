@@ -5,6 +5,11 @@ feature without an automated test; no bug fix without a regression test that fai
 
 ## Test layers
 
+Headless controls: `p2_07_cli.rs` runs the CLI against Axum and PostgreSQL, including
+MCP negotiation, scoped loop reads, pause/resume, daily budget changes and stale revisions.
+`p3_07_http.rs` covers OpenCode metadata and protocol negotiation. `cli_transport.rs`
+checks HTTPS, redirects, HTTP loopback and response limits.
+
 1. **Core rule tests (`atrium-core`)** — pure unit/property tests for task/run transitions,
    fair-share allocation, failure classification, retry/review gates, knowledge rules, renderer
    manifest validation and annotation coordinate math. Deterministic, no DB/network, run fast.
