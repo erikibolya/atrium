@@ -64,7 +64,7 @@ export function nowIso(now: Date): string {
   return now.toISOString();
 }
 
-function defaultIdempotencyKey(draftId: string): string {
+export function defaultIdempotencyKey(draftId: string): string {
   return `${IDEMPOTENCY_PREFIX}${draftId}`;
 }
 

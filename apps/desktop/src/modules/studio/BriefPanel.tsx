@@ -66,6 +66,7 @@ export interface BriefPanelProps {
   renderViewports: RenderViewportId[];
   onRenderViewportsChange: (viewports: RenderViewportId[]) => void;
   onSaveBrief: (input: { title: string; brief: string | null }) => Promise<void>;
+  sourceKind?: "screen" | "document";
   onApproveBrief: () => Promise<void>;
   onRequestBriefRevision: (feedback: string) => Promise<void>;
 }
@@ -87,6 +88,7 @@ export function BriefPanel({
   renderViewports,
   onRenderViewportsChange,
   onSaveBrief,
+  sourceKind,
   onApproveBrief,
   onRequestBriefRevision,
 }: BriefPanelProps) {
@@ -195,12 +197,12 @@ export function BriefPanel({
   return (
     <div data-brief-panel="true" className="grid gap-3">
       <section className="grid gap-1.5">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="inline-flex items-center gap-1 text-sm font-semibold text-primary">
             <FileText className="size-3.5" aria-hidden="true" />
             {t("studio.brief.heading")}
           </h3>
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
             {canEdit ? (
               <Button
                 variant="secondary"
@@ -249,21 +251,25 @@ export function BriefPanel({
           </div>
         </div>
 
+        <p className="text-sm text-secondary">
+          {sourceKind === "screen" ? t("studio.brief.fromScreen")
+            : sourceKind === "document" ? t("studio.brief.fromDocument")
+            : t("studio.brief.standalone")}{" "}
+          {t("studio.brief.humanOnlyNote")}
+        </p>
         {!permissions.canDecideDesign ? (
           <p
             data-brief-decide-gated="true"
-            className="rounded-sm border border-subtle bg-panel-raised px-2 py-1 text-[10px] text-secondary"
+            className="rounded-sm border border-subtle bg-panel-raised px-2 py-1 text-xs text-secondary"
           >
             {decideDeniedMessage(i18n, permissions.decideDeniedReason)}
           </p>
-        ) : (
-          <p className="text-[10px] text-muted">{t("studio.brief.humanOnlyNote")}</p>
-        )}
+        ) : null}
 
         {split.brief ? (
           <p
             data-brief-text="true"
-            className="whitespace-pre-wrap break-words rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-xs leading-relaxed text-primary"
+            className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-sm leading-relaxed text-primary"
           >
             {split.brief}
           </p>
@@ -274,17 +280,17 @@ export function BriefPanel({
         )}
         {split.constraints ? (
           <div data-brief-constraints="true" className="grid gap-1">
-            <span className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+            <span className="text-xs font-semibold text-secondary">
               {t("studio.brief.constraints")}
             </span>
-            <p className="whitespace-pre-wrap break-words rounded-sm border border-subtle bg-panel px-2 py-1.5 text-[11px] leading-relaxed text-secondary">
+            <p className="whitespace-pre-wrap break-words rounded-sm border border-subtle bg-panel px-2 py-1.5 text-xs leading-relaxed text-secondary">
               {split.constraints}
             </p>
           </div>
         ) : null}
 
         {study.brief_approved_by ? (
-          <p data-brief-approved="true" className="text-[10px] text-success">
+          <p data-brief-approved="true" className="text-sm text-success">
             <Check className="mr-1 inline size-3" aria-hidden="true" />
             {t("studio.brief.approvedBy", {
               account: shortId(study.brief_approved_by, 8),
@@ -292,18 +298,18 @@ export function BriefPanel({
             })}
           </p>
         ) : (
-          <p className="text-[10px] text-muted">{t("studio.brief.notApproved")}</p>
+          <p className="text-xs text-muted">{t("studio.brief.notApproved")}</p>
         )}
         {!canEdit && permissions.canWriteDesign ? (
-          <p className="text-[10px] text-muted">{t("studio.brief.readOnly")}</p>
+          <p className="text-xs text-muted">{t("studio.brief.readOnly")}</p>
         ) : null}
       </section>
 
       <section className="grid gap-1.5">
-        <h3 className="text-[11px] font-semibold uppercase tracking-wide text-secondary">
+        <h3 className="text-sm font-semibold text-primary">
           {t("studio.brief.viewports")}
         </h3>
-        <p className="text-[10px] text-muted">{t("studio.brief.viewportsHint")}</p>
+        <p className="text-xs text-muted">{t("studio.brief.viewportsHint")}</p>
         <div className="flex flex-wrap gap-1.5" role="group" aria-label={t("studio.brief.viewports")}>
           {VIEWPORT_OPTIONS.map((option) => {
             const checked = renderViewports.includes(option.id);
@@ -317,7 +323,7 @@ export function BriefPanel({
               <label
                 key={option.id}
                 className={cn(
-                  "inline-flex cursor-pointer items-center gap-1.5 rounded-sm border px-1.5 py-1 text-[11px] transition-colors focus-within:ring-2 focus-within:ring-focus-ring motion-reduce:transition-none",
+                  "inline-flex cursor-pointer items-center gap-1.5 rounded-sm border px-1.5 py-1 text-xs transition-colors focus-within:ring-2 focus-within:ring-focus-ring motion-reduce:transition-none",
                   checked
                     ? "border-default bg-selected text-primary"
                     : "border-subtle bg-panel text-secondary hover:bg-hover",
@@ -336,7 +342,7 @@ export function BriefPanel({
                   className="size-3 accent-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                 />
                 <span>{name}</span>
-                <span className="font-mono text-[10px] text-muted">
+                <span className="font-mono text-xs text-muted">
                   {option.width}×{option.height}
                 </span>
               </label>
@@ -344,14 +350,14 @@ export function BriefPanel({
           })}
         </div>
         {renderViewports.length === 0 ? (
-          <p role="alert" className="text-[10px] text-danger">
+          <p role="alert" className="text-sm text-danger">
             {t("studio.brief.viewportsRequired")}
           </p>
         ) : null}
       </section>
 
       <section className="grid gap-1.5" data-round-history="true">
-        <h3 className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+        <h3 className="inline-flex items-center gap-1 text-sm font-semibold text-primary">
           <History className="size-3.5" aria-hidden="true" />
           {t("studio.round.history")}
         </h3>
@@ -383,11 +389,11 @@ export function BriefPanel({
                       <Badge variant={roundStateBadge(round.state)}>
                         {t(`studio.round.state.${round.state}` as const)}
                       </Badge>
-                      <span className="text-[10px] text-muted">
+                      <span className="text-xs text-muted">
                         {i18n.formatDate(round.created_at)}
                       </span>
                     </span>
-                    <span className="flex flex-wrap gap-x-2 text-[10px] text-muted">
+                    <span className="flex flex-wrap gap-x-2 text-xs text-muted">
                       <span>
                         {t("studio.round.adapter")}:{" "}
                         <span className="font-mono text-secondary">{round.adapter}</span>
@@ -400,7 +406,7 @@ export function BriefPanel({
                       </span>
                     </span>
                     {round.brief_snapshot ? (
-                      <span className="line-clamp-3 whitespace-pre-wrap break-words text-[10px] leading-relaxed text-secondary">
+                      <span className="line-clamp-3 whitespace-pre-wrap break-words text-xs leading-relaxed text-secondary">
                         {round.brief_snapshot}
                       </span>
                     ) : null}

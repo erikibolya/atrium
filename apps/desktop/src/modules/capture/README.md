@@ -51,7 +51,10 @@ const captureRuntime: CaptureRuntimeContext = {
   activeProjectId: selectedProjectId,
 };
 
+const discardRecoveryRef = React.useRef<(() => void) | null>(null);
 <CaptureModule
+  accountId={auth.session?.account.id}
+  discardRecoveryRef={discardRecoveryRef}
   provider={defaults.provider}
   api={defaults.api}
   storage={defaults.storage}
@@ -77,6 +80,19 @@ const captureRuntime: CaptureRuntimeContext = {
 - Connection/pairing seam: pass P6-05 pairing UI through `connectionSlot`; connection/auth status
   is read only from `runtime` (`CaptureRuntimeContext`). The module never reads keyring or
   credentials directly.
+
+## Local recovery
+
+Pass the authenticated account ID and a stable profile ID to enable recovery.
+Call `discardRecoveryRef.current?.()` only on confirmed discard before navigating.
+Closing or signing out flushes pending edits on unmount or `pagehide`; writes are
+debounced by 350 ms, so abrupt termination can lose the latest edit.
+
+Recovery uses separate native v1 drafts with a reserved local key derived from
+profile, account, server and active project. They are excluded from normal draft
+lists, offline exports and retries. Restore opens an unsaved copy with fresh IDs;
+save or discard removes its recovery record. This isolates recovery in the UI;
+the native files still use the OS user's application data permissions.
 
 ## Rust commands / backend seam
 

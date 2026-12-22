@@ -88,6 +88,20 @@
   scrollbar-gutter: stable;
 }
 
+@media (width < 48rem) {
+  #ops-main [data-slot="panel-header"] {
+    height: auto;
+    min-height: 1.75rem;
+    flex-wrap: wrap;
+    padding-block: var(--atrium-space-1);
+  }
+
+  #ops-main [data-slot="panel-header"] > div {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+}
+
 /* Chart primitives consume semantic tokens without inline style attributes (strict CSP). */
 .ops-chart-axis {
   stroke: var(--atrium-border-default);

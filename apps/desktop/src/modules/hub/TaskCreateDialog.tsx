@@ -197,8 +197,9 @@ export function TaskCreateDialog({
     (effectiveRole === "" || effectiveRole === "orchestrator") &&
     (lockKind ?? kind) === "implementation";
 
-  const handleCreate = () => {
+  const handleCreate = (backlog = false) => {
     if (!message.trim() || creating) return;
+    if (backlog && (attachments.length || lockKind)) return;
     setCreating(true);
     setCreateError(null);
     setLocalError(null);
@@ -218,12 +219,24 @@ export function TaskCreateDialog({
           }
         : {}),
     };
-    api
-      .createIntake(projectId, input)
-      .then((response) => {
+    const [first, ...rest] = input.message.split(/\r?\n/);
+    const headline = first?.trim() ?? "";
+    const title = Array.from(headline).slice(0, 200).join("");
+    const result = backlog
+      ? api.createTask(projectId, {
+          title,
+          description: title === headline ? rest.join("\n").trim() || title : input.message,
+          kind: input.kind ?? "implementation",
+          priority: input.priority,
+          acceptance_criteria: input.acceptance_criteria,
+          role_key: input.role_key ?? ((input.kind ?? "implementation") === "implementation" ? "orchestrator" : undefined),
+        })
+      : api.createIntake(projectId, input).then(response => response.task);
+    result
+      .then((task) => {
         onOpenChange(false);
         reset();
-        onCreated?.(response.task);
+        onCreated?.(task);
       })
       .catch((caught: unknown) => setCreateError(caught))
       .finally(() => setCreating(false));
@@ -231,7 +244,7 @@ export function TaskCreateDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl" data-task-intake-dialog="true">
+      <DialogContent className="max-h-[90vh] max-w-2xl overflow-y-auto" data-task-intake-dialog="true">
         <DialogHeader>
           <DialogTitle>{t("task.createTitle")}</DialogTitle>
           <DialogDescription>{description ?? t("task.create.hint")}</DialogDescription>
@@ -266,7 +279,7 @@ export function TaskCreateDialog({
                 >
                   <Paperclip className="size-3 text-muted" aria-hidden="true" />
                   <span className="max-w-52 truncate text-primary">{attachment.filename}</span>
-                  <span className="text-[10px] text-muted">
+                  <span className="text-xs text-muted">
                     {i18n.formatNumber(Math.max(1, Math.round(attachment.size / 1024)))} KiB
                   </span>
                   <button
@@ -303,7 +316,7 @@ export function TaskCreateDialog({
                 }}
               />
             </label>
-            <span className="text-[10px] text-muted">
+            <span className="text-xs text-muted">
               {t("task.create.attachmentsCounter", {
                 count: attachments.length,
                 max: MAX_ATTACHMENTS,
@@ -412,10 +425,16 @@ export function TaskCreateDialog({
           <Button variant="secondary" onClick={() => onOpenChange(false)} disabled={creating}>
             {t("common.cancel")}
           </Button>
+          {!lockKind && !attachments.length && (
+            <Button variant="secondary" disabled={creating || !message.trim()}
+              onClick={() => handleCreate(true)}>
+              {t("task.create.backlog")}
+            </Button>
+          )}
           <Button
             variant="primary"
             data-testid="hub-new-task-send"
-            onClick={handleCreate}
+            onClick={() => handleCreate()}
             disabled={creating || !message.trim()}
           >
             {creating

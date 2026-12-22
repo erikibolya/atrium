@@ -20,6 +20,8 @@ import {
   Textarea,
 } from "@atrium/ui";
 import { queryKeys } from "../../lib/events/reconcile";
+import { ArchiveWarning } from "./ArchiveWarning";
+import { useHubProjects } from "./useHubProjects";
 import type { HubMessageKey } from "./catalog";
 import { localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
@@ -94,7 +96,8 @@ export function ProjectSettingsDialog({
   const [permanentDeleteOpen, setPermanentDeleteOpen] = React.useState(false);
   const [permanentDeleteError, setPermanentDeleteError] = React.useState<unknown>(null);
   const [replacementId, setReplacementId] = React.useState("");
-  const [replacementOptions, setReplacementOptions] = React.useState<ProjectView[]>([]);
+  const replacements = useHubProjects(api, permanentDeleteOpen);
+  const replacementOptions = replacements.data?.filter(item => item.id !== current?.id) ?? [];
 
   const applyForm = React.useCallback((source: ProjectView) => {
     setName(source.name);
@@ -127,12 +130,20 @@ export function ProjectSettingsDialog({
   }, [open, project?.id]);
 
   const updateProjectsCache = (updated: ProjectView | null, removedId?: string) => {
-    queryClient.setQueryData<ProjectView[]>(queryKeys.projects, (previous) => {
-      if (!Array.isArray(previous)) return previous;
-      if (removedId) return previous.filter((item) => item.id !== removedId);
-      if (!updated) return previous;
-      return previous.map((item) => (item.id === updated.id ? { ...item, ...updated } : item));
-    });
+    const updateList = (key: readonly string[], include: boolean) => {
+      queryClient.setQueryData<ProjectView[]>(key, (previous) => {
+        if (!previous) return previous;
+        if (removedId) return previous.filter(item => item.id !== removedId);
+        if (!updated) return previous;
+        if (!include) return previous.filter(item => item.id !== updated.id);
+        if (!previous.some(item => item.id === updated.id)) return [...previous, updated];
+        return previous.map(item => item.id === updated.id ? { ...item, ...updated } : item);
+      });
+    };
+    updateList(queryKeys.projects, !api.listArchivedProjects || updated?.status !== "archived");
+    if (api.listArchivedProjects) {
+      updateList([...queryKeys.projects, "archived"], updated?.status === "archived");
+    }
     void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
   };
 
@@ -267,12 +278,6 @@ export function ProjectSettingsDialog({
     setPermanentDeleteError(null);
     setReplacementId("");
     setPermanentDeleteOpen(true);
-    void api
-      .listProjects()
-      .then((items) => {
-        setReplacementOptions(items.filter((item) => item.id !== current.id));
-      })
-      .catch(() => setReplacementOptions([]));
   };
 
   const handlePermanentDelete = (confirmation: string) => {
@@ -311,7 +316,7 @@ export function ProjectSettingsDialog({
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
-          <DialogHeader>
+          <DialogHeader className="min-w-0 wrap-anywhere">
             <DialogTitle>{t("hub.projects.settingsTitle")}</DialogTitle>
             <DialogDescription>{activeProject.slug}</DialogDescription>
           </DialogHeader>
@@ -325,22 +330,22 @@ export function ProjectSettingsDialog({
           <Tabs
             value={tab}
             onValueChange={(value) => setTab(value as ProjectSettingsTab)}
-            className="grid gap-3"
+            className="grid min-w-0 grid-cols-1 gap-3"
           >
             <TabsList
               aria-label={t("settings.tabs.aria")}
-              className="h-auto flex-wrap justify-start"
+              className="h-auto min-w-0 flex-wrap justify-start gap-1"
             >
-              <TabsTrigger value="general">{t("settings.tab.general")}</TabsTrigger>
-              <TabsTrigger value="teams">{t("settings.tab.teams")}</TabsTrigger>
-              <TabsTrigger value="roles-agents">{t("settings.tab.rolesAgents")}</TabsTrigger>
-              <TabsTrigger value="budgets">{t("settings.tab.budgets")}</TabsTrigger>
-              <TabsTrigger value="schedule">{t("settings.tab.schedule")}</TabsTrigger>
-              <TabsTrigger value="members">{t("settings.tab.members")}</TabsTrigger>
+              <TabsTrigger className="text-sm" value="general">{t("settings.tab.general")}</TabsTrigger>
+              <TabsTrigger className="text-sm" value="teams">{t("settings.tab.teams")}</TabsTrigger>
+              <TabsTrigger className="text-sm" value="roles-agents">{t("settings.tab.rolesAgents")}</TabsTrigger>
+              <TabsTrigger className="text-sm" value="budgets">{t("settings.tab.budgets")}</TabsTrigger>
+              <TabsTrigger className="text-sm" value="schedule">{t("settings.tab.schedule")}</TabsTrigger>
+              <TabsTrigger className="text-sm" value="members">{t("settings.tab.members")}</TabsTrigger>
             </TabsList>
             <TabsContent value="general" className="grid gap-2 outline-none">
               <div className="grid gap-2">
-                <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-project-settings-name">
+                <label className="grid gap-1 text-sm text-secondary" htmlFor="hub-project-settings-name">
                   {t("hub.projects.name")}
                   <Input
                     id="hub-project-settings-name"
@@ -350,7 +355,7 @@ export function ProjectSettingsDialog({
                   />
                 </label>
                 <label
-                  className="grid gap-1 text-xs text-secondary"
+                  className="grid gap-1 text-sm text-secondary"
                   htmlFor="hub-project-settings-description"
                 >
                   {t("hub.projects.description")}
@@ -361,7 +366,7 @@ export function ProjectSettingsDialog({
                   />
                 </label>
                 <label
-                  className="grid gap-1 text-xs text-secondary"
+                  className="grid gap-1 text-sm text-secondary"
                   htmlFor="hub-project-settings-repository-url"
                 >
                   {t("hub.projects.repositoryUrl")}
@@ -373,7 +378,7 @@ export function ProjectSettingsDialog({
                 </label>
                 <div className="grid gap-2 sm:grid-cols-2">
                   <label
-                    className="grid gap-1 text-xs text-secondary"
+                    className="grid gap-1 text-sm text-secondary"
                     htmlFor="hub-project-settings-default-branch"
                   >
                     {t("hub.projects.defaultBranch")}
@@ -384,7 +389,7 @@ export function ProjectSettingsDialog({
                     />
                   </label>
                   <label
-                    className="grid gap-1 text-xs text-secondary"
+                    className="grid gap-1 text-sm text-secondary"
                     htmlFor="hub-project-settings-review-policy"
                   >
                     {t("hub.projects.reviewPolicy")}
@@ -409,7 +414,7 @@ export function ProjectSettingsDialog({
                   </label>
                 </div>
                 <label
-                  className="grid gap-1 text-xs text-secondary"
+                  className="grid gap-1 text-sm text-secondary"
                   htmlFor="hub-project-settings-verify-command"
                 >
                   {t("hub.projects.verifyCommand")}
@@ -420,7 +425,7 @@ export function ProjectSettingsDialog({
                   />
                 </label>
                 <label
-                  className="grid gap-1 text-xs text-secondary"
+                  className="grid gap-1 text-sm text-secondary"
                   htmlFor="hub-project-settings-output-language"
                 >
                   {t("hub.projects.outputLanguage")}
@@ -441,15 +446,15 @@ export function ProjectSettingsDialog({
                     data-project-settings-notice={notice.key}
                     className={
                       notice.tone === "warning"
-                        ? "rounded-sm border border-warning-border bg-warning-bg px-2 py-1 text-xs text-warning"
-                        : "rounded-sm border border-success-border bg-success-bg px-2 py-1 text-xs text-success"
+                        ? "rounded-sm border border-warning-border bg-warning-bg px-2 py-1 text-sm text-warning"
+                        : "rounded-sm border border-success-border bg-success-bg px-2 py-1 text-sm text-success"
                     }
                   >
                     {t(notice.key)}
                   </p>
                 ) : null}
                 {error ? (
-                  <p role="alert" className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger">
+                  <p role="alert" className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-sm text-danger">
                     {localizedError(i18n, error)}
                   </p>
                 ) : null}
@@ -596,35 +601,44 @@ export function ProjectSettingsDialog({
             <p
               role="alert"
               data-testid="permanent-delete-error"
-              className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
+              className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-sm text-danger"
             >
               {localizedError(i18n, permanentDeleteError)}
             </p>
           ) : null
         }
         extra={
-          replacementOptions.length > 0 ? (
-            <label
-              className="grid gap-1 text-xs text-secondary"
-              htmlFor="hub-project-permanent-replacement"
-            >
-              {t("hub.projects.permanentDeleteReplacement")}
-              <Select
-                id="hub-project-permanent-replacement"
-                value={replacementId}
-                onChange={(event) => setReplacementId(event.target.value)}
-                disabled={pending === "permanent-delete"}
+          <>
+            <ArchiveWarning query={replacements} />
+            {replacements.error ? (
+              <div role="alert" className="text-sm text-danger">
+                {localizedError(i18n, replacements.error)}
+                <Button size="sm" onClick={() => void replacements.refetch()}>{t("common.retry")}</Button>
+              </div>
+            ) : null}
+            {replacementOptions.length > 0 ? (
+              <label
+                className="grid gap-1 text-sm text-secondary"
+                htmlFor="hub-project-permanent-replacement"
               >
-                <option value="">{t("hub.projects.permanentDeleteNoReplacement")}</option>
-                {replacementOptions.map((option) => (
-                  <option key={option.id} value={option.id}>
-                    {option.name}
-                    {option.status === "archived" ? ` (${t("hub.projects.archived")})` : ""}
-                  </option>
-                ))}
-              </Select>
-            </label>
-          ) : null
+                {t("hub.projects.permanentDeleteReplacement")}
+                <Select
+                  id="hub-project-permanent-replacement"
+                  value={replacementId}
+                  onChange={(event) => setReplacementId(event.target.value)}
+                  disabled={pending === "permanent-delete"}
+                >
+                  <option value="">{t("hub.projects.permanentDeleteNoReplacement")}</option>
+                  {replacementOptions.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.name}
+                      {option.status === "archived" ? ` (${t("hub.projects.archived")})` : ""}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+            ) : null}
+          </>
         }
         onConfirm={handlePermanentDelete}
       />

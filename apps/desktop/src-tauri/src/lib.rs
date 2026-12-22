@@ -186,6 +186,90 @@ pub fn handle_revocation(app: &AppHandle, state: &BackendState, profile_id: &str
     );
 }
 
+fn brief_original_filename(
+    server_url: &str,
+    project_id: &str,
+    brief_id: &str,
+    image_key: &str,
+    preview: &str,
+) -> Option<String> {
+    use base64::Engine as _;
+
+    uuid::Uuid::parse_str(project_id).ok()?;
+    uuid::Uuid::parse_str(brief_id).ok()?;
+    let server_url = server_url.trim_end_matches('/');
+    if server_url.is_empty()
+        || server_url.contains(['\r', '\n'])
+        || image_key.is_empty()
+        || image_key.contains(['\r', '\n'])
+        || image_key.encode_utf16().count() > 1000
+        || preview.len() > 200_000
+        || !preview.starts_with("UklGR")
+    {
+        return None;
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(preview)
+        .ok()?;
+    // Image keys can look like paths. Only the digest becomes a filesystem component.
+    let key = [server_url, project_id, brief_id, image_key, preview].join("\n");
+    Some(format!("{}.img", updater::sha256_hex(key.as_bytes())))
+}
+
+fn read_brief_original(
+    root: &std::path::Path,
+    server_url: &str,
+    project_id: &str,
+    brief_id: &str,
+    image_key: &str,
+    preview: &str,
+) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use std::io::Read;
+
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let filename = brief_original_filename(server_url, project_id, brief_id, image_key, preview)?;
+    let file = std::fs::File::open(root.join("brief-originals-v1").join(filename)).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else {
+        return None;
+    };
+    Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+
+#[tauri::command(async)]
+fn brief_original(
+    app: AppHandle,
+    state: tauri::State<'_, BackendState>,
+    project_id: String,
+    brief_id: String,
+    image_key: String,
+    preview: String,
+) -> Option<String> {
+    let settings = state.settings();
+    let profile = settings.active_profile()?;
+    read_brief_original(
+        &app.path().app_local_data_dir().ok()?,
+        &profile.server_url,
+        &project_id,
+        &brief_id,
+        &image_key,
+        &preview,
+    )
+}
+
 /// Builds and runs the Atrium Desktop application.
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -218,6 +302,7 @@ pub fn run() {
             commands::auth_password_reset,
             commands::auth_invite_accept,
             commands::api_request,
+            brief_original,
             commands::window_set_theme,
             commands::window_open,
             commands::window_control,
@@ -341,6 +426,62 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn brief_original_known_hash_and_bounded_images() {
+        let root = temp_dir("brief-original");
+        let cache = root.join("brief-originals-v1");
+        std::fs::create_dir(&cache).unwrap();
+        let path =
+            cache.join("53d9d9e75a5679a8263e19b16333254033ae8a00de2b60534fdf0746c1a8425a.img");
+        let load = |preview| {
+            read_brief_original(
+                &root,
+                "https://example.test///",
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222",
+                "image-1",
+                preview,
+            )
+        };
+        let preview = "UklGRgQAAABXRUJQ";
+        assert_eq!(load(preview), None);
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert_eq!(
+            load(preview).as_deref(),
+            Some("data:image/png;base64,iVBORw0KGgo=")
+        );
+        assert_eq!(load("UklGRg=="), None);
+        std::fs::write(&path, b"\xff\xd8\xff").unwrap();
+        assert_eq!(
+            load(preview).as_deref(),
+            Some("data:image/jpeg;base64,/9j/")
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(8 * 1024 * 1024 + 1)
+            .unwrap();
+        assert_eq!(load(preview), None);
+        std::fs::write(&path, b"\x89PNGbad").unwrap();
+        assert_eq!(load(preview), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn brief_original_rejects_invalid_cache_fields() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let key = |project, brief, image, preview| {
+            brief_original_filename("https://example.test", project, brief, image, preview)
+        };
+        assert!(key(id, id, "folder/home.png", "UklGRg==").is_some());
+        assert!(key("bad", id, "home", "UklGRg==").is_none());
+        assert!(key(id, "bad", "home", "UklGRg==").is_none());
+        assert!(key(id, id, "home\nother", "UklGRg==").is_none());
+        assert!(key(id, id, "home", "UklGRg==\r").is_none());
+        assert!(key(id, id, "home", "data:image/webp;base64,UklGRg==").is_none());
     }
 
     #[test]

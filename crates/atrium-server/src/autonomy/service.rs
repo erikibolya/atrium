@@ -37,7 +37,7 @@ use crate::queue::{
     TaskTransitionInput, transition_run_in_tx, transition_task_in_tx,
 };
 use crate::review::{ReviewService, review_decision_view};
-use crate::runs::failure::persisted_run_is_task_attributable;
+use crate::supervisor::gates::failure_streak_in_tx;
 use atrium_contracts::reviews::{
     ReviewDecisionVerdict as WireReviewDecisionVerdict, ReviewSubmitRequest,
 };
@@ -3078,8 +3078,7 @@ async fn generate_deterministic_proposals_in_tx(
 }
 
 /// Counts the latest consecutive task-attributable failure streak inside the session window.
-/// Infrastructure-shaped failures are excluded and never reset the streak; a succeeded run resets
-/// it. Returns `(streak, excluded_infrastructure)`.
+/// Success and cancellation reset both counts. Returns `(streak, excluded_infrastructure)`.
 async fn session_failure_streak_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     session: &AutonomySessionRow,
@@ -3088,49 +3087,15 @@ async fn session_failure_streak_in_tx(
     let window_start = session.started_at.unwrap_or(session.occurrence_at);
     let window_end = session.ends_at.unwrap_or(now);
     let upper = now.min(window_end).max(window_start);
-    let rows = sqlx::query(
-        "SELECT r.status, r.failure_reason, r.failure_class, r.verify_output \
-         FROM runs r JOIN tasks t ON t.id = r.task_id \
-         WHERE t.project_id = $1 AND r.status IN ('succeeded', 'failed', 'cancelled') \
-           AND COALESCE(r.started_at, r.created_at) >= $2 \
-           AND COALESCE(r.started_at, r.created_at) <= $3 \
-         ORDER BY COALESCE(r.finished_at, r.started_at, r.created_at) DESC, r.id DESC LIMIT 200",
+    failure_streak_in_tx(
+        tx,
+        session.project_id,
+        Some(window_start),
+        Some(upper),
+        None,
     )
-    .bind(session.project_id)
-    .bind(window_start)
-    .bind(upper)
-    .fetch_all(tx.as_mut())
     .await
-    .map_err(|error| database_error(&error))?;
-    let mut streak = 0_u32;
-    let mut excluded_infrastructure = 0_u32;
-    for row in &rows {
-        let status: String = row
-            .try_get("status")
-            .map_err(|_| ApiError::internal_error())?;
-        if status == "succeeded" {
-            break;
-        }
-        let failure_reason: Option<String> = row
-            .try_get("failure_reason")
-            .map_err(|_| ApiError::internal_error())?;
-        let failure_class: Option<String> = row
-            .try_get("failure_class")
-            .map_err(|_| ApiError::internal_error())?;
-        let verify_output: Option<String> = row
-            .try_get("verify_output")
-            .map_err(|_| ApiError::internal_error())?;
-        if persisted_run_is_task_attributable(
-            failure_reason.as_deref(),
-            failure_class.as_deref(),
-            verify_output.as_deref(),
-        ) {
-            streak = streak.saturating_add(1);
-        } else {
-            excluded_infrastructure = excluded_infrastructure.saturating_add(1);
-        }
-    }
-    Ok((streak, excluded_infrastructure))
+    .map_err(|error| database_error(&error))
 }
 
 fn report_content_hash(report: &Value) -> String {

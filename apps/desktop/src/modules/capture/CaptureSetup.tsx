@@ -340,7 +340,7 @@ export function CaptureSetup({
 
         <div className="rounded-md border border-subtle bg-panel p-3 shadow-[var(--atrium-shadow-panel)]">
           <div className="flex flex-wrap items-center gap-2">
-            <span id="capture-mode-label" className="text-[11px] font-semibold uppercase tracking-wide text-muted">
+            <span id="capture-mode-label" className="text-xs font-semibold uppercase tracking-wide text-muted">
               {t("capture.mode.label")}
             </span>
             <div role="group" aria-labelledby="capture-mode-label" className="inline-flex rounded-sm border border-subtle bg-toolbar p-0.5">
@@ -375,7 +375,7 @@ export function CaptureSetup({
           </div>
 
           <div className="mt-3">
-            <h2 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted">
+            <h2 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
               {t("capture.sources.aria")}
             </h2>
             {capabilitiesLoading ? (
@@ -463,7 +463,7 @@ export function CaptureSetup({
                           ) : (
                             <span
                               data-testid="capture-source-thumbnail-fallback"
-                              className="flex h-full w-full flex-col items-center justify-center gap-1 px-2 text-center text-[10px] text-muted"
+                              className="flex h-full w-full flex-col items-center justify-center gap-1 px-2 text-center text-xs text-muted"
                             >
                               {source.kind === "screen" ? (
                                 <Monitor className="size-4 text-brand" aria-hidden="true" />
@@ -484,7 +484,7 @@ export function CaptureSetup({
                           )}
                           <span className="min-w-0 flex-1">
                             <span className="block truncate font-medium">{source.title}</span>
-                            <span className="block truncate font-mono text-[10px] text-muted">
+                            <span className="block truncate font-mono text-xs text-muted">
                               {source.bounds.width}×{source.bounds.height} @{source.scale_factor}
                             </span>
                           </span>
@@ -505,12 +505,12 @@ export function CaptureSetup({
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-primary">{t("capture.region.title")}</h3>
                 {region && selectedPercent ? (
-                  <span className="font-mono text-[11px] text-secondary" data-testid="capture-region-summary">
+                  <span className="font-mono text-xs text-secondary" data-testid="capture-region-summary">
                     {t("capture.region.selected", selectedPercent)}
                   </span>
                 ) : null}
               </div>
-              <p className="mt-0.5 text-[11px] text-muted">
+              <p className="mt-0.5 text-xs text-muted">
                 {selectedPreviewUrl
                   ? t("capture.region.hint")
                   : t("capture.region.previewMissing")}
@@ -536,7 +536,7 @@ export function CaptureSetup({
                     className="pointer-events-none absolute inset-0 h-full w-full select-none object-contain"
                   />
                 ) : (
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-2 text-center text-[11px] text-muted">
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-2 text-center text-xs text-muted">
                     {selectedSource ? selectedSource.title : t("capture.sources.empty")}
                   </div>
                 )}
@@ -564,7 +564,7 @@ export function CaptureSetup({
                   {t("capture.region.clear")}
                 </Button>
                 {regionError ? (
-                  <span role="alert" className="text-[11px] text-danger">
+                  <span role="alert" className="text-xs text-danger">
                     {t("capture.region.invalid")}
                   </span>
                 ) : null}

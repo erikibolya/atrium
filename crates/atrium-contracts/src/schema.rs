@@ -1200,6 +1200,28 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "201",
     );
 
+    // Brief navigation and project designations.
+    doc.add_get::<crate::brief::BriefIndexPage>(
+        "/api/v1/projects/{project_id}/briefs/index",
+        "briefs_index",
+        "briefs",
+        "List active brief metadata without workspaces, newest created first",
+        &pagination_params(),
+    );
+    doc.add_get::<crate::brief::BriefDocumentView>(
+        "/api/v1/projects/{project_id}/briefs/{brief_id}",
+        "briefs_get",
+        "briefs",
+        "Read a brief with its workspace and current designations",
+        &[],
+    );
+    doc.add_patch::<crate::brief::ClassifyBriefRequest, crate::brief::BriefIndexItem>(
+        "/api/v1/projects/{project_id}/briefs/{brief_id}/classification",
+        "briefs_classify",
+        "briefs",
+        "Set reference lock or primary designation, demoting the previous primary (project managers and administrators)",
+    );
+
     // Tasks.
     doc.add_get::<TaskPage>(
         "/api/v1/projects/{project_id}/tasks",

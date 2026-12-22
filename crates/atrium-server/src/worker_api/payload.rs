@@ -296,6 +296,7 @@ async fn load_task_attachments(
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedRole {
     pub key: String,
+    model: Option<String>,
 }
 
 /// Resolves an active role for a task team, preferring the team's role with the same key and
@@ -310,7 +311,7 @@ pub(crate) async fn resolve_role_for_task(
         return Ok(None);
     };
     let row = sqlx::query(
-        "SELECT r.key FROM roles r \
+        "SELECT r.key, NULLIF(btrim(r.model), '') AS model FROM roles r \
          LEFT JOIN teams t ON t.id = r.team_id \
          WHERE r.project_id = $1 AND r.key = $2 AND r.status = 'active' \
            AND (r.team_id = $3 OR r.team_id IS NULL OR t.is_default) \
@@ -328,6 +329,9 @@ pub(crate) async fn resolve_role_for_task(
     };
     Ok(Some(ResolvedRole {
         key: row.try_get("key").map_err(|_| ApiError::internal_error())?,
+        model: row
+            .try_get("model")
+            .map_err(|_| ApiError::internal_error())?,
     }))
 }
 
@@ -474,6 +478,31 @@ async fn build_run_task_payload(
         .load_prompt_entries_for_team(task.project_id, task.role_key.as_deref(), task.team_id)
         .await
         .map_err(|error| internal_error("worker knowledge lookup failed", &error))?;
+    let agent_model = if let Some(id) = run.agent_id {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT NULLIF(btrim(model), '') FROM agent_instances \
+             WHERE project_id = $1 AND id = $2 AND status = 'active'",
+        )
+        .bind(task.project_id)
+        .bind(id)
+        .fetch_optional(state.pool())
+        .await
+        .map_err(|error| internal_error("worker model lookup failed", &error))?
+        .flatten()
+    } else {
+        None
+    };
+    let model = match agent_model {
+        Some(model) => Some(model),
+        None => resolve_role_for_task(
+            state,
+            task.project_id,
+            task.team_id,
+            task.role_key.as_deref(),
+        )
+        .await?
+        .and_then(|role| role.model),
+    };
     let reviewer_role =
         resolve_role_for_task(state, task.project_id, task.team_id, Some("reviewer")).await?;
     let reviewer_role_key = reviewer_role
@@ -561,6 +590,8 @@ async fn build_run_task_payload(
         .and_then(|feedback| feedback.needs_attention_reason.clone())
         .or_else(|| task.needs_attention_reason.clone());
     let payload = RunTaskPayload {
+        model,
+        reviewer_model: reviewer_role.and_then(|role| role.model),
         task: RunTaskTask {
             title: task.title.clone(),
             description: task.description.clone(),

@@ -41,6 +41,8 @@ pub mod brief_events {
     pub const BRIEF_CREATED: &str = "brief.created";
     /// Brief content updated (new revision).
     pub const BRIEF_UPDATED: &str = "brief.updated";
+    /// Primary or reference designation changed.
+    pub const BRIEF_CLASSIFIED: &str = "brief.classified";
     /// Brief archived.
     pub const BRIEF_ARCHIVED: &str = "brief.archived";
     /// Selected nodes converted to tasks/goals.
@@ -668,9 +670,54 @@ impl Validate for BriefContentView {
     }
 }
 
+/// Active document metadata; no graph, sketches, description or workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BriefIndexItem {
+    /// Brief UUID.
+    pub id: String,
+    /// Brief title.
+    pub title: String,
+    /// Current lifecycle status.
+    pub status: BriefStatus,
+    /// Current optimistic revision.
+    pub revision: u64,
+    /// Last change.
+    pub updated_at: Timestamp,
+    /// Workspace application identifier, if present and bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_scope: Option<String>,
+    /// Workspace contains a journey node.
+    pub has_journeys: bool,
+    /// Project's primary document.
+    pub is_primary: bool,
+    /// Locked reference document.
+    pub is_reference: bool,
+}
+
+/// Cursor page of active brief metadata.
+pub type BriefIndexPage = CursorPage<BriefIndexItem>;
+
+/// Replaces the two mutually exclusive project designations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClassifyBriefRequest {
+    /// Make this the project's sole primary document.
+    pub is_primary: bool,
+    /// Lock this document against ordinary mutations.
+    pub is_reference: bool,
+    /// Required optimistic concurrency check.
+    pub expected_revision: u64,
+}
+
 /// Brief document read model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BriefDocumentView {
+    /// Project's primary document.
+    #[serde(default)]
+    pub is_primary: bool,
+    /// Locked reference document.
+    #[serde(default)]
+    pub is_reference: bool,
     /// Brief id (`UUIDv7` string).
     pub id: String,
     /// Owning project.

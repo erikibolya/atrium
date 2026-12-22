@@ -16,6 +16,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod index;
+
 use atrium_contracts::brief::{
     ArchiveBriefRequest, BriefContentView, BriefDocumentView, BriefEdgeView, BriefGraphView,
     BriefListQuery, BriefNodeLinkView, BriefNodeView, BriefPage, BriefRevisionPage,
@@ -62,7 +64,7 @@ use crate::queue::{
 const BRIEF_COLUMNS: &str = concat!(
     "id, project_id, title, description, schema_version, status, graph, sketches, workspace, ",
     "revision, approved_revision, approved_by, approved_at, archived_at, created_by, updated_by, ",
-    "created_at, updated_at"
+    "created_at, updated_at, is_primary, is_reference"
 );
 
 const READ_SCOPES: &[&str] = &["task:read", "project:read"];
@@ -74,6 +76,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/projects/{project_id}/briefs",
             get(list_briefs).post(create_brief),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/briefs/index",
+            get(index::list),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/briefs/{brief_id}/classification",
+            axum::routing::patch(index::classify),
         )
         .route(
             "/api/v1/projects/{project_id}/briefs/{brief_id}",
@@ -111,6 +121,8 @@ pub fn router() -> Router<AppState> {
 /// Persisted brief head row.
 #[derive(Debug, Clone)]
 pub(crate) struct BriefRecord {
+    is_primary: bool,
+    is_reference: bool,
     pub(crate) id: Uuid,
     pub(crate) project_id: Uuid,
     pub(crate) content: BriefContentView,
@@ -130,6 +142,8 @@ pub(crate) struct BriefRecord {
 impl BriefRecord {
     pub(crate) fn to_view(&self) -> ApiResult<BriefDocumentView> {
         Ok(BriefDocumentView {
+            is_primary: self.is_primary,
+            is_reference: self.is_reference,
             id: self.id.to_string(),
             project_id: ProjectId::from_uuid(self.project_id),
             title: self.content.title.clone(),
@@ -207,6 +221,12 @@ fn map_brief_row(row: &sqlx::postgres::PgRow) -> ApiResult<BriefRecord> {
     let schema_version = u32::try_from(schema_version).map_err(|_| ApiError::internal_error())?;
     let revision = u64::try_from(revision).map_err(|_| ApiError::internal_error())?;
     Ok(BriefRecord {
+        is_primary: row
+            .try_get("is_primary")
+            .map_err(|_| ApiError::internal_error())?,
+        is_reference: row
+            .try_get("is_reference")
+            .map_err(|_| ApiError::internal_error())?,
         id,
         project_id,
         content: BriefContentView {
@@ -264,7 +284,8 @@ pub(crate) async fn load_brief_in_tx(
     row.as_ref().map(map_brief_row).transpose()
 }
 
-/// Locks and loads a brief in the same project inside a transaction.
+/// Shared mutation guard for authoring, review, links, conversion and MCP.
+/// Classification alone may unlock a reference under the project manager lock.
 pub(crate) async fn lock_brief_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
@@ -279,7 +300,14 @@ pub(crate) async fn lock_brief_in_tx(
         .fetch_optional(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
-    row.as_ref().map(map_brief_row).transpose()
+    let record = row.as_ref().map(map_brief_row).transpose()?;
+    if record.as_ref().is_some_and(|brief| brief.is_reference) {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "Reference brief is read-only.",
+        ));
+    }
+    Ok(record)
 }
 
 /// Loads a brief record for list/get handlers.
@@ -1087,6 +1115,12 @@ async fn archive_brief(
     if current.archived_at.is_some() {
         let view = current.to_view()?;
         return json_response_with_etag(&view, view.revision);
+    }
+    if current.is_primary {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "Remove the primary designation before archiving.",
+        ));
     }
     let now = state.auth().now();
     sqlx::query(

@@ -116,13 +116,13 @@ export function PreviewFrame({
             ? t("studio.preview.screenshotMissing")
             : t("studio.preview.missingTitle")}
         </p>
-        <p className="max-w-sm text-[11px] leading-relaxed text-secondary">
+        <p className="max-w-sm text-xs leading-relaxed text-secondary">
           {reason === "invalid_url" ? t("studio.preview.invalidUrl") : t("studio.preview.missingBody")}
         </p>
         {artifactState ? (
           <p
             data-preview-artifact-state={artifactState}
-            className="rounded-sm border border-warning-border bg-warning-bg px-1.5 py-0.5 font-mono text-[10px] text-warning"
+            className="rounded-sm border border-warning-border bg-warning-bg px-1.5 py-0.5 font-mono text-sm text-warning"
           >
             {t("studio.preview.artifactState", { state: artifactState })}
           </p>
@@ -177,11 +177,11 @@ export function PreviewFrame({
           ) : null}
         </div>
         {rebuildError ? (
-          <p role="alert" className="text-[11px] text-danger">
+          <p role="alert" className="text-sm text-danger">
             {t("studio.preview.rebuildError")} {localizedError(i18n, rebuildError)}
           </p>
         ) : null}
-        <p className="text-[10px] text-muted">{t("studio.preview.unavailable")}</p>
+        <p className="text-xs text-muted">{t("studio.preview.unavailable")}</p>
       </div>
     );
   }
@@ -229,7 +229,7 @@ export function PreviewFrame({
         />
       )}
       {status === "loading" ? (
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-panel-raised/90 px-2 py-1 text-[10px] text-secondary">
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-panel-raised/90 px-2 py-1 text-xs text-secondary">
           <span role="status" className="inline-flex items-center gap-1">
             <Loader2 className="size-3 text-muted motion-reduce:animate-none" aria-hidden="true" />
             {t("studio.preview.loading")}
@@ -237,7 +237,7 @@ export function PreviewFrame({
         </div>
       ) : null}
       {mode === "preview" ? (
-        <div className="pointer-events-none absolute bottom-0 right-0 flex items-center gap-1 bg-panel-raised/90 px-1.5 py-0.5 text-[10px] text-muted">
+        <div className="pointer-events-none absolute bottom-0 right-0 flex items-center gap-1 bg-panel-raised/90 px-1.5 py-0.5 text-xs text-muted">
           <ShieldCheck className="size-3 text-success" aria-hidden="true" />
           <span>{t("studio.preview.sandboxNote")}</span>
         </div>
@@ -262,7 +262,7 @@ function RebuildAction({
   const { t } = i18n;
   if (!onRequestRebuild || !canRebuild) {
     return (
-      <p className="max-w-xs text-[10px] text-muted">
+      <p className="max-w-xs text-xs text-muted">
         {canRebuild ? t("common.error.rebuildUnavailable") : t("studio.preview.rebuildNeedsWrite")}
       </p>
     );
@@ -281,7 +281,7 @@ function RebuildAction({
         {rebuildBusy ? t("studio.preview.rebuilding") : t("studio.preview.rebuild")}
       </Button>
       {rebuildError ? (
-        <p role="alert" className="max-w-xs text-[11px] text-danger">
+        <p role="alert" className="max-w-xs text-sm text-danger">
           {t("studio.preview.rebuildError")} {localizedError(i18n, rebuildError)}
         </p>
       ) : null}

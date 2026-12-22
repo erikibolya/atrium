@@ -343,7 +343,7 @@ export class FakeDocument {
 
 /** Parse tag/id/attributes from an HTML page into the fake DOM (enough for sidepanel.ts). */
 export function parseHtmlIntoDocument(html: string, doc: FakeDocument): void {
-  const tagPattern = /<(input|select|textarea|button|span|p|div|section|h1|h2|h3|video|output|form|label|footer|main|header|option|details|a)\b([^>]*)>/gi;
+  const tagPattern = /<(canvas|legend|input|select|textarea|button|span|p|div|section|h1|h2|h3|video|output|form|label|footer|main|header|option|details|a)\b([^>]*)>/gi;
   for (const match of html.matchAll(tagPattern)) {
     const tag = match[1]!;
     const attrs = match[2] ?? "";

@@ -341,12 +341,12 @@ export function PairingConnection({
               className="space-y-2 rounded-md border border-warning-border bg-warning-bg p-2.5"
             >
               <h3 className="text-xs font-semibold text-warning">{t("pairing.tokenOnceTitle")}</h3>
-              <p className="text-[11px] leading-relaxed text-warning">
+              <p className="text-xs leading-relaxed text-warning">
                 {t("pairing.tokenOnceWarning")}
               </p>
               <label
                 htmlFor="pairing-created-token"
-                className="block text-[11px] font-medium text-secondary"
+                className="block text-xs font-medium text-secondary"
               >
                 {t("pairing.tokenValue")}
               </label>
@@ -357,7 +357,7 @@ export function PairingConnection({
                 value={created.token}
                 spellCheck={false}
                 autoComplete="off"
-                className="font-mono text-[11px]"
+                className="font-mono text-xs"
                 onFocus={(event) => event.currentTarget.select()}
               />
               <div className="flex flex-wrap items-center gap-1.5">
@@ -394,7 +394,7 @@ export function PairingConnection({
                   {t("pairing.revoke")}
                 </Button>
               </div>
-              <p role="status" aria-live="polite" className="text-[11px]">
+              <p role="status" aria-live="polite" className="text-xs">
                 {copied === "token" ? (
                   <span className="text-success">{t("pairing.copiedToken")}</span>
                 ) : copyError ? (
@@ -405,13 +405,13 @@ export function PairingConnection({
           ) : null}
 
           <section aria-label={t("pairing.serverLabel")} className="space-y-1.5">
-            <h3 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">
               {t("pairing.serverLabel")}
             </h3>
             <div className="flex flex-wrap items-center gap-1.5">
               <code
                 data-testid="pairing-server-url"
-                className="min-w-0 flex-1 truncate rounded-sm border border-subtle bg-canvas px-2 py-1 font-mono text-[11px] text-secondary"
+                className="min-w-0 flex-1 truncate rounded-sm border border-subtle bg-canvas px-2 py-1 font-mono text-xs text-secondary"
               >
                 {serverUrl ?? "—"}
               </code>
@@ -429,39 +429,39 @@ export function PairingConnection({
                 {t("pairing.copyUrl")}
               </Button>
             </div>
-            <p className="text-[11px] text-muted">{t("pairing.serverHint")}</p>
+            <p className="text-xs text-muted">{t("pairing.serverHint")}</p>
             {copied === "url" ? (
-              <p role="status" className="text-[11px] text-success">
+              <p role="status" className="text-xs text-success">
                 {t("pairing.copiedUrl")}
               </p>
             ) : null}
           </section>
 
           <section aria-label={t("pairing.scopesLabel")} className="space-y-1.5">
-            <h3 className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
+            <h3 className="flex items-center gap-1 text-xs font-semibold uppercase tracking-wide text-muted">
               <ShieldCheck className="size-3.5 text-brand" aria-hidden="true" />
               {t("pairing.scopesLabel")}
             </h3>
             <ul role="list" className="flex flex-wrap gap-1">
               {CAPTURE_PAIRING_SCOPES.map((scope) => (
                 <li key={scope}>
-                  <Badge variant="outline" className="font-mono text-[10px]">
+                  <Badge variant="outline" className="font-mono text-xs">
                     {scope}
                   </Badge>
                 </li>
               ))}
             </ul>
-            <p className="text-[11px] text-muted">{t("pairing.scopesHint")}</p>
+            <p className="text-xs text-muted">{t("pairing.scopesHint")}</p>
           </section>
 
           <section aria-label={t("pairing.projectsLabel")} className="space-y-1.5">
-            <h3 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">
               {t("pairing.projectsLabel")}
             </h3>
             {projects.length === 0 ? (
               <p
                 role="alert"
-                className="rounded-sm border border-warning-border bg-warning-bg px-2 py-1.5 text-[11px] text-warning"
+                className="rounded-sm border border-warning-border bg-warning-bg px-2 py-1.5 text-xs text-warning"
               >
                 {t("pairing.noProjects")}
               </p>
@@ -501,8 +501,8 @@ export function PairingConnection({
                 })}
               </ul>
             )}
-            <p className="text-[11px] text-muted">{t("pairing.projectsHint")}</p>
-            <label htmlFor="pairing-token-name" className="block text-[11px] font-medium text-secondary">
+            <p className="text-xs text-muted">{t("pairing.projectsHint")}</p>
+            <label htmlFor="pairing-token-name" className="block text-xs font-medium text-secondary">
               {t("pairing.nameLabel")}
             </label>
             <Input
@@ -547,17 +547,17 @@ export function PairingConnection({
               )}
               {creating ? t("pairing.creating") : t("pairing.create")}
             </Button>
-            <span className="text-[11px] text-muted">{t("pairing.keyboardHint")}</span>
+            <span className="text-xs text-muted">{t("pairing.keyboardHint")}</span>
           </div>
 
           <section
             aria-label={t("pairing.extensionStepsTitle")}
             className="space-y-1 rounded-sm border border-subtle bg-panel-raised p-2.5"
           >
-            <h3 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">
               {t("pairing.extensionStepsTitle")}
             </h3>
-            <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-snug text-secondary">
+            <ol className="list-decimal space-y-1 pl-4 text-xs leading-snug text-secondary">
               <li>{t("pairing.extensionSteps.1")}</li>
               <li>{t("pairing.extensionSteps.2")}</li>
               <li>{t("pairing.extensionSteps.3")}</li>
@@ -569,7 +569,7 @@ export function PairingConnection({
             aria-label={t("pairing.statusVocabTitle")}
             className="space-y-1.5 rounded-sm border border-subtle bg-panel p-2.5"
           >
-            <h3 className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
+            <h3 className="flex items-center gap-1 text-xs font-semibold uppercase tracking-wide text-muted">
               <ListChecks className="size-3.5 text-brand" aria-hidden="true" />
               {t("pairing.statusVocabTitle")}
             </h3>
@@ -582,12 +582,12 @@ export function PairingConnection({
                 </li>
               ))}
             </ul>
-            <p className="text-[11px] text-muted">{t("pairing.statusVocabHint")}</p>
+            <p className="text-xs text-muted">{t("pairing.statusVocabHint")}</p>
           </section>
 
           <section aria-label={t("pairing.existingTitle")} className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">
                 {t("pairing.existingTitle")}
               </h3>
               <Button
@@ -611,7 +611,7 @@ export function PairingConnection({
             ) : tokensError ? (
               <div
                 role="alert"
-                className="flex flex-wrap items-center gap-2 rounded-sm border border-danger-border bg-danger-bg px-2 py-1.5 text-[11px] text-danger"
+                className="flex flex-wrap items-center gap-2 rounded-sm border border-danger-border bg-danger-bg px-2 py-1.5 text-xs text-danger"
               >
                 <span>{t("pairing.existingError")}</span>
                 <Button variant="secondary" size="xs" onClick={() => void loadTokens()}>
@@ -639,14 +639,14 @@ export function PairingConnection({
                         <span className="min-w-0 flex-1 truncate font-medium text-primary">
                           {token.name}
                         </span>
-                        <Badge variant="outline" className="font-mono text-[10px]">
+                        <Badge variant="outline" className="font-mono text-xs">
                           {token.token_prefix}…
                         </Badge>
                       </div>
-                      <p className="text-[11px] text-secondary">
+                      <p className="text-xs text-secondary">
                         {t("pairing.existingScopes", { scopes: token.scopes.join(", ") })}
                       </p>
-                      <p className="text-[11px] text-muted">
+                      <p className="text-xs text-muted">
                         {t("pairing.existingProjects", { count: token.project_ids.length })}
                         {" · "}
                         {usedWhen
@@ -665,7 +665,7 @@ export function PairingConnection({
                           <p className="text-xs font-medium text-primary">
                             {t("pairing.revokeTitle", { name: token.name })}
                           </p>
-                          <p className="text-[11px] text-secondary">{t("pairing.revokeBody")}</p>
+                          <p className="text-xs text-secondary">{t("pairing.revokeBody")}</p>
                           <div className="flex flex-wrap gap-1.5">
                             <Button
                               variant="danger"
@@ -688,7 +688,7 @@ export function PairingConnection({
                             </Button>
                           </div>
                           {revokeError ? (
-                            <p role="alert" className="text-[11px] text-danger">
+                            <p role="alert" className="text-xs text-danger">
                               {t(revokeError)}
                             </p>
                           ) : null}

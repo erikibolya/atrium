@@ -1647,6 +1647,12 @@ impl Validate for RunTaskAttachment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunTaskPayload {
+    /// Assigned agent override or builder role model (`provider/model#variant`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Independent reviewer role model. Absent means the worker default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_model: Option<String>,
     /// Task fields and attempt metadata.
     pub task: RunTaskTask,
     /// Project settings/default branch/verify/review policy.
@@ -1669,6 +1675,13 @@ pub struct RunTaskPayload {
 impl Validate for RunTaskPayload {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
+        push_optional_text(&mut issues, "/model", self.model.as_deref(), 256);
+        push_optional_text(
+            &mut issues,
+            "/reviewer_model",
+            self.reviewer_model.as_deref(),
+            256,
+        );
         for mut issue in self.task.validation_issues() {
             issue.path = format!("/task{}", issue.path);
             issues.push(issue);

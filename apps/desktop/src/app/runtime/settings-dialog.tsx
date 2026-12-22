@@ -241,7 +241,7 @@ export function SettingsDialog({ open, onOpenChange, permissionState = "unavaila
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent data-slot="settings-dialog" className="max-w-xl">
+        <DialogContent data-slot="settings-dialog" className="max-h-[90vh] max-w-xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{t("settings.title")}</DialogTitle>
             <DialogDescription>{t("settings.description")}</DialogDescription>
@@ -269,6 +269,7 @@ export function SettingsDialog({ open, onOpenChange, permissionState = "unavaila
                   <option value="cs">{t("settings.language.cs")}</option>
                 </Select>
               </FieldRow>
+              <p className="text-xs text-secondary">{t("settings.languageHint")}</p>
 
               <div className="rounded-sm border border-subtle bg-panel-raised p-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">

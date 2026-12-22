@@ -1339,16 +1339,14 @@ impl WorktreeService {
         let git = self.git();
         git.verify_repository(&repo)?;
         git.prune_worktrees(&repo)?;
-        let actual_task_head = git.branch_head(&repo, &task_branch)?.ok_or_else(|| {
-            WorktreeError::TaskBranchMissing {
-                branch: task_branch.clone(),
-            }
-        })?;
-        if actual_task_head != expected_head {
+        let actual_task_head = git.branch_head(&repo, &task_branch)?;
+        if let Some(actual) = &actual_task_head
+            && *actual != expected_head
+        {
             return Err(WorktreeError::BranchHeadMismatch {
                 branch: task_branch,
                 expected: expected_head,
-                actual: actual_task_head,
+                actual: actual.clone(),
             });
         }
         let actual_target_head = git.branch_head(&repo, &target_branch)?.ok_or_else(|| {
@@ -1356,6 +1354,8 @@ impl WorktreeService {
                 branch: target_branch.clone(),
             }
         })?;
+        // Cleanup can delete the task branch before the server acknowledges the result.
+        // A replay without that ref is a no-op only if the target contains the verified head.
         if git.is_ancestor(&repo, &expected_head, &actual_target_head)? {
             return Ok(MergeOutcome {
                 task_branch,
@@ -1364,6 +1364,11 @@ impl WorktreeService {
                 target_head: actual_target_head.clone(),
                 merge_commit: actual_target_head,
                 already_merged: true,
+            });
+        }
+        if actual_task_head.is_none() {
+            return Err(WorktreeError::TaskBranchMissing {
+                branch: task_branch,
             });
         }
         if let Some(expected) = &expected_target_head

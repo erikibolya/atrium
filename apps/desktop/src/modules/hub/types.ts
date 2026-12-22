@@ -1845,7 +1845,9 @@ export class HubApiError extends Error {
 
 export interface HubApi {
   getSession(): Promise<SessionView>;
-  listProjects(): Promise<ProjectView[]>;
+  listProjects(scope?: "active"): Promise<ProjectView[]>;
+  /** Adapters without a separate archive endpoint return both lists from listProjects. */
+  listArchivedProjects?(): Promise<ProjectView[]>;
   createProject(input: {
     name: string;
     slug?: string;

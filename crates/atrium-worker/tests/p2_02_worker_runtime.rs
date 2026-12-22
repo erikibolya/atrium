@@ -87,6 +87,8 @@ fn sample_envelope(command_id: CommandId, lease_id: LeaseId, lease_ms: i64) -> C
         issued_at,
         expires_at,
         payload: CommandPayload::RunTask(RunTaskPayload {
+            model: None,
+            reviewer_model: None,
             task: RunTaskTask {
                 title: "Test task".to_owned(),
                 description: "Test description".to_owned(),

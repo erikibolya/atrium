@@ -300,7 +300,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
                   <Badge
                     variant={activeTab === tab ? "brand" : "outline"}
                     data-board-tab-badge={tab}
-                    className="px-1.5 py-0 text-[10px]"
+                    className="px-1.5 py-0 text-xs"
                   >
                     {i18n.formatNumber(counts[tab])}
                   </Badge>
@@ -321,7 +321,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
                   variant={activeTab === "attention" ? "warning" : "outline"}
                   data-board-tab-badge="attention"
                   data-board-attention-count={attentionCount}
-                  className="px-1.5 py-0 text-[10px]"
+                  className="px-1.5 py-0 text-xs"
                 >
                   {attentionQuery.isError
                     ? i18n.formatNumber(0)

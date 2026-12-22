@@ -38,7 +38,7 @@ describe("Tauri v2 desktop configuration", () => {
   it("pins the frozen app identifier and window builder defaults", () => {
     expect(config.productName).toBe("Atrium");
     expect(config.identifier).toBe("dev.erikibolya.atrium");
-    expect(config.version).toBe("0.1.0");
+    expect(config.version).toBe(readJson<{version:string}>(path.join(desktopRoot, "package.json")).version);
     expect(config.build.devUrl).toBe("http://127.0.0.1:1420");
     expect(config.build.frontendDist).toBe("../dist");
     expect(config.build.beforeDevCommand).toBe("npm run dev");

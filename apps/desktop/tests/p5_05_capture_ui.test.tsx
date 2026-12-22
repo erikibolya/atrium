@@ -67,6 +67,111 @@ function selectTool(name: RegExp) {
   return button;
 }
 
+describe("Capture local recovery", () => {
+  it("recovers annotations and summary only for the original account, profile and project; saves explicitly", async () => {
+    const storage = createFakeStorage();
+    const api = createFakeApi();
+    const props = { accountId: "alice", storage, api, provider: createFakeProvider(), runtime: makeRuntime() };
+    const view = renderModule(props);
+    const source = await screen.findByRole("button", { name: /Display 1/ });
+    await waitFor(() => expect(source).toHaveAttribute("aria-pressed", "true"));
+    fireEvent.click(screen.getByTestId("capture-capture-button"));
+    await screen.findByTestId("capture-editor");
+    selectTool(/^Rectangle/);
+    const surface = screen.getByTestId("capture-surface");
+    mockRect(surface, { left: 0, top: 0, width: 1280, height: 720 });
+    fireEvent.pointerDown(surface, { clientX: 128, clientY: 72, button: 0, pointerId: 1 });
+    fireEvent.pointerUp(surface, { clientX: 384, clientY: 288, pointerId: 1 });
+    fireEvent.change(screen.getByLabelText("Summary"), { target: { value: "private token=summarysecret" } });
+    view.rerender(<CaptureModule {...props} accountId={null} runtime={makeRuntime({ authStatus: "signed_out" })} />);
+    expect(screen.queryByTestId("capture-editor")).toBeNull();
+    await waitFor(() => expect(storage.snapshot()).toHaveLength(1));
+    expect(storage.snapshot()[0]).toMatchObject({ upload_state: "local", summary: "private token=[REDACTED]" });
+    expect(storage.snapshot()[0]!.idempotency_key).not.toContain("alice");
+    await screen.findByTestId("capture-drafts-empty");
+    view.unmount();
+    for (const change of [
+      { accountId: "bob" },
+      { runtime: makeRuntime({ profileId: "other" }) },
+      { runtime: makeRuntime({ serverUrl: "https://other.example.test" }) },
+      { runtime: makeRuntime({ activeProjectId: TASK_ID, projects: [{ id: TASK_ID, name: "Other", slug: "other" }] }) },
+    ]) {
+      const other = renderModule({ ...props, ...change });
+      await screen.findByTestId("capture-drafts-empty");
+      expect(screen.queryByText("Restore edits")).toBeNull();
+      other.unmount();
+    }
+    const onDirtyChange = vi.fn();
+    renderModule({ ...props, onDirtyChange });
+    fireEvent.click(await screen.findByRole("button", { name: "Restore edits" }));
+    expect(screen.getByLabelText("Summary")).toHaveValue("private token=[REDACTED]");
+    expect(document.querySelectorAll("[data-note-annotation]")).toHaveLength(1);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    fireEvent.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByText("Draft saved locally.");
+    await waitFor(() => expect(storage.snapshot()).toHaveLength(1));
+    expect(storage.snapshot()[0]!.idempotency_key).not.toContain("recovery");
+    expect(api.calls.upload).toEqual([]);
+  });
+
+  it("keeps the original draft and discards only the automatic copy after reopening", async () => {
+    const storage = createFakeStorage([makeDraft({ summary: "original" })]);
+    const props = { storage, accountId: "alice", initialDraftId: DRAFT_ID };
+    const first = renderModule(props);
+    fireEvent.change(await screen.findByLabelText("Summary"), { target: { value: "pending" } });
+    await waitFor(() => expect(storage.snapshot()).toHaveLength(2));
+    first.unmount();
+    const next = renderModule(props);
+    fireEvent.click(await screen.findByRole("button", { name: "Discard edits" }));
+    await waitFor(() => expect(storage.snapshot()).toHaveLength(1));
+    expect(storage.snapshot()[0]!.summary).toBe("original");
+    next.unmount();
+    renderModule(props);
+    expect(await screen.findByLabelText("Summary")).toHaveValue("original");
+    expect(screen.queryByText("Restore edits")).toBeNull();
+  });
+
+  it("flushes destination changes on page hide and keeps dirty protection after failed storage", async () => {
+    const storage = createFakeStorage([makeDraft()]);
+    const onDirtyChange = vi.fn();
+    const props = { accountId: "alice", storage, initialDraftId: DRAFT_ID, onDirtyChange };
+    const view = renderModule(props);
+    await screen.findByLabelText("Summary");
+    fireEvent.change(document.getElementById("capture-project")!, { target: { value: "" } });
+    fireEvent(window, new Event("pagehide"));
+    await waitFor(() => expect(storage.snapshot()[1]?.project_id).toBeNull());
+    vi.spyOn(storage, "save").mockRejectedValueOnce(new Error("disk full"));
+    fireEvent.click(screen.getByTestId("capture-save-draft"));
+    await waitFor(() => expect(screen.getAllByRole("alert").length).toBeGreaterThan(0));
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    view.unmount();
+    renderModule(props);
+    fireEvent.click(await screen.findByRole("button", { name: "Restore edits" }));
+    expect(document.getElementById("capture-project")).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "New capture" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(storage.snapshot()).toHaveLength(1));
+  });
+
+  it("isolates follow-up edits to an uploaded capture until the user saves", async () => {
+    const original = makeDraft({ upload_state: "uploaded", receipt: defaultReceipt() });
+    const storage = createFakeStorage([original]);
+    const props = { accountId: "alice", storage, initialDraftId: DRAFT_ID };
+    const first = renderModule(props);
+    fireEvent.change(await screen.findByLabelText("Summary"), { target: { value: "private follow-up" } });
+    await waitFor(() => expect(storage.snapshot()).toHaveLength(2));
+    first.unmount();
+    const other = renderModule({ ...props, accountId: "bob" });
+    await screen.findByLabelText("Summary");
+    expect(document.querySelectorAll("[data-draft-id]")).toHaveLength(1);
+    other.unmount();
+    renderModule(props);
+    fireEvent.click(await screen.findByRole("button", { name: "Restore edits" }));
+    expect(screen.getByLabelText("Summary")).toHaveValue("private follow-up");
+    expect(storage.snapshot()[0]).toEqual(original);
+  });
+});
+
 describe("P5-05 Capture window setup, status and provider states", () => {
   it("renders unavailable capture/video fail-closed state, empty drafts, connection/auth status and slot", async () => {
     const provider = createFakeProvider({
@@ -330,6 +435,8 @@ describe("P5-05 annotation editor UI, geometry, notes, keyboard and CS localizat
     expect(screen.getByTestId("capture-selection-label")).toHaveTextContent("Selected: Rectangle");
 
     // Keyboard shortcuts switch tools: E ellipse, A arrow, F freehand, P pin.
+    expect(screen.getByRole("button", { name: /^Ellipse/ }).closest('[role="toolbar"]'))
+      .toHaveClass("overflow-y-auto", "min-h-0");
     fireEvent.keyDown(window, { key: "e" });
     expect(screen.getByRole("button", { name: /^Ellipse/ })).toHaveAttribute("aria-pressed", "true");
     fireEvent.pointerDown(surface, { clientX: 640, clientY: 360, button: 0, pointerId: 2 });
@@ -393,6 +500,8 @@ describe("P5-05 annotation editor UI, geometry, notes, keyboard and CS localizat
     );
 
     selectTool(/^Rectangle/);
+    expect(screen.getByTestId("capture-active-tool")).toHaveTextContent("Rectangle");
+    expect(screen.getByTestId("capture-active-tool")).toHaveClass("text-xs");
     fireEvent.pointerDown(surface, { clientX: 100, clientY: 100, button: 0, pointerId: 1 });
     fireEvent.pointerUp(surface, { clientX: 300, clientY: 200, pointerId: 1 });
     const note = screen.getByLabelText("Note for Rectangle");

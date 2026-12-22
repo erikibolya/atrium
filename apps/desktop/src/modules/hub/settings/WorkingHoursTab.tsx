@@ -259,7 +259,7 @@ export function WorkingHoursTab({ api, projectId, canManage }: WorkingHoursTabPr
             </Button>
           </div>
           {!schedule.enabled ? (
-            <p className="text-[11px] text-muted">{t("schedule.defaultNote")}</p>
+            <p className="text-xs text-muted">{t("schedule.defaultNote")}</p>
           ) : null}
           <div className="grid gap-2 rounded-md border border-subtle bg-panel p-2">
             <label className="flex items-center gap-2 text-xs text-secondary">
@@ -311,7 +311,7 @@ export function WorkingHoursTab({ api, projectId, canManage }: WorkingHoursTabPr
                 />
                 {t("schedule.finishInProgress")}
               </label>
-              <p className="text-[11px] text-muted">{t("schedule.finishHint")}</p>
+              <p className="text-xs text-muted">{t("schedule.finishHint")}</p>
             </div>
           </div>
 
@@ -400,7 +400,7 @@ export function WorkingHoursTab({ api, projectId, canManage }: WorkingHoursTabPr
                             }
                           />
                         </label>
-                        <span className="pb-1 font-mono text-[10px] text-muted" data-window-day-mask={dayMask}>
+                        <span className="pb-1 font-mono text-xs text-muted" data-window-day-mask={dayMask}>
                           {dayMask}
                         </span>
                         {canManage ? (

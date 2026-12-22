@@ -20,114 +20,84 @@ import type {
   BriefWorkspaceRelation,
 } from "./types";
 import {
-  cardinalityLabel,
-  cardinalityShort,
+  ER_CARDINALITIES,
+  erCardinalityLabel,
+  erCardinalityShortLabel,
+  erForeignKeyColumnIds,
+  normalizeCardinality,
+} from "./er";
+import { ErCanvas } from "./erCanvas";
+import {
   mutateWorkspace,
   nextWorkspaceId,
   type WorkspaceSectionProps,
 } from "./workspace";
 
-const CARDINALITIES: BriefWorkspaceCardinality[] = [
-  "one_to_one",
-  "one_to_many",
-  "many_to_many",
-];
-
-const CARD_WIDTH = 340;
-const CARD_HEADER = 34;
-const ROW_HEIGHT = 22;
-const CARD_PADDING = 10;
-const COL_GAP = 70;
-const ROW_GAP = 40;
-const MARGIN = 30;
-
-interface EntityBox {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object");
 }
 
-function layoutEntities(entities: BriefWorkspaceEntity[]): {
-  boxes: Map<string, EntityBox>;
-  width: number;
-  height: number;
-} {
-  const boxes = new Map<string, EntityBox>();
-  const perRow = 2;
-  const rowHeights: number[] = [];
-  let cursorY = MARGIN;
-  entities.forEach((entity, index) => {
-    const row = Math.floor(index / perRow);
-    const column = index % perRow;
-    if (rowHeights[row] === undefined) {
-      rowHeights[row] = CARD_HEADER + Math.max(entity.columns?.length ?? 0, 1) * ROW_HEIGHT + CARD_PADDING;
-    } else {
-      rowHeights[row] = Math.max(
-        rowHeights[row]!,
-        CARD_HEADER + Math.max(entity.columns?.length ?? 0, 1) * ROW_HEIGHT + CARD_PADDING,
-      );
+/** Defensive view model: malformed agent drafts must not crash the ER/graph renderer. */
+function normalizeDataModels(value: unknown): BriefWorkspaceDataModel[] {
+  if (!Array.isArray(value)) return [];
+  const seenModels = new Set<string>();
+  const models: BriefWorkspaceDataModel[] = [];
+  for (const rawModel of value) {
+    if (!isRecord(rawModel) || typeof rawModel.id !== "string" || seenModels.has(rawModel.id)) continue;
+    seenModels.add(rawModel.id);
+    const entities: BriefWorkspaceEntity[] = [];
+    const seenEntities = new Set<string>();
+    if (Array.isArray(rawModel.entities)) {
+      for (const rawEntity of rawModel.entities) {
+        if (!isRecord(rawEntity) || typeof rawEntity.id !== "string" || seenEntities.has(rawEntity.id)) continue;
+        seenEntities.add(rawEntity.id);
+        const columns: BriefWorkspaceColumn[] = [];
+        const seenColumns = new Set<string>();
+        if (Array.isArray(rawEntity.columns)) {
+          for (const rawColumn of rawEntity.columns) {
+            if (!isRecord(rawColumn) || typeof rawColumn.id !== "string" || seenColumns.has(rawColumn.id)) continue;
+            seenColumns.add(rawColumn.id);
+            columns.push({
+              ...(rawColumn as unknown as BriefWorkspaceColumn),
+              name: typeof rawColumn.name === "string" ? rawColumn.name : "",
+            });
+          }
+        }
+        entities.push({
+          ...(rawEntity as unknown as BriefWorkspaceEntity),
+          name: typeof rawEntity.name === "string" ? rawEntity.name : rawEntity.id,
+          columns,
+        });
+      }
     }
-    if (column === 0 && row > 0) {
-      cursorY += rowHeights[row - 1]! + ROW_GAP;
+    const relations: BriefWorkspaceRelation[] = [];
+    const seenRelations = new Set<string>();
+    if (Array.isArray(rawModel.relations)) {
+      for (const rawRelation of rawModel.relations) {
+        if (
+          !isRecord(rawRelation) ||
+          typeof rawRelation.id !== "string" ||
+          typeof rawRelation.from_entity !== "string" ||
+          typeof rawRelation.to_entity !== "string" ||
+          seenRelations.has(rawRelation.id)
+        ) {
+          continue;
+        }
+        seenRelations.add(rawRelation.id);
+        relations.push({
+          ...(rawRelation as unknown as BriefWorkspaceRelation),
+          from_columns: Array.isArray(rawRelation.from_columns)
+            ? rawRelation.from_columns.filter((item): item is string => typeof item === "string")
+            : undefined,
+          to_columns: Array.isArray(rawRelation.to_columns)
+            ? rawRelation.to_columns.filter((item): item is string => typeof item === "string")
+            : undefined,
+        });
+      }
     }
-    const height =
-      CARD_HEADER + Math.max(entity.columns?.length ?? 0, 1) * ROW_HEIGHT + CARD_PADDING;
-    boxes.set(entity.id, {
-      x: MARGIN + column * (CARD_WIDTH + COL_GAP),
-      y: cursorY,
-      width: CARD_WIDTH,
-      height,
-    });
-  });
-  const lastRow = Math.max(0, Math.ceil(entities.length / perRow) - 1);
-  const totalHeight =
-    entities.length === 0 ? 260 : cursorY + (rowHeights[lastRow] ?? 100) + MARGIN;
-  const width = Math.max(820, MARGIN * 2 + perRow * CARD_WIDTH + COL_GAP);
-  return { boxes, width, height: Math.max(240, totalHeight) };
-}
-
-function foreignKeyColumnIds(
-  entity: BriefWorkspaceEntity,
-  relations: BriefWorkspaceRelation[],
-): Set<string> {
-  const referenced = new Set<string>();
-  for (const relation of relations) {
-    if (relation.from_entity !== entity.id) continue;
-    for (const columnRef of relation.from_columns ?? []) {
-      referenced.add(columnRef);
-    }
+    models.push({ ...(rawModel as unknown as BriefWorkspaceDataModel), entities, relations });
   }
-  const result = new Set<string>();
-  for (const column of entity.columns ?? []) {
-    if (referenced.has(column.id) || referenced.has(column.name)) result.add(column.id);
-  }
-  return result;
-}
-
-function relationEndpoint(
-  from: EntityBox,
-  to: EntityBox,
-): { x1: number; y1: number; x2: number; y2: number } {
-  const fromX = from.x + from.width / 2;
-  const fromY = from.y + from.height / 2;
-  const toX = to.x + to.width / 2;
-  const toY = to.y + to.height / 2;
-  const dx = toX - fromX;
-  const dy = toY - fromY;
-  if (dx === 0 && dy === 0) return { x1: fromX, y1: fromY, x2: toX, y2: toY };
-  const scaleX = dx !== 0 ? from.width / 2 / Math.abs(dx) : Number.POSITIVE_INFINITY;
-  const scaleY = dy !== 0 ? from.height / 2 / Math.abs(dy) : Number.POSITIVE_INFINITY;
-  const fromScale = Math.min(scaleX, scaleY);
-  const toScaleX = dx !== 0 ? to.width / 2 / Math.abs(dx) : Number.POSITIVE_INFINITY;
-  const toScaleY = dy !== 0 ? to.height / 2 / Math.abs(dy) : Number.POSITIVE_INFINITY;
-  const toScale = Math.min(toScaleX, toScaleY);
-  return {
-    x1: fromX + dx * fromScale,
-    y1: fromY + dy * fromScale,
-    x2: toX - dx * toScale,
-    y2: toY - dy * toScale,
-  };
+  return models;
 }
 
 export function BriefEnvironmentDataModel({
@@ -136,7 +106,10 @@ export function BriefEnvironmentDataModel({
   disabled,
   onChange,
 }: WorkspaceSectionProps) {
-  const models = workspace.data_models ?? [];
+  const models = React.useMemo(
+    () => normalizeDataModels(workspace.data_models),
+    [workspace.data_models],
+  );
   const [selectedModelId, setSelectedModelId] = React.useState<string | null>(
     models[0]?.id ?? null,
   );
@@ -144,18 +117,56 @@ export function BriefEnvironmentDataModel({
   const [selectedEntityId, setSelectedEntityId] = React.useState<string | null>(
     models[0]?.entities?.[0]?.id ?? null,
   );
+  const [selectedColumnId, setSelectedColumnId] = React.useState<string | null>(null);
+  const [selectedRelationId, setSelectedRelationId] = React.useState<string | null>(null);
+  const [collapsedIds, setCollapsedIds] = React.useState<ReadonlySet<string>>(
+    () =>
+      new Set<string>(
+        (models[0]?.entities ?? []).length > 12
+          ? (models[0]?.entities ?? []).slice(1).map((entity) => entity.id)
+          : [],
+      ),
+  );
+  const [focusNeighborhood, setFocusNeighborhood] = React.useState(true);
 
   const model =
     models.find((candidate) => candidate.id === selectedModelId) ?? models[0] ?? null;
-  const entities = model?.entities ?? [];
-  const relations = model?.relations ?? [];
+  const entities = Array.isArray(model?.entities) ? model!.entities : [];
+  const relations = Array.isArray(model?.relations) ? model!.relations : [];
   const selectedEntity =
     entities.find((entity) => entity.id === selectedEntityId) ?? entities[0] ?? null;
+  const selectedRelation =
+    relations.find((relation) => relation.id === selectedRelationId) ?? null;
+  const selectedColumn = selectedEntity
+    ? (selectedEntity.columns ?? []).find((column) => column.id === selectedColumnId) ?? null
+    : null;
   const modelId = model?.id ?? null;
+  const focusActive = focusNeighborhood && entities.length > 16 && Boolean(selectedEntity);
+  const graphEntities = React.useMemo(() => {
+    if (!focusActive || !selectedEntity) return entities;
+    const keep = new Set<string>([selectedEntity.id]);
+    for (const relation of relations) {
+      if (relation.from_entity === selectedEntity.id) keep.add(relation.to_entity);
+      if (relation.to_entity === selectedEntity.id) keep.add(relation.from_entity);
+    }
+    return entities.filter((entity) => keep.has(entity.id));
+  }, [entities, relations, focusActive, selectedEntity]);
+  const graphEntityIds = React.useMemo(() => new Set(graphEntities.map((entity) => entity.id)), [graphEntities]);
+  const graphRelations = React.useMemo(
+    () => relations.filter((relation) => graphEntityIds.has(relation.from_entity) && graphEntityIds.has(relation.to_entity)),
+    [relations, graphEntityIds],
+  );
 
   React.useEffect(() => {
+    const initialEntities = models.find((candidate) => candidate.id === modelId)?.entities ?? [];
     setSelectedEntityId(null);
+    setSelectedColumnId(null);
+    setSelectedRelationId(null);
+    setCollapsedIds(new Set<string>(initialEntities.length > 12 ? initialEntities.slice(1).map((entity) => entity.id) : []));
+    setFocusNeighborhood(true);
     setView("visual");
+    // Only reset selection when switching models, never on ordinary workspace edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modelId]);
 
   const changeModel = (mutator: (draft: BriefWorkspaceDataModel) => void) => {
@@ -180,17 +191,73 @@ export function BriefEnvironmentDataModel({
     });
   };
 
+  const selectEntity = React.useCallback(
+    (entityId: string) => {
+      setSelectedEntityId(entityId);
+      setSelectedColumnId(null);
+      setSelectedRelationId(null);
+      // Expand the inspected entity but never collapse the user's other expanded entities.
+      setCollapsedIds((previous) => {
+        if (!previous.has(entityId)) return previous;
+        const next = new Set(previous);
+        next.delete(entityId);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const selectColumn = React.useCallback((entityId: string, columnId: string) => {
+    setSelectedEntityId(entityId);
+    setSelectedColumnId(columnId);
+    setSelectedRelationId(null);
+  }, []);
+
+  const selectRelation = React.useCallback((relationId: string) => {
+    setSelectedRelationId(relationId);
+    setSelectedColumnId(null);
+  }, []);
+
+  const toggleCollapse = React.useCallback((entityId: string) => {
+    setCollapsedIds((previous) => {
+      const next = new Set(previous);
+      if (next.has(entityId)) next.delete(entityId);
+      else next.add(entityId);
+      return next;
+    });
+  }, []);
+
+  const collapseAll = React.useCallback(() => {
+    setCollapsedIds(new Set(entities.map((entity) => entity.id)));
+  }, [entities]);
+
+  const expandAll = React.useCallback(() => {
+    setCollapsedIds(new Set<string>());
+  }, []);
+
+  const clearTransientSelection = React.useCallback(() => {
+    setSelectedColumnId(null);
+    setSelectedRelationId(null);
+  }, []);
+
   const addEntity = () => {
-    if (!model) return;
-    const existingIds = entities.map((entity) => entity.id);
-    const id = nextWorkspaceId("entity", existingIds);
+    const existingEntityIds = models.flatMap((candidate) =>
+      (candidate.entities ?? []).map((entity) => entity.id),
+    );
+    const allColumnIds = models.flatMap((candidate) =>
+      (candidate.entities ?? []).flatMap((entity) =>
+        (entity.columns ?? []).map((column) => column.id),
+      ),
+    );
+    const id = nextWorkspaceId("entity", existingEntityIds);
+    const idColumnId = nextWorkspaceId("column", allColumnIds);
     const entity: BriefWorkspaceEntity = {
       id,
       name: t("brief.env.data.newEntity"),
       description: "",
       columns: [
         {
-          id: "column-1",
+          id: idColumnId,
           name: "id",
           data_type: "uuid",
           primary_key: true,
@@ -198,13 +265,41 @@ export function BriefEnvironmentDataModel({
         },
       ],
     };
-    changeModel((draft) => {
-      draft.entities = [...(draft.entities ?? []), entity];
-    });
+    if (!model) {
+      const newModelId = nextWorkspaceId("model", models.map((candidate) => candidate.id));
+      const newModel: BriefWorkspaceDataModel = {
+        id: newModelId,
+        title: t("brief.env.data.title"),
+        description: "",
+        entities: [entity],
+        relations: [],
+      };
+      onChange(
+        mutateWorkspace(workspace, (draft) => {
+          draft.data_models = [...(draft.data_models ?? []), newModel];
+        }),
+      );
+      setSelectedModelId(newModelId);
+    } else {
+      changeModel((draft) => {
+        draft.entities = [...(draft.entities ?? []), entity];
+      });
+    }
     setSelectedEntityId(id);
+    setSelectedColumnId(null);
+    setSelectedRelationId(null);
+    setView("visual");
   };
 
   const deleteEntity = (entityId: string) => {
+    const removedRelationIds = new Set(
+      relations
+        .filter(
+          (relation) =>
+            relation.from_entity === entityId || relation.to_entity === entityId,
+        )
+        .map((relation) => relation.id),
+    );
     changeModel((draft) => {
       draft.entities = (draft.entities ?? []).filter((entity) => entity.id !== entityId);
       draft.relations = (draft.relations ?? []).filter(
@@ -212,8 +307,18 @@ export function BriefEnvironmentDataModel({
           relation.from_entity !== entityId && relation.to_entity !== entityId,
       );
     });
-    if (selectedEntityId === entityId) {
+    setCollapsedIds((previous) => {
+      if (!previous.has(entityId)) return previous;
+      const next = new Set(previous);
+      next.delete(entityId);
+      return next;
+    });
+    if (selectedEntity?.id === entityId) {
       setSelectedEntityId(entities.find((entity) => entity.id !== entityId)?.id ?? null);
+    }
+    setSelectedColumnId(null);
+    if (selectedRelationId && removedRelationIds.has(selectedRelationId)) {
+      setSelectedRelationId(null);
     }
   };
 
@@ -234,6 +339,7 @@ export function BriefEnvironmentDataModel({
     updateEntity(entityId, (draft) => {
       draft.columns = [...(draft.columns ?? []), column];
     });
+    setSelectedColumnId(id);
   };
 
   const updateColumn = (
@@ -247,6 +353,31 @@ export function BriefEnvironmentDataModel({
     });
   };
 
+  const renameColumn = (entityId: string, columnId: string, nextName: string) => {
+    const entity = entities.find((candidate) => candidate.id === entityId);
+    const column = entity?.columns?.find((candidate) => candidate.id === columnId);
+    const previousName = column?.name;
+    changeModel((draft) => {
+      const targetEntity = (draft.entities ?? []).find((candidate) => candidate.id === entityId);
+      const targetColumn = (targetEntity?.columns ?? []).find((candidate) => candidate.id === columnId);
+      if (targetColumn) targetColumn.name = nextName;
+      if (previousName === nextName) return;
+      // Keep relation column references in sync so FK markers/handles survive a rename.
+      draft.relations = (draft.relations ?? []).map((relation) => {
+        if (relation.from_entity !== entityId && relation.to_entity !== entityId) return relation;
+        return {
+          ...relation,
+          ...(relation.from_columns && relation.from_entity === entityId
+            ? { from_columns: relation.from_columns.map((value) => (value === previousName ? nextName : value)) }
+            : {}),
+          ...(relation.to_columns && relation.to_entity === entityId
+            ? { to_columns: relation.to_columns.map((value) => (value === previousName ? nextName : value)) }
+            : {}),
+        };
+      });
+    });
+  };
+
   const deleteColumn = (entityId: string, columnId: string) => {
     const entity = entities.find((candidate) => candidate.id === entityId);
     const column = entity?.columns?.find((candidate) => candidate.id === columnId);
@@ -254,7 +385,9 @@ export function BriefEnvironmentDataModel({
     changeModel((draft) => {
       const target = (draft.entities ?? []).find((candidate) => candidate.id === entityId);
       if (target) {
-        target.columns = (target.columns ?? []).filter((candidate) => candidate.id !== columnId);
+        target.columns = (target.columns ?? []).filter(
+          (candidate) => candidate.id !== columnId,
+        );
       }
       draft.relations = (draft.relations ?? []).map((relation) => {
         const fromColumns = relation.from_columns
@@ -270,6 +403,7 @@ export function BriefEnvironmentDataModel({
         };
       });
     });
+    if (selectedColumnId === columnId) setSelectedColumnId(null);
   };
 
   const addRelation = () => {
@@ -293,6 +427,8 @@ export function BriefEnvironmentDataModel({
     changeModel((draft) => {
       draft.relations = [...(draft.relations ?? []), relation];
     });
+    setSelectedRelationId(id);
+    setSelectedColumnId(null);
   };
 
   const updateRelation = (
@@ -313,21 +449,33 @@ export function BriefEnvironmentDataModel({
         (relation) => relation.id !== relationId,
       );
     });
+    if (selectedRelationId === relationId) setSelectedRelationId(null);
   };
 
   if (!model) {
     return (
       <Panel bordered data-brief-data-model-empty="true">
-        <PanelBody className="p-4 text-xs text-secondary">
-          {t("brief.env.data.empty")}
+        <PanelBody className="flex flex-col items-start gap-2 p-4 text-xs text-secondary">
+          <p>{t("brief.env.data.empty")}</p>
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={disabled}
+            onClick={addEntity}
+            data-brief-add-entity="true"
+            data-brief-add-model="true"
+          >
+            <Plus className="size-3" aria-hidden="true" />
+            {t("brief.env.data.addEntity")}
+          </Button>
         </PanelBody>
       </Panel>
     );
   }
 
-  const { boxes, width, height } = layoutEntities(entities);
   const entityName = (id: string) =>
     entities.find((entity) => entity.id === id)?.name ?? id;
+  const hasDataModelName = Boolean(model.title);
 
   return (
     <div className="space-y-3" data-brief-data-model={model.id}>
@@ -350,7 +498,7 @@ export function BriefEnvironmentDataModel({
             </label>
           ) : (
             <h2 className="text-sm font-semibold text-primary">
-              {model.title || t("brief.env.data.title")}
+              {hasDataModelName ? model.title : t("brief.env.data.title")}
             </h2>
           )}
           {model.description ? (
@@ -366,6 +514,7 @@ export function BriefEnvironmentDataModel({
             <button
               type="button"
               aria-pressed={view === "visual"}
+              title={t("brief.env.data.showGraph")}
               data-brief-er-view-toggle="visual"
               className={cn(
                 "rounded-sm px-2 py-1 text-[11px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
@@ -378,6 +527,7 @@ export function BriefEnvironmentDataModel({
             <button
               type="button"
               aria-pressed={view === "table"}
+              title={t("brief.env.data.showTable")}
               data-brief-er-view-toggle="table"
               className={cn(
                 "rounded-sm px-2 py-1 text-[11px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
@@ -402,12 +552,29 @@ export function BriefEnvironmentDataModel({
       </div>
 
       <div className="grid gap-3 xl:grid-cols-[minmax(0,1fr)_340px]">
-        <div className="space-y-3">
+        <div className="min-w-0 space-y-3">
           {view === "visual" ? (
             <Panel bordered data-brief-er-panel="true">
               <PanelHeader
-                title={t("brief.env.data.entities")}
-                actions={<Badge variant="outline">{entities.length}</Badge>}
+                title={t("brief.env.data.showGraph")}
+                actions={
+                  <div className="flex items-center gap-1.5">
+                    {entities.length > 16 ? (
+                      <Button
+                        size="xs"
+                        variant={focusNeighborhood ? "primary" : "secondary"}
+                        onClick={() => setFocusNeighborhood((value) => !value)}
+                        data-brief-er-focus-toggle="true"
+                        data-focus-active={focusNeighborhood ? "true" : "false"}
+                      >
+                        {focusNeighborhood
+                          ? t("brief.env.data.focusNeighborhood", { count: graphEntities.length })
+                          : t("brief.env.data.showAllEntities", { count: entities.length })}
+                      </Button>
+                    ) : null}
+                    <Badge variant="outline">{graphEntities.length}</Badge>
+                  </div>
+                }
               />
               <PanelBody className="p-2">
                 {entities.length === 0 ? (
@@ -415,172 +582,31 @@ export function BriefEnvironmentDataModel({
                     {t("brief.env.data.entitiesEmpty")}
                   </p>
                 ) : (
-                  <svg
-                    role="img"
-                    aria-label={t("brief.env.data.title")}
-                    data-brief-er="true"
-                    viewBox={`0 0 ${width} ${Math.max(height, 240)}`}
-                    className="h-auto w-full rounded-sm border border-subtle bg-canvas"
-                  >
-                    <defs>
-                      <marker
-                        id="brief-er-arrow"
-                        markerWidth="8"
-                        markerHeight="8"
-                        refX="7"
-                        refY="4"
-                        orient="auto"
-                      >
-                        <path
-                          d="M0,0 L8,4 L0,8 z"
-                          style={{ fill: "var(--atrium-node-border)" }}
-                        />
-                      </marker>
-                    </defs>
-                    {relations.map((relation) => {
-                      const fromBox = boxes.get(relation.from_entity);
-                      const toBox = boxes.get(relation.to_entity);
-                      if (!fromBox || !toBox) return null;
-                      const points = relationEndpoint(fromBox, toBox);
-                      const midX = (points.x1 + points.x2) / 2;
-                      const midY = (points.y1 + points.y2) / 2;
-                      return (
-                        <g
-                          key={relation.id}
-                          data-brief-relation-id={relation.id}
-                          data-cardinality={relation.cardinality ?? "one_to_many"}
-                        >
-                          <line
-                            x1={points.x1}
-                            y1={points.y1}
-                            x2={points.x2}
-                            y2={points.y2}
-                            style={{ stroke: "var(--atrium-node-border)" }}
-                            strokeWidth={2}
-                            markerEnd="url(#brief-er-arrow)"
-                          />
-                          <text
-                            x={midX}
-                            y={midY - 6}
-                            textAnchor="middle"
-                            fontSize={11}
-                            style={{ fill: "var(--atrium-node-text)" }}
-                          >
-                            {cardinalityShort(relation.cardinality)}
-                          </text>
-                          {relation.label ? (
-                            <text
-                              x={midX}
-                              y={midY + 12}
-                              textAnchor="middle"
-                              fontSize={9}
-                              style={{ fill: "var(--atrium-text-muted)" }}
-                            >
-                              {relation.label}
-                            </text>
-                          ) : null}
-                        </g>
-                      );
-                    })}
-                    {entities.map((entity) => {
-                      const box = boxes.get(entity.id);
-                      if (!box) return null;
-                      const columns = entity.columns ?? [];
-                      const fkIds = foreignKeyColumnIds(entity, relations);
-                      return (
-                        <g
-                          key={entity.id}
-                          data-brief-entity-id={entity.id}
-                          data-entity-selected={selectedEntity?.id === entity.id ? "true" : "false"}
-                          className="cursor-pointer"
-                          onClick={() => setSelectedEntityId(entity.id)}
-                        >
-                          <rect
-                            x={box.x}
-                            y={box.y}
-                            width={box.width}
-                            height={box.height}
-                            rx={8}
-                            style={{
-                              fill: "var(--atrium-node-bg)",
-                              stroke:
-                                selectedEntity?.id === entity.id
-                                  ? "var(--atrium-node-selected)"
-                                  : "var(--atrium-node-border)",
-                            }}
-                            strokeWidth={selectedEntity?.id === entity.id ? 3 : 1.5}
-                          />
-                          <rect
-                            x={box.x}
-                            y={box.y}
-                            width={box.width}
-                            height={CARD_HEADER}
-                            rx={8}
-                            style={{ fill: "var(--atrium-bg-panel-raised)" }}
-                          />
-                          <text
-                            x={box.x + 12}
-                            y={box.y + 22}
-                            fontSize={13}
-                            fontWeight={600}
-                            style={{ fill: "var(--atrium-node-text)" }}
-                          >
-                            {entity.name || entity.id}
-                          </text>
-                          {columns.length === 0 ? (
-                            <text
-                              x={box.x + 12}
-                              y={box.y + CARD_HEADER + 16}
-                              fontSize={10}
-                              style={{ fill: "var(--atrium-text-muted)" }}
-                            >
-                              {t("brief.env.data.entitiesEmpty")}
-                            </text>
-                          ) : null}
-                          {columns.map((column, index) => {
-                            const rowY = box.y + CARD_HEADER + index * ROW_HEIGHT;
-                            const isPk = Boolean(column.primary_key);
-                            const isFk = fkIds.has(column.id);
-                            return (
-                              <g
-                                key={column.id}
-                                data-brief-er-column-id={column.id}
-                                data-column-pk={isPk ? "true" : "false"}
-                                data-column-fk={isFk ? "true" : "false"}
-                              >
-                                <text
-                                  x={box.x + 12}
-                                  y={rowY + 15}
-                                  fontSize={10}
-                                  style={{ fill: "var(--atrium-node-text)" }}
-                                >
-                                  {isPk ? "PK " : ""}
-                                  {isFk ? "FK " : ""}
-                                  {column.name}
-                                </text>
-                                <text
-                                  x={box.x + box.width - 12}
-                                  y={rowY + 15}
-                                  textAnchor="end"
-                                  fontSize={10}
-                                  style={{ fill: "var(--atrium-text-muted)" }}
-                                >
-                                  {column.data_type ?? ""}
-                                </text>
-                              </g>
-                            );
-                          })}
-                        </g>
-                      );
-                    })}
-                  </svg>
+                  <ErCanvas
+                    entities={graphEntities}
+                    relations={graphRelations}
+                    allRelations={relations}
+                    selectedEntityId={selectedEntity?.id ?? null}
+                    selectedColumnId={selectedColumn?.id ?? null}
+                    selectedRelationId={selectedRelation?.id ?? null}
+                    collapsedIds={collapsedIds}
+                    disabled={disabled}
+                    t={t}
+                    onSelectEntity={selectEntity}
+                    onSelectColumn={selectColumn}
+                    onSelectRelation={selectRelation}
+                    onToggleCollapse={toggleCollapse}
+                    onCollapseAll={collapseAll}
+                    onExpandAll={expandAll}
+                    onPaneClick={clearTransientSelection}
+                  />
                 )}
               </PanelBody>
             </Panel>
           ) : (
             <Panel bordered data-brief-er-table="true">
               <PanelHeader
-                title={t("brief.env.data.table")}
+                title={t("brief.env.data.showTable")}
                 actions={<Badge variant="outline">{entities.length}</Badge>}
               />
               <PanelBody className="space-y-3 p-3">
@@ -590,16 +616,29 @@ export function BriefEnvironmentDataModel({
                   </p>
                 ) : (
                   entities.map((entity) => {
-                    const fkIds = foreignKeyColumnIds(entity, relations);
+                    const fkIds = erForeignKeyColumnIds(entity, relations);
+                    const isSelectedEntity = selectedEntity?.id === entity.id;
                     return (
                       <div
                         key={entity.id}
                         data-brief-table-entity={entity.id}
-                        className="overflow-hidden rounded-sm border border-subtle"
+                        className={cn(
+                          "overflow-hidden rounded-sm border",
+                          isSelectedEntity ? "border-brand" : "border-subtle",
+                        )}
                       >
-                        <div className="bg-panel-raised px-2 py-1 text-xs font-semibold text-primary">
+                        <button
+                          type="button"
+                          onClick={() => selectEntity(entity.id)}
+                          className={cn(
+                            "block w-full px-2 py-1 text-left text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
+                            isSelectedEntity
+                              ? "bg-selected text-primary"
+                              : "bg-panel-raised text-primary hover:bg-hover",
+                          )}
+                        >
                           {entity.name || entity.id}
-                        </div>
+                        </button>
                         <table className="w-full border-collapse text-left text-[11px]">
                           <thead>
                             <tr className="border-t border-subtle text-muted">
@@ -621,23 +660,41 @@ export function BriefEnvironmentDataModel({
                             </tr>
                           </thead>
                           <tbody>
-                            {(entity.columns ?? []).map((column) => (
-                              <tr
-                                key={column.id}
-                                data-brief-table-column={column.id}
-                                className="border-t border-subtle text-secondary"
-                              >
-                                <td className="px-2 py-1 font-medium text-primary">
-                                  {column.name}
-                                </td>
-                                <td className="px-2 py-1 font-mono">{column.data_type ?? ""}</td>
-                                <td className="px-2 py-1">
-                                  {column.nullable ? "NULL" : "NOT NULL"}
-                                </td>
-                                <td className="px-2 py-1">{column.primary_key ? "PK" : ""}</td>
-                                <td className="px-2 py-1">{fkIds.has(column.id) ? "FK" : ""}</td>
-                              </tr>
-                            ))}
+                            {(entity.columns ?? []).map((column) => {
+                              const isSelectedColumn = selectedColumnId === column.id;
+                              return (
+                                <tr
+                                  key={column.id}
+                                  data-brief-table-column={column.id}
+                                  data-column-pk={column.primary_key ? "true" : "false"}
+                                  data-column-fk={fkIds.has(column.id) ? "true" : "false"}
+                                  data-column-selected={isSelectedColumn ? "true" : "false"}
+                                  className={cn(
+                                    "cursor-pointer border-t border-subtle",
+                                    isSelectedColumn
+                                      ? "bg-selected text-primary"
+                                      : "text-secondary hover:bg-hover",
+                                  )}
+                                  onClick={() => selectColumn(entity.id, column.id)}
+                                >
+                                  <td className="px-2 py-1 font-medium text-primary">
+                                    {column.name}
+                                  </td>
+                                  <td className="px-2 py-1 font-mono">
+                                    {column.data_type ?? ""}
+                                  </td>
+                                  <td className="px-2 py-1">
+                                    {column.nullable ? "NULL" : "NOT NULL"}
+                                  </td>
+                                  <td className="px-2 py-1">
+                                    {column.primary_key ? "PK" : ""}
+                                  </td>
+                                  <td className="px-2 py-1">
+                                    {fkIds.has(column.id) ? "FK" : ""}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -658,146 +715,165 @@ export function BriefEnvironmentDataModel({
                 <p className="text-[11px] text-muted">{t("brief.env.data.relationsEmpty")}</p>
               ) : (
                 <ul role="list" className="space-y-2">
-                  {relations.map((relation) => (
-                    <li
-                      key={relation.id}
-                      data-brief-relation-row={relation.id}
-                      data-relation-cardinality={relation.cardinality ?? "one_to_many"}
-                      className="space-y-1.5 rounded-sm border border-subtle bg-panel-raised p-2"
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge variant="info">
-                          {cardinalityLabel(t, relation.cardinality)}
-                        </Badge>
-                        <span className="text-[11px] text-secondary">
-                          {entityName(relation.from_entity)} → {entityName(relation.to_entity)}
-                        </span>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          className="ml-auto"
-                          disabled={disabled}
-                          aria-label={`${t("brief.env.data.deleteRelation")} ${relation.id}`}
-                          onClick={() => deleteRelation(relation.id)}
-                          data-brief-delete-relation={relation.id}
-                        >
-                          ×
-                        </Button>
-                      </div>
-                      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                        <label className="block space-y-1 text-[11px] text-secondary">
-                          <span>{t("brief.env.data.fromEntity")}</span>
-                          <Select
-                            aria-label={`${t("brief.env.data.fromEntity")} ${relation.id}`}
-                            value={relation.from_entity}
-                            disabled={disabled}
-                            onChange={(event) => {
-                              const value = event.target.value;
-                              updateRelation(relation.id, (draft) => {
-                                draft.from_entity = value;
-                              });
-                            }}
+                  {relations.map((relation) => {
+                    const isSelectedRelation = selectedRelation?.id === relation.id;
+                    return (
+                      <li
+                        key={relation.id}
+                        data-brief-relation-row={relation.id}
+                        data-relation-cardinality={relation.cardinality ?? "one_to_many"}
+                        data-relation-selected={isSelectedRelation ? "true" : "false"}
+                        onClick={() => selectRelation(relation.id)}
+                        className={cn(
+                          "space-y-1.5 rounded-sm border p-2",
+                          isSelectedRelation
+                            ? "border-brand bg-selected"
+                            : "border-subtle bg-panel-raised",
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant="info">
+                            {erCardinalityLabel(t, relation.cardinality)}
+                          </Badge>
+                          <span
+                            data-brief-relation-id={relation.id}
+                            className="font-mono text-[10px] text-muted"
                           >
-                            {entities.map((entity) => (
-                              <option key={entity.id} value={entity.id}>
-                                {entity.name || entity.id}
-                              </option>
-                            ))}
-                          </Select>
-                        </label>
-                        <label className="block space-y-1 text-[11px] text-secondary">
-                          <span>{t("brief.env.data.toEntity")}</span>
-                          <Select
-                            aria-label={`${t("brief.env.data.toEntity")} ${relation.id}`}
-                            value={relation.to_entity}
+                            {erCardinalityShortLabel(t, relation.cardinality)}
+                          </span>
+                          <span className="text-[11px] text-secondary">
+                            {entityName(relation.from_entity)} → {entityName(relation.to_entity)}
+                          </span>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            className="ml-auto"
                             disabled={disabled}
-                            onChange={(event) => {
-                              const value = event.target.value;
-                              updateRelation(relation.id, (draft) => {
-                                draft.to_entity = value;
-                              });
+                            aria-label={`${t("brief.env.data.deleteRelation")} ${relation.id}`}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              deleteRelation(relation.id);
                             }}
+                            data-brief-delete-relation={relation.id}
                           >
-                            {entities.map((entity) => (
-                              <option key={entity.id} value={entity.id}>
-                                {entity.name || entity.id}
-                              </option>
-                            ))}
-                          </Select>
-                        </label>
-                        <label className="block space-y-1 text-[11px] text-secondary">
-                          <span>{t("brief.env.data.cardinality")}</span>
-                          <Select
-                            aria-label={`${t("brief.env.data.cardinality")} ${relation.id}`}
-                            value={relation.cardinality ?? "one_to_many"}
-                            disabled={disabled}
-                            onChange={(event) => {
-                              const value = event.target.value as BriefWorkspaceCardinality;
-                              updateRelation(relation.id, (draft) => {
-                                draft.cardinality = value;
-                              });
-                            }}
-                          >
-                            {CARDINALITIES.map((cardinality) => (
-                              <option key={cardinality} value={cardinality}>
-                                {cardinalityLabel(t, cardinality)}
-                              </option>
-                            ))}
-                          </Select>
-                        </label>
-                      </div>
-                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
-                        <label className="block space-y-1 text-[11px] text-secondary">
-                          <span>{t("brief.env.data.relationLabel")}</span>
-                          <Input
-                            aria-label={`${t("brief.env.data.relationLabel")} ${relation.id}`}
-                            value={relation.label ?? ""}
-                            disabled={disabled}
-                            onChange={(event) => {
-                              const value = event.target.value;
-                              updateRelation(relation.id, (draft) => {
-                                draft.label = value;
-                              });
-                            }}
-                          />
-                        </label>
-                        <label className="block space-y-1 text-[11px] text-secondary">
-                          <span>{t("brief.env.data.fromColumns")}</span>
-                          <Input
-                            aria-label={`${t("brief.env.data.fromColumns")} ${relation.id}`}
-                            value={(relation.from_columns ?? []).join(", ")}
-                            disabled={disabled}
-                            onChange={(event) => {
-                              const values = event.target.value
-                                .split(",")
-                                .map((value) => value.trim())
-                                .filter((value) => value.length > 0);
-                              updateRelation(relation.id, (draft) => {
-                                draft.from_columns = values;
-                              });
-                            }}
-                          />
-                        </label>
-                        <label className="block space-y-1 text-[11px] text-secondary">
-                          <span>{t("brief.env.data.toColumns")}</span>
-                          <Input
-                            aria-label={`${t("brief.env.data.toColumns")} ${relation.id}`}
-                            value={(relation.to_columns ?? []).join(", ")}
-                            disabled={disabled}
-                            onChange={(event) => {
-                              const values = event.target.value
-                                .split(",")
-                                .map((value) => value.trim())
-                                .filter((value) => value.length > 0);
-                              updateRelation(relation.id, (draft) => {
-                                draft.to_columns = values;
-                              });
-                            }}
-                          />
-                        </label>
-                      </div>
-                    </li>
-                  ))}
+                            ×
+                          </Button>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                          <label className="block space-y-1 text-[11px] text-secondary">
+                            <span>{t("brief.env.data.fromEntity")}</span>
+                            <Select
+                              aria-label={`${t("brief.env.data.fromEntity")} ${relation.id}`}
+                              value={relation.from_entity}
+                              disabled={disabled}
+                              onChange={(event) => {
+                                const value = event.target.value;
+                                updateRelation(relation.id, (draft) => {
+                                  draft.from_entity = value;
+                                });
+                              }}
+                            >
+                              {entities.map((entity) => (
+                                <option key={entity.id} value={entity.id}>
+                                  {entity.name || entity.id}
+                                </option>
+                              ))}
+                            </Select>
+                          </label>
+                          <label className="block space-y-1 text-[11px] text-secondary">
+                            <span>{t("brief.env.data.toEntity")}</span>
+                            <Select
+                              aria-label={`${t("brief.env.data.toEntity")} ${relation.id}`}
+                              value={relation.to_entity}
+                              disabled={disabled}
+                              onChange={(event) => {
+                                const value = event.target.value;
+                                updateRelation(relation.id, (draft) => {
+                                  draft.to_entity = value;
+                                });
+                              }}
+                            >
+                              {entities.map((entity) => (
+                                <option key={entity.id} value={entity.id}>
+                                  {entity.name || entity.id}
+                                </option>
+                              ))}
+                            </Select>
+                          </label>
+                          <label className="block space-y-1 text-[11px] text-secondary">
+                            <span>{t("brief.env.data.cardinality")}</span>
+                            <Select
+                              aria-label={`${t("brief.env.data.cardinality")} ${relation.id}`}
+                              value={normalizeCardinality(relation.cardinality)}
+                              disabled={disabled}
+                              onChange={(event) => {
+                                const value = event.target.value;
+                                updateRelation(relation.id, (draft) => {
+                                  draft.cardinality = value as BriefWorkspaceCardinality;
+                                });
+                              }}
+                            >
+                              {ER_CARDINALITIES.map((cardinality) => (
+                                <option key={cardinality} value={cardinality}>
+                                  {erCardinalityLabel(t, cardinality)}
+                                </option>
+                              ))}
+                            </Select>
+                          </label>
+                        </div>
+                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                          <label className="block space-y-1 text-[11px] text-secondary">
+                            <span>{t("brief.env.data.relationLabel")}</span>
+                            <Input
+                              aria-label={`${t("brief.env.data.relationLabel")} ${relation.id}`}
+                              value={relation.label ?? ""}
+                              disabled={disabled}
+                              onChange={(event) => {
+                                const value = event.target.value;
+                                updateRelation(relation.id, (draft) => {
+                                  draft.label = value;
+                                });
+                              }}
+                            />
+                          </label>
+                          <label className="block space-y-1 text-[11px] text-secondary">
+                            <span>{t("brief.env.data.fromColumns")}</span>
+                            <Input
+                              aria-label={`${t("brief.env.data.fromColumns")} ${relation.id}`}
+                              value={(relation.from_columns ?? []).join(", ")}
+                              disabled={disabled}
+                              onChange={(event) => {
+                                const values = event.target.value
+                                  .split(",")
+                                  .map((value) => value.trim())
+                                  .filter((value) => value.length > 0);
+                                updateRelation(relation.id, (draft) => {
+                                  draft.from_columns = values;
+                                });
+                              }}
+                            />
+                          </label>
+                          <label className="block space-y-1 text-[11px] text-secondary">
+                            <span>{t("brief.env.data.toColumns")}</span>
+                            <Input
+                              aria-label={`${t("brief.env.data.toColumns")} ${relation.id}`}
+                              value={(relation.to_columns ?? []).join(", ")}
+                              disabled={disabled}
+                              onChange={(event) => {
+                                const values = event.target.value
+                                  .split(",")
+                                  .map((value) => value.trim())
+                                  .filter((value) => value.length > 0);
+                                updateRelation(relation.id, (draft) => {
+                                  draft.to_columns = values;
+                                });
+                              }}
+                            />
+                          </label>
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
               <Button
@@ -825,17 +901,40 @@ export function BriefEnvironmentDataModel({
             }
           />
           <PanelBody className="space-y-2 p-3">
+            {selectedRelation ? (
+              <div
+                data-brief-selected-relation={selectedRelation.id}
+                className="space-y-1 rounded-sm border border-brand bg-selected p-2 text-[11px]"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge variant="info">
+                    {erCardinalityLabel(t, selectedRelation.cardinality)}
+                  </Badge>
+                  <span className="font-medium text-primary">
+                    {entityName(selectedRelation.from_entity)} →{" "}
+                    {entityName(selectedRelation.to_entity)}
+                  </span>
+                </div>
+                {selectedRelation.label ? (
+                  <p className="text-secondary">{selectedRelation.label}</p>
+                ) : null}
+              </div>
+            ) : null}
             {!selectedEntity ? (
               <p className="text-[11px] text-secondary">{t("brief.env.data.entitiesEmpty")}</p>
             ) : (
               <div className="space-y-2" data-brief-entity-form={selectedEntity.id}>
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-secondary">
+                  {t("brief.env.data.selectedEntity")}
+                </div>
                 <div className="flex flex-wrap gap-1">
                   {entities.map((entity) => (
                     <button
                       key={entity.id}
                       type="button"
-                      onClick={() => setSelectedEntityId(entity.id)}
+                      onClick={() => selectEntity(entity.id)}
                       aria-pressed={selectedEntity.id === entity.id}
+                      data-er-inspector-entity={entity.id}
                       className={cn(
                         "rounded-sm border px-1.5 py-0.5 text-[10px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring",
                         selectedEntity.id === entity.id
@@ -892,94 +991,104 @@ export function BriefEnvironmentDataModel({
                     </Button>
                   </div>
                   <ul role="list" className="space-y-1.5">
-                    {(selectedEntity.columns ?? []).map((column) => (
-                      <li
-                        key={column.id}
-                        data-brief-column-row={column.id}
-                        className="space-y-1 rounded-sm border border-subtle bg-panel-raised p-1.5"
-                      >
-                        <div className="grid grid-cols-2 gap-1">
-                          <Input
-                            aria-label={`${t("brief.env.data.columnName")} ${column.id}`}
-                            value={column.name}
-                            disabled={disabled}
-                            onChange={(event) => {
-                              const value = event.target.value;
-                              updateColumn(selectedEntity.id, column.id, (draft) => {
-                                draft.name = value;
-                              });
-                            }}
-                          />
-                          <Input
-                            aria-label={`${t("brief.env.data.columnType")} ${column.id}`}
-                            value={column.data_type ?? ""}
-                            disabled={disabled}
-                            onChange={(event) => {
-                              const value = event.target.value;
-                              updateColumn(selectedEntity.id, column.id, (draft) => {
-                                draft.data_type = value;
-                              });
-                            }}
-                          />
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 text-[10px] text-secondary">
-                          <label className="inline-flex items-center gap-1">
-                            <input
-                              type="checkbox"
-                              aria-label={`${t("brief.env.data.primaryKey")} ${column.id}`}
-                              checked={Boolean(column.primary_key)}
+                    {(selectedEntity.columns ?? []).map((column) => {
+                      const isSelectedColumn = selectedColumnId === column.id;
+                      return (
+                        <li
+                          key={column.id}
+                          data-brief-column-row={column.id}
+                          data-brief-column-selected={isSelectedColumn ? "true" : "false"}
+                          onClick={() => setSelectedColumnId(column.id)}
+                          className={cn(
+                            "space-y-1 rounded-sm border p-1.5",
+                            isSelectedColumn
+                              ? "border-brand bg-selected"
+                              : "border-subtle bg-panel-raised",
+                          )}
+                        >
+                          <div className="grid grid-cols-2 gap-1">
+                            <Input
+                              aria-label={`${t("brief.env.data.columnName")} ${column.id}`}
+                              value={column.name}
                               disabled={disabled}
                               onChange={(event) => {
-                                const checked = event.target.checked;
+                                renameColumn(selectedEntity.id, column.id, event.target.value);
+                              }}
+                            />
+                            <Input
+                              aria-label={`${t("brief.env.data.columnType")} ${column.id}`}
+                              value={column.data_type ?? ""}
+                              disabled={disabled}
+                              onChange={(event) => {
+                                const value = event.target.value;
                                 updateColumn(selectedEntity.id, column.id, (draft) => {
-                                  draft.primary_key = checked;
+                                  draft.data_type = value;
                                 });
                               }}
                             />
-                            <span>{t("brief.env.data.primaryKey")}</span>
-                          </label>
-                          <label className="inline-flex items-center gap-1">
-                            <input
-                              type="checkbox"
-                              aria-label={`${t("brief.env.data.nullable")} ${column.id}`}
-                              checked={Boolean(column.nullable)}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-[10px] text-secondary">
+                            <label className="inline-flex items-center gap-1">
+                              <input
+                                type="checkbox"
+                                aria-label={`${t("brief.env.data.primaryKey")} ${column.id}`}
+                                checked={Boolean(column.primary_key)}
+                                disabled={disabled}
+                                onChange={(event) => {
+                                  const checked = event.target.checked;
+                                  updateColumn(selectedEntity.id, column.id, (draft) => {
+                                    draft.primary_key = checked;
+                                  });
+                                }}
+                              />
+                              <span>{t("brief.env.data.primaryKey")}</span>
+                            </label>
+                            <label className="inline-flex items-center gap-1">
+                              <input
+                                type="checkbox"
+                                aria-label={`${t("brief.env.data.nullable")} ${column.id}`}
+                                checked={Boolean(column.nullable)}
+                                disabled={disabled}
+                                onChange={(event) => {
+                                  const checked = event.target.checked;
+                                  updateColumn(selectedEntity.id, column.id, (draft) => {
+                                    draft.nullable = checked;
+                                  });
+                                }}
+                              />
+                              <span>{t("brief.env.data.nullable")}</span>
+                            </label>
+                            <label className="inline-flex items-center gap-1">
+                              <input
+                                type="checkbox"
+                                aria-label={`${t("brief.env.data.unique")} ${column.id}`}
+                                checked={Boolean(column.unique)}
+                                disabled={disabled}
+                                onChange={(event) => {
+                                  const checked = event.target.checked;
+                                  updateColumn(selectedEntity.id, column.id, (draft) => {
+                                    draft.unique = checked;
+                                  });
+                                }}
+                              />
+                              <span>{t("brief.env.data.unique")}</span>
+                            </label>
+                            <Button
+                              variant="ghost"
+                              size="xs"
                               disabled={disabled}
-                              onChange={(event) => {
-                                const checked = event.target.checked;
-                                updateColumn(selectedEntity.id, column.id, (draft) => {
-                                  draft.nullable = checked;
-                                });
+                              aria-label={`${t("brief.env.data.deleteColumn")} ${column.id}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                deleteColumn(selectedEntity.id, column.id);
                               }}
-                            />
-                            <span>{t("brief.env.data.nullable")}</span>
-                          </label>
-                          <label className="inline-flex items-center gap-1">
-                            <input
-                              type="checkbox"
-                              aria-label={`${t("brief.env.data.unique")} ${column.id}`}
-                              checked={Boolean(column.unique)}
-                              disabled={disabled}
-                              onChange={(event) => {
-                                const checked = event.target.checked;
-                                updateColumn(selectedEntity.id, column.id, (draft) => {
-                                  draft.unique = checked;
-                                });
-                              }}
-                            />
-                            <span>{t("brief.env.data.unique")}</span>
-                          </label>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            disabled={disabled}
-                            aria-label={`${t("brief.env.data.deleteColumn")} ${column.id}`}
-                            onClick={() => deleteColumn(selectedEntity.id, column.id)}
-                          >
-                            ×
-                          </Button>
-                        </div>
-                      </li>
-                    ))}
+                            >
+                              ×
+                            </Button>
+                          </div>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
                 <Button

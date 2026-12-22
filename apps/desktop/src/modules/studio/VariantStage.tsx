@@ -480,7 +480,7 @@ export function VariantStage({
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div
           data-variant-metadata="true"
-          className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-subtle bg-panel px-2 py-1 text-[10px] text-secondary"
+          className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-subtle bg-panel px-2 py-1 text-xs text-secondary"
         >
           <span className="font-medium text-primary">{selectedVariant.name}</span>
           <Badge variant={variantStateBadge(selectedVariant.state)}>
@@ -518,7 +518,7 @@ export function VariantStage({
         {api.getLivePreview ? (
           <div
             data-live-preview="true"
-            className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-subtle bg-panel px-2 py-1 text-[10px] text-secondary"
+            className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-subtle bg-panel px-2 py-1 text-xs text-secondary"
           >
             <span className="font-medium text-primary">{t("studio.livePreview.title")}</span>
             {livePreviewError ? (
@@ -589,7 +589,7 @@ export function VariantStage({
           <div
             role="status"
             data-variant-warnings="true"
-            className="border-b border-warning-border bg-warning-bg px-2 py-1 text-[10px] text-warning"
+            className="border-b border-warning-border bg-warning-bg px-2 py-1 text-sm text-warning"
           >
             <span className="font-semibold">
               {t("studio.variants.warnings", { count: warnings.length })}:
@@ -687,10 +687,10 @@ export function VariantStage({
                 type="button"
                 onClick={() => onSelectVariant(variant.id)}
                 aria-label={t("studio.variants.select", { name: variant.name })}
-                className="flex h-7 shrink-0 items-center justify-between gap-1 border-b border-subtle bg-panel-raised px-2 text-left text-[11px] text-primary hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                className="flex h-7 shrink-0 items-center justify-between gap-1 border-b border-subtle bg-panel-raised px-2 text-left text-xs text-primary hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
               >
                 <span className="truncate font-medium">{variant.name}</span>
-                <span className="shrink-0 font-mono text-[10px] text-muted">
+                <span className="shrink-0 font-mono text-xs text-muted">
                   {viewportSummary(variant.viewport)}
                 </span>
               </button>
@@ -706,7 +706,7 @@ export function VariantStage({
                   {t(`studio.variant.state.${variant.state}` as const)}
                 </Badge>
                 {isSelected ? (
-                  <span className="text-[10px] font-medium text-brand">
+                  <span className="text-xs font-medium text-brand">
                     {t("studio.media.preview")}
                   </span>
                 ) : null}
@@ -885,11 +885,11 @@ export function VariantStage({
         </div>
         <span
           data-preview-dimensions="true"
-          className="ml-1 rounded-sm border border-subtle bg-panel px-1.5 py-0.5 font-mono text-[10px] text-secondary"
+          className="ml-1 rounded-sm border border-subtle bg-panel px-1.5 py-0.5 font-mono text-xs text-secondary"
         >
           {t("studio.viewport.dimensions", { width: viewport.width, height: viewport.height })}
         </span>
-        <label className="ml-1 inline-flex items-center gap-1 text-[10px] text-muted">
+        <label className="ml-1 inline-flex items-center gap-1 text-xs text-muted">
           <span>{t("studio.viewport.widthLabel")}</span>
           <Input
             type="number"
@@ -907,7 +907,7 @@ export function VariantStage({
             className="w-20 font-mono"
           />
         </label>
-        <span className="text-[10px] text-muted">
+        <span className="text-xs text-muted">
           {t("studio.viewport.heightLabel")}:{" "}
           <span className="font-mono text-secondary">{viewport.height}</span>
         </span>
@@ -923,7 +923,7 @@ export function VariantStage({
       className="flex shrink-0 items-stretch gap-1 overflow-x-auto border-b border-subtle bg-panel px-1.5 py-1"
     >
       {roundVariants.length === 0 ? (
-        <span className="px-1 py-1 text-[11px] text-muted">{t("studio.variants.empty")}</span>
+        <span className="px-1 py-1 text-xs text-muted">{t("studio.variants.empty")}</span>
       ) : (
         roundVariants.map((variant, index) => {
           const selected = selectedVariant?.id === variant.id;
@@ -956,7 +956,7 @@ export function VariantStage({
                   <Wrench className="size-3 shrink-0 text-warning" aria-hidden="true" />
                 ) : null}
               </span>
-              <span className="flex items-center gap-1 text-[10px] text-muted">
+              <span className="flex items-center gap-1 text-xs text-muted">
                 <span className="font-mono">{viewportSummary(variant.viewport)}</span>
                 <Badge variant={variantStateBadge(variant.state)} className="px-1 py-0 text-[9px]">
                   {t(`studio.variant.state.${variant.state}` as const)}
@@ -979,7 +979,7 @@ export function VariantStage({
         >
           <div className="grid max-w-sm justify-items-center gap-2 rounded-md border border-dashed border-default bg-panel p-4 text-center">
             <p className="text-xs font-medium text-primary">{t("studio.variants.empty")}</p>
-            <p className="text-[11px] text-secondary">{t("studio.variants.emptyHint")}</p>
+            <p className="text-xs text-secondary">{t("studio.variants.emptyHint")}</p>
             {onOpenRender ? (
               <Button
                 variant="secondary"

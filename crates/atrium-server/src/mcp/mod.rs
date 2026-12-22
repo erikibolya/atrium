@@ -10,7 +10,8 @@
 //!   `resources/read`. Tool definitions are generated from `atrium-contracts`; input
 //!   deserialization is strict (`deny_unknown_fields`). Resources expose the exact tool/write
 //!   guarantee and the token-visible active/archived projects.
-//! - Request body cap: 256 KiB (`413 payload_too_large`); serialized response cap: 512 KiB.
+//! - Request body cap: 12 MiB (`413 payload_too_large`); serialized response cap: 10 MiB (sized
+//!   above the 7 MiB Brief v2 workspace cap so envelopes fit).
 //! - Per-token sliding-window rate limits (120 requests/min per token on `/mcp`, 60
 //!   `tools/call` requests/min per token) return `429 rate_limited` with `Retry-After`.
 //!
@@ -66,10 +67,11 @@ use crate::authz::Capability;
 use crate::error::{ApiError, ErrorCode};
 use crate::tokens::principal_has_scope;
 
-/// Maximum accepted JSON-RPC request body size (256 KiB).
-pub(crate) const MCP_MAX_REQUEST_BYTES: usize = 256 * 1024;
-/// Maximum serialized JSON-RPC response size (512 KiB).
-pub(crate) const MCP_MAX_RESPONSE_BYTES: usize = 512 * 1024;
+/// Maximum accepted JSON-RPC request body size (12 MiB; allows full Brief v2 workspace drafts).
+pub(crate) const MCP_MAX_REQUEST_BYTES: usize = 12 * 1024 * 1024;
+/// Maximum serialized JSON-RPC response size (10 MiB; above the 7 MiB Brief v2 workspace cap
+/// so envelopes and brief fields fit).
+pub(crate) const MCP_MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum requests per token per minute on `/mcp`.
 pub(crate) const MCP_ROUTE_RATE_LIMIT_MAX: usize = 120;
 /// Maximum `tools/call` requests per token per minute.

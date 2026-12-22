@@ -397,7 +397,7 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
               {t("budgets.title")}
             </h3>
             <Badge variant="outline">{t("budgets.currentRevision", { revision: budgets.revision })}</Badge>
-            <span className="text-[11px] text-muted">{t("budgets.unlimitedHint")}</span>
+            <span className="text-xs text-muted">{t("budgets.unlimitedHint")}</span>
             <Button
               variant="ghost"
               size="xs"
@@ -452,7 +452,7 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
             </label>
           </div>
           {budgets.tasks.length > 0 ? (
-            <p className="text-[11px] text-muted">{t("budgets.taskLimitsKept")}</p>
+            <p className="text-xs text-muted">{t("budgets.taskLimitsKept")}</p>
           ) : null}
           {budgetError ? (
             <p role="alert" className="text-xs text-danger">
@@ -540,7 +540,7 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
                     </Button>
                   ) : null}
                 </div>
-                <p className="text-[11px] text-muted">
+                <p className="text-xs text-muted">
                   {t("boosts.window", {
                     start: i18n.formatDate(boost.starts_at),
                     end: i18n.formatDate(boost.expires_at),
@@ -690,7 +690,7 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
             <div
               data-agent-boost-preview="true"
               data-can-start={agentBoostPreview.can_start ? "true" : "false"}
-              className="grid gap-1 rounded-sm border border-subtle bg-panel-raised p-2 text-[11px] text-secondary sm:col-span-3"
+              className="grid gap-1 rounded-sm border border-subtle bg-panel-raised p-2 text-xs text-secondary sm:col-span-3"
             >
               <p className="text-primary">
                 {t("agentBoosts.previewSummary", {
@@ -764,7 +764,7 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
                   </p>
                 ) : null}
                 {boost.expires_at ? (
-                  <p className="text-[11px] text-muted">
+                  <p className="text-xs text-muted">
                     {t("agentBoosts.expires", {
                       time: i18n.formatDate(boost.expires_at),
                     })}
@@ -772,7 +772,7 @@ export function BudgetBoostsTab({ api, projectId, canManage }: BudgetBoostsTabPr
                 ) : null}
                 {boost.warning ? <p className="text-warning">{boost.warning}</p> : null}
                 {boost.agents && boost.agents.length > 0 ? (
-                  <p className="text-[11px] text-muted">
+                  <p className="text-xs text-muted">
                     {boost.agents.map((agent) => agent.name).join(" · ")}
                   </p>
                 ) : null}

@@ -294,7 +294,7 @@ export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPan
                         </Badge>
                         <span className="text-muted">{i18n.formatDate(run.created_at)}</span>
                       </span>
-                      <span className="text-[11px] text-muted">
+                      <span className="text-xs text-muted">
                         {t("runs.taskLabel", { id: run.task_id })}
                         {run.worker_id ? ` · ${run.worker_id}` : ""}
                         {run.branch_name ? ` · ${run.branch_name}` : ""}
@@ -433,7 +433,7 @@ function RunDetailContent({
           <ArrowRight className="size-3" aria-hidden="true" />
           {t("runs.openTask")}
         </Button>
-        <span className="font-mono text-[10px] text-muted">{run.id}</span>
+        <span className="font-mono text-xs text-muted">{run.id}</span>
       </div>
 
       {evidence.failure ? (
@@ -475,20 +475,20 @@ function RunDetailContent({
           </h4>
           {evidence.prompt.agent_prompt_excerpt ? (
             <div data-run-prompt="agent">
-              <h5 className="text-[10px] uppercase tracking-wide text-muted">
+              <h5 className="text-xs uppercase tracking-wide text-muted">
                 {t("runs.agentPrompt")}
               </h5>
-              <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[11px] text-primary">
+              <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-xs text-primary">
                 {evidence.prompt.agent_prompt_excerpt}
               </pre>
             </div>
           ) : null}
           {evidence.prompt.reviewer_prompt_excerpt ? (
             <div data-run-prompt="reviewer">
-              <h5 className="text-[10px] uppercase tracking-wide text-muted">
+              <h5 className="text-xs uppercase tracking-wide text-muted">
                 {t("runs.reviewerPrompt")}
               </h5>
-              <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[11px] text-primary">
+              <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-xs text-primary">
                 {evidence.prompt.reviewer_prompt_excerpt}
               </pre>
             </div>
@@ -498,10 +498,10 @@ function RunDetailContent({
             ...evidence.prompt.reviewer_citations,
           ].length > 0 ? (
             <div data-run-citations="true">
-              <h5 className="text-[10px] uppercase tracking-wide text-muted">
+              <h5 className="text-xs uppercase tracking-wide text-muted">
                 {t("runs.knowledgeCitations")}
               </h5>
-              <ul className="list-disc pl-4 text-[11px] text-primary">
+              <ul className="list-disc pl-4 text-xs text-primary">
                 {[
                   ...evidence.prompt.agent_citations,
                   ...evidence.prompt.reviewer_citations,
@@ -518,7 +518,7 @@ function RunDetailContent({
       {evidence.diff_stat ? (
         <div>
           <h4 className="mb-1 text-xs font-semibold text-secondary">{t("runs.diffStat")}</h4>
-          <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[11px] text-primary">
+          <pre className="max-h-40 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-xs text-primary">
             {evidence.diff_stat}
           </pre>
         </div>
@@ -526,7 +526,7 @@ function RunDetailContent({
       {evidence.changed_files.length > 0 ? (
         <div>
           <h4 className="mb-1 text-xs font-semibold text-secondary">{t("runs.changedFiles")}</h4>
-          <ul className="list-disc pl-4 font-mono text-[11px] text-primary">
+          <ul className="list-disc pl-4 font-mono text-xs text-primary">
             {evidence.changed_files.map((file) => (
               <li key={file} className="break-all">
                 {file}
@@ -550,12 +550,12 @@ function RunDetailContent({
             ) : null}
           </div>
           {evidence.verify.command ? (
-            <p className="font-mono text-[11px] text-secondary">{evidence.verify.command}</p>
+            <p className="font-mono text-xs text-secondary">{evidence.verify.command}</p>
           ) : null}
-          <h5 className="mt-1 text-[10px] uppercase tracking-wide text-muted">
+          <h5 className="mt-1 text-xs uppercase tracking-wide text-muted">
             {t("runs.verifyOutput")}
           </h5>
-          <pre className="max-h-48 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[11px] text-primary">
+          <pre className="max-h-48 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-xs text-primary">
             {evidence.verify.output ?? "—"}
           </pre>
         </div>
@@ -591,7 +591,7 @@ function RunDetailContent({
                   <span className="text-muted">
                     {artifact.mime} · {i18n.formatNumber(artifact.size_bytes)} B
                   </span>
-                  <div className="font-mono text-[10px] text-muted">{artifact.sha256}</div>
+                  <div className="font-mono text-xs text-muted">{artifact.sha256}</div>
                 </li>
               ))}
             </ul>
@@ -631,7 +631,7 @@ function RunDetailContent({
                   key={event.id}
                   className="flex flex-wrap items-center gap-1.5 rounded-sm border border-subtle bg-canvas px-2 py-1"
                 >
-                  <span className="font-mono text-[10px] text-muted">#{event.seq}</span>
+                  <span className="font-mono text-xs text-muted">#{event.seq}</span>
                   <span className="font-medium text-primary">{event.type}</span>
                   <span className="text-muted">{i18n.formatDate(event.occurred_at)}</span>
                 </li>
@@ -647,7 +647,7 @@ function RunDetailContent({
 function Meta({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0">
-      <dt className="text-[10px] uppercase tracking-wide text-muted">{label}</dt>
+      <dt className="text-xs uppercase tracking-wide text-muted">{label}</dt>
       <dd className="break-words text-primary">{value}</dd>
     </div>
   );

@@ -7,6 +7,9 @@ import type { OpsLocale } from "./types";
 export const en = {
   "app.title": "Atrium Ops",
   "app.subtitle": "Technical operations dashboard",
+  "app.backToHub": "Back to Hub (desktop)",
+  "app.hubProject": "Project opened from Hub",
+  "app.projectScope": "Runs and logs start with this filter. Queue health covers all projects.",
   "app.loading": "Loading…",
   "app.refresh": "Refresh",
   "app.refreshing": "Refreshing…",
@@ -1117,6 +1120,9 @@ export type OpsMessageKey = keyof typeof en;
 export const cs: Record<OpsMessageKey, string> = {
   "app.title": "Atrium Ops",
   "app.subtitle": "Technický provozní dashboard",
+  "app.backToHub": "Zpět do Hubu (desktop)",
+  "app.hubProject": "Projekt otevřený z Hubu",
+  "app.projectScope": "Běhy a logy se otevřou s tímto filtrem. Stav fronty zahrnuje všechny projekty.",
   "app.loading": "Načítání…",
   "app.refresh": "Obnovit",
   "app.refreshing": "Obnovuji…",

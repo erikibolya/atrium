@@ -16,12 +16,10 @@ import type {
   BriefWorkspaceDiagramEdge,
   BriefWorkspaceDiagramNode,
 } from "./types";
+import { BriefDiagramCanvas } from "./diagramFlow";
+import { diagramActiveStepEdgeIds } from "./diagramLayout";
 import {
-  DIAGRAM_HEIGHT,
-  DIAGRAM_WIDTH,
-  diagramEdgePoints,
   diagramKindLabel,
-  diagramNodeBoxes,
   diagramStepOrder,
   isStepThroughDiagram,
   mutateWorkspace,
@@ -63,13 +61,24 @@ export function BriefEnvironmentDiagrams({
   const diagramId = diagram?.id ?? null;
   const nodes = diagram?.nodes ?? [];
   const edges = diagram?.edges ?? [];
-  const boxes = diagram ? diagramNodeBoxes(diagram) : new Map();
   const stepOrder = diagram ? diagramStepOrder(diagram) : [];
   const stepThrough = isStepThroughDiagram(diagram);
+  const clampedStepIndex =
+    stepOrder.length > 0 ? Math.min(stepIndex, stepOrder.length - 1) : -1;
   const activeStepId =
-    stepThrough && stepOrder.length > 0
-      ? stepOrder[Math.min(stepIndex, stepOrder.length - 1)] ?? null
-      : null;
+    stepThrough && clampedStepIndex >= 0 ? stepOrder[clampedStepIndex] ?? null : null;
+  const previousStepId =
+    stepThrough && clampedStepIndex > 0 ? stepOrder[clampedStepIndex - 1] ?? null : null;
+  const activeEdgeIds = React.useMemo(
+    () =>
+      diagram
+        ? diagramActiveStepEdgeIds(diagram, activeStepId, previousStepId)
+        : new Set<string>(),
+    [diagram, activeStepId, previousStepId],
+  );
+  const selectNode = React.useCallback((nodeId: string) => {
+    setSelectedNodeId(nodeId);
+  }, []);
 
   React.useEffect(() => {
     setSelectedNodeId(null);
@@ -239,138 +248,14 @@ export function BriefEnvironmentDiagrams({
               }
             />
             <PanelBody className="p-2">
-              <svg
-                role="img"
-                aria-label={t("brief.env.diagrams.canvas")}
-                data-brief-diagram-canvas={diagram.id}
-                data-brief-diagram-kind={diagram.kind ?? ""}
-                viewBox={`0 0 ${DIAGRAM_WIDTH} ${DIAGRAM_HEIGHT}`}
-                className="h-auto w-full rounded-sm border border-subtle bg-canvas"
-              >
-                <defs>
-                  <marker
-                    id="brief-diagram-arrow"
-                    markerWidth="8"
-                    markerHeight="8"
-                    refX="7"
-                    refY="4"
-                    orient="auto"
-                  >
-                    <path
-                      d="M0,0 L8,4 L0,8 z"
-                      style={{ fill: "var(--atrium-node-border)" }}
-                    />
-                  </marker>
-                </defs>
-                {edges.map((edge) => {
-                  const fromBox = boxes.get(edge.from);
-                  const toBox = boxes.get(edge.to);
-                  if (!fromBox || !toBox) return null;
-                  const points = diagramEdgePoints(fromBox, toBox);
-                  const midX = (points.x1 + points.x2) / 2;
-                  const midY = (points.y1 + points.y2) / 2;
-                  return (
-                    <g key={edge.id} data-brief-edge={edge.id} data-edge-from={edge.from} data-edge-to={edge.to}>
-                      <line
-                        x1={points.x1}
-                        y1={points.y1}
-                        x2={points.x2}
-                        y2={points.y2}
-                        style={{ stroke: "var(--atrium-node-border)" }}
-                        strokeWidth={2}
-                        markerEnd="url(#brief-diagram-arrow)"
-                      />
-                      {edge.label ? (
-                        <text
-                          x={midX}
-                          y={midY - 4}
-                          textAnchor="middle"
-                          fontSize={10}
-                          style={{ fill: "var(--atrium-text-muted)" }}
-                        >
-                          {edge.label}
-                        </text>
-                      ) : null}
-                    </g>
-                  );
-                })}
-                {nodes.map((node) => {
-                  const box = boxes.get(node.id);
-                  if (!box) return null;
-                  const isSelected = selectedNodeId === node.id;
-                  const isActive = activeStepId === node.id;
-                  return (
-                    <g
-                      key={node.id}
-                      data-brief-node-id={node.id}
-                      data-node-title={node.title}
-                      data-node-selected={isSelected ? "true" : "false"}
-                      data-node-step-active={isActive ? "true" : "false"}
-                      role="button"
-                      tabIndex={0}
-                      aria-label={node.title || node.id}
-                      aria-pressed={isSelected}
-                      className="cursor-pointer outline-none"
-                      onClick={() => setSelectedNodeId(node.id)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          setSelectedNodeId(node.id);
-                        }
-                      }}
-                    >
-                      <rect
-                        x={box.x}
-                        y={box.y}
-                        width={box.width}
-                        height={box.height}
-                        rx={8}
-                        style={{
-                          fill: isActive
-                            ? "var(--atrium-bg-selected)"
-                            : "var(--atrium-node-bg)",
-                          stroke:
-                            isActive || isSelected
-                              ? "var(--atrium-node-selected)"
-                              : "var(--atrium-node-border)",
-                        }}
-                        strokeWidth={isActive ? 4 : isSelected ? 3 : 1.5}
-                      />
-                      <text
-                        x={box.x + box.width / 2}
-                        y={box.y + (node.text ? 26 : 36)}
-                        textAnchor="middle"
-                        fontSize={12}
-                        style={{ fill: "var(--atrium-node-text)" }}
-                      >
-                        {node.title.length > 22 ? `${node.title.slice(0, 21)}…` : node.title}
-                      </text>
-                      {node.group ? (
-                        <text
-                          x={box.x + box.width / 2}
-                          y={box.y + 42}
-                          textAnchor="middle"
-                          fontSize={9}
-                          style={{ fill: "var(--atrium-text-muted)" }}
-                        >
-                          {node.group}
-                        </text>
-                      ) : null}
-                      {node.text ? (
-                        <text
-                          x={box.x + box.width / 2}
-                          y={box.y + 54}
-                          textAnchor="middle"
-                          fontSize={9}
-                          style={{ fill: "var(--atrium-text-muted)" }}
-                        >
-                          {node.text.length > 26 ? `${node.text.slice(0, 25)}…` : node.text}
-                        </text>
-                      ) : null}
-                    </g>
-                  );
-                })}
-              </svg>
+              <BriefDiagramCanvas
+                diagram={diagram}
+                selectedNodeId={selectedNodeId}
+                activeStepId={activeStepId}
+                activeEdgeIds={activeEdgeIds}
+                canvasLabel={t("brief.env.diagrams.canvas")}
+                onSelectNode={selectNode}
+              />
             </PanelBody>
           </Panel>
 

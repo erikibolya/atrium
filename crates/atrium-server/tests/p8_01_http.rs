@@ -706,6 +706,249 @@ async fn brief_conversion_preview_and_commit_create_backlog_tasks_idempotently()
 }
 
 #[tokio::test]
+async fn brief_index_pages_large_workspaces_without_content() {
+    let Some(db) = migrated_test_db_or_skip("brief_index").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 64 * 1024 * 1024);
+    let owner = seed_account(&app.pool, "index@example.test", "owner").await;
+    let project = seed_project(&app.pool, "brief-index", owner).await;
+    let other = seed_project(&app.pool, "other-index", owner).await;
+    let session = login(&app, "index@example.test").await;
+    let base = format!("/api/v1/projects/{project}/briefs");
+    create_brief(&app, other, &session).await;
+    let mut ids = Vec::new();
+    for i in 0..10 {
+        let body = json!({"title":format!("Document {i}"),"workspace":{
+            "schema_version":2,"app_scope":"public","overview":{"summary":"x".repeat(150_000)},
+            "spec_nodes":[{"id":"flow","kind":"journey","title":"Flow"}]
+        }});
+        let response = send_json(
+            &app,
+            Method::POST,
+            &base,
+            headers_with(&session, &[]),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        ids.push(response.body["id"].clone());
+    }
+    let mut url = format!("{base}/index?limit=3");
+    let mut found = Vec::new();
+    loop {
+        let page = send(&app, Method::GET, &url, session.read_headers(), None).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+        assert!(page.text.len() < 4096);
+        let items = page.body["items"].as_array().unwrap();
+        assert!((1..=3).contains(&items.len()));
+        for item in items {
+            assert_eq!(item["app_scope"], "public");
+            assert_eq!(item["has_journeys"], true);
+            assert_eq!(item["is_primary"], false);
+            assert_eq!(item["is_reference"], false);
+            for key in ["workspace", "graph", "description", "sketches"] {
+                assert!(item.get(key).is_none());
+            }
+            found.push(item["id"].clone());
+        }
+        if page.body["has_more"] == false {
+            break;
+        }
+        let cursor = page.body["next_cursor"].as_str().unwrap();
+        url = format!("{base}/index?limit=3&cursor={cursor}");
+        assert!(found.len() < 10);
+    }
+    ids.reverse();
+    assert_eq!(found, ids);
+}
+
+#[tokio::test]
+async fn brief_classification_is_scoped_serialized_and_locks_review() {
+    let Some(db) = migrated_test_db_or_skip("brief_classification").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 64 * 1024 * 1024);
+    let owner = seed_account(&app.pool, "class@example.test", "owner").await;
+    let project = seed_project(&app.pool, "brief-class", owner).await;
+    let other = seed_project(&app.pool, "other-class", owner).await;
+    let member = seed_account(&app.pool, "writer@example.test", "member").await;
+    add_membership(&app.pool, project, member, "member", owner).await;
+    let writer = login(&app, "writer@example.test").await;
+    let session = login(&app, "class@example.test").await;
+    let base = format!("/api/v1/projects/{project}/briefs");
+    let a = create_brief(&app, project, &session).await;
+    let b = create_brief(&app, project, &session).await;
+    let id = a["id"].as_str().unwrap();
+    let path = format!("{base}/{id}");
+    let route = format!("{path}/classification");
+    let second = format!("{base}/{}/classification", b["id"].as_str().unwrap());
+    let primary = json!({"is_primary":true,"is_reference":false,"expected_revision":1});
+    let denied = send_json(
+        &app,
+        Method::PATCH,
+        &route,
+        headers_with(&writer, &[]),
+        Some(&primary),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text);
+    let wrong = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/projects/{other}/briefs/{id}/classification"),
+        headers_with(&session, &[]),
+        Some(&primary),
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+    let (one, two) = tokio::join!(
+        send_json(
+            &app,
+            Method::PATCH,
+            &route,
+            headers_with(&session, &[]),
+            Some(&primary)
+        ),
+        send_json(
+            &app,
+            Method::PATCH,
+            &second,
+            headers_with(&session, &[]),
+            Some(&primary)
+        )
+    );
+    for response in [one, two] {
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        assert_eq!(response.body["is_primary"], true);
+        assert!(response.body.get("workspace").is_none());
+    }
+    let page = send(
+        &app,
+        Method::GET,
+        &format!("{base}/index"),
+        writer.read_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        page.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["is_primary"] == true)
+            .count(),
+        1
+    );
+    let head = send(&app, Method::GET, &path, writer.read_headers(), None).await;
+    let submit = send_json(
+        &app,
+        Method::POST,
+        &format!("{path}/review/submit"),
+        headers_with(&session, &[]),
+        Some(&json!({"expected_revision":head.body["revision"]})),
+    )
+    .await;
+    assert_eq!(submit.status, StatusCode::OK, "{}", submit.text);
+    let stale = send_json(
+        &app,
+        Method::PATCH,
+        &route,
+        headers_with(&session, &[]),
+        Some(&primary),
+    )
+    .await;
+    stale.assert_error(StatusCode::CONFLICT, "revision_conflict");
+    let lock =
+        json!({"is_primary":false,"is_reference":true,"expected_revision":submit.body["revision"]});
+    let locked = send_json(
+        &app,
+        Method::PATCH,
+        &route,
+        headers_with(&session, &[]),
+        Some(&lock),
+    )
+    .await;
+    assert_eq!(locked.status, StatusCode::OK, "{}", locked.text);
+    let revision = &locked.body["revision"];
+    for (method, suffix, body) in [
+        (
+            Method::PATCH,
+            "",
+            json!({"title":"Modified","expected_revision":revision}),
+        ),
+        (
+            Method::POST,
+            "/revisions/1/restore",
+            json!({"expected_revision":revision}),
+        ),
+        (
+            Method::POST,
+            "/review/approve",
+            json!({"expected_revision":revision}),
+        ),
+        (
+            Method::POST,
+            "/archive",
+            json!({"expected_revision":revision}),
+        ),
+    ] {
+        let response = send_json(
+            &app,
+            method,
+            &format!("{path}{suffix}"),
+            headers_with(&session, &[]),
+            Some(&body),
+        )
+        .await;
+        response.assert_error(StatusCode::CONFLICT, "conflict");
+    }
+    let head = send(&app, Method::GET, &path, writer.read_headers(), None).await;
+    assert_eq!(head.body["revision"], *revision);
+    assert_eq!(head.body["status"], "in_review");
+    assert_eq!(head.body["is_reference"], true);
+    assert_eq!(head.body["title"], a["title"]);
+    let manager = seed_account(&app.pool, "manager@example.test", "member").await;
+    add_membership(&app.pool, project, manager, "manager", owner).await;
+    let manager_session = login(&app, "manager@example.test").await;
+    let unlock = json!({"expected_revision":revision,"is_primary":false,"is_reference":false});
+    let (first, retry) = tokio::join!(
+        send_json(
+            &app,
+            Method::PATCH,
+            &route,
+            headers_with(&manager_session, &[]),
+            Some(&unlock)
+        ),
+        send_json(
+            &app,
+            Method::PATCH,
+            &route,
+            headers_with(&session, &[]),
+            Some(&unlock)
+        )
+    );
+    let (ok, conflict) = if first.status == StatusCode::OK {
+        (first, retry)
+    } else {
+        (retry, first)
+    };
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+    conflict.assert_error(StatusCode::CONFLICT, "revision_conflict");
+    assert_eq!(ok.body["is_reference"], false);
+    let approved = send_json(
+        &app,
+        Method::POST,
+        &format!("{path}/review/approve"),
+        headers_with(&session, &[]),
+        Some(&json!({"expected_revision":ok.body["revision"]})),
+    )
+    .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
+    assert_eq!(approved.body["status"], "approved");
+}
+
+#[tokio::test]
 async fn brief_workspace_roundtrips_revisions_and_restores() {
     let Some(db) = migrated_test_db_or_skip("brief_workspace_roundtrip").await else {
         return;
@@ -715,9 +958,12 @@ async fn brief_workspace_roundtrips_revisions_and_restores() {
     let project = seed_project(&app.pool, "p10-workspace", owner).await;
     let session = login(&app, "p10-owner@example.test").await;
     let workspace = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "mode": "mock",
         "overview": {"summary": format!("Demo workspace {}", "x".repeat(70_000)), "apps": [{"key": "public", "name": "Public"}]},
+        "spec_nodes": [{"id": "fn-home", "kind": "page", "title": "Home", "screen_id": "screen-home"}],
+        "spec_edges": [{"id": "e1", "from": "fn-home", "to": "fn-home", "kind": "navigation"}],
+        "screens": [{"id": "screen-home", "app_key": "public", "route": "/home", "title": "Home", "layout": "public_home", "sections": [{"id": "sec-1", "kind": "hero", "text": "Hero"}]}],
         "steps": [{"id": "s1", "title": "Home", "summary": "Search jobs", "status": "done"}],
         "diagrams": [{
             "id": "d1", "title": "Flow", "kind": "application_flow",
@@ -739,6 +985,11 @@ async fn brief_workspace_roundtrips_revisions_and_restores() {
     .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.text);
     assert_eq!(created.body["workspace"]["mode"], "mock");
+    assert_eq!(created.body["workspace"]["spec_nodes"][0]["title"], "Home");
+    assert_eq!(
+        created.body["workspace"]["screens"][0]["sections"][0]["kind"],
+        "hero"
+    );
     assert_eq!(created.body["workspace"]["steps"][0]["title"], "Home");
     let brief_id = created.body["id"].as_str().unwrap().to_owned();
 
@@ -789,4 +1040,35 @@ async fn brief_workspace_roundtrips_revisions_and_restores() {
     )
     .await;
     invalid.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    let oversized = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/briefs"),
+        headers_with(&session, &[]),
+        Some(&json!({
+            "title": "Oversized workspace",
+            "workspace": {"schema_version": 2, "padding": "x".repeat(8 * 1024 * 1024 + 10)}
+        })),
+    )
+    .await;
+    oversized.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+
+    let malformed_v2 = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/briefs"),
+        headers_with(&session, &[]),
+        Some(&json!({
+            "title": "Malformed v2 workspace",
+            "workspace": {
+                "schema_version": 2,
+                "spec_nodes": {},
+                "spec_edges": [{"id": "edge", "from": "missing", "to": "missing"}],
+                "screens": []
+            }
+        })),
+    )
+    .await;
+    malformed_v2.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
 }

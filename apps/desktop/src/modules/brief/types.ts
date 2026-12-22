@@ -88,12 +88,21 @@ export interface BriefWorkspaceApp {
   name: string;
   purpose?: string;
   tech?: string;
+  /** Atrium project backing this app (sub-project for multi-app products). */
+  project_id?: string;
+  project_slug?: string;
+  /** Brief inside the app project that owns the app-scoped workspace. */
+  brief_id?: string;
+  route_base?: string;
+  team?: string;
+  note?: string;
 }
 
 export interface BriefWorkspaceSource {
   kind: string;
   label: string;
   url?: string;
+  path?: string;
   note?: string;
 }
 
@@ -103,6 +112,144 @@ export interface BriefWorkspaceOverview {
   tech_stack?: string[];
   constraints?: string[];
   sources?: BriefWorkspaceSource[];
+  open_questions?: string[];
+  team_notes?: string[];
+  overview_note?: string;
+}
+
+export type BriefSpecNodeKind =
+  | "portfolio"
+  | "app"
+  | "shelf"
+  | "book"
+  | "page"
+  | "module"
+  | "feature"
+  | "screen"
+  | "action"
+  | "rule"
+  | "state"
+  | "api"
+  | "data"
+  | "decision"
+  | "external"
+  | "integration"
+  | string;
+
+export interface BriefWorkspaceSourceRef {
+  kind: string;
+  label: string;
+  url?: string;
+  path?: string;
+  note?: string;
+}
+
+export interface BriefSpecNode {
+  /** Journey states link to their underlying screen; main is the ordered happy path. */
+  reference?: string;
+  main?: string[];
+  frame?: number;
+  frames?: { image: number; label: string; html_template?: string }[];
+  rules?: string;
+  questions?: string;
+  fields?: string;
+  review_note?: string;
+  html_template?: string;
+  id: string;
+  parent_id?: string;
+  app_key?: string;
+  kind: BriefSpecNodeKind;
+  title: string;
+  summary?: string;
+  detail?: string;
+  route?: string;
+  actor?: string;
+  trigger?: string;
+  outcome?: string;
+  status?: string;
+  source_refs?: BriefWorkspaceSourceRef[];
+  screen_id?: string;
+  element_id?: string;
+  tags?: string[];
+  order?: number;
+}
+
+export type BriefSpecEdgeKind =
+  | "hierarchy"
+  | "navigation"
+  | "triggers"
+  | "branches_to"
+  | "reads"
+  | "writes"
+  | "requires"
+  | "returns"
+  | "cross_app"
+  | "related"
+  | string;
+
+export interface BriefSpecEdge {
+  spot?: number[];
+  note?: string;
+  frame?: number;
+  id: string;
+  from: string;
+  to: string;
+  kind?: BriefSpecEdgeKind;
+  label?: string;
+}
+
+export type BriefWireframeLayout =
+  | "admin_shell"
+  | "business_shell"
+  | "public_shell"
+  | "public_home"
+  | "search_modal"
+  | "auth"
+  | "detail"
+  | "form"
+  | "wizard"
+  | "list"
+  | "dashboard"
+  | "settings"
+  | "pricing"
+  | "modal"
+  | "help"
+  | "generic"
+  | string;
+
+export interface BriefWireframeTable {
+  headers?: string[];
+  rows?: string[][];
+}
+
+export interface BriefWireframeSection {
+  id: string;
+  kind: string;
+  title?: string;
+  text?: string;
+  items?: string[];
+  fields?: string[];
+  actions?: string[];
+  highlight?: boolean;
+  table?: BriefWireframeTable;
+}
+
+export interface BriefScreenSpec {
+  id: string;
+  app_key: string;
+  route: string;
+  title: string;
+  summary?: string;
+  layout: BriefWireframeLayout;
+  book_slug?: string;
+  page_slug?: string;
+  sections: BriefWireframeSection[];
+  actions?: string[];
+  states?: string[];
+  notes?: string;
+  source_refs?: BriefWorkspaceSourceRef[];
+  image_refs?: string[];
+  nav_key?: string;
 }
 
 export type BriefWorkspaceStepStatus =
@@ -176,7 +323,7 @@ export interface BriefWorkspaceEntity {
   columns?: BriefWorkspaceColumn[];
 }
 
-export type BriefWorkspaceCardinality = "one_to_one" | "one_to_many" | "many_to_many";
+export type BriefWorkspaceCardinality = "one_to_one" | "one_to_many" | "many_to_many" | "many_to_one";
 
 export interface BriefWorkspaceRelation {
   id: string;
@@ -258,8 +405,13 @@ export interface BriefWorkspaceActivity {
 
 /** Optional briefing/prototyping environment document stored on a Brief. */
 export interface BriefWorkspaceView {
+  /** Visual sign-off is scoped to the screen state, independent of formal brief approval. */
+  journey_designs?: { node_id: string; frame: number; draft?: string; approved?: string }[];
+  journey_images?: string[];
+  journey_previews?: string[];
   schema_version?: number;
   mode?: BriefWorkspaceMode;
+  app_scope?: string;
   overview?: BriefWorkspaceOverview;
   steps?: BriefWorkspaceStep[];
   diagrams?: BriefWorkspaceDiagram[];
@@ -267,6 +419,16 @@ export interface BriefWorkspaceView {
   prototype?: BriefWorkspacePrototype | null;
   plan?: BriefWorkspacePlan | null;
   activity?: BriefWorkspaceActivity[];
+  /** v2 functional map: hierarchical nodes, cross links and linked static wireframe specs. */
+  spec_nodes?: BriefSpecNode[];
+  spec_edges?: BriefSpecEdge[];
+  screens?: BriefScreenSpec[];
+  wireframe_version?: number;
+  portfolio?: {
+    parent_project_id?: string;
+    parent_brief_id?: string;
+    note?: string;
+  };
 }
 
 export interface BriefContentView {
@@ -278,6 +440,8 @@ export interface BriefContentView {
 }
 
 export interface BriefDocumentView {
+  is_reference?: boolean;
+  is_primary?: boolean;
   id: string;
   project_id: string;
   title: string;
@@ -445,13 +609,24 @@ export interface BriefTransportResponse {
 export type BriefTransport = (request: BriefTransportRequest) => Promise<BriefTransportResponse>;
 
 /** Wire-accurate Brief API surface injected by the shell (or test fakes). */
+export interface BriefIndexEntry extends Pick<BriefDocumentView, "id" | "title" | "revision" | "status" | "updated_at"> {
+  app_scope?: string;
+  has_journeys: boolean;
+  is_primary: boolean;
+  is_reference: boolean;
+}
+
 export interface BriefApi {
-  listBriefs(projectId: string, query?: { status?: BriefStatus; q?: string; include_archived?: boolean }): Promise<CursorPage<BriefDocumentView>>;
+  listBriefIndex?(projectId: string, cursor?: string): Promise<CursorPage<BriefIndexEntry>>;
+  classifyBrief?(projectId: string, briefId: string, input: {
+    expected_revision: number; is_primary: boolean; is_reference: boolean;
+  }): Promise<BriefIndexEntry>;
+  listBriefs(projectId: string, query?: { status?: BriefStatus; q?: string; include_archived?: boolean; cursor?: string; limit?: number }): Promise<CursorPage<BriefDocumentView>>;
   createBrief(projectId: string, input: CreateBriefRequest): Promise<BriefDocumentView>;
   getBrief(projectId: string, briefId: string): Promise<BriefDocumentView>;
   updateBrief(projectId: string, briefId: string, input: UpdateBriefRequest, expectedRevision: number): Promise<BriefDocumentView>;
   archiveBrief(projectId: string, briefId: string, expectedRevision: number): Promise<BriefDocumentView>;
-  listRevisions(projectId: string, briefId: string): Promise<CursorPage<BriefRevisionView>>;
+  listRevisions(projectId: string, briefId: string, query?: { cursor?: string; limit?: number }): Promise<CursorPage<BriefRevisionView>>;
   restoreRevision(projectId: string, briefId: string, revision: number, expectedRevision: number): Promise<BriefDocumentView>;
   previewConversion(projectId: string, briefId: string, nodeIds: string[]): Promise<ConversionPreviewResponse>;
   commitConversion(

@@ -58,6 +58,35 @@ async function renderLoadedStudy(
 }
 
 describe("Studio studies list, brief editor and render jobs", () => {
+  it("opens only the current study's Brief source and keeps approval separate", async () => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi();
+    const onOpenBrief = vi.fn();
+    const props = { api, runtime: runtimeFor(api), onOpenBrief };
+    const source = { projectId: STUDIO_PROJECT_ID, studyId: STUDIO_STUDY_ID, briefId: "doc" };
+    const { rerender } = render(<StudioModule {...props} briefSource={source} />);
+    const row = await screen.findByRole("button", { name: "Open study Checkout redesign" });
+    expect(within(row).getByText(/^Updated /)).toHaveClass("text-xs");
+    await user.click(row);
+    expect(await screen.findByRole("heading", { name: "Study brief" })).toHaveClass("text-sm");
+    expect(screen.getByText(/Project Brief approval is separate/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Open source document in Brief" }));
+    expect(onOpenBrief).toHaveBeenLastCalledWith(STUDIO_PROJECT_ID, "doc");
+    rerender(<StudioModule {...props} briefSource={{ ...source, screenId: "checkout" }} />);
+    expect(screen.getByText(/design variants for a screen in Brief/)).toBeVisible();
+    screen.getByRole("button", { name: "Open source screen in Brief" }).focus();
+    await user.keyboard("{Enter}");
+    expect(onOpenBrief).toHaveBeenLastCalledWith(STUDIO_PROJECT_ID, "doc", "checkout");
+    for (const mismatch of [{ projectId: "other" }, { studyId: "other" }]) {
+      rerender(<StudioModule {...props} briefSource={{ ...source, ...mismatch }} />);
+      expect(screen.queryByText(/based on a document in Brief/)).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Open project Brief" }));
+      expect(onOpenBrief).toHaveBeenLastCalledWith(STUDIO_PROJECT_ID);
+    }
+    expect(onOpenBrief).toHaveBeenCalledTimes(4);
+    expect(api.calls.some(({ method }) => method === "createDecision")).toBe(false);
+  });
+
   it("supports studies search/filter/create, brief edit with constraints/viewports, approval and render recovery", async () => {
     const user = userEvent.setup();
     const api = createFakeStudioApi({
@@ -177,6 +206,7 @@ describe("Studio studies list, brief editor and render jobs", () => {
     await user.click(screen.getByRole("button", { name: "Approve brief" }));
     dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Approve this design brief?")).toBeInTheDocument();
+    expect(within(dialog).getByText(/does not approve the project Brief/)).toBeVisible();
     expect(
       within(dialog).getByText("Enables render requests for the selected viewports."),
     ).toBeInTheDocument();

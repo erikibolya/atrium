@@ -681,12 +681,12 @@ export function AutonomyPanel({
                         {t(`autonomy.state.${schedule.state}`)}
                       </Badge>
                       <Badge variant="outline">{t(`autonomy.cadence.${schedule.cadence}`)}</Badge>
-                      <span className="font-mono text-[10px] text-muted">{schedule.timezone}</span>
+                      <span className="font-mono text-xs text-muted">{schedule.timezone}</span>
                       <Badge variant="outline">
                         {t("schedule.revision", { revision: schedule.revision })}
                       </Badge>
                     </div>
-                    <p className="text-[11px] text-muted">
+                    <p className="text-xs text-muted">
                       {i18n.formatDate(schedule.starts_at)}
                       {schedule.local_time ? ` · ${schedule.local_time}` : ""}
                       {schedule.interval_minutes ? ` · ${schedule.interval_minutes} min` : ""}
@@ -699,13 +699,13 @@ export function AutonomyPanel({
                       {` · ${i18n.formatCost(schedule.budget_cap_micros)}`}
                     </p>
                     {schedule.next_occurrence_at ? (
-                      <p className="text-[11px] text-info">
+                      <p className="text-xs text-info">
                         {t("autonomy.nextOccurrence", {
                           time: i18n.formatDate(schedule.next_occurrence_at),
                         })}
                       </p>
                     ) : null}
-                    <p className="text-[11px] text-muted">
+                    <p className="text-xs text-muted">
                       {t("autonomy.occurrences", { count: schedule.occurrence_count })}
                     </p>
                     {canManage ? (
@@ -789,7 +789,7 @@ export function AutonomyPanel({
                 <Badge variant="outline" data-autonomy-session-count={sessions.length}>
                   {i18n.formatNumber(sessions.length)}
                 </Badge>
-                <label className="ml-auto flex items-center gap-1 text-[11px] text-secondary" htmlFor="hub-autonomy-session-filter">
+                <label className="ml-auto flex items-center gap-1 text-xs text-secondary" htmlFor="hub-autonomy-session-filter">
                   {t("autonomy.filterState")}
                   <Select
                     id="hub-autonomy-session-filter"
@@ -849,7 +849,7 @@ export function AutonomyPanel({
                           <Badge variant="outline">{session.dst_adjustment}</Badge>
                         ) : null}
                       </div>
-                      <p className="text-[11px] text-muted">
+                      <p className="text-xs text-muted">
                         {t("autonomy.budgetSpend", {
                           spend: i18n.formatCost(session.spend_micros),
                           cap: i18n.formatCost(session.budget_cap_micros),
@@ -1357,7 +1357,7 @@ export function AutonomyPanel({
                         ) : null}
                       </div>
                       {feature.branch_name || feature.commit_sha ? (
-                        <p className="break-all font-mono text-[10px] text-muted">
+                        <p className="break-all font-mono text-xs text-muted">
                           {feature.branch_name ?? ""}
                           {feature.commit_sha ? ` · ${feature.commit_sha}` : ""}
                         </p>
@@ -1438,10 +1438,10 @@ export function AutonomyPanel({
                     <Badge variant="outline">{report.trigger}</Badge>
                     <span className="text-muted">{i18n.formatDate(report.generated_at)}</span>
                   </div>
-                  <p className="break-all font-mono text-[10px] text-muted">
+                  <p className="break-all font-mono text-xs text-muted">
                     {report.content_hash}
                   </p>
-                  <pre className="max-h-48 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-[10px] text-primary">
+                  <pre className="max-h-48 overflow-auto rounded-sm border border-subtle bg-canvas p-2 font-mono text-xs text-primary">
                     {JSON.stringify(report.report, null, 2)}
                   </pre>
                   {report.reviewed_at ? (

@@ -709,7 +709,7 @@ mod tests {
         let status = updater_status_from_raw(updater);
         assert!(!status.configured);
         assert_eq!(status.status, "updater_not_configured");
-        assert_eq!(status.current_version, "0.1.0");
+        assert_eq!(status.current_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(
             status.build_commit,
             crate::version::format_build_commit(option_env!("ATRIUM_BUILD_COMMIT"))

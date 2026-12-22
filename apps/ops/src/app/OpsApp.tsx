@@ -72,10 +72,14 @@ export function OpsApp({
   api,
   initialLocale = "en",
   preferencesCache,
-  initialView = "overview",
+  initialView,
   renderAction,
 }: OpsAppProps) {
   const [auth, setAuth] = React.useState<AuthState>({ kind: "loading" });
+  const [hubProject] = React.useState(() => {
+    const id = new URLSearchParams(window.location.search).get("project_id");
+    return id && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id) ? id.toLowerCase() : "";
+  });
   const sessionRef = React.useRef<SessionView | undefined>(undefined);
   sessionRef.current = auth.kind === "ready" || auth.kind === "forbidden" ? auth.session : undefined;
   const patModeRef = React.useRef(false);
@@ -188,7 +192,8 @@ export function OpsApp({
             permissions={auth.permissions}
             patMode={auth.patMode}
             session={auth.session}
-            initialView={initialView}
+            initialView={initialView ?? (hubProject ? "queue" : "overview")}
+            hubProject={hubProject}
             onAuthError={handleAuthError}
             onSignOut={signOut}
             {...(renderAction ? { renderAction } : {})}
@@ -218,6 +223,7 @@ function AuthLoading() {
 }
 
 function OpsShell({
+  hubProject,
   api,
   permissions,
   patMode,
@@ -232,6 +238,7 @@ function OpsShell({
   patMode: boolean;
   session: SessionView;
   initialView: OpsView;
+  hubProject: string;
   onAuthError: (error: unknown) => boolean;
   onSignOut: () => void;
   renderAction?: OpsActionRenderer;
@@ -314,9 +321,9 @@ function OpsShell({
       case "workers":
         return <WorkersView {...common} />;
       case "queue":
-        return <QueueRunsView {...common} />;
+        return <QueueRunsView {...common} initialProjectId={hubProject} />;
       case "logs":
-        return <LogsView {...common} />;
+        return <LogsView {...common} initialProjectId={hubProject} />;
       case "metrics":
         return <MetricsView {...common} />;
       case "alerts":
@@ -344,6 +351,7 @@ function OpsShell({
         data-testid="ops-shell"
         titleBar={
           <TitleBar
+            className="h-auto min-h-8 flex-wrap py-1 [&_[data-slot=titlebar-right]]:max-w-full [&_[data-slot=titlebar-right]]:flex-wrap"
             title={t("app.title")}
             subtitle={t("app.subtitle")}
             icon={<ShieldCheck aria-hidden="true" className="size-4 text-brand" />}
@@ -447,6 +455,15 @@ function OpsShell({
           tabIndex={-1}
           className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden outline-none"
         >
+          {hubProject && (
+            <div className="flex shrink-0 flex-wrap items-center gap-x-3 border-b border-subtle bg-panel px-2 py-1 text-xs text-secondary">
+              <a className="text-brand underline" href={`atrium://open?window=hub&project_id=${hubProject}`}>
+                {t("app.backToHub")}
+              </a>
+              <span className="min-w-0 wrap-anywhere">{t("app.hubProject")}: {hubProject}</span>
+              <span>{t("app.projectScope")}</span>
+            </div>
+          )}
           {permissions.readOnly ? (
             <div
               role="note"

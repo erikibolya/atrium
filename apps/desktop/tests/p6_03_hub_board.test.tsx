@@ -192,6 +192,25 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     expect((cursorCall?.args[1] as { cursor?: string }).cursor).toBe("page-2");
   });
 
+  it("identifies same-name projects by slug in the heading across active and archived selections", async () => {
+    const active = makeProject();
+    const archived = makeProject({ id: "legacy", slug: "checkout-legacy", status: "archived" });
+    const api = createFakeHubApi({ state: { projects: [archived, active] } });
+    const cache = memoryCache();
+    const hub = (id: string) => (
+      <HubModule api={api} preferencesCache={cache} selectedProjectId={id} />
+    );
+    const view = render(hub(active.id));
+    expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent(active.slug);
+    await screen.findByRole("region", { name: "Board" });
+    view.rerender(hub(archived.id));
+    await screen.findByText("Archived project is read-only.");
+    const heading = screen.getByRole("heading", { level: 1 });
+    expect(heading).toHaveTextContent(archived.name);
+    expect(heading).toHaveTextContent(archived.slug);
+    expect(heading).not.toHaveTextContent(active.slug);
+  });
+
   it("switches projects, marks archived projects read-only, and opens task detail from a card", async () => {
     const user = userEvent.setup();
     const archived = makeProject({
@@ -216,7 +235,6 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     });
     const view = render(
       <HubModule
-        key="active"
         api={api}
         preferencesCache={memoryCache()}
         selectedProjectId={PROJECT_ID}
@@ -233,18 +251,20 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     expect(within(detail).getByRole("heading", { name: "Add receipt PDF export" })).toBeInTheDocument();
     expect(api.calls.some((call) => call.method === "getTask" && call.args[0] === "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e44")).toBe(true);
 
-    // Switch to archived project through the shell-controlled selection.
+    // Controlled selection must also work without a parent forcing a remount.
     view.rerender(
       <HubModule
-        key="archived"
         api={api}
         preferencesCache={memoryCache()}
         selectedProjectId={archived.id}
         onSelectProject={() => undefined}
       />,
     );
+    expect(screen.queryByRole("region", { name: "Overview" })).not.toBeInTheDocument();
     expect(await screen.findByText("Archived project is read-only.")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Legacy Archive" })).toBeInTheDocument();
+    await screen.findByRole("region", { name: "Board" });
+    expect(api.calls.filter((call) => call.method === "getBoard").at(-1)?.args[0]).toBe(archived.id);
     expect(screen.getAllByText("Archived").length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: "Archive project" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "New team" })).not.toBeInTheDocument();

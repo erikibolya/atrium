@@ -553,7 +553,7 @@ export function ThemeSettingsPanel({ api }: ThemeSettingsPanelProps) {
                     className="flex flex-wrap items-center gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-xs"
                   >
                     <span className="min-w-0 flex-1 truncate font-medium text-primary">{theme.name}</span>
-                    <span className="font-mono text-[10px] text-muted">{theme.id}</span>
+                    <span className="font-mono text-xs text-muted">{theme.id}</span>
                     <Button
                       variant="ghost"
                       size="xs"
@@ -698,7 +698,7 @@ export function ThemeSettingsPanel({ api }: ThemeSettingsPanelProps) {
                     <div className="max-h-72 overflow-auto rounded-sm border border-subtle bg-canvas p-2">
                       {(Object.keys(TOKEN_SCHEMA) as Array<keyof typeof TOKEN_SCHEMA>).map((group) => (
                         <fieldset key={group} className="mb-2 last:mb-0">
-                          <legend className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
+                          <legend className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted">
                             {t(`theme.editor.tokenGroup.${group}`)}
                           </legend>
                           <div className="grid gap-1 sm:grid-cols-2">
@@ -712,7 +712,7 @@ export function ThemeSettingsPanel({ api }: ThemeSettingsPanelProps) {
                                 return (
                                   <label
                                     key={key}
-                                    className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] items-center gap-1 text-[10px] text-secondary"
+                                    className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] items-center gap-1 text-xs text-secondary"
                                   >
                                     <span className="truncate font-mono" title={key}>
                                       {key}
@@ -721,7 +721,7 @@ export function ThemeSettingsPanel({ api }: ThemeSettingsPanelProps) {
                                       aria-label={`${group}.${key}`}
                                       type={kind === "integer" ? "number" : "text"}
                                       inputSize="sm"
-                                      className="h-6 font-mono text-[10px]"
+                                      className="h-6 font-mono text-xs"
                                       value={current === undefined ? "" : String(current)}
                                       onChange={(event) => {
                                         if (kind === "integer") {
@@ -756,7 +756,7 @@ export function ThemeSettingsPanel({ api }: ThemeSettingsPanelProps) {
                       rows={6}
                       value={jsonText}
                       onChange={(event) => setJsonText(event.target.value)}
-                      className="font-mono text-[11px]"
+                      className="font-mono text-xs"
                     />
                     <div>
                       <Button
@@ -907,13 +907,13 @@ function ThemeRadioOption({
           />
         </span>
       ) : (
-        <span aria-hidden="true" className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border border-default bg-input text-[9px] text-muted">
+        <span aria-hidden="true" className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm border border-default bg-input text-xs text-muted">
           {t("theme.editor.osBadge")}
         </span>
       )}
       <span className="min-w-0 flex-1">
         <span className="block truncate font-medium text-primary">{name}</span>
-        {description ? <span className="block truncate text-[10px] text-muted">{description}</span> : null}
+        {description ? <span className="block truncate text-xs text-muted">{description}</span> : null}
       </span>
     </label>
   );

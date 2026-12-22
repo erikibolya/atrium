@@ -28,6 +28,40 @@ function renderView(
 }
 
 describe("Queue and run monitor", () => {
+  it("opens project runs from Hub and carries the launch project into Logs", async () => {
+    const project = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e29";
+    const previous = location.href;
+    history.replaceState(null, "", `?project_id=${project}&other=ignored`);
+    try {
+      const api = createFakeApi();
+      const runs = vi.spyOn(api, "getRuns");
+      const logs = vi.spyOn(api, "getLogs");
+      renderView(api, undefined);
+      expect(await screen.findByLabelText("Project filter")).toHaveValue(project);
+      expect(runs.mock.calls[0]?.[0]).toMatchObject({ project_id: project });
+      expect(screen.getByRole("link", { name: /Back to Hub/ })).toHaveAttribute(
+        "href", `atrium://open?window=hub&project_id=${project}`,
+      );
+      await userEvent.click(screen.getByRole("button", { name: "Logs" }));
+      expect(await screen.findByLabelText("Project ID")).toHaveValue(project);
+      expect(logs.mock.calls[0]?.[0]).toMatchObject({ project_id: project });
+    } finally {
+      history.replaceState(null, "", previous);
+    }
+  });
+
+  it("ignores malformed launch IDs", async () => {
+    const previous = location.href;
+    history.replaceState(null, "", "?project_id=broken");
+    try {
+      renderView(createFakeApi(), "queue");
+      expect(await screen.findByLabelText("Project filter")).toHaveValue("");
+      expect(screen.queryByRole("link", { name: /Back to Hub/ })).toBeNull();
+    } finally {
+      history.replaceState(null, "", previous);
+    }
+  });
+
   it("renders queue health, project loop table, run filters, run detail and pagination", async () => {
     const user = userEvent.setup();
     const page2 = fixtureRuns();
@@ -81,6 +115,7 @@ describe("Queue and run monitor", () => {
       }),
     );
     expect(await screen.findByTestId("run-detail")).toBeInTheDocument();
+    expect(screen.getByTestId("run-detail").querySelector("dl > div")).toHaveClass("grid-cols-1", "sm:grid-cols-[minmax(7.5rem,auto)_minmax(0,1fr)]");
     expect(within(screen.getByTestId("run-detail")).getByText("verify")).toBeInTheDocument();
     expect(screen.getByTestId("action-slot-button")).toHaveTextContent("run:yes");
 

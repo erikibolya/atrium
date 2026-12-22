@@ -5,6 +5,20 @@ feature without an automated test; no bug fix without a regression test that fai
 
 ## Test layers
 
+Desktop 0.1.2: `scripts/desktop-release/tests/release-scripts.test.mjs` verifies version
+stamping against the package version, channel checks and artifact packaging.
+`brief-contents.test.tsx`, `brief_recovery.test.tsx`, `p10_brief_workspace.test.tsx`,
+`p6_03_hub_core_ui.test.tsx` and `capture-layout.test.ts` cover the main changes.
+
+Headless controls: `p2_07_cli.rs` runs the CLI against Axum and PostgreSQL, including
+MCP negotiation, scoped loop reads, pause/resume, daily budget changes and stale revisions.
+`p3_07_http.rs` covers OpenCode metadata and protocol negotiation. `cli_transport.rs`
+checks HTTPS, redirects, HTTP loopback and response limits.
+
+Pilot runtime: `worker_session_models.rs`, `p2_02_worker_db.rs`, `p2_06_worker_merge.rs`,
+`p2_06_worker_run_task.rs` and `p9_06_autonomy_safeguards.rs` cover model selection,
+merge recovery and failure handling. `p8_01_http.rs` covers Brief classification and indexing.
+
 1. **Core rule tests (`atrium-core`)** — pure unit/property tests for task/run transitions,
    fair-share allocation, failure classification, retry/review gates, knowledge rules, renderer
    manifest validation and annotation coordinate math. Deterministic, no DB/network, run fast.

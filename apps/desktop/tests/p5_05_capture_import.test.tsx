@@ -40,6 +40,7 @@ function renderCapture(
     storage?: ReturnType<typeof createFakeStorage>;
     runtime?: CaptureRuntimeContext;
     locale?: "en" | "cs";
+    onDirtyChange?: (dirty: boolean) => void;
   } = {},
 ) {
   const provider = overrides.provider ?? createFakeProvider();
@@ -52,6 +53,7 @@ function renderCapture(
       storage={storage}
       runtime={runtime}
       locale={overrides.locale}
+      onDirtyChange={overrides.onDirtyChange}
       now={() => FIXED_NOW}
       autoFlush={false}
     />,
@@ -177,6 +179,79 @@ describe("Capture manual screenshot import", () => {
     expect(draft.media.width).toBe(1024);
     expect(draft.media.height).toBe(768);
     expect(draft.capture_source_id).toBe("import");
+  });
+
+  it.each(["paste", "New capture"] as const)("protects unsaved annotations before %s", async (path) => {
+    const onDirtyChange = vi.fn();
+    const { storage } = renderCapture({ onDirtyChange });
+    fireEvent.change(await screen.findByLabelText("Screenshot file"), {
+      target: { files: [pngFile("original.png", 800, 600)] },
+    });
+    const surface = await screen.findByTestId("capture-surface");
+    mockRect(surface, { left: 0, top: 0, width: 800, height: 600 });
+    fireEvent.click(screen.getByRole("button", { name: /^Rectangle/ }));
+    fireEvent.pointerDown(surface, { clientX: 80, clientY: 60, button: 0, pointerId: 1 });
+    fireEvent.pointerUp(surface, { clientX: 240, clientY: 180, pointerId: 1 });
+    fireEvent.change(screen.getByLabelText("Note for Rectangle"), { target: { value: "Keep me" } });
+
+    const replacement = pngFile("next.png", 320, 200);
+    const replace = async () => {
+      if (path === "paste") {
+        fireEvent.paste(document.body, { clipboardData: { items: [], files: [replacement] } });
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: "New capture" }));
+      }
+      return screen.findByRole("dialog", { name: "Discard unsaved changes?" });
+    };
+    fireEvent.click(within(await replace()).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByTestId("capture-editor")).toHaveTextContent("800×600");
+    expect(screen.getByLabelText("Note for Rectangle")).toHaveValue("Keep me");
+    expect(storage.snapshot()).toHaveLength(0);
+    expect(onDirtyChange.mock.calls).toEqual([[false], [true]]);
+    fireEvent.click(screen.getByTestId("capture-save-draft"));
+    await waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
+    expect(storage.snapshot()[0]?.annotations[0]?.note).toBe("Keep me");
+
+    fireEvent.change(screen.getByLabelText("Summary"), { target: { value: "Unsaved" } });
+    fireEvent.click(within(await replace()).getByRole("button", { name: "Discard changes" }));
+    if (path === "New capture") {
+      fireEvent.change(await screen.findByLabelText("Screenshot file"), {
+        target: { files: [replacement] },
+      });
+    }
+    expect(await screen.findByTestId("capture-editor")).toHaveTextContent("320×200");
+    expect(screen.getByLabelText("Summary")).toHaveValue("");
+    expect(screen.getByTestId("capture-notes-empty")).toBeInTheDocument();
+    expect(onDirtyChange.mock.calls).toEqual([[false], [true], [false], [true], [false]]);
+    expect(storage.snapshot()).toMatchObject([{ page_title: "original.png", summary: "" }]);
+  });
+
+  it("clears the shell guard on undo and protects edits when restoring a saved draft", async () => {
+    const onDirtyChange = vi.fn();
+    const { storage } = renderCapture({ onDirtyChange });
+    fireEvent.change(await screen.findByLabelText("Screenshot file"), {
+      target: { files: [pngFile("original.png", 800, 600)] },
+    });
+    const surface = await screen.findByTestId("capture-surface");
+    fireEvent.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByRole("button", { name: /Restore: original.png/ });
+    mockRect(surface, { left: 0, top: 0, width: 800, height: 600 });
+    fireEvent.click(screen.getByRole("button", { name: /^Rectangle/ }));
+    fireEvent.pointerDown(surface, { clientX: 80, clientY: 60, button: 0, pointerId: 1 });
+    fireEvent.pointerUp(surface, { clientX: 240, clientY: 180, pointerId: 1 });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    fireEvent.keyDown(document.body, { key: "z", ctrlKey: true });
+    expect(screen.getByTestId("capture-notes-empty")).toBeInTheDocument();
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    fireEvent.keyDown(document.body, { key: "y", ctrlKey: true });
+    fireEvent.click(screen.getByRole("button", { name: /Restore: original.png/ }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.keyDown(dialog, { key: "z", ctrlKey: true });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Discard changes" }));
+    expect(screen.getByTestId("capture-notes-empty")).toBeInTheDocument();
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(storage.snapshot()[0]?.annotations).toEqual([]);
   });
 
   it("shows a localized error for unsupported files and recovers on the next valid import", async () => {

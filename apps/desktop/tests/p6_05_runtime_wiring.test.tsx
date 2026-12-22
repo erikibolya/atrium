@@ -1,6 +1,6 @@
 import * as React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { App } from "../src/app/App";
@@ -54,6 +54,122 @@ afterEach(() => {
 });
 
 describe("P6-05 runtime shell module wiring", () => {
+  it("keeps Brief graph edits on cancelled project and shortcut navigation", async () => {
+    const user = userEvent.setup();
+    await renderWindow({ initialLabel: "brief" });
+    await within(screen.getByRole("contentinfo", { name: "Status bar" })).findByText("Live updates");
+    await screen.findByRole("button", { name: "Open brief: Checkout brief" });
+    // The list refreshes during connection setup; click the currently mounted row.
+    fireEvent.click(screen.getByRole("button", { name: "Open brief: Checkout brief" }));
+    await user.click(await screen.findByRole("button", { name: "Add node" }));
+    await user.click(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
+    await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ })).toBeVisible();
+    await user.keyboard("{Control>}2{/Control}");
+    await user.keyboard("{Escape}");
+    expect(screen.getByLabelText("Brief graph canvas").querySelectorAll("[data-node-id]")).toHaveLength(4);
+    const storedDraft = () => Object.keys(localStorage).some(key => key.startsWith("atrium.brief.draft.v1:"));
+    await waitFor(() => expect(storedDraft()).toBe(true));
+    await user.keyboard("{Control>}2{/Control}");
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+    expect(await screen.findByRole("heading", { name: "Atrium Design" })).toBeVisible();
+    expect(storedDraft()).toBe(false);
+  });
+
+  it("guards Capture edits until saved, then allows rail navigation", async () => {
+    const user = userEvent.setup();
+    const { commands } = await renderWindow({
+      initialLabel: "capture", withCaptureInvoke: true, captureDraft: failedCaptureDraft(),
+    });
+    await user.click(await screen.findByRole("button", { name: /Restore.*Display 1/ }));
+    await user.type(await screen.findByLabelText("Summary"), " edited");
+    const design = screen.getByRole("button", { name: "Design" });
+    await user.click(design);
+    await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(screen.getByDisplayValue(/edited/)).toBeVisible();
+    await user.click(screen.getByTestId("capture-save-draft"));
+    await screen.findByText("Draft saved locally.");
+    expect(JSON.stringify(commands.find(c => c.command === "capture_draft_save")?.args)).toContain("edited");
+    await user.click(design);
+    expect(await screen.findByRole("heading", { name: "Atrium Design" })).toBeVisible();
+  });
+
+  it("keeps Studio and shell project selection in sync in both directions", async () => {
+    const user = userEvent.setup();
+    const { server } = await renderWindow({ initialLabel: "studio" });
+    await screen.findByText("No design studies yet.");
+    await user.click(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
+    const select = () => document.getElementById("studio-project-switcher")!;
+    expect(select()).toHaveValue(RUNTIME_PROJECT_ID_2);
+    await waitFor(() => expect(server.requestIds.some(id =>
+      id.includes(`/projects/${RUNTIME_PROJECT_ID_2}/design/studies`))).toBe(true));
+    await user.selectOptions(select(), RUNTIME_PROJECT_ID);
+    expect(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ })).toBeVisible();
+  });
+
+  it("discards Capture edits only after confirming a project switch", async () => {
+    const user = userEvent.setup();
+    const original = failedCaptureDraft();
+    const { commands } = await renderWindow({
+      initialLabel: "capture", withCaptureInvoke: true, captureDraft: original,
+    });
+    await screen.findByRole("button", { name: /Switch project .*Checkout Revamp/ });
+    await user.click(await screen.findByRole("button", { name: /Restore.*Display 1/ }));
+    await user.type(await screen.findByLabelText("Summary"), " unsaved");
+    const switchProject = async () => {
+      await user.click(screen.getByRole("button", { name: /Switch project .*Checkout Revamp/ }));
+      await user.click(await screen.findByRole("menuitemradio", { name: "Billing Portal" }));
+    };
+    await switchProject();
+    await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(screen.getByDisplayValue(/unsaved/)).toBeVisible();
+    await waitFor(() => expect(commands.some(c => c.command === "capture_draft_save")).toBe(true));
+    const copy = commands.find(c => c.command === "capture_draft_save")!.args!.draft as typeof original;
+    expect(copy.draft_id).not.toBe(original.draft_id);
+    expect(copy.upload_state).toBe("local");
+    expect(copy.summary).toContain("unsaved");
+    expect(commands.some(c => c.command === "capture_draft_delete")).toBe(false);
+    await switchProject();
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+    expect(screen.getByRole("button", { name: /Switch project .*Billing Portal/ })).toBeVisible();
+    expect(screen.queryByDisplayValue(/unsaved/)).toBeNull();
+    await waitFor(() => expect(commands).toContainEqual({
+      command: "capture_draft_delete", args: { draftId: copy.draft_id },
+    }));
+    for (const command of commands.filter(c => c.command === "capture_draft_save")) {
+      expect(command.args?.draft).toMatchObject({ draft_id: copy.draft_id, upload_state: "local" });
+    }
+  });
+
+  it("uses the routed Studio project on startup without pinning later selection", async () => {
+    const user = userEvent.setup();
+    const previousUrl = window.location.href;
+    window.history.replaceState(null, "", `?project_id=${RUNTIME_PROJECT_ID_2}`);
+    try {
+      const { server } = await renderWindow({ initialLabel: "studio" });
+      await screen.findByText("No design studies yet.");
+      expect(server.requestIds.filter(id => id.includes("/design/studies"))).toEqual([
+        expect.stringContaining(`/projects/${RUNTIME_PROJECT_ID_2}/design/studies`),
+      ]);
+      await user.click(screen.getByRole("button", { name: /Switch project .*Billing Portal/ }));
+      await user.click(await screen.findByRole("menuitemradio", { name: "Checkout Revamp" }));
+      expect(document.getElementById("studio-project-switcher")).toHaveValue(RUNTIME_PROJECT_ID);
+    } finally {
+      window.history.replaceState(null, "", previousUrl);
+    }
+  });
+
+  it("reports failed Ops launches without claiming the browser opened", async () => {
+    const user = userEvent.setup();
+    const { runtime } = await renderWindow({ initialLabel: "studio" });
+    vi.spyOn(runtime.native, "externalOpen").mockRejectedValueOnce(new Error("unavailable"));
+    await user.click(screen.getByRole("button", { name: "Ops" }));
+    expect(await screen.findByText("Could not open Atrium Ops.")).toBeVisible();
+    expect(screen.queryByText(/opened in your system browser/)).toBeNull();
+  });
+
   it("mounts HubModule in the Hub window and navigates to Design/Capture/Brief via rail, palette and shortcuts", async () => {
     const user = userEvent.setup();
     const { fake, server } = await renderWindow({ initialLabel: "hub" });
@@ -313,7 +429,7 @@ describe("P6-05 runtime shell module wiring", () => {
       "page",
     );
     const status = screen.getByRole("contentinfo", { name: "Status bar" });
-    expect(within(status).getByText("v0.1.0")).toBeInTheDocument();
+    expect(within(status).getByText(`v${(await import("../package.json")).version}`)).toBeInTheDocument();
     await waitFor(() => {
       expect(within(status).getByText("Live updates")).toBeInTheDocument();
     });

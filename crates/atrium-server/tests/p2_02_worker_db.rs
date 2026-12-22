@@ -1020,6 +1020,16 @@ async fn claim_respects_allowlist_capacity_loop_kinds_and_builds_run_merge_paylo
     )
     .await;
     let token = seed_agent_token(&app.pool, account, &[project_a], ALL_WORKER_SCOPES, None).await;
+    sqlx::query("UPDATE roles SET model = CASE key WHEN 'reviewer' THEN 'review/strong#high' ELSE 'build/standard' END WHERE project_id = $1")
+        .bind(project_a)
+        .execute(&app.pool)
+        .await
+        .expect("set distinct role models");
+    sqlx::query("UPDATE agent_instances SET model = 'build/override#low' WHERE project_id = $1 AND role_key = 'programmer'")
+        .bind(project_a)
+        .execute(&app.pool)
+        .await
+        .expect("set builder override");
     let (worker_id, _) = register_worker(
         &app,
         &token.token,
@@ -1097,6 +1107,9 @@ async fn claim_respects_allowlist_capacity_loop_kinds_and_builds_run_merge_paylo
         panic!("expected run_task payload");
     };
     assert_eq!(payload.task.title, "Fix checkout footer");
+    let wire = serde_json::to_value(&payload).expect("serialize run_task");
+    assert_eq!(wire["model"], "build/override#low");
+    assert_eq!(wire["reviewer_model"], "review/strong#high");
     assert_eq!(
         payload.task.kind,
         atrium_contracts::domain::TaskKind::Implementation

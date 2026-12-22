@@ -1,6 +1,7 @@
 import * as React from "react";
 import {
   ArrowLeft,
+  BookOpen,
   CheckCircle2,
   CircleAlert,
   FileText,
@@ -12,6 +13,7 @@ import {
 import {
   Badge,
   Button,
+  ConfirmDialog,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -32,6 +34,8 @@ import {
 import { translateBrief, type BriefMessageKey } from "./catalog";
 import { BriefApiError } from "./api";
 import { BriefEnvironment } from "./BriefEnvironment";
+import { fetchContents, legacyItem, startDocument, type DocumentItem } from "./contents";
+import { parseJourney } from "./journeyImport";
 import { cloneWorkspace, workspaceHasContent } from "./workspace";
 import type {
   BriefApi,
@@ -58,6 +62,10 @@ import type {
 } from "./types";
 
 export interface BriefModuleProps {
+  discardRecoveryRef?: React.MutableRefObject<(() => void) | null>;
+  accountId?: string;
+  canManageDocuments?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
   /** Auth phase from the desktop shell; defaults to signed out so the gate is fail-closed. */
   authStatus?: BriefAuthStatus;
   /** Realtime connection state from the shell. */
@@ -291,14 +299,21 @@ export function BriefModule({
   project = null,
   locale = "en",
   version = "0.1.0",
+  accountId,
+  canManageDocuments,
+  discardRecoveryRef,
   connectionSlot,
+  onDirtyChange,
   onBackToHub,
   api,
   onOpenTask,
   className,
 }: BriefModuleProps) {
-  const t = (key: BriefMessageKey, params?: Record<string, string | number>) =>
-    translateBrief(locale, key, params);
+  const [guide, setGuide] = React.useState(false);
+  const t = React.useCallback(
+    (key: BriefMessageKey, params?: Record<string, string | number>) => translateBrief(locale, key, params),
+    [locale],
+  );
   React.useEffect(() => {
     if (typeof document !== "undefined") {
       document.documentElement.lang = locale === "cs" ? "cs" : "en";
@@ -333,7 +348,7 @@ export function BriefModule({
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {connectionSlot}
-          <span
+          {connectionSlot === undefined && <span
             role="status"
             aria-label={t("brief.connection.aria")}
             data-connection-state={connection}
@@ -344,10 +359,27 @@ export function BriefModule({
               className={cn("size-1.5 rounded-full", CONNECTION_DOT[connection] ?? "bg-muted")}
             />
             {connectionLabel}
-          </span>
-          <Badge variant="outline">{t("brief.phaseBadge")}</Badge>
+          </span>}
+          {api && authenticated ? (
+            <Button size="sm" variant="secondary" onClick={() => setGuide(true)}>
+              <BookOpen className="size-4" aria-hidden="true" />{t("brief.guide")}
+            </Button>
+          ) : <Badge variant="outline">{t("brief.phaseBadge")}</Badge>}
         </div>
       </header>
+      <Dialog open={guide} onOpenChange={setGuide}>
+        <DialogContent className="max-h-[85vh] overflow-auto">
+          <DialogHeader>
+            <DialogTitle>{t("brief.guide")}</DialogTitle>
+            <DialogDescription>{t("brief.guide.intro")}</DialogDescription>
+          </DialogHeader>
+          <ol className="list-decimal space-y-3 pl-5 text-sm leading-6 text-primary">
+            {(["brief.guide.explore", "brief.guide.inspect", "brief.guide.sources", "brief.guide.save"] as const)
+              .map(key => <li key={key}>{t(key)}</li>)}
+          </ol>
+          <p className="text-sm text-secondary">{t("brief.languages")}</p>
+        </DialogContent>
+      </Dialog>
 
       <main
         aria-label={t("brief.region")}
@@ -500,11 +532,16 @@ export function BriefModule({
           </Panel>
         ) : (
           <BriefWorkspace
+            key={`${accountId}:${project?.id}`}
+            accountId={accountId}
+            canManageDocuments={canManageDocuments}
+            discardRecoveryRef={discardRecoveryRef}
             api={api}
             project={project}
             locale={locale}
             t={t}
             onBackToHub={onBackToHub}
+            onDirtyChange={onDirtyChange}
             onOpenTask={onOpenTask}
           />
         )}
@@ -514,6 +551,10 @@ export function BriefModule({
 }
 
 interface WorkspaceProps {
+  discardRecoveryRef?: BriefModuleProps["discardRecoveryRef"];
+  accountId?: string;
+  canManageDocuments?: boolean;
+  onDirtyChange?: BriefModuleProps["onDirtyChange"];
   api: BriefApi;
   project: BriefProjectContext | null;
   locale: BriefLocale;
@@ -522,30 +563,51 @@ interface WorkspaceProps {
   onOpenTask?: (taskId: string) => void;
 }
 
-function BriefWorkspace({ api, project, t, onBackToHub, onOpenTask }: WorkspaceProps) {
-  const [briefs, setBriefs] = React.useState<BriefDocumentView[]>([]);
-  const [loading, setLoading] = React.useState(false);
+function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDirtyChange, accountId, canManageDocuments, discardRecoveryRef }: WorkspaceProps) {
+  const [briefs, setBriefs] = React.useState<DocumentItem[]>([]);
+  const [manage, setManage] = React.useState(false);
+  const [nextBrief, setNextBrief] = React.useState<string>();
+  const [loading, setLoading] = React.useState(true);
+  const initialEntry = React.useRef(true);
+  const request = React.useRef(0);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [newTitle, setNewTitle] = React.useState("");
+  const [imported, setImported] = React.useState<ReturnType<typeof parseJourney>>();
+  const [reading, setReading] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
   const [activeBrief, setActiveBrief] = React.useState<BriefDocumentView | null>(null);
 
-  const loadBriefs = React.useCallback(async () => {
-    if (!project) return;
+  const projectId = project?.id;
+  const loadBriefs = React.useCallback(async (cursor?: string, legacy = false) => {
+    if (!projectId) return;
+    const generation = ++request.current;
     setLoading(true);
     setLoadError(null);
     try {
-      const page = await api.listBriefs(project.id);
-      setBriefs(page.items);
+      const {items, next} = await fetchContents(api, projectId, cursor, legacy);
+      if (generation !== request.current) return;
+      const ids = new Set(items.map(item => item.id));
+      setBriefs(old => cursor ? [...old.filter(b => !ids.has(b.id)), ...items] : items);
+      setNextBrief(next);
+      if (initialEntry.current && !cursor) {
+        const start = startDocument(items, next);
+        if (start) {
+          const doc = start.legacy ?? await api.getBrief(projectId, start.id);
+          if (generation !== request.current) return;
+          setActiveBrief(doc);
+        }
+      }
+      initialEntry.current = false;
     } catch (error) {
-      setLoadError(errorMessage(error, t));
+      if (generation === request.current) setLoadError(errorMessage(error, t));
     } finally {
-      setLoading(false);
+      if (generation === request.current) setLoading(false);
     }
-  }, [api, project, t]);
+  }, [api, projectId, t]);
 
   React.useEffect(() => {
     void loadBriefs();
+    return () => { request.current++; };
   }, [loadBriefs]);
 
   if (!project) {
@@ -565,11 +627,19 @@ function BriefWorkspace({ api, project, t, onBackToHub, onOpenTask }: WorkspaceP
       <BriefEditor
         api={api}
         project={project}
+        accountId={accountId}
+        locale={locale}
+        discardRecoveryRef={discardRecoveryRef}
+        isReference={activeBrief.is_reference ?? briefs.some(b => b.id === activeBrief.id && b.is_reference)}
         initialBrief={activeBrief}
+        onDirtyChange={onDirtyChange}
         t={t}
         onBack={() => {
           setActiveBrief(null);
-          void loadBriefs();
+          if (activeBrief.archived_at) void loadBriefs();
+          else setBriefs(old => old.map(item => item.id !== activeBrief.id ? item :
+            item.legacy ? legacyItem(activeBrief) : {...item, title: activeBrief.title, status: activeBrief.status,
+              updated_at: activeBrief.updated_at, revision: activeBrief.revision}));
         }}
         onSaved={(brief) => setActiveBrief(brief)}
         onOpenTask={onOpenTask}
@@ -577,19 +647,21 @@ function BriefWorkspace({ api, project, t, onBackToHub, onOpenTask }: WorkspaceP
     );
   }
 
-  const createBrief = async () => {
+  const createBrief = async (journey?: ReturnType<typeof parseJourney>) => {
     const title = newTitle.trim();
-    if (!title) return;
+    if (creating || (!journey && !title)) return;
     setCreating(true);
     setLoadError(null);
     try {
-      const created = await api.createBrief(project.id, {
+      const created = await api.createBrief(project.id, journey ?? {
         title,
         description: "",
         graph: { nodes: [], edges: [] },
         sketches: [],
       });
       setNewTitle("");
+      setImported(undefined);
+      initialEntry.current = false;
       setActiveBrief(created);
       await loadBriefs();
     } catch (error) {
@@ -599,13 +671,53 @@ function BriefWorkspace({ api, project, t, onBackToHub, onOpenTask }: WorkspaceP
     }
   };
 
+  const openDocument = async (item: DocumentItem) => {
+    if (item.legacy) { setActiveBrief(item.legacy); return; }
+    const generation = ++request.current;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const doc = await api.getBrief(project.id, item.id);
+      if (generation === request.current) setActiveBrief(doc);
+    } catch (error) {
+      if (generation === request.current) setLoadError(errorMessage(error, t));
+    } finally {
+      if (generation === request.current) setLoading(false);
+    }
+  };
+  const classify = async (item: DocumentItem, primary: boolean, reference: boolean) => {
+    if (!api.classifyBrief || !canManageDocuments || loading) return;
+    setLoading(true);
+    try {
+      await api.classifyBrief(project.id, item.id, {
+        expected_revision:item.revision, is_primary:primary, is_reference:reference,
+      });
+      await loadBriefs();
+    } catch (error) {
+      setLoadError(errorMessage(error,t));
+      setLoading(false);
+    }
+  };
+  const primary = startDocument(briefs, nextBrief);
+  const ordered = primary ? [primary, ...briefs.filter(item => item !== primary)] : briefs;
+  const formatter = new Intl.DateTimeFormat(locale === "cs" ? "cs-CZ" : "en-GB", {
+    dateStyle: "medium", timeStyle: "short",
+  });
+  const purpose = (brief: DocumentItem) => {
+    if (brief === primary) return t(brief.has_journeys ? "brief.primary" : "brief.primaryDocument");
+    const scope = brief.app_scope;
+    if (scope === "cross") return t("brief.shared");
+    if (scope && ["admin", "business", "public"].includes(scope))
+      return t("brief.portal", { app: scope.charAt(0).toUpperCase() + scope.slice(1) });
+    return t("brief.other");
+  };
   return (
     <div
       data-brief-workspace-view="list"
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       <div className="flex h-10 shrink-0 items-center gap-2 border-b border-subtle bg-toolbar px-2.5">
-        <h2 className="text-xs font-semibold text-primary">{t("brief.workspace.listTitle")}</h2>
+        <h2 className="text-sm font-semibold text-primary">{t("brief.contents")}</h2>
         <span className="min-w-0 truncate text-[11px] text-muted">
           {t("brief.project.label")}: {project.name}
         </span>
@@ -617,14 +729,16 @@ function BriefWorkspace({ api, project, t, onBackToHub, onOpenTask }: WorkspaceP
             </Button>
           ) : null}
           <Button variant="ghost" size="xs" onClick={() => void loadBriefs()} disabled={loading}>
-            {t("brief.workspace.retry")}
+            {t(loadError ? "brief.workspace.retry" : "brief.refresh")}
           </Button>
         </div>
       </div>
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-auto p-3 md:grid-cols-[260px_1fr] md:gap-3">
-        <Panel bordered className="h-fit" data-brief-list-create="true">
-          <PanelHeader title={t("brief.workspace.new")} />
+      <div className="min-h-0 flex-1 overflow-auto p-4 md:p-8">
+       <div className="mx-auto flex max-w-5xl flex-col gap-5">
+        <details className="order-last rounded-lg border border-subtle bg-panel p-4" open={!briefs.length && !loading && !loadError}>
+         <summary className="cursor-pointer text-sm font-medium text-secondary">{t("brief.add")}</summary>
+         <Panel className="mt-2 max-w-lg" data-brief-list-create="true">
           <PanelBody className="space-y-2 p-3">
             <label className="block space-y-1 text-[11px] text-secondary">
               <span>{t("brief.workspace.name")}</span>
@@ -644,17 +758,45 @@ function BriefWorkspace({ api, project, t, onBackToHub, onOpenTask }: WorkspaceP
             >
               {creating ? t("brief.workspace.creating") : t("brief.workspace.create")}
             </Button>
+            <label className="block space-y-2 border-t border-subtle pt-3 text-xs text-secondary">
+              {t("brief.journey.import")}
+              <input className="block w-full text-[11px]" type="file" accept=".json" disabled={creating || reading}
+                onChange={async event => {
+                  const file = event.target.files?.[0];
+                  setImported(undefined);
+                  if (!file) return;
+                  setReading(true);
+                  setLoadError(null);
+                  try {
+                    if (file.size > 8 * 1024 ** 2) throw new Error();
+                    setImported(parseJourney(await file.text()));
+                  } catch { setLoadError(t("brief.journey.invalid")); }
+                  finally { setReading(false); }
+                }} />
+            </label>
+            {imported && <>
+              <p className="break-words text-xs">{imported.title} → {project.name}</p>
+              <Button size="sm" disabled={creating} onClick={() => void createBrief(imported)}>
+                {t("brief.journey.create")}
+              </Button>
+            </>}
           </PanelBody>
-        </Panel>
+         </Panel>
+        </details>
 
-        <Panel bordered className="min-h-[240px]" data-brief-list="true">
-          <PanelHeader
-            title={t("brief.workspace.listTitle")}
-            actions={
-              <Badge variant="outline">{t("brief.workspace.revision", { revision: briefs.length })}</Badge>
-            }
-          />
-          <PanelBody className="p-2">
+        <section data-brief-list="true">
+          {canManageDocuments && api.classifyBrief && briefs.some(b => !b.legacy) && (
+            <div className="mb-4 flex flex-wrap items-center gap-3">
+              <Button size="sm" variant="secondary" aria-pressed={manage} onClick={() => setManage(!manage)}>
+                {t("brief.manage")}
+              </Button>
+              {manage && <p className="text-sm text-secondary">{t("brief.manageHint")}</p>}
+            </div>
+          )}
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <p className="max-w-prose text-sm leading-6 text-secondary">{t("brief.guide.intro")}</p>
+            {!loading && !loadError && <Badge variant="outline">{t("brief.count", { count: `${briefs.length}${nextBrief ? "+" : ""}` })}</Badge>}
+          </div>
             {loadError ? (
               <p
                 role="alert"
@@ -671,28 +813,43 @@ function BriefWorkspace({ api, project, t, onBackToHub, onOpenTask }: WorkspaceP
             ) : briefs.length === 0 ? (
               <p className="p-2 text-xs text-secondary">{t("brief.workspace.empty")}</p>
             ) : (
-              <ul role="list" className="space-y-1">
-                {briefs.map((brief) => (
+              <ul role="list" className="grid gap-3 md:grid-cols-2">
+                {ordered.map((brief) => (
                   <li
                     key={brief.id}
                     data-brief-id={brief.id}
-                    className="flex items-center gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 hover:bg-hover"
+                    className={cn("flex min-w-0 flex-wrap items-center gap-3 rounded-lg border p-5",
+                      brief === primary ? "border-brand bg-selected md:col-span-2" : "border-subtle bg-panel")}
                   >
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs font-medium text-primary">{brief.title}</p>
-                      <p className="text-[11px] text-muted">
+                    <div className="min-w-0 basis-full space-y-1">
+                      <p className="text-sm font-medium text-brand">{purpose(brief)}</p>
+                      <h3 className="break-words text-base font-semibold text-primary">{brief.title}</h3>
+                      <p className="text-xs text-secondary">
                         {t("brief.workspace.revision", { revision: brief.revision })} ·{" "}
-                        {t("brief.workspace.updated", { time: brief.updated_at })}
+                        {t("brief.workspace.updated", { time: Number.isFinite(Date.parse(brief.updated_at)) ? formatter.format(new Date(brief.updated_at)) : brief.updated_at })}
                       </p>
                     </div>
                     <Badge variant={STATUS_TONE[brief.status]}>
                       {t(`brief.status.${brief.status}` as BriefMessageKey)}
                     </Badge>
+                    {brief.is_reference && <Badge variant="outline">{t("brief.reference")}</Badge>}
+                    {manage && canManageDocuments && !brief.legacy && brief.is_primary &&
+                      <Button size="sm" variant="secondary" onClick={() => void classify(brief,false,false)}>
+                        {t("brief.unsetPrimary")}
+                      </Button>}
+                    {manage && canManageDocuments && !brief.legacy && !brief.is_primary && <>
+                      {!brief.is_reference && <Button size="sm" variant="secondary"
+                        onClick={() => void classify(brief,true,false)}>{t("brief.setPrimary")}</Button>}
+                      <Button size="sm" variant="secondary" onClick={() => void classify(brief,false,!brief.is_reference)}>
+                        {t(brief.is_reference ? "brief.editable" : "brief.makeReference")}
+                      </Button>
+                    </>}
                     <Button
-                      variant="secondary"
-                      size="xs"
+                      variant={brief === primary ? "primary" : "secondary"}
+                      className="ml-auto"
+                      size="sm"
                       aria-label={`${t("brief.workspace.open")}: ${brief.title}`}
-                      onClick={() => setActiveBrief(brief)}
+                      onClick={() => void openDocument(brief)}
                     >
                       {t("brief.workspace.open")}
                     </Button>
@@ -700,14 +857,24 @@ function BriefWorkspace({ api, project, t, onBackToHub, onOpenTask }: WorkspaceP
                 ))}
               </ul>
             )}
-          </PanelBody>
-        </Panel>
+            {nextBrief && !loading && <Button size="xs" onClick={() => void loadBriefs(nextBrief, !!briefs[0]?.legacy)}>
+              {t("brief.journey.more")}
+            </Button>}
+        </section>
+       </div>
       </div>
     </div>
   );
 }
 
+import { useBriefRecovery } from "./BriefRecovery";
+
 interface EditorProps {
+  discardRecoveryRef?: BriefModuleProps["discardRecoveryRef"];
+  accountId?: string;
+  locale?: BriefLocale;
+  isReference?: boolean;
+  onDirtyChange?: BriefModuleProps["onDirtyChange"];
   api: BriefApi;
   project: BriefProjectContext;
   initialBrief: BriefDocumentView;
@@ -717,10 +884,20 @@ interface EditorProps {
   onOpenTask?: (taskId: string) => void;
 }
 
-function BriefEditor({
+function BriefEditor(props: EditorProps) {
+  const identity = JSON.stringify([props.accountId, props.project.id, props.initialBrief.id]);
+  return <BriefEditorSession key={`${identity}:${Boolean(props.isReference)}`} {...props} />;
+}
+
+function BriefEditorSession({
+  accountId,
+  locale = "en",
+  isReference = false,
+  discardRecoveryRef,
   api,
   project,
   initialBrief,
+  onDirtyChange,
   t,
   onBack,
   onSaved,
@@ -736,6 +913,15 @@ function BriefEditor({
   const [status, setStatus] = React.useState<BriefStatus>(initialBrief.status);
   const [archived, setArchived] = React.useState(Boolean(initialBrief.archived_at));
   const [dirty, setDirty] = React.useState(false);
+  const [confirmBack, setConfirmBack] = React.useState(false);
+  const dirtyListener = React.useRef(onDirtyChange);
+  React.useEffect(() => {
+    dirtyListener.current = onDirtyChange;
+  }, [onDirtyChange]);
+  React.useEffect(() => {
+    dirtyListener.current?.(dirty);
+  }, [dirty]);
+  React.useEffect(() => () => dirtyListener.current?.(false), []);
   const [saving, setSaving] = React.useState(false);
   const [conflict, setConflict] = React.useState(false);
   const [notice, setNotice] = React.useState<string | null>(null);
@@ -750,6 +936,7 @@ function BriefEditor({
   const [undoStack, setUndoStack] = React.useState<BriefContentView[]>([]);
   const [redoStack, setRedoStack] = React.useState<BriefContentView[]>([]);
   const [revisions, setRevisions] = React.useState<BriefRevisionView[]>([]);
+  const [nextRevision, setNextRevision] = React.useState<string>();
   const [revisionsLoading, setRevisionsLoading] = React.useState(false);
   const [links, setLinks] = React.useState<BriefLinkView[]>([]);
   const [reviews, setReviews] = React.useState<BriefReviewView[]>([]);
@@ -766,17 +953,28 @@ function BriefEditor({
   const snapshotRef = React.useRef(content);
   snapshotRef.current = content;
 
-  const locked = status === "in_review" || archived;
+  const locked = isReference || status === "in_review" || archived;
   const linksLocked = locked || status === "approved";
+  const scope = !locked && accountId?.trim() && project.id && initialBrief.id && initialBrief.project_id === project.id
+    ? `atrium.brief.draft.v1:${JSON.stringify([accountId, project.id, initialBrief.id])}` : null;
+  const recovery = useBriefRecovery(scope, revision, initialBrief, content, dirty, locale);
+  const clearDraft = recovery.clear;
+  React.useLayoutEffect(() => {
+    if (!discardRecoveryRef) return;
+    discardRecoveryRef.current = clearDraft;
+    return () => { discardRecoveryRef.current = null; };
+  }, [discardRecoveryRef, clearDraft]);
 
-  const loadRevisions = React.useCallback(async () => {
+  const loadRevisions = React.useCallback(async (cursor?: string) => {
     setRevisionsLoading(true);
     try {
-      const page = await api.listRevisions(project.id, initialBrief.id);
-      setRevisions(page.items);
+      const page = await api.listRevisions(project.id, initialBrief.id, { limit: 2, cursor });
+      const rows = page.items.map(item => ({ ...item, content: { ...item.content, workspace: undefined } }));
+      setRevisions(old => cursor ? [...old, ...rows] : rows);
+      setNextRevision(page.next_cursor);
     } catch {
       // Revision history is non-critical; keep the editor usable.
-      setRevisions([]);
+      if (!cursor) setRevisions([]);
     } finally {
       setRevisionsLoading(false);
     }
@@ -807,6 +1005,7 @@ function BriefEditor({
 
   const applyChange = React.useCallback(
     (mutator: (draft: BriefContentView) => void) => {
+      if (locked) return;
       pushUndo();
       setContent((current) => {
         const next = cloneContent(current);
@@ -816,10 +1015,11 @@ function BriefEditor({
       setDirty(true);
       setNotice(null);
     },
-    [pushUndo],
+    [pushUndo, locked],
   );
 
   const undo = React.useCallback(() => {
+    if (locked) return;
     setUndoStack((stack) => {
       if (stack.length === 0) return stack;
       const previous = stack[stack.length - 1]!;
@@ -828,9 +1028,10 @@ function BriefEditor({
       setDirty(true);
       return stack.slice(0, -1);
     });
-  }, []);
+  }, [locked]);
 
   const redo = React.useCallback(() => {
+    if (locked) return;
     setRedoStack((stack) => {
       if (stack.length === 0) return stack;
       const next = stack[stack.length - 1]!;
@@ -842,31 +1043,34 @@ function BriefEditor({
       setDirty(true);
       return stack.slice(0, -1);
     });
-  }, []);
+  }, [locked]);
 
   const applyServerBrief = React.useCallback(
-    (brief: BriefDocumentView) => {
-      setContent((current) => {
-        const next = cloneContent(contentFromBrief(brief));
-        if (next.workspace === undefined && current.workspace !== undefined) {
-          next.workspace = cloneWorkspace(current.workspace);
-        }
-        return next;
-      });
+    (brief: BriefDocumentView, keepEdits = false) => {
+      if (!keepEdits) {
+        clearDraft();
+        setContent((current) => {
+          const next = cloneContent(contentFromBrief(brief));
+          if (next.workspace === undefined && current.workspace !== undefined) {
+            next.workspace = cloneWorkspace(current.workspace);
+          }
+          return next;
+        });
+        setDirty(false);
+        setSelectedIds([]);
+      }
       setRevision(brief.revision);
       setStatus(brief.status);
       setArchived(Boolean(brief.archived_at));
-      setDirty(false);
       setConflict(false);
-      setSelectedIds([]);
       onSaved(brief);
       void loadRevisions();
       void loadLinksAndReviews();
     },
-    [onSaved, loadRevisions, loadLinksAndReviews],
+    [onSaved, loadRevisions, loadLinksAndReviews, clearDraft],
   );
 
-  const save = React.useCallback(async () => {
+  const save = React.useCallback(async (workspaceOnly = false) => {
     if (saving || locked) return;
     setSaving(true);
     setConflict(false);
@@ -875,7 +1079,7 @@ function BriefEditor({
       const updated = await api.updateBrief(
         project.id,
         initialBrief.id,
-        {
+        workspaceOnly ? { workspace: content.workspace ?? {} } : {
           title: content.title,
           description: content.description,
           graph: content.graph,
@@ -884,8 +1088,10 @@ function BriefEditor({
         },
         revision,
       );
-      applyServerBrief(updated);
-      setNotice(t("brief.editor.saved"));
+      // Advance the server revision without replacing edits made after the request started.
+      const keepEdits = snapshotRef.current !== content;
+      applyServerBrief(updated, keepEdits);
+      if (!keepEdits) setNotice(t("brief.editor.saved"));
     } catch (failure) {
       if (failure instanceof BriefApiError && failure.isRevisionConflict) {
         setConflict(true);
@@ -898,40 +1104,30 @@ function BriefEditor({
   }, [api, project.id, initialBrief.id, content, revision, saving, locked, applyServerBrief, t]);
 
   const applyWorkspaceChange = React.useCallback((next: BriefWorkspaceView) => {
-    setContent((current) => {
-      const cloned = cloneContent(current);
-      cloned.workspace = next;
-      return cloned;
-    });
+    if (locked) return;
+    setContent((current) => ({
+      ...current,
+      // Workspace mutators already produce a new immutable workspace; graph/sketches are
+      // untouched here, so avoid a second full deep clone of a multi-megabyte workspace.
+      workspace: next,
+    }));
+    // Workspace edits are outside the classic graph undo stack; clear it so a later classic
+    // Undo cannot silently discard environment edits.
+    setUndoStack([]);
+    setRedoStack([]);
     setDirty(true);
     setNotice(null);
     setError(null);
-  }, []);
+  }, [locked]);
 
-  const saveWorkspace = React.useCallback(async () => {
-    if (saving || locked) return;
-    setSaving(true);
-    setConflict(false);
-    setError(null);
-    try {
-      const updated = await api.updateBrief(
-        project.id,
-        initialBrief.id,
-        { workspace: content.workspace ?? {} },
-        revision,
-      );
-      applyServerBrief(updated);
-      setNotice(t("brief.editor.saved"));
-    } catch (failure) {
-      if (failure instanceof BriefApiError && failure.isRevisionConflict) {
-        setConflict(true);
-      } else {
-        setError(errorMessage(failure, t));
-      }
-    } finally {
-      setSaving(false);
-    }
-  }, [api, project.id, initialBrief.id, content.workspace, revision, saving, locked, applyServerBrief, t]);
+  const saveWorkspace = () => {
+    // Keep workspace-only patches small, but save both editors atomically after mixed edits.
+    const workspaceOnly = content.title === initialBrief.title &&
+      content.description === initialBrief.description &&
+      JSON.stringify(content.graph) === JSON.stringify(initialBrief.graph) &&
+      JSON.stringify(content.sketches) === JSON.stringify(initialBrief.sketches);
+    return save(workspaceOnly);
+  };
 
   const reloadLatest = async () => {
     setError(null);
@@ -944,7 +1140,7 @@ function BriefEditor({
   };
 
   const archive = async () => {
-    if (archived) return;
+    if (locked) return;
     setError(null);
     try {
       const updated = await api.archiveBrief(project.id, initialBrief.id, revision);
@@ -1164,7 +1360,7 @@ function BriefEditor({
 
   const handlePointerMove = (event: React.PointerEvent<SVGSVGElement>) => {
     const drag = dragRef.current;
-    if (!drag) return;
+    if (!drag || locked) return;
     const rect = svgRef.current?.getBoundingClientRect();
     const width = rect && rect.width > 0 ? rect.width : 1000;
     const height = rect && rect.height > 0 ? rect.height : 600;
@@ -1263,7 +1459,7 @@ function BriefEditor({
   const [idempotencyKey, setIdempotencyKey] = React.useState("");
 
   const openConvert = async () => {
-    if (selectedIds.length === 0) return;
+    if (isReference || selectedIds.length === 0) return;
     setConvertOpen(true);
     setConvertLoading(true);
     setConvertError(null);
@@ -1280,6 +1476,7 @@ function BriefEditor({
   };
 
   const commitConversion = async () => {
+    if (isReference) return;
     setCommitting(true);
     setConvertError(null);
     try {
@@ -1309,6 +1506,7 @@ function BriefEditor({
   const [reviewError, setReviewError] = React.useState<string | null>(null);
 
   const addLink = async () => {
+    if (linksLocked) return;
     const target = linkTarget.trim();
     if (!target) return;
     setLinkBusy(true);
@@ -1326,6 +1524,7 @@ function BriefEditor({
   };
 
   const removeLink = async (linkId: string) => {
+    if (linksLocked) return;
     setLinkBusy(true);
     setPanelError(null);
     try {
@@ -1340,6 +1539,7 @@ function BriefEditor({
   };
 
   const applyReviewAction = async (action: "submit" | "approve" | "request-changes") => {
+    if (isReference) return;
     setReviewBusy(true);
     setReviewError(null);
     try {
@@ -1389,6 +1589,7 @@ function BriefEditor({
   };
 
   const restoreRevision = async (targetRevision: number) => {
+    if (locked) return;
     setError(null);
     try {
       const restored = await api.restoreRevision(
@@ -1408,8 +1609,38 @@ function BriefEditor({
     }
   };
 
+  const requestBack = () => {
+    if (saving) return;
+    if (dirty) setConfirmBack(true);
+    else onBack();
+  };
+  const discardDialog = (
+    <ConfirmDialog
+      open={confirmBack}
+      onOpenChange={setConfirmBack}
+      tone="destructive"
+      title={t("brief.editor.discardTitle")}
+      confirmLabel={t("brief.editor.discard")}
+      cancelLabel={t("brief.editor.keepEditing")}
+      onConfirm={() => {
+        clearDraft();
+        onBack();
+      }}
+    />
+  );
+  const prompt = recovery.prompt((next) => {
+    setContent(next);
+    setDirty(true);
+    setView(workspaceHasContent(next.workspace) ? "environment" : "classic");
+  }, onBack, t("brief.contents"));
+  if (prompt) return prompt;
+  const editorMessage: EditorProps["t"] = (key, params) =>
+    isReference && key === "brief.editor.locked" ? recovery.reference : t(key, params);
   if (view === "environment" && workspaceHasContent(content.workspace)) {
     return (
+      <>
+      {discardDialog}
+      {recovery.warning}
       <BriefEnvironment
         brief={initialBrief}
         workspace={content.workspace!}
@@ -1422,13 +1653,14 @@ function BriefEditor({
         notice={notice}
         conflict={conflict}
         error={error}
-        t={t}
+        t={editorMessage}
         onWorkspaceChange={applyWorkspaceChange}
         onSave={() => void saveWorkspace()}
         onReloadLatest={() => void reloadLatest()}
-        onBack={onBack}
+        onBack={requestBack}
         onSwitchToClassic={() => setView("classic")}
       />
+      </>
     );
   }
 
@@ -1454,9 +1686,10 @@ function BriefEditor({
       }}
     >
       <div className="flex h-10 shrink-0 flex-wrap items-center gap-1.5 border-b border-subtle bg-toolbar px-2.5">
-        <Button variant="ghost" size="xs" onClick={onBack}>
+        {discardDialog}
+        <Button variant="ghost" size="xs" disabled={saving} onClick={requestBack}>
           <ArrowLeft className="size-3" aria-hidden="true" />
-          {t("brief.workspace.backToList")}
+          {t("brief.contents")}
         </Button>
         {workspaceHasContent(content.workspace) ? (
           <Button
@@ -1504,7 +1737,7 @@ function BriefEditor({
             variant="secondary"
             size="sm"
             onClick={() => void openConvert()}
-            disabled={selectedIds.length === 0 || archived}
+            disabled={isReference || selectedIds.length === 0 || archived}
             data-brief-convert-open="true"
           >
             {t("brief.editor.convertSelected")}
@@ -1513,19 +1746,20 @@ function BriefEditor({
             variant="ghost"
             size="sm"
             onClick={() => void archive()}
-            disabled={archived || locked}
+            disabled={archived || locked || initialBrief.is_primary}
           >
             {t("brief.editor.archive")}
           </Button>
         </div>
       </div>
 
+      {recovery.warning}
       {locked ? (
         <p
           role="note"
           className="border-b border-warning-border bg-warning-bg px-2.5 py-1.5 text-[11px] text-warning"
         >
-          {t("brief.editor.locked")}
+          {editorMessage("brief.editor.locked")}
         </p>
       ) : null}
       {notice ? (
@@ -1620,10 +1854,10 @@ function BriefEditor({
               {t("brief.editor.deleteSelected")}
             </Button>
             <span className="mx-1 h-4 w-px bg-border-subtle" aria-hidden="true" />
-            <Button variant="ghost" size="xs" onClick={undo} disabled={undoStack.length === 0}>
+            <Button variant="ghost" size="xs" onClick={undo} disabled={locked || undoStack.length === 0}>
               {t("brief.editor.undo")}
             </Button>
-            <Button variant="ghost" size="xs" onClick={redo} disabled={redoStack.length === 0}>
+            <Button variant="ghost" size="xs" onClick={redo} disabled={locked || redoStack.length === 0}>
               {t("brief.editor.redo")}
             </Button>
             <span className="mx-1 h-4 w-px bg-border-subtle" aria-hidden="true" />
@@ -2385,6 +2619,7 @@ function BriefEditor({
                   <span>{t("brief.review.submitNote")}</span>
                   <Textarea
                     aria-label={t("brief.review.submitNote")}
+                    disabled={isReference}
                     rows={2}
                     value={reviewNote}
                     onChange={(event) => setReviewNote(event.target.value)}
@@ -2393,7 +2628,7 @@ function BriefEditor({
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={reviewBusy || dirty}
+                  disabled={isReference || reviewBusy || dirty}
                   onClick={() => void applyReviewAction("submit")}
                 >
                   {t("brief.review.submit")}
@@ -2406,6 +2641,7 @@ function BriefEditor({
                   <span>{t("brief.review.feedback")}</span>
                   <Textarea
                     aria-label={t("brief.review.feedback")}
+                    disabled={isReference}
                     rows={2}
                     value={decisionFeedback}
                     onChange={(event) => setDecisionFeedback(event.target.value)}
@@ -2414,7 +2650,7 @@ function BriefEditor({
                 <div className="flex flex-wrap gap-1.5">
                   <Button
                     size="xs"
-                    disabled={reviewBusy}
+                    disabled={isReference || reviewBusy}
                     onClick={() => void applyReviewAction("approve")}
                   >
                     {t("brief.review.approve")}
@@ -2422,7 +2658,7 @@ function BriefEditor({
                   <Button
                     variant="secondary"
                     size="xs"
-                    disabled={reviewBusy}
+                    disabled={isReference || reviewBusy}
                     onClick={() => void applyReviewAction("request-changes")}
                   >
                     {t("brief.review.requestChanges")}
@@ -2497,6 +2733,9 @@ function BriefEditor({
                 ))}
               </ul>
             )}
+            {nextRevision && !revisionsLoading && <Button size="xs" onClick={() => void loadRevisions(nextRevision)}>
+              {t("brief.journey.more")}
+            </Button>}
           </section>
         </aside>
       </div>

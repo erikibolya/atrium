@@ -340,6 +340,7 @@ export function CaptureEditor({
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
+      if (target?.closest?.('[role="dialog"]')) return;
       if (
         target &&
         (target.tagName === "INPUT" ||
@@ -448,8 +449,11 @@ export function CaptureEditor({
     >
       <div className="flex h-8 shrink-0 items-center gap-2 border-b border-subtle bg-toolbar px-2">
         <h2 className="truncate text-xs font-semibold text-primary">{t("capture.editor.title")}</h2>
+        <span data-testid="capture-active-tool" aria-live="polite" className="shrink-0 text-xs font-medium text-brand">
+          {t(`capture.tool.${tool}`)}
+        </span>
         <Badge variant="outline">{draft.media.mime}</Badge>
-        <span className="hidden truncate text-[11px] text-muted md:inline">
+        <span className="hidden truncate text-xs text-muted md:inline">
           {t("capture.editor.media", {
             width: draft.media.width,
             height: draft.media.height,
@@ -457,7 +461,7 @@ export function CaptureEditor({
             size: formatBytes(draft.media.size_bytes),
           })}
         </span>
-        <span className="ml-auto hidden truncate text-[11px] text-muted sm:inline">
+        <span className="ml-auto hidden truncate text-xs text-muted sm:inline">
           {t("capture.editor.captured", { when: formatDate(draft.created_at) })}
         </span>
       </div>
@@ -467,7 +471,7 @@ export function CaptureEditor({
           role="toolbar"
           aria-label={t("capture.editor.tools.aria")}
           aria-orientation="vertical"
-          className="flex w-10 shrink-0 flex-col items-center gap-0.5 border-r border-subtle bg-panel py-1"
+          className="flex min-h-0 w-12 shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r border-subtle bg-panel py-1 [&>*]:shrink-0"
         >
           {TOOL_ORDER.map((item) => {
             const Icon = item.icon;
@@ -563,7 +567,7 @@ export function CaptureEditor({
               <ZoomOut aria-hidden="true" />
             </IconButton>
             <span
-              className="min-w-16 text-center font-mono text-[11px] text-secondary"
+              className="min-w-16 text-center font-mono text-xs text-secondary"
               data-testid="capture-zoom-label"
             >
               {t("capture.editor.zoomValue", { percent: Math.round(zoom * 100) })}
@@ -588,7 +592,7 @@ export function CaptureEditor({
             >
               <Maximize2 aria-hidden="true" />
             </IconButton>
-            <span className="ml-auto truncate text-[11px] text-muted" data-testid="capture-selection-label">
+            <span className="ml-auto truncate text-xs text-muted" data-testid="capture-selection-label">
               {selected
                 ? t("capture.editor.selected", { name: annotationDisplayName(selected, t) })
                 : t("capture.editor.noSelection")}
@@ -757,11 +761,11 @@ export function CaptureEditor({
       </div>
 
       <div className="border-t border-subtle bg-panel px-2 py-1.5">
-        <p className="mb-1 text-[11px] text-muted" data-testid="capture-keyboard-hint">
+        <p className="mb-1 text-xs text-muted" data-testid="capture-keyboard-hint">
           {t("capture.editor.keyboardHint")}
         </p>
         <div className="flex items-start gap-2">
-          <label htmlFor="capture-summary" className="w-16 shrink-0 pt-1 text-[11px] font-medium text-secondary">
+          <label htmlFor="capture-summary" className="w-20 shrink-0 pt-1 text-xs font-medium text-secondary">
             {t("capture.editor.summary")}
           </label>
           <Textarea

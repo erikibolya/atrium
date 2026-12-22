@@ -136,14 +136,14 @@ export function CommentsPanel({
   return (
     <div data-comments-panel="true" className="grid gap-3">
       <section className="grid gap-1.5">
-        <h3 className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+        <h3 className="inline-flex items-center gap-1 text-sm font-semibold text-primary">
           <MessageSquare className="size-3.5" aria-hidden="true" />
           {t("studio.comments.heading")}
           <span className="font-normal normal-case text-muted">
             ({t("studio.comments.count", { count: merged.length })})
           </span>
         </h3>
-        <p className="text-[10px] text-muted">{t("studio.comments.attachHint")}</p>
+        <p className="text-xs text-muted">{t("studio.comments.attachHint")}</p>
         <div className="flex flex-wrap gap-1">
           {selectedRound ? (
             <Badge variant="outline">
@@ -181,7 +181,7 @@ export function CommentsPanel({
               disabled={posting}
             />
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] text-muted">
+              <span className="text-xs text-muted">
                 {draft.length}/4000
               </span>
               <Button
@@ -197,12 +197,12 @@ export function CommentsPanel({
               </Button>
             </div>
             {validationError ? (
-              <p role="alert" className="text-[10px] text-danger">
+              <p role="alert" className="text-sm text-danger">
                 {validationError}
               </p>
             ) : null}
             {error ? (
-              <p role="alert" className="text-[10px] text-danger">
+              <p role="alert" className="text-sm text-danger">
                 {t("studio.comments.error")} {localizedError(i18n, error)}
               </p>
             ) : null}
@@ -210,7 +210,7 @@ export function CommentsPanel({
         ) : (
           <p
             data-comments-gated="true"
-            className="rounded-sm border border-subtle bg-panel-raised px-2 py-1 text-[10px] text-secondary"
+            className="rounded-sm border border-subtle bg-panel-raised px-2 py-1 text-xs text-secondary"
           >
             {t("studio.comments.noAccess")}
           </p>
@@ -234,7 +234,7 @@ export function CommentsPanel({
                     isPending ? "opacity-80" : "",
                   )}
                 >
-                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
                     <span className="font-medium text-secondary">
                       {isPending
                         ? t("studio.comments.pending")
@@ -274,7 +274,7 @@ export function CommentsPanel({
       </section>
 
       <section className="grid gap-1.5" data-history-timeline="true">
-        <h3 className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+        <h3 className="inline-flex items-center gap-1 text-sm font-semibold text-primary">
           <History className="size-3.5" aria-hidden="true" />
           {t("studio.comments.timeline")}
         </h3>
@@ -287,7 +287,7 @@ export function CommentsPanel({
                 key={`${item.kind}-${item.id}`}
                 data-timeline-item={item.kind}
                 data-timeline-id={item.id}
-                className="grid gap-0.5 text-[10px]"
+                className="grid gap-0.5 text-xs"
               >
                 <span className="flex flex-wrap items-center gap-1.5 text-muted">
                   <Badge
@@ -309,7 +309,7 @@ export function CommentsPanel({
                   ) : null}
                 </span>
                 {item.text ? (
-                  <span className="whitespace-pre-wrap break-words text-[11px] text-secondary">
+                  <span className="whitespace-pre-wrap break-words text-xs text-secondary">
                     {item.text}
                   </span>
                 ) : null}

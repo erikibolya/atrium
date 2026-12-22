@@ -170,7 +170,7 @@ export function StudyListView({
         aria-label={t("studio.studies.heading")}
         className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-subtle bg-toolbar px-2 py-1.5"
       >
-        <h2 className="text-xs font-semibold text-primary">{t("studio.studies.heading")}</h2>
+        <h2 className="text-base font-semibold text-primary">{t("studio.studies.heading")}</h2>
         <div className="relative ml-1 inline-flex items-center">
           <Search className="pointer-events-none absolute left-1.5 size-3 text-muted" aria-hidden="true" />
           <Input
@@ -229,20 +229,12 @@ export function StudyListView({
           ) : null}
         </div>
       </div>
-      {!permissions.canWriteDesign && permissions.humanPrincipal ? (
+      {project.status !== "archived" && !permissions.canWriteDesign && permissions.humanPrincipal ? (
         <p
           data-studies-write-gated="true"
-          className="border-b border-subtle bg-panel-raised px-3 py-1 text-[10px] text-secondary"
+          className="border-b border-subtle bg-panel-raised px-3 py-2 text-sm text-secondary"
         >
           {writeDeniedMessage(i18n, permissions.writeDeniedReason)}
-        </p>
-      ) : null}
-      {project.status === "archived" ? (
-        <p
-          data-studies-readonly="true"
-          className="border-b border-warning-border bg-warning-bg px-3 py-1 text-[10px] text-warning"
-        >
-          {t("studio.project.readOnly")}
         </p>
       ) : null}
 
@@ -320,18 +312,18 @@ export function StudyListView({
                     className="grid w-full gap-1 rounded-md border border-subtle bg-panel px-2.5 py-2 text-left transition-colors hover:border-default hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring motion-reduce:transition-none"
                   >
                     <span className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-sm font-medium text-primary">{study.title}</span>
+                      <span className="min-w-0 text-base font-semibold text-primary [overflow-wrap:anywhere]">{study.title}</span>
                       <Badge variant={studyStateBadge(study.state)}>
                         {t(`studio.state.${study.state}` as const)}
                       </Badge>
-                      <span className="ml-auto font-mono text-[10px] text-muted">
+                      <span className="ml-auto font-mono text-xs text-muted">
                         {t("studio.studies.revision", { revision: study.revision })}
                       </span>
                     </span>
-                    <span className="line-clamp-2 text-[11px] leading-relaxed text-secondary">
+                    <span className="line-clamp-2 text-sm leading-relaxed text-secondary [overflow-wrap:anywhere]">
                       {study.brief?.trim() ? study.brief : t("studio.studies.noBrief")}
                     </span>
-                    <span className="text-[10px] text-muted">
+                    <span className="text-xs text-muted">
                       {t("studio.studies.updated", { date: i18n.formatDate(study.updated_at) })}
                     </span>
                   </button>

@@ -962,6 +962,25 @@ pub(super) async fn execute(
         return cancelled_result(context);
     }
 
+    // Keep agent evidence session-specific, but account for both sessions even if
+    // the reviewer failed or its verdict cannot be accepted.
+    let reviewer_stats = match &reviewer_result {
+        Ok(success) => Some(&success.stats),
+        Err(failure) => failure.stats.as_ref(),
+    };
+    let reviewer_usage = reviewer_stats.map_or_default(contract_usage);
+    let run_usage = TokenUsage {
+        input_tokens: agent_usage
+            .input_tokens
+            .saturating_add(reviewer_usage.input_tokens),
+        output_tokens: agent_usage
+            .output_tokens
+            .saturating_add(reviewer_usage.output_tokens),
+        cost_micros: agent_usage
+            .cost_micros
+            .saturating_add(reviewer_usage.cost_micros),
+    };
+
     // Verify the reviewer did not modify the worktree/head before accepting any verdict.
     let post_reviewer = context.services.worktree().inspect(&prepared.path);
     let (mutated, post_dirty, post_head) = match &post_reviewer {
@@ -1024,7 +1043,7 @@ pub(super) async fn execute(
             &identity,
             acc,
             failure,
-            Some(agent_usage),
+            Some(run_usage),
             Some(&prepared),
             true,
         )
@@ -1067,7 +1086,7 @@ pub(super) async fn execute(
                 &identity,
                 acc,
                 failure,
-                Some(agent_usage),
+                Some(run_usage),
                 Some(&prepared),
                 true,
             )
@@ -1112,7 +1131,7 @@ pub(super) async fn execute(
                         &identity,
                         acc,
                         failure,
-                        Some(agent_usage),
+                        Some(run_usage),
                         Some(&prepared),
                         true,
                     )
@@ -1152,7 +1171,7 @@ pub(super) async fn execute(
                             &redactor,
                             &identity,
                             acc,
-                            agent_usage,
+                            run_usage,
                             &prepared,
                             proof_uploader.clone(),
                         )
@@ -1187,7 +1206,7 @@ pub(super) async fn execute(
                             &identity,
                             acc,
                             failure,
-                            Some(agent_usage),
+                            Some(run_usage),
                             Some(&prepared),
                             true,
                         )
@@ -1272,6 +1291,7 @@ async fn run_agent_phase(
         working_directory: prepared.path.clone(),
         run_root: run_dir.clone(),
         title: format!("run:{}:agent", identity.run_id),
+        model: payload.model.clone(),
         prompt,
         timeout,
         source: "agent",
@@ -1618,6 +1638,7 @@ async fn run_reviewer_phase(
         working_directory: prepared.path.clone(),
         run_root: run_dir.clone(),
         title: format!("run:{}:reviewer", identity.run_id),
+        model: payload.reviewer_model.clone(),
         prompt: reviewer_prompt.to_owned(),
         timeout,
         source: "reviewer",

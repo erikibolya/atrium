@@ -7,6 +7,7 @@ import type { DesktopRuntime } from "../src/lib/runtime/types";
 import { createFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import type { DesktopCaptureDraft } from "../src/modules/capture/types";
 import { makeDraft } from "./p5_05_fakes";
+import { makeBrief } from "./p8_01_brief_fakes";
 
 export const RUNTIME_ACCOUNT_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02";
 export const RUNTIME_PROJECT_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10";
@@ -152,6 +153,10 @@ export function makeRuntimeServer(options: {
     const url = new URL(request.path, "http://localhost");
     const pathname = url.pathname;
     const method = request.method.toUpperCase();
+    if (method === "GET" && pathname === `/api/v1/projects/${RUNTIME_PROJECT_ID}/briefs`) {
+      const brief = makeBrief({ project_id: RUNTIME_PROJECT_ID });
+      return json(200, { items: [brief], has_more: false });
+    }
 
     if (method === "GET" && pathname === "/api/v1/projects") {
       const status = url.searchParams.get("status");

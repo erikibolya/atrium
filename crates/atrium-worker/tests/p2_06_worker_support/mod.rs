@@ -450,6 +450,8 @@ pub fn run_task_payload_with(
 ) -> RunTaskPayload {
     let task_branch = format!("atrium/task-{TASK_ID}");
     RunTaskPayload {
+        model: None,
+        reviewer_model: None,
         task: RunTaskTask {
             title: title.to_owned(),
             description: "Implement the task.".to_owned(),

@@ -181,43 +181,67 @@ async fn repeated_failure_tripped_in_tx(
     started_at: Option<OffsetDateTime>,
     limit: u32,
 ) -> Result<bool, SupervisorError> {
-    let rows = sqlx::query(
-        "SELECT r.status, r.failure_reason, r.failure_class, r.verify_output \
-         FROM runs r JOIN tasks t ON t.id = r.task_id \
-         WHERE t.project_id = $1 AND r.status IN ('succeeded', 'failed', 'cancelled') \
-           AND ($2::timestamptz IS NULL OR COALESCE(r.started_at, r.created_at) >= $2) \
-         ORDER BY COALESCE(r.finished_at, r.started_at, r.created_at) DESC, r.id DESC",
-    )
-    .bind(project_id)
-    .bind(started_at)
-    .fetch_all(tx.as_mut())
-    .await?;
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
-    let mut considered = 0_usize;
-    for row in &rows {
-        let status: String = row.try_get("status")?;
-        if status == "failed" {
-            let failure_reason_raw: Option<String> = row.try_get("failure_reason")?;
-            let failure_class_raw: Option<String> = row.try_get("failure_class")?;
-            let verify_output: Option<String> = row.try_get("verify_output")?;
-            if !task_attributable_failure(
-                failure_reason_raw.as_deref(),
-                failure_class_raw.as_deref(),
-                verify_output.as_deref(),
+    let (streak, _) = failure_streak_in_tx(tx, project_id, started_at, None, Some(limit)).await?;
+    Ok(streak >= limit)
+}
+
+/// Count task failures and excluded infrastructure failures since the latest success or
+/// cancellation. Both window bounds apply to run starts; completion order defines the streak.
+/// The loop can stop at its threshold, while session reports need both exact counts.
+pub(crate) async fn failure_streak_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    started_at: Option<OffsetDateTime>,
+    upper: Option<OffsetDateTime>,
+    stop_at: Option<u32>,
+) -> Result<(u32, u32), sqlx::Error> {
+    const PAGE_SIZE: u16 = 64;
+    let mut before: Option<(OffsetDateTime, Uuid)> = None;
+    let mut streak = 0_u32;
+    let mut excluded = 0_u32;
+    loop {
+        let rows = sqlx::query(
+            "SELECT r.id, COALESCE(r.finished_at, r.started_at, r.created_at) AS terminal_at, \
+                    r.status, r.failure_reason, r.failure_class, \
+                    CASE WHEN r.failure_reason = 'verify_failed' THEN r.verify_output END AS verify_output \
+             FROM runs r JOIN tasks t ON t.id = r.task_id \
+             WHERE t.project_id = $1 AND r.status IN ('succeeded', 'failed', 'cancelled') \
+               AND ($2::timestamptz IS NULL OR COALESCE(r.started_at, r.created_at) >= $2) \
+               AND ($3::timestamptz IS NULL OR COALESCE(r.started_at, r.created_at) <= $3) \
+               AND ($4::timestamptz IS NULL OR \
+                    (COALESCE(r.finished_at, r.started_at, r.created_at), r.id) < ($4, $5)) \
+             ORDER BY terminal_at DESC, r.id DESC LIMIT $6",
+        )
+        .bind(project_id)
+        .bind(started_at)
+        .bind(upper)
+        .bind(before.map(|(at, _)| at))
+        .bind(before.map(|(_, id)| id))
+        .bind(i64::from(PAGE_SIZE))
+        .fetch_all(tx.as_mut())
+        .await?;
+        for row in &rows {
+            if row.try_get::<&str, _>("status")? != "failed" {
+                return Ok((streak, excluded));
+            }
+            if task_attributable_failure(
+                row.try_get("failure_reason")?,
+                row.try_get("failure_class")?,
+                row.try_get("verify_output")?,
             ) {
-                // Infrastructure/lease/lock failures never advance or reset the streak.
-                continue;
+                streak = streak.saturating_add(1);
+                if stop_at == Some(streak) {
+                    return Ok((streak, excluded));
+                }
+            } else {
+                excluded = excluded.saturating_add(1);
             }
-            considered = considered.saturating_add(1);
-            if considered >= limit {
-                return Ok(true);
-            }
-        } else {
-            // A succeeded/cancelled terminal run breaks the latest task-attributable streak.
-            return Ok(false);
         }
+        let Some(last) = rows.get(usize::from(PAGE_SIZE) - 1) else {
+            return Ok((streak, excluded));
+        };
+        before = Some((last.try_get("terminal_at")?, last.try_get("id")?));
     }
-    Ok(false)
 }
 
 fn task_attributable_failure(

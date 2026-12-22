@@ -1,0 +1,7 @@
+{
+  "surfaces": { "bg-window": "#071a24", "bg-panel": "#0b2430" },
+  "brand": { "brand": "#123456", "brand-hover": "#234567", "brand-active": "#345678" },
+  "accent": "#ff00aa",
+  "unknown": "#000000",
+  "lowContrast": "#333333"
+}

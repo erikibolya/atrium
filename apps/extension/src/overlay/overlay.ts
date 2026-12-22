@@ -141,6 +141,7 @@ function byId<T extends HTMLElement>(id: string): T {
 
 const canvas = byId<HTMLCanvasElement>("overlay-canvas");
 const statusEl = byId<HTMLParagraphElement>("overlay-status");
+const selectedTool = byId<HTMLOutputElement>("overlay-selected-tool");
 const undoButton = byId<HTMLButtonElement>("overlay-undo");
 const redoButton = byId<HTMLButtonElement>("overlay-redo");
 const deleteButton = byId<HTMLButtonElement>("overlay-delete");
@@ -704,6 +705,7 @@ function onKeyDown(event: KeyboardEvent): void {
   if (event.altKey) return;
   const key = event.key.toLowerCase();
   if (key === " " || event.code === "Space") {
+    if ((event.target as HTMLElement | null)?.tagName === "BUTTON") return;
     if (!event.repeat) state.spaceDown = true;
     if (state.draft) event.preventDefault();
     return;
@@ -787,6 +789,7 @@ async function closeOverlay(): Promise<void> {
 function updateToolbar(): void {
   document.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((button) => {
     const active = button.dataset.tool === state.tool;
+    if (active && selectedTool.textContent !== button.title) selectedTool.textContent = button.title;
     button.classList.toggle("is-active", active);
     button.setAttribute("aria-pressed", active ? "true" : "false");
   });
@@ -809,7 +812,21 @@ function updateToolbar(): void {
 }
 
 function bindUi(): void {
-  document.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((button) => {
+  const tools = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-tool]"));
+  tools.forEach((button, index) => {
+    button.addEventListener("keydown", (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      let next: number;
+      switch (event.key) {
+        case "ArrowUp": next = (index + tools.length - 1) % tools.length; break;
+        case "ArrowDown": next = (index + 1) % tools.length; break;
+        case "Home": next = 0; break;
+        case "End": next = tools.length - 1; break;
+        default: return;
+      }
+      event.preventDefault();
+      tools[next]?.focus();
+    });
     button.addEventListener("click", () => {
       const tool = button.dataset.tool as ToolName | undefined;
       if (tool) setTool(tool);
