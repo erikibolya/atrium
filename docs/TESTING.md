@@ -20,7 +20,8 @@ feature without an automated test; no bug fix without a regression test that fai
   dismissal reasons and deployment candidates before and after the corresponding save.
   `p6_05_runtime_wiring.test.tsx` checks navigation during and after a restart attempt.
   `brief-navigation.test.tsx` checks feedback, imports, links, diagram labels and conversion
-  drafts during navigation, including a deep link while the installer downloads.
+  drafts during navigation, including a deep link while the installer downloads and
+  competing document creation (Enter, button or import) during a delayed open.
   `desktop-updates.test.tsx` checks lost install and abort replies, slow handoff and stale
   events. The native `updater_install_result` IPC tests verify window and offer ownership,
   early failure before restart preparation, expiry and replay.

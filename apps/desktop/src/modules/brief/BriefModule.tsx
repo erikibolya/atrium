@@ -759,7 +759,9 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
 
   const createBrief = async (journey?: ReturnType<typeof parseJourney>) => {
     const title = newTitle.trim();
-    if (creating || (!journey && !title)) return;
+    // Both actions replace the editor. A late creation must never displace
+    // unsent feedback in a document that finished opening in the meantime.
+    if (loading || creating || (!journey && !title)) return;
     setCreating(true);
     setLoadError(null);
     try {
@@ -782,6 +784,7 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
   };
 
   const openDocument = async (item: DocumentItem) => {
+    if (creating || loading) return;
     if (item.legacy) { setActiveBrief(item.legacy); return; }
     const generation = ++request.current;
     setLoading(true);
@@ -866,7 +869,7 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
             <Button
               size="sm"
               onClick={() => void createBrief()}
-              disabled={creating || newTitle.trim().length === 0}
+              disabled={loading || creating || newTitle.trim().length === 0}
             >
               {creating ? t("brief.workspace.creating") : t("brief.workspace.create")}
             </Button>
@@ -888,7 +891,7 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
             </label>
             {imported && <>
               <p className="break-words text-xs">{imported.title} → {project.name}</p>
-              <Button size="sm" disabled={creating} onClick={() => void createBrief(imported)}>
+              <Button size="sm" disabled={loading || creating} onClick={() => void createBrief(imported)}>
                 {t("brief.journey.create")}
               </Button>
               <Button size="sm" variant="secondary" disabled={creating} onClick={() => {

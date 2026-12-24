@@ -84,15 +84,69 @@ it("guards a new Brief title across project navigation, failed creation and retr
   await checkHidden("created", true);
 });
 
-it("preserves staged input while browsing other documents and clears only the submitted form", async () => {
-  const { api, user, click, checkHidden } = await openBrief();
-  await click("Project contents");
-  await user.click(screen.getByText("Create or import a document"));
-  const file = new File([JSON.stringify({ title: "Journey", workspace: {
+function journeyFile() {
+  return new File([JSON.stringify({ title: "Journey", workspace: {
     schema_version: 2, mode: "existing_project", overview: { apps: [] },
     spec_nodes: [{ id: "step", title: "Start", kind: "state" }], spec_edges: [],
     journey_images: [], journey_previews: [],
   } })], "journey.atrium.json", { type: "application/json" });
+}
+
+it("prevents a delayed creation from replacing review feedback while opening a document", async () => {
+  const { api, user, click } = await openBrief({ status: "in_review" });
+  api.listBriefIndex = async () => ({ items: [{ ...api.state.briefs.get(BRIEF_ID)!,
+    is_primary: false, is_reference: false, has_journeys: false }], has_more: false });
+  await click("Project contents");
+  await click("Refresh");
+  await user.click(screen.getByText("Create or import a document"));
+  await user.upload(screen.getByLabelText(/Import a journey/), journeyFile());
+  const draft = await screen.findByRole("button", { name: "Create separate draft" });
+  const title = screen.getByLabelText("Brief title");
+  await user.type(title, "Returns");
+  const create = screen.getByRole("button", { name: "Create brief" });
+  let openNow!: () => void;
+  let createNow!: () => void;
+  const opening = new Promise<void>(resolve => { openNow = resolve; });
+  const creating = new Promise<void>(resolve => { createNow = resolve; });
+  const getBrief = api.getBrief;
+  const createBrief = api.createBrief;
+  const open = vi.spyOn(api, "getBrief").mockImplementationOnce(async (...args) => {
+    await opening;
+    return getBrief(...args);
+  });
+  vi.spyOn(api, "createBrief").mockImplementation(async (...args) => {
+    await creating;
+    return createBrief(...args);
+  });
+  await click("Open brief: Checkout brief");
+  expect(open).toHaveBeenCalledWith(RUNTIME_PROJECT_ID, BRIEF_ID);
+  await user.click(title);
+  await user.keyboard("{Enter}");
+  await user.click(create);
+  await user.click(draft);
+  const blocked = create.hasAttribute("disabled") && draft.hasAttribute("disabled");
+  await act(async () => openNow());
+  await user.type(await screen.findByLabelText(/Feedback \(required/), "Check the refund");
+  await act(async () => createNow());
+  expect(screen.getByDisplayValue("Check the refund")).toBeVisible();
+  expect(blocked).toBe(true);
+  expect(api.state.createInputs).toHaveLength(0);
+  await click("Request changes");
+  await waitFor(() => expect(api.state.reviews.get(BRIEF_ID)?.[0]?.feedback).toBe("Check the refund"));
+  await click("Project contents");
+  await user.click(screen.getByText("Create or import a document"));
+  expect(screen.getByDisplayValue("Returns")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Create separate draft" })).toBeEnabled();
+  await click("Create brief");
+  expect(await screen.findByLabelText("Title")).toHaveValue("Returns");
+  expect(api.state.createInputs).toEqual([expect.objectContaining({ title: "Returns" })]);
+});
+
+it("preserves staged input while browsing other documents and clears only the submitted form", async () => {
+  const { api, user, click, checkHidden } = await openBrief();
+  await click("Project contents");
+  await user.click(screen.getByText("Create or import a document"));
+  const file = journeyFile();
   await user.upload(screen.getByLabelText(/Import a journey/), file);
   await screen.findByRole("button", { name: "Create separate draft" });
   await checkHidden("import", false);
