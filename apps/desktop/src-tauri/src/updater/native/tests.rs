@@ -12,6 +12,7 @@ fn manifest() -> ChannelManifest {
 
 #[test]
 fn offers_are_private_to_the_checking_window_expire_and_cannot_replay() {
+    let coordinator = Coordinator::default();
     let offer = Offer::new("hub", manifest());
     let view = serde_json::to_value(offer.view()).unwrap();
     assert_eq!(view.as_object().unwrap().len(), 4);
@@ -22,17 +23,17 @@ fn offers_are_private_to_the_checking_window_expire_and_cannot_replay() {
     let id = offer.id.clone();
     let mut slot = Some(offer);
     assert_eq!(
-        Offer::accept(&mut slot, "hub", "forged").err(),
+        coordinator.accept(&mut slot, "hub", "forged").err(),
         Some(Reject::Expired)
     );
     assert_eq!(
-        Offer::accept(&mut slot, "brief", &id).err(),
+        coordinator.accept(&mut slot, "brief", &id).err(),
         Some(Reject::Expired)
     );
-    let accepted = Offer::accept(&mut slot, "hub", &id).unwrap();
+    let accepted = coordinator.accept(&mut slot, "hub", &id).unwrap();
     assert_eq!(accepted.manifest, manifest());
     assert_eq!(
-        Offer::accept(&mut slot, "hub", &id).err(),
+        coordinator.accept(&mut slot, "hub", &id).err(),
         Some(Reject::Expired)
     );
     let mut old = Offer::new("hub", manifest());
@@ -40,10 +41,97 @@ fn offers_are_private_to_the_checking_window_expire_and_cannot_replay() {
     old.created -= OFFER_TTL;
     slot = Some(old);
     assert_eq!(
-        Offer::accept(&mut slot, "hub", &id).err(),
+        coordinator.accept(&mut slot, "hub", &id).err(),
         Some(Reject::Expired)
     );
     assert!(slot.is_none());
+}
+
+#[test]
+fn install_result_is_private_terminal_and_survives_a_lost_early_error_and_replays() {
+    use serde_json::{json, Value};
+    use tauri::test::{get_ipc_response, MockRuntime, INVOKE_KEY};
+    use tauri::{ipc::CallbackFn, webview::InvokeRequest};
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(Uuid::new_v4().to_string());
+    let app = mock_builder()
+        .manage(BackendState::new(
+            path.clone(),
+            std::sync::Arc::new(crate::auth::MemoryCredentialBackend::new()),
+        ))
+        .manage(CaptureState::new(path))
+        .manage(Channel(Err(Reject::Unconfigured)))
+        .invoke_handler(tauri::generate_handler![
+            updater_check,
+            updater_install,
+            updater_install_result,
+        ])
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let hub = WebviewWindowBuilder::new(&app, "hub", Default::default())
+        .build()
+        .unwrap();
+    let other = WebviewWindowBuilder::new(&app, "studio", Default::default())
+        .build()
+        .unwrap();
+    let state = app.state::<BackendState>();
+    let invoke = |window: &WebviewWindow<MockRuntime>, command: &str, body: Value| {
+        get_ipc_response(
+            window,
+            InvokeRequest {
+                cmd: command.to_owned(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: "http://tauri.localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_owned(),
+            },
+        )
+        .map(|response| response.deserialize::<Value>().unwrap())
+    };
+    let install = |id: &str| invoke(&hub, "updater_install", json!({"offerId":id})).unwrap_err();
+    let result = |window: &WebviewWindow<MockRuntime>, id: &str| {
+        invoke(window, "updater_install_result", json!({"offerId":id})).unwrap()
+    };
+    let offer = Offer::new("hub", manifest());
+    let id = offer.id.clone();
+    *state.updates.offer.try_lock().unwrap() = Some(offer);
+    assert!(result(&hub, &id).is_null());
+    {
+        let _active = state.updates.offer.try_lock().unwrap();
+        assert_eq!(install(&id)["code"], "update_busy");
+        assert!(
+            result(&hub, &id).is_null(),
+            "a duplicate must not end the active install"
+        );
+    }
+    assert_eq!(install(&id)["code"], "update_unconfigured");
+    assert!(state.updates.windows.lock().unwrap().is_none());
+    assert!(result(&other, &id).is_null());
+    assert!(result(&hub, "unknown").is_null());
+    assert_eq!(install(&id)["code"], "update_expired");
+    assert_eq!(
+        result(&hub, &id),
+        json!({"offer_id":id, "code":"update_unconfigured", "request_id":null})
+    );
+
+    let mut stale = Offer::new("hub", manifest());
+    let stale_id = stale.id.clone();
+    stale.created -= OFFER_TTL;
+    *state.updates.offer.try_lock().unwrap() = Some(stale);
+    assert!(result(&hub, &stale_id).is_null());
+    assert_eq!(install(&stale_id)["code"], "update_expired");
+    assert_eq!(result(&hub, &stale_id)["code"], "update_expired");
+    assert!(result(&hub, &id).is_null());
+
+    let replaced = Offer::new("hub", manifest());
+    let replaced_id = replaced.id.clone();
+    *state.updates.offer.try_lock().unwrap() = Some(replaced);
+    invoke(&hub, "updater_check", json!({})).unwrap();
+    assert_eq!(result(&hub, &replaced_id)["code"], "update_expired");
 }
 
 #[tokio::test]

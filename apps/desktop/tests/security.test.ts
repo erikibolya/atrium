@@ -147,10 +147,12 @@ describe("Tauri bridge IPC mapping", () => {
     const { bridge, calls } = setupBridge();
     await bridge.updaterCheck();
     await bridge.updaterInstall("offer-1");
+    await bridge.updaterInstallResult("offer-1");
     await bridge.updaterReady("request-1", false);
     expect(calls).toEqual([
       { command: "updater_check", args: undefined },
       { command: "updater_install", args: { offerId: "offer-1" } },
+      { command: "updater_install_result", args: { offerId: "offer-1" } },
       { command: "updater_ready", args: { requestId: "request-1", ready: false } },
     ]);
   });

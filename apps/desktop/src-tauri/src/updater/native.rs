@@ -1,5 +1,5 @@
 //! Native ownership of update offers and restart coordination across hidden and visible windows.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -64,12 +64,13 @@ impl Offer {
             size_bytes: self.manifest.platforms[PLATFORM_WINDOWS_NSIS].size_bytes,
         }
     }
+}
 
-    fn accept(slot: &mut Option<Self>, window: &str, id: &str) -> Result<Self, Reject> {
-        slot.take_if(|grant| grant.id == id && grant.window == window)
-            .filter(|grant| grant.created.elapsed() < OFFER_TTL)
-            .ok_or(Reject::Expired)
-    }
+#[derive(Clone, Serialize)]
+pub(crate) struct InstallResult {
+    offer_id: String,
+    request_id: Option<String>,
+    code: &'static str,
 }
 
 struct WindowCheck {
@@ -103,12 +104,40 @@ pub(crate) struct Coordinator {
     // Holding this lock across the operation serializes checks and installs.
     // No requests queue behind an install; each must start with a fresh check.
     offer: AsyncMutex<Option<Offer>>,
+    // At most one receipt per window. Polling must never contend for the install lock.
+    finished: Mutex<BTreeMap<String, InstallResult>>,
     windows: Mutex<Option<WindowCheck>>,
     changed: Notify,
     writes: RwLock<()>,
 }
 
 impl Coordinator {
+    fn finish(&self, offer: Offer, reason: Reject, request_id: Option<String>) {
+        if let Ok(mut finished) = self.finished.lock() {
+            finished.insert(
+                offer.window,
+                InstallResult {
+                    offer_id: offer.id,
+                    request_id,
+                    code: reason.code(),
+                },
+            );
+        }
+    }
+
+    fn accept(&self, slot: &mut Option<Offer>, window: &str, id: &str) -> Result<Offer, Reject> {
+        // Only consuming a native offer can publish a result. A busy, forged or
+        // replayed invocation cannot end or overwrite another attempt.
+        let offer = slot
+            .take_if(|grant| grant.id == id && grant.window == window)
+            .ok_or(Reject::Expired)?;
+        if offer.created.elapsed() >= OFFER_TTL {
+            self.finish(offer, Reject::Expired, None);
+            return Err(Reject::Expired);
+        }
+        Ok(offer)
+    }
+
     pub(crate) fn begin_work(&self) -> Result<RwLockReadGuard<'_, ()>, ApiErrorPayload> {
         self.writes.try_read().map_err(|_| Reject::Busy.into())
     }
@@ -238,7 +267,9 @@ pub(crate) async fn updater_check<R: Runtime>(
     state: State<'_, BackendState>,
 ) -> Result<Check, ApiErrorPayload> {
     let mut slot = state.updates.offer.try_lock().map_err(|_| Reject::Busy)?;
-    *slot = None;
+    if let Some(replaced) = slot.take() {
+        state.updates.finish(replaced, Reject::Expired, None);
+    }
     let mut status = updater_status_from_raw(raw_config(&app));
     let channel = app.state::<Channel>();
     let source = match &channel.0 {
@@ -278,6 +309,22 @@ pub(crate) fn updater_ready<R: Runtime>(
 }
 
 #[tauri::command]
+pub(crate) fn updater_install_result<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, BackendState>,
+    offer_id: String,
+) -> Option<InstallResult> {
+    state
+        .updates
+        .finished
+        .lock()
+        .ok()?
+        .get(window.label())
+        .filter(|result| result.offer_id == offer_id)
+        .cloned()
+}
+
+#[tauri::command]
 pub(crate) async fn updater_install<R: Runtime>(
     app: AppHandle<R>,
     window: WebviewWindow<R>,
@@ -287,9 +334,33 @@ pub(crate) async fn updater_install<R: Runtime>(
 ) -> Result<(), ApiErrorPayload> {
     let coordinator = &state.updates;
     let mut slot = coordinator.offer.try_lock().map_err(|_| Reject::Busy)?;
-    let offer = Offer::accept(&mut slot, window.label(), &offer_id)?;
+    let offer = coordinator.accept(&mut slot, window.label(), &offer_id)?;
+    // Keep the freeze until the outcome is readable, even if the command reply
+    // is lost. A successful Windows handoff exits instead of returning here.
+    let mut preparation = None;
+    let result = install(&app, &state, &capture, &offer, &mut preparation).await;
+    let request_id = preparation.as_ref().map(|request| request.id.clone());
+    coordinator.finish(
+        offer,
+        result.err().unwrap_or(Reject::InstallFailed),
+        request_id.clone(),
+    );
+    result.map_err(|reason| ApiErrorPayload {
+        request_id,
+        ..reason.into()
+    })
+}
+
+async fn install<'a, R: Runtime>(
+    app: &'a AppHandle<R>,
+    state: &'a BackendState,
+    capture: &CaptureState,
+    offer: &Offer,
+    preparation: &mut Option<Preparation<'a, R>>,
+) -> Result<(), Reject> {
+    let coordinator = &state.updates;
     if capture.recording() || state.is_exit_requested() {
-        return Err(Reject::WorkPending.into());
+        return Err(Reject::WorkPending);
     }
     let channel = app.state::<Channel>();
     let source = channel.0.as_ref().map_err(|reason| *reason)?;
@@ -312,12 +383,12 @@ pub(crate) async fn updater_install<R: Runtime>(
         .map_err(|_| Reject::ManifestInvalid)?
         .ok_or(Reject::NotNewer)?;
     let bytes = source.download(&offer.manifest).await?;
-    let _preparation = Preparation::start(&app, coordinator)?;
+    *preparation = Some(Preparation::start(app, coordinator)?);
     tokio::time::timeout(READY_TIMEOUT, coordinator.wait_until_ready())
         .await
         .map_err(|_| Reject::WorkPending)??;
     // Recheck the window inventory and the native recording state at hand-off.
-    let current = labels(&app);
+    let current = labels(app);
     let ready = coordinator
         .windows
         .lock()
@@ -325,16 +396,16 @@ pub(crate) async fn updater_install<R: Runtime>(
         .as_ref()
         .is_some_and(|check| check.windows == current && check.complete() == Ok(true));
     if !ready || capture.recording() || state.is_exit_requested() {
-        return Err(Reject::WorkPending.into());
+        return Err(Reject::WorkPending);
     }
     if offer.created.elapsed() >= OFFER_TTL {
-        return Err(Reject::Expired.into());
+        return Err(Reject::Expired);
     }
     // The pinned plugin verifies the version and signature again before handing
     // the bytes to NSIS. Windows exits the process only on a successful launch.
     if update.install(bytes).is_err() {
         state.set_update_exit(false);
-        return Err(Reject::InstallFailed.into());
+        return Err(Reject::InstallFailed);
     }
     Ok(())
 }

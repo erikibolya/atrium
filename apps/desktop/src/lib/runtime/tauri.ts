@@ -19,6 +19,7 @@ import type {
   AuthStatusView,
   ConnectionTest,
   DeepLinkAction,
+  DesktopInstallResult,
   DesktopRuntime,
   DesktopSettings,
   DesktopUpdateCheck,
@@ -218,6 +219,9 @@ export function createTauriNativeBridge(deps: TauriDeps = defaultDeps()): Native
     },
     updaterInstall(offerId: string) {
       return invoke<void>("updater_install", { offerId });
+    },
+    updaterInstallResult(offerId: string) {
+      return invoke<DesktopInstallResult | null>("updater_install_result", { offerId });
     },
     updaterReady(requestId: string, ready: boolean) {
       return invoke<void>("updater_ready", { requestId, ready });

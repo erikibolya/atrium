@@ -231,6 +231,13 @@ export interface DesktopUpdateCheck extends UpdaterStatus {
   offer: { id: string; version: string; notes: string; size_bytes: number } | null;
 }
 
+/** A terminal outcome for this window's single-use offer. No request until preparation. */
+export interface DesktopInstallResult {
+  offer_id: string;
+  request_id: string | null;
+  code: string;
+}
+
 export interface DeepLinkAction {
   window: WindowLabel;
   task_id?: string;
@@ -299,6 +306,7 @@ export interface NativeBridge {
   updaterStatus(): Promise<UpdaterStatus>;
   updaterCheck(): Promise<DesktopUpdateCheck>;
   updaterInstall(offerId: string): Promise<void>;
+  updaterInstallResult(offerId: string): Promise<DesktopInstallResult | null>;
   updaterReady(requestId: string, ready: boolean): Promise<void>;
   onEvent<T>(event: string, handler: (payload: T) => void): Promise<() => void>;
 }

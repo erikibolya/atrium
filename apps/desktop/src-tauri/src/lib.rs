@@ -345,6 +345,7 @@ pub fn run() {
             updater::updater_status,
             updater::native::updater_check,
             updater::native::updater_install,
+            updater::native::updater_install_result,
             updater::native::updater_ready,
             version::version_info,
             capture::commands::capture_capabilities,

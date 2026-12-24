@@ -564,6 +564,9 @@ export function createFakeRuntime(options: FakeRuntimeOptions = {}): FakeRuntime
     async updaterInstall() {
       throw { code: "update_unconfigured", message: "No test release configured." };
     },
+    async updaterInstallResult() {
+      return null;
+    },
     async updaterReady() {},
     async onEvent<T>(event: string, handler: (payload: T) => void) {
       const handlers = eventHandlers.get(event) ?? new Set();

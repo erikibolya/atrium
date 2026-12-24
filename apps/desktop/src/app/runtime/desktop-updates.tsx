@@ -17,6 +17,8 @@ interface UpdateActions {
 }
 
 const UpdateContext = React.createContext<UpdateActions | null>(null);
+const RECONCILE_MS = 30_000;
+const UPDATE_ERROR_CODE = /^update_[a-z_]{1,48}$/;
 
 export function useDesktopUpdates() {
   const actions = React.useContext(UpdateContext);
@@ -36,7 +38,7 @@ const errorMessages: Record<string, string> = {
 
 function failureCode(error: unknown) {
   const { code } = toApiErrorPayload(error);
-  return /^update_[a-z_]{1,48}$/.test(code) ? code : "update_unavailable";
+  return UPDATE_ERROR_CODE.test(code) ? code : "update_unavailable";
 }
 
 // Editors in portals are outside the shell's navigation guard. A modal must
@@ -64,6 +66,8 @@ export function DesktopUpdates({ native, windowLabel, children }: {
   const [pendingAtCheck, setPendingAtCheck] = React.useState(false);
   const [preparing, setPreparing] = React.useState<string | null>(null);
   const restartId = React.useRef<string | null>(null);
+  const finishedRestarts = React.useRef(new Set<string>());
+  const reconcileInstall = React.useRef<(() => void) | null>(null);
   const sequence = React.useRef(0);
   const busy = React.useRef(false);
   const returnFocus = React.useRef<HTMLElement | null>(null);
@@ -92,20 +96,27 @@ export function DesktopUpdates({ native, windowLabel, children }: {
       });
   }, [native]);
 
+  const finishRestart = React.useCallback((id: string) => {
+    finishedRestarts.current.add(id);
+    if (restartId.current === id) {
+      restartId.current = null;
+      setPreparing(null);
+    }
+  }, []);
+
   React.useEffect(() => {
     let active = true;
     const listeners = [
       native.onEvent<string>(SETTINGS_EVENTS.prepareUpdate, (id) => {
-        if (active && typeof id === "string" && id) {
+        if (active && typeof id === "string" && id && !restartId.current && !finishedRestarts.current.has(id)) {
           restartId.current = id;
           setPreparing(id);
         }
       }),
       native.onEvent<string>(SETTINGS_EVENTS.finishUpdate, (id) => {
-        if (active && restartId.current === id) {
-          restartId.current = null;
-          setPreparing(null);
-        }
+        if (!active || typeof id !== "string" || !id || finishedRestarts.current.has(id)) return;
+        finishRestart(id);
+        reconcileInstall.current?.();
       }),
     ];
     if (windowLabel === "hub") {
@@ -116,7 +127,7 @@ export function DesktopUpdates({ native, windowLabel, children }: {
       sequence.current++;
       for (const listener of listeners) void listener.then((dispose) => dispose()).catch(() => undefined);
     };
-  }, [check, native, windowLabel]);
+  }, [check, finishRestart, native, windowLabel]);
 
   // The Capture paste handler and workspace shortcuts listen on window, outside
   // Radix focus management. Suspend them before acknowledging the freeze.
@@ -144,16 +155,27 @@ export function DesktopUpdates({ native, windowLabel, children }: {
       if (restartId.current !== preparing) return;
       void native.updaterReady(preparing, ready).catch((cause) => {
         if (restartId.current !== preparing || failureCode(cause) !== "update_expired") return;
-        restartId.current = null;
-        setPreparing(null);
+        finishRestart(preparing);
+        reconcileInstall.current?.();
       });
     };
     acknowledge();
     // Native accepts duplicate replies throughout installer handoff. If finish-update
     // is lost, repeat the vote until native confirms the request has expired.
-    const timer = window.setInterval(acknowledge, 30_000);
+    const timer = window.setInterval(acknowledge, RECONCILE_MS);
     return () => window.clearInterval(timer);
-  }, [native, preparing, draftDirty]);
+  }, [native, preparing, draftDirty, finishRestart]);
+
+  // A download can fail before prepare-update. Retry even when a previous
+  // lookup never replied. Time passing says nothing about a slow installer.
+  React.useEffect(() => {
+    if (!installing) return;
+    const timer = window.setInterval(() => reconcileInstall.current?.(), RECONCILE_MS);
+    return () => {
+      window.clearInterval(timer);
+      reconcileInstall.current = null;
+    };
+  }, [installing]);
 
   const actions = React.useMemo(() => ({
     check, setDraftDirty, isRestarting: () => restartId.current !== null,
@@ -170,17 +192,34 @@ export function DesktopUpdates({ native, windowLabel, children }: {
     }
     busy.current = true;
     setInstalling(true);
-    try {
-      await native.updaterInstall(offer.id);
-      // On Windows a successful hand-off exits this process. A return here is
-      // never proof that the replacement binary has started.
-      setError("update_install_failed");
-    } catch (cause) {
-      setError(failureCode(cause));
-    } finally {
+    // Rust issues a fresh, one-shot offer per check. Also compare the local
+    // attempt so a late command or lookup cannot settle a subsequent install.
+    const complete = (code: string, requestId?: string | null) => {
+      if (reconcileInstall.current !== reconcile) return;
+      reconcileInstall.current = null;
+      if (requestId) finishRestart(requestId);
+      setError(code);
       setInstalling(false);
       setConfirmed(false);
       busy.current = false;
+    };
+    const reconcile = () => {
+      void native.updaterInstallResult(offer.id).then((outcome) => {
+        if (outcome?.offer_id === offer.id && UPDATE_ERROR_CODE.test(outcome.code)) {
+          complete(outcome.code, outcome.request_id);
+        }
+      }).catch(() => { /* An interrupted lookup is not a terminal result. */ });
+    };
+    reconcileInstall.current = reconcile;
+    try {
+      await native.updaterInstall(offer.id);
+      // On Windows a successful hand-off exits this process.
+      complete("update_install_failed");
+    } catch (cause) {
+      if (reconcileInstall.current !== reconcile) return;
+      const { code, request_id } = toApiErrorPayload(cause);
+      if (UPDATE_ERROR_CODE.test(code)) complete(code, request_id);
+      else reconcile();
     }
   };
   const close = () => {
