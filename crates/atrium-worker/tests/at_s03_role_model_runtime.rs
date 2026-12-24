@@ -475,6 +475,167 @@ fn http_executor_for(base_url: String) -> AtriumExecutor {
     ))
 }
 
+async fn run_v2_review(
+    config: FakeServerConfig,
+) -> (
+    FakeOpenCodeServer,
+    atrium_worker::runtime::CommandExecutionResult,
+) {
+    let server = FakeOpenCodeServer::start(FakeServerConfig {
+        version: "2.5.1".into(),
+        primary_agents: vec!["build".into(), "custom-review".into()],
+        summary: approve_json(),
+        ..config
+    })
+    .await
+    .unwrap();
+    let env = TestEnv::new("v2-review-policy");
+    env.init_repo(PROJECT_ID);
+    let mut payload = run_task_payload(Some(&verify_ok_command()));
+    payload.model = Some("anthropic/claude-test".into());
+    payload.reviewer = Some(agent_config(
+        "reviewer",
+        "vera",
+        "custom-review",
+        Some("anthropic/claude-test"),
+        RunTaskModelSource::Role,
+    ));
+    let (context, mut receiver) = context_for(
+        &env.services(),
+        CommandPayload::RunTask(payload),
+        Cancellation::new(),
+    );
+    let (execution, _) = run_context(
+        http_executor_for(server.base_url().to_owned()),
+        context,
+        &mut receiver,
+    )
+    .await;
+    (server, execution)
+}
+
+#[tokio::test]
+async fn v2_reviewer_restricts_a_mutation_capable_primary_only_for_review() {
+    let (server, execution) = run_v2_review(FakeServerConfig::default()).await;
+    assert_eq!(
+        execution.status,
+        CommandResultStatus::Succeeded,
+        "{:?}",
+        execution.error
+    );
+    let requests = server.requests();
+    let creates: Vec<_> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, req)| req.method == "POST" && req.path == "/api/session")
+        .map(|(i, req)| {
+            (
+                i,
+                serde_json::from_str::<serde_json::Value>(&req.body).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(creates.len(), 2);
+    assert!(creates[0].1.get("permissions").is_none());
+    let rules = creates[1].1["permissions"]
+        .as_array()
+        .expect("review policy");
+    assert_eq!(
+        rules[0],
+        json!({"action":"*","resource":"*","effect":"deny"})
+    );
+    for action in ["read", "glob", "grep"] {
+        assert!(rules.contains(&json!({"action":action,"resource":"*","effect":"allow"})));
+    }
+    for path in ["*.env", "restricted.txt"] {
+        assert!(rules.contains(&json!({"action":"read","resource":path,"effect":"deny"})));
+    }
+    assert!(rules.iter().all(|rule| rule["effect"] == "deny"
+        || matches!(rule["action"].as_str(), Some("read" | "glob" | "grep"))));
+    let review = &requests[creates[1].0 + 1..];
+    let index = |method: &str, suffix: &str| {
+        review
+            .iter()
+            .position(|r| r.method == method && r.path.ends_with(suffix))
+            .unwrap()
+    };
+    let agent = index("POST", "/agent");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&review[agent].body).unwrap()["agent"],
+        "custom-review"
+    );
+    let verify = index("GET", "/api/session/ses_fake_1");
+    assert!(
+        agent < verify && index("POST", "/model") < verify && verify < index("POST", "/prompt")
+    );
+}
+
+async fn assert_review_policy_failure(config: FakeServerConfig, after_selection: bool) {
+    let (server, execution) = run_v2_review(config).await;
+    let requests = server.requests();
+    let review = &requests[requests
+        .iter()
+        .rposition(|r| r.path == "/api/session")
+        .unwrap()..];
+    assert!(
+        !review.iter().any(|r| r.path.ends_with("/prompt")),
+        "unprotected review was prompted"
+    );
+    assert_eq!(
+        review.iter().any(|r| r.path.ends_with("/model")),
+        after_selection
+    );
+    assert_eq!(server.abort_count(), 1);
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let result = expect_run_result(&execution);
+    assert_eq!(
+        result.failure.as_ref().unwrap().reason,
+        WireFailureReason::ReviewerConfigFailed
+    );
+    assert!(result.reviewer.as_ref().unwrap().verdict.is_none());
+    assert!(
+        result.agent.as_ref().unwrap().stats["ai_usage"]
+            .get("reviewer")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn v2_reviewer_stops_if_creation_ignores_permissions() {
+    assert_review_policy_failure(
+        FakeServerConfig {
+            ignore_permissions: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn v2_reviewer_stops_if_selection_drops_permissions() {
+    assert_review_policy_failure(
+        FakeServerConfig {
+            drop_permissions_on_read: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn v2_reviewer_stops_if_selection_appends_a_write_grant() {
+    assert_review_policy_failure(
+        FakeServerConfig {
+            append_edit_on_read: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn v2_uses_available_role_agents_and_stops_before_prompt_for_missing_custom_agents() {
     for (builder, reviewer, registered, expected, failure) in [
@@ -555,6 +716,14 @@ async fn v2_uses_available_role_agents_and_stops_before_prompt_for_missing_custo
             execution.error
         );
         let requests = server.requests();
+        if failure.is_none() {
+            let review = requests.iter().rfind(|r| r.path == "/api/session").unwrap();
+            let session: serde_json::Value = serde_json::from_str(&review.body).unwrap();
+            assert_eq!(
+                session["permissions"][0],
+                json!({"action":"*","resource":"*","effect":"deny"})
+            );
+        }
         let agents: Vec<_> = requests
             .iter()
             .filter(|r| r.method == "POST" && r.path.ends_with("/agent"))

@@ -1,7 +1,7 @@
 //! Resolve Atrium role defaults separately from `OpenCode`'s per-location agent IDs.
 use super::{
     CancelToken, CreateSessionRequest, Duration, OpenCodeClient, OpenCodeError, OpenCodeResult,
-    TokioInstant,
+    TokioInstant, Value, reviewer,
 };
 use serde::Deserialize;
 
@@ -15,6 +15,8 @@ struct Agent {
     id: String,
     mode: String,
     hidden: bool,
+    #[serde(default)]
+    permissions: Value,
 }
 
 impl Agent {
@@ -29,16 +31,16 @@ fn unavailable() -> OpenCodeError {
     )
 }
 
-fn choose(
-    catalog: &[Agent],
+fn choose<'a>(
+    catalog: &'a [Agent],
     requested: &str,
     role: &str,
     read_only: bool,
     worker_agent: Option<&str>,
-) -> OpenCodeResult<Option<String>> {
+) -> OpenCodeResult<Option<&'a Agent>> {
     if let Some(agent) = catalog.iter().find(|a| a.id == requested) {
         return if agent.selectable() {
-            Ok(Some(agent.id.clone()))
+            Ok(Some(agent))
         } else {
             Err(unavailable())
         };
@@ -54,8 +56,11 @@ fn choose(
         worker_agent
     };
     match target {
-        Some(id) if catalog.iter().any(|a| a.id == id && a.selectable()) => Ok(Some(id.to_owned())),
-        Some(_) => Err(unavailable()),
+        Some(id) => catalog
+            .iter()
+            .find(|a| a.id == id && a.selectable())
+            .map(Some)
+            .ok_or_else(unavailable),
         // Let OpenCode apply the project's own default agent and permissions.
         None => Ok(None),
     }
@@ -69,8 +74,11 @@ impl OpenCodeClient {
         read_only: bool,
         cancel: &CancelToken,
     ) -> OpenCodeResult<Option<String>> {
-        let Some(requested) = request.agent.as_deref() else {
-            return Ok(None);
+        let review = read_only && role == "reviewer";
+        let requested = match request.agent.as_deref() {
+            Some(requested) => requested,
+            None if review => "reviewer",
+            None => return Ok(None),
         };
         let directory = request
             .working_directory
@@ -107,13 +115,18 @@ impl OpenCodeClient {
                 if agents.iter().any(|a| a.id == requested)
                     || ready.elapsed() >= Duration::from_millis(600)
                 {
-                    return choose(
+                    let selected = choose(
                         &agents,
                         requested,
                         role,
                         read_only,
                         self.resolved.config.agent.as_deref(),
-                    );
+                    )?;
+                    if review {
+                        let profile = selected.ok_or_else(reviewer::unavailable)?;
+                        self.bind_review(request, &profile.id, &profile.permissions)?;
+                    }
+                    return Ok(selected.map(|agent| agent.id.clone()));
                 }
             }
             if TokioInstant::now() >= deadline {
@@ -137,6 +150,7 @@ mod tests {
             id: "programmer".into(),
             mode: "subagent".into(),
             hidden: false,
+            permissions: Value::Null,
         };
         assert!(
             choose(
@@ -155,6 +169,7 @@ mod tests {
             id: "build".into(),
             mode: "primary".into(),
             hidden: false,
+            permissions: Value::Null,
         };
         assert!(
             choose(
@@ -169,7 +184,7 @@ mod tests {
         assert_eq!(
             choose(&[build], "programmer", "programmer", false, Some("build"))
                 .unwrap()
-                .as_deref(),
+                .map(|agent| agent.id.as_str()),
             Some("build")
         );
     }

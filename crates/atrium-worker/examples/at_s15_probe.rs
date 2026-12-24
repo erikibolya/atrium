@@ -4,7 +4,9 @@
 mod fallback;
 #[path = "../tests/p2_06_worker_support/mod.rs"]
 mod fixture;
-use atrium_contracts::worker::{CommandPayload, CommandResultStatus, WorkerRunEvent};
+use atrium_contracts::worker::{
+    CommandPayload, CommandResultStatus, RunTaskAgentConfig, WorkerRunEvent,
+};
 use atrium_worker::{
     executor::AtriumExecutor,
     opencode::{FakeRuntime, FakeScript, OpenCodeClient},
@@ -27,6 +29,15 @@ async fn main() {
     let mode = args.next().unwrap();
     let env = fixture::TestEnv::new("managed");
     let repo = env.init_repo(fixture::PROJECT_ID);
+    if mode == "review-policy" {
+        env.commit_file(&repo, ".gitignore", "ignored.txt\n", "ignore review marker");
+        env.commit_file(
+            &repo,
+            "restricted.txt",
+            "PRIVATE_FIXTURE",
+            "restricted read",
+        );
+    }
     if matches!(mode.as_str(), "policy" | "clean") {
         let marker = (mode == "policy").then(|| project_plugin(&env, &repo, port));
         for setting in ["off", "shadow", "enforce"] {
@@ -51,19 +62,28 @@ async fn run(
 ) {
     assert!(matches!(
         mode,
-        "off" | "enforce" | "shadow" | "kill" | "qa" | "reviewed"
+        "off" | "enforce" | "shadow" | "kill" | "qa" | "reviewed" | "review-policy"
     ));
     let active = matches!(mode, "enforce" | "shadow" | "reviewed");
     let model = "deepseek/deepseek-flash";
-    let owner = json!({
+    let mut owner = json!({
         "model": model,
         "providers": {"deepseek": {
             "package": "@opencode/ai/providers/openai-compatible",
             "settings": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey":"local-dummy"},
             "models": {"deepseek-flash": {"name": "Local"}, "fixture-review": {"name": "Local reviewer"}}
         }}
-    })
-    .to_string();
+    });
+    if mode == "review-policy" {
+        owner["agents"] = json!({"custom-review":{
+            "mode":"primary",
+            "permissions":[
+                {"action":"*","resource":"*","effect":"allow"},
+                {"action":"read","resource":"*restricted.txt","effect":"deny"}
+            ]
+        }});
+    }
+    let owner = owner.to_string();
     let config = env.fixture_home.join("opencode.json");
     fs::write(&config, &owner).unwrap();
     let services = env.services_with_extra_env(&[
@@ -71,6 +91,8 @@ async fn run(
             "ATRIUM_WORKER_MODULATOR",
             if matches!(mode, "kill" | "qa" | "reviewed") {
                 "enforce"
+            } else if mode == "review-policy" {
+                "off"
             } else {
                 mode
             },
@@ -90,8 +112,18 @@ async fn run(
     if mode == "qa" {
         payload.task.role_key = Some("qa".into());
     }
-    if mode == "reviewed" {
+    let managed_review = matches!(mode, "reviewed" | "review-policy");
+    if managed_review {
         payload.reviewer_model = Some("deepseek/fixture-review".into());
+    }
+    if mode == "review-policy" {
+        payload.reviewer = Some(RunTaskAgentConfig {
+            role_key: Some("reviewer".into()),
+            agent_name: Some("custom-review".into()),
+            agent_id: None,
+            model: payload.reviewer_model.clone(),
+            model_source: None,
+        });
     }
     payload.limits.agent_timeout_ms = 30_000;
     let (mut context, mut rx) = fixture::context_for(
@@ -103,7 +135,7 @@ async fn run(
         Arc::make_mut(&mut context.command).run_id =
             Some(atrium_contracts::ids::RunId::parse(&run).unwrap());
     }
-    let executor = local_executor(active && !policy, None, mode == "reviewed");
+    let executor = local_executor(active && !policy, None, managed_review);
     let (result, events) = fixture::run_context(executor, context, &mut rx).await;
     assert_eq!(fs::read_to_string(config).unwrap(), owner);
     assert_eq!(

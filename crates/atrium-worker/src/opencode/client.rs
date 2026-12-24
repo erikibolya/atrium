@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use atrium_contracts::worker::{WorkerOpenCodeLive, WorkerOpenCodeLiveSession};
@@ -37,6 +37,7 @@ use super::sse::{SseItem, SseParser};
 mod agents;
 #[path = "capture.rs"]
 mod capture;
+mod reviewer;
 
 const JSON_ACCEPT: &str = "application/json";
 const SSE_ACCEPT: &str = "text/event-stream";
@@ -68,11 +69,15 @@ impl Drop for StreamAccounting<'_> {
 }
 
 /// Real `OpenCode` HTTP+SSE adapter.
+///
+/// Use a separate client for each reviewer phase. Resolving a V2 reviewer
+/// permanently binds this client to the resolved request and its permissions.
 pub struct OpenCodeClient {
     resolved: ResolvedConfig,
     redactor: Redactor,
     runner: Option<CommandRunner>,
     process_slot: Arc<ProcessSlot>,
+    review: OnceLock<reviewer::Review>,
     observed_stream_usage: Mutex<HashMap<String, UsageInfo>>,
 }
 
@@ -102,6 +107,7 @@ impl OpenCodeClient {
             redactor,
             runner: None,
             process_slot: Arc::new(ProcessSlot::default()),
+            review: OnceLock::new(),
             observed_stream_usage: Mutex::new(HashMap::new()),
         })
     }
@@ -119,6 +125,7 @@ impl OpenCodeClient {
             redactor,
             runner: Some(runner),
             process_slot: Arc::new(ProcessSlot::default()),
+            review: OnceLock::new(),
             observed_stream_usage: Mutex::new(HashMap::new()),
         })
     }
@@ -386,13 +393,27 @@ impl OpenCodeClient {
             })
             .transpose()?;
         let timeout = self.resolved.config.request_timeout;
-        let payload = json!({
+        let review = self.review.get();
+        let mut payload = json!({
             "location": { "directory": directory },
             "title": title,
         });
+        if let Some(review) = review {
+            if &review.request != request {
+                return Err(reviewer::unavailable());
+            }
+            payload["permissions"] = review.rules.clone();
+        }
         let response = self
             .post_json("create session", "/api/session", &payload, timeout, cancel)
-            .await?
+            .await
+            .map_err(|error| {
+                if review.is_some() {
+                    reviewer::permission_error(error)
+                } else {
+                    error
+                }
+            })?
             .ok_or_else(|| {
                 OpenCodeError::protocol("create session", "OpenCode returned an empty response")
             })?;
@@ -411,6 +432,12 @@ impl OpenCodeClient {
                 OpenCodeError::protocol("create session", "response did not contain a session id")
             })?;
         let id = validate_session_id(id)?;
+        if let Some(review) = review
+            && data.get("permissions") != Some(&review.rules)
+        {
+            self.abort_best_effort(&id).await;
+            return Err(reviewer::unavailable());
+        }
         let directory = data
             .get("location")
             .and_then(Value::as_object)
@@ -484,6 +511,12 @@ impl OpenCodeClient {
                     other => other,
                 });
             }
+        }
+        if let Some(review) = review
+            && let Err(error) = self.verify_review(review, &id, cancel).await
+        {
+            self.abort_best_effort(&id).await;
+            return Err(error);
         }
         Ok(session)
     }

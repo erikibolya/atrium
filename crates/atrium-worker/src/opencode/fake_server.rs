@@ -304,6 +304,8 @@ pub struct FakeServerConfig {
     pub ignore_permissions: bool,
     /// Simulate permissions dropped after model selection.
     pub drop_permissions_on_read: bool,
+    /// Simulate a later agent grant overriding otherwise intact session restrictions.
+    pub append_edit_on_read: bool,
     /// When false, `/api/info` returns 404 so the adapter exercises legacy `/global/health`.
     pub health_v2_available: bool,
     /// Number of initial `GET /api/session/{id}` polls that report `busy` (poll-mode tests).
@@ -364,6 +366,7 @@ impl Default for FakeServerConfig {
             failed_outcome_from_call: None,
             ignore_permissions: false,
             drop_permissions_on_read: false,
+            append_edit_on_read: false,
             health_v2_available: true,
             poll_busy_polls: 0,
             slow_hold: Duration::from_secs(5),
@@ -607,7 +610,21 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) -> st
                 .config
                 .primary_agents
                 .iter()
-                .map(|id| serde_json::json!({"id": id, "mode":"primary", "hidden":false}))
+                // A selectable primary can have write access. Also model permissions
+                // inherited from the project that a review must not broaden.
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id, "mode":"primary", "hidden":false,
+                        "permissions": [
+                            {"action":"*","resource":"*","effect":"allow"},
+                            {"action":"read","resource":"*.env","effect":"ask"},
+                            {"action":"read","resource":"restricted.txt","effect":"deny"},
+                            {"action":"edit","resource":"*","effect":"allow"},
+                            {"action":"shell","resource":"*","effect":"allow"},
+                            {"action":"subagent","resource":"*","effect":"allow"}
+                        ]
+                    })
+                })
                 .collect();
             write_json(&mut stream, 200, "OK", &serde_json::json!({"data":data})).await?;
         }
@@ -787,6 +804,19 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) -> st
                 .await?;
             } else {
                 let mut payload = session_payload(&state.config, busy, stats_call);
+                if let Some(agent) = state.requests.lock().ok().and_then(|requests| {
+                    let selection = requests
+                        .iter()
+                        .rev()
+                        .take_while(|r| r.path != "/api/session")
+                        .find(|r| r.method == "POST" && r.path.ends_with("/agent"))?;
+                    serde_json::from_str::<serde_json::Value>(&selection.body)
+                        .ok()?
+                        .get("agent")
+                        .cloned()
+                }) {
+                    payload["data"]["agent"] = agent;
+                }
                 if !state.config.drop_permissions_on_read
                     && !state.config.ignore_permissions
                     && let Some(rules) = state.requests.lock().ok().and_then(|requests| {
@@ -801,6 +831,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) -> st
                     })
                 {
                     payload["data"]["permissions"] = rules;
+                    if state.config.append_edit_on_read
+                        && let Some(rules) = payload["data"]["permissions"].as_array_mut()
+                    {
+                        rules.push(
+                            serde_json::json!({"action":"edit","resource":"*","effect":"allow"}),
+                        );
+                    }
                 }
                 write_json(&mut stream, 200, "OK", &payload).await?;
             }
