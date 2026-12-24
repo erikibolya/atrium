@@ -39,6 +39,18 @@ fn at(seconds: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(BASE_UNIX + seconds).expect("fixed timestamp")
 }
 
+// Establish both participants before taking a row lock or racing claims. A lazy
+// connection handshake under load must not decide the order of the transactions.
+async fn concurrent_claim_pool(url: &str) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .min_connections(2)
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(url)
+        .await
+        .expect("establish both claim connections")
+}
+
 fn enabled_settings() -> Value {
     json!({
         "escalation": {
@@ -3877,9 +3889,16 @@ async fn concurrent_approval_revocation_prevents_escalated_dispatch() {
     assert_eq!(escalation_count(&pool, task_id).await, 1);
     assert_eq!(unconsumed_escalated_run_id(&pool, task_id).await, None);
 
+    // Keep an independent observer for the full lock wait. Do not borrow
+    // connections from the competing transactions on every probe.
+    let mut observer = pool.acquire().await.expect("project lock observer");
+    let participants = concurrent_claim_pool(db.url()).await;
     // Transaction one stages an approval revocation and keeps the project row locked without
     // committing yet.
-    let mut revocation = pool.begin().await.expect("begin revocation transaction");
+    let mut revocation = participants
+        .begin()
+        .await
+        .expect("begin revocation transaction");
     sqlx::query("UPDATE projects SET settings = $2 WHERE id = $1")
         .bind(project)
         .bind(Json(json!({
@@ -3897,7 +3916,7 @@ async fn concurrent_approval_revocation_prevents_escalated_dispatch() {
     // Transaction two (the claim) must serialize on the project row before re-reading the
     // escalation policy. If it read the old approved-model snapshot first, it would dispatch the
     // stronger model after revocation commits.
-    let claim_service = QueueService::new(pool.clone());
+    let claim_service = QueueService::new(participants.clone());
     let claim_task = tokio::spawn(async move {
         claim_service
             .claim_next(&ClaimContext {
@@ -3923,7 +3942,7 @@ async fn concurrent_approval_revocation_prevents_escalated_dispatch() {
                    AND query ILIKE '%FROM projects%'\
              )",
         )
-        .fetch_one(&pool)
+        .fetch_one(&mut *observer)
         .await
         .expect("project lock waiter probe");
         if waiting {
@@ -3945,6 +3964,8 @@ async fn concurrent_approval_revocation_prevents_escalated_dispatch() {
         .await
         .expect("concurrent claim task should not panic")
         .expect("concurrent retry should be claimed");
+    drop(observer);
+    participants.close().await;
     let second_run = second.run.as_ref().expect("second run");
     assert_eq!(second_run.attempt_number, 2);
     assert!(second_run.escalation_model.is_none());
@@ -5126,10 +5147,13 @@ async fn competing_escalation_claims_reserve_budget_and_only_one_applies() {
 
     // Both retries are claimable concurrently. The project budget covers only one 500000-micro
     // escalation, so the claim transaction must reserve it and invalidate the competing claim.
+    let participants = concurrent_claim_pool(db.url()).await;
+    let service = QueueService::new(participants.clone());
     let (claimed_a, claimed_b) = tokio::join!(
         try_claim_next(&service, worker_a, project, at(3)),
         try_claim_next(&service, worker_b, project, at(3)),
     );
+    participants.close().await;
     let claimed_a = claimed_a.expect("worker A should claim one retry");
     let claimed_b = claimed_b.expect("worker B should claim one retry");
     assert_ne!(
