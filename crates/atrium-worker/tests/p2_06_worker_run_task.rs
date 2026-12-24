@@ -350,10 +350,12 @@ async fn full_run_task_success_commits_verifies_reviews_and_cleans_worktree() {
 async fn build_capacity_limits_concurrent_verify_stages_and_releases_the_slot() {
     let env = TestEnv::new("build-capacity");
     let _repo = env.init_repo(PROJECT_ID);
+    // Let the test release verification explicitly. A fixed sleep can finish
+    // before the test thread runs, or Git can consume the whole observation window.
     let command = if cfg!(windows) {
-        "ping -n 3 127.0.0.1 >NUL"
+        "for /L %i in (1,1,60) do @if not exist ..\\.verify-release ping -n 2 127.0.0.1 >NUL"
     } else {
-        "sleep 2"
+        "until test -f ../.verify-release; do sleep 0.05; done"
     };
     let fake = Arc::new(FakeRuntime::with_scripts(vec![
         FakeScript::success("Implemented the feature.")
@@ -369,18 +371,15 @@ async fn build_capacity_limits_concurrent_verify_stages_and_releases_the_slot() 
     );
     let limiter = services.build_limiter();
     assert_eq!(limiter.available_slots(), 1);
-    let run = tokio::spawn(async move {
-        run_context(
-            AtriumExecutor::with_runtime(runtime),
-            context,
-            &mut receiver,
-        )
-        .await
-    });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while limiter.available_slots() > 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let run =
+        tokio::spawn(async move { AtriumExecutor::with_runtime(runtime).handle(context).await });
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(event) = receiver.recv().await {
+            if event.payload["signal"] == "verify.started" {
+                return;
+            }
         }
+        panic!("executor stopped before verification");
     })
     .await
     .expect("verify stage should acquire the single build slot");
@@ -388,11 +387,28 @@ async fn build_capacity_limits_concurrent_verify_stages_and_releases_the_slot() 
         limiter.try_acquire().is_none(),
         "second heavy stage must wait while verify holds the build slot"
     );
-    let (execution, events) = tokio::time::timeout(Duration::from_secs(15), run)
+    fs::write(
+        env.worktree_path()
+            .parent()
+            .unwrap()
+            .join(".verify-release"),
+        "",
+    )
+    .unwrap();
+    let execution = tokio::time::timeout(Duration::from_secs(60), run)
         .await
         .expect("run should finish")
         .expect("join");
-    assert_eq!(execution.status, CommandResultStatus::Succeeded);
+    assert_eq!(
+        execution.status,
+        CommandResultStatus::Succeeded,
+        "{:?}",
+        execution.error
+    );
+    let mut events = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        events.push(event);
+    }
     assert!(has_signal(&events, "verify.finished"));
     assert_eq!(
         limiter.available_slots(),

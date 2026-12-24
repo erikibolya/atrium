@@ -147,10 +147,10 @@ impl Cancellation {
 
     /// Waits until cancellation is requested.
     pub async fn cancelled(&self) {
+        let mut receiver = self.sender.subscribe();
         if self.is_cancelled() {
             return;
         }
-        let mut receiver = self.sender.subscribe();
         while receiver.changed().await.is_ok() {
             if *receiver.borrow() {
                 return;
@@ -2622,6 +2622,9 @@ async fn submit_result_with_retry(
     let mut retries = 0usize;
     let mut backoff = INITIAL_BACKOFF;
     loop {
+        if state.fatal().is_some() || tokio::time::Instant::now() >= deadline {
+            return;
+        }
         let cancel_reason = effective_cancel_reason(cancellation, shutdown);
         if let Some(reason) = cancel_reason {
             // Never deliver a stale success/failure once cancellation was observed. Only actual
@@ -2696,7 +2699,19 @@ async fn submit_result_with_retry(
                 if request_has_ai_usage(&request) {
                     // Cancellation changes the kind of usage report we may deliver.
                     // It must never let a cancelled token bypass Retry-After.
-                    tokio::time::sleep(delay).await;
+                    let retry_at = tokio::time::Instant::now() + delay;
+                    tokio::select! {
+                        () = tokio::time::sleep_until(retry_at) => {}
+                        () = shutdown.cancelled() => {
+                            // Revocation overrides a previous command-level lease loss.
+                            if state.fatal().is_some()
+                                || shutdown.reason() != Some(CommandCancelReason::Shutdown)
+                            {
+                                return;
+                            }
+                            tokio::time::sleep_until(retry_at).await;
+                        }
+                    }
                 } else {
                     let _ = sleep_or_cancel(delay, cancellation).await;
                 }
@@ -3054,8 +3069,10 @@ fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
         shell: Some(if cfg!(windows) { "cmd" } else { "sh" }.to_owned()),
         labels: {
             let mut labels = config.capability_tags().to_vec();
-            if !labels.iter().any(|label| label == "verify-existing-v1") {
-                labels.push("verify-existing-v1".to_owned());
+            for label in ["verify-existing-v1", "design-model-v1"] {
+                if !labels.iter().any(|entry| entry == label) {
+                    labels.push(label.to_owned());
+                }
             }
             labels
         },

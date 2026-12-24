@@ -320,6 +320,7 @@ struct FakeState {
     lease_lost: Mutex<HashSet<LeaseId>>,
     result_lease_lost: Mutex<HashSet<CommandId>>,
     result_failures_remaining: AtomicUsize,
+    result_retry_ms: AtomicUsize,
     event_failures_remaining: AtomicUsize,
     partial_ack: AtomicBool,
     result_attempts: Mutex<Vec<(CommandId, CommandResultRequest)>>,
@@ -347,6 +348,7 @@ impl FakeState {
             lease_lost: Mutex::new(HashSet::new()),
             result_lease_lost: Mutex::new(HashSet::new()),
             result_failures_remaining: AtomicUsize::new(0),
+            result_retry_ms: AtomicUsize::new(375),
             event_failures_remaining: AtomicUsize::new(0),
             partial_ack: AtomicBool::new(false),
             result_attempts: Mutex::new(Vec::new()),
@@ -531,7 +533,7 @@ impl FakeState {
                                 "message": "Try again.",
                                 "request_id": REQUEST_ID,
                                 "retryable": true,
-                                "details": { "retry_after_ms": 375 }
+                                "details": { "retry_after_ms": self.result_retry_ms.load(Ordering::SeqCst) }
                             }
                         }),
                     );
@@ -1445,6 +1447,46 @@ impl CommandHandler for CancelledUsageHandler {
             result
         })
     }
+}
+
+#[tokio::test]
+async fn revocation_interrupts_cancelled_usage_backoff_without_another_delivery() {
+    let server = FakeWorkerServer::start().await;
+    let fixture = RuntimeFixture::new("cancelled-revocation");
+    let command = id_command(0x2a);
+    let lease = id_lease(0x2a);
+    server.push_command(sample_envelope(command, lease, 120));
+    server.set_lease_lost(lease);
+    server.set_result_failures(1);
+    server.state.result_retry_ms.store(30_000, Ordering::SeqCst);
+    let runtime = WorkerRuntime::new(
+        fixture.config(server.base_url()),
+        Arc::new(CancelledUsageHandler),
+    )
+    .unwrap();
+    let worker = tokio::spawn(async move { runtime.run_with_shutdown(Cancellation::new()).await });
+    assert!(
+        server
+            .wait_for(Duration::from_secs(8), |state| {
+                state
+                    .result_attempts
+                    .lock()
+                    .is_ok_and(|attempts| !attempts.is_empty())
+            })
+            .await
+    );
+    server.state.heartbeat_revoked.store(true, Ordering::SeqCst);
+    let error = tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("revocation must interrupt Retry-After")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        atrium_worker::runtime::RuntimeError::Revoked
+    ));
+    assert_eq!(server.result_attempts().len(), 1);
+    assert!(server.results().is_empty());
 }
 
 #[tokio::test]
