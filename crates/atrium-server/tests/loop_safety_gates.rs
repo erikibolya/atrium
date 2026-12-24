@@ -225,6 +225,7 @@ async fn scoped_resume_preserves_other_commands_across_ticks_pauses_and_restarts
     let held = seed_task(&app.pool, project, "Already queued", "ready", 0, 0, 3, 5).await;
     let selected = seed_task(&app.pool, project, "Only repair", "ready", 0, 0, 3, 5).await;
     let other = seed_task(&app.pool, project, "Do not schedule", "ready", 0, 0, 3, 5).await;
+    let review = seed_task(&app.pool, project, "Unrelated review", "review", 1, 0, 3, 5).await;
     let outside = seed_task(&app.pool, foreign, "Foreign", "ready", 0, 0, 3, 5).await;
     let worker = p7_03_support::seed_worker(&app.pool, "scope-worker").await;
     let queue = QueueService::new(app.pool.clone());
@@ -287,6 +288,7 @@ async fn scoped_resume_preserves_other_commands_across_ticks_pauses_and_restarts
     assert_eq!(pause.status, StatusCode::OK);
     for rejected in [
         json!({"expected_revision":4, "only_task_id":outside, "deadline_at":"2026-12-16T13:00:00.000Z"}),
+        json!({"expected_revision":4, "only_task_id":review, "deadline_at":"2026-12-16T13:00:00.000Z"}),
         json!({"expected_revision":4, "only_task_id":other, "resume_all_tasks":true}),
         json!({"expected_revision":3, "resume_all_tasks":true}),
         json!({"only_task_id":other}),

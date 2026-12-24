@@ -2154,6 +2154,9 @@ async fn load_project_agent_capacity_in_tx(
              UNION \
              SELECT wc.task_id FROM worker_commands wc \
              WHERE wc.kind = 'run_task' AND wc.status IN ('queued', 'claimed', 'running') \
+               AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=wc.project_id \
+                 AND wc.status='queued' AND pl.only_task_id IS NOT NULL \
+                 AND pl.only_task_id IS DISTINCT FROM wc.task_id) \
          ) \
          SELECT t.project_id, t.team_id, t.role_key, COUNT(*)::bigint AS active \
          FROM work JOIN tasks t ON t.id = work.task_id AND t.deleted_at IS NULL \

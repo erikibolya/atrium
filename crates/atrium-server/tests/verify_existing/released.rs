@@ -173,6 +173,15 @@ fn prepare(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verify_existing_upgrades_a_queued_child_and_closes_its_goal_only_after_the_approved_merge()
 {
+    Box::pin(check_released_merge(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_existing_renews_only_the_expired_selection_after_approval() {
+    Box::pin(check_released_merge(true)).await;
+}
+
+async fn check_released_merge(expire_during_review: bool) {
     let Some(db) = empty_test_db_or_skip("adopt-released").await else {
         return;
     };
@@ -255,6 +264,16 @@ async fn verify_existing_upgrades_a_queued_child_and_closes_its_goal_only_after_
         );
         assert!(prompt.contains(term), "missing {term}");
     }
+    if expire_during_review {
+        sqlx::query(
+            "UPDATE project_loops SET deadline_at=now()-interval '1 second' WHERE project_id=$1",
+        )
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+        supervisor.tick(OffsetDateTime::now_utc()).await.unwrap();
+    }
     let response = client
         .post(format!("{}/api/v1/runs/{run_id}/review", server.url))
         .headers(session.mutation_headers())
@@ -263,6 +282,53 @@ async fn verify_existing_upgrades_a_queued_child_and_closes_its_goal_only_after_
         .await
         .unwrap();
     assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    if expire_during_review {
+        let revision: i64 = sqlx::query_scalar(
+            "SELECT revision FROM project_loops WHERE project_id=$1 AND only_task_id=$2
+             AND state='stopped' AND stop_reason='deadline' AND EXISTS (
+               SELECT 1 FROM worker_commands WHERE run_id=$3 AND kind='merge_run' AND status='queued')",
+        )
+        .bind(project)
+        .bind(task)
+        .bind(run_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let url = format!("/api/v1/projects/{project}/loop/resume");
+        let deadline = p3_04_support::wire_timestamp_from_now(600);
+        for invalid in [
+            json!({"expected_revision":revision}),
+            json!({"expected_revision":revision,"deadline_at":deadline}),
+            json!({"only_task_id":task,"deadline_at":deadline}),
+            json!({"expected_revision":revision-1,"only_task_id":task,"deadline_at":deadline}),
+            json!({"expected_revision":revision,"only_task_id":task}),
+            json!({"expected_revision":revision,"only_task_id":task,"deadline_at":p3_04_support::wire_timestamp_from_now(90_000)}),
+            json!({"expected_revision":revision,"only_task_id":task,"deadline_at":deadline,
+                "verify_existing":{"expected_revision":21,"commit_sha":head,"evidence_ref":"ticket:123"}}),
+        ] {
+            let denied = send_json(
+                &app,
+                Method::POST,
+                &url,
+                session.mutation_headers(),
+                Some(&invalid),
+            )
+            .await;
+            assert!(denied.status.is_client_error(), "{}", denied.text);
+        }
+        let renewed = send_json(
+            &app,
+            Method::POST,
+            &url,
+            session.mutation_headers(),
+            Some(&json!({"expected_revision":revision,"only_task_id":task,"deadline_at":deadline})),
+        )
+        .await;
+        assert_eq!(renewed.status, 200, "{}", renewed.text);
+        assert_eq!(renewed.body["only_task_id"], json!(task));
+        assert_eq!(renewed.body["deadline_at"], deadline);
+        assert_eq!(renewed.body["revision"], revision + 1);
+    }
     wait_status(pool, task, "done").await;
     supervisor.tick(OffsetDateTime::now_utc()).await.unwrap();
     stop.cancel(CommandCancelReason::Shutdown);

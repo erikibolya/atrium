@@ -12,6 +12,7 @@ use atrium_contracts::ops::{
     LoopActionRequest, LoopCounts, LoopStopRequest, ProjectLoopState as WireProjectLoopState,
     ProjectLoopStopReason, ProjectLoopView,
 };
+use atrium_core::{TaskKind, TaskStatus};
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -242,8 +243,13 @@ async fn resume_options(
                 .filter(|task| task.project_id == project_id)
                 .ok_or_else(ApiError::not_found)?
         };
-        if task.status.as_str() != "ready"
-            || task.kind.as_str() != "implementation"
+        // Approval leaves the task in Review until its merge finishes. Only the
+        // current selection can renew that window, without a new admission.
+        let renew_review = task.status == TaskStatus::Review
+            && current.only_task_id == Some(task_id)
+            && body.verify_existing.is_none();
+        if (task.status != TaskStatus::Ready && !renew_review)
+            || task.kind != TaskKind::Implementation
             || !matches!(task.role_key.as_deref(), None | Some("programmer" | "qa"))
         {
             return Err(conflict_error(

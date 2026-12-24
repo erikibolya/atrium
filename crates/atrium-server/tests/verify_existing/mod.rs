@@ -130,6 +130,149 @@ async fn paused_admission(
     (session, project, task, other, body)
 }
 
+async fn scoped_recovery_fixture(
+    app: &TestApp,
+    slug: &str,
+) -> (atrium_server::queue::ClaimContext, Uuid, Uuid) {
+    let (session, project, task, held, body) = paused_admission(app, slug).await;
+    let pool = &app.pool;
+    support::db::clear_bootstrap_roster(pool, project).await;
+    sqlx::query(
+        "INSERT INTO agent_instances (id, project_id, role_key, name, status)
+         VALUES ($1, $2, 'programmer', 'Only programmer', 'active')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET role_key='programmer' WHERE id IN ($1,$2)")
+        .bind(task)
+        .bind(held)
+        .execute(pool)
+        .await
+        .unwrap();
+    let resume = send_json(
+        app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/loop/resume"),
+        session.mutation_headers(),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(resume.status, 200, "{}", resume.text);
+    let worker_id = p3_04_support::seed_worker(pool, slug).await;
+    sqlx::query("UPDATE workers SET capability_tags=ARRAY['verify-existing-v1'] WHERE id=$1")
+        .bind(worker_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let claim = atrium_server::queue::ClaimContext {
+        worker_id,
+        allowed_project_ids: vec![project],
+        supported_kinds: vec![atrium_server::queue::CommandKind::RunTask],
+        available_slots: 1,
+        now: OffsetDateTime::now_utc(),
+    };
+    (claim, task, held)
+}
+
+#[tokio::test]
+async fn verify_existing_requeues_expired_reservation_despite_held_programmer_work() {
+    let Some(db) = migrated_test_db_or_skip("adopt-held").await else {
+        return;
+    };
+    let pool = db.pool();
+    let app = TestApp::new(&db);
+    let (claim, task, held) = scoped_recovery_fixture(&app, "adopt-held").await;
+    let queue = QueueService::new(pool.clone());
+    sqlx::query(
+        "UPDATE budget_reservations SET expires_at=$2 WHERE task_id=$1 AND status='active'",
+    )
+    .bind(task)
+    .bind(claim.now)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(queue.claim_next(&claim).await.unwrap().is_none());
+    let cancelled: String =
+        sqlx::query_scalar("SELECT status FROM worker_commands WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(cancelled, "cancelled");
+    let tick = SupervisorService::new(pool.clone())
+        .tick(claim.now)
+        .await
+        .unwrap();
+    let plan = tick.plan.unwrap();
+    assert_eq!(plan.entries.len(), 1);
+    assert_eq!(plan.entries[0].task_id, task);
+    assert_eq!(plan.entries[0].reason, "new_enqueue");
+    let recovered = queue.claim_next(&claim).await.unwrap().unwrap();
+    assert_eq!(tick.enqueued_command_ids, [recovered.command.id]);
+    assert_eq!(recovered.command.task_id, Some(task));
+    assert_eq!(
+        recovered.command.payload["verify_existing_sha"],
+        "a".repeat(40)
+    );
+    assert_eq!(recovered.command.payload["inherited"], true);
+    let untouched: (String, i32, bool) = sqlx::query_as(
+        "SELECT status,attempt,payload='{}' AND claimed_at IS NULL FROM worker_commands WHERE task_id=$1",
+    )
+    .bind(held)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(untouched, ("queued".into(), 0, true));
+}
+
+#[tokio::test]
+async fn verify_existing_reclaims_a_released_pin_before_the_original_expiry() {
+    let Some(db) = migrated_test_db_or_skip("adopt-release").await else {
+        return;
+    };
+    let pool = db.pool();
+    let app = TestApp::new(&db);
+    let (mut claim, task, _) = scoped_recovery_fixture(&app, "adopt-release").await;
+    let queue = QueueService::new(pool.clone());
+    let first = queue.claim_next(&claim).await.unwrap().unwrap();
+    assert_eq!(first.command.task_id, Some(task));
+    claim.now += time::Duration::seconds(1);
+    assert!(claim.now < first.lease_expires_at);
+    let release = queue
+        .release_lease(&atrium_server::queue::ReleaseLeaseRequest {
+            command_id: first.command.id,
+            worker_id: claim.worker_id,
+            lease_id: first.lease_id,
+            lease_token: first.lease_token,
+            now: claim.now,
+        })
+        .await
+        .unwrap();
+    let replacement = release.recovered_commands[0].new_command_id.unwrap();
+    let retry = queue.claim_next(&claim).await.unwrap();
+    let state: (String, i32, i32, Option<String>) = sqlx::query_as(
+        "SELECT status,attempts_used,infra_attempts,needs_attention_reason FROM tasks WHERE id=$1",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(state, ("running".into(), 1, 1, None));
+    let retry = retry.unwrap();
+    assert_eq!(retry.command.id, replacement);
+    assert_eq!(retry.command.payload["inherited"], true);
+    for key in [
+        "verify_existing_sha",
+        "verification_settings",
+        "evidence_ref",
+    ] {
+        assert_eq!(retry.command.payload[key], first.command.payload[key]);
+    }
+}
+
 #[tokio::test]
 async fn verify_existing_rejects_another_selected_task_and_elapsed_deadline() {
     let Some(db) = migrated_test_db_or_skip("adopt-restricted").await else {

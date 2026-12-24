@@ -2038,6 +2038,8 @@ pub(crate) async fn eligible_existing_settings(
     {
         return Ok(None);
     }
+    // A released run retains its original expiry for late accounting. A server
+    // cancellation, however, can still be waiting for the worker to stop.
     let settings: Option<(String, String)> = sqlx::query_as(
         "SELECT default_branch, verify_command FROM projects WHERE id=$1 AND status='active' AND deleted_at IS NULL
          AND btrim(verify_command) <> ''
@@ -2046,7 +2048,8 @@ pub(crate) async fn eligible_existing_settings(
          AND NOT EXISTS (SELECT 1 FROM task_escalations WHERE task_id=$2
              AND escalated_run_id IS NULL AND invalidated_at IS NULL)
          AND NOT EXISTS (SELECT 1 FROM worker_commands WHERE task_id=$2 AND
-             (status IN ('claimed','running') OR lease_expires_at > $3 OR (status='queued' AND kind <> 'run_task')))",
+             (status IN ('claimed','running') OR (status='queued' AND kind <> 'run_task')
+              OR (lease_expires_at > $3 AND status NOT IN ('completed','failed'))))",
     )
     .bind(task.project_id)
     .bind(task.id)
