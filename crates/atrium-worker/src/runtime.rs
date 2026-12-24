@@ -2443,6 +2443,24 @@ fn trim_run_task_lists_to_fit(request: &mut CommandResultRequest) {
     }
 }
 
+fn retain_session_evidence(details: &mut serde_json::Map<String, Value>) {
+    // The server checks all copies of the diagnostics before releasing a
+    // reservation without an entry. Preserve contradictory evidence as well
+    // as a negative preflight result when shortening a large Git report.
+    details.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "model_session_started"
+                | "session_id"
+                | "reviewer_session_id"
+                | "reviewer_attempts"
+                | "reviewer_session_ids"
+                | "usage"
+                | "ai_usage"
+        )
+    });
+}
+
 fn fit_result_request(mut request: CommandResultRequest) -> CommandResultRequest {
     if result_envelope_size(&request) <= RESULT_ENVELOPE_TARGET_BYTES {
         return request;
@@ -2462,11 +2480,11 @@ fn fit_result_request(mut request: CommandResultRequest) -> CommandResultRequest
                 finding.message = bound_chars(&finding.message, 1_000);
             }
             if let Some(failure) = reviewer.failure.as_mut() {
-                failure.details.clear();
+                retain_session_evidence(&mut failure.details);
             }
         }
         if let Some(failure) = result.failure.as_mut() {
-            failure.diagnostics.clear();
+            retain_session_evidence(&mut failure.diagnostics);
             failure.message = bound_chars(&failure.message, 1_000);
         }
         if let Some(verify) = result.verify.as_mut() {
@@ -2663,7 +2681,11 @@ async fn submit_result_with_retry(
                 let delay = error
                     .retry_after_ms()
                     .map_or(backoff, Duration::from_millis)
-                    .clamp(INITIAL_BACKOFF, MAX_BACKOFF);
+                    .max(INITIAL_BACKOFF);
+                if delay >= deadline.saturating_duration_since(tokio::time::Instant::now()) {
+                    warn!(command_id = %command_id, "result retry would exceed the delivery window");
+                    return;
+                }
                 warn!(
                     command_id = %command_id,
                     error = %safe_error(&error),
@@ -2671,10 +2693,11 @@ async fn submit_result_with_retry(
                     retry_ms = millis_u64(delay),
                     "result submission failed; retrying idempotently"
                 );
-                if late_usage_cancel_reason(cancellation, shutdown).is_none() {
-                    // If cancellation arrives during retry backoff, loop back to the top so a
-                    // usage-bearing request is downgraded to a typed cancelled result and still
-                    // delivered instead of being dropped.
+                if request_has_ai_usage(&request) {
+                    // Cancellation changes the kind of usage report we may deliver.
+                    // It must never let a cancelled token bypass Retry-After.
+                    tokio::time::sleep(delay).await;
+                } else {
                     let _ = sleep_or_cancel(delay, cancellation).await;
                 }
                 backoff = delay.saturating_mul(2).min(MAX_BACKOFF);

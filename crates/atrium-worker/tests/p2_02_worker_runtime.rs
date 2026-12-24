@@ -269,6 +269,7 @@ impl CommandHandler for ScriptedHandler {
 
 #[derive(Clone)]
 struct RecordedRequest {
+    received_at: std::time::Instant,
     method: String,
     path: String,
     headers: HashMap<String, String>,
@@ -530,7 +531,7 @@ impl FakeState {
                                 "message": "Try again.",
                                 "request_id": REQUEST_ID,
                                 "retryable": true,
-                                "details": { "retry_after_ms": 10 }
+                                "details": { "retry_after_ms": 375 }
                             }
                         }),
                     );
@@ -809,6 +810,7 @@ async fn handle_fake_connection(stream: TcpStream, state: Arc<FakeState>) -> std
     let body = String::from_utf8_lossy(&body_bytes).into_owned();
     if let Ok(mut requests) = state.requests.lock() {
         requests.push(RecordedRequest {
+            received_at: std::time::Instant::now(),
             method: method.clone(),
             path: path.clone(),
             headers: headers.clone(),
@@ -1442,6 +1444,56 @@ impl CommandHandler for CancelledUsageHandler {
             ));
             result
         })
+    }
+}
+
+#[tokio::test]
+async fn cancelled_usage_honours_server_backoff_through_repeated_outages() {
+    let server = FakeWorkerServer::start().await;
+    let fixture = RuntimeFixture::new("cancelled-backoff");
+    let command = id_command(0x29);
+    let lease = id_lease(0x29);
+    server.push_command(sample_envelope(command, lease, 120));
+    server.set_lease_lost(lease);
+    server.set_result_failures(2);
+    let runtime = WorkerRuntime::new(
+        fixture.config(server.base_url()),
+        Arc::new(CancelledUsageHandler),
+    )
+    .unwrap();
+    let shutdown = Cancellation::new();
+    let stop = shutdown.clone();
+    let worker = tokio::spawn(async move { runtime.run_with_shutdown(stop).await });
+    assert!(
+        server
+            .wait_for(Duration::from_secs(8), |state| {
+                state
+                    .results
+                    .lock()
+                    .is_ok_and(|results| !results.is_empty())
+            })
+            .await
+    );
+    shutdown.cancel(CommandCancelReason::Shutdown);
+    worker.await.unwrap().unwrap();
+    let attempts = server.result_attempts();
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(server.results().len(), 1);
+    assert_eq!(attempts[0].1.status, CommandResultStatus::Cancelled);
+    assert_eq!(attempts[0].1.usage.as_ref().unwrap().cost_micros, 5);
+    assert!(attempts.iter().all(|attempt| attempt == &attempts[0]));
+    let times: Vec<_> = server
+        .requests()
+        .iter()
+        .filter(|request| request.path.ends_with("/result"))
+        .map(|request| request.received_at)
+        .collect();
+    assert_eq!(times.len(), 3);
+    for pair in times.windows(2) {
+        assert!(
+            pair[1].duration_since(pair[0]) >= Duration::from_millis(375),
+            "cancelled usage skipped the server's 375 ms retry interval: {times:?}"
+        );
     }
 }
 

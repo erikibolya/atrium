@@ -35,6 +35,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [[test]]
 name = "p4_02_worker_fake_adapter"
 path = "tests/p4_02_worker_fake_adapter.rs"

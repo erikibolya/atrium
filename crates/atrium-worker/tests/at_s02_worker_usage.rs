@@ -402,6 +402,7 @@ struct ReviewTestRuntime {
     cancel_during_correction: Option<Cancellation>,
     stop_calls: AtomicUsize,
     review_limits: std::sync::Mutex<Vec<Duration>>,
+    correction_stalled: tokio::sync::Notify,
     missing_terminal: bool,
     stats_outcome: Option<SessionOutcome>,
 }
@@ -414,6 +415,7 @@ impl ReviewTestRuntime {
             cancel_during_correction: None,
             stop_calls: AtomicUsize::new(0),
             review_limits: std::sync::Mutex::new(Vec::new()),
+            correction_stalled: tokio::sync::Notify::new(),
             missing_terminal: false,
             stats_outcome: None,
         }
@@ -479,6 +481,7 @@ impl OpenCodeRuntime for ReviewTestRuntime {
                 cancel.cancel(CommandCancelReason::ServerRequested);
             }
             // A stalled transcript must be bounded by the same deadline as the first review.
+            self.correction_stalled.notify_one();
             return Box::pin(std::future::pending());
         }
         self.inner.transcript(session_id, cancel)
@@ -712,28 +715,34 @@ async fn stalled_correction_transcript_obeys_original_review_deadline_and_retain
         None,
     ));
     let mut payload = run_task_payload(Some(&verify_ok_command()));
-    payload.limits.reviewer_timeout_ms = 4_000;
+    // Let real Git finish its post-review inspection even on a busy Windows
+    // host. Advance only the stalled transcript's timer, never the setup.
+    const LIMIT: Duration = Duration::from_secs(60);
+    payload.limits.reviewer_timeout_ms = LIMIT.as_millis() as u64;
     let (context, mut receiver) = context_for(
         &env.services(),
         CommandPayload::RunTask(payload),
         Cancellation::new(),
     );
-    let (execution, _) = tokio::time::timeout(
-        Duration::from_secs(30),
-        run_context(
-            AtriumExecutor::with_runtime(runtime.clone()),
-            context,
-            &mut receiver,
-        ),
-    )
-    .await
-    .expect("stalled transcript must be interrupted");
+    let mut run = Box::pin(run_context(
+        AtriumExecutor::with_runtime(runtime.clone()),
+        context,
+        &mut receiver,
+    ));
+    tokio::select! {
+        () = runtime.correction_stalled.notified() => (),
+        result = &mut run => panic!("expected a stalled correction, got {:?}", result.0.status),
+        () = tokio::time::sleep(Duration::from_secs(90)) => panic!("review did not reach correction"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(LIMIT).await;
+    tokio::time::resume();
+    let (execution, _) = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("stalled transcript must be interrupted");
     let limits = runtime.review_limits.lock().unwrap();
     assert_eq!(limits.len(), 2);
-    assert!(
-        limits[1] < limits[0] && limits[0] <= Duration::from_secs(4),
-        "{limits:?}"
-    );
+    assert!(limits[1] < limits[0] && limits[0] <= LIMIT, "{limits:?}");
     assert_eq!(execution.status, CommandResultStatus::Failed);
     assert_eq!(execution.error.as_ref().unwrap().code, "reviewer_timeout");
     assert_eq!(runtime.inner.recorded().aborts, ["fake-ses-3"]);

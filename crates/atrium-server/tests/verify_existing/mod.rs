@@ -748,6 +748,19 @@ async fn exercise(slug: &str) {
     git(&["checkout", "-b", &branch]);
     fs::write(repo.join("implementation.txt"), "existing\n").unwrap();
     git(&["add", "implementation.txt"]);
+    if slug == "adopt-missing-model" {
+        // 300 KiB of changed-file metadata, within the Git query cap but too
+        // large for the result envelope. Keep individual components short.
+        let nested = repo
+            .join("large")
+            .join("節".repeat(64))
+            .join("項".repeat(64));
+        fs::create_dir_all(&nested).unwrap();
+        for i in 0..800 {
+            fs::write(nested.join(format!("{i:04}.txt")), "x\n").unwrap();
+        }
+        git(&["add", "large"]);
+    }
     git(&["commit", "-m", "Existing implementation"]);
     let sha = fs::read_to_string(repo.join(".git/refs/heads").join(&branch))
         .unwrap()
@@ -1035,6 +1048,12 @@ async fn exercise(slug: &str) {
         }
         if slug == "adopt-missing-model" {
             assert_eq!(rows[0].1["result"]["verify"]["exit_code"], 0);
+            let result = &rows[0].1["result"];
+            assert!(result["changed_files"].as_array().unwrap().len() < 801);
+            assert_eq!(
+                result["failure"]["diagnostics"]["model_session_started"],
+                false
+            );
             assert_eq!(
                 rows[0].1["result"]["failure"]["reason"],
                 "reviewer_config_failed"
