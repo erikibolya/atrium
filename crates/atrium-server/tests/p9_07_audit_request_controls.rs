@@ -154,7 +154,7 @@ async fn create_and_complete_audit(
         .await
         .expect("claim audit task")
         .expect("audit task claimable");
-    assert_eq!(claimed.command.task_id, task_id);
+    assert_eq!(claimed.command.task_id, Some(task_id));
     let result_value = serde_json::to_value(audit_result(task_id, report)).expect("result json");
     service
         .complete_command(
@@ -531,14 +531,23 @@ async fn audit_request_creation_controls_auth_idempotency_list_and_mcp_parity() 
 
     // Orchestrator shortage blocks audit request creation with a conflict.
     let no_orch = seed_project(pool, "p907-req-no-orch", "No Orchestrator", owner).await;
-    sqlx::query(
+    let protected = sqlx::query(
         "UPDATE agent_instances SET status = 'disabled' \
          WHERE project_id = $1 AND role_key = 'orchestrator'",
     )
     .bind(no_orch)
     .execute(pool)
     .await
-    .expect("disable orchestrator");
+    .expect_err("the system-managed orchestrator cannot be disabled");
+    assert_eq!(
+        protected
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::code)
+            .as_deref(),
+        Some("23514")
+    );
+    // A legacy project without a bootstrap roster exercises the missing-agent guard.
+    support::db::clear_bootstrap_roster(pool, no_orch).await;
     let missing_orch = create_audit_request_http(&app, &owner_session, no_orch, &json!({})).await;
     missing_orch.assert_error(StatusCode::CONFLICT, "conflict");
     assert!(

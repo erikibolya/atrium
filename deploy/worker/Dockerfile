@@ -22,7 +22,10 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
 COPY crates ./crates
 ARG ATRIUM_BUILD_COMMIT=unknown
 ENV ATRIUM_BUILD_COMMIT=${ATRIUM_BUILD_COMMIT}
-RUN cargo build --release --locked -p atrium-worker --bin atrium-worker
+ARG CARGO_BUILD_JOBS=2
+RUN cargo build --jobs "$CARGO_BUILD_JOBS" --release --locked \
+    -p atrium-worker --bin atrium-worker \
+    -p atrium-renderer --bin atrium-renderer-static-html
 
 FROM debian:bookworm-slim
 RUN apt-get update \
@@ -34,7 +37,9 @@ RUN apt-get update \
     && chmod 0700 /var/lib/atrium-worker/data /var/lib/atrium-worker/tmp
 
 COPY --from=builder /workspace/target/release/atrium-worker /opt/atrium/bin/atrium-worker
-RUN chmod 0755 /opt/atrium/bin/atrium-worker
+COPY --from=builder /workspace/target/release/atrium-renderer-static-html /opt/atrium/bin/atrium-renderer-static-html
+COPY packages/atrium-modulator/src/ /opt/atrium/bin/atrium-modulator/
+RUN chmod 0755 /opt/atrium/bin/atrium-worker /opt/atrium/bin/atrium-renderer-static-html
 
 USER atrium-worker
 WORKDIR /var/lib/atrium-worker

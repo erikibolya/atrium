@@ -153,6 +153,11 @@ async fn new_project_seeds_active_guidelines_and_curator_updates_preserve_trust(
             .6
             .contains("acceptance criteria")
     );
+    assert!(
+        by_key["role-guidelines-designer"]
+            .6
+            .contains("Design Studio")
+    );
 
     // HTTP list/active reads expose all five Active defaults; each role slice sees project + role.
     let listed = send(
@@ -164,9 +169,12 @@ async fn new_project_seeds_active_guidelines_and_curator_updates_preserve_trust(
     )
     .await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
-    assert_eq!(listed.body["items"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        listed.body["items"].as_array().unwrap().len(),
+        CURATOR_GUIDELINES.len()
+    );
     let provider = ActiveKnowledgeProvider::new(app.pool.clone());
-    for role in ["programmer", "reviewer", "orchestrator", "qa"] {
+    for role in ["orchestrator", "designer", "programmer", "reviewer", "qa"] {
         let slice = provider
             .load_slice(project_id, Some(role))
             .await
@@ -195,7 +203,10 @@ async fn new_project_seeds_active_guidelines_and_curator_updates_preserve_trust(
         .expect("replay seed");
     assert_eq!(replay.action(), "skipped_existing");
     assert!(replay.documents().is_empty());
-    assert_eq!(guideline_rows(&app.pool, project_id).await.len(), 5);
+    assert_eq!(
+        guideline_rows(&app.pool, project_id).await.len(),
+        CURATOR_GUIDELINES.len()
+    );
 
     // The trusted curator can update an allowlisted guideline (including qa) with supersede history.
     let guideline = CURATOR_GUIDELINES
@@ -420,9 +431,14 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
     .execute(pool)
     .await
     .expect("apply current knowledge provenance migration");
+    let designer_backfill = include_str!("../migrations/0049_designer_orchestrator_singleton.sql");
+    sqlx::raw_sql(designer_backfill)
+        .execute(pool)
+        .await
+        .expect("apply designer guideline backfill");
 
     let empty_rows = guideline_rows(pool, empty_project).await;
-    assert_eq!(empty_rows.len(), 5);
+    assert_eq!(empty_rows.len(), 6);
     let keys: BTreeSet<&str> = empty_rows.iter().map(|row| row.0.as_str()).collect();
     assert_eq!(
         keys,
@@ -463,7 +479,7 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
         .list(&list_filter)
         .await
         .expect("backfilled knowledge list");
-    assert_eq!(listed.items.len(), 5);
+    assert_eq!(listed.items.len(), 6);
     assert!(listed.next_cursor.is_none());
     let mut seeded_doc_ids = BTreeSet::new();
     let mut seeded_history_ids = BTreeSet::new();
@@ -498,8 +514,8 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
             assert!(seeded_history_ids.insert(entry.id));
         }
     }
-    assert_eq!(seeded_doc_ids.len(), 5);
-    assert_eq!(seeded_history_ids.len(), 5);
+    assert_eq!(seeded_doc_ids.len(), 6);
+    assert_eq!(seeded_history_ids.len(), 6);
 
     let event_rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT event_id, resource_id FROM events \
@@ -509,7 +525,7 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
     .fetch_all(pool)
     .await
     .expect("seeded events");
-    assert_eq!(event_rows.len(), 5);
+    assert_eq!(event_rows.len(), 6);
     let mut seeded_event_ids = BTreeSet::new();
     for (event_id, resource_id) in &event_rows {
         assert!(
@@ -521,7 +537,7 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
         assert!(is_canonical_uuid_v7(&resource_id.to_string()));
         assert!(seeded_doc_ids.contains(&resource_id));
     }
-    assert_eq!(seeded_event_ids.len(), 5);
+    assert_eq!(seeded_event_ids.len(), 6);
 
     let audit_rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT id, target_id FROM audit_events \
@@ -531,7 +547,7 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
     .fetch_all(pool)
     .await
     .expect("seeded audit rows");
-    assert_eq!(audit_rows.len(), 5);
+    assert_eq!(audit_rows.len(), 6);
     let mut seeded_audit_ids = BTreeSet::new();
     for (audit_id, target_id) in &audit_rows {
         assert!(
@@ -543,7 +559,7 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
         assert!(is_canonical_uuid_v7(&target_id.to_string()));
         assert!(seeded_doc_ids.contains(&target_id));
     }
-    assert_eq!(seeded_audit_ids.len(), 5);
+    assert_eq!(seeded_audit_ids.len(), 6);
 
     // Audit/history/events exist once per seeded document and the proposed row stayed Proposed.
     let history_count: i64 = sqlx::query_scalar(
@@ -554,7 +570,7 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
     .fetch_one(pool)
     .await
     .expect("history count");
-    assert_eq!(history_count, 5);
+    assert_eq!(history_count, 6);
     let existing_history: i64 =
         sqlx::query_scalar("SELECT count(*) FROM knowledge_document_history WHERE project_id = $1")
             .bind(existing_project)
@@ -568,7 +584,11 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
         .execute(pool)
         .await
         .expect("rerun guideline backfill");
-    assert_eq!(guideline_rows(pool, empty_project).await.len(), 5);
+    sqlx::raw_sql(designer_backfill)
+        .execute(pool)
+        .await
+        .expect("rerun designer guideline backfill");
+    assert_eq!(guideline_rows(pool, empty_project).await.len(), 6);
     assert_eq!(guideline_rows(pool, existing_project).await.len(), 1);
     let history_after: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM knowledge_document_history \
@@ -578,7 +598,7 @@ async fn backfill_migration_seeds_only_empty_projects_idempotently_without_overw
     .fetch_one(pool)
     .await
     .expect("history after");
-    assert_eq!(history_after, 5);
+    assert_eq!(history_after, 6);
     let listed_after = service
         .list(&list_filter)
         .await

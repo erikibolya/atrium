@@ -1,5 +1,5 @@
 import * as React from "react";
-import { KeyRound, LogOut, Plus, Trash2 } from "lucide-react";
+import { KeyRound, LogOut, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
   Badge,
   Button,
@@ -22,14 +22,19 @@ import {
 import { useAuth } from "../../lib/auth/AuthContext";
 import { authErrorKey, normalizeServerUrl } from "../../lib/auth/validation";
 import { useI18n } from "../../lib/i18n";
+import type { ModelDefaultsApi } from "../../lib/models/model-defaults";
 import { useSettings } from "../../lib/settings/SettingsContext";
 import type { NotificationPreferences } from "../../lib/runtime/types";
 import { DEFAULT_NOTIFICATION_PREFERENCES } from "../../lib/runtime/types";
+import { AiModelsSettings } from "./ai-models-settings";
+import { useDesktopUpdates } from "./desktop-updates";
+import { version as desktopVersion } from "../../../package.json";
 
 export interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   permissionState?: string;
+  modelDefaultsApi: ModelDefaultsApi;
 }
 
 function FieldRow({
@@ -78,9 +83,15 @@ function Toggle({
   );
 }
 
-export function SettingsDialog({ open, onOpenChange, permissionState = "unavailable" }: SettingsDialogProps) {
+export function SettingsDialog({
+  open,
+  onOpenChange,
+  permissionState = "unavailable",
+  modelDefaultsApi,
+}: SettingsDialogProps) {
   const { t } = useI18n();
   const { settings, update } = useSettings();
+  const { check } = useDesktopUpdates();
   const auth = useAuth();
   const { toast } = useToast();
   const [tab, setTab] = React.useState("general");
@@ -240,6 +251,9 @@ export function SettingsDialog({ open, onOpenChange, permissionState = "unavaila
 
   return (
     <>
+      {(profileName || profileUrl || currentPassword || newPassword || confirmPassword ||
+        passwordStatus === "saving" || (open && (quietStart !== settings.notifications.quiet_hours_start ||
+        quietEnd !== settings.notifications.quiet_hours_end))) && <span hidden data-update-pending="true" />}
       <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogContent data-slot="settings-dialog" className="max-h-[90vh] max-w-xl overflow-y-auto">
           <DialogHeader>
@@ -253,6 +267,7 @@ export function SettingsDialog({ open, onOpenChange, permissionState = "unavaila
               <TabsTrigger value="account">{t("settings.tab.account")}</TabsTrigger>
               <TabsTrigger value="notifications">{t("settings.tab.notifications")}</TabsTrigger>
               <TabsTrigger value="profiles">{t("settings.tab.profiles")}</TabsTrigger>
+              <TabsTrigger value="ai-models">{t("settings.tab.aiModels")}</TabsTrigger>
             </TabsList>
 
             <TabsContent value="general" className="mt-3 space-y-3">
@@ -291,6 +306,13 @@ export function SettingsDialog({ open, onOpenChange, permissionState = "unavaila
                   );
                 }}
               />
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-subtle bg-panel-raised p-2.5">
+                <span className="text-xs font-medium text-secondary">Atrium {desktopVersion}</span>
+                <Button type="button" variant="secondary" size="sm" onClick={check}>
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
+                  {t("shell.toast.checkUpdates")}
+                </Button>
+              </div>
             </TabsContent>
 
             <TabsContent value="account" className="mt-3 space-y-3">
@@ -494,6 +516,15 @@ export function SettingsDialog({ open, onOpenChange, permissionState = "unavaila
               <p className="text-[10px] leading-relaxed text-muted">
                 {t("settings.notifications.fallback")}
               </p>
+            </TabsContent>
+
+            <TabsContent value="ai-models" forceMount hidden={tab !== "ai-models"} className="mt-3 outline-none">
+              <AiModelsSettings
+                key={JSON.stringify([auth.activeProfileId, session?.account.id, credentialKind])}
+                api={modelDefaultsApi}
+                session={session}
+                active={open && tab === "ai-models"}
+              />
             </TabsContent>
 
             <TabsContent value="profiles" className="mt-3 space-y-3">

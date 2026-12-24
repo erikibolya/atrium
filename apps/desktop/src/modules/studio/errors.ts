@@ -36,6 +36,11 @@ export function isNotFoundError(error: unknown): boolean {
   return error instanceof StudioApiError && (error.status === 404 || error.code === "not_found");
 }
 
+/** Project isolation deliberately masks some permission denials as missing studies. */
+export function isStudyAccessLost(error: unknown): boolean {
+  return isRevokedError(error) || isForbiddenError(error) || isNotFoundError(error);
+}
+
 export function localizedError(i18n: StudioI18n, error: unknown): string {
   if (error instanceof StudioApiError) {
     const { t } = i18n;

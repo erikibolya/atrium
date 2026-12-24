@@ -17,6 +17,7 @@ use atrium_server::artifacts::{ArtifactConfig, ArtifactStore};
 use atrium_server::auth::{AuthConfig, Clock, ManualClock, PasswordHasher};
 use atrium_server::build_router;
 use atrium_server::config::{DATABASE_URL_ENV, ServerConfig};
+use atrium_server::environments::EnvironmentProviderRegistry;
 use atrium_server::tokens::{NewAgentToken, NewPat, TokenKind, TokenRepository, generate_token};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -41,6 +42,14 @@ pub struct TestApp {
 
 impl TestApp {
     pub fn new(db: &TestDatabase, now: OffsetDateTime) -> Self {
+        Self::new_with_providers(db, now, EnvironmentProviderRegistry::default())
+    }
+
+    pub fn new_with_providers(
+        db: &TestDatabase,
+        now: OffsetDateTime,
+        providers: EnvironmentProviderRegistry,
+    ) -> Self {
         let pool = db.pool().clone();
         let config = ServerConfig::from_lookup(|name| {
             (name == DATABASE_URL_ENV).then(|| db.url().to_owned())
@@ -55,6 +64,7 @@ impl TestApp {
             AppState::with_auth(pool.clone(), config, auth_config, dyn_clock).with_artifact_store(
                 ArtifactStore::new(ArtifactConfig::new(artifact_root.clone(), 1024 * 1024)),
             );
+        let state = state.with_environment_providers(providers);
         let router = build_router(state.clone());
         Self {
             router,
@@ -385,6 +395,19 @@ pub async fn create_pat(
     (generated.token, token_id)
 }
 
+pub async fn cancel_running_task(app: &TestApp, session: &Session, task: Uuid) {
+    let response = send_json(
+        app,
+        Method::POST,
+        &format!("/api/v1/tasks/{task}/cancel"),
+        session.mutation_headers(),
+        Some(&json!({"reason":"release the desk for the next claim"})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    assert_eq!(response.body["task"]["status"], "cancelled");
+}
+
 pub async fn create_agent_token(
     pool: &PgPool,
     created_by: Uuid,
@@ -484,8 +507,10 @@ pub async fn seed_run(
     sqlx::query(
         "INSERT INTO runs (id, task_id, attempt_number, worker_id, status, failure_class, \
          failure_reason, started_at, created_at, updated_at) \
-         VALUES ($1, $2, 1, $3, $4, $5, $6, '2026-12-14T12:00:00Z'::timestamptz, \
-                 '2026-12-14T12:00:00Z'::timestamptz, '2026-12-14T12:00:00Z'::timestamptz)",
+         VALUES ($1, $2, 1, $3, $4, $5, $6, \
+                 TIMESTAMPTZ '2026-12-14 12:35:00+00', \
+                 TIMESTAMPTZ '2026-12-14 12:35:00+00', \
+                 TIMESTAMPTZ '2026-12-14 12:35:00+00')",
     )
     .bind(id)
     .bind(task_id)

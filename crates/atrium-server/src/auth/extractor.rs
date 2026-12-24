@@ -116,6 +116,18 @@ pub struct Principal {
 }
 
 impl Principal {
+    /// SQL allowlist for a team-restricted credential. Absence means project scope.
+    pub(crate) fn allowed_team_ids(&self) -> Option<Vec<Uuid>> {
+        (!self.team_ids.is_empty())
+            .then(|| self.team_ids.iter().map(|team| team.as_uuid()).collect())
+    }
+
+    /// A project-wide or unassigned resource cannot satisfy a team grant.
+    pub(crate) fn allows_team(&self, team: Option<Uuid>) -> bool {
+        self.team_ids.is_empty()
+            || team.is_some_and(|id| self.team_ids.iter().any(|grant| grant.as_uuid() == id))
+    }
+
     /// Builds a session principal from a loaded session/account pair.
     #[must_use]
     pub fn from_session(record: &SessionWithAccount) -> Self {

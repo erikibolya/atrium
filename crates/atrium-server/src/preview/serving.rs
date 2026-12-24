@@ -64,7 +64,7 @@ pub(crate) struct VariantPreviewContext {
     pub metadata: Metadata,
     pub study_state: String,
     pub study_revision: u64,
-    pub task_id: Uuid,
+    pub task_id: Option<Uuid>,
 }
 
 /// Loads a design variant joined with its study metadata for preview serving.

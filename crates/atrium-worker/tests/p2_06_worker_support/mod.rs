@@ -450,8 +450,8 @@ pub fn run_task_payload_with(
 ) -> RunTaskPayload {
     let task_branch = format!("atrium/task-{TASK_ID}");
     RunTaskPayload {
+        verify_existing_sha: None,
         model: None,
-        reviewer_model: None,
         task: RunTaskTask {
             title: title.to_owned(),
             description: "Implement the task.".to_owned(),
@@ -460,6 +460,7 @@ pub fn run_task_payload_with(
             role_key: Some("programmer".to_owned()),
             acceptance_criteria: Some("Verify passes and reviewer approves.".to_owned()),
             retry_guidance: None,
+            model: None,
             run_attempt: 1,
             attempts_used: 1,
             max_attempts: 3,
@@ -478,6 +479,8 @@ pub fn run_task_payload_with(
             base_ref: "dev".to_owned(),
         },
         agent_prompt: prompt_payload("Work on the task inside the prepared worktree."),
+        agent_model: None,
+        reviewer_model: None,
         reviewer_template: ReviewerTemplate {
             prompt: prompt_payload(reviewer_text),
             citations: Vec::new(),
@@ -496,6 +499,8 @@ pub fn run_task_payload_with(
             ..RunTaskLimits::default()
         },
         attachments: Vec::new(),
+        implementation: None,
+        reviewer: None,
     }
 }
 
@@ -522,6 +527,7 @@ pub fn merge_run_payload(
         task_branch: format!("atrium/task-{TASK_ID}"),
         target_branch: target_branch.to_owned(),
         expected_base_commit: expected_base.map(str::to_owned),
+        require_verified_base: false,
         expected_head_commit: expected_head.map(str::to_owned),
         run_attempt: 1,
     }
@@ -567,6 +573,7 @@ pub fn context_for(
         events,
         cancellation,
         services: Arc::clone(services),
+        phase_budget_gate: None,
     };
     (context, receiver)
 }

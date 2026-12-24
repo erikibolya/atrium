@@ -20,7 +20,14 @@ import {
   Select,
   cn,
 } from "@atrium/ui";
-import { roundStateBadge, shortId, variantStateBadge, viewportSummary } from "./helpers";
+import {
+  canGenerateFromBrief,
+  metadataString,
+  roundStateBadge,
+  shortId,
+  variantStateBadge,
+  viewportSummary,
+} from "./helpers";
 import { useStudioI18n } from "./i18n";
 import { localizedError } from "./errors";
 import { PreviewFrame } from "./PreviewFrame";
@@ -108,7 +115,10 @@ export function VariantStage({
     Record<string, StudioPreviewDescriptor | null | undefined>
   >({});
   const [descriptorRefresh, setDescriptorRefresh] = React.useState(0);
-  const [livePreview, setLivePreview] = React.useState<StudioLivePreviewStatusView | null>(null);
+  const [failedChecks, setFailedChecks] = React.useState<string[]>([]);
+  const [livePreview, setLivePreview] = React.useState<
+    (StudioLivePreviewStatusView & { observedRevision: number }) | null
+  >(null);
   const [livePreviewBusy, setLivePreviewBusy] = React.useState(false);
   const [livePreviewError, setLivePreviewError] = React.useState<unknown>(null);
 
@@ -164,10 +174,11 @@ export function VariantStage({
         probe
           .call(api, projectId, studyId, id)
           .then((descriptor) => [id, descriptor] as const)
-          .catch(() => [id, null] as const),
+          .catch(() => [id, undefined] as const),
       ),
     ).then((entries) => {
       if (cancelled) return;
+      setFailedChecks(entries.filter(([, value]) => value === undefined).map(([id]) => id));
       setDescriptors((previous) => {
         const next = { ...previous };
         for (const [id, descriptor] of entries) next[id] = descriptor;
@@ -180,67 +191,83 @@ export function VariantStage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, projectId, studyId, roundVariantsKey, study.revision, descriptorRefresh]);
 
-  React.useEffect(() => {
+  const liveRequest = React.useRef(0);
+  const sessionRevisions = React.useRef(new Map<string, number>());
+  const acceptLive = React.useCallback((status: StudioLivePreviewStatusView) => {
+    const id = status.session?.id;
+    const observedRevision = (id && sessionRevisions.current.get(id)) || study.revision;
+    if (id) sessionRevisions.current.set(id, observedRevision);
+    setLivePreview({ ...status, observedRevision });
+  }, [study.revision]);
+
+  React.useLayoutEffect(() => {
+    const sequence = ++liveRequest.current;
+    setLivePreview(null);
+    setLivePreviewBusy(false);
+    setLivePreviewError(null);
     const probe = api.getLivePreview;
-    if (!probe) {
-      setLivePreview(null);
-      return undefined;
-    }
-    let cancelled = false;
+    if (!probe) return;
     probe
       .call(api, projectId, studyId)
       .then((status) => {
-        if (cancelled) return;
-        setLivePreview(status);
-        setLivePreviewError(null);
+        if (sequence === liveRequest.current) acceptLive(status);
       })
       .catch((caught: unknown) => {
-        if (cancelled) return;
-        setLivePreviewError(caught);
+        if (sequence === liveRequest.current) setLivePreviewError(caught);
       });
     return () => {
-      cancelled = true;
+      liveRequest.current++;
     };
-  }, [api, projectId, studyId]);
+  }, [api, projectId, studyId, selectedVariant?.id, selectedVariant?.updated_at, acceptLive]);
 
   const handleStartLivePreview = async () => {
     const start = api.startLivePreview;
     if (!start || !selectedVariant || livePreviewBusy) return;
+    const sequence = ++liveRequest.current;
     setLivePreviewBusy(true);
     setLivePreviewError(null);
     try {
       const status = await start.call(api, projectId, studyId, selectedVariant.id);
-      setLivePreview(status);
+      if (sequence === liveRequest.current) acceptLive(status);
     } catch (caught) {
-      setLivePreviewError(caught);
+      if (sequence === liveRequest.current) setLivePreviewError(caught);
     } finally {
-      setLivePreviewBusy(false);
+      if (sequence === liveRequest.current) setLivePreviewBusy(false);
     }
   };
 
   const handleStopLivePreview = async () => {
     const stop = api.stopLivePreview;
     if (!stop || livePreviewBusy) return;
+    const sequence = ++liveRequest.current;
     setLivePreviewBusy(true);
     setLivePreviewError(null);
     try {
       const status = await stop.call(api, projectId, studyId);
-      setLivePreview(status);
+      if (sequence === liveRequest.current) acceptLive(status);
     } catch (caught) {
-      setLivePreviewError(caught);
+      if (sequence === liveRequest.current) setLivePreviewError(caught);
     } finally {
-      setLivePreviewBusy(false);
+      if (sequence === liveRequest.current) setLivePreviewBusy(false);
     }
   };
 
-  const liveSession = livePreview?.session;
+  const candidate = livePreview?.enabled && livePreview.session?.study_id === studyId
+    ? livePreview.session : undefined;
+  const liveSession = candidate && selectedVariant &&
+    livePreview?.observedRevision === study.revision && selectedVariant.study_id === studyId &&
+    candidate.variant_id === selectedVariant.id &&
+    Date.parse(candidate.started_at) >= Math.max(Date.parse(study.updated_at), Date.parse(selectedVariant.updated_at))
+    ? candidate : undefined;
   const liveActive =
-    liveSession !== undefined &&
-    (liveSession.status === "ready" ||
-      liveSession.status === "starting" ||
-      liveSession.status === "stop_failed");
+    candidate !== undefined && !candidate.stopped_at &&
+    ((Date.parse(candidate.expires_at) > Date.now() &&
+      (candidate.status === "ready" || candidate.status === "starting")) ||
+      candidate.status === "stop_failed");
   const liveFrameUrl =
-    liveSession?.status === "ready" && liveSession.preview_url
+    liveSession?.status === "ready" && liveSession.preview_url &&
+    (selectedVariant?.state === "ready" || selectedVariant?.state === "approved") &&
+    !liveSession.stopped_at && Date.parse(liveSession.expires_at) > Date.now()
       ? sanitizePreviewUrl(liveSession.preview_url)
       : null;
   const liveVariantRendered =
@@ -416,6 +443,16 @@ export function VariantStage({
     options: { grid: boolean; lazy: boolean },
   ) => {
     const rebuild = rebuildState[variant.id] ?? {};
+    if (failedChecks.includes(variant.id)) {
+      return (
+        <div role="alert" className="grid justify-items-center gap-2 p-4 text-xs text-warning">
+          {t("studio.preview.checkFailed")}
+          <Button size="xs" variant="secondary" onClick={() => setDescriptorRefresh((value) => value + 1)}>
+            {t("studio.preview.retryCheck")}
+          </Button>
+        </div>
+      );
+    }
     const descriptor = descriptors[variant.id];
     const previewState =
       descriptor && typeof descriptor.state === "string" ? descriptor.state : undefined;
@@ -451,6 +488,9 @@ export function VariantStage({
         )}
       >
         <PreviewFrame
+          key={`${projectId}:${studyId}:${variant.id}:${media}:${variant.updated_at}:${descriptorRefresh}`}
+          loadPreview={api.loadPreview}
+          artifacts={variant.metadata?.artifacts}
           mode={media}
           src={media === "preview" ? previewUrlFor(variant) : screenshotUrlFor(variant)}
           variantName={variant.name}
@@ -473,9 +513,18 @@ export function VariantStage({
     const metadata = selectedVariant.manifest;
     const adapterName = selectedVariant.renderer_adapter ?? metadata?.adapter?.name;
     const adapterVersion = selectedVariant.renderer_version ?? metadata?.adapter?.version;
-    const sourceCommit = metadata?.source_commit;
+    const variantMeta = selectedVariant.metadata;
+    const sourceRef =
+      metadataString(variantMeta, "source_ref") ?? selectedRound?.source_ref;
+    const sourceCommit =
+      metadata?.source_commit ??
+      metadataString(variantMeta, "source_commit") ??
+      selectedRound?.source_commit;
+    const isolatedRef = metadataString(variantMeta, "isolated_ref");
+    const isolatedCommit = metadataString(variantMeta, "isolated_commit");
     const generatedAt = metadata?.generated_at;
     const warnings = selectedVariant.warnings ?? [];
+    const generationJobId = metadataString(variantMeta, "generation_job_id");
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div
@@ -493,10 +542,31 @@ export function VariantStage({
             {t("studio.variants.adapterVersion")}:{" "}
             <span className="font-mono">{adapterVersion ?? "—"}</span>
           </span>
+          <span data-meta="source-ref" title={sourceRef ?? undefined}>
+            {t("studio.variants.sourceRef")}:{" "}
+            <span className="font-mono">{sourceRef ?? "—"}</span>
+          </span>
           <span data-meta="source-commit" title={sourceCommit ?? undefined}>
             {t("studio.variants.sourceCommit")}:{" "}
             <span className="font-mono">{sourceCommit ? shortId(sourceCommit, 12) : "—"}</span>
           </span>
+          {isolatedRef ? (
+            <span data-meta="isolated-ref" title={isolatedRef}>
+              {t("studio.variants.isolatedRef")}:{" "}
+              <span className="font-mono">{isolatedRef}</span>
+            </span>
+          ) : null}
+          {isolatedCommit ? (
+            <span data-meta="isolated-commit" title={isolatedCommit}>
+              {t("studio.variants.isolatedCommit")}:{" "}
+              <span className="font-mono">{shortId(isolatedCommit, 12)}</span>
+            </span>
+          ) : null}
+          {generationJobId ? (
+            <span data-meta="generation-job" className="font-mono text-muted">
+              {shortId(generationJobId, 8)}
+            </span>
+          ) : null}
           <span data-meta="generated-at" title={generatedAt ?? undefined}>
             {t("studio.variants.generatedAt")}:{" "}
             {generatedAt ? i18n.formatDate(generatedAt) : "—"}
@@ -534,12 +604,12 @@ export function VariantStage({
               </span>
             ) : (
               <>
-                <span data-live-preview-state={liveSession?.status ?? "idle"}>
+                <span data-live-preview-state={liveSession?.status ?? (liveActive ? "other" : "idle")}>
                   {liveSession
                     ? t(
                         `studio.livePreview.status.${liveSession.status}` as StudioMessageKey,
                       )
-                    : t("studio.livePreview.idle")}
+                    : t(liveActive ? "studio.livePreview.other" : "studio.livePreview.idle")}
                 </span>
                 {liveSession ? (
                   <span data-live-preview-expires="true">
@@ -673,11 +743,18 @@ export function VariantStage({
       <div className="grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(260px,1fr))]">
         {roundVariants.map((variant) => {
           const isSelected = selectedVariant?.id === variant.id;
+          const variantSourceRef =
+            metadataString(variant.metadata, "source_ref") ?? selectedRound?.source_ref;
+          const variantSourceCommit =
+            variant.manifest?.source_commit ??
+            metadataString(variant.metadata, "source_commit") ??
+            selectedRound?.source_commit;
           return (
             <section
               key={variant.id}
               data-compare-card={variant.id}
               data-selected={isSelected ? "true" : "false"}
+              data-card-source-ref={variantSourceRef ?? ""}
               className={cn(
                 "flex min-w-0 flex-col overflow-hidden rounded-sm border bg-panel",
                 isSelected ? "border-brand" : "border-subtle",
@@ -705,6 +782,13 @@ export function VariantStage({
                 <Badge variant={variantStateBadge(variant.state)}>
                   {t(`studio.variant.state.${variant.state}` as const)}
                 </Badge>
+                <span
+                  data-variant-card-source="true"
+                  title={variantSourceCommit ?? undefined}
+                  className="truncate font-mono text-xs text-muted"
+                >
+                  {variantSourceRef ?? (variantSourceCommit ? shortId(variantSourceCommit, 12) : "—")}
+                </span>
                 {isSelected ? (
                   <span className="text-xs font-medium text-brand">
                     {t("studio.media.preview")}
@@ -925,6 +1009,11 @@ export function VariantStage({
       {roundVariants.length === 0 ? (
         <span className="px-1 py-1 text-xs text-muted">{t("studio.variants.empty")}</span>
       ) : (
+        <span data-variants-count={roundVariants.length} className="sr-only">
+          {t("studio.variants.count", { count: roundVariants.length })}
+        </span>
+      )}
+      {roundVariants.length === 0 ? null : (
         roundVariants.map((variant, index) => {
           const selected = selectedVariant?.id === variant.id;
           return (
@@ -971,16 +1060,29 @@ export function VariantStage({
 
   const renderStage = () => {
     if (roundVariants.length === 0) {
+      const generating =
+        study.state === "generating" ||
+        study.generation_state === "queued" ||
+        study.generation_state === "running";
+      const failed = study.state === "generation_failed" || study.generation_state === "failed";
+      const startFromBrief = canGenerateFromBrief(study, permissions);
       return (
         <div
           data-variant-stage="empty"
+          data-variant-generating={generating ? "true" : "false"}
           role="status"
+          aria-live="polite"
           className="flex min-h-0 flex-1 items-center justify-center bg-canvas p-6"
         >
           <div className="grid max-w-sm justify-items-center gap-2 rounded-md border border-dashed border-default bg-panel p-4 text-center">
             <p className="text-xs font-medium text-primary">{t("studio.variants.empty")}</p>
-            <p className="text-xs text-secondary">{t("studio.variants.emptyHint")}</p>
-            {onOpenRender ? (
+            <p className="text-xs text-secondary">
+              {generating
+                ? t("studio.variants.generatingHint")
+                : startFromBrief ? t("studio.variants.generateHint")
+                : failed ? t("studio.variants.failedHint") : t("studio.variants.emptyHint")}
+            </p>
+            {onOpenRender && !generating && !failed && !startFromBrief ? (
               <Button
                 variant="secondary"
                 size="xs"

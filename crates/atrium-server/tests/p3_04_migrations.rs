@@ -477,19 +477,19 @@ async fn budget_schema_constraints_reject_invalid_rows() {
         .await,
         "23514",
     );
-    assert_db_error(
-        sqlx::query(
-            "INSERT INTO spend_ledger (id, project_id, task_id, attempt, source, idempotency_key, \
-             bucket_date, cost_micros, cost_known, occurred_at) \
-             VALUES ($1, $2, $3, 1, 'run_usage', 'unknown-nonzero', DATE '2026-12-15', 10, false, now())",
-        )
-        .bind(new_id())
-        .bind(project)
-        .bind(task)
-        .execute(pool)
-        .await,
-        "23514",
-    );
+    // Known partial cost subtotals survive with `cost_known = false`; completeness is tracked
+    // separately from the numeric subtotal.
+    sqlx::query(
+        "INSERT INTO spend_ledger (id, project_id, task_id, attempt, source, idempotency_key, \
+         bucket_date, cost_micros, cost_known, occurred_at) \
+         VALUES ($1, $2, $3, 1, 'run_usage', 'unknown-known-subtotal', DATE '2026-12-15', 10, false, now())",
+    )
+    .bind(new_id())
+    .bind(project)
+    .bind(task)
+    .execute(pool)
+    .await
+    .expect("known partial cost subtotal with incomplete flag");
     assert_db_error(
         sqlx::query(
             "INSERT INTO spend_ledger (id, project_id, task_id, run_id, attempt, source, \

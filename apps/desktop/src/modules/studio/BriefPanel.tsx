@@ -71,7 +71,13 @@ export interface BriefPanelProps {
   onRequestBriefRevision: (feedback: string) => Promise<void>;
 }
 
-const EDITABLE_STATES = new Set(["draft", "brief_approved", "revision_requested"]);
+const EDITABLE_STATES = new Set([
+  "draft",
+  "brief_approved",
+  "generating",
+  "revision_requested",
+  "generation_failed",
+]);
 const BRIEF_REVISION_STATES = new Set([
   "draft",
   "brief_approved",
@@ -290,13 +296,25 @@ export function BriefPanel({
         ) : null}
 
         {study.brief_approved_by ? (
-          <p data-brief-approved="true" className="text-sm text-success">
-            <Check className="mr-1 inline size-3" aria-hidden="true" />
-            {t("studio.brief.approvedBy", {
-              account: shortId(study.brief_approved_by, 8),
-              date: i18n.formatDate(study.brief_approved_at),
-            })}
-          </p>
+          <div className="grid gap-0.5">
+            <p data-brief-approved="true" className="text-xs text-success">
+              <Check className="mr-1 inline size-3" aria-hidden="true" />
+              {study.state === "generating" || study.state === "generation_failed"
+                ? t("studio.brief.autoApproved", {
+                    account: shortId(study.brief_approved_by, 8),
+                    date: i18n.formatDate(study.brief_approved_at),
+                  })
+                : t("studio.brief.approvedBy", {
+                    account: shortId(study.brief_approved_by, 8),
+                    date: i18n.formatDate(study.brief_approved_at),
+                  })}
+            </p>
+            {study.state === "generating" || study.state === "generation_failed" ? (
+              <p data-brief-auto-approved="true" className="text-xs text-secondary">
+                {t("studio.brief.autoApprovedNote")}
+              </p>
+            ) : null}
+          </div>
         ) : (
           <p className="text-xs text-muted">{t("studio.brief.notApproved")}</p>
         )}

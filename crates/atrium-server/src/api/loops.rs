@@ -7,11 +7,12 @@
 //! through `project_loops`, emit `loop.updated`, and write audit rows. Resume/start clears stop
 //! metadata and accepts an optional `deadline_at`.
 
-use atrium_contracts::ids::{AccountId, ProjectId};
+use atrium_contracts::ids::{AccountId, ProjectId, TaskId};
 use atrium_contracts::ops::{
     LoopActionRequest, LoopCounts, LoopStopRequest, ProjectLoopState as WireProjectLoopState,
     ProjectLoopStopReason, ProjectLoopView,
 };
+use atrium_core::{TaskKind, TaskStatus};
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -21,16 +22,18 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::access::{
-    authorize_project, lock_and_authorize_project, map_queue_error, require_actor,
+    authorize_project, authorize_project_conn, check_pat_project, lock_and_authorize_project,
+    map_queue_error, require_actor,
 };
 use crate::api::http::{
-    check_expected_revision, database_error, datetime_from_timestamp, json_ok, parse_if_match,
-    parse_path_uuid, read_json_body_or_default, revision_conflict_error, timestamp_from_datetime,
-    validate_body,
+    check_expected_revision, conflict_error, database_error, datetime_from_timestamp,
+    forbidden_error, json_ok, parse_if_match, parse_path_uuid, read_json_body_or_default,
+    revision_conflict_error, timestamp_from_datetime, validate_body,
 };
-use crate::auth::Principal;
+use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult};
+use crate::queue::model::LoopSelection;
 use crate::queue::{
     ProjectLoopRecord, ProjectLoopState, ProjectLoopTransitionOptions, QueueService,
 };
@@ -102,11 +105,25 @@ fn optional_timestamp(
     value.map(timestamp_from_datetime).transpose()
 }
 
-fn loop_view(record: &ProjectLoopRecord, counts: LoopCounts) -> ApiResult<ProjectLoopView> {
+fn loop_view(
+    record: &ProjectLoopRecord,
+    counts: LoopCounts,
+    principal: &Principal,
+) -> ApiResult<ProjectLoopView> {
     Ok(ProjectLoopView {
         project_id: ProjectId::from_uuid(record.project_id),
+        only_task_id: record
+            .only_task_id
+            .filter(|_| {
+                principal.team_ids.is_empty()
+                    && check_pat_project(principal, record.project_id, &["task:read"], false)
+                        .is_ok()
+            })
+            .map(TaskId::from_uuid),
         state: loop_state_view(record.state),
         counts,
+        pause_reason: record.pause_reason.clone(),
+        pause_detail: record.pause_detail.clone(),
         updated_by: record.updated_by.map(AccountId::from_uuid),
         updated_at: timestamp_from_datetime(record.updated_at)?,
         revision: record.revision,
@@ -146,12 +163,116 @@ async fn get_loop(
             .map_err(map_queue_error)?,
     };
     let counts = load_loop_counts(&state, project_id).await?;
-    json_ok(&loop_view(&record, counts)?, Some(record.revision))
+    json_ok(
+        &loop_view(&record, counts, &principal)?,
+        Some(record.revision),
+    )
+}
+
+async fn resume_options(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &super::access::Actor<'_>,
+    current: &ProjectLoopRecord,
+    body: &LoopActionRequest,
+    target: ProjectLoopState,
+    expected: Option<u64>,
+    now: time::OffsetDateTime,
+) -> ApiResult<(
+    ProjectLoopTransitionOptions,
+    Option<crate::queue::TaskRecord>,
+)> {
+    let project_id = current.project_id;
+    let deadline_at = match (target, body.deadline_at) {
+        (ProjectLoopState::Active, Some(value)) => Some(datetime_from_timestamp(value)?),
+        _ => None,
+    };
+    let selection = match (body.only_task_id, body.resume_all_tasks) {
+        (None, false) => LoopSelection::Preserve,
+        (Some(task), false) => LoopSelection::Only(task.as_uuid()),
+        (None, true) => LoopSelection::All,
+        (Some(_), true) => return Err(conflict_error("Choose a single task or all tasks.")),
+    };
+    if body.verify_existing.is_some() && !matches!(selection, LoopSelection::Only(_)) {
+        return Err(conflict_error(
+            "Verification requires an explicit single-task resume.",
+        ));
+    }
+    if selection != LoopSelection::Preserve {
+        if target != ProjectLoopState::Active
+            || expected.is_none()
+            || !matches!(
+                current.state,
+                ProjectLoopState::Paused | ProjectLoopState::Stopped
+            )
+        {
+            return Err(conflict_error(
+                "Pause or stop the loop first and resume with the current revision.",
+            ));
+        }
+        if !actor.principal.team_ids.is_empty() {
+            return Err(forbidden_error());
+        }
+        authorize_project_conn(
+            tx.as_mut(),
+            actor,
+            project_id,
+            Capability::TaskRead,
+            &["task:read"],
+        )
+        .await?;
+    }
+    let selected = if let LoopSelection::Only(task_id) = selection {
+        if !deadline_at.is_some_and(|until| until > now && until <= now + time::Duration::days(1)) {
+            return Err(conflict_error(
+                "Set a future deadline within 24 hours for the selected task.",
+            ));
+        }
+        let task = if body.verify_existing.is_some() {
+            super::verify_existing::lock_target(tx, actor, task_id, Some(project_id)).await?
+        } else {
+            sqlx::query("SELECT id FROM tasks WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL FOR UPDATE NOWAIT")
+                .bind(task_id)
+                .bind(project_id)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|error| super::http::lock_error(&error))?
+                .ok_or_else(ApiError::not_found)?;
+            crate::queue::tx::load_task_in_tx(tx, task_id)
+                .await
+                .map_err(map_queue_error)?
+                .filter(|task| task.project_id == project_id)
+                .ok_or_else(ApiError::not_found)?
+        };
+        // Approval leaves the task in Review until its merge finishes. Only the
+        // current selection can renew that window, without a new admission.
+        let renew_review = task.status == TaskStatus::Review
+            && current.only_task_id == Some(task_id)
+            && body.verify_existing.is_none();
+        if (task.status != TaskStatus::Ready && !renew_review)
+            || task.kind != TaskKind::Implementation
+            || !matches!(task.role_key.as_deref(), None | Some("programmer" | "qa"))
+        {
+            return Err(conflict_error(
+                "Select a ready implementation task for a programmer or QA agent.",
+            ));
+        }
+        Some(task)
+    } else {
+        None
+    };
+    let options = ProjectLoopTransitionOptions {
+        selection,
+        stop_reason: None,
+        stop_detail: None,
+        deadline_at,
+    };
+    Ok((options, selected))
 }
 
 async fn set_loop_state(
     state: &AppState,
     principal: &Principal,
+    context: &RequestContext,
     project_id: &str,
     request: Request,
     target: ProjectLoopState,
@@ -174,25 +295,24 @@ async fn set_loop_state(
     .await?;
     let body: LoopActionRequest = read_json_body_or_default(request).await?;
     let now = state.auth().now();
-    let current = crate::queue::tx::ensure_project_loop_in_tx(&mut tx, project_id, now)
+    crate::queue::tx::ensure_project_loop_in_tx(&mut tx, project_id, now)
         .await
         .map_err(map_queue_error)?;
+    // A supervisor or claim can hold the loop while it needs the project or
+    // a task. Fail promptly before locking any command or task in reverse order.
+    sqlx::query("SELECT project_id FROM project_loops WHERE project_id=$1 FOR UPDATE NOWAIT")
+        .bind(project_id)
+        .fetch_one(tx.as_mut())
+        .await
+        .map_err(|error| super::http::lock_error(&error))?;
+    let current = crate::queue::tx::fetch_project_loop_in_tx(&mut tx, project_id)
+        .await
+        .map_err(map_queue_error)?
+        .ok_or_else(ApiError::not_found)?;
     check_expected_revision(body.expected_revision, if_match, current.revision)?;
     let expected = body.expected_revision.or(if_match);
-    if let Some(expected) = expected
-        && expected != current.revision
-    {
-        return Err(revision_conflict_error(current.revision));
-    }
-    let deadline_at = match (target, body.deadline_at) {
-        (ProjectLoopState::Active, Some(value)) => Some(datetime_from_timestamp(value)?),
-        _ => None,
-    };
-    let options = ProjectLoopTransitionOptions {
-        stop_reason: None,
-        stop_detail: None,
-        deadline_at,
-    };
+    let (options, selected) =
+        resume_options(&mut tx, &actor, &current, &body, target, expected, now).await?;
     let updated = crate::supervisor::apply_project_loop_transition_in_tx(
         &mut tx,
         project_id,
@@ -204,21 +324,34 @@ async fn set_loop_state(
     )
     .await
     .map_err(ApiError::from)?;
+    // The resumed loop is visible to us alone until the pin and its audit are
+    // committed. On any failure the selection, deadline and queue stay as they were.
+    if let Some((task, pin)) = selected.zip(body.verify_existing) {
+        Box::pin(super::verify_existing::admit(
+            &mut tx, &actor, context, task, &pin, None, now,
+        ))
+        .await?;
+    }
     tx.commit().await.map_err(|error| database_error(&error))?;
     crate::supervisor::wake(crate::supervisor::WakeReason::LoopChanged);
     let counts = load_loop_counts(state, project_id).await?;
-    json_ok(&loop_view(&updated, counts)?, Some(updated.revision))
+    json_ok(
+        &loop_view(&updated, counts, principal)?,
+        Some(updated.revision),
+    )
 }
 
 async fn pause_loop(
     State(state): State<AppState>,
     principal: Principal,
+    context: RequestContext,
     Path(project_id): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
     set_loop_state(
         &state,
         &principal,
+        &context,
         &project_id,
         request,
         ProjectLoopState::Paused,
@@ -229,12 +362,14 @@ async fn pause_loop(
 async fn resume_loop(
     State(state): State<AppState>,
     principal: Principal,
+    context: RequestContext,
     Path(project_id): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
     set_loop_state(
         &state,
         &principal,
+        &context,
         &project_id,
         request,
         ProjectLoopState::Active,
@@ -245,12 +380,14 @@ async fn resume_loop(
 async fn drain_loop(
     State(state): State<AppState>,
     principal: Principal,
+    context: RequestContext,
     Path(project_id): Path<String>,
     request: Request,
 ) -> ApiResult<Response> {
     set_loop_state(
         &state,
         &principal,
+        &context,
         &project_id,
         request,
         ProjectLoopState::Draining,
@@ -294,6 +431,7 @@ async fn stop_loop(
         return Err(revision_conflict_error(current.revision));
     }
     let options = ProjectLoopTransitionOptions {
+        selection: LoopSelection::Preserve,
         stop_reason: Some(body.reason.unwrap_or(ProjectLoopStopReason::StoppedByHuman)),
         stop_detail: body.detail,
         deadline_at: None,
@@ -312,5 +450,8 @@ async fn stop_loop(
     tx.commit().await.map_err(|error| database_error(&error))?;
     crate::supervisor::wake(crate::supervisor::WakeReason::LoopChanged);
     let counts = load_loop_counts(&state, project_id).await?;
-    json_ok(&loop_view(&updated, counts)?, Some(updated.revision))
+    json_ok(
+        &loop_view(&updated, counts, &principal)?,
+        Some(updated.revision),
+    )
 }

@@ -520,6 +520,14 @@ fn run_view_from_record(run: &RunRecord, project_id: Uuid) -> ApiResult<RunView>
         verify_exit_code: run.verify_exit_code,
         verify_output: run.verify_output.clone(),
         usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),
+        escalation: crate::runs::run_escalation_view(run),
+        agent_model: run.agent_model.clone(),
+        agent_model_source: run.agent_model_source.clone(),
+        agent_team_id: run.agent_team_id.map(|value| value.to_string()),
+        reviewer_model: run.reviewer_model.clone(),
+        reviewer_model_source: run.reviewer_model_source.clone(),
+        reviewer_agent_id: run.reviewer_agent_id.map(|value| value.to_string()),
+        reviewer_team_id: run.reviewer_team_id.map(|value| value.to_string()),
         started_at: run.started_at.map(timestamp_from_datetime).transpose()?,
         finished_at: run.finished_at.map(timestamp_from_datetime).transpose()?,
         created_at: timestamp_from_datetime(run.created_at)?,
@@ -818,7 +826,7 @@ pub async fn load_project_visual_proof(
     now: OffsetDateTime,
 ) -> ApiResult<VisualProofProjectView> {
     let total: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tasks t WHERE t.project_id = $1 \
+        "SELECT count(*) FROM tasks t WHERE t.project_id = $1 AND t.kind <> 'design_study' \
          AND EXISTS (SELECT 1 FROM visual_rounds r WHERE r.task_id = t.id)",
     )
     .bind(project_id)
@@ -827,7 +835,7 @@ pub async fn load_project_visual_proof(
     .map_err(|error| database_error(&error))?;
     let task_rows = sqlx::query(
         "SELECT t.id, t.project_id, t.title, t.kind, t.status, t.priority, t.revision \
-         FROM tasks t WHERE t.project_id = $1 \
+         FROM tasks t WHERE t.project_id = $1 AND t.kind <> 'design_study' \
          AND EXISTS (SELECT 1 FROM visual_rounds r WHERE r.task_id = t.id) \
          ORDER BY t.updated_at DESC, t.id DESC LIMIT $2",
     )
@@ -952,15 +960,15 @@ pub async fn load_project_visual_proof(
 
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Copy)]
-struct LeaseScope {
-    project_id: Uuid,
-    task_id: Uuid,
+pub(crate) struct LeaseScope {
+    pub(crate) project_id: Uuid,
+    pub(crate) task_id: Uuid,
     run_id: Uuid,
     worker_id: Uuid,
 }
 
 #[allow(clippy::too_many_lines)]
-async fn load_and_validate_lease(
+pub(crate) async fn load_and_validate_lease(
     connection: &mut PgConnection,
     worker_id: Uuid,
     command_id: Uuid,
@@ -971,9 +979,11 @@ async fn load_and_validate_lease(
 ) -> ApiResult<LeaseScope> {
     let row = sqlx::query(
         "SELECT project_id, task_id, run_id, worker_id, lease_id, lease_token_hash, \
-                lease_expires_at, status, kind FROM worker_commands WHERE id = $1 FOR UPDATE",
+                command_lease_deadline(lease_expires_at, lease_renewed_at, $2) AS lease_expires_at, status, kind \
+         FROM worker_commands WHERE id = $1 FOR UPDATE",
     )
     .bind(command_id)
+    .bind(crate::queue::DEFAULT_LEASE_TTL)
     .fetch_optional(&mut *connection)
     .await
     .map_err(|error| database_error(&error))?;
@@ -1027,7 +1037,7 @@ async fn load_and_validate_lease(
     if kind != "run_task" {
         return Err(ApiError::new(
             ErrorCode::Conflict,
-            "Proof rounds require an active run_task command.",
+            "An active run_task command is required.",
         ));
     }
     let worker_row = sqlx::query("SELECT revoked_at FROM workers WHERE id = $1")

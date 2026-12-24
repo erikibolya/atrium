@@ -1,13 +1,17 @@
 //! Shared run-failure classification.
 //!
 //! One definition decides whether a failure belongs to the infrastructure (so it never consumes a
-//! task attempt and never counts toward the repeated-failure streak) or to the task (verify
-//! failure, review rejection, agent error or a non-retryable configuration/budget block).
+//! task attempt and never counts toward the repeated-failure streak), to the task (verify failure,
+//! review rejection or agent error) or to configuration (blocked for a human and also excluded
+//! from the repeated-failure streak).
 //!
 //! The persisted reason `VerifyFailed` is reclassified as infrastructure when its feedback names a
 //! stale test-host worktree DLL lock (`MSB3026` / `MSB3027`, matched case-insensitively). That
 //! mirrors the legacy `AgentAtrium` classifier and keeps lock failures from spending an agent
-//! attempt.
+//! attempt. Agent errors whose upstream diagnostics identify an expired/revoked provider sign-in
+//! or invalid provider configuration (`provider.auth`, `provider.config`, ...) map to
+//! [`FailureReason::ConfigurationFailed`] so a global credential problem never spends a task
+//! attempt, invents a review rejection or trips the task-failure gate.
 
 use std::fmt;
 
@@ -68,20 +72,21 @@ impl FailureClass {
 
     /// True when this class counts toward the project's repeated-failure streak.
     ///
-    /// Only infrastructure-shaped failures are excluded; every other class is task-attributable
-    /// for failure-gate purposes.
+    /// Infrastructure-shaped failures and routine review rejections are excluded: reviewer
+    /// iterations are normal autonomous work and must not stop the project loop or an autonomy
+    /// session. Configuration failures have a separate provider gate.
     #[must_use]
     pub const fn counts_toward_failure_streak(self) -> bool {
-        !self.is_infrastructure()
+        matches!(self, Self::TaskAttributable)
     }
 
     /// True when this failure consumed a normal agent attempt.
     ///
-    /// Infrastructure failures never consume a task attempt; all other classes occur on a real
-    /// agent attempt.
+    /// Infrastructure and configuration failures never consume a task attempt; task-attributable
+    /// failures and review rejections occur on a real agent attempt.
     #[must_use]
     pub const fn consumes_agent_attempt(self) -> bool {
-        !self.is_infrastructure()
+        matches!(self, Self::TaskAttributable | Self::ReviewRejection)
     }
 }
 
@@ -278,6 +283,166 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
+/// Normalizes an upstream error code for provider auth/configuration matching.
+fn normalized_error_code(code: &str) -> String {
+    code.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+/// Exact upstream OpenAI/ChatGPT expired/revoked sign-in diagnostic.
+///
+/// The worker still attaches structured diagnostics for this error; matching only the complete
+/// upstream diagnostic keeps snippets from task output or feedback from being misclassified.
+pub const PROVIDER_AUTH_EXPIRED_DIAGNOSTIC: &str =
+    "This ChatGPT sign-in has expired or was revoked. Connect again.";
+
+/// Exact provider configuration diagnostics recognized as a last-resort fallback when an upstream
+/// agent error carries no structured error code.
+const PROVIDER_CONFIG_DIAGNOSTICS: [&str; 3] = [
+    "Provider is not configured.",
+    "Provider configuration is invalid.",
+    "Missing provider configuration.",
+];
+
+/// True when an upstream agent/provider error code identifies an expired/revoked provider sign-in
+/// (for example `provider.auth` / `ProviderAuthError`) that requires a human to reconnect the
+/// provider.
+///
+/// Only provider-scoped authentication diagnostics are matched; generic error codes such as
+/// `auth`, `config`, `forbidden` or `unauthorized` are deliberately excluded so ordinary task
+/// errors can never be misclassified as a global provider configuration problem.
+#[must_use]
+pub fn is_provider_auth_error_code(code: &str) -> bool {
+    matches!(
+        normalized_error_code(code).as_str(),
+        "providerauth"
+            | "providerautherror"
+            | "providerunauthorized"
+            | "providerunauthenticated"
+            | "invalidapikey"
+            | "missingapikey"
+            | "apikeyinvalid"
+    )
+}
+
+/// True when an upstream agent/provider error code identifies a global provider configuration or
+/// authentication failure that blocks for a human instead of consuming a task attempt.
+///
+/// Matches `provider.auth` (including dotted/snake/camel variants such as `ProviderAuthError`) and
+/// provider configuration codes such as `provider.config` / `ProviderConfigError`. Ordinary
+/// provider/task errors such as `ProviderError` return false.
+#[must_use]
+pub fn is_configuration_agent_error_code(code: &str) -> bool {
+    is_provider_auth_error_code(code)
+        || matches!(
+            normalized_error_code(code).as_str(),
+            "providerconfig"
+                | "providerconfigerror"
+                | "providerconfiguration"
+                | "providerconfigurationerror"
+                | "providernotconfigured"
+                | "providerinvalidconfig"
+        )
+}
+
+/// True when `text` is exactly the complete upstream OpenAI/ChatGPT expired or revoked sign-in
+/// diagnostic (case-insensitive, surrounding whitespace ignored).
+///
+/// Fragments such as "sign-in has expired" or "sign-in was revoked", generic auth wording and
+/// messages that merely mention `provider.auth` never match: task output, verify logs or reviewer
+/// feedback can legitimately contain those phrases.
+#[must_use]
+pub fn contains_provider_auth_error_text(text: &str) -> bool {
+    text.trim()
+        .eq_ignore_ascii_case(PROVIDER_AUTH_EXPIRED_DIAGNOSTIC)
+}
+
+/// True when `text` is exactly one of the known provider configuration diagnostics (or the exact
+/// expired sign-in diagnostic). Freeform fragments and code-like substrings do not match.
+#[must_use]
+pub fn contains_configuration_agent_error_text(text: &str) -> bool {
+    contains_provider_auth_error_text(text)
+        || PROVIDER_CONFIG_DIAGNOSTICS
+            .iter()
+            .any(|diagnostic| text.trim().eq_ignore_ascii_case(diagnostic))
+}
+
+fn explicit_error_code(code: Option<&str>) -> Option<&str> {
+    code.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// True when an upstream agent error code, or (only when no code was supplied) the exact full
+/// upstream diagnostic, identifies an expired/revoked provider sign-in.
+///
+/// An explicit non-provider error code wins over free text: for example `ProviderError` paired
+/// with an expired-sign-in phrase stays task-attributable.
+#[must_use]
+pub fn is_provider_auth_error(code: Option<&str>, message: &str) -> bool {
+    match explicit_error_code(code) {
+        Some(code) => is_provider_auth_error_code(code),
+        None => contains_provider_auth_error_text(message),
+    }
+}
+
+/// True when an upstream agent error code, or (only when no code was supplied) the exact full
+/// upstream diagnostic, identifies a provider auth/configuration problem.
+#[must_use]
+pub fn is_configuration_agent_error(code: Option<&str>, message: &str) -> bool {
+    match explicit_error_code(code) {
+        Some(code) => is_configuration_agent_error_code(code),
+        None => contains_configuration_agent_error_text(message),
+    }
+}
+
+/// Canonical structured error code for an expired/revoked provider sign-in.
+pub const PROVIDER_AUTH_ERROR_CODE: &str = "provider.auth";
+
+/// Canonical structured error code for a global provider configuration error.
+pub const PROVIDER_CONFIG_ERROR_CODE: &str = "provider.config";
+
+/// Returns the canonical provider configuration error code recognized from structured upstream
+/// diagnostics or, only when no upstream code was supplied, the exact full diagnostic text.
+///
+/// This lets the worker attach a structured `configuration_error_code` marker for code-less
+/// provider auth/config failures so the server's global configuration gate never has to inspect
+/// freeform error messages. Generic code-less messages and explicit non-provider codes return
+/// `None`.
+#[must_use]
+pub fn configuration_agent_error_code(code: Option<&str>, message: &str) -> Option<&'static str> {
+    if let Some(code) = explicit_error_code(code) {
+        if is_provider_auth_error_code(code) {
+            return Some(PROVIDER_AUTH_ERROR_CODE);
+        }
+        if is_configuration_agent_error_code(code) {
+            return Some(PROVIDER_CONFIG_ERROR_CODE);
+        }
+        return None;
+    }
+    if contains_provider_auth_error_text(message) {
+        Some(PROVIDER_AUTH_ERROR_CODE)
+    } else if contains_configuration_agent_error_text(message) {
+        Some(PROVIDER_CONFIG_ERROR_CODE)
+    } else {
+        None
+    }
+}
+
+/// Maps an in-session agent error to the shared failure reason.
+///
+/// Provider auth/configuration errors (`provider.auth`, expired sign-in, missing/invalid provider
+/// config, ...) are configuration failures (non-task-attributable, never consuming a task
+/// attempt); all other agent failures remain task-attributable `OpencodeFailed`.
+#[must_use]
+pub fn agent_error_failure_reason(code: Option<&str>, message: &str) -> FailureReason {
+    if is_configuration_agent_error(code, message) {
+        FailureReason::ConfigurationFailed
+    } else {
+        FailureReason::OpencodeFailed
+    }
+}
+
 /// Classifies a failure reason together with optional feedback.
 ///
 /// A `VerifyFailed` reason whose feedback contains an `MSB3026`/`MSB3027` lock marker or a
@@ -305,11 +470,11 @@ pub fn is_infrastructure(reason: FailureReason, feedback: Option<&str>) -> bool 
 
 /// True when the failure counts as task-attributable for the repeated-failure streak.
 ///
-/// This is the exact complement of [`is_infrastructure`]: every non-infrastructure class
-/// (including configuration blocks and review rejections) breaks the infrastructure-only streak.
+/// Only task-attributable failures advance the streak. Review feedback has a separate
+/// repetition check, and provider configuration has its own pause threshold.
 #[must_use]
 pub fn is_task_attributable_failure(reason: FailureReason, feedback: Option<&str>) -> bool {
-    !is_infrastructure(reason, feedback)
+    classify_failure(reason, feedback).counts_toward_failure_streak()
 }
 
 /// Namespace matching the shared `RunFailureClassifier` contract referenced by the architecture
@@ -334,7 +499,21 @@ impl RunFailureClassifier {
     /// [`is_task_attributable_failure`].
     #[must_use]
     pub fn is_task_attributable(reason: FailureReason, feedback: Option<&str>) -> bool {
-        is_task_attributable_failure(reason, feedback)
+        classify_failure(reason, feedback).counts_toward_failure_streak()
+    }
+
+    /// Maps an in-session agent error to the shared failure reason. See
+    /// [`agent_error_failure_reason`].
+    #[must_use]
+    pub fn agent_error_failure_reason(code: Option<&str>, message: &str) -> FailureReason {
+        agent_error_failure_reason(code, message)
+    }
+
+    /// True when feedback/code identifies an expired/revoked provider sign-in. See
+    /// [`is_provider_auth_error`].
+    #[must_use]
+    pub fn is_provider_auth_error(code: Option<&str>, message: &str) -> bool {
+        is_provider_auth_error(code, message)
     }
 
     /// True when feedback contains a case-insensitive `MSB3026`/`MSB3027` lock marker.

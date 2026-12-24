@@ -246,7 +246,8 @@ async fn append_adjustment(
         &mut tx,
         &NewSpendEntry {
             project_id: project,
-            task_id: task,
+            task_id: Some(task),
+            design_generation_job_id: None,
             run_id: None,
             attempt: None,
             source: "adjustment".to_owned(),
@@ -1633,11 +1634,20 @@ async fn ops_workers_queue_and_global_metrics_snapshots_are_exact() {
         "running",
         "p308:ops:cmd:expired",
         Some(w_idle),
-        Some("2026-12-15T12:34:59.000Z"),
-        "2026-12-15T12:05:00.000Z",
+        Some("2026-12-15T12:45:00.000Z"),
+        "2026-12-15T12:33:00.000Z",
         1,
     )
     .await;
+    // Two recent renewals; the third long lease expires exactly at the snapshot.
+    sqlx::query(
+        "UPDATE worker_commands SET lease_expires_at = lease_expires_at, updated_at = $1 \
+         WHERE idempotency_key IN ('p308:ops:cmd:claimed', 'p308:ops:cmd:valid')",
+    )
+    .bind(dt("2026-12-15T12:34:00.000Z"))
+    .execute(&pool)
+    .await
+    .unwrap();
     insert_command(
         &pool,
         project1,

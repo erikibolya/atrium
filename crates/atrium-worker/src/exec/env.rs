@@ -54,6 +54,8 @@ const RESERVED_KEYS: &[&str] = &[
     "GIT_CONFIG_NOSYSTEM",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
     "GIT_TERMINAL_PROMPT",
     "GIT_ASKPASS",
     "GIT_SSH_COMMAND",
@@ -354,6 +356,12 @@ impl EnvironmentPolicy {
         );
         if cfg!(windows) {
             env.insert("USERPROFILE".to_owned(), path_to_string(&paths.home)?);
+            // A project/task/run prefix alone can consume most of MAX_PATH.
+            // Cover Git subprocesses (worktree add) and verify commands without
+            // modifying the checkout, the user's Git settings or the registry.
+            env.insert("GIT_CONFIG_COUNT".to_owned(), "1".to_owned());
+            env.insert("GIT_CONFIG_KEY_0".to_owned(), "core.longpaths".to_owned());
+            env.insert("GIT_CONFIG_VALUE_0".to_owned(), "true".to_owned());
         }
 
         for (key, value) in additions {
@@ -547,7 +555,10 @@ mod tests {
             "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH",
             "DOTNET_CLI_HOME",
             "LD_PRELOAD",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
             "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
             "GIT_ASKPASS",
             "BASH_ENV",
             "SSH_AUTH_SOCK",
@@ -585,6 +596,8 @@ mod tests {
             "PATH",
             "HOME",
             "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
         ] {
             assert!(
                 validate_secret_env(key, "TEST_Value").is_err(),
@@ -634,6 +647,13 @@ mod tests {
             env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
             Some("0")
         );
+        if cfg!(windows) {
+            assert_eq!(env["GIT_CONFIG_COUNT"], "1");
+            assert_eq!(env["GIT_CONFIG_KEY_0"], "core.longpaths");
+            assert_eq!(env["GIT_CONFIG_VALUE_0"], "true");
+        } else {
+            assert!(!env.contains_key("GIT_CONFIG_COUNT"));
+        }
         assert_eq!(
             env.get("EXPLICIT_FLAG").map(String::as_str),
             Some("explicit-value")

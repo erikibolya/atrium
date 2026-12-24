@@ -13,6 +13,7 @@ import {
   Select,
   Textarea,
 } from "@atrium/ui";
+import { newIdempotencyKey } from "../../lib/api/idempotency";
 import { localizedError, isNetworkError, isRevokedError } from "./errors";
 import { studyStateBadge, writeDeniedMessage } from "./helpers";
 import { useStudioI18n } from "./i18n";
@@ -22,13 +23,16 @@ import type {
   DesignStudyStatus,
   StudioApi,
   StudioProjectView,
+  StudioRealtimeEvent,
 } from "./types";
 
 const STATUS_FILTERS: DesignStudyStatus[] = [
   "draft",
   "brief_ready",
+  "generating",
   "rendering",
   "awaiting_decision",
+  "failed",
   "approved",
   "rejected",
 ];
@@ -39,25 +43,39 @@ function statusLabelKey(status: DesignStudyStatus) {
       return "studio.state.brief_approved" as const;
     case "awaiting_decision":
       return "studio.state.variants_ready" as const;
+    case "failed":
+      return "studio.state.generation_failed" as const;
     default:
       return `studio.state.${status}` as const;
   }
+}
+
+export interface StudyDraft {
+  title: string;
+  brief: string;
+  submission?: { title: string; brief: string; key: string };
 }
 
 export interface StudyListViewProps {
   api: StudioApi;
   project: StudioProjectView;
   permissions: StudioPermissions;
+  draft?: StudyDraft;
+  onDraftChange: (draft?: StudyDraft) => void;
   onOpenStudy: (studyId: string) => void;
   onStudyCreated?: (study: DesignStudyDetailView) => void;
+  subscribeEvents?: (listener: (event: StudioRealtimeEvent) => void) => () => void;
 }
 
 export function StudyListView({
   api,
   project,
   permissions,
+  draft,
+  onDraftChange,
   onOpenStudy,
   onStudyCreated,
+  subscribeEvents,
 }: StudyListViewProps) {
   const i18n = useStudioI18n();
   const { t } = i18n;
@@ -71,15 +89,24 @@ export function StudyListView({
   const [statusFilter, setStatusFilter] = React.useState<DesignStudyStatus | "">("");
   const [reloadKey, setReloadKey] = React.useState(0);
   const [createOpen, setCreateOpen] = React.useState(false);
-  const [title, setTitle] = React.useState("");
-  const [brief, setBrief] = React.useState("");
+  const { title = "", brief = "" } = draft ?? {};
   const [creating, setCreating] = React.useState(false);
   const [createError, setCreateError] = React.useState<unknown>(null);
   const [validationError, setValidationError] = React.useState<string | null>(null);
+  const listVersion = React.useRef(0);
+  const activeRequest = React.useRef<string | null>(null);
+
+  React.useLayoutEffect(() => {
+    setCreating(false);
+    return () => { activeRequest.current = null; };
+  }, [api, project.id]);
 
   React.useEffect(() => {
-    let cancelled = false;
+    const version = ++listVersion.current;
     setLoading(true);
+    setLoadingMore(false);
+    setHasMore(false);
+    setNextCursor(undefined);
     setError(null);
     api
       .listStudies(project.id, {
@@ -88,14 +115,14 @@ export function StudyListView({
         ...(search.trim() ? { q: search.trim() } : {}),
       })
       .then((page) => {
-        if (cancelled) return;
+        if (version !== listVersion.current) return;
         setStudies(page.items);
         setHasMore(Boolean(page.has_more && page.next_cursor));
         setNextCursor(page.next_cursor);
         setLoading(false);
       })
       .catch((caught: unknown) => {
-        if (cancelled) return;
+        if (version !== listVersion.current) return;
         setError(caught);
         setStudies([]);
         setHasMore(false);
@@ -103,12 +130,23 @@ export function StudyListView({
         setLoading(false);
       });
     return () => {
-      cancelled = true;
+      // Invalidate outstanding pages too, including a failed page from a previous filter.
+      ++listVersion.current;
     };
   }, [api, project.id, statusFilter, search, reloadKey]);
 
+  React.useEffect(() => {
+    if (!subscribeEvents) return undefined;
+    return subscribeEvents((event) => {
+      if (!event || typeof event.type !== "string" || !event.type.startsWith("design.")) return;
+      if (event.project_id && event.project_id !== project.id) return;
+      setReloadKey((key) => key + 1);
+    });
+  }, [project.id, subscribeEvents]);
+
   const loadMore = async () => {
-    if (!nextCursor || loadingMore) return;
+    if (!nextCursor || loading || loadingMore) return;
+    const version = listVersion.current;
     setLoadingMore(true);
     try {
       const page = await api.listStudies(project.id, {
@@ -117,6 +155,7 @@ export function StudyListView({
         ...(statusFilter ? { status: statusFilter } : {}),
         ...(search.trim() ? { q: search.trim() } : {}),
       });
+      if (version !== listVersion.current) return;
       setStudies((previous) => {
         const seen = new Set(previous.map((study) => study.id));
         return [...previous, ...page.items.filter((study) => !seen.has(study.id))];
@@ -124,35 +163,56 @@ export function StudyListView({
       setHasMore(Boolean(page.has_more && page.next_cursor));
       setNextCursor(page.next_cursor);
     } catch (caught) {
-      setError(caught);
+      if (version === listVersion.current) setError(caught);
     } finally {
-      setLoadingMore(false);
+      if (version === listVersion.current) setLoadingMore(false);
     }
   };
 
+  const openDraft = () => {
+    setValidationError(null);
+    setCreateError(null);
+    setCreateOpen(true);
+  };
+
   const submitCreate = async () => {
+    if (activeRequest.current || !permissions.canWriteDesign) return;
     if (!title.trim()) {
       setValidationError(t("studio.studies.briefRequired"));
       return;
     }
-    if (creating) return;
+    if (!brief.trim()) {
+      setValidationError(t("studio.studies.briefBodyRequired"));
+      return;
+    }
+    const input = { title: title.trim(), brief: brief.trim() };
+    const prior = draft?.submission;
+    const key = prior && prior.title === input.title && prior.brief === input.brief
+      ? prior.key : newIdempotencyKey();
+    activeRequest.current = key;
+    onDraftChange({ title, brief, submission: { ...input, key } });
     setValidationError(null);
     setCreateError(null);
     setCreating(true);
     try {
-      const snapshot = await api.createStudy(project.id, {
-        title: title.trim(),
-        ...(brief.trim() ? { brief: brief.trim() } : {}),
-      });
+      // The create-study endpoint auto-approves the brief and queues deterministic automatic
+      // generation (2-3 variants); no manual Approve brief click is required.
+      const snapshot = await api.createStudy(project.id, input, key);
+      if (activeRequest.current !== key) return;
+      if (snapshot.study.project_id !== project.id || !snapshot.study.id) {
+        throw new Error("Invalid study response");
+      }
       setCreateOpen(false);
-      setTitle("");
-      setBrief("");
+      onDraftChange();
       onStudyCreated?.(snapshot.study);
       onOpenStudy(snapshot.study.id);
     } catch (caught) {
-      setCreateError(caught);
+      if (activeRequest.current === key) setCreateError(caught);
     } finally {
-      setCreating(false);
+      if (activeRequest.current === key) {
+        activeRequest.current = null;
+        setCreating(false);
+      }
     }
   };
 
@@ -200,6 +260,9 @@ export function StudyListView({
           ))}
         </Select>
         <div className="ml-auto flex items-center gap-1.5">
+          {draft && !createOpen ? (
+            <span className="text-xs text-secondary">{t("studio.studies.unsent")}</span>
+          ) : null}
           <Button
             variant="ghost"
             size="sm"
@@ -213,13 +276,7 @@ export function StudyListView({
             <Button
               variant="primary"
               size="sm"
-              onClick={() => {
-                setTitle("");
-                setBrief("");
-                setValidationError(null);
-                setCreateError(null);
-                setCreateOpen(true);
-              }}
+              onClick={openDraft}
               data-studies-new="true"
               className="motion-reduce:transition-none"
             >
@@ -289,7 +346,7 @@ export function StudyListView({
                 <Button
                   variant="primary"
                   size="sm"
-                  onClick={() => setCreateOpen(true)}
+                  onClick={openDraft}
                   className="motion-reduce:transition-none"
                 >
                   <Plus className="size-3.5" aria-hidden="true" />
@@ -347,7 +404,9 @@ export function StudyListView({
         )}
       </div>
 
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+      <Dialog open={createOpen} onOpenChange={(open) => {
+        if (!activeRequest.current) setCreateOpen(open);
+      }}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t("studio.studies.createTitle")}</DialogTitle>
@@ -359,9 +418,11 @@ export function StudyListView({
               <Input
                 id="studio-create-title"
                 value={title}
+                disabled={creating}
                 onChange={(event) => {
-                  setTitle(event.target.value);
+                  onDraftChange({ ...draft, title: event.target.value, brief });
                   setValidationError(null);
+                  setCreateError(null);
                 }}
                 placeholder={t("studio.studies.namePlaceholder")}
                 maxLength={200}
@@ -374,9 +435,15 @@ export function StudyListView({
                 id="studio-create-brief"
                 rows={5}
                 value={brief}
-                onChange={(event) => setBrief(event.target.value)}
+                disabled={creating}
+                onChange={(event) => {
+                  onDraftChange({ ...draft, title, brief: event.target.value });
+                  setValidationError(null);
+                  setCreateError(null);
+                }}
                 placeholder={t("studio.studies.briefPlaceholder")}
                 maxLength={16000}
+                required
               />
             </label>
             {validationError ? (
@@ -393,7 +460,10 @@ export function StudyListView({
           <DialogFooter>
             <Button
               variant="secondary"
-              onClick={() => setCreateOpen(false)}
+              onClick={() => {
+                onDraftChange();
+                setCreateOpen(false);
+              }}
               disabled={creating}
               className="motion-reduce:transition-none"
             >

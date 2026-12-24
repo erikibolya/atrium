@@ -408,6 +408,12 @@ export interface BriefWorkspaceView {
   /** Visual sign-off is scoped to the screen state, independent of formal brief approval. */
   journey_designs?: { node_id: string; frame: number; draft?: string; approved?: string }[];
   journey_images?: string[];
+  /** Private attachment UUID by journey image index. Never contains original bytes. */
+  journey_original_ids?: Record<string, string>;
+  /** Server-assigned source UUIDs. Several sources can use one attachment. */
+  journey_original_bindings?: Record<string, string>;
+  /** Derived from the scoped attachment on the server. Never trust a filename alone. */
+  journey_original_sha256?: Record<string, string>;
   journey_previews?: string[];
   schema_version?: number;
   mode?: BriefWorkspaceMode;
@@ -460,6 +466,76 @@ export interface BriefDocumentView {
   approved_by?: string;
   approved_at?: string;
   archived_at?: string;
+}
+
+export interface BriefImageRegionView {
+  id: string;
+  label: string;
+  note: string;
+  active: boolean;
+  html_selector?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  pixel_x: number;
+  pixel_y: number;
+  pixel_width: number;
+  pixel_height: number;
+}
+
+export interface BriefImageRegionInput {
+  label: string;
+  note?: string;
+  active?: boolean;
+  html_selector?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BriefImageView {
+  id: string;
+  brief_id: string;
+  project_id: string;
+  artifact_id: string;
+  sha256: string;
+  filename: string;
+  mime: string;
+  size_bytes: number;
+  width: number;
+  height: number;
+  title: string;
+  available: boolean;
+  unavailable_reason?: string;
+  preview_available: boolean;
+  content_url: string;
+  preview_url?: string;
+  regions: BriefImageRegionView[];
+  revision: number;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BriefImageImportResponse {
+  image: BriefImageView;
+  deduplicated: boolean;
+}
+
+export interface UpdateBriefImageRequest {
+  title?: string;
+  regions?: BriefImageRegionInput[];
+  expected_revision?: number;
+}
+
+export interface BriefImageUpload {
+  file: Blob;
+  filename: string;
+  title?: string;
+  regions?: BriefImageRegionInput[];
+  preview?: { file: Blob; filename: string };
 }
 
 export interface BriefRevisionView {
@@ -583,6 +659,59 @@ export interface CursorPage<T> {
   has_more: boolean;
 }
 
+/** Persisted Brief selection state sent when creating a linked Design study. */
+export interface BriefDesignStudyState {
+  selected_node_ids?: string[];
+  selected_sketch_id?: string | null;
+  [key: string]: unknown;
+}
+
+/** Request for creating a Design study from an exact Brief revision step. */
+export interface BriefDesignStudyRequest {
+  idempotencyKey?: string;
+  projectId: string;
+  briefId: string;
+  briefRevision: number;
+  nodeId: string;
+  screen: string;
+  state: BriefDesignStudyState;
+  title?: string;
+  brief?: string;
+}
+
+/** Result returned after creating a Brief-linked Design study. */
+export interface BriefDesignStudyResult {
+  studyId: string;
+  title: string;
+  state: string;
+  revision: number;
+  briefId: string;
+  briefRevision: number;
+  nodeId: string;
+  screen: string;
+  variantId?: string;
+  /** Persisted original Brief selection for lossless return from the study. */
+  selection?: BriefDesignStudyState;
+  deepLink: string;
+}
+
+export type BriefDesignStudyHandler = (
+  request: BriefDesignStudyRequest,
+) => Promise<BriefDesignStudyResult>;
+
+/** Target used to return from a Design study to the exact Brief step or project fallback. */
+export interface BriefNavigationTarget {
+  projectId?: string;
+  briefId?: string;
+  revision?: number;
+  nodeId?: string;
+  screen?: string;
+  studyId?: string;
+  variantId?: string;
+  /** Persisted original Brief selection restored when returning from a study. */
+  state?: BriefDesignStudyState;
+}
+
 export interface BriefApiErrorShape {
   code?: string;
   message?: string;
@@ -597,6 +726,8 @@ export interface BriefTransportRequest {
   query?: Record<string, string | number | boolean | undefined>;
   body?: unknown;
   headers?: Record<string, string>;
+  /** Binary image routes return same-origin data URLs so the Tauri WebView needs no remote CSP. */
+  response?: "json" | "data_url";
 }
 
 export interface BriefTransportResponse {
@@ -617,6 +748,7 @@ export interface BriefIndexEntry extends Pick<BriefDocumentView, "id" | "title" 
 }
 
 export interface BriefApi {
+  resolveStudyLink?(projectId: string, studyId: string): Promise<import("../studio/types").DesignStudyBriefLinkView>;
   listBriefIndex?(projectId: string, cursor?: string): Promise<CursorPage<BriefIndexEntry>>;
   classifyBrief?(projectId: string, briefId: string, input: {
     expected_revision: number; is_primary: boolean; is_reference: boolean;
@@ -643,4 +775,24 @@ export interface BriefApi {
   approveBrief(projectId: string, briefId: string, expectedRevision: number, feedback?: string): Promise<BriefDocumentView>;
   requestChanges(projectId: string, briefId: string, expectedRevision: number, feedback: string): Promise<BriefDocumentView>;
   listReviews(projectId: string, briefId: string): Promise<CursorPage<BriefReviewView>>;
+  listBriefImages?(projectId: string, briefId: string): Promise<CursorPage<BriefImageView>>;
+  importBriefImage?(
+    projectId: string,
+    briefId: string,
+    upload: BriefImageUpload,
+  ): Promise<BriefImageImportResponse>;
+  updateBriefImage?(
+    projectId: string,
+    briefId: string,
+    imageId: string,
+    input: UpdateBriefImageRequest,
+    expectedRevision?: number,
+  ): Promise<BriefImageView>;
+  /** Authenticated on-demand bytes for the selected image (content or preserved preview). */
+  loadBriefImageAsset?(
+    projectId: string,
+    briefId: string,
+    imageId: string,
+    kind: "content" | "preview",
+  ): Promise<string>;
 }

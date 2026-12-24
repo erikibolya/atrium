@@ -1,0 +1,8 @@
+# Pin all new SQLx checksums. The server also recognizes the released CRLF form of 0027–0032.
+crates/atrium-server/migrations/*.sql text eol=lf
+# Minisign verifies exact bytes, including newlines, on every platform.
+scripts/desktop-release/tests/fixtures/**/*.bin -text
+scripts/desktop-release/tests/fixtures/**/*.json -text
+# Legacy import manifests pin hashes and sizes of the exact source bytes.
+scripts/legacy-import/fixtures/artifacts/**/*.json text eol=lf
+scripts/legacy-import/fixtures/artifacts/agentatrium/verify.log text eol=lf

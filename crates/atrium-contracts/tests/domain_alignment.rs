@@ -169,6 +169,8 @@ fn failure_and_review_enums_match_core_serialization() {
             core::ReviewFeedbackReason::AgentBudget,
             core::ReviewFeedbackReason::BudgetExhausted,
             core::ReviewFeedbackReason::ConfigurationFailure,
+            core::ReviewFeedbackReason::ExternalDependency,
+            core::ReviewFeedbackReason::ScopeBudgetEscalation,
         ],
         ReviewFeedbackReason::ALL,
     );

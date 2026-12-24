@@ -21,6 +21,30 @@ use crate::audit::redact_log_message;
 use crate::auth::Principal;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 
+/// An existing lease authenticates the assignment. An agent token can be
+/// narrowed later, including while its worker is submitting evidence.
+pub(crate) async fn check_command_teams(
+    pool: &sqlx::PgPool,
+    principal: &Principal,
+    command: uuid::Uuid,
+) -> ApiResult<()> {
+    let Some(teams) = principal.allowed_team_ids() else {
+        return Ok(());
+    };
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM worker_commands c
+           JOIN tasks t ON t.id=c.task_id AND t.project_id=c.project_id
+           JOIN runs r ON r.id=c.run_id AND r.task_id=t.id
+           WHERE c.id=$1 AND c.kind IN ('run_task','merge_run') AND t.deleted_at IS NULL
+            AND t.team_id=ANY($2) AND array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $2)",
+    ).bind(command).bind(teams).fetch_one(pool).await
+        .map_err(|error|internal_error("worker command team lookup failed",&error))?;
+    if !allowed {
+        return Err(ApiError::not_found());
+    }
+    Ok(())
+}
+
 /// Maximum JSON body for small worker control calls (256 KiB).
 pub const MAX_WORKER_CONTROL_BODY_BYTES: usize = 256 * 1024;
 /// Maximum JSON body for event batches and result submissions (2 MiB).

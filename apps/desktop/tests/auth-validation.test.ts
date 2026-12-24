@@ -175,6 +175,18 @@ describe("deep link payload validation in the UI", () => {
       project_id: UUID,
     });
     expect(normalizeDeepLinkAction({ window: "hub" })).toEqual({ window: "hub" });
+    expect(
+      normalizeDeepLinkAction({
+        window: "studio",
+        project_id: "0193B7A2-5C1E-7F30-9A44-2B8F1C6D9E00",
+        study_id: "0193B7A2-5C1E-7F30-9A44-2B8F1C6D9F01",
+      }),
+    ).toEqual({
+      window: "studio",
+      project_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00",
+      study_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f01",
+    });
+    expect(normalizeDeepLinkAction({ window: "studio", study_id: "not-a-uuid" })).toBeNull();
   });
 
   it("rejects unknown windows, non-UUID references and malformed payloads", () => {

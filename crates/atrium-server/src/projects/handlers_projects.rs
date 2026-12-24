@@ -227,6 +227,16 @@ async fn list_projects(
         .push(" WHERE p.status = ")
         .push_bind(status_str(status))
         .push(" AND p.deleted_at IS NULL");
+    // Apply the grant before pagination. A page belonging entirely to
+    // other projects must not hide a permitted one or yield a foreign cursor.
+    if principal.kind == atrium_contracts::auth::PrincipalKind::Pat {
+        let allowed: Vec<_> = principal
+            .project_ids
+            .iter()
+            .map(|id| id.as_uuid())
+            .collect();
+        builder.push(" AND p.id=ANY(").push_bind(allowed).push(")");
+    }
     if let Some(q) = q {
         let pattern = format!("%{}%", escape_like_pattern(q));
         builder
@@ -295,6 +305,28 @@ async fn get_project(
     json_ok(&view, Some(BASELINE_REVISION))
 }
 
+// Claim holds a project key-share lock until its command is running. The update
+// lock covers claims that committed while the caller was waiting for the project.
+async fn require_idle_verification(
+    connection: &mut sqlx::PgConnection,
+    project_id: Uuid,
+) -> ApiResult<()> {
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM worker_commands WHERE project_id=$1
+         AND status IN ('claimed','running') AND payload ? 'verification_settings')",
+    )
+    .bind(project_id)
+    .fetch_one(connection)
+    .await
+    .map_err(|error| database_error(&error))?
+    {
+        return Err(conflict_error(
+            "Wait for the prepared commit verification or merge to finish before changing the target or check.",
+        ));
+    }
+    Ok(())
+}
+
 async fn update_project(
     State(state): State<AppState>,
     principal: Principal,
@@ -304,11 +336,7 @@ async fn update_project(
 ) -> ApiResult<Response> {
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
-    let mut tx = state
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| database_error(&error))?;
+    let mut tx = state.pool().begin().await.map_err(|e| database_error(&e))?;
     let project =
         lock_and_authorize(tx.as_mut(), project_id, &actor, Capability::ProjectUpdate).await?;
 
@@ -361,6 +389,9 @@ async fn update_project(
     if let Some(value) = verify_command {
         verify_command_value = value;
         changed_fields.push("verify_command");
+    }
+    if branch_value != project.default_branch || verify_command_value != project.verify_command {
+        require_idle_verification(tx.as_mut(), project_id).await?;
     }
     let mut review_policy_value = project.review_policy;
     if let Some(value) = review_policy {

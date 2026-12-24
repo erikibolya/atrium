@@ -16,6 +16,7 @@ import type {
   BriefWorkspaceDiagramEdge,
   BriefWorkspaceDiagramNode,
 } from "./types";
+import { useSectionDrafts } from "./BriefEnvironmentDrafts";
 import { BriefDiagramCanvas } from "./diagramFlow";
 import { diagramActiveStepEdgeIds } from "./diagramLayout";
 import {
@@ -50,15 +51,21 @@ export function BriefEnvironmentDiagrams({
   );
   const [selectedNodeId, setSelectedNodeId] = React.useState<string | null>(null);
   const [stepIndex, setStepIndex] = React.useState(0);
-  const [edgeFrom, setEdgeFrom] = React.useState("");
-  const [edgeTo, setEdgeTo] = React.useState("");
-  const [edgeLabel, setEdgeLabel] = React.useState("");
+  const { edges: edgeDrafts, setEdges } = useSectionDrafts();
 
   const diagram =
     diagrams.find((candidate) => candidate.id === selectedDiagramId) ??
     diagrams[0] ??
     null;
   const diagramId = diagram?.id ?? null;
+  const edgeDraft = diagramId ? edgeDrafts.get(diagramId) : undefined;
+  const { from: edgeFrom = "", to: edgeTo = "", label: edgeLabel = "" } = edgeDraft ?? {};
+  const editEdge = (field: "from" | "to" | "label", value: string) => {
+    if (!diagramId) return;
+    setEdges(current => new Map(current).set(diagramId, {
+      from: edgeFrom, to: edgeTo, label: edgeLabel, [field]: value,
+    }));
+  };
   const nodes = diagram?.nodes ?? [];
   const edges = diagram?.edges ?? [];
   const stepOrder = diagram ? diagramStepOrder(diagram) : [];
@@ -83,9 +90,6 @@ export function BriefEnvironmentDiagrams({
   React.useEffect(() => {
     setSelectedNodeId(null);
     setStepIndex(0);
-    setEdgeFrom("");
-    setEdgeTo("");
-    setEdgeLabel("");
   }, [diagramId]);
 
   const selectedNode = nodes.find((node) => node.id === selectedNodeId) ?? null;
@@ -173,7 +177,7 @@ export function BriefEnvironmentDiagrams({
     changeDiagram((draft) => {
       draft.edges = [...(draft.edges ?? []), edge];
     });
-    setEdgeLabel("");
+    editEdge("label", "");
   };
 
   const deleteEdge = (edgeId: string) => {
@@ -452,7 +456,7 @@ export function BriefEnvironmentDiagrams({
                     aria-label={t("brief.env.diagrams.from")}
                     value={edgeFromValue}
                     disabled={disabled || nodes.length < 2}
-                    onChange={(event) => setEdgeFrom(event.target.value)}
+                    onChange={(event) => editEdge("from", event.target.value)}
                   >
                     {nodes.map((node) => (
                       <option key={node.id} value={node.id}>
@@ -467,7 +471,7 @@ export function BriefEnvironmentDiagrams({
                     aria-label={t("brief.env.diagrams.to")}
                     value={edgeToValue}
                     disabled={disabled || nodes.length < 2}
-                    onChange={(event) => setEdgeTo(event.target.value)}
+                    onChange={(event) => editEdge("to", event.target.value)}
                   >
                     {nodes.map((node) => (
                       <option key={node.id} value={node.id}>
@@ -483,7 +487,7 @@ export function BriefEnvironmentDiagrams({
                   aria-label={t("brief.env.diagrams.edgeLabel")}
                   value={edgeLabel}
                   disabled={disabled}
-                  onChange={(event) => setEdgeLabel(event.target.value)}
+                  onChange={(event) => editEdge("label", event.target.value)}
                 />
               </label>
               <Button

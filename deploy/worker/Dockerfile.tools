@@ -1,0 +1,40 @@
+# Optional toolchain for workers that verify Atrium itself. Build the runtime
+# image first and pass its immutable local tag as WORKER_IMAGE. No build context,
+# project configuration, provider CLI or credentials are required here.
+ARG WORKER_IMAGE
+FROM ${WORKER_IMAGE} AS runtime
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS node
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+
+RUN rustup component add clippy rustfmt
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/npm/ /usr/local/lib/node_modules/npm/
+
+# The command runner resets HOME and PATH. Invoke the installed Rust tools
+# directly, without rustup downloading a toolchain into each temporary home.
+# Existing workers may put /usr/local/cargo/bin first in their toolchain PATH.
+RUN set -eu; \
+    rust_bin="$(rustc --print sysroot)/bin"; \
+    chmod -R go-w /usr/local/rustup /usr/local/cargo; \
+    for tool in cargo rustc rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver; do \
+        test -x "$rust_bin/$tool"; \
+        ln -sf "$rust_bin/$tool" "/usr/local/cargo/bin/$tool"; \
+        ln -s "$rust_bin/$tool" "/usr/local/bin/$tool"; \
+    done; \
+    ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+    ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
+    useradd --system --uid 10001 --home-dir /var/lib/atrium-worker --shell /usr/sbin/nologin atrium-worker; \
+    mkdir -p /etc/atrium-worker /var/lib/atrium-worker; \
+    for subdir in data repos worktrees tmp; do \
+        mkdir "/var/lib/atrium-worker/$subdir"; \
+    done; \
+    chown -R atrium-worker:atrium-worker /var/lib/atrium-worker; \
+    chmod 0700 /var/lib/atrium-worker/data /var/lib/atrium-worker/tmp
+
+COPY --from=runtime /opt/atrium/bin/ /opt/atrium/bin/
+COPY --from=runtime /usr/bin/bwrap /usr/bin/bwrap
+ENV PATH=/usr/local/bin:/usr/bin:/bin
+USER atrium-worker
+WORKDIR /var/lib/atrium-worker
+VOLUME ["/var/lib/atrium-worker"]
+ENTRYPOINT ["/opt/atrium/bin/atrium-worker"]

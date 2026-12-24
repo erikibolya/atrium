@@ -479,6 +479,11 @@ async fn worker_claim_checkout_sync(
     body.validate().map_err(validation_failed_error)?;
     let worker_id = require_worker_write(&principal, body.worker_id.as_uuid(), "worker:execute")?;
     ensure_worker_not_revoked(&state, worker_id).await?;
+    // Checkout sync publishes a project branch, including changes from
+    // other teams. Team workers remain eligible for ordinary task claims.
+    if !principal.team_ids.is_empty() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let allowed_projects: Vec<Uuid> = principal
         .project_ids
         .iter()
@@ -529,9 +534,20 @@ async fn worker_submit_checkout_sync_result(
     body.validate().map_err(validation_failed_error)?;
     let worker_id = require_worker_write(&principal, body.worker_id.as_uuid(), "worker:execute")?;
     ensure_worker_not_revoked(&state, worker_id).await?;
-    let service = CheckoutSyncService::new(state.pool().clone());
+    if !principal.team_ids.is_empty() {
+        return Err(ApiError::not_found());
+    }
+    let service = CheckoutSyncService::with_environment_providers(
+        state.pool().clone(),
+        state.environment_providers().clone(),
+    );
     let outcome = service
-        .complete_from_request(job_id, &body, state.auth().now())
+        .complete_scoped_request(
+            job_id,
+            &body,
+            state.auth().now(),
+            Some(&principal.project_ids),
+        )
         .await
         .map_err(map_error)?;
     let status: CheckoutSyncStatus = outcome.job.status;

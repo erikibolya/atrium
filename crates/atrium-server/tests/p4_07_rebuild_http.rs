@@ -83,6 +83,7 @@ async fn rebuild_manual_idempotency_auth_provenance_handoff_and_immutable_histor
         b"<!doctype html><html><body><h1>Original preview</h1></body></html>",
     )
     .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
     let decision_id = approve_variant_decision(
         &app,
         &member_session,
@@ -91,7 +92,6 @@ async fn rebuild_manual_idempotency_auth_provenance_handoff_and_immutable_histor
         rendered.variant_id,
     )
     .await;
-    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
     let handoff = create_handoff(&app, &member_session, project, rendered.study_id).await;
     assert_eq!(handoff["handoff"]["pending_rebuild"], true);
     let implementation_task_id = handoff["implementation_task"]["id"]
@@ -495,7 +495,7 @@ async fn rebuild_manual_idempotency_auth_provenance_handoff_and_immutable_histor
             .expect("study state");
     assert_eq!(study_state_after, "approved");
     let merge_commands: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM worker_commands WHERE project_id = $1 AND kind <> 'design.render'",
+        "SELECT count(*) FROM worker_commands WHERE project_id = $1 AND kind = 'merge_run'",
     )
     .bind(project)
     .fetch_one(&app.pool)
@@ -507,7 +507,7 @@ async fn rebuild_manual_idempotency_auth_provenance_handoff_and_immutable_histor
         .fetch_one(&app.pool)
         .await
         .expect("impl task");
-    assert_eq!(impl_task_status, "backlog");
+    assert_eq!(impl_task_status, "ready");
 
     // Requested/succeeded events and audit records exist with no path/secret leakage.
     let events = event_types_for_project(&app, project).await;
@@ -855,6 +855,7 @@ async fn rebuild_unavailable_adapter_and_source_are_typed_unrecoverable() {
         b"<!doctype html><html><body><h1>Adapter unavailable</h1></body></html>",
     )
     .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
     approve_variant_decision(
         &app,
         &member_session,
@@ -863,7 +864,6 @@ async fn rebuild_unavailable_adapter_and_source_are_typed_unrecoverable() {
         rendered.variant_id,
     )
     .await;
-    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
     let handoff = create_handoff(&app, &member_session, project, rendered.study_id).await;
     assert_eq!(handoff["handoff"]["pending_rebuild"], true);
 
@@ -1063,6 +1063,7 @@ async fn recovery_scan_detects_missing_handoff_enqueues_single_rebuild_and_recov
         b"<!doctype html><html><body><h1>Scan original</h1></body></html>",
     )
     .await;
+    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
     approve_variant_decision(
         &app,
         &member_session,
@@ -1071,7 +1072,6 @@ async fn recovery_scan_detects_missing_handoff_enqueues_single_rebuild_and_recov
         rendered.variant_id,
     )
     .await;
-    soft_delete_artifact(&app, rendered.preview_artifact_id).await;
     let handoff = create_handoff(&app, &member_session, project, rendered.study_id).await;
     assert_eq!(handoff["handoff"]["pending_rebuild"], true);
 

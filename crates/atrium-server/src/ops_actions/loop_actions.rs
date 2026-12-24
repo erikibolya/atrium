@@ -142,6 +142,7 @@ async fn list_loops(
     let rows = sqlx::query(
         "SELECT p.id, p.name, p.status, COALESCE(pl.state, 'active') AS loop_state, \
                 COALESCE(pl.revision, 1) AS revision, pl.updated_by, \
+                pl.pause_reason, pl.pause_detail, \
                 COALESCE(pl.updated_at, p.created_at) AS updated_at, \
                 pl.stop_reason, pl.stop_detail, pl.stopped_at, pl.deadline_at, \
             (SELECT count(DISTINCT wc.task_id) FROM worker_commands wc \
@@ -173,6 +174,12 @@ async fn list_loops(
         let revision: i64 = row.try_get("revision").map_err(|error| row_error(&error))?;
         let updated_by: Option<Uuid> = row
             .try_get("updated_by")
+            .map_err(|error| row_error(&error))?;
+        let pause_reason: Option<String> = row
+            .try_get("pause_reason")
+            .map_err(|error| row_error(&error))?;
+        let pause_detail: Option<String> = row
+            .try_get("pause_detail")
             .map_err(|error| row_error(&error))?;
         let updated_at: OffsetDateTime = row
             .try_get("updated_at")
@@ -211,6 +218,8 @@ async fn list_loops(
                 running: u64::try_from(running).unwrap_or(0),
                 blocked: u64::try_from(blocked).unwrap_or(0),
             },
+            pause_reason,
+            pause_detail,
             revision: u64::try_from(revision).unwrap_or(1),
             updated_by: updated_by.map(AccountId::from_uuid),
             updated_at: timestamp_from_datetime(updated_at)?,

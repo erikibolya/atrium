@@ -543,8 +543,9 @@ pub struct SpendLedgerEntryView {
     pub id: SpendLedgerEntryId,
     /// Owning project.
     pub project_id: ProjectId,
-    /// Owning task.
-    pub task_id: TaskId,
+    /// Owning task. Absent for task-independent design generation spend rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
     /// Owning run, when tied to a run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
@@ -555,15 +556,16 @@ pub struct SpendLedgerEntryView {
     pub source: String,
     /// UTC calendar day bucket (`YYYY-MM-DD`).
     pub bucket_date: SpendBucketDate,
-    /// Cost in integer micro-units (zero when `cost_known` is false).
+    /// Known cost subtotal in integer micro-units (preserved even when `cost_known` is false).
     pub cost_micros: u64,
-    /// Input/prompt tokens (zero when `tokens_known` is false).
+    /// Input/prompt tokens (known partial consumption is preserved even when `tokens_known` is false).
     pub tokens_in: u64,
-    /// Output/completion tokens (zero when `tokens_known` is false).
+    /// Output/completion tokens (known partial consumption is preserved even when `tokens_known` is false).
     pub tokens_out: u64,
-    /// False when the provider/runtime did not report cost (never fabricated).
+    /// False when at least one provider cost observation was missing; any known subtotal in
+    /// `cost_micros` is still preserved (never fabricated as a complete total).
     pub cost_known: bool,
-    /// False when the provider/runtime did not report token counts.
+    /// False when at least one provider token counter was not reported; known counters stay populated.
     pub tokens_known: bool,
     /// When the spend occurred (UTC).
     pub occurred_at: Timestamp,
@@ -871,12 +873,15 @@ pub struct BudgetBoostRevokedPayload {
 pub struct BudgetSpendRecordedPayload {
     /// Owning project.
     pub project_id: ProjectId,
-    /// Owning task.
-    pub task_id: TaskId,
-    /// Owning run.
-    pub run_id: RunId,
-    /// Run attempt number.
-    pub attempt: u32,
+    /// Owning task when the spend belongs to a task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    /// Owning run when the spend belongs to a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    /// Run/command attempt number when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
     /// UTC day bucket of the spend.
     pub bucket_date: SpendBucketDate,
     /// Cost in integer micro-units.

@@ -453,6 +453,8 @@ pub struct TaskRecord {
     pub revision: u64,
     /// Creating account.
     pub created_by: Option<Uuid>,
+    /// Account required to approve this task before queueing.
+    pub pending_approver_id: Option<Uuid>,
     /// Last updating account.
     pub updated_by: Option<Uuid>,
     /// Creation timestamp.
@@ -517,6 +519,32 @@ pub struct RunRecord {
     pub tokens_out: Option<i64>,
     /// Reported cost in USD.
     pub cost_usd: Option<f64>,
+    /// Escalation reason label when this run triggered or used an escalation.
+    pub escalation_reason: Option<String>,
+    /// Failure reason that triggered the escalation, when known.
+    pub escalation_failure_reason: Option<FailureReason>,
+    /// New hypothesis/signature that justified the escalation.
+    pub escalation_hypothesis: Option<String>,
+    /// Approved stronger model used or selected by escalation.
+    pub escalation_model: Option<String>,
+    /// Estimated cost of the escalated attempt in micro-units.
+    pub escalation_estimated_cost_micros: Option<u64>,
+    /// Run that triggered the escalation.
+    pub escalation_trigger_run_id: Option<Uuid>,
+    /// Agent model snapshotted when the run was claimed.
+    pub agent_model: Option<String>,
+    /// Source layer of the snapshotted agent model.
+    pub agent_model_source: Option<String>,
+    /// Effective team scope resolved for the task-role snapshot.
+    pub agent_team_id: Option<Uuid>,
+    /// Independent reviewer model snapshotted when the run was claimed.
+    pub reviewer_model: Option<String>,
+    /// Source layer of the snapshotted reviewer model.
+    pub reviewer_model_source: Option<String>,
+    /// Deterministic reviewer agent resolved for the snapshot.
+    pub reviewer_agent_id: Option<Uuid>,
+    /// Effective team scope resolved for the independent reviewer snapshot.
+    pub reviewer_team_id: Option<Uuid>,
     /// When the run started.
     pub started_at: Option<OffsetDateTime>,
     /// When the run finished.
@@ -529,6 +557,21 @@ pub struct RunRecord {
     pub updated_at: OffsetDateTime,
 }
 
+impl RunRecord {
+    /// Shared roles may have no team of their own. Require every recorded
+    /// assignment and the current task team, including after a task move.
+    pub(crate) fn in_team_scope(&self, task: &TaskRecord, teams: Option<&[Uuid]>) -> bool {
+        self.task_id == task.id
+            && teams.is_none_or(|ids| {
+                task.team_id.is_some_and(|id| ids.contains(&id))
+                    && [self.agent_team_id, self.reviewer_team_id]
+                        .into_iter()
+                        .flatten()
+                        .all(|id| ids.contains(&id))
+            })
+    }
+}
+
 /// Persisted worker command/lease row (without the lease token hash).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkerCommandRecord {
@@ -536,8 +579,8 @@ pub struct WorkerCommandRecord {
     pub id: Uuid,
     /// Owning project UUID.
     pub project_id: Uuid,
-    /// Task UUID.
-    pub task_id: Uuid,
+    /// Task UUID when task-anchored (`design.render` may be taskless).
+    pub task_id: Option<Uuid>,
     /// Run UUID (set at claim for `run_task`, set at enqueue for `merge_run`).
     pub run_id: Option<Uuid>,
     /// Command kind.
@@ -649,8 +692,16 @@ pub struct ReviewDecisionRecord {
 pub struct ProjectLoopRecord {
     /// Owning project UUID.
     pub project_id: Uuid,
+    /// When present, only this task may run or merge.
+    pub only_task_id: Option<Uuid>,
     /// Claim-gating state.
     pub state: ProjectLoopState,
+    /// Machine-readable reason when the loop was automatically paused by configuration/auth.
+    pub pause_reason: Option<String>,
+    /// Bounded human-readable explanation/next step for an automatic pause.
+    pub pause_detail: Option<String>,
+    /// Consecutive global configuration/auth failures observed in the project.
+    pub consecutive_configuration_failures: u32,
     /// Optimistic concurrency revision.
     pub revision: u64,
     /// Account that last changed the state.
@@ -801,8 +852,10 @@ pub struct CancelTaskRequest {
 pub struct TaskCancelOutcome {
     /// Cancelled task row.
     pub task: TaskRecord,
-    /// Commands cancelled by this request (empty on replay).
+    /// Run and merge commands cancelled by this request (empty on replay).
     pub cancelled_commands: Vec<WorkerCommandRecord>,
+    /// All cancelled commands, including specialized Design commands.
+    pub cancelled_command_count: usize,
     /// True when the task was already cancelled and no new state/events were written.
     pub replayed: bool,
 }
@@ -1150,6 +1203,8 @@ pub struct CompletionOutcome {
 /// Context passed to a transactional completion hook (implemented by P2-06 run/review services).
 #[derive(Debug, Clone)]
 pub struct CompletionContext {
+    /// Queue limits used to evaluate follow-up work in the same transaction.
+    pub queue_config: super::QueueConfig,
     /// Command UUID.
     pub command_id: Uuid,
     /// Owning project UUID.
@@ -1241,12 +1296,26 @@ pub struct SetProjectLoopStateRequest {
 /// Optional stop/deadline metadata attached to a project loop transition.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectLoopTransitionOptions {
+    /// Preserve the existing restriction unless an operator explicitly changes it.
+    pub selection: LoopSelection,
     /// Typed stop reason (defaults to `stopped_by_human` when targeting `stopped`).
     pub stop_reason: Option<ProjectLoopStopReason>,
     /// Bounded human-readable stop detail.
     pub stop_detail: Option<String>,
     /// Explicit new deadline when transitioning to `active`.
     pub deadline_at: Option<OffsetDateTime>,
+}
+
+/// Explicitly distinguish an ordinary resume from lifting the task restriction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoopSelection {
+    /// Preserve even across automated resume, pause, stop and drain.
+    #[default]
+    Preserve,
+    /// Restrict the loop to a single task.
+    Only(Uuid),
+    /// Resume normal project scheduling.
+    All,
 }
 
 /// Input for creating a task through the queue/task persistence helper.

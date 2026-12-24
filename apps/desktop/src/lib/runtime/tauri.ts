@@ -19,8 +19,10 @@ import type {
   AuthStatusView,
   ConnectionTest,
   DeepLinkAction,
+  DesktopInstallResult,
   DesktopRuntime,
   DesktopSettings,
+  DesktopUpdateCheck,
   NativeBridge,
   NativeThemeRequest,
   ProfileInput,
@@ -140,7 +142,10 @@ export function createTauriNativeBridge(deps: TauriDeps = defaultDeps()): Native
         request: {
           method: request.method,
           path: request.path,
+          ...(request.idempotency_key === undefined ? {} : { idempotency_key: request.idempotency_key }),
           ...(request.body === undefined ? {} : { body: request.body }),
+          ...(request.multipart === undefined ? {} : { multipart: request.multipart }),
+          ...(request.response_binary ? { response_binary: true } : {}),
         },
       });
     },
@@ -208,6 +213,18 @@ export function createTauriNativeBridge(deps: TauriDeps = defaultDeps()): Native
     },
     async updaterStatus() {
       return invoke<UpdaterStatus>("updater_status");
+    },
+    updaterCheck() {
+      return invoke<DesktopUpdateCheck>("updater_check");
+    },
+    updaterInstall(offerId: string) {
+      return invoke<void>("updater_install", { offerId });
+    },
+    updaterInstallResult(offerId: string) {
+      return invoke<DesktopInstallResult | null>("updater_install_result", { offerId });
+    },
+    updaterReady(requestId: string, ready: boolean) {
+      return invoke<void>("updater_ready", { requestId, ready });
     },
     onEvent<T>(event: string, handler: (payload: T) => void) {
       return deps.listen(event, (tauriEvent) => handler(tauriEvent.payload as T));

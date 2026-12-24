@@ -1397,7 +1397,7 @@ async fn worker_delete_cleanup_claim_and_result_contract_is_leased_idempotent_an
         .to_owned();
 
     let worker = seed_worker(&app.pool, "p908-cleanup-worker").await;
-    let (token, _token_id) = create_agent_token(
+    let (token, token_id) = create_agent_token(
         &app.pool,
         manager,
         &[project],
@@ -1407,6 +1407,34 @@ async fn worker_delete_cleanup_claim_and_result_contract_is_leased_idempotent_an
     .await;
     let headers = bearer_headers(&token);
 
+    let restrict = || async {
+        sqlx::query(
+            "INSERT INTO agent_token_teams(token_id,team_id)
+            SELECT $1,id FROM teams WHERE project_id=$2 AND is_default",
+        )
+        .bind(token_id)
+        .bind(project)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    };
+    let restore = || async {
+        sqlx::query("DELETE FROM agent_token_teams WHERE token_id=$1")
+            .bind(token_id)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    };
+    restrict().await;
+    let skipped = post_json(
+        &app,
+        "/api/v1/worker/delete-cleanup/claim",
+        headers.clone(),
+        json!({"worker_id":worker}),
+    )
+    .await;
+    assert_eq!(skipped.status, StatusCode::NO_CONTENT);
+    restore().await;
     let claim = post_json(
         &app,
         "/api/v1/worker/delete-cleanup/claim",
@@ -1468,6 +1496,20 @@ async fn worker_delete_cleanup_claim_and_result_contract_is_leased_idempotent_an
     .await;
     wrong_lease.assert_error(StatusCode::CONFLICT, "lease_lost");
 
+    restrict().await;
+    let result_url = format!("/api/v1/worker/delete-cleanup/{job_id}/result");
+    let result_body = json!({
+        "worker_id": worker,
+        "lease_id": lease_id,
+        "lease_token": lease_token,
+        "status": "succeeded",
+        "removed_task_ids": [task],
+        "removed_branches": [format!("atrium/task-{task}")]
+    });
+    let submit = |body| post_json(&app, &result_url, headers.clone(), body);
+    let denied = submit(result_body.clone()).await;
+    assert_eq!(denied.status, StatusCode::NOT_FOUND);
+    restore().await;
     let result = post_json(
         &app,
         &format!("/api/v1/worker/delete-cleanup/{job_id}/result"),
@@ -1514,23 +1556,38 @@ async fn worker_delete_cleanup_claim_and_result_contract_is_leased_idempotent_an
     .expect("cleanup audit");
     assert_eq!(cleanup_audit, 1);
 
-    let replay = post_json(
-        &app,
-        &format!("/api/v1/worker/delete-cleanup/{job_id}/result"),
-        headers,
-        json!({
-            "worker_id": worker,
-            "lease_id": lease_id,
-            "lease_token": lease_token,
-            "status": "succeeded",
-            "removed_task_ids": [task],
-            "removed_branches": [format!("atrium/task-{task}")]
-        }),
-    )
-    .await;
+    let mut invalid = result_body.clone();
+    invalid["lease_token"] = json!("wrong-token");
+    let invalid_replay = submit(invalid).await;
+    invalid_replay.assert_error(StatusCode::CONFLICT, "lease_lost");
+    let mut changed = result_body.clone();
+    changed["removed_branches"] = json!([]);
+    submit(changed)
+        .await
+        .assert_error(StatusCode::CONFLICT, "conflict");
+    let replay = submit(result_body.clone()).await;
     assert_eq!(replay.status, StatusCode::OK, "{}", replay.text);
     assert_eq!(replay.body["replayed"], true);
     assert_eq!(replay.body["job"]["status"], "succeeded");
+
+    sqlx::query("DELETE FROM agent_token_projects WHERE token_id=$1")
+        .bind(token_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let removed = submit(result_body).await;
+    assert_eq!(removed.status, StatusCode::NOT_FOUND);
+    assert!(!removed.text.contains(&task.to_string()));
+    let persisted: (Value, i64) = sqlx::query_as(
+        "SELECT result, (SELECT count(*) FROM audit_events WHERE action='delete.cleanup_succeeded'
+                         AND target_id=$2) FROM delete_cleanup_jobs WHERE id=$1",
+    )
+    .bind(Uuid::parse_str(&job_id).unwrap())
+    .bind(task)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(persisted, (result_json, 1));
 
     drop(app);
     db.cleanup().await.expect("cleanup");

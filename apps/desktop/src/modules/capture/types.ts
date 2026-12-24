@@ -300,10 +300,19 @@ export interface CaptureUploadResult {
   receipt: CaptureReceipt;
 }
 
+export interface ApprovedDraft { turn_id: string; documentation: string; acceptance_criteria: string }
+export interface CaptureQuestion { request_id: string; question: string; draft: boolean }
+export interface CaptureTurn extends Partial<ApprovedDraft> {
+  turn_id: string; question: string; draft: boolean; answer?: string;
+  status: "queued" | "running" | "completed" | "cancelled" | "unsupported_image" | "budget" | "unavailable" | "invalid_reply";
+}
+export interface Conversation { project_id: string; capture_id: string; turns: CaptureTurn[] }
 export interface CreateTaskFromCaptureInput {
+  approved_draft?: ApprovedDraft;
   title: string;
   description?: string;
-  kind?: "visual_task" | "implementation" | "audit" | "design_study";
+  /** Design studies are created through the Studio auto-generation API, never as tasks. */
+  kind?: "visual_task" | "implementation" | "audit";
   priority?: number;
   acceptance_criteria?: string;
   retry_guidance?: string;
@@ -319,6 +328,7 @@ export interface AttachCaptureInput {
 }
 
 export interface CaptureTaskReceipt {
+  held?: boolean;
   capture_id: string;
   task_id: string;
   task_title: string | null;
@@ -327,6 +337,7 @@ export interface CaptureTaskReceipt {
 }
 
 export interface CaptureApi {
+  conversation?(projectId: string, captureId: string, request?: CaptureQuestion): Promise<Conversation>;
   uploadCapture(request: CaptureUploadRequest): Promise<CaptureUploadResult>;
   createTaskFromCapture(input: {
     capture_id: string;
@@ -338,6 +349,44 @@ export interface CaptureApi {
     idempotency_key: string;
     request: AttachCaptureInput;
   }): Promise<CaptureTaskReceipt>;
+  /**
+   * Optional shell-provided bridge to the Studio auto-start generation API. When absent,
+   * `CaptureModule` uses its `createDesignStudy` prop (the shell passes both).
+   */
+  createDesignStudy?: CaptureCreateDesignStudy;
+}
+
+/** Request passed to the shell's Studio auto-start generation API from a capture receipt. */
+export interface CaptureCreateDesignStudyRequest {
+  kind: DesktopCaptureDraft["kind"];
+  project_id: string;
+  capture_id: string;
+  round_id: string | null;
+  title: string;
+  brief: string;
+  idempotency_key: string;
+}
+
+/** Created Studio study summary returned after automatic generation has been queued. */
+export interface CaptureDesignStudyResult {
+  project_id: string;
+  study_id: string;
+  title: string;
+  state: string;
+  status?: string;
+  revision?: number;
+  generation_started: boolean;
+  /** `atrium://open?window=studio&project_id=...&study_id=...` deep link target. */
+  deep_link: string;
+}
+
+export type CaptureCreateDesignStudy = (
+  request: CaptureCreateDesignStudyRequest,
+) => Promise<CaptureDesignStudyResult>;
+
+export interface CaptureDesignStudyTarget {
+  projectId: string;
+  studyId: string;
 }
 
 export interface CaptureApiErrorPayload {

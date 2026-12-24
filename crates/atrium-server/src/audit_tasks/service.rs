@@ -1083,6 +1083,8 @@ fn task_view(task: &TaskRecord) -> Result<TaskView, AuditTaskError> {
             .map(atrium_contracts::ids::AutonomyProposalId::from_uuid),
         autonomy_scope: task.autonomy_scope.clone(),
         created_by: task.created_by.map(AccountId::from_uuid),
+        created_by_name: None,
+        pending_approver_id: task.pending_approver_id.map(AccountId::from_uuid),
         updated_by: task.updated_by.map(AccountId::from_uuid),
         revision: task.revision,
         created_at: timestamp(task.created_at)?,

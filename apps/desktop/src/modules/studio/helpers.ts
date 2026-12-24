@@ -2,13 +2,22 @@ import type { BadgeVariant } from "@atrium/ui";
 import type { StudioI18n } from "./catalog";
 import type { StudioPermissions } from "./permissions";
 import type {
+  DesignGenerationJobState,
   DesignRenderJobState,
   DesignRoundState,
+  DesignStudyDetailView,
   DesignStudyState,
   DesignVariantState,
   RendererAdapter,
   Viewport,
 } from "./types";
+
+export function canGenerateFromBrief(study: DesignStudyDetailView, permissions: StudioPermissions): boolean {
+  return permissions.canWriteDesign &&
+    (study.state === "draft" || study.state === "brief_approved") &&
+    Boolean(study.brief?.trim()) &&
+    study.generation_state !== "queued" && study.generation_state !== "running";
+}
 
 export function decideDeniedMessage(
   i18n: StudioI18n,
@@ -56,8 +65,11 @@ export function studyStateBadge(state: DesignStudyState): BadgeVariant {
       return "success";
     case "rejected":
       return "danger";
+    case "generating":
     case "rendering":
       return "info";
+    case "generation_failed":
+      return "danger";
     case "variants_ready":
     case "brief_approved":
     case "revision_requested":
@@ -115,6 +127,29 @@ export function jobStateBadge(state: DesignRenderJobState): BadgeVariant {
     default:
       return "neutral";
   }
+}
+
+export function generationStateBadge(state: DesignGenerationJobState): BadgeVariant {
+  switch (state) {
+    case "succeeded":
+      return "success";
+    case "failed":
+      return "danger";
+    case "queued":
+      return "warning";
+    case "running":
+      return "brand";
+    default:
+      return "neutral";
+  }
+}
+
+export function metadataString(
+  metadata: Record<string, unknown> | null | undefined,
+  key: string,
+): string | undefined {
+  const value = metadata?.[key];
+  return typeof value === "string" && value.trim() ? value : undefined;
 }
 
 export function shortId(id: string | null | undefined, length = 8): string {

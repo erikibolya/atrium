@@ -13,13 +13,25 @@ export interface StudioRouteDescriptor {
   labelKey: "studio.title";
   matches: (windowLabel: string) => boolean;
   component: (props: StudioModuleProps) => React.ReactElement;
-  /** Extracts deep-link/query params (project_id/study_id or camelCase variants). */
-  parseParams?: (search: string) => { projectId?: string; studyId?: string };
+  /** Extracts deep-link/query params (project_id/study_id/variant_id or camelCase variants). */
+  parseParams?: (search: string) => {
+    projectId?: string;
+    studyId?: string;
+    variantId?: string;
+  };
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function routeUuid(value: string | null): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed && UUID_PATTERN.test(trimmed) ? trimmed.toLowerCase() : undefined;
 }
 
 export function parseStudioRouteParams(search: string): {
   projectId?: string;
   studyId?: string;
+  variantId?: string;
 } {
   let params: URLSearchParams;
   try {
@@ -27,11 +39,13 @@ export function parseStudioRouteParams(search: string): {
   } catch {
     return {};
   }
-  const projectId = params.get("project_id") ?? params.get("projectId") ?? undefined;
-  const studyId = params.get("study_id") ?? params.get("studyId") ?? undefined;
+  const projectId = routeUuid(params.get("project_id") ?? params.get("projectId"));
+  const studyId = routeUuid(params.get("study_id") ?? params.get("studyId"));
+  const variantId = routeUuid(params.get("variant_id") ?? params.get("variantId"));
   return {
     ...(projectId ? { projectId } : {}),
     ...(studyId ? { studyId } : {}),
+    ...(variantId ? { variantId } : {}),
   };
 }
 

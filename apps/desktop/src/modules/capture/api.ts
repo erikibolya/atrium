@@ -98,6 +98,7 @@ export function parseTaskActionResponse(
   return {
     capture_id: fallback.capture_id,
     task_id: taskId,
+    ...(task?.status === "backlog" ? { held: true } : {}),
     task_title: title,
     round_id: roundId,
     link_kind: linkKind,
@@ -113,6 +114,7 @@ function sanitizeRequestBody(request: CreateTaskFromCaptureInput | AttachCapture
           "description",
           "kind",
           "priority",
+          "approved_draft",
           "acceptance_criteria",
           "retry_guidance",
           "role_key",
@@ -160,6 +162,11 @@ export function createTauriCaptureApi(
         },
       });
       return parseUploadResponse(body);
+    },
+    async conversation(projectId, captureId, request) {
+      return call<import("./types").Conversation>("capture_conversation", {
+        profileId: getProfileId() ?? null, projectId, captureId, request: request ?? null,
+      });
     },
     async createTaskFromCapture({ capture_id, idempotency_key, request }) {
       const body = await call<unknown>("capture_intake_create_task", {

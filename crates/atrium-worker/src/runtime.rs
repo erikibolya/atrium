@@ -11,8 +11,13 @@
 //! Every active command has a [`Cancellation`] token shared with its handler, lease-renewal task
 //! and event batcher. Lease loss (`409 lease_lost`), a server cancellation request, heartbeat token
 //! revocation/auth failure, protocol mismatch, heartbeat `revoked: true`, and graceful shutdown
-//! (SIGTERM/ctrl-c) all cancel the handler. Cancelled-by-runtime commands submit no result (the
-//! server reconciles the lease as infrastructure failure); normal handler completions flush their
+//! (SIGTERM/ctrl-c) all cancel the handler. Handlers observe the token and may return a typed
+//! `cancelled` result carrying accumulated AI usage evidence; for lease-loss/server-cancel
+//! cancellations and graceful shutdown that usage-bearing result is submitted once through the
+//! normal idempotent result route (the server settles late cancelled-command usage without double
+//! counting). A handler that races cancellation and returns a success/failure payload with AI
+//! usage is downgraded to a cancelled usage-bearing result (never a stale success) and delivered
+//! once. Revocation/protocol cancellations still submit nothing; normal completions flush their
 //! event batch and submit a retryable idempotent result.
 
 use std::collections::HashMap;
@@ -33,9 +38,10 @@ use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{
     ActiveLease, ClaimRequest, CommandEnvelope, CommandError, CommandKind, CommandResultPayload,
     CommandResultRequest, CommandResultStatus, GitCapability, HeartbeatRequest, LeaseExtendRequest,
-    OpencodeCapability, RegisterRequest, RegisterResponse, SandboxMode, ToolchainInfo,
-    ToolchainPathClass, WORKER_PROTOCOL_VERSION, WorkerCapabilities, WorkerDesiredState,
-    WorkerEventBatchRequest, WorkerLoad, WorkerRunEvent, WorkerRunEventType, WorkerRuntimeStatus,
+    OpencodeCapability, RegisterRequest, RegisterResponse, RunTaskResult, SandboxMode,
+    ToolchainInfo, ToolchainPathClass, WORKER_PROTOCOL_VERSION, WorkerCapabilities,
+    WorkerDesiredState, WorkerEventBatchRequest, WorkerLoad, WorkerRunEvent, WorkerRunEventType,
+    WorkerRuntimeStatus,
 };
 use atrium_core::redaction::RedactionConfig;
 use serde_json::{Value, json};
@@ -48,7 +54,7 @@ use crate::cleanup::{
     ActiveWorktrees, BuildCleanupReport, DEFAULT_CLEANUP_MAX_ENTRIES, TargetCleanup,
     TargetCleanupStatus,
 };
-use crate::client::WorkerClient;
+use crate::client::{ClientError, WorkerClient};
 use crate::config::{ConfigError, WorkerConfig, WorkerRuntimeKind, build_commit, worker_version};
 use crate::exec::{CancelToken, CommandRunner, ExecPolicy};
 use crate::opencode::OpenCodeConfig;
@@ -59,12 +65,21 @@ use crate::update::sync::{CheckoutSyncPolicy, CheckoutSyncService};
 use crate::update::sync_bridge::{CheckoutSyncJobOutcome, WorkerCheckoutSyncBridge};
 use crate::worktree::{WorktreeConfig, WorktreeService};
 
+mod capture_chat;
+mod live;
+
 const EVENT_BATCH_SIZE: usize = 25;
 const EVENT_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
-const MAX_EVENT_RETRIES: usize = 5;
-const MAX_RESULT_RETRIES: usize = 5;
+// Keep the same request through short deploys, including many quick Retry-After responses.
+// A permanently broken route must not keep an otherwise renewable lease alive indefinitely.
+const DELIVERY_WINDOW: Duration = Duration::from_secs(300);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const HANDLER_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+// Pinned verification may need two seconds each for abort and usage collection,
+// three for the managed process, then a final ownership check and Git removal.
+const PINNED_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn millis_u64(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -136,10 +151,10 @@ impl Cancellation {
 
     /// Waits until cancellation is requested.
     pub async fn cancelled(&self) {
+        let mut receiver = self.sender.subscribe();
         if self.is_cancelled() {
             return;
         }
-        let mut receiver = self.sender.subscribe();
         while receiver.changed().await.is_ok() {
             if *receiver.borrow() {
                 return;
@@ -154,6 +169,8 @@ impl Cancellation {
     }
 }
 
+type PinLocks = Mutex<HashMap<atrium_contracts::ids::TaskId, std::sync::Weak<Mutex<()>>>>;
+
 /// Shared services context available to command handlers (worktree/runner/OpenCode config).
 #[derive(Clone)]
 pub struct WorkerServices {
@@ -161,8 +178,10 @@ pub struct WorkerServices {
     runner: CommandRunner,
     worktree: WorktreeService,
     opencode_config: OpenCodeConfig,
+    probes: Arc<live::Probes>,
     capacity: Arc<CapacityControl>,
     active_worktrees: Arc<ActiveWorktrees>,
+    pin_locks: Arc<PinLocks>,
 }
 
 impl fmt::Debug for WorkerServices {
@@ -231,6 +250,9 @@ impl WorkerServices {
         })?;
         let mut opencode_config = OpenCodeConfig::new(crate::opencode::DEFAULT_BASE_URL)
             .with_accepted_versions(config.opencode_accepted_versions().iter().cloned());
+        if let Some(model) = config.opencode_default_model() {
+            opencode_config = opencode_config.with_model(model.to_owned());
+        }
         if let Some(process) = opencode_config.process.as_mut() {
             process.program = config.opencode_bin().to_string_lossy().into_owned();
         }
@@ -252,8 +274,10 @@ impl WorkerServices {
             runner,
             worktree,
             opencode_config,
+            probes: Arc::default(),
             capacity,
             active_worktrees: ActiveWorktrees::new(),
+            pin_locks: Arc::default(),
         })
     }
 
@@ -281,6 +305,13 @@ impl WorkerServices {
         &self.opencode_config
     }
 
+    pub(crate) fn track_runtime(
+        &self,
+        runtime: Arc<dyn crate::opencode::OpenCodeRuntime>,
+    ) -> live::Probe {
+        self.probes.track(runtime, self.config.heartbeat_interval())
+    }
+
     /// Runtime capacity controller (claim capacity + resizable build limiter).
     #[must_use]
     pub fn capacity_control(&self) -> &Arc<CapacityControl> {
@@ -297,6 +328,26 @@ impl WorkerServices {
     #[must_use]
     pub fn active_worktrees(&self) -> &Arc<ActiveWorktrees> {
         &self.active_worktrees
+    }
+
+    /// A replacement lease can arrive on another slot before the previous owner
+    /// hears its cancellation. Wait only for this worker's run of the same task.
+    /// Git still enforces ownership across processes and on dirty checkouts.
+    pub(crate) async fn lock_pin(
+        &self,
+        task: atrium_contracts::ids::TaskId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut pins = self.pin_locks.lock().await;
+            pins.retain(|_, lock| lock.strong_count() > 0);
+            let entry = pins.entry(task).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
     }
 
     fn cleanup_target_tracked(&self, path: &std::path::Path) -> Option<bool> {
@@ -462,19 +513,38 @@ impl EventSink {
         )
     }
 
+    /// Optional guard telemetry must not block other evidence or leave sequence gaps.
+    pub(crate) fn try_modulator(&self, payload: &Value) {
+        let Ok(mut sequence) = self.sequence.try_lock() else {
+            return;
+        };
+        let Ok(slot) = self.sender.try_reserve() else {
+            return;
+        };
+        *sequence = sequence.saturating_add(1);
+        slot.send(WorkerRunEvent {
+            worker_seq: *sequence,
+            event_type: WorkerRunEventType::RunLog,
+            occurred_at: timestamp_now(),
+            payload: sanitize_event_payload(&self.redaction, payload),
+        });
+    }
+
     /// Emits one bounded/redacted run event.
     pub async fn emit(&self, event_type: WorkerRunEventType, payload: Value) {
         let payload = sanitize_event_payload(&self.redaction, &payload);
         let mut sequence = self.sequence.lock().await;
         let next = sequence.saturating_add(1);
-        *sequence = next;
         let event = WorkerRunEvent {
             worker_seq: next,
             event_type,
             occurred_at: timestamp_now(),
             payload,
         };
-        let _ = self.sender.send(event).await;
+        // A cancelled send on a full channel did not enqueue anything.
+        if self.sender.send(event).await.is_ok() {
+            *sequence = next;
+        }
     }
 
     /// Emits a `run.log` event with a bounded/redacted message.
@@ -513,6 +583,67 @@ impl EventSink {
     }
 }
 
+/// A failed preflight never authorizes a model call. Only an explicit budget
+/// decision is evidence of exhaustion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseAuthorizationError {
+    /// The server explicitly rejected the budget reservation.
+    BudgetExhausted,
+    /// A transport, rate limit or server failure prevented authorization.
+    Unavailable,
+    /// The server rejected the request for a non-budget reason.
+    Rejected,
+    /// Lease loss or a fatal worker error has already cancelled the command.
+    Cancelled,
+}
+
+/// Server-checked gate invoked before a model phase launches.
+///
+/// The production runtime renews the command lease through the server, which also verifies the
+/// run-scoped budget reservation is active and unexpired; expired/released capacity fails the
+/// gate so a paid model call (including the reviewer) cannot launch unreserved.
+pub trait PhaseBudgetGate: Send + Sync {
+    /// Authorizes one model phase (`agent` or `reviewer`).
+    fn authorize_phase<'a>(
+        &'a self,
+        phase: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PhaseAuthorizationError>> + Send + 'a>>;
+}
+
+impl PhaseBudgetGate for LeaseRenewalInputs {
+    fn authorize_phase<'a>(
+        &'a self,
+        phase: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PhaseAuthorizationError>> + Send + 'a>> {
+        Box::pin(async move {
+            match self
+                .client
+                .renew_lease_for_phase(self.lease_id, &self.request, Some(phase))
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(error) if self.cancel_on_rejection(&error) => {
+                    Err(PhaseAuthorizationError::Cancelled)
+                }
+                // The current server also returns lease_lost for an expired reservation.
+                // Never infer exhaustion from that ambiguous response or from free text.
+                Err(
+                    ClientError::Conflict { code, .. }
+                    | ClientError::Api {
+                        status: 400..=499,
+                        code,
+                        ..
+                    },
+                ) if code == "budget_exhausted" => Err(PhaseAuthorizationError::BudgetExhausted),
+                Err(error) if error.is_retryable() || matches!(error, ClientError::Decode) => {
+                    Err(PhaseAuthorizationError::Unavailable)
+                }
+                Err(_) => Err(PhaseAuthorizationError::Rejected),
+            }
+        })
+    }
+}
+
 /// Context passed to a [`CommandHandler`].
 #[derive(Clone)]
 pub struct CommandContext {
@@ -528,6 +659,8 @@ pub struct CommandContext {
     pub cancellation: Cancellation,
     /// Worktree/runner/OpenCode services context.
     pub services: Arc<WorkerServices>,
+    /// Optional server-backed phase budget gate (wired by the live worker runtime).
+    pub phase_budget_gate: Option<Arc<dyn PhaseBudgetGate>>,
 }
 
 impl CommandContext {
@@ -798,8 +931,6 @@ pub struct WorkerRuntime {
     updates: Option<Arc<WorkerUpdateBridge>>,
     checkout_sync_policy: Option<CheckoutSyncPolicy>,
     delete_cleanup_polling: bool,
-    opencode_live: Arc<StdMutex<Option<atrium_contracts::worker::WorkerOpenCodeLive>>>,
-    opencode_live_inflight: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for WorkerRuntime {
@@ -840,8 +971,6 @@ impl WorkerRuntime {
             updates: None,
             checkout_sync_policy: None,
             delete_cleanup_polling: false,
-            opencode_live: Arc::new(StdMutex::new(None)),
-            opencode_live_inflight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -869,8 +998,6 @@ impl WorkerRuntime {
             updates: None,
             checkout_sync_policy: None,
             delete_cleanup_polling: false,
-            opencode_live: Arc::new(StdMutex::new(None)),
-            opencode_live_inflight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -923,9 +1050,19 @@ impl WorkerRuntime {
         self
     }
 
-    /// Sets the renderer adapter registrations reported in worker capabilities.
+    /// Finalize renderer capabilities after selecting command kinds. Registration and
+    /// claim share this list; static generation has no external adapter dependency.
     #[must_use]
     pub fn with_renderers(mut self, renderers: Vec<RendererRegistration>) -> Self {
+        if !renderers.iter().any(|adapter| {
+            adapter
+                .protocol_versions
+                .contains(&atrium_contracts::renderer::RENDERER_PROTOCOL_VERSION)
+        }) {
+            self.capabilities
+                .command_kinds
+                .retain(|kind| *kind != CommandKind::DesignRender);
+        }
         self.capabilities.renderers = renderers;
         self.capabilities_digest = capabilities_digest(&self.capabilities);
         self
@@ -1020,6 +1157,38 @@ impl WorkerRuntime {
             tokio::spawn(async move {
                 run_checkout_sync_loop(client, bridge, worker_id, state, shutdown, poll_interval)
                     .await;
+            })
+        });
+        let chat_model = std::env::var("ATRIUM_CAPTURE_CHAT_MODEL")
+            .ok()
+            .filter(|model| {
+                !model.trim().is_empty()
+                    && matches!(
+                        self.config.runtime(),
+                        crate::config::WorkerRuntimeKind::Opencode
+                    )
+            });
+        let chat_task = chat_model.map(|model| {
+            let client = self.client.clone();
+            let services = self.services.clone();
+            let state = state.clone();
+            let shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        ()=shutdown.cancelled()=>break,
+                        ()=tokio::time::sleep(poll_interval.max(Duration::from_secs(2)))=>{}
+                    }
+                    if state.claiming_allowed()
+                        && state.active_count()
+                            < services.capacity_control().effective_capacity() as usize
+                    {
+                        capture_chat::process(
+                            &client, worker_id, &services, &model, &shutdown, &state,
+                        )
+                        .await;
+                    }
+                }
             })
         });
         let mut cleanup_task = self.delete_cleanup_polling.then(|| {
@@ -1151,6 +1320,13 @@ impl WorkerRuntime {
 
         state.cancel_all(CommandCancelReason::Shutdown);
         shutdown.cancel(CommandCancelReason::Shutdown);
+        if let Some(mut handle) = chat_task
+            && tokio::time::timeout(Duration::from_secs(20), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+        }
         if let Some(mut sync_handle) = sync_task.take()
             && tokio::time::timeout(Duration::from_secs(5), &mut sync_handle)
                 .await
@@ -1169,7 +1345,7 @@ impl WorkerRuntime {
             cleanup_handle.abort();
             let _ = cleanup_handle.await;
         }
-        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let drain_deadline = tokio::time::Instant::now() + COMMAND_DRAIN_TIMEOUT;
         loop {
             if active_tasks.is_empty() {
                 break;
@@ -1366,7 +1542,9 @@ impl WorkerRuntime {
                     .unix_millis()
                     .saturating_sub(command.issued_at.unix_millis())
                     .max(1);
-                let _ = lease_ttl_ms;
+                let lease_duration_ms = u64::try_from(lease_duration_ms)
+                    .unwrap_or(lease_ttl_ms)
+                    .min(lease_ttl_ms);
                 active_tasks.spawn(async move {
                     run_command_task(CommandTaskInputs {
                         client,
@@ -1377,7 +1555,7 @@ impl WorkerRuntime {
                         state: state_for_task,
                         shutdown: shutdown_for_task,
                         cancellation,
-                        lease_duration_ms: u64::try_from(lease_duration_ms).unwrap_or(120_000),
+                        lease_duration_ms,
                     })
                     .await;
                 });
@@ -1432,23 +1610,6 @@ impl WorkerRuntime {
         lease_ttl_ms: u64,
         shutdown: &Cancellation,
     ) -> HeartbeatAction {
-        if !self.opencode_live_inflight.swap(true, Ordering::SeqCst) {
-            let probe_config = self.services.opencode_config().clone();
-            let cache = Arc::clone(&self.opencode_live);
-            let inflight = Arc::clone(&self.opencode_live_inflight);
-            tokio::spawn(async move {
-                let live = probe_opencode_live(&probe_config).await;
-                if let Ok(mut guard) = cache.lock() {
-                    *guard = live;
-                }
-                inflight.store(false, Ordering::SeqCst);
-            });
-        }
-        let opencode_live_snapshot = self
-            .opencode_live
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone());
         let snapshot = state.active_snapshot();
         let used_slots = u32::try_from(snapshot.len()).unwrap_or(u32::MAX);
         let active_leases: Vec<ActiveLease> =
@@ -1473,7 +1634,7 @@ impl WorkerRuntime {
             build_commit: build_commit(),
             capabilities_digest: self.capabilities_digest.clone(),
             capabilities: None,
-            opencode_live: opencode_live_snapshot,
+            opencode_live: self.services.probes.snapshot(),
         };
         let _ = lease_ttl_ms;
         match self.client.heartbeat(&request).await {
@@ -1841,18 +2002,21 @@ async fn run_command_task(inputs: CommandTaskInputs) {
         state: Arc::clone(&state),
         shutdown: shutdown.clone(),
     }));
-    let renewal_handle = tokio::spawn(lease_renewal_task(LeaseRenewalInputs {
+    let renewal = Arc::new(LeaseRenewalInputs {
         client: client.clone(),
         command_id,
-        worker_id,
         lease_id,
-        lease_token,
-        lease_duration_ms: lease_duration_ms.max(50),
+        request: LeaseExtendRequest {
+            worker_id,
+            lease_token,
+            extend_ms: lease_duration_ms.clamp(50, 3_600_000),
+        },
         lease_expires_at_ms: command.expires_at.unix_millis(),
         state: Arc::clone(&state),
         cancellation: cancellation.clone(),
         shutdown: shutdown.clone(),
-    }));
+    });
+    let renewal_handle = tokio::spawn(lease_renewal_task(Arc::clone(&renewal)));
 
     let context = CommandContext {
         command: Arc::new(command.clone()),
@@ -1861,47 +2025,115 @@ async fn run_command_task(inputs: CommandTaskInputs) {
         events: events.clone(),
         cancellation: cancellation.clone(),
         services: Arc::clone(&services),
+        phase_budget_gate: Some(renewal),
     };
     drop(events);
+    let handler_future = handler.handle(context);
+    tokio::pin!(handler_future);
     let handler_result = tokio::select! {
         biased;
-        () = cancellation.cancelled() => None,
-        result = handler.handle(context) => Some(result),
+        result = &mut handler_future => Some(result),
+        () = cancellation.cancelled() => {
+            // Let a cooperative handler stop its model/verify work and return its typed
+            // cancelled result with accumulated usage; bound the drain so a non-cooperative
+            // handler cannot wedge the command task forever.
+            let drain = match &command.payload {
+                atrium_contracts::worker::CommandPayload::RunTask(task)
+                    if task.verify_existing_sha.is_some() => PINNED_CANCEL_DRAIN_TIMEOUT,
+                _ => HANDLER_CANCEL_DRAIN_TIMEOUT,
+            };
+            if let Ok(result) =
+                tokio::time::timeout(drain, &mut handler_future).await
+            {
+                Some(result)
+            } else {
+                warn!(
+                    command_id = %command_id,
+                    "command handler did not stop after cancellation; abandoning task"
+                );
+                None
+            }
+        }
     };
 
     if let Some(result) = handler_result {
-        if !cancellation.is_cancelled() {
+        let cancelled = cancellation.is_cancelled() || shutdown.is_cancelled();
+        if !cancelled {
             let flush_ok = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => false,
+                () = shutdown.cancelled() => false,
                 joined = &mut batcher_handle => joined.is_ok(),
             };
-            if flush_ok && !cancellation.is_cancelled() {
-                let finished_at = {
-                    let now = timestamp_now();
-                    if now.unix_millis() < started_at.unix_millis() {
-                        started_at
-                    } else {
-                        now
-                    }
-                };
+            if flush_ok && !cancellation.is_cancelled() && !shutdown.is_cancelled() {
+                let finished_at = result_finished_at(started_at);
                 let request =
                     build_result_request(&command, worker_id, started_at, finished_at, result);
+                // `submit_result_with_retry` re-checks cancellation before every attempt and
+                // downgrades a usage-bearing success/failure that races cancellation into a
+                // cancelled result instead of ever delivering a stale success.
                 submit_result_with_retry(
                     &client,
                     command_id,
-                    &request,
+                    request,
                     &cancellation,
                     &state,
                     &shutdown,
                 )
                 .await;
+            } else if late_usage_cancel_reason(&cancellation, &shutdown).is_some()
+                && result_has_ai_usage(&result)
+            {
+                submit_late_usage_result(
+                    &client,
+                    command_id,
+                    &command,
+                    worker_id,
+                    started_at,
+                    &cancellation,
+                    &state,
+                    &shutdown,
+                    result,
+                )
+                .await;
+            } else {
+                debug!(
+                    command_id = %command_id,
+                    reason = ?effective_cancel_reason(&cancellation, &shutdown),
+                    "command handler cancelled during flush; result not submitted"
+                );
             }
+        } else if late_usage_cancel_reason(&cancellation, &shutdown).is_some()
+            && result_has_ai_usage(&result)
+        {
+            // Cancellation (lease loss, server request or graceful shutdown) must not discard
+            // actual model consumption. Deliver one typed cancelled result carrying usage even if
+            // the handler raced cancellation and produced a success/failure payload; the server
+            // either records the terminal cancellation or settles late usage for an
+            // already-cancelled/expired command.
+            submit_late_usage_result(
+                &client,
+                command_id,
+                &command,
+                worker_id,
+                started_at,
+                &cancellation,
+                &state,
+                &shutdown,
+                result,
+            )
+            .await;
+        } else {
+            debug!(
+                command_id = %command_id,
+                reason = ?effective_cancel_reason(&cancellation, &shutdown),
+                "command handler cancelled; result not submitted"
+            );
         }
     } else {
         debug!(
             command_id = %command_id,
-            reason = ?cancellation.reason(),
+            reason = ?effective_cancel_reason(&cancellation, &shutdown),
             "command handler cancelled"
         );
     }
@@ -1911,6 +2143,467 @@ async fn run_command_task(inputs: CommandTaskInputs) {
         batcher_handle.abort();
     }
     state.remove(command_id);
+}
+
+fn result_finished_at(started_at: Timestamp) -> Timestamp {
+    let now = timestamp_now();
+    if now.unix_millis() < started_at.unix_millis() {
+        started_at
+    } else {
+        now
+    }
+}
+
+fn result_has_ai_usage(result: &CommandExecutionResult) -> bool {
+    if result.usage.is_some() {
+        return true;
+    }
+    match result.result.as_ref() {
+        Some(CommandResultPayload::RunTask(run)) => run.agent.is_some() || run.reviewer.is_some(),
+        _ => false,
+    }
+}
+
+fn request_has_ai_usage(request: &CommandResultRequest) -> bool {
+    if request.usage.is_some() {
+        return true;
+    }
+    match request.result.as_ref() {
+        Some(CommandResultPayload::RunTask(run)) => run.agent.is_some() || run.reviewer.is_some(),
+        _ => false,
+    }
+}
+
+fn effective_cancel_reason(
+    cancellation: &Cancellation,
+    shutdown: &Cancellation,
+) -> Option<CommandCancelReason> {
+    cancellation.reason().or_else(|| shutdown.reason())
+}
+
+fn late_usage_cancel_reason(
+    cancellation: &Cancellation,
+    shutdown: &Cancellation,
+) -> Option<CommandCancelReason> {
+    effective_cancel_reason(cancellation, shutdown).filter(|reason| {
+        matches!(
+            reason,
+            CommandCancelReason::LeaseLost
+                | CommandCancelReason::ServerRequested
+                | CommandCancelReason::Shutdown
+        )
+    })
+}
+
+fn cancelled_usage_error(reason: Option<CommandCancelReason>) -> CommandError {
+    let (code, message) = match reason {
+        Some(CommandCancelReason::LeaseLost) => (
+            "lease_lost",
+            "Command was cancelled because the lease was lost.",
+        ),
+        Some(CommandCancelReason::Shutdown) => {
+            ("cancelled", "Command was cancelled by worker shutdown.")
+        }
+        _ => ("cancelled", "Command was cancelled by the server."),
+    };
+    CommandError::new(code, ProtocolFailureClass::Infrastructure, false, message)
+}
+
+fn cancelled_usage_error_with_details(
+    reason: Option<CommandCancelReason>,
+    previous: Option<CommandError>,
+) -> CommandError {
+    let mut error = cancelled_usage_error(reason);
+    if let Some(previous) = previous {
+        for (key, value) in previous.details {
+            error.details.entry(key).or_insert(value);
+        }
+    }
+    error
+}
+
+fn downgrade_to_cancelled_usage(
+    mut result: CommandExecutionResult,
+    reason: Option<CommandCancelReason>,
+) -> CommandExecutionResult {
+    if result.status != CommandResultStatus::Cancelled || result.error.is_none() {
+        result.status = CommandResultStatus::Cancelled;
+        result.error = Some(cancelled_usage_error_with_details(
+            reason,
+            result.error.take(),
+        ));
+    }
+    result
+}
+
+fn downgrade_request_to_cancelled_usage(
+    request: &mut CommandResultRequest,
+    reason: Option<CommandCancelReason>,
+) {
+    if request.status != CommandResultStatus::Cancelled || request.error.is_none() {
+        request.status = CommandResultStatus::Cancelled;
+        request.error = Some(cancelled_usage_error_with_details(
+            reason,
+            request.error.take(),
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_late_usage_result(
+    client: &WorkerClient,
+    command_id: CommandId,
+    command: &CommandEnvelope,
+    worker_id: WorkerId,
+    started_at: Timestamp,
+    cancellation: &Cancellation,
+    state: &Arc<SharedState>,
+    shutdown: &Cancellation,
+    result: CommandExecutionResult,
+) {
+    let reason = effective_cancel_reason(cancellation, shutdown);
+    let result = downgrade_to_cancelled_usage(result, reason);
+    let finished_at = result_finished_at(started_at);
+    let request = build_result_request(command, worker_id, started_at, finished_at, result);
+    info!(
+        command_id = %command_id,
+        reason = ?reason,
+        "delivering late cancelled usage result"
+    );
+    submit_result_with_retry(client, command_id, request, cancellation, state, shutdown).await;
+}
+
+/// Maximum serialized result envelope accepted by the server queue (`MAX_RESULT_BYTES`).
+const MAX_RESULT_ENVELOPE_BYTES: usize = 262_144;
+/// Keep worker submissions below the server cap with headroom for server-side redaction growth.
+const RESULT_ENVELOPE_TARGET_BYTES: usize = MAX_RESULT_ENVELOPE_BYTES - 8 * 1024;
+
+fn bound_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_owned()
+    } else {
+        value.chars().take(max_chars).collect()
+    }
+}
+
+fn bound_text_in_place(value: &mut String, max_chars: usize) {
+    if value.chars().count() > max_chars {
+        *value = value.chars().take(max_chars).collect();
+    }
+}
+
+fn bound_optional_text(value: &mut Option<String>, max_chars: usize) {
+    if let Some(text) = value.as_mut() {
+        bound_text_in_place(text, max_chars);
+    }
+}
+
+fn sanitize_command_error(error: &mut CommandError) {
+    error.code = bound_chars(error.code.trim(), 128);
+    if error.code.is_empty() {
+        "invalid_error".clone_into(&mut error.code);
+    }
+    error.message = bound_chars(error.message.trim(), 2_000);
+    if error.message.is_empty() {
+        "Error metadata was invalid.".clone_into(&mut error.message);
+    }
+}
+
+/// Keeps only the known billed phase usage fields while preserving their exact reported values
+/// (including explicit zero and completeness flags). Unknown keys inside `ai_usage` are
+/// non-usage metadata and must never create extra spend rows or bloat the result payload.
+fn sanitize_ai_usage_metadata(stats: &mut serde_json::Map<String, Value>) {
+    let Some(raw) = stats.remove("ai_usage") else {
+        return;
+    };
+    let Some(phases) = raw.as_object() else {
+        return;
+    };
+    let mut sanitized = serde_json::Map::new();
+    for phase in ["agent", "reviewer"] {
+        let Some(Value::Object(usage)) = phases.get(phase) else {
+            continue;
+        };
+        let mut kept = serde_json::Map::new();
+        for key in [
+            "input_tokens",
+            "output_tokens",
+            "cost_micros",
+            "cost_known",
+            "tokens_known",
+        ] {
+            if let Some(value) = usage.get(key) {
+                kept.insert(key.to_owned(), value.clone());
+            }
+        }
+        if !kept.is_empty() {
+            sanitized.insert(phase.to_owned(), Value::Object(kept));
+        }
+    }
+    if !sanitized.is_empty() {
+        stats.insert("ai_usage".to_owned(), Value::Object(sanitized));
+    }
+}
+
+fn sanitize_run_task_result(result: &mut RunTaskResult) {
+    bound_optional_text(&mut result.base_branch, 255);
+    bound_optional_text(&mut result.base_commit, 128);
+    bound_optional_text(&mut result.head_commit, 128);
+    bound_optional_text(&mut result.diff_stat, 4_000);
+    bound_optional_text(&mut result.diff_summary, 8_000);
+    bound_optional_text(&mut result.summary, 4_000);
+
+    result.commits.truncate(1_000);
+    result.commits.retain_mut(|commit| {
+        commit.sha = bound_chars(commit.sha.trim(), 128);
+        if commit.sha.is_empty() {
+            return false;
+        }
+        bound_text_in_place(&mut commit.subject, 2_000);
+        true
+    });
+
+    result.changed_files.truncate(1_000);
+    for path in &mut result.changed_files {
+        bound_text_in_place(path, 1_024);
+    }
+
+    let mut drop_verify = false;
+    if let Some(verify) = result.verify.as_mut() {
+        verify.command = bound_chars(verify.command.trim(), 4_000);
+        drop_verify = verify.command.is_empty();
+        if !drop_verify {
+            bound_text_in_place(&mut verify.output, 16_384);
+        }
+    }
+    if drop_verify {
+        result.verify = None;
+    }
+
+    if let Some(agent) = result.agent.as_mut() {
+        bound_optional_text(&mut agent.session_id, 512);
+        bound_optional_text(&mut agent.model, 256);
+        sanitize_ai_usage_metadata(&mut agent.stats);
+    }
+
+    if let Some(reviewer) = result.reviewer.as_mut() {
+        bound_optional_text(&mut reviewer.feedback, 16_000);
+        bound_optional_text(&mut reviewer.summary, 2_000);
+        bound_optional_text(&mut reviewer.session_id, 512);
+        bound_optional_text(&mut reviewer.model, 256);
+        reviewer.findings.retain_mut(|finding| {
+            finding.file = bound_chars(&finding.file, 1_024);
+            if finding.line == Some(0) {
+                finding.line = None;
+            }
+            finding.message = bound_chars(finding.message.trim(), 4_000);
+            !finding.message.is_empty()
+        });
+        if reviewer.verdict.is_none() && reviewer.failure.is_none() {
+            reviewer.failure = Some(CommandError::new(
+                "reviewer_result_invalid",
+                ProtocolFailureClass::Infrastructure,
+                false,
+                "Reviewer result metadata was invalid.",
+            ));
+        }
+        if let Some(failure) = reviewer.failure.as_mut() {
+            sanitize_command_error(failure);
+        }
+    }
+
+    let mut drop_failure = false;
+    if let Some(failure) = result.failure.as_mut() {
+        failure.message = bound_chars(failure.message.trim(), 2_000);
+        drop_failure = failure.message.is_empty();
+    }
+    if drop_failure {
+        result.failure = None;
+    }
+
+    if result
+        .audit_report
+        .as_ref()
+        .is_some_and(|report| !report.validation_issues().is_empty())
+    {
+        result.audit_report = None;
+    }
+    result
+        .artifacts
+        .retain(|artifact| artifact.validation_issues().is_empty());
+
+    if result
+        .validation_issues()
+        .iter()
+        .any(|issue| issue.path == "/branch_name")
+    {
+        result.branch_name = None;
+    }
+}
+
+fn result_envelope_size(request: &CommandResultRequest) -> usize {
+    let value = json!({
+        "lease_id": request.lease_id,
+        "worker_id": request.worker_id,
+        "idempotency_key": request.idempotency_key,
+        "status": request.status,
+        "started_at_ms": request.started_at.unix_millis(),
+        "finished_at_ms": request.finished_at.unix_millis(),
+        "result": request.result,
+        "error": request.error,
+        "usage": request.usage,
+        "artifacts": request.artifacts,
+    });
+    serde_json::to_vec(&value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+fn trim_run_task_lists_to_fit(request: &mut CommandResultRequest) {
+    loop {
+        if result_envelope_size(request) <= RESULT_ENVELOPE_TARGET_BYTES {
+            return;
+        }
+        let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() else {
+            return;
+        };
+        let changed_len = result.changed_files.len();
+        let commits_len = result.commits.len();
+        if changed_len == 0 && commits_len == 0 {
+            return;
+        }
+        let changed_bytes =
+            serde_json::to_vec(&result.changed_files).map_or(usize::MAX, |bytes| bytes.len());
+        let commits_bytes =
+            serde_json::to_vec(&result.commits).map_or(usize::MAX, |bytes| bytes.len());
+        if changed_len > 200 {
+            result.changed_files.truncate(200);
+        } else if commits_len > 50 {
+            result.commits.truncate(50);
+        } else if changed_bytes >= commits_bytes && changed_len > 0 {
+            result.changed_files.truncate(changed_len / 2);
+        } else if commits_len > 0 {
+            result.commits.truncate(commits_len / 2);
+        } else {
+            result.changed_files.clear();
+        }
+    }
+}
+
+fn retain_session_evidence(details: &mut serde_json::Map<String, Value>) {
+    // The server checks all copies of the diagnostics before releasing a
+    // reservation without an entry. Preserve contradictory evidence as well
+    // as a negative preflight result when shortening a large Git report.
+    details.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "model_session_started"
+                | "session_id"
+                | "reviewer_session_id"
+                | "reviewer_attempts"
+                | "reviewer_session_ids"
+                | "usage"
+                | "ai_usage"
+        )
+    });
+}
+
+fn fit_result_request(mut request: CommandResultRequest) -> CommandResultRequest {
+    if result_envelope_size(&request) <= RESULT_ENVELOPE_TARGET_BYTES {
+        return request;
+    }
+    if let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() {
+        // Non-usage runtime metadata is not needed for settlement/evidence; drop oversized
+        // extras first while preserving the exact billed agent/reviewer usage metadata.
+        if let Some(agent) = result.agent.as_mut() {
+            agent.stats.retain(|key, _| key == "ai_usage");
+        }
+        if let Some(reviewer) = result.reviewer.as_mut() {
+            bound_optional_text(&mut reviewer.feedback, 4_000);
+            bound_optional_text(&mut reviewer.summary, 1_000);
+            reviewer.findings.truncate(50);
+            for finding in &mut reviewer.findings {
+                finding.file = bound_chars(&finding.file, 512);
+                finding.message = bound_chars(&finding.message, 1_000);
+            }
+            if let Some(failure) = reviewer.failure.as_mut() {
+                retain_session_evidence(&mut failure.details);
+            }
+        }
+        if let Some(failure) = result.failure.as_mut() {
+            retain_session_evidence(&mut failure.diagnostics);
+            failure.message = bound_chars(&failure.message, 1_000);
+        }
+        if let Some(verify) = result.verify.as_mut() {
+            verify.output = bound_chars(&verify.output, 4_000);
+        }
+        result.diff_summary = result
+            .diff_summary
+            .as_deref()
+            .map(|text| bound_chars(text, 4_000));
+        result.diff_stat = result
+            .diff_stat
+            .as_deref()
+            .map(|text| bound_chars(text, 2_000));
+        result.summary = result
+            .summary
+            .as_deref()
+            .map(|text| bound_chars(text, 2_000));
+    }
+    if result_envelope_size(&request) <= RESULT_ENVELOPE_TARGET_BYTES {
+        return request;
+    }
+    trim_run_task_lists_to_fit(&mut request);
+    if result_envelope_size(&request) <= RESULT_ENVELOPE_TARGET_BYTES {
+        return request;
+    }
+    if let Some(CommandResultPayload::RunTask(result)) = request.result.as_mut() {
+        result.audit_report = None;
+        result.artifacts.clear();
+        result.diff_summary = None;
+        result.diff_stat = None;
+        result.summary = None;
+        if let Some(verify) = result.verify.as_mut() {
+            verify.output.clear();
+            verify.output_truncated = true;
+        }
+        if let Some(reviewer) = result.reviewer.as_mut() {
+            reviewer.feedback = None;
+            reviewer.summary = None;
+            reviewer.findings.clear();
+        }
+    }
+    trim_run_task_lists_to_fit(&mut request);
+    request
+}
+
+fn usage_only_run_task_result(result: &RunTaskResult) -> Option<RunTaskResult> {
+    // Preserve billed phase usage metadata inside the sanitized agent record even if the rest of
+    // the handler result was unrepairable, so settlement keeps exact subtotals and flags.
+    let agent = result.agent.as_ref().map(|agent| {
+        let mut sanitized = agent.clone();
+        bound_optional_text(&mut sanitized.session_id, 512);
+        bound_optional_text(&mut sanitized.model, 256);
+        sanitize_ai_usage_metadata(&mut sanitized.stats);
+        sanitized
+    })?;
+    Some(RunTaskResult {
+        branch_name: None,
+        base_branch: None,
+        base_commit: None,
+        head_commit: None,
+        commits: Vec::new(),
+        changed_files: Vec::new(),
+        diff_stat: None,
+        diff_summary: None,
+        verify: None,
+        agent: Some(agent),
+        reviewer: None,
+        failure: None,
+        dirty_tree: result.dirty_tree,
+        summary: Some("Handler result metadata was sanitized.".to_owned()),
+        audit_report: None,
+        orchestrator_plan: None,
+        artifacts: Vec::new(),
+    })
 }
 
 fn build_result_request(
@@ -1933,10 +2626,24 @@ fn build_result_request(
         artifacts: result.artifacts,
         error: result.error,
     };
+    if let Some(CommandResultPayload::RunTask(run_task)) = request.result.as_mut() {
+        sanitize_run_task_result(run_task);
+    }
+    if let Some(error) = request.error.as_mut() {
+        sanitize_command_error(error);
+    }
+    request = fit_result_request(request);
     if request.validate().is_err() {
+        let usage = request.usage;
+        let preserved_result = match request.result.as_ref() {
+            Some(CommandResultPayload::RunTask(run_task)) => {
+                usage_only_run_task_result(run_task).map(CommandResultPayload::RunTask)
+            }
+            _ => None,
+        };
         request.status = CommandResultStatus::Failed;
-        request.result = None;
-        request.usage = None;
+        request.result = preserved_result;
+        request.usage = usage;
         request.artifacts = Vec::new();
         request.error = Some(CommandError::new(
             "invalid_handler_result",
@@ -1948,21 +2655,60 @@ fn build_result_request(
     request
 }
 
+// Only a graceful process exit may interrupt the wait for a completion that
+// cannot fit in the drain window. The next iteration sends the first cancelled
+// usage report. Rate limits and retries of that report always keep their delay.
+async fn wait_for_usage_retry(
+    delay: Duration,
+    state: &SharedState,
+    shutdown: &Cancellation,
+    can_downgrade: bool,
+) -> bool {
+    let retry_at = tokio::time::Instant::now() + delay;
+    tokio::select! {
+        () = tokio::time::sleep_until(retry_at) => {}
+        () = shutdown.cancelled() => {
+            if state.fatal().is_some() || shutdown.reason() != Some(CommandCancelReason::Shutdown) {
+                return false;
+            }
+            if !can_downgrade || retry_at.saturating_duration_since(tokio::time::Instant::now()) < COMMAND_DRAIN_TIMEOUT {
+                tokio::time::sleep_until(retry_at).await;
+            }
+        }
+    }
+    state.fatal().is_none()
+}
+
 async fn submit_result_with_retry(
     client: &WorkerClient,
     command_id: CommandId,
-    request: &CommandResultRequest,
+    mut request: CommandResultRequest,
     cancellation: &Cancellation,
     state: &Arc<SharedState>,
     shutdown: &Cancellation,
 ) {
+    let deadline = tokio::time::Instant::now() + DELIVERY_WINDOW;
     let mut retries = 0usize;
     let mut backoff = INITIAL_BACKOFF;
     loop {
-        if cancellation.is_cancelled() {
+        if state.fatal().is_some() || tokio::time::Instant::now() >= deadline {
             return;
         }
-        match client.submit_result(command_id, request).await {
+        let cancel_reason = effective_cancel_reason(cancellation, shutdown);
+        if let Some(reason) = cancel_reason {
+            // Never deliver a stale success/failure once cancellation was observed. Only actual
+            // reported AI usage survives cancellation (lease loss, server request or graceful
+            // shutdown); revocation/protocol errors cannot deliver a token anyway.
+            if late_usage_cancel_reason(cancellation, shutdown).is_none()
+                || !request_has_ai_usage(&request)
+            {
+                return;
+            }
+            if request.status != CommandResultStatus::Cancelled {
+                downgrade_request_to_cancelled_usage(&mut request, Some(reason));
+            }
+        }
+        match client.submit_result(command_id, &request).await {
             Ok(response) => {
                 info!(
                     command_id = %command_id,
@@ -1998,12 +2744,20 @@ async fn submit_result_with_retry(
                 cancellation.cancel(CommandCancelReason::ProtocolUnsupported);
                 return;
             }
-            Err(error) if error.is_retryable() && retries < MAX_RESULT_RETRIES => {
+            Err(error) if error.is_retryable() => {
+                if tokio::time::Instant::now() >= deadline {
+                    warn!(command_id = %command_id, "result delivery timed out; ending lease renewal");
+                    return;
+                }
                 retries += 1;
                 let delay = error
                     .retry_after_ms()
                     .map_or(backoff, Duration::from_millis)
-                    .min(MAX_BACKOFF);
+                    .max(INITIAL_BACKOFF);
+                if delay >= deadline.saturating_duration_since(tokio::time::Instant::now()) {
+                    warn!(command_id = %command_id, "result retry would exceed the delivery window");
+                    return;
+                }
                 warn!(
                     command_id = %command_id,
                     error = %safe_error(&error),
@@ -2011,10 +2765,16 @@ async fn submit_result_with_retry(
                     retry_ms = millis_u64(delay),
                     "result submission failed; retrying idempotently"
                 );
-                if !sleep_or_cancel(delay, cancellation).await {
-                    return;
+                if request_has_ai_usage(&request) {
+                    let can_downgrade = request.status != CommandResultStatus::Cancelled
+                        && !matches!(error, ClientError::RateLimited { .. });
+                    if !wait_for_usage_retry(delay, state, shutdown, can_downgrade).await {
+                        return;
+                    }
+                } else {
+                    let _ = sleep_or_cancel(delay, cancellation).await;
                 }
-                backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                backoff = delay.saturating_mul(2).min(MAX_BACKOFF);
             }
             Err(error) => {
                 warn!(
@@ -2031,31 +2791,41 @@ async fn submit_result_with_retry(
 struct LeaseRenewalInputs {
     client: WorkerClient,
     command_id: CommandId,
-    worker_id: WorkerId,
     lease_id: LeaseId,
-    lease_token: String,
-    lease_duration_ms: u64,
+    request: LeaseExtendRequest,
     lease_expires_at_ms: i64,
     state: Arc<SharedState>,
     cancellation: Cancellation,
     shutdown: Cancellation,
 }
 
-async fn lease_renewal_task(inputs: LeaseRenewalInputs) {
-    let LeaseRenewalInputs {
-        client,
-        command_id,
-        worker_id,
-        lease_id,
-        lease_token,
-        lease_duration_ms,
-        mut lease_expires_at_ms,
-        state,
-        cancellation,
-        shutdown,
-    } = inputs;
-    let lease_duration_ms = lease_duration_ms.clamp(50, 3_600_000);
-    let interval = Duration::from_millis((lease_duration_ms / 2).max(25));
+impl LeaseRenewalInputs {
+    // Phase checks and periodic heartbeats have identical ownership and auth rules.
+    fn cancel_on_rejection(&self, error: &ClientError) -> bool {
+        let (reason, fatal) = match error {
+            ClientError::LeaseLost { .. } => (CommandCancelReason::LeaseLost, None),
+            ClientError::Auth { .. } => (CommandCancelReason::Revocation, Some(FatalKind::Auth)),
+            ClientError::ProtocolUnsupported { .. } => (
+                CommandCancelReason::ProtocolUnsupported,
+                Some(FatalKind::ProtocolUnsupported),
+            ),
+            _ => return false,
+        };
+        warn!(command_id = %self.command_id, ?reason, "lease renewal rejected; cancelling command");
+        self.cancellation.cancel(reason);
+        if let Some(kind) = fatal {
+            self.state.set_fatal(kind);
+            self.shutdown.cancel(reason);
+        }
+        true
+    }
+}
+
+async fn lease_renewal_task(inputs: Arc<LeaseRenewalInputs>) {
+    let command_id = inputs.command_id;
+    let cancellation = &inputs.cancellation;
+    let mut lease_expires_at_ms = inputs.lease_expires_at_ms;
+    let interval = Duration::from_millis((inputs.request.extend_ms / 2).max(25));
     let mut renew_at = tokio::time::Instant::now() + interval;
     loop {
         tokio::select! {
@@ -2066,37 +2836,20 @@ async fn lease_renewal_task(inputs: LeaseRenewalInputs) {
         if cancellation.is_cancelled() {
             return;
         }
-        let request = LeaseExtendRequest {
-            worker_id,
-            lease_token: lease_token.clone(),
-            extend_ms: lease_duration_ms,
-        };
-        match client.renew_lease(lease_id, &request).await {
+        match inputs
+            .client
+            .renew_lease(inputs.lease_id, &inputs.request)
+            .await
+        {
             Ok(response) => {
                 lease_expires_at_ms = response.expires_at.unix_millis();
-                state.update_lease_expiry(command_id, response.expires_at);
+                inputs
+                    .state
+                    .update_lease_expiry(command_id, response.expires_at);
                 debug!(command_id = %command_id, "lease renewed");
                 renew_at = tokio::time::Instant::now() + interval;
             }
-            Err(error) if error.is_lease_lost() => {
-                warn!(command_id = %command_id, "lease lost; cancelling command");
-                cancellation.cancel(CommandCancelReason::LeaseLost);
-                return;
-            }
-            Err(error) if error.is_auth_failure() => {
-                warn!(command_id = %command_id, error = %safe_error(&error), "lease renewal rejected by server auth");
-                state.set_fatal(FatalKind::Auth);
-                shutdown.cancel(CommandCancelReason::Revocation);
-                cancellation.cancel(CommandCancelReason::Revocation);
-                return;
-            }
-            Err(error) if error.is_protocol_unsupported() => {
-                warn!(command_id = %command_id, error = %safe_error(&error), "lease renewal rejected by protocol");
-                state.set_fatal(FatalKind::ProtocolUnsupported);
-                shutdown.cancel(CommandCancelReason::ProtocolUnsupported);
-                cancellation.cancel(CommandCancelReason::ProtocolUnsupported);
-                return;
-            }
+            Err(error) if inputs.cancel_on_rejection(&error) => return,
             Err(error) => {
                 warn!(command_id = %command_id, error = %safe_error(&error), "lease renewal failed; will retry before expiry");
                 let now_ms = timestamp_now().unix_millis();
@@ -2219,6 +2972,7 @@ async fn flush_event_batch(
         return true;
     }
     let events = std::mem::take(batch);
+    let deadline = tokio::time::Instant::now() + DELIVERY_WINDOW;
     let request = WorkerEventBatchRequest {
         worker_id,
         lease_id,
@@ -2259,12 +3013,17 @@ async fn flush_event_batch(
                 cancellation.cancel(CommandCancelReason::ProtocolUnsupported);
                 return false;
             }
-            Err(error) if error.is_retryable() && retries < MAX_EVENT_RETRIES => {
+            Err(error) if error.is_retryable() => {
+                if tokio::time::Instant::now() >= deadline {
+                    warn!(command_id = %command_id, "event delivery timed out; ending lease renewal");
+                    cancellation.cancel(CommandCancelReason::LeaseLost);
+                    return false;
+                }
                 retries += 1;
                 let delay = error
                     .retry_after_ms()
                     .map_or(backoff, Duration::from_millis)
-                    .min(MAX_BACKOFF);
+                    .clamp(INITIAL_BACKOFF, MAX_BACKOFF);
                 warn!(
                     command_id = %command_id,
                     error = %safe_error(&error),
@@ -2274,11 +3033,13 @@ async fn flush_event_batch(
                 if !sleep_or_cancel(delay, cancellation).await {
                     return false;
                 }
-                backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                backoff = delay.saturating_mul(2).min(MAX_BACKOFF);
             }
             Err(error) => {
                 warn!(command_id = %command_id, error = %safe_error(&error), "event batch upload failed permanently; dropping batch");
-                return true;
+                // Never send a later batch across a permanent sequence gap. The handler
+                // may still submit its independent result (e.g. validation failure).
+                return false;
             }
         }
     }
@@ -2310,26 +3071,6 @@ fn sanitize_event_payload(redaction: &RedactionConfig, payload: &Value) -> Value
         "original_bytes": original_bytes,
         "type": "payload_truncated",
     })
-}
-
-async fn probe_opencode_live(
-    config: &OpenCodeConfig,
-) -> Option<atrium_contracts::worker::WorkerOpenCodeLive> {
-    let mut probe_config = config.clone();
-    probe_config.health_timeout = probe_config.health_timeout.min(Duration::from_millis(1500));
-    probe_config.request_timeout = probe_config
-        .request_timeout
-        .min(Duration::from_millis(1500));
-    let Ok(client) = crate::opencode::OpenCodeClient::new(probe_config) else {
-        return Some(atrium_contracts::worker::WorkerOpenCodeLive {
-            online: false,
-            version: None,
-            message: "OpenCode configuration is invalid.".to_owned(),
-            sessions: Vec::new(),
-            probed_at: timestamp_now(),
-        });
-    };
-    Some(client.probe_live().await)
 }
 
 fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
@@ -2368,12 +3109,25 @@ fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
         renderers: Vec::new(),
         opencode: OpencodeCapability {
             version: opencode_version,
+            models: if config.runtime() == WorkerRuntimeKind::Opencode {
+                config.opencode_models().map(<[String]>::to_vec)
+            } else {
+                None
+            },
         },
         git: git_version.map(|version| GitCapability {
             version: Some(version),
         }),
         shell: Some(if cfg!(windows) { "cmd" } else { "sh" }.to_owned()),
-        labels: config.capability_tags().to_vec(),
+        labels: {
+            let mut labels = config.capability_tags().to_vec();
+            for label in ["verify-existing-v1", "design-model-v1"] {
+                if !labels.iter().any(|entry| entry == label) {
+                    labels.push(label.to_owned());
+                }
+            }
+            labels
+        },
     }
 }
 

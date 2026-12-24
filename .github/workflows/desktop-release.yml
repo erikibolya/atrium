@@ -55,7 +55,7 @@ jobs:
       - name: Check release configuration
         run: node scripts/desktop-release/check.mjs
       - name: Release tooling tests
-        run: node --test scripts/desktop-release/tests/release-scripts.test.mjs
+        run: node --test scripts/desktop-release/tests/*.test.mjs
 
   windows-tauri-check:
     name: Windows Tauri Rust tests/check
@@ -81,13 +81,20 @@ jobs:
           workspaces: apps/desktop/src-tauri -> target
       - name: Build tokens
         run: npm ci --prefix packages/tokens && npm run build --prefix packages/tokens
+      - name: Build annotations
+        run: npm ci --prefix packages/annotations && npm run build --prefix packages/annotations
       - name: Build shared UI
         run: npm ci --prefix packages/ui && npm run build --prefix packages/ui
       - name: Install/build desktop frontend
         run: npm ci --prefix apps/desktop && npm run build --prefix apps/desktop
+      - name: Desktop tests
+        run: npm test --prefix apps/desktop
+      - name: Format and lint
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt --all -- --check && cargo clippy --locked --all-targets -- -D warnings
       - name: Cargo test
         working-directory: apps/desktop/src-tauri
-        run: cargo test --locked
+        run: cargo test --locked --all-targets
       - name: Cargo check all targets
         working-directory: apps/desktop/src-tauri
         run: cargo check --all-targets --locked
@@ -119,6 +126,8 @@ jobs:
           workspaces: apps/desktop/src-tauri -> target
       - name: Build tokens
         run: npm ci --prefix packages/tokens && npm run build --prefix packages/tokens
+      - name: Build annotations
+        run: npm ci --prefix packages/annotations && npm run build --prefix packages/annotations
       - name: Build shared UI
         run: npm ci --prefix packages/ui && npm run build --prefix packages/ui
       - name: Install desktop frontend
@@ -147,9 +156,11 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: node scripts/desktop-release/build.mjs --mode release --channel ${{ inputs.channel }} --dry-run
-      - name: Package artifacts, checksums and channel manifest
+      - name: Package artifacts, checksums and sign the channel manifest
         if: ${{ !inputs.dry_run }}
         env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           ATRIUM_UPDATER_PUBKEY: ${{ vars.ATRIUM_UPDATER_PUBKEY }}
           ATRIUM_UPDATER_DEV_ENDPOINT: ${{ vars.ATRIUM_UPDATER_DEV_ENDPOINT }}
           ATRIUM_UPDATER_STABLE_ENDPOINT: ${{ vars.ATRIUM_UPDATER_STABLE_ENDPOINT }}
@@ -161,6 +172,16 @@ jobs:
           --channel ${{ inputs.channel }}
           --out-dir release-out/desktop-${{ inputs.channel }}
           --commit ${{ github.sha }}
+      - name: Verify the signed channel and installer with the desktop verifier
+        if: ${{ !inputs.dry_run }}
+        env:
+          ATRIUM_UPDATER_PUBKEY: ${{ vars.ATRIUM_UPDATER_PUBKEY }}
+          ATRIUM_UPDATER_ARTIFACT_BASE_URL: ${{ inputs.channel == 'dev' && vars.ATRIUM_UPDATER_DEV_ARTIFACT_BASE_URL || vars.ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL }}
+        run: >
+          cargo run --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+          --example verify_desktop_release --
+          release-out/desktop-${{ inputs.channel }}
+          ${{ inputs.channel }} ${{ github.sha }}
       - name: Upload release bundle artifact
         if: ${{ !inputs.dry_run }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -185,18 +206,32 @@ jobs:
         with:
           name: atrium-desktop-${{ inputs.channel }}
           path: release-out
-      - name: Verify release tag input
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          if [ -z "$RELEASE_TAG" ]; then
-            echo "publish=true requires release_tag naming an existing owner-created release" >&2
-            exit 1
-          fi
-      - name: Upload artifacts and signed channel manifest
+      - name: Verify published release identity and upload new assets only
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
-          gh release view "$RELEASE_TAG" >/dev/null
-          gh release upload "$RELEASE_TAG" release-out/* --clobber
+          version=$(jq -er '.version' release-out/latest.json)
+          jq -e --arg channel "$CHANNEL" --arg commit "$GITHUB_SHA" \
+            '.channel == $channel and .commit == $commit' release-out/latest.json >/dev/null
+          if [[ "$CHANNEL" == stable ]]; then
+            [[ "$RELEASE_TAG" == "v$version" ]]
+            prerelease=false
+          else
+            [[ "$CHANNEL" == dev && "$RELEASE_TAG" == "v$version-dev."* ]]
+            number=${RELEASE_TAG#"v$version-dev."}
+            [[ "$number" =~ ^[0-9]+(\.[0-9]+)*$ ]]
+            prerelease=true
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$ ]]; then
+            echo "Expected an existing owner-approved desktop release tag" >&2
+            exit 1
+          fi
+          gh release view "$RELEASE_TAG" --json tagName,isPrerelease \
+            | jq -e --arg tag "$RELEASE_TAG" --argjson pre "$prerelease" \
+              '.tagName == $tag and .isPrerelease == $pre' >/dev/null
+          [[ "$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)" == "$GITHUB_SHA" ]]
+          (cd release-out && sha256sum --strict --check SHA256SUMS.txt)
+          gh release upload "$RELEASE_TAG" release-out/*

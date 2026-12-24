@@ -15,8 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use atrium_server::db::migrations;
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, migrate::MigrateError};
+use sqlx::PgPool;
+use sqlx::migrate::MigrateError;
+use sqlx::pool::PoolConnection;
+use sqlx::postgres::{PgPoolOptions, Postgres};
 use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
@@ -153,17 +155,42 @@ impl Drop for TestDatabase {
         }
         let admin_url = self.admin_url.clone();
         let db_name = self.db_name.clone();
-        let _ = std::thread::Builder::new()
+        // The last test can terminate the binary before a detached cleanup thread
+        // connects. Join a dedicated runtime: Drop also runs inside Tokio and on
+        // unwinding, where blocking on the current runtime would be unsafe.
+        let cleanup = std::thread::Builder::new()
             .name("atrium-test-db-cleanup".to_owned())
             .spawn(move || {
-                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                {
-                    let _ = runtime.block_on(drop_database(&admin_url, &db_name));
-                }
+                    .is_ok_and(|runtime| {
+                        runtime
+                            .block_on(drop_database(&admin_url, &db_name))
+                            .is_ok()
+                    })
             });
+        if !cleanup.is_ok_and(|thread| thread.join().unwrap_or(false)) {
+            eprintln!("Failed to clean up isolated test database {}", self.db_name);
+            assert!(std::thread::panicking(), "test database cleanup failed");
+        }
     }
+}
+
+/// Recreate a pre-bootstrap roster fixture. Scope the cleanup switch to this transaction;
+/// the same connection must still enforce the singleton guard outside it.
+pub async fn clear_bootstrap_roster(pool: &PgPool, project: Uuid) {
+    let mut tx = pool.begin().await.expect("begin fixture transaction");
+    sqlx::query("SET LOCAL atrium.allow_system_orchestrator_cleanup = 'on'")
+        .execute(&mut *tx)
+        .await
+        .expect("enable fixture cleanup for this transaction");
+    sqlx::query("DELETE FROM agent_instances WHERE project_id = $1")
+        .bind(project)
+        .execute(&mut *tx)
+        .await
+        .expect("clear the bootstrap roster");
+    tx.commit().await.expect("close fixture transaction");
 }
 
 /// Returns the configured admin database URL (`TEST_DATABASE_URL` first, then `DATABASE_URL`).
@@ -236,4 +263,132 @@ async fn drop_database(admin_url: &str, db_name: &str) -> Result<(), TestDatabas
         .await;
     admin_pool.close().await;
     result.map(|_| ()).map_err(TestDatabaseError::Database)
+}
+
+/// Waits until another backend in the current test database is blocked on a lock whose query
+/// text contains `query_fragment`. `advisory_only` restricts to advisory-lock waits (`Some(true)`),
+/// excludes them (`Some(false)`) or accepts any lock wait (`None`). No sleeps are used.
+pub async fn wait_for_lock_wait(
+    pool: &PgPool,
+    query_fragment: &str,
+    advisory_only: Option<bool>,
+    context: &str,
+) {
+    let pattern = format!("%{query_fragment}%");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND pid <> pg_backend_pid() \
+                   AND state = 'active' \
+                   AND wait_event_type = 'Lock' \
+                   AND query ILIKE $1 \
+                   AND ($2::bool IS NULL OR (wait_event = 'advisory') = $2))",
+            )
+            .bind(&pattern)
+            .bind(advisory_only)
+            .fetch_one(pool)
+            .await
+            .expect("observe lock wait");
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {context}"));
+}
+
+/// Installs a test-only trigger that pauses any update changing a reservation's expiry on an
+/// advisory lock. Returns the generated cluster-unique lock key used by the trigger. Callers hold
+/// that advisory lock in a control session to deterministically pause an authorization after it
+/// has locked/extended its reservation, then release it after a competing admission blocks.
+pub async fn install_reservation_expiry_pause_trigger(pool: &PgPool) -> Result<i64, sqlx::Error> {
+    let bytes = Uuid::now_v7().into_bytes();
+    let key = i64::from_be_bytes(bytes[..8].try_into().expect("8 bytes"));
+    let function_sql = format!(
+        "CREATE OR REPLACE FUNCTION atrium_test_pause_reservation_expiry() RETURNS trigger \
+         AS $fn$ BEGIN PERFORM pg_advisory_xact_lock({key}); RETURN NEW; END; $fn$ \
+         LANGUAGE plpgsql"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(function_sql))
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "DROP TRIGGER IF EXISTS atrium_test_pause_reservation_expiry ON budget_reservations",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TRIGGER atrium_test_pause_reservation_expiry \
+         BEFORE UPDATE ON budget_reservations \
+         FOR EACH ROW \
+         WHEN (NEW.expires_at IS DISTINCT FROM OLD.expires_at) \
+         EXECUTE FUNCTION atrium_test_pause_reservation_expiry()",
+    )
+    .execute(pool)
+    .await?;
+    Ok(key)
+}
+
+/// Installs a test-only trigger that pauses any update consuming an active reservation on an
+/// advisory lock. Returns the generated cluster-unique lock key used by the trigger. Callers hold
+/// that advisory lock in a control session to deterministically pause settlement after it has
+/// taken its serialization lock and recorded spend but before the consuming update commits, then
+/// release it after a competing admission blocks.
+pub async fn install_reservation_consumption_pause_trigger(
+    pool: &PgPool,
+) -> Result<i64, sqlx::Error> {
+    let bytes = Uuid::now_v7().into_bytes();
+    let key = i64::from_be_bytes(bytes[..8].try_into().expect("8 bytes"));
+    let function_sql = format!(
+        "CREATE OR REPLACE FUNCTION atrium_test_pause_reservation_consumption() RETURNS trigger \
+         AS $fn$ BEGIN PERFORM pg_advisory_xact_lock({key}); RETURN NEW; END; $fn$ \
+         LANGUAGE plpgsql"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(function_sql))
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "DROP TRIGGER IF EXISTS atrium_test_pause_reservation_consumption ON budget_reservations",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TRIGGER atrium_test_pause_reservation_consumption \
+         BEFORE UPDATE ON budget_reservations \
+         FOR EACH ROW \
+         WHEN (OLD.status = 'active' AND NEW.status = 'consumed') \
+         EXECUTE FUNCTION atrium_test_pause_reservation_consumption()",
+    )
+    .execute(pool)
+    .await?;
+    Ok(key)
+}
+
+/// Acquires a session advisory lock on a dedicated pooled connection.
+pub async fn acquire_advisory_lock(
+    pool: &PgPool,
+    key: i64,
+) -> Result<PoolConnection<Postgres>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(key)
+        .fetch_one(conn.as_mut())
+        .await?;
+    Ok(conn)
+}
+
+/// Releases a previously acquired session advisory lock.
+pub async fn release_advisory_lock(
+    conn: &mut PoolConnection<Postgres>,
+    key: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(key)
+        .fetch_one(conn.as_mut())
+        .await?;
+    Ok(())
 }

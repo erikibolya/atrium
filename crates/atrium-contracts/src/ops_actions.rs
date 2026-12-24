@@ -305,6 +305,12 @@ pub struct OpsLoopItemView {
     pub state: ProjectLoopState,
     /// Queue/task counts from the same snapshot query.
     pub counts: LoopCounts,
+    /// Machine-readable reason for an automatic configuration/auth pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    /// Bounded human-readable explanation/next step for an automatic pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_detail: Option<String>,
     /// Loop revision.
     pub revision: u64,
     /// Account that last changed the loop state.

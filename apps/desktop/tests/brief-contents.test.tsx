@@ -4,6 +4,25 @@ import { expect, it, vi } from "vitest";
 import { ThemeProvider } from "@atrium/ui";
 import { BriefModule, createBriefApi } from "../src/modules/brief";
 import { createFakeBriefApi, makeBrief, PROJECT_ID } from "./p8_01_brief_fakes";
+import * as workspace from "../src/modules/brief/workspace";
+import * as spec from "../src/modules/brief/spec";
+
+it("clones the journey workspace only once when opening a document", async () => {
+  const api = createFakeBriefApi({workspace: {schema_version:2, spec_nodes:[
+    {kind:"portfolio", id:"root", title:"Map root"},
+    {kind:"journey", id:"path", title:"Path", parent_id:"root"},
+  ]}});
+  const clone = vi.spyOn(workspace, "cloneWorkspace");
+  const index = vi.spyOn(spec, "buildSpecIndex");
+  render(<ThemeProvider defaultTheme="atrium-dark">
+    <BriefModule api={api} authStatus="authenticated" connection="online" project={{id:PROJECT_ID,name:"Demo"}} />
+  </ThemeProvider>);
+  expect(await screen.findByRole("heading",{name:"Map root"})).toBeVisible();
+  expect(clone).toHaveBeenCalledTimes(1);
+  await userEvent.setup().click(screen.getByRole("tab",{name:"Functional map"}));
+  expect(screen.getByRole("searchbox")).toBeVisible();
+  expect(index).toHaveBeenCalledTimes(1);
+});
 
 it("loads ten summaries, opens only the primary, and persists classification through the API", async () => {
   const user = userEvent.setup();

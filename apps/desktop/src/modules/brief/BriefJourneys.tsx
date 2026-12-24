@@ -13,34 +13,66 @@ import {
 import { FLOWMAP_NODE_HEIGHT, FLOWMAP_NODE_WIDTH, layoutFlowGraph } from "./flowmapLayout";
 import { ancestorsOf, buildSpecIndex, childrenOf, searchSpecNodes } from "./spec";
 import { journeyGraph, type JourneyMode } from "./journeyGraph";
+import { useMapSearch } from "./mapSearch";
 import { readOriginals } from "./journeyImport";
 import { JourneyDesign } from "./JourneyDesign";
 import type { WorkspaceSectionProps } from "./workspace";
-import type { BriefSpecNode } from "./types";
+import type { BriefApi, BriefSpecNode } from "./types";
 
 interface Props extends WorkspaceSectionProps {
+  api?: BriefApi;
   projectId: string;
   briefId: string;
   originals?: Map<string, string>;
   setOriginals: (images: Map<string, string>) => void;
 }
 
+function originalBytes(url: string) {
+  const prefix = /^data:(image\/(?:png|jpeg));base64,/.exec(url);
+  if (!prefix) throw new Error("Unsupported local image");
+  const binary = atob(url.slice(prefix[0].length));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+  return {bytes, type: prefix[1]};
+}
+
+async function matchesOriginal(url: string, expected: string | undefined) {
+  if (!expected || !/^sha256:[a-f0-9]{64}$/.test(expected)) return false;
+  const hash = await crypto.subtle.digest("SHA-256", originalBytes(url).bytes);
+  const hex = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  return `sha256:${hex}` === expected;
+}
+
 export function BriefJourneys(props: Props) {
   const { workspace, onChange, t, selectedNodeId, onSelectNode, disabled, originals, setOriginals } = props;
   const index = React.useMemo(
-    () => buildSpecIndex(workspace),
-    [workspace.spec_nodes, workspace.spec_edges, workspace.screens],
+    () => props.mapIndex ?? buildSpecIndex(workspace),
+    [props.mapIndex, workspace.spec_nodes, workspace.spec_edges, workspace.screens, workspace.overview?.sources],
   );
-  const journeys = index.nodes.filter((n) => n.kind === "journey");
-  const portfolio = index.nodes.find(n => n.kind === "portfolio");
+  const journeys = React.useMemo(() => index.nodes.filter(n => n.kind === "journey"), [index]);
+  const apps = React.useMemo(() => index.nodes.filter(n => n.kind === "portfolio" || n.kind === "app"), [index]);
+  const portfolio = apps.find(n => n.kind === "portfolio");
+  const firstPath = journeys[0]?.main;
   const selected =
-    index.byId.get(selectedNodeId ?? "") ?? portfolio ?? index.byId.get(journeys[0]?.main?.[0] ?? "") ?? index.nodes[0];
-  const [mode, setMode] = React.useState<JourneyMode>(
-    selected?.parent_id && journeys.some((n) => n.id === selected.parent_id) ? "path" : "focus",
-  );
+    index.byId.get(selectedNodeId ?? "") ?? portfolio ??
+    (Array.isArray(firstPath) ? index.byId.get(firstPath[0] ?? "") : undefined) ?? index.nodes[0];
+  const [mode, setMode] = React.useState<JourneyMode>(() => {
+    const journey = index.byId.get(selected?.parent_id ?? "");
+    return selected && journey?.kind === "journey" && Array.isArray(journey.main) && journey.main.includes(selected.id)
+      ? "path" : "focus";
+  });
   const [view, setView] = React.useState<"graph" | "image" | "html">("image");
   const [panel, setPanel] = React.useState("actions");
   const [query, setQuery] = React.useState("");
+  const [hidden, setHidden] = React.useState(false);
+  const searching = !!query.trim() && !hidden;
+  const navigation = useMapSearch(searching, open => setHidden(!open));
+  const heading = React.useRef<HTMLHeadingElement>(null);
+  const focusDetail = React.useRef(false);
+  React.useLayoutEffect(() => {
+    if (focusDetail.current) heading.current?.focus();
+    focusDetail.current = false;
+  });
   const [history, setHistory] = React.useState<{ id: string; frame: number; panel: string }[]>([]);
   const [fileError, setFileError] = React.useState(false);
   const [limit, setLimit] = React.useState(30);
@@ -71,26 +103,89 @@ export function BriefJourneys(props: Props) {
   const picture = frames[frame];
   const key = picture && workspace.journey_images?.[picture.image];
   const preview = picture && workspace.journey_previews?.[picture.image];
-  const { projectId, briefId } = props;
+  const { projectId, briefId, api } = props;
+  const attachment = picture && workspace.journey_original_ids?.[picture.image];
+  const remoteId = typeof attachment === "string" &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(attachment) ? attachment : undefined;
+  const expected = picture && workspace.journey_original_sha256?.[picture.image];
+  const attached = key && originals?.get(key);
+  const local = !remoteId && attached;
   const request = React.useMemo(() =>
-    !originals && key && preview && projectId && briefId && "__TAURI_INTERNALS__" in window
-      ? {projectId, briefId, imageKey:key, preview} : null,
-    [originals, key, preview, projectId, briefId]);
+    !local && key && preview && projectId && briefId && view !== "graph"
+      ? {projectId, briefId, imageKey:key, preview, remoteId, expected, attached} : null,
+    [local, key, preview, projectId, briefId, remoteId, expected, attached, view === "graph"]);
   const [loaded, setLoaded] = React.useState<{ request: typeof request; url: string }>();
   React.useEffect(() => {
     if (!request) return;
     let active = true;
-    void invoke<string | null>("brief_original",request).then(url => {
-      if (active && url) setLoaded({request,url});
-    }).catch(() => { /* Keep the shared preview available offline. */ });
+    const { remoteId: id, expected: hash, attached: html, ...cacheKey } = request;
+    void (async () => {
+      if (id && api?.loadBriefImageAsset) {
+        try {
+          const url = await api.loadBriefImageAsset(projectId, briefId, id, "content");
+          if (active) setLoaded({request,url});
+          return;
+        } catch (error) {
+          // A denied or deleted asset must not be resurrected from a local cache.
+          const status = (error as {status?:number} | null)?.status;
+          if (status && status >= 400 && status < 500) return;
+        }
+      }
+      if (active && id && html && await matchesOriginal(html, hash)) {
+        if (active) setLoaded({request,url:html});
+        return;
+      }
+      if (active && "__TAURI_INTERNALS__" in window) {
+        const url = await invoke<string | null>("brief_original", cacheKey);
+        if (url && (!id || await matchesOriginal(url, hash)) && active) setLoaded({request,url});
+      }
+    })().catch(() => { /* Local cache unavailable. */ });
     return () => { active = false; };
-  }, [request]);
-  const original = (key && originals?.get(key)) || (request && loaded?.request === request ? loaded.url : undefined);
+  }, [request, api, projectId, briefId]);
+  const original = local || (request && loaded?.request === request ? loaded.url : undefined);
+  const [sharing, setSharing] = React.useState(false);
+  const [shareError, setShareError] = React.useState(false);
+  const current = React.useRef<Props | undefined>(props);
+  React.useLayoutEffect(() => {
+    current.current = props;
+    return () => { current.current = undefined; };
+  }, [props]);
+  async function share() {
+    if (!picture || !original || !api?.importBriefImage || disabled || sharing || remoteId) return;
+    setSharing(true);
+    setShareError(false);
+    try {
+      const {bytes, type} = originalBytes(original);
+      const file = new Blob([bytes], {type});
+      const { image } = await api.importBriefImage(projectId, briefId, {
+        file, filename: type === "image/png" ? "original.png" : "original.jpg",
+      });
+      const latest = current.current;
+      if (!latest || latest.disabled || latest.projectId !== projectId || latest.briefId !== briefId ||
+          latest.workspace.journey_images?.[picture.image] !== key ||
+          latest.workspace.journey_previews?.[picture.image] !== preview || !image.available ||
+          image.project_id !== projectId || image.brief_id !== briefId) throw new Error("Attachment unavailable");
+      latest.onChange({
+        ...latest.workspace,
+        journey_original_ids: {...latest.workspace.journey_original_ids, [picture.image]:image.id},
+        journey_original_sha256: {...latest.workspace.journey_original_sha256, [picture.image]:image.sha256},
+      });
+    } catch { setShareError(true); }
+    finally { setSharing(false); }
+  }
   const image = original || (preview ? `data:image/webp;base64,${preview}` : undefined);
   const [dimensions, setDimensions] = React.useState<{url:string;width:number;height:number}>();
   const size = dimensions?.url === image ? dimensions : undefined;
   const [actual, setActual] = React.useState(false);
   React.useEffect(() => { setActual(false); }, [image]);
+  const alternatives = React.useMemo(() => {
+    if (!graph?.journey) return [];
+    const path = new Set(graph.path);
+    return childrenOf(index, graph.journey.id).filter(n => !path.has(n.id));
+  }, [index, graph?.journey, graph?.path]);
+  const alternativeOptions = React.useMemo(() => alternatives.map(n => (
+    <option key={n.id} value={n.id}>{n.title}</option>
+  )), [alternatives]);
   if (!selected || !graph || !source) return <p>{t("brief.env.map.noResults")}</p>;
   const steps = childrenOf(index, source.id);
   const outgoing = index.outgoing.get(selected.id) ?? [];
@@ -110,7 +205,8 @@ export function BriefJourneys(props: Props) {
   const go = (id: string, f?: number, back = false) => {
     const next = index.byId.get(id);
     if (!next) return;
-    const target = next.kind === "journey" ? (next.main?.[0] ?? id) : id;
+    if (searching || back) focusDetail.current = true;
+    const target = next.kind === "journey" && Array.isArray(next.main) ? (next.main[0] ?? id) : id;
     if (!back && selected.id !== target)
       setHistory((h) => [...h.slice(-49), { id: selected.id, frame, panel }]);
     setPanel("actions");
@@ -219,9 +315,6 @@ export function BriefJourneys(props: Props) {
       items: steps.filter((n) => !["app", "journey", "module", "integration"].includes(n.kind)),
     },
   ].filter((g) => g.items.length);
-  const alternatives = graph.journey
-    ? childrenOf(index, graph.journey.id).filter((n) => !graph.path.includes(n.id))
-    : [];
   const calls = route ? (index.outgoing.get(route.id) ?? []) : [];
   const actions = outgoing.filter((e) => e.kind === "navigation" || e.kind === "branches_to");
   const related = outgoing.filter((e) => !actions.includes(e) && e.to !== route?.id);
@@ -247,7 +340,7 @@ export function BriefJourneys(props: Props) {
     });
   const showMedia = view === "graph" || (view === "html" && canDesign) || !!image;
   return (
-    <section className="flex h-full min-h-[480px] flex-col gap-2 text-xs" data-journeys>
+    <section className="flex h-full min-h-[480px] min-w-0 flex-col gap-2 text-xs" data-journeys>
       <div className="relative flex flex-wrap items-center gap-1.5">
         <Button
           size="xs"
@@ -292,30 +385,31 @@ export function BriefJourneys(props: Props) {
           <option value="" disabled>
             {t("brief.env.overview.apps")}
           </option>
-          {index.nodes
-            .filter((n) => n.kind === "portfolio" || n.kind === "app")
-            .map((n) => (
-              <option key={n.id} value={n.id}>
-                {n.title}
-              </option>
-            ))}
+          {apps.map((n) => (
+            <option key={n.id} value={n.id}>
+              {n.title}
+            </option>
+          ))}
         </select>
-        <div className="relative min-w-44 flex-1">
+        <div className="relative min-w-44 flex-1" onKeyDown={navigation.onKeyDown}>
           <Input
+            ref={navigation.search}
             type="search"
             aria-label={t("brief.env.map.search")}
             value={query}
             placeholder={t("brief.env.map.searchPlaceholder")}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") setQuery("");
-            }}
             onChange={(e) => {
+              setHidden(false);
               setQuery(e.target.value);
               setLimit(30);
             }}
           />
-          {query.trim() && (
-            <div className="absolute inset-x-0 top-full z-30 max-h-80 space-y-1 overflow-auto bg-panel p-2 shadow-lg">
+          {searching && (
+            <div
+              ref={el => { navigation.results.current = el; }}
+              role="region"
+              aria-label={t("brief.env.map.searchResults")}
+              className="absolute inset-x-0 top-full z-30 max-h-[45vh] space-y-1 overflow-auto bg-panel p-2 shadow-lg">
               {results.slice(0, limit).map((n) => row(n))}
               {!results.length && t("brief.env.map.noResults")}
               {results.length > limit && (
@@ -357,6 +451,7 @@ export function BriefJourneys(props: Props) {
             )}
           </Button>
         )}
+        {props.designAction?.(selected.id, frames.length ? `journeys:${frame}` : "journeys")}
         {canDesign && (
           <Button
             size="sm"
@@ -422,18 +517,14 @@ export function BriefJourneys(props: Props) {
               <option value="" disabled>
                 {t("brief.journey.alternatives")} · {alternatives.length}
               </option>
-              {alternatives.map((n) => (
-                <option key={n.id} value={n.id}>
-                  {n.title}
-                </option>
-              ))}
+              {alternativeOptions}
             </select>
           )}
         </nav>
       )}
       <div
         className={cn(
-          "grid min-h-0 flex-1 gap-3",
+          "grid min-h-52 flex-1 gap-3",
           showMedia ? "grid-cols-1 grid-rows-[minmax(260px,1fr)_minmax(300px,1fr)] overflow-auto lg:grid-cols-[minmax(0,1fr)_minmax(340px,44%)] lg:grid-rows-1" : "grid-cols-1",
         )}
       >
@@ -477,6 +568,14 @@ export function BriefJourneys(props: Props) {
               >
                 <div className="sticky left-0 top-0 z-10 flex flex-wrap items-center gap-2 border-b border-subtle bg-panel px-3 py-2 text-sm">
                   <span className="min-w-0 flex-1 break-words font-medium">{picture?.label}</span>
+                  {remoteId && original && <span className="text-xs text-secondary">{t("brief.journey.shared")}</span>}
+                  {!remoteId && original && api?.importBriefImage && !disabled && <>
+                    <span className="text-xs text-secondary">{t("brief.journey.shareHint")}</span>
+                    <Button size="sm" variant="secondary" disabled={sharing} onClick={() => void share()}>
+                      {t("brief.journey.share")}
+                    </Button>
+                  </>}
+                  {shareError && <span role="alert">{t("brief.journey.shareFailed")}</span>}
                   {!original && <span className="text-xs text-warning">{t("brief.journey.lowRes")}</span>}
                   {size && <span className="text-xs text-secondary">{size.width} × {size.height} px</span>}
                   {original && size && <Button size="sm" variant="secondary" onClick={() => setActual(!actual)}>
@@ -510,9 +609,22 @@ export function BriefJourneys(props: Props) {
                 </div>
               </div>
             ) : (
-              <div className="min-h-0 flex-1 rounded-md border border-subtle bg-canvas">
+              <div
+                className="min-h-0 flex-1 rounded-md border border-subtle bg-canvas"
+                onKeyDownCapture={event => {
+                  if (event.key !== "Enter" && event.key !== " ") return;
+                  const target = event.target as Element;
+                  if (!target.matches(".react-flow__node")) return;
+                  const id = target.getAttribute("data-id");
+                  if (!id || !index.byId.has(id)) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  focusDetail.current = true;
+                  go(id);
+                }}
+              >
                 <ReactFlow
-                  key={`${mode}:${mode === "focus" ? selected.id : graph.journey?.id}`}
+                  key={`${mode}:${graph.nodes[0]?.id}`}
                   nodes={nodes}
                   edges={edges}
                   nodeTypes={FLOWMAP_NODE_TYPES}
@@ -540,7 +652,7 @@ export function BriefJourneys(props: Props) {
                 </ReactFlow>
               </div>
             )}
-            {image && !original && !originals && (
+            {image && !original && (!originals || remoteId) && (
               <details className="rounded-md border border-subtle bg-panel p-2 text-secondary">
                 <summary className="cursor-pointer">{t("brief.journey.attach")}</summary>
                 <label className="block p-2">
@@ -552,8 +664,13 @@ export function BriefJourneys(props: Props) {
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
                       if (!file) return;
+                      e.target.value = "";
                       try {
-                        setOriginals(await readOriginals(file, workspace.journey_images!));
+                        const images = await readOriginals(file, workspace.journey_images!);
+                        if (remoteId && (!key || !await matchesOriginal(images.get(key) ?? "", expected))) {
+                          throw new Error("Wrong original");
+                        }
+                        setOriginals(images);
                         setFileError(false);
                       } catch {
                         setFileError(true);
@@ -576,7 +693,7 @@ export function BriefJourneys(props: Props) {
                 {[selected.app_key, selected.trigger].filter(Boolean).join(" · ")}
               </p>
             )}
-            <h3 className="text-xl font-semibold leading-7">{selected.title}</h3>
+            <h3 ref={heading} tabIndex={-1} className="text-xl font-semibold leading-7">{selected.title}</h3>
             {selected.kind === "portfolio" && <p className="text-secondary">{t("brief.start")}</p>}
             {view !== "image" && image && (
               <button type="button" className="float-right mb-2 ml-3" onClick={() => setView("image")}>

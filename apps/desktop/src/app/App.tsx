@@ -189,7 +189,6 @@ function AtriumDesktopShell({ windowLabel }: { windowLabel: WindowLabel }) {
       label: module.label,
       icon: <Icon aria-hidden="true" />,
       shortcut: module.shortcut,
-      badge: module.id === "capture" ? 1 : undefined,
       ...(module.windowLabel
         ? { detachLabel: `Detach ${module.label} to a new window` }
         : {}),

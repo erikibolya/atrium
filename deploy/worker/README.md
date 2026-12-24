@@ -1,8 +1,32 @@
 # Atrium worker container notes
 
 `Dockerfile` builds the Rust `atrium-worker` binary into a small Debian image with
-`ca-certificates`, `git` and `bubblewrap`. The worker still spawns the owner-provided OpenCode
+`ca-certificates`, `git`, `bubblewrap` and a static HTML renderer. The worker still spawns the owner-provided OpenCode
 binary per run; OpenCode and provider credentials are never baked into the image.
+
+## Optional development tools
+
+For a worker that verifies Atrium itself, first build and test the runtime image as
+described in [the test inventory](../../docs/TESTING.md#linux-amd64-worker-image).
+Use its unique local tag in `WORKER_IMAGE` below. Build the optional image with
+an empty context, then check the new image before scheduling any work.
+
+```bash
+docker build --build-arg WORKER_IMAGE="$tag" \
+  -t "atrium-tools:$rev" - < deploy/worker/Dockerfile.tools
+python3 deploy/worker/smoke-toolchain.py "atrium-tools:$rev"
+```
+
+The development image adds the Rust compiler, Cargo, a linker, Node 24 and npm
+from digest-pinned Linux images. The image build downloads Clippy and rustfmt once
+for that exact Rust toolchain. The worker starts each command with an isolated
+home. Rust executables are reachable without a per-run rustup configuration
+on the default PATH and when `/usr/local/cargo/bin` comes first. The offline
+check formats, lints, links and runs a Rust test and runs a Node test as the default non-root
+user and UID 1000. Real project dependencies still need a registry or a local
+cache. The image does not supply a database, credentials, or a browser.
+Keep database-backed tests on isolated CI or development fixtures and never
+provide a worker with the control-plane database URL.
 
 ## Mounts and configuration
 
@@ -80,3 +104,33 @@ without a scheduled task.
   release pipeline injects a real verifier/fetcher (`deploy/wsl/P3-09-UPDATES.md`).
 - `ATRIUM_WORKER_RUNTIME=fake` is available for CI/smoke only and advertises `opencode=fake`; it
   is not real OpenCode evidence.
+
+## Optional programmer guidance (AT-S15)
+
+The image copies only `packages/atrium-modulator/src/` beside the worker executable.
+There is no plugin package install or provider credential in the image. For a local binary
+keep the same layout: `atrium-worker` next to `atrium-modulator/index.ts`, `profile.json`
+and the other pinned source files. Keep this installation read-only for the worker account.
+
+- `ATRIUM_WORKER_MODULATOR`: `off` (default), `shadow` (decision data only) or `enforce`
+  (transient advice). Unknown modes disable it.
+- `ATRIUM_WORKER_MODULATOR_KILL=1` overrides either active mode. Only unset, `0` and
+  `false` permit activation. Settings are read when worker configuration is constructed.
+- The accepted OpenCode versions still control normal worker compatibility. The extra
+  guard requires CLI and server **2.5.1**, local authenticated managed runtime, explicit
+  `programmer`, builder stage and exactly `deepseek/deepseek-flash` without a variant.
+  The hook also checks the actual `build` or `ambient` agent and model. Audit, verify,
+  QA and reviewer sessions are excluded. There is no model routing change.
+- Matching runs stage digest-checked files under the private agent run root and pass
+  `OPENCODE_CONFIG_CONTENT` to that process only. The worker preserves project
+  permissions, instructions, provider settings and plugins. If the checkout has
+  `opencode.json`, `opencode.jsonc`, a dot-prefixed equivalent or `.opencode`, the
+  worker skips the modulator in **both** active modes. The same applies to an
+  uncertain project boundary or explicit `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`
+  or `OPENCODE_CONFIG_CONTENT` overrides in the forwarded environment. Look for
+  `agent.modulator_skipped` with reason `project_configuration` in the run log.
+  Leave the project policy in place. A missing or mismatched bundle is inert.
+  Never add the modulator to the owner source.
+- `run.log` signal `agent.modulator` contains decision metadata only. Loss of this
+  optional evidence has no effect on task acceptance. See [AT-S15](../../docs/tasks/AT-S15.md)
+  for bounds, trust assumptions, the local probe and replay.

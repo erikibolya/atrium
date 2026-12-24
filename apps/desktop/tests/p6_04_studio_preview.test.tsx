@@ -2,8 +2,11 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { createStudioBridgeTransport } from "../src/app/runtime/module-clients";
+import { AtriumApiClient } from "../src/lib/api/client";
+import { createStudioApi } from "../src/modules/studio/api";
 import { BUILT_IN_THEMES } from "@atrium/tokens";
 import {
   PREVIEW_CSP,
@@ -19,6 +22,7 @@ import {
   STUDIO_PROJECT_ID,
   STUDIO_STUDY_ID,
   STUDIO_VARIANT_A_ID,
+  STUDIO_VARIANT_B_ID,
   createFakeStudioApi,
   makeStudioSession,
   makeVariant,
@@ -275,6 +279,19 @@ describe("Studio preview host integration (P4-07 seam)", () => {
     ).toBeInTheDocument();
   });
 
+  it("reports failed artifact checks and retries without rebuilding the variant", async () => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({ variants: [makeVariant()] });
+    api.getPreviewDescriptor = vi.fn()
+      .mockRejectedValueOnce(new Error("network"))
+      .mockResolvedValueOnce({ state: "expired" });
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+    await user.click(await screen.findByRole("button", { name: "Retry artifact check" }));
+    await waitFor(() => expect(document.querySelector('[data-preview-artifact-state="expired"]')).toBeVisible());
+    expect(api.rebuildCalls).toHaveLength(0);
+  });
+
   it("probes P4-07 preview descriptors for expired/corrupt artifacts and shows rebuild/recovery state", async () => {
     const user = userEvent.setup();
     const managerSession = makeStudioSession();
@@ -317,6 +334,43 @@ describe("Studio preview host integration (P4-07 seam)", () => {
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Requesting rebuild…" })).toBeDisabled(),
     );
+  });
+
+  it("isolates live sessions by variant and revision, including late starts", async () => {
+    const user = userEvent.setup();
+    const session = makeStudioSession();
+    session.available_projects[0]!.role = "manager";
+    const api = createFakeStudioApi({ session, livePreview: { enabled: true } });
+    const start = api.startLivePreview!.bind(api);
+    let finish!: () => void;
+    const delay = new Promise<void>((resolve) => { finish = resolve; });
+    api.startLivePreview = async (...args) => { await delay; return start(...args); };
+    render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session, projects: api.state.projects }} />);
+    const live = () => document.querySelector("[data-live-preview-iframe]");
+    const select = (id: string) => user.click(document.querySelector(`[data-variant-id="${id}"]`)!);
+    await waitFor(() => expect(document.querySelector("[data-live-preview-start]")).toBeEnabled());
+    await user.click(document.querySelector("[data-live-preview-start]")!);
+    await select(STUDIO_VARIANT_B_ID);
+    await act(async () => { finish(); await delay; });
+    expect(live()).toBeNull();
+    await select(STUDIO_VARIANT_A_ID);
+    await waitFor(() => expect(live()).toHaveAttribute("title", "Live preview of Desktop 1440"));
+    await select(STUDIO_VARIANT_B_ID);
+    expect(live()).toBeNull();
+    await waitFor(() => expect(document.querySelector("[data-live-preview-state=other]")).toBeVisible());
+    expect(document.querySelector("[data-live-preview-start]")).toBeNull();
+    expect(document.querySelector("[data-live-preview-stop]")).toBeEnabled();
+    await select(STUDIO_VARIANT_A_ID);
+    await waitFor(() => expect(live()).toBeVisible());
+    const study = api.state.studies[STUDIO_STUDY_ID]!;
+    study.revision++;
+    study.updated_at = new Date(Date.now() + 5000).toISOString();
+    await user.click(document.querySelector("[data-study-refresh]")!);
+    await waitFor(() => expect(document.querySelector("[data-live-preview-state=other]")).toBeVisible());
+    expect(live()).toBeNull();
+    await user.click(document.querySelector("[data-live-preview-stop]")!);
+    await waitFor(() => expect(document.querySelector("[data-live-preview-start]")).toBeEnabled());
   });
 
   it("shows disabled live preview by default and lets a manager start and stop it", async () => {
@@ -414,6 +468,63 @@ describe("Studio preview host integration (P4-07 seam)", () => {
           call.args[1] === STUDIO_STUDY_ID,
       ),
     ).toBe(true);
+  });
+
+  it("loads protected media via the profile proxy, retries invalid MIME and releases previews", async () => {
+    const user = userEvent.setup();
+    const cssId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9aa1";
+    const imageId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9aa2";
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const api = createFakeStudioApi({ variants: [makeVariant({ metadata: { artifacts: [
+      { role: "preview", path: "variants/a/index.html" },
+      { role: "asset", path: "variants/a/styles.css", artifact_id: cssId, mime: "text/css" },
+      { role: "asset", path: "variants/a/icon.png", artifact_id: imageId, mime: "image/png" },
+    ] } })] });
+    const request = vi.fn()
+      .mockResolvedValueOnce({ status: 200, preview_state: "available", content_type: "text/html; charset=utf-8", body: '<link rel="stylesheet" href="styles.css"><h1>Saved</h1><img src="icon.png">' })
+      .mockResolvedValueOnce({ status: 200, preview_state: "available", content_type: "text/css", body: "h1 { margin: 0; }" })
+      .mockResolvedValueOnce({ status: 200, preview_state: "available", content_type: "image/png", body: png })
+      .mockResolvedValueOnce({ status: 200, preview_state: "available", content_type: "text/html", body: "Login" })
+      .mockResolvedValueOnce({ status: 200, preview_state: "available", content_type: "image/png", body: png });
+    const client = new AtriumApiClient({ request }, () => "profile");
+    const bridge = createStudioApi(createStudioBridgeTransport(client));
+    Object.assign(api, {
+      loadPreview: bridge.loadPreview,
+      variantPreviewUrl: bridge.variantPreviewUrl,
+      variantScreenshotUrl: bridge.variantScreenshotUrl,
+    });
+    const revoke = vi.fn();
+    const create = vi.fn((blob: Blob) => `blob:test-${blob.type}`);
+    vi.stubGlobal("URL", class extends URL {
+      static override createObjectURL = create;
+      static override revokeObjectURL = revoke;
+    });
+    try {
+      const { unmount } = render(<StudioModule api={api} initialStudyId={STUDIO_STUDY_ID}
+        runtime={{ session: api.state.session, projects: api.state.projects }} />);
+      await waitFor(() => expect(document.querySelector("iframe")).toHaveAttribute("src", "blob:test-text/html"));
+      expect(document.querySelector("iframe")).toHaveAttribute("sandbox", "");
+      const html = await create.mock.calls[0]![0].text();
+      expect(html).toContain("<style>h1 { margin: 0; }</style>");
+      expect(html).toContain(`src="data:image/png;base64,${png}"`);
+      expect(html).toContain("script-src 'none'");
+      expect(request).toHaveBeenCalledWith("profile", {
+        method: "GET", path: `/api/v1/design/variants/${STUDIO_VARIANT_A_ID}/preview`,
+      });
+      await user.click(screen.getByRole("button", { name: "Screenshot" }));
+      expect(await screen.findByText("Preview could not be loaded.")).toBeVisible();
+      expect(revoke).toHaveBeenCalledWith("blob:test-text/html");
+      await user.click(screen.getByRole("button", { name: /retry/i }));
+      const image = await screen.findByRole("img", { name: "Screenshot of Desktop 1440" });
+      expect(image).toHaveAttribute("src", "blob:test-image/png");
+      expect(create.mock.calls[1]?.[0].size).toBe(atob(png).length);
+      fireEvent.load(image);
+      expect(image.parentElement).toHaveAttribute("data-preview-state", "loaded");
+      unmount();
+      expect(revoke).toHaveBeenCalledWith("blob:test-image/png");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("renders the P4-07 preview iframe in the study workspace with strict sandbox attributes", async () => {

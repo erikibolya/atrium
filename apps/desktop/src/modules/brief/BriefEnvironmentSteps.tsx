@@ -73,11 +73,11 @@ export function BriefEnvironmentSteps({
   workspace,
   t,
   disabled,
-  onChange,
+  onChange, selectedNodeId, designAction,
 }: WorkspaceSectionProps) {
   const steps = workspace.steps ?? [];
   const rows = flattenSteps(steps);
-  const [selectedId, setSelectedId] = React.useState<string | null>(steps[0]?.id ?? null);
+  const [selectedId, setSelectedId] = React.useState<string | null>(selectedNodeId ?? steps[0]?.id ?? null);
   const selectedStep =
     steps.find((step) => step.id === selectedId) ?? steps[0] ?? null;
 
@@ -229,6 +229,7 @@ export function BriefEnvironmentSteps({
                 <p className="text-xs text-secondary">{t("brief.env.steps.noSelection")}</p>
               ) : (
                 <div className="space-y-2" data-brief-step-editor={selectedStep.id}>
+                  {designAction?.(selectedStep.id, "steps")}
                   <label className="block space-y-1 text-[11px] text-secondary">
                     <span>{t("brief.env.steps.titleField")}</span>
                     <Input

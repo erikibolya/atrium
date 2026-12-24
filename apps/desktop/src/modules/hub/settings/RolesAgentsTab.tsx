@@ -17,6 +17,22 @@ import {
 import type { HubMessageKey } from "../catalog";
 import { localizedError } from "../errors";
 import { useHubI18n } from "../i18n";
+import {
+  ModelAvailabilityWarnings,
+  agentModel,
+  roleModelSource,
+  useModelAvailability,
+  RoleRunSnapshots,
+  effectiveModelLabel,
+  effectiveVariant,
+  groupRunSnapshotsByRole,
+  localizedRoleName,
+  pauseAffectsAgent,
+  snapshotAppliesToAgent,
+  snapshotAppliesToRole,
+  sourceLabel,
+  type RunSnapshotSource,
+} from "../model-display";
 import type {
   AgentRosterView,
   AgentStatus,
@@ -105,12 +121,19 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
   const { t } = i18n;
   const [teams, setTeams] = React.useState<TeamView[]>([]);
   const [roles, setRoles] = React.useState<RoleView[]>([]);
+  // Filtering role rows must not reassign existing snapshots or change agent inheritance.
+  const [roleDirectory, setRoleDirectory] = React.useState<RoleView[]>([]);
   const [agents, setAgents] = React.useState<AgentRosterView[]>([]);
+  const [runSnapshotSources, setRunSnapshotSources] = React.useState<
+    RunSnapshotSource[]
+  >([]);
   const [rolesLoading, setRolesLoading] = React.useState(true);
   const [agentsLoading, setAgentsLoading] = React.useState(true);
   const [rolesError, setRolesError] = React.useState<unknown>(null);
   const [agentsError, setAgentsError] = React.useState<unknown>(null);
   const [reloadKey, setReloadKey] = React.useState(0);
+  const availability = useModelAvailability(api, projectId, reloadKey);
+  const modelAvailability = availability.data ?? [];
   const [pending, setPending] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<unknown>(null);
   const [notice, setNotice] = React.useState<HubMessageKey | null>(null);
@@ -162,6 +185,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
       .then((items) => {
         if (cancelled) return;
         setRoles(items);
+        if (!Object.keys(query).length) setRoleDirectory(items);
         setRolesLoading(false);
       })
       .catch((caught: unknown) => {
@@ -199,6 +223,60 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
       cancelled = true;
     };
   }, [api, projectId, agentTeamFilter, agentRoleFilter, agentStatusFilter, reloadKey]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    api
+      .listProjectRuns(projectId, {
+        status: ["starting", "running", "waiting_for_approval"],
+        limit: 50,
+      })
+      .then(async (page) => {
+        const activeRuns = (page?.items ?? []).filter(
+          (run) =>
+            run.status === "starting" ||
+            run.status === "running" ||
+            run.status === "waiting_for_approval",
+        );
+        const taskMeta: Record<string, { roleKey?: string; teamId?: string }> = {};
+        const taskIds = Array.from(new Set(activeRuns.map((run) => run.task_id)));
+        await Promise.all(
+          taskIds.map(async (taskId) => {
+            try {
+              const task = await api.getTask(taskId);
+              taskMeta[taskId] = {
+                roleKey: task.role_key,
+                teamId: task.team_id,
+              };
+            } catch {
+              // Role enrichment is best-effort; the role snapshot still shows when available.
+            }
+          }),
+        );
+        if (cancelled) return;
+        setRunSnapshotSources(
+          activeRuns.map((run) => ({
+            runId: run.id,
+            taskRoleKey: taskMeta[run.task_id]?.roleKey,
+            taskTeamId: taskMeta[run.task_id]?.teamId,
+            agentId: run.agent_id,
+            agentTeamId: run.agent_team_id ?? taskMeta[run.task_id]?.teamId,
+            agentModel: run.agent_model,
+            agentModelSource: run.agent_model_source,
+            reviewerAgentId: run.reviewer_agent_id,
+            reviewerTeamId: run.reviewer_team_id ?? taskMeta[run.task_id]?.teamId,
+            reviewerModel: run.reviewer_model,
+            reviewerModelSource: run.reviewer_model_source,
+          })),
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setRunSnapshotSources([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, projectId, reloadKey]);
 
   React.useEffect(() => {
     setNotice(null);
@@ -284,6 +362,9 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
           }
           return [saved, ...previous];
         });
+        setRoleDirectory(previous => [saved, ...previous.filter(role => role.id !== saved.id)]);
+        // Refresh inherited agent selections from the server after a role edit.
+        setReloadKey(key => key + 1);
         setNotice(editingRole ? "roles.saved" : "roles.created");
         setRoleFormOpen(false);
         setEditingRole(null);
@@ -385,6 +466,7 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
           }
           return [saved, ...previous];
         });
+        void availability.refetch();
         setNotice(editingAgent ? "agents.saved" : "agents.created");
         setAgentFormOpen(false);
         setEditingAgent(null);
@@ -445,6 +527,31 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
   }, [roles]);
 
   const activeCount = agents.filter((agent) => agent.status === "active").length;
+  const rolesByKey = React.useMemo(
+    () => new Map(roleDirectory.map((role) => [role.key, role])),
+    [roleDirectory],
+  );
+  const rolesById = React.useMemo(
+    () => new Map(roleDirectory.map((role) => [role.id, role])),
+    [roleDirectory],
+  );
+  const modelForAgent = (agent: AgentRosterView) => agentModel(t, agent,
+    (agent.role_id ? rolesById.get(agent.role_id) : undefined) ??
+    roleDirectory.find(role => role.key === agent.role_key && role.team_id === agent.team_id) ??
+    roleDirectory.find(role => role.key === agent.role_key && !role.team_id));
+  const editingModel = editingAgent ? modelForAgent(editingAgent) : null;
+  const runSnapshotsByRole = React.useMemo(
+    () =>
+      groupRunSnapshotsByRole(runSnapshotSources, (roleKey, teamId) => {
+        const teamRole = teamId
+          ? roleDirectory.find((role) => role.key === roleKey && role.team_id === teamId)
+          : undefined;
+        const sharedRole = roleDirectory.find((role) => role.key === roleKey && !role.team_id);
+        const role = teamRole ?? sharedRole ?? rolesByKey.get(roleKey);
+        return localizedRoleName(t, roleKey, role?.name);
+      }),
+    [roleDirectory, rolesByKey, runSnapshotSources, t],
+  );
 
   return (
     <div data-settings-tab="roles-agents" className="grid gap-4">
@@ -470,6 +577,8 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
           {localizedError(i18n, actionError)}
         </p>
       ) : null}
+      {availability.isError && <p role="status" className="text-xs text-warning">{t("models.refreshError")}</p>}
+      <ModelAvailabilityWarnings items={modelAvailability} />
 
       <section className="grid gap-2" aria-label={t("roles.title")}>
         <div className="flex flex-wrap items-center gap-2">
@@ -551,11 +660,20 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
         ) : null}
         {roles.length > 0 ? (
           <ul className="grid gap-2" role="list" aria-label={t("roles.title")}>
-            {roles.map((role) => (
+            {roles.map((role) => {
+              const effective = effectiveModelLabel(t, role);
+              const variant = effectiveVariant(role);
+              const source = roleModelSource(role);
+              const runSnapshots = (runSnapshotsByRole.get(role.key) ?? []).filter(
+                (snapshot) => snapshotAppliesToRole(snapshot, role, roleDirectory),
+              );
+              return (
               <li
                 key={role.id}
                 data-role-id={role.id}
                 data-role-key={role.key}
+                data-role-effective-model={effective}
+                data-role-model-source={source}
                 className="grid gap-1 rounded-md border border-subtle bg-panel p-2 text-xs"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -584,18 +702,22 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                 </div>
                 <p className="text-xs text-muted">
                   {role.agent_name || "—"}
-                  {role.model ? ` · ${role.model}` : ""}
+                  {` · ${t("models.effective")}: ${effective}`}
+                  {variant ? ` · ${t("models.variant")}: ${variant}` : ""}
+                  {` · ${t("models.source")}: ${sourceLabel(t, source)}`}
                   {Object.keys(role.permissions ?? {}).length > 0
                     ? ` · ${Object.entries(role.permissions)
                         .map(([key, value]) => `${key}:${value}`)
                         .join(" ")}`
                     : ""}
                 </p>
+                <RoleRunSnapshots snapshots={runSnapshots} scope="role" />
                 {role.prompt ? (
                   <p className="whitespace-pre-wrap break-words text-secondary">{role.prompt}</p>
                 ) : null}
               </li>
-            ))}
+              );
+            })}
           </ul>
         ) : null}
       </section>
@@ -684,7 +806,20 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
         ) : null}
         {agents.length > 0 ? (
           <ul className="grid gap-2" role="list" aria-label={t("agents.title")}>
-            {agents.map((agent) => (
+            {agents.map((agent) => {
+              const {effective, variant, source} = modelForAgent(agent);
+              const agentRoleKey =
+                agent.role_key ??
+                (agent.role_id ? rolesById.get(agent.role_id)?.key : undefined);
+              const pausedForAgent = modelAvailability.some((item) =>
+                pauseAffectsAgent(item, agentRoleKey, agent.team_id, agent.id),
+              );
+              const runSnapshots = agentRoleKey
+                ? (runSnapshotsByRole.get(agentRoleKey) ?? []).filter((snapshot) =>
+                    snapshotAppliesToAgent(snapshot, agentRoleKey, agent.team_id, agent.id),
+                  )
+                : [];
+              return (
               <li
                 key={agent.id}
                 data-agent-id={agent.id}
@@ -692,6 +827,10 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                 data-agent-orchestrator-singleton={
                   agent.role_key === "orchestrator" ? "true" : undefined
                 }
+                data-agent-effective-model={effective}
+                data-agent-effective-variant={variant ?? ""}
+                data-agent-model-source={source}
+                data-agent-model-unavailable={pausedForAgent ? "true" : "false"}
                 className="grid gap-1 rounded-md border border-subtle bg-panel p-2 text-xs"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -718,10 +857,24 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                     </Badge>
                   ) : null}
                   {agent.avatar ? <Badge variant="info">{agent.avatar}</Badge> : null}
-                  {agent.model ? (
-                    <span className="text-xs text-muted">{agent.model}</span>
+                  {pausedForAgent ? (
+                    <Badge variant="warning" data-agent-model-paused="true">
+                      {t("models.unavailable.activeForAgent")}
+                    </Badge>
                   ) : null}
                 </div>
+                <p className="text-[11px] text-muted">
+                  {agent.active_model || runSnapshots.length ? `${t("models.nextWork")} · ` : ""}
+                  {`${t("models.effective")}: ${effective}`}
+                  {variant ? ` · ${t("models.variant")}: ${variant}` : ""}
+                  {` · ${t("models.source")}: ${sourceLabel(t, source)}`}
+                </p>
+                {agent.active_model?.trim() && !runSnapshots.some(snapshot => snapshot.model === agent.active_model?.trim()) && (
+                  <p className="text-[11px] text-info [overflow-wrap:anywhere]">
+                    {t("models.currentRun")}: {agent.active_model.trim()}
+                  </p>
+                )}
+                <RoleRunSnapshots snapshots={runSnapshots} scope="agent" />
                 {canManage ? (
                   <div className="flex flex-wrap items-center gap-1">
                     <Button
@@ -766,7 +919,8 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                   </div>
                 ) : null}
               </li>
-            ))}
+              );
+            })}
           </ul>
         ) : null}
       </section>
@@ -835,6 +989,25 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                 onChange={(event) => setRoleForm({ ...roleForm, model: event.target.value })}
               />
             </label>
+            <p className="text-[11px] text-muted">{t("agents.modelInheritHint")}</p>
+            {editingRole ? (
+              <p
+                className="text-[11px] text-secondary"
+                data-dialog-role-effective-model={effectiveModelLabel(t, editingRole)}
+                data-dialog-model-source={
+                  roleModelSource(editingRole)
+                }
+              >
+                {`${t("models.effective")}: ${effectiveModelLabel(t, editingRole)}`}
+                {effectiveVariant(editingRole)
+                  ? ` · ${t("models.variant")}: ${effectiveVariant(editingRole)}`
+                  : ""}
+                {` · ${t("models.source")}: ${sourceLabel(
+                  t,
+                  roleModelSource(editingRole),
+                )}`}
+              </p>
+            ) : null}
             <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-role-description">
               {t("roles.description")}
               <Textarea
@@ -985,6 +1158,15 @@ export function RolesAgentsTab({ api, projectId, canManage }: RolesAgentsTabProp
                 />
               </label>
             </div>
+            <p className="text-[11px] text-muted">{t("agents.modelInheritHint")}</p>
+            {editingModel && (
+              <p className="text-[11px] text-secondary" data-dialog-agent-effective-model={editingModel.effective}
+                data-dialog-model-source={editingModel.source}>
+                {`${t("models.effective")}: ${editingModel.effective}`}
+                {editingModel.variant ? ` · ${t("models.variant")}: ${editingModel.variant}` : ""}
+                {` · ${t("models.source")}: ${sourceLabel(t, editingModel.source)}`}
+              </p>
+            )}
             <div className="grid gap-2 sm:grid-cols-2">
               <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-agent-avatar">
                 {t("agents.avatar")}

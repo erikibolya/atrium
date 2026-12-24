@@ -23,6 +23,7 @@ import {
   type FlowMapNodeType,
 } from "./flowmapGraph";
 import { FlowMapInspector } from "./flowmapInspector";
+import { useMapSearch } from "./mapSearch";
 import {
   FLOWMAP_FOCUS_MAX_CHILDREN,
   FLOWMAP_FOCUS_MAX_EXTERNAL,
@@ -41,6 +42,8 @@ import {
   specCoverage,
 } from "./spec";
 import { workspaceStateLabel, type WorkspaceSectionProps } from "./workspace";
+
+const MapInspector = React.memo(FlowMapInspector);
 
 interface FlowMapEdgeModel {
   id: string;
@@ -65,6 +68,7 @@ const FLOWMAP_LEGEND_KINDS = [
 
 export function BriefEnvironmentFlowMap({
   workspace,
+  mapIndex,
   t,
   selectedNodeId: sharedSelectedNodeId,
   onSelectNode,
@@ -87,10 +91,10 @@ export function BriefEnvironmentFlowMap({
   const [statusFilter, setStatusFilter] = React.useState("");
 
   const index = React.useMemo(
-    () => buildSpecIndex(workspace),
+    () => mapIndex ?? buildSpecIndex(workspace),
     // Rebuild only when graph inputs change, not on unrelated overview/metadata edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [workspace.spec_nodes, workspace.spec_edges, workspace.screens, workspace.overview?.sources],
+    [mapIndex, workspace.spec_nodes, workspace.spec_edges, workspace.screens, workspace.overview?.sources],
   );
   const hasNodes = index.nodes.length > 0;
 
@@ -372,6 +376,13 @@ export function BriefEnvironmentFlowMap({
   const trimmedQuery = query.trim();
   const searchActive =
     (trimmedQuery.length > 0 || Boolean(appFilter || kindFilter || statusFilter)) && !resultsHidden;
+  const navigation = useMapSearch(searchActive, open => setResultsHidden(!open));
+  const inspector = React.useRef<HTMLElement>(null);
+  const focusInspector = React.useRef(false);
+  React.useLayoutEffect(() => {
+    if (focusInspector.current) inspector.current?.focus();
+    focusInspector.current = false;
+  }, [resultsHidden]);
   const searchResults = React.useMemo(() => {
     if (!searchActive) return [];
     return searchSpecNodes(index, trimmedQuery, {
@@ -458,6 +469,8 @@ export function BriefEnvironmentFlowMap({
               aria-hidden="true"
             />
             <Input
+              ref={navigation.search}
+              onKeyDown={navigation.onKeyDown}
               type="search"
               aria-label={t("brief.env.map.search")}
               placeholder={t("brief.env.map.searchPlaceholder")}
@@ -570,10 +583,12 @@ export function BriefEnvironmentFlowMap({
         })}
       </nav>
 
-      <div className="grid gap-3 lg:grid-cols-[minmax(0,1.45fr)_minmax(320px,1fr)]">
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1.45fr)_minmax(320px,1fr)]">
         <div className="flex min-w-0 flex-col gap-2">
           {searchActive ? (
             <section
+              ref={navigation.results}
+              onKeyDown={navigation.onKeyDown}
               aria-label={t("brief.env.map.searchResults")}
               data-map-search-results="true"
               className="rounded-md border border-subtle bg-panel p-2"
@@ -584,6 +599,7 @@ export function BriefEnvironmentFlowMap({
                 </h3>
                 <span
                   data-map-result-count={searchResults.length}
+                  role="status"
                   className="text-[10px] text-muted"
                 >
                   {t("brief.env.catalog.rows", {
@@ -611,12 +627,13 @@ export function BriefEnvironmentFlowMap({
                           data-map-result={result.id}
                           data-map-result-kind={result.kind}
                           onClick={() => {
+                            focusInspector.current = true;
                             handleOpenNode(result.id);
                             setResultsHidden(true);
                           }}
                           className="flex w-full min-w-0 flex-col gap-0.5 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-left hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                         >
-                          <span className="flex min-w-0 items-center gap-1.5">
+                          <span className="flex w-full min-w-0 items-center gap-1.5">
                             <Badge variant="outline" className={meta.badgeClass}>
                               {meta.label}
                             </Badge>
@@ -624,12 +641,12 @@ export function BriefEnvironmentFlowMap({
                               {result.title}
                             </span>
                             {appLabel ? (
-                              <span className="shrink-0 text-[10px] text-muted">{appLabel}</span>
+                              <span className="max-w-1/3 truncate text-[10px] text-muted">{appLabel}</span>
                             ) : null}
                           </span>
                           <span
                             data-map-result-path="true"
-                            className="truncate text-[10px] text-muted"
+                            className="max-w-full truncate text-[10px] text-muted"
                             title={pathLabel}
                           >
                             {pathLabel}
@@ -727,8 +744,8 @@ export function BriefEnvironmentFlowMap({
           </div>
         </div>
 
-        <aside className="min-w-0" aria-label={t("brief.env.map.selected")}>
-          <FlowMapInspector
+        <aside ref={inspector} tabIndex={-1} className="min-w-0 [overflow-wrap:anywhere]" aria-label={t("brief.env.map.selected")}>
+          <MapInspector
             workspace={workspace}
             index={index}
             t={t}

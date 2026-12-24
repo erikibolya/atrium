@@ -427,6 +427,8 @@ pub struct ArtifactListFilter {
     pub kind: Option<String>,
     /// Include soft-deleted rows (never includes purged tombstones).
     pub include_deleted: bool,
+    /// Set only after the caller passes the Brief project read policy.
+    pub include_brief_images: bool,
 }
 
 /// Cleanup policy parameters (defaults come from [`ArtifactConfig`]).

@@ -1549,6 +1549,23 @@ describe("P9 runs, metrics and artifact metadata", () => {
     expect(within(panel).getByText("Reviewer approved deterministic export.")).toBeInTheDocument();
     expect(within(panel).getByText(/Agent prompt excerpt with \[K1\]/)).toBeInTheDocument();
     expect(within(panel).getAllByText("Project guideline").length).toBeGreaterThan(0);
+    const citations = panel.querySelector('[data-run-citations]')!;
+    expect(citations.querySelectorAll('li')).toHaveLength(2);
+    expect(citations.querySelector("ul")).toHaveTextContent("Agent prompt");
+    expect(citations.querySelector("ul")).toHaveTextContent("Reviewer prompt");
+    // Run detail renders the actual runtime-reported implementation and reviewer models.
+    const agentModelLabel = within(panel).getByText("Agent model (actual)");
+    expect(agentModelLabel).toBeInTheDocument();
+    expect(within(panel).getByText("anthropic/claude-implementation")).toBeInTheDocument();
+    expect(agentModelLabel.parentElement).toHaveTextContent(
+      "Agent model (actual)anthropic/claude-implementation",
+    );
+    const reviewerModelLabel = within(panel).getByText("Reviewer model (actual)");
+    expect(reviewerModelLabel).toBeInTheDocument();
+    expect(within(panel).getByText("anthropic/claude-reviewer")).toBeInTheDocument();
+    expect(reviewerModelLabel.parentElement).toHaveTextContent(
+      "Reviewer model (actual)anthropic/claude-reviewer",
+    );
     await user.click(panel.querySelector("[data-run-detail-open-task]") as HTMLElement);
     const detail = await screen.findByRole("region", { name: "Overview" });
     expect(within(detail).getByRole("heading", { name: "Add receipt PDF export" })).toBeInTheDocument();

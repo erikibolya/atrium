@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   StudioApiError,
@@ -14,15 +14,16 @@ import {
   STUDIO_PROJECT_ID,
   STUDIO_ROUND1_ID,
   STUDIO_STUDY_ID,
-  STUDIO_TASK_ID,
   STUDIO_VARIANT_A_ID,
   STUDIO_VARIANT_B_ID,
   createFakeStudioApi,
   makeComment,
   makeDecision,
   makeHandoff,
+  makeGenerationJob,
   makeJob,
   makeRound,
+  makeStudioProject,
   makeStudioSession,
   makeStudy,
   makeVariant,
@@ -58,6 +59,183 @@ async function renderLoadedStudy(
 }
 
 describe("Studio studies list, brief editor and render jobs", () => {
+  it("retries the same study after a lost response and starts a different request for edited input", async () => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi();
+    const create = api.createStudy;
+    const keys: (string | undefined)[] = [];
+    api.createStudy = async (project, input, key) => {
+      keys.push(key);
+      if (keys.length <= 2) throw new Error("Connection interrupted");
+      return create(project, input, key);
+    };
+    render(<StudioModule api={api} runtime={runtimeFor(api)} />);
+    await user.click(await screen.findByRole("button", { name: "New study" }));
+    const dialog = within(screen.getByRole("dialog"));
+    await user.type(dialog.getByLabelText("Study title"), "Cart");
+    await user.type(dialog.getByLabelText("Brief"), "Checkout");
+    for (let i = 0; i < 2; i++) {
+      await user.click(dialog.getByRole("button", { name: "Create study" }));
+      expect(await dialog.findByRole("alert")).toBeVisible();
+      expect(dialog.getByLabelText("Brief")).toHaveValue("Checkout");
+    }
+    await user.type(dialog.getByLabelText("Brief"), " page");
+    await user.click(dialog.getByRole("button", { name: "Create study" }));
+    await waitFor(() => expect(document.querySelector('[data-study-detail="loaded"]')).toBeVisible());
+    const created = Object.values(api.state.studies).filter(study => study.title === "Cart");
+    expect(created).toHaveLength(1);
+    expect(created[0]?.brief).toBe("Checkout page");
+    expect(keys).toEqual([expect.any(String), keys[0], expect.any(String)]);
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it("keeps a dismissed draft in its project across study navigation until explicitly cancelled", async () => {
+    const user = userEvent.setup();
+    const other = makeStudioProject({ id: "project-b", name: "Other project" });
+    const api = createFakeStudioApi({
+      projects: [makeStudioProject(), other],
+      session: makeStudioSession({ available_projects: [
+        ...makeStudioSession().available_projects, { ...other, role: "member" },
+      ] }),
+    });
+    render(<StudioModule api={api} runtime={runtimeFor(api)} />);
+    const open = async () => {
+      await user.click(within(screen.getByRole("toolbar")).getByRole("button", { name: "New study" }));
+      return within(await screen.findByRole("dialog"));
+    };
+    const initial = await open();
+    await user.type(initial.getByLabelText("Study title"), "Cart");
+    await user.type(initial.getByLabelText("Brief"), "Private draft");
+    await user.keyboard("{Escape}");
+    await user.click(await screen.findByText("Checkout redesign"));
+    await user.click(await screen.findByRole("button", { name: catalogs.en["studio.study.back"] }));
+    await user.selectOptions(screen.getByLabelText("Switch project"), other.id);
+    const empty = await open();
+    expect(empty.getByLabelText("Brief")).toHaveValue("");
+    await user.click(empty.getByRole("button", { name: "Cancel" }));
+    await user.selectOptions(screen.getByLabelText("Switch project"), STUDIO_PROJECT_ID);
+    const restored = await open();
+    expect(restored.getByLabelText("Study title")).toHaveValue("Cart");
+    expect(restored.getByLabelText("Brief")).toHaveValue("Private draft");
+    await user.click(restored.getByRole("button", { name: "Cancel" }));
+    expect((await open()).getByLabelText("Brief")).toHaveValue("");
+    expect(api.calls.some(c => c.method === "createStudy")).toBe(false);
+  });
+
+  it("ignores a late study creation after switching projects while a request is in flight", async () => {
+    const user = userEvent.setup();
+    const other = makeStudioProject({ id: "project-b", name: "Other project" });
+    const api = createFakeStudioApi({
+      projects: [makeStudioProject(), other],
+      session: makeStudioSession({ available_projects: [
+        ...makeStudioSession().available_projects, { ...other, role: "member" },
+      ] }),
+    });
+    api.state.studies.other = makeStudy({ project_id: other.id, id: "other", title: "Shipping" });
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    const create = api.createStudy;
+    api.createStudy = async (...args) => { await wait; return create(...args); };
+    render(<StudioModule api={api} runtime={runtimeFor(api)} />);
+    const select = await screen.findByLabelText("Switch project");
+    await user.click(await screen.findByRole("button", { name: "New study" }));
+    const dialog = within(screen.getByRole("dialog"));
+    await user.type(dialog.getByLabelText("Study title"), "Old project");
+    await user.type(dialog.getByLabelText("Brief"), "Private draft");
+    await user.click(dialog.getByRole("button", { name: "Create study" }));
+    // Shell navigation can change project even with a modal in front of this select.
+    fireEvent.change(select, { target: { value: other.id } });
+    expect(await screen.findByText("Shipping")).toBeVisible();
+    await act(async () => { finish(); await wait; });
+    expect(Object.values(api.state.studies).find(s => s.title === "Old project")?.project_id)
+      .toBe(STUDIO_PROJECT_ID);
+    expect(api.calls.filter(c => c.method === "getStudy")).toHaveLength(0);
+    expect(screen.getByText("Shipping")).toBeVisible();
+    expect(screen.queryByText("Old project")).toBeNull();
+  });
+
+  it.each(["en", "cs"] as const)("finds and retries a failed study from the status filter (%s)", async (locale) => {
+    const user = userEvent.setup();
+    const job = makeGenerationJob({ state: "failed", retryable: true, failure_code: "timeout" });
+    const api = createFakeStudioApi({
+      study: makeStudy({
+        status: "failed", state: "generation_failed", generation_job_id: job.id,
+        generation_state: "failed", generation_retryable: true, generation_failure_code: "timeout",
+      }),
+      generationJobs: [job], rounds: [makeRound({ state: "failed" })], variants: [],
+    });
+    api.state.studies.other = makeStudy({ id: "other", title: "Checkout summary" });
+    const copy = catalogs[locale];
+    render(<StudioModule api={api} locale={locale} runtime={runtimeFor(api)} />);
+    expect(await screen.findByText("Checkout summary")).toBeVisible();
+    await user.type(screen.getByLabelText(copy["studio.studies.searchLabel"]), "Checkout");
+    const filter = () => screen.getByLabelText(copy["studio.studies.statusFilter"]);
+    await user.selectOptions(filter(), "failed");
+    expect(filter()).toHaveDisplayValue(copy["studio.state.generation_failed"]);
+    const match = await screen.findByText("Checkout redesign");
+    expect(match.closest("button")).toHaveAttribute("data-study-state", "generation_failed");
+    expect(screen.queryByText("Checkout summary")).toBeNull();
+    expect(api.calls.filter(c => c.method === "listStudies").at(-1)?.args[1])
+      .toMatchObject({ status: "failed", q: "Checkout" });
+    await user.click(match);
+    await user.click(await screen.findByRole("button", { name: copy["studio.generation.retry"] }));
+    await waitFor(() => expect(api.state.studies[STUDIO_STUDY_ID]).toMatchObject({
+      state: "generating", generation_state: "queued", generation_job_id: job.id,
+    }));
+    await user.click(screen.getByRole("button", { name: copy["studio.study.back"] }));
+    await user.selectOptions(filter(), "failed");
+    expect(await screen.findByText(copy["studio.studies.emptyFiltered"])).toBeVisible();
+    expect(api.calls.filter(c => c.method === "retryGeneration")).toHaveLength(1);
+  });
+
+  it.each(["success", "failure"])("ignores an old cursor %s after changing the study filter", async (outcome) => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi();
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    api.listStudies = async (_project, query) => {
+      if (query?.cursor) {
+        await wait;
+        if (outcome === "failure") throw new Error("Old page timed out");
+        return { items: [makeStudy({ id: "old", title: "Previous result" })], has_more: false };
+      }
+      if (query?.status === "draft") {
+        return { items: [makeStudy({ state: "draft", status: "draft", title: "Draft only" })], has_more: false };
+      }
+      return { items: [makeStudy()], next_cursor: "old-filter", has_more: true };
+    };
+    render(<StudioModule api={api} runtime={runtimeFor(api)} />);
+    await user.click(await screen.findByRole("button", { name: "Load more" }));
+    await user.selectOptions(screen.getByLabelText("Filter by status"), "draft");
+    expect(await screen.findByText("Draft only")).toBeVisible();
+    await act(async () => { finish(); await wait; });
+    expect(screen.queryByText("Previous result")).toBeNull();
+    expect(document.querySelector("[data-studies-state='error']")).toBeNull();
+    expect(screen.getByText("Draft only")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  });
+
+  it("does not send the previous project's title search or display its page in the next project", async () => {
+    const user = userEvent.setup();
+    const other = makeStudioProject({ id: "project-b", name: "Other project" });
+    const api = createFakeStudioApi({
+      projects: [makeStudioProject(), other],
+      session: makeStudioSession({ available_projects: [
+        ...makeStudioSession().available_projects, { ...other, role: "member" },
+      ] }),
+    });
+    api.state.studies.other = makeStudy({ project_id: other.id, id: "other", title: "Shipping" });
+    render(<StudioModule api={api} runtime={runtimeFor(api)} />);
+    expect(await screen.findByText("Checkout redesign")).toBeVisible();
+    await user.type(screen.getByLabelText("Search studies"), "Checkout");
+    await user.selectOptions(screen.getByLabelText("Switch project"), other.id);
+    await waitFor(() => expect(api.calls.filter(c => c.method === "listStudies" && c.args[0] === other.id)
+      .map(c => c.args[1])).toEqual([{ limit: 50 }]));
+    expect(screen.getByLabelText("Search studies")).toHaveValue("");
+    expect(await screen.findByText("Shipping")).toBeVisible();
+    expect(screen.queryByText("Checkout redesign")).toBeNull();
+  });
+
   it("opens only the current study's Brief source and keeps approval separate", async () => {
     const user = userEvent.setup();
     const api = createFakeStudioApi();
@@ -134,12 +312,16 @@ describe("Studio studies list, brief editor and render jobs", () => {
       ).toBe(true),
     );
 
-    // Create study dialog validates title and opens the persisted study.
+    // Create study dialog requires title + brief and auto-starts generation (no Approve brief click).
     await user.click(screen.getByRole("button", { name: "New study" }));
     let dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Create study" }));
     expect(await within(dialog).findByText("Enter a study title.")).toBeInTheDocument();
     await user.type(within(dialog).getByLabelText("Study title"), "Pricing page");
+    await user.click(within(dialog).getByRole("button", { name: "Create study" }));
+    expect(
+      await within(dialog).findByText("Enter a brief so AI can generate variants."),
+    ).toBeInTheDocument();
     await user.type(within(dialog).getByLabelText("Brief"), "Make pricing clear");
     await user.click(within(dialog).getByRole("button", { name: "Create study" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -148,14 +330,38 @@ describe("Studio studies list, brief editor and render jobs", () => {
     );
     expect(document.querySelector("[data-study-title]")?.textContent).toBe("Pricing page");
     expect(
-      document.querySelector('[data-studio-notice="studio.studies.created"]'),
-    ).not.toBeNull();
+      document.querySelector('[data-studio-notice="studio.studies.created"]')?.textContent,
+    ).toContain("generating design variants");
     const createdStudy = Object.values(api.state.studies).find(
       (item) => item.title === "Pricing page",
     );
     expect(createdStudy).toBeDefined();
     const createdId = createdStudy!.id;
+    expect(createdStudy).toMatchObject({
+      state: "generating",
+      status: "brief_ready",
+      brief_approved_by: api.state.session.account.id,
+      generation_state: "queued",
+    });
+    expect(createdStudy?.task_id).toBeUndefined();
+    expect(createdStudy?.brief_approved_by).toBe(api.state.session.account.id);
     expect(api.state.rounds[createdId]).toHaveLength(1);
+    const createCall = api.calls.find((call) => call.method === "createStudy");
+    expect(createCall?.args[1]).toEqual({ title: "Pricing page", brief: "Make pricing clear" });
+    const createdGeneration = api.state.generationJobs[createdId] ?? [];
+    expect(createdGeneration).toHaveLength(1);
+    expect(createdGeneration[0]).toMatchObject({ state: "queued" });
+    expect(createdGeneration[0]?.variants).toHaveLength(3);
+    expect(screen.queryByRole("button", { name: "Approve brief" })).toBeNull();
+    const generationPanel = document.querySelector("[data-generation-panel]") as HTMLElement;
+    expect(generationPanel).toHaveAttribute("data-generation-state", "queued");
+    expect(
+      generationPanel.querySelector('[role="progressbar"]')?.getAttribute("aria-valuetext"),
+    ).toBe("Waiting to start");
+    expect(
+      document.querySelector('[data-variant-stage="empty"]'),
+    ).toHaveAttribute("data-variant-generating", "true");
+    expect(document.querySelector('[data-brief-auto-approved="true"]')).not.toBeNull();
 
     // Brief panel default viewports and editing constraints.
     expect(document.querySelector('[data-brief-text="true"]')?.textContent).toBe(
@@ -603,13 +809,13 @@ describe("Studio visual proof slot seam", () => {
     await user.click(screen.getByRole("tab", { name: "Proof" }));
     const seam = document.querySelector('[data-proof-compare="handoff-seam"]') as HTMLElement;
     expect(seam).not.toBeNull();
-    expect(seam.getAttribute("data-proof-task")).toBe(STUDIO_TASK_ID);
+    expect(seam.getAttribute("data-proof-task")).toBe("");
     expect(seam.textContent).toContain(
       "Visual proof comparison (P5-06) is not mounted in this build.",
     );
-    expect(seam.textContent).toContain("Task 0193b7a2-5c1…");
-    await user.click(within(seam).getByRole("button", { name: "Open task" }));
-    expect(openTask).toHaveBeenCalledWith(STUDIO_TASK_ID, STUDIO_PROJECT_ID);
+    expect(seam.textContent).toContain("No task is linked to this study yet.");
+    expect(within(seam).queryByRole("button", { name: "Open task" })).toBeNull();
+    expect(openTask).not.toHaveBeenCalled();
   });
 
   it("mounts an injected P5-06 VisualProofCompare component with project/task/variant/handoff context", async () => {

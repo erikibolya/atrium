@@ -8,6 +8,7 @@
 
 import type {
   NativeBridge,
+  ProxyMultipart,
   ProxyRequest,
   ApiResponse,
 } from "../runtime/types";
@@ -175,14 +176,36 @@ export class AtriumApiClient {
     method: string,
     path: string,
     body?: unknown,
+    idempotencyKey?: string,
+    ifMatchRevision?: number,
   ): Promise<ApiResponse> {
+    return this.rawRequest({
+      method,
+      path,
+      ...(body === undefined ? {} : { body }),
+      ...(idempotencyKey === undefined ? {} : { idempotency_key: idempotencyKey }),
+      ...(ifMatchRevision === undefined ? {} : { if_match_revision: ifMatchRevision }),
+    });
+  }
+
+  /** Raw request with a pre-encoded multipart/form-data envelope (desktop image import). */
+  async rawMultipart(
+    method: string,
+    path: string,
+    multipart: ProxyMultipart,
+  ): Promise<ApiResponse> {
+    return this.rawRequest({ method, path, multipart });
+  }
+
+  /** Raw binary response request encoded as base64 by the Rust proxy (desktop image content). */
+  async rawBinary(method: string, path: string): Promise<ApiResponse> {
+    return this.rawRequest({ method, path, response_binary: true });
+  }
+
+  private async rawRequest(request: ProxyRequest): Promise<ApiResponse> {
     let response: ApiResponse;
     try {
-      response = await this.transport.request(this.profileId(), {
-        method,
-        path,
-        ...(body === undefined ? {} : { body }),
-      });
+      response = await this.transport.request(this.profileId(), request);
     } catch (error) {
       throw toAtriumApiError(error);
     }

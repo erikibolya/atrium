@@ -224,6 +224,9 @@ export function isUuid(value: unknown): value is string {
   return typeof value === "string" && UUID_PATTERN.test(value);
 }
 
+const BRIEF_NODE_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+const SCREEN_ID_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/;
+
 /** Validates a deep link payload received from the Rust core before navigating (defense in depth). */
 export function normalizeDeepLinkAction(raw: unknown): DeepLinkAction | null {
   if (!raw || typeof raw !== "object") return null;
@@ -231,11 +234,57 @@ export function normalizeDeepLinkAction(raw: unknown): DeepLinkAction | null {
   const window = record.window;
   if (typeof window !== "string" || !isWindowLabel(window)) return null;
   const action: DeepLinkAction = { window: window as WindowLabel };
-  for (const key of ["task_id", "run_id", "round_id", "project_id"] as const) {
+  for (const key of [
+    "task_id",
+    "run_id",
+    "round_id",
+    "project_id",
+    "study_id",
+    "brief_id",
+    "variant_id",
+  ] as const) {
     const value = record[key];
     if (value === undefined || value === null) continue;
     if (!isUuid(value)) return null;
     action[key] = value.toLowerCase();
+  }
+  const revision = record.brief_revision;
+  if (revision !== undefined && revision !== null) {
+    if (
+      typeof revision !== "number" ||
+      !Number.isSafeInteger(revision) ||
+      revision < 1
+    ) {
+      return null;
+    }
+    action.brief_revision = revision;
+  }
+  const nodeId = record.node_id;
+  if (nodeId !== undefined && nodeId !== null) {
+    if (typeof nodeId !== "string" || !BRIEF_NODE_ID_PATTERN.test(nodeId)) return null;
+    action.node_id = nodeId;
+  }
+  const screen = record.screen;
+  if (screen !== undefined && screen !== null) {
+    if (typeof screen !== "string" || !SCREEN_ID_PATTERN.test(screen)) return null;
+    action.screen = screen;
+  }
+  const selectedNodeIds = record.selected_node_ids;
+  if (selectedNodeIds !== undefined && selectedNodeIds !== null) {
+    if (!Array.isArray(selectedNodeIds) || selectedNodeIds.length > 32) return null;
+    const unique: string[] = [];
+    for (const value of selectedNodeIds) {
+      if (typeof value !== "string" || !BRIEF_NODE_ID_PATTERN.test(value)) return null;
+      if (!unique.includes(value)) unique.push(value);
+    }
+    if (unique.length > 0) action.selected_node_ids = unique;
+  }
+  const selectedSketchId = record.selected_sketch_id;
+  if (selectedSketchId !== undefined && selectedSketchId !== null) {
+    if (typeof selectedSketchId !== "string" || !BRIEF_NODE_ID_PATTERN.test(selectedSketchId)) {
+      return null;
+    }
+    action.selected_sketch_id = selectedSketchId;
   }
   return action;
 }

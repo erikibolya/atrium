@@ -1,3 +1,4 @@
+import { bindDiscussion } from "./discussion.ts";
 /**
  * Atrium Capture side panel control deck: connection (server URL + scoped PAT), bounded
  * project/role/task destination selection, screenshot capture trigger, local draft list with
@@ -653,8 +654,17 @@ function renderDraft(): void {
   updateControls();
 }
 
+const discussion = bindDiscussion(send);
 function renderReceipt(): void {
   const latest = state.receipts.receipts[0];
+  const sameProject = latest && state.config.project_id === latest.project_id;
+  discussion.render(state.config.connected && sameProject ? latest : undefined, state.config.profile?.account_id ?? null, state.language);
+  const previousCapture = receiptCard.dataset.captureId;
+  if (previousCapture && previousCapture !== latest?.capture_id) {
+    receiptTaskTitle.value = "";
+    receiptStatus.textContent = "";
+    delete receiptCard.dataset.captureId;
+  }
   if (!latest) {
     receiptCard.hidden = true;
     receiptLine.textContent = "";
@@ -664,7 +674,7 @@ function renderReceipt(): void {
   const lines = receiptSummaryLines(latest, state.language);
   receiptLine.textContent = [lines.capture, lines.round, lines.task].filter(Boolean).join(" · ");
   receiptCard.dataset.captureId = latest.capture_id;
-  if (document.activeElement !== receiptTaskTitle && !receiptTaskTitle.value.trim()) {
+  if (previousCapture !== latest.capture_id || (document.activeElement !== receiptTaskTitle && !receiptTaskTitle.value.trim())) {
     receiptTaskTitle.value = latest.page_title || t("receipt.taskTitlePlaceholder", undefined, state.language);
   }
 }
@@ -1910,6 +1920,7 @@ async function handleReceiptCreateTask(): Promise<void> {
     const response = await send<{ result: { task_id: string; task_title: string } }>({
       type: MSG.apiCreateTaskFromCapture,
       captureId: latest.capture_id,
+      ...discussion.approval(latest),
       title,
     });
     if (!response.ok) {

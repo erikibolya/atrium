@@ -26,6 +26,8 @@ pub mod boost;
 pub mod brief;
 pub mod budget;
 pub mod design;
+pub mod environments;
+pub mod escalation;
 mod failure;
 mod fair_share;
 mod goal;
@@ -34,6 +36,8 @@ mod ids;
 pub mod knowledge;
 mod model;
 pub mod prompt;
+pub mod quota;
+pub mod ready_wait;
 pub mod redaction;
 pub mod renderer;
 mod review;
@@ -48,11 +52,25 @@ pub use attempts::{
     AttemptBudget, AttemptError, BlockReason, DEFAULT_MAX_ATTEMPTS,
     DEFAULT_MAX_INFRASTRUCTURE_ATTEMPTS, FailureAction, FailureResolution, RepeatedFailureGate,
 };
+pub use budget::{
+    AiBudgetConfig, ModelCallEstimate, ModelCallPhase, ModelPrice, ReportedUsage,
+    RunBudgetEstimate, TokenEstimate, estimate_model_call, estimate_run_budget,
+    parse_ai_budget_config,
+};
 pub use budget::{BudgetEvaluation, evaluate_budget};
+pub use escalation::{
+    ESCALATION_REASON_NEW_HYPOTHESIS, EscalationDecision, EscalationInput, EscalationPlan,
+    EscalationPolicy, EscalationPolicyError, EscalationSkipReason, evaluate_escalation,
+    normalize_escalation_hypothesis,
+};
 pub use failure::{
-    FailureClass, FailureReason, MSB3026, MSB3027, RunFailureClassifier, classify_failure,
-    contains_missing_toolchain_marker, contains_msb_lock_marker, is_infrastructure,
-    is_task_attributable_failure,
+    FailureClass, FailureReason, MSB3026, MSB3027, PROVIDER_AUTH_ERROR_CODE,
+    PROVIDER_AUTH_EXPIRED_DIAGNOSTIC, PROVIDER_CONFIG_ERROR_CODE, RunFailureClassifier,
+    agent_error_failure_reason, classify_failure, configuration_agent_error_code,
+    contains_configuration_agent_error_text, contains_missing_toolchain_marker,
+    contains_msb_lock_marker, contains_provider_auth_error_text, is_configuration_agent_error,
+    is_configuration_agent_error_code, is_infrastructure, is_provider_auth_error,
+    is_provider_auth_error_code, is_task_attributable_failure,
 };
 pub use fair_share::{ProjectShare, allocate, choose_next, next_rotation};
 pub use goal::ParentGoalStatusRule;
@@ -62,6 +80,10 @@ pub use hiring::{
 };
 pub use ids::{ProjectId, RunId, TaskId};
 pub use model::{MergePolicy, RunStatus, TaskKind, TaskStatus};
+pub use ready_wait::{
+    ReadyWaitCause, ReadyWaitEvaluation, ReadyWaitInput, ReadyWaitProjectState, ReadyWaitState,
+    ReadyWaitTask, evaluate_ready_wait,
+};
 pub use review::{
     REVIEW_PROGRESS_EXTENSION_CAP, REVIEW_PROGRESS_EXTENSION_STEP, ReviewEvidence,
     ReviewFeedbackAction, ReviewFeedbackHistory, ReviewFeedbackInput, ReviewFeedbackLimits,
@@ -71,7 +93,9 @@ pub use review::{
 };
 pub use roles::{
     CANONICAL_ROLE_KEYS, CANONICAL_ROLES, DEFAULT_ROSTER, DEFAULT_ROSTER_TEMPLATE_VERSION,
-    DefaultRosterAgent, RoleDefinition, default_roster_for_role, is_canonical_role_key,
-    role_definition, role_prompt_template,
+    DEFAULT_TASK_ROLE_KEY, DESIGNER_ROLE_KEY, DefaultRosterAgent, ORCHESTRATOR_ROLE_KEY,
+    PROGRAMMER_ROLE_KEY, QA_ROLE_KEY, REVIEWER_ROLE_KEY, RoleDefinition, default_role_for_task,
+    default_roster_for_role, has_visual_ui_ux_keywords, is_canonical_role_key,
+    resolve_task_role_key, role_definition, role_prompt_template, task_routes_to_designer,
 };
 pub use state::{RunStateMachine, RunTransitionError, TaskStateMachine, TaskTransitionError};

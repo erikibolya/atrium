@@ -30,17 +30,14 @@ pub(crate) struct Actor<'a> {
 }
 
 impl Actor<'_> {
+    /// Optional SQL filter. Unrestricted credentials have no team predicate.
+    pub(crate) fn allowed_team_ids(&self) -> Option<Vec<Uuid>> {
+        self.principal.allowed_team_ids()
+    }
+
     /// Returns true when the credential's optional team allowlist permits this team scope.
     pub(crate) fn allows_team(&self, team_id: Option<Uuid>) -> bool {
-        if self.principal.team_ids.is_empty() {
-            return true;
-        }
-        team_id.is_some_and(|team_id| {
-            self.principal
-                .team_ids
-                .iter()
-                .any(|allowed| allowed.as_uuid() == team_id)
-        })
+        self.principal.allows_team(team_id)
     }
 
     /// Builds the audit actor including the authenticating PAT id when present.
@@ -56,6 +53,15 @@ impl Actor<'_> {
     pub(crate) const fn queue_actor(&self) -> QueueActor {
         QueueActor::User(self.account_id)
     }
+}
+
+/// Project-wide resources have no team that can satisfy a team allowlist.
+pub(crate) fn require_project_actor(principal: &Principal) -> ApiResult<Actor<'_>> {
+    let actor = require_actor(principal)?;
+    if !actor.allows_team(None) {
+        return Err(ApiError::not_found());
+    }
+    Ok(actor)
 }
 
 /// Requires an active account-backed principal (sessions and PATs; agent tokens rejected).
@@ -353,9 +359,7 @@ pub(crate) async fn load_run_authorized(
         .map_err(map_queue_error)?
         .ok_or_else(ApiError::not_found)?;
     authorize_project(state, actor, task.project_id, capability, required_scopes).await?;
-    if !actor.allows_team(task.team_id) {
-        return Err(ApiError::not_found());
-    }
+    actor.require_run_teams(&task, &run)?;
     Ok(RunAccess { run, task })
 }
 

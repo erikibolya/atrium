@@ -12,7 +12,7 @@ import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useStudioI18n, StudioI18nProvider } from "./i18n";
 import { deriveStudioPermissions, principalHasScope } from "./permissions";
 import { StudyDetail } from "./StudyDetail";
-import { StudyListView } from "./StudyListView";
+import { StudyListView, type StudyDraft } from "./StudyListView";
 import type {
   CreateDesignHandoffResponse,
   StudioApi,
@@ -32,6 +32,7 @@ export interface StudioModuleProps {
   locale?: StudioLocale;
   initialProjectId?: string;
   initialStudyId?: string;
+  initialVariantId?: string;
   /** Source supplied by the shell; study responses do not include Brief links. */
   briefSource?: { projectId: string; studyId: string; briefId: string; screenId?: string };
   onOpenBrief?: (projectId: string, briefId?: string, screenId?: string) => void;
@@ -43,7 +44,7 @@ export interface StudioModuleProps {
   visualProofCompare?: StudioVisualProofComponent;
   /** Optional custom visual proof slot (node or render function). */
   visualProofSlot?: React.ReactNode | ((ctx: StudioVisualProofContext) => React.ReactNode);
-  /** Optional render job polling interval in ms (0 disables; default 0). */
+  /** Active generation/render fallback refresh in ms (0 disables; default 15 seconds). */
   pollIntervalMs?: number;
   onHandoffCreated?: (response: CreateDesignHandoffResponse) => void;
   /** Notified when the active study snapshot changes (e.g. for shell realtime caches). */
@@ -53,6 +54,7 @@ export interface StudioModuleProps {
 
 interface Notice {
   key: "studio.studies.created";
+  studyId: string;
 }
 
 function ThemeBoundary({
@@ -99,17 +101,18 @@ export function StudioModule(props: StudioModuleProps) {
     <ThemeBoundary theme={theme}>
       <StudioI18nProvider locale={locale}>
         <StudioShell
-          key={initialProjectId}
+          key={JSON.stringify([initialProjectId, runtime?.session?.account.id, runtime?.session?.principal.kind])}
           api={api}
           locale={locale}
           initialProjectId={initialProjectId}
           initialStudyId={initialStudyId}
+          initialVariantId={props.initialVariantId}
           briefSource={props.briefSource}
           onOpenBrief={props.onOpenBrief}
           runtime={runtime}
           visualProofCompare={visualProofCompare}
           visualProofSlot={visualProofSlot}
-          pollIntervalMs={pollIntervalMs ?? 0}
+          pollIntervalMs={pollIntervalMs ?? 15_000}
           onHandoffCreated={onHandoffCreated}
           onStudyUpdated={onStudyUpdated}
           className={className}
@@ -124,6 +127,7 @@ function StudioShell({
   locale,
   initialProjectId,
   initialStudyId,
+  initialVariantId,
   briefSource,
   onOpenBrief,
   runtime,
@@ -138,6 +142,7 @@ function StudioShell({
   locale: StudioLocale;
   initialProjectId?: string;
   initialStudyId?: string;
+  initialVariantId?: string;
   briefSource?: StudioModuleProps["briefSource"];
   onOpenBrief?: StudioModuleProps["onOpenBrief"];
   runtime?: StudioRuntimeContext;
@@ -169,6 +174,9 @@ function StudioShell({
   );
   const [selectedStudyId, setSelectedStudyId] = React.useState<string | undefined>(initialStudyId);
   const [notice, setNotice] = React.useState<Notice | null>(null);
+  // Keep unsent text in this window only. Study details replace the list, so
+  // the list itself cannot own a draft after a user dismisses the dialog.
+  const [drafts, setDrafts] = React.useState(() => new Map<string, StudyDraft>());
 
   React.useEffect(() => {
     resetForRuntime();
@@ -234,6 +242,19 @@ function StudioShell({
   const projectList = projects ?? [];
 
   React.useEffect(() => {
+    if (initialStudyId) setSelectedStudyId(initialStudyId);
+  }, [initialStudyId]);
+
+  const previousInitialProjectRef = React.useRef(initialProjectId);
+  React.useEffect(() => {
+    if (previousInitialProjectRef.current === initialProjectId) return;
+    previousInitialProjectRef.current = initialProjectId;
+    if (initialProjectId && projectList.some((project) => project.id === initialProjectId)) {
+      setSelectedProjectId(initialProjectId);
+    }
+  }, [initialProjectId, projectList]);
+
+  React.useEffect(() => {
     setSelectedProjectId((previous) => {
       const candidates = [previous, initialProjectId].filter((id): id is string => Boolean(id));
       for (const candidate of candidates) {
@@ -250,6 +271,14 @@ function StudioShell({
     () => deriveStudioPermissions(session, selectedProject),
     [session, selectedProject],
   );
+  const draftKey = JSON.stringify([session?.account.id, session?.principal.kind, selectedProject?.id]);
+  const draft = permissions.canWriteDesign ? drafts.get(draftKey) : undefined;
+  const dirty = Boolean(draft);
+  const onDirtyChange = runtime?.onDraftDirtyChange;
+  React.useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
 
   const openTask = React.useMemo(() => {
     if (runtime?.openTask) {
@@ -272,6 +301,7 @@ function StudioShell({
   return (
     <div
       data-studio-module="studio"
+      data-update-pending={dirty || undefined}
       data-studio-locale={locale}
       className={cn(
         "flex min-h-0 min-w-0 flex-1 flex-col bg-window text-primary",
@@ -296,7 +326,11 @@ function StudioShell({
             aria-label={t("studio.project.switchLabel")}
             value={selectedProject?.id ?? ""}
             onChange={(event) => {
-              runtime?.onSelectProject?.(event.target.value);
+              if (runtime?.onSelectProject) {
+                // The shell may defer this switch for a discard confirmation.
+                runtime.onSelectProject(event.target.value);
+                return;
+              }
               setSelectedProjectId(event.target.value || undefined);
               setSelectedStudyId(undefined);
               setNotice(null);
@@ -335,7 +369,7 @@ function StudioShell({
         </div>
       </header>
 
-      {notice ? (
+      {notice && notice.studyId === selectedStudyId ? (
         <div
           role="status"
           aria-live="polite"
@@ -454,9 +488,14 @@ function StudioShell({
           api={api}
           project={selectedProject}
           studyId={selectedStudyId}
+          initialVariantId={selectedStudyId === initialStudyId ? initialVariantId : undefined}
+          openLinkedBrief={runtime?.openBrief}
           permissions={permissions}
           locale={locale}
-          onBack={() => setSelectedStudyId(undefined)}
+          onBack={() => {
+            setNotice(null);
+            setSelectedStudyId(undefined);
+          }}
           briefSource={briefSource}
           onOpenBrief={onOpenBrief}
           {...(openTask ? { onOpenTask: openTask } : {})}
@@ -464,17 +503,33 @@ function StudioShell({
           {...(visualProofSlot !== undefined ? { visualProofSlot } : {})}
           pollIntervalMs={pollIntervalMs}
           {...(onHandoffCreated ? { onHandoffCreated } : {})}
-          {...(onStudyUpdated ? { onStudyUpdated } : {})}
+          onStudyUpdated={(study) => {
+            if (study.state !== "generating") {
+              setNotice((current) => current?.studyId === study.id ? null : current);
+            }
+            onStudyUpdated?.(study);
+          }}
+          {...(runtime?.subscribeEvents ? { subscribeEvents: runtime.subscribeEvents } : {})}
         />
       ) : (
         <StudyListView
+          key={`${draftKey}:${permissions.canWriteDesign}`}
           api={api}
           project={selectedProject}
           permissions={permissions}
+          draft={draft}
+          onDraftChange={next => setDrafts(previous => {
+            const updated = new Map(previous);
+            if (next && (next.title || next.brief)) updated.set(draftKey, next);
+            else updated.delete(draftKey);
+            return updated;
+          })}
           onOpenStudy={(studyId) => {
             setSelectedStudyId(studyId);
           }}
-          onStudyCreated={() => setNotice({ key: "studio.studies.created" })}
+          onStudyCreated={(study) => setNotice(study.state === "generating"
+            ? { key: "studio.studies.created", studyId: study.id } : null)}
+          {...(runtime?.subscribeEvents ? { subscribeEvents: runtime.subscribeEvents } : {})}
         />
       )}
     </div>

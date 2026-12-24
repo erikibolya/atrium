@@ -851,6 +851,9 @@ impl Validate for AttachCaptureRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateTaskFromCaptureRequest {
+    /// Explicitly approved documentation and its private source reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_draft: Option<crate::capture_chat::ApprovedDraft>,
     /// Task title.
     pub title: String,
     /// Optional task description; defaults may be derived from capture annotations when omitted.

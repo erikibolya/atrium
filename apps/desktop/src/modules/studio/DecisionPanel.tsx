@@ -20,6 +20,7 @@ import {
   DialogTitle,
   Textarea,
 } from "@atrium/ui";
+import { hubTaskDeepLink } from "../../lib/deep-links";
 import { localizedError } from "./errors";
 import { decideDeniedMessage, shortId, variantStateBadge } from "./helpers";
 import { useStudioI18n } from "./i18n";
@@ -56,6 +57,8 @@ export interface DecisionPanelProps {
     input: CreateDesignHandoffRequest,
     expectedRevision?: number,
   ) => Promise<CreateDesignHandoffResponse>;
+  /** Loads the handoff auto-created by a human variant approval (server authoritative). */
+  onLoadHandoff?: () => Promise<CreateDesignHandoffResponse | null>;
   onOpenTask?: (taskId: string, projectId?: string) => void;
   onReload?: () => void;
 }
@@ -69,6 +72,7 @@ export function DecisionPanel({
   permissions,
   onDecide,
   onCreateHandoff,
+  onLoadHandoff,
   onOpenTask,
   onReload,
 }: DecisionPanelProps) {
@@ -76,7 +80,6 @@ export function DecisionPanel({
   const { t } = i18n;
   const [dialog, setDialog] = React.useState<DecisionDialog>(null);
   const [feedback, setFeedback] = React.useState("");
-  const [handoffOnApprove, setHandoffOnApprove] = React.useState(true);
   const [busy, setBusy] = React.useState(false);
   const [dialogError, setDialogError] = React.useState<unknown>(null);
   const [validationError, setValidationError] = React.useState<string | null>(null);
@@ -104,7 +107,6 @@ export function DecisionPanel({
     setFeedback("");
     setValidationError(null);
     setDialogError(null);
-    if (next.type === "approve_variant") setHandoffOnApprove(true);
     setDialog(next);
   };
 
@@ -151,19 +153,26 @@ export function DecisionPanel({
         ...(cleanFeedback ? { feedback: cleanFeedback } : {}),
       });
       if (dialog.type === "approve_variant") {
-        if (handoffOnApprove) {
-          try {
-            setHandoffError(null);
+        // Human variant approval is the only path that creates and queues the linked
+        // Implementation task. The server creates it in the same transaction; load the
+        // authoritative handoff, falling back to the idempotent explicit endpoint.
+        try {
+          setHandoffError(null);
+          let loaded: CreateDesignHandoffResponse | null = null;
+          if (onLoadHandoff) {
+            loaded = await onLoadHandoff();
+          }
+          if (!loaded) {
             await onCreateHandoff(
               { variant_id: dialog.variantId, decision_id: response.decision.id },
               response.study.revision,
             );
             setApprovedNotice(false);
-          } catch (handoffFailure) {
-            setHandoffError(handoffFailure);
-            setApprovedNotice(true);
+          } else {
+            setApprovedNotice(false);
           }
-        } else {
+        } catch (handoffFailure) {
+          setHandoffError(handoffFailure);
           setApprovedNotice(true);
         }
       } else {
@@ -228,6 +237,26 @@ export function DecisionPanel({
           ]
     : [];
 
+  const taskStatusKey = (status: string): string => {
+    const known = [
+      "backlog",
+      "ready",
+      "running",
+      "review",
+      "done",
+      "blocked",
+      "cancelled",
+    ] as const;
+    const normalized = known.find((candidate) => candidate === status) ?? "backlog";
+    return t(`studio.task.status.${normalized}` as const);
+  };
+  const handoffDeepLink = handoff
+    ? hubTaskDeepLink({
+        projectId: handoff.implementation_task.project_id,
+        taskId: handoff.implementation_task.id,
+      })
+    : undefined;
+
   const sortedDecisions = React.useMemo(
     () =>
       [...decisions].sort(
@@ -271,6 +300,9 @@ export function DecisionPanel({
           </Badge>
         </div>
         <p className="text-xs text-muted">{t("studio.decision.noMerge")}</p>
+        <p data-human-approval-required="true" className="text-xs text-muted">
+          {t("studio.variants.humanApproval")}
+        </p>
         {decideDisabled ? (
           <p
             role="alert"
@@ -374,6 +406,11 @@ export function DecisionPanel({
             <span className="font-mono text-xs text-secondary" data-handoff-task-id={handoff.implementation_task.id}>
               {handoff.implementation_task.id}
             </span>
+            <span className="text-xs text-secondary" data-handoff-task-status={handoff.implementation_task.status}>
+              {t("studio.decision.handoffTaskStatus", {
+                status: taskStatusKey(handoff.implementation_task.status),
+              })}
+            </span>
             <span className="text-xs text-secondary">
               {t("studio.decision.handoffReferences", {
                 count: handoff.handoff.references.length,
@@ -390,20 +427,46 @@ export function DecisionPanel({
             {handoff.replayed ? (
               <span className="text-xs text-secondary">{t("studio.decision.handoffReplayed")}</span>
             ) : null}
-            {onOpenTask ? (
-              <div>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  onClick={() =>
-                    onOpenTask(handoff.implementation_task.id, handoff.implementation_task.project_id)
-                  }
-                  data-handoff-open-task="true"
-                  className="motion-reduce:transition-none"
-                >
-                  <ExternalLink className="size-3" aria-hidden="true" />
-                  {t("studio.decision.handoffOpenTask")}
-                </Button>
+            <span className="text-xs text-muted">{t("studio.decision.noMerge")}</span>
+            {onOpenTask || handoffDeepLink ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onOpenTask ? (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() =>
+                      onOpenTask(
+                        handoff.implementation_task.id,
+                        handoff.implementation_task.project_id,
+                      )
+                    }
+                    data-handoff-open-task="true"
+                    data-deep-link={handoffDeepLink}
+                    title={handoffDeepLink}
+                    className="motion-reduce:transition-none"
+                  >
+                    <ExternalLink className="size-3" aria-hidden="true" />
+                    {t("studio.decision.handoffOpenTask")}
+                  </Button>
+                ) : null}
+                {handoffDeepLink ? (
+                  <a
+                    href={handoffDeepLink}
+                    data-handoff-deep-link="true"
+                    title={handoffDeepLink}
+                    onClick={(event) => {
+                      if (!onOpenTask) return;
+                      event.preventDefault();
+                      onOpenTask(
+                        handoff.implementation_task.id,
+                        handoff.implementation_task.project_id,
+                      );
+                    }}
+                    className="text-xs text-link underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                  >
+                    {t("studio.decision.handoffDeepLink")}
+                  </a>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -540,19 +603,12 @@ export function DecisionPanel({
               ))}
             </ul>
             {dialog?.type === "approve_variant" ? (
-              <label className="flex items-start gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-xs text-secondary">
-                <input
-                  type="checkbox"
-                  checked={handoffOnApprove}
-                  onChange={(event) => setHandoffOnApprove(event.target.checked)}
-                  data-handoff-checkbox="true"
-                  className="mt-0.5 size-3 accent-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
-                />
-                <span className="grid gap-0.5">
-                  <span className="text-primary">{t("studio.decision.handoffCheckbox")}</span>
-                  <span className="text-xs text-muted">{t("studio.decision.handoffHint")}</span>
-                </span>
-              </label>
+              <p
+                data-handoff-approval-note="true"
+                className="rounded-sm border border-subtle bg-panel-raised px-2 py-1.5 text-xs leading-relaxed text-secondary"
+              >
+                {t("studio.decision.handoffApprovalCreates")}
+              </p>
             ) : null}
             <label className="grid gap-1 text-xs text-secondary" htmlFor="studio-decision-feedback">
               {dialog?.type === "approve_variant"

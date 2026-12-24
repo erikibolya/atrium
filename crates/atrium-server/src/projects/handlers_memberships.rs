@@ -141,14 +141,15 @@ async fn add_membership(
     let now = state.auth().now();
     sqlx::query(
         "INSERT INTO project_memberships \
-         (project_id, account_id, role, created_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $5)",
+         (project_id, account_id, role, created_by, created_at, updated_at, task_approver_id) \
+         VALUES ($1, $2, $3, $4, $5, $5, $6)",
     )
     .bind(project_id)
     .bind(account_id)
     .bind(project_role_str(body.role))
     .bind(actor.account_id)
     .bind(now)
+    .bind(body.require_task_approval.then_some(actor.account_id))
     .execute(tx.as_mut())
     .await
     .map_err(|error| crate::projects::http::write_error(&error, "Membership already exists."))?;
@@ -165,6 +166,7 @@ async fn add_membership(
         .with_metadata(json!({
             "account_id": account_id,
             "role": project_role_str(membership.role),
+            "task_approver_id": membership.task_approver_id,
         }));
     record_audit_in_tx(&mut tx, &context, audit).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
@@ -209,13 +211,16 @@ async fn update_membership(
     }
     let now = state.auth().now();
     let updated = sqlx::query(
-        "UPDATE project_memberships SET role = $3, updated_at = $4 \
+        "UPDATE project_memberships SET role = $3, updated_at = $4, \
+         task_approver_id = CASE WHEN $5::boolean THEN $6::uuid WHEN NOT $5 THEN NULL ELSE task_approver_id END \
          WHERE project_id = $1 AND account_id = $2",
     )
     .bind(project_id)
     .bind(account_id)
     .bind(project_role_str(body.role))
     .bind(now)
+    .bind(body.require_task_approval)
+    .bind(actor.account_id)
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -232,6 +237,7 @@ async fn update_membership(
             "account_id": account_id,
             "old_role": project_role_str(old_role),
             "new_role": project_role_str(body.role),
+            "task_approver_id": membership.task_approver_id,
         }));
     record_audit_in_tx(&mut tx, &context, audit).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;

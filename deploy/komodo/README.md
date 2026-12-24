@@ -11,6 +11,7 @@ Ops UI) as a Komodo Stack on Holly, behind the existing Traefik network.
 | Live Komodo stack directory | `/mnt/user/appdata/komodo/periphery/stacks/atrium` |
 | Stack files | `compose.yaml`, `.env` (mode 0600) |
 | Persistent artifact root | `/mnt/user/appdata/atrium/artifacts` (owned `1000:1000`) |
+| Public signed desktop files | `/mnt/user/appdata/atrium/updates` (read-only at `/app/ops/updates`) |
 | Stack project / network | `atrium` (`atrium_default` + external `traefik_network`) |
 | Public route (LAN/VPN) | `https://atrium.ibolya.cz` (`/ops/` Atrium Ops, `/api/v1/*` API, `/health/*`; `/` returns 404 by design) |
 
@@ -37,6 +38,7 @@ built Atrium Ops static UI at `/app/ops`. It runs as non-root uid/gid 1000.
 ```bash
 install -d -m 0755 /mnt/user/appdata/komodo/periphery/stacks/atrium
 install -d -m 0750 -o 1000 -g 1000 /mnt/user/appdata/atrium /mnt/user/appdata/atrium/artifacts
+install -d -m 0755 /mnt/user/appdata/atrium/updates
 install -m 0644 deploy/komodo/compose.yaml \
   /mnt/user/appdata/komodo/periphery/stacks/atrium/compose.yaml
 test -f /mnt/user/appdata/komodo/periphery/stacks/atrium/.env \
@@ -104,6 +106,13 @@ docker inspect --format '{{.State.Health.Status}}' atrium-app
 private-range Traefik allowlist as defense in depth, not as the auth boundary.
 
 ## Worker and desktop
+
+The desktop dev channel reads `/ops/updates/dev/latest.json` and `latest.json.sig`.
+Keep only verified public release files under `updates`; files in that directory are
+available without authentication. Stage each complete version in a distinct directory
+under `updates`, preserve the previous artifacts, and atomically repoint the relative
+`dev` symlink. Verify the served manifest, signature and exact installer bytes over HTTPS.
+See [desktop release procedure](../../docs/release/desktop.md) for signing and verification.
 
 The worker (`atrium-worker`) runs natively on Linux/WSL per `deploy/wsl/RUNBOOK.md` with its own
 scoped agent token and OpenCode binary/auth; real OpenCode provider smoke remains owner-gated.

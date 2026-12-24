@@ -129,6 +129,14 @@ impl CaptureState {
         thumbnail.to_view(captured_at)
     }
 
+    /// Blocks desktop restart while the native backend owns a recording session.
+    #[must_use]
+    pub fn recording(&self) -> bool {
+        self.video_session
+            .lock()
+            .map_or(true, |session| session.is_some())
+    }
+
     /// Starts an explicit, consented, bounded recording session.
     pub fn video_start(&self, request: &VideoStartRequest) -> CaptureResult<VideoStatusView> {
         if !request.consent {

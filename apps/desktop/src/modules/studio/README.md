@@ -62,8 +62,8 @@ const studioApi = createStudioApi(
 - `theme?: { preference?: string; customThemes?: ...; provider?: ComponentType }` injects a
   controlled theme wrapper for the subtree; when omitted the shell `ThemeProvider` owns theme.
   All surfaces use semantic `--atrium-*` token classes (no raw colors).
-- `pollIntervalMs` optionally polls active render jobs (default `0`; shell/P6-02 can drive
-  authoritative refreshes instead). `onStudyUpdated`/`onHandoffCreated` notify the shell when
+- `pollIntervalMs` refreshes active generation and render jobs if events are missed (default
+  `15000`; set `0` to disable). `onStudyUpdated`/`onHandoffCreated` notify the shell when
   server snapshots change.
 
 ## API adapter (`createStudioApi(transport, options?)`)
@@ -83,6 +83,11 @@ Covers the P4-06 Design routes under `/api/v1/projects/{project_id}/design/studi
   shell transport's `headers()` callback and are never logged, cached or placed in URLs.
 
 ### P4-07 preview/recovery seam
+
+- The standard fetch and Tauri transports provide `loadPreview` for authenticated, available
+  P4-07 representations. It resolves linked stylesheets and PNG/JPEG/WebP images from the
+  variant manifest, and returns a Blob for a temporary, sandboxed preview. Explicit custom
+  preview paths/origins use the direct URL integration below and receive no proxy credentials.
 
 - `variantPreviewUrl(ctx)` defaults to the P4-07 sanitized variant preview endpoint
   `/api/v1/design/variants/{variant_id}/preview`. `variantScreenshotUrl(ctx)` returns
@@ -107,7 +112,8 @@ Covers the P4-06 Design routes under `/api/v1/projects/{project_id}/design/studi
   iframe/render error states.
 - Previews render **only** through `PreviewFrame`: iframe `sandbox=""` (no `allow-scripts`, no
   `allow-same-origin`, no forms/popups/navigation), `referrerPolicy="no-referrer"`, defensive
-  `csp` attribute matching the SECURITY §4.5 baseline, and URL sanitization rejecting
+  `csp` attribute matching SECURITY §4.5 for direct URLs. Local Blobs allow sanitized inline
+  styles and embedded raster data, with scripts and external resources disabled. URL sanitization rejects
   `javascript:`/`data:`/`blob:`/`file:`/protocol-relative/credential-bearing URLs. Stored HTML is
   never injected into the app WebView (no `srcDoc`, no `dangerouslySetInnerHTML`). Missing
   artifacts or absent preview IDs show a typed recovery panel with the rebuild action; pending
@@ -124,16 +130,34 @@ task link and integration hint; no duplicate compare implementation is embedded 
 
 ## Behaviour notes / deviations
 
+- **Automatic generation**: creating a study sends `POST .../design/studies` with the required
+  brief; the server auto-approves the brief, creates zero tasks and queues deterministic
+  generation (2–3 candidate variants). The create dialog requires title + brief and opens the
+  study directly in `generating` state — no manual Approve brief click is needed. Legacy/draft
+  studies (for example after a brief edit) keep the explicit human brief approval path.
+- **Generation API + live updates**: the adapter covers `listGenerationJobs`, `getGenerationJob`,
+  `requestGeneration` (2/3 variants) and `retryGeneration` under
+  `/projects/{project_id}/design/studies/{study_id}/generations...` with ETag/If-Match,
+  `expected_revision` and idempotency headers. `GenerationPanel` renders authoritative queued/
+  running/succeeded/failed/cancelled progress (`role="progressbar"`, `aria-valuetext`, live
+  status region), source/isolated refs, typed failure messaging and retry/re-generate controls.
+  `runtime.subscribeEvents` (wired to the shell project/account SSE bridge) refreshes matching
+  `design.*` events live; the TanStack reconciliation bridge invalidates design caches for
+  generation/handoff events.
 - Decisions and handoff are **human-only**: agent/worker tokens are blocked from the whole
   workspace without design API calls; human PATs need `design:decide` (and `design:read`/`write`
   for reads/mutations), must not be read-only, and need member/manager (or global admin) project
   role. Viewer/tester sessions can read and comment only; archived projects are read-only. UI
   controls are gated/disabled with localized reasons; the server remains authoritative. No merge
   action or automerge path is exposed.
-- Variant approval confirmation optionally chains the P4-06 `decision-handoff` request in the same
-  human action (checkbox default on) and shows the created Implementation task link; disabling the
-  checkbox leaves an explicit `Create implementation task` action. Handoff failure after a
-  recorded approval is surfaced with a retry action.
+- Variant approval is an explicit human confirmation naming the selected variant. Approval is the
+  only path that creates and queues one linked Implementation handoff task (server creates it in
+  the same transaction; the UI loads the authoritative handoff and falls back to the idempotent
+  handoff endpoint); the result shows task status, the task open action and the `atrium://` task
+  deep link. Handoff load/create failures after approval are surfaced with a retry action, and no
+  branch is merged automatically.
+- Variant previews render all generated variants in the strip/grid with per-variant source refs
+  plus selected-variant source commit/isolated provenance from `variant.metadata`.
 - The brief API has one `brief` text field; the brief editor exposes constraints as a plain-text
   trailing `Constraints:` section (`composeBrief`/`splitBriefConstraints` round-trip losslessly).
   Viewport checkboxes drive render request variants (and are shared with the viewport switcher),

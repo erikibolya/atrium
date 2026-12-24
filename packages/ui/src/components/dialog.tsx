@@ -9,6 +9,16 @@ export const DialogTrigger = DialogPrimitive.Trigger;
 export const DialogClose = DialogPrimitive.Close;
 export const DialogPortal = DialogPrimitive.Portal;
 
+/**
+ * Tracks whether an overlay is rendered inside a modal dialog so nested portals
+ * can use the modal layer instead of the base dropdown layer.
+ */
+const DialogContentLayerContext = React.createContext(false);
+
+export function useDialogContentLayer(): boolean {
+  return React.useContext(DialogContentLayerContext);
+}
+
 export const DialogOverlay = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Overlay>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay>
@@ -51,18 +61,20 @@ export const DialogContent = React.forwardRef<
         )}
         {...props}
       >
-        {children}
-        {showCloseButton ? (
-          <DialogPrimitive.Close asChild>
-            <button
-              type="button"
-              aria-label={closeLabel}
-              className="absolute right-2 top-2 inline-flex h-6 w-6 items-center justify-center rounded-sm text-secondary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
-            >
-              <X className="size-3.5" aria-hidden="true" />
-            </button>
-          </DialogPrimitive.Close>
-        ) : null}
+        <DialogContentLayerContext.Provider value={true}>
+          {children}
+          {showCloseButton ? (
+            <DialogPrimitive.Close asChild>
+              <button
+                type="button"
+                aria-label={closeLabel}
+                className="absolute right-2 top-2 inline-flex h-6 w-6 items-center justify-center rounded-sm text-secondary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+              >
+                <X className="size-3.5" aria-hidden="true" />
+              </button>
+            </DialogPrimitive.Close>
+          ) : null}
+        </DialogContentLayerContext.Provider>
       </DialogPrimitive.Content>
     </DialogPortal>
   );

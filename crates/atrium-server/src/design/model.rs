@@ -3,7 +3,8 @@
 use atrium_contracts::common::Metadata;
 use atrium_contracts::design::{
     DesignCommentId, DesignCommentView, DesignDecisionDetailView, DesignDecisionKind,
-    DesignHandoffId, DesignHandoffReferenceView, DesignHandoffView, DesignRenderJobId,
+    DesignGenerationJobId, DesignGenerationJobState as WireGenerationJobState, DesignHandoffId,
+    DesignHandoffReferenceView, DesignHandoffView, DesignRenderJobId,
     DesignRenderJobState as WireJobState, DesignRenderJobView, DesignRoundId, DesignRoundState,
     DesignRoundView, DesignStudyDetailView, DesignStudyState, DesignStudyStatus,
     DesignVariantDetailView, DesignVariantState, DesignVariantStatus,
@@ -28,8 +29,11 @@ use crate::api::http::timestamp_from_datetime;
 use crate::error::{ApiError, ApiResult};
 
 pub(crate) const STUDY_SELECT: &str = concat!(
+    "source_capture_id, source_round_id, ",
     "id, project_id, task_id, title, brief, status, state, selected_variant_id, ",
-    "brief_approved_by, brief_approved_at, created_by, revision, created_at, updated_at, ",
+    "brief_approved_by, brief_approved_at, generation_job_id, generation_state, ",
+    "generation_failure_class, generation_failure_code, generation_failure_message, ",
+    "generation_retryable, created_by, revision, created_at, updated_at, ",
     "(SELECT r.id FROM design_rounds r WHERE r.study_id = design_studies.id ",
     " ORDER BY r.round_number DESC LIMIT 1) AS active_round_id"
 );
@@ -46,7 +50,7 @@ pub(crate) const VARIANT_SELECT: &str = concat!(
 );
 
 pub(crate) const JOB_SELECT: &str = concat!(
-    "id, project_id, study_id, round_id, task_id, command_id, idempotency_key, plan_hash, request_id, study_revision, ",
+    "id, project_id, study_id, round_id, task_id, auto_generated, command_id, idempotency_key, plan_hash, request_id, study_revision, ",
     "adapter, adapter_config, source_commit, source_ref, variants, limits, output_prefix, ",
     "state, attempt, infrastructure_attempts, task_attempts, failure_class, failure_code, ",
     "failure_message, retryable, result_manifest, warnings, adapter_versions, artifact_refs, ",
@@ -65,15 +69,23 @@ pub(crate) const COMMENT_SELECT: &str =
 
 #[derive(Debug, Clone)]
 pub(crate) struct StudyRecord {
+    pub source_capture_id: Option<Uuid>,
+    pub source_round_id: Option<Uuid>,
     pub id: Uuid,
     pub project_id: Uuid,
-    pub task_id: Uuid,
+    pub task_id: Option<Uuid>,
     pub title: String,
     pub brief: Option<String>,
     pub state: atrium_core::design::DesignStudyState,
     pub selected_variant_id: Option<Uuid>,
     pub brief_approved_by: Option<Uuid>,
     pub brief_approved_at: Option<OffsetDateTime>,
+    pub generation_job_id: Option<Uuid>,
+    pub generation_state: Option<String>,
+    pub generation_failure_class: Option<String>,
+    pub generation_failure_code: Option<String>,
+    pub generation_failure_message: Option<String>,
+    pub generation_retryable: bool,
     pub created_by: Uuid,
     pub revision: u64,
     pub created_at: OffsetDateTime,
@@ -127,7 +139,8 @@ pub(crate) struct RenderJobRecord {
     pub project_id: Uuid,
     pub study_id: Uuid,
     pub round_id: Uuid,
-    pub task_id: Uuid,
+    pub task_id: Option<Uuid>,
+    pub auto_generated: bool,
     pub command_id: Option<Uuid>,
     pub idempotency_key: String,
     pub plan_hash: String,
@@ -237,6 +250,12 @@ pub(crate) fn map_study_row(row: &PgRow) -> ApiResult<StudyRecord> {
     let state = atrium_core::design::DesignStudyState::parse(&state_raw)
         .ok_or_else(ApiError::internal_error)?;
     Ok(StudyRecord {
+        source_capture_id: row
+            .try_get("source_capture_id")
+            .map_err(|_| ApiError::internal_error())?,
+        source_round_id: row
+            .try_get("source_round_id")
+            .map_err(|_| ApiError::internal_error())?,
         id: row.try_get("id").map_err(|_| ApiError::internal_error())?,
         project_id: row
             .try_get("project_id")
@@ -259,6 +278,24 @@ pub(crate) fn map_study_row(row: &PgRow) -> ApiResult<StudyRecord> {
             .map_err(|_| ApiError::internal_error())?,
         brief_approved_at: row
             .try_get("brief_approved_at")
+            .map_err(|_| ApiError::internal_error())?,
+        generation_job_id: row
+            .try_get("generation_job_id")
+            .map_err(|_| ApiError::internal_error())?,
+        generation_state: row
+            .try_get("generation_state")
+            .map_err(|_| ApiError::internal_error())?,
+        generation_failure_class: row
+            .try_get("generation_failure_class")
+            .map_err(|_| ApiError::internal_error())?,
+        generation_failure_code: row
+            .try_get("generation_failure_code")
+            .map_err(|_| ApiError::internal_error())?,
+        generation_failure_message: row
+            .try_get("generation_failure_message")
+            .map_err(|_| ApiError::internal_error())?,
+        generation_retryable: row
+            .try_get("generation_retryable")
             .map_err(|_| ApiError::internal_error())?,
         created_by: row
             .try_get("created_by")
@@ -435,6 +472,9 @@ pub(crate) fn map_job_row(row: &PgRow) -> ApiResult<RenderJobRecord> {
         task_id: row
             .try_get("task_id")
             .map_err(|_| ApiError::internal_error())?,
+        auto_generated: row
+            .try_get("auto_generated")
+            .map_err(|_| ApiError::internal_error())?,
         command_id: row
             .try_get("command_id")
             .map_err(|_| ApiError::internal_error())?,
@@ -581,21 +621,27 @@ fn timestamp_from_option(value: Option<OffsetDateTime>) -> ApiResult<Option<Time
     value.map(timestamp_from_datetime).transpose()
 }
 
-fn contract_legacy_study_status(state: atrium_core::design::DesignStudyState) -> DesignStudyStatus {
+pub(crate) fn contract_legacy_study_status(
+    state: atrium_core::design::DesignStudyState,
+) -> DesignStudyStatus {
     match state.legacy_status() {
         "draft" => DesignStudyStatus::Draft,
         "brief_ready" => DesignStudyStatus::BriefReady,
         "rendering" => DesignStudyStatus::Rendering,
         "awaiting_decision" => DesignStudyStatus::AwaitingDecision,
         "approved" => DesignStudyStatus::Approved,
+        "failed" => DesignStudyStatus::Failed,
         _ => DesignStudyStatus::Rejected,
     }
 }
 
-fn contract_study_state(state: atrium_core::design::DesignStudyState) -> DesignStudyState {
+pub(crate) fn contract_study_state(
+    state: atrium_core::design::DesignStudyState,
+) -> DesignStudyState {
     match state {
         atrium_core::design::DesignStudyState::Draft => DesignStudyState::Draft,
         atrium_core::design::DesignStudyState::BriefApproved => DesignStudyState::BriefApproved,
+        atrium_core::design::DesignStudyState::Generating => DesignStudyState::Generating,
         atrium_core::design::DesignStudyState::Rendering => DesignStudyState::Rendering,
         atrium_core::design::DesignStudyState::VariantsReady => DesignStudyState::VariantsReady,
         atrium_core::design::DesignStudyState::RevisionRequested => {
@@ -603,7 +649,36 @@ fn contract_study_state(state: atrium_core::design::DesignStudyState) -> DesignS
         }
         atrium_core::design::DesignStudyState::Approved => DesignStudyState::Approved,
         atrium_core::design::DesignStudyState::Rejected => DesignStudyState::Rejected,
+        atrium_core::design::DesignStudyState::GenerationFailed => {
+            DesignStudyState::GenerationFailed
+        }
         atrium_core::design::DesignStudyState::Archived => DesignStudyState::Archived,
+    }
+}
+
+fn contract_generation_state(
+    raw: Option<&str>,
+) -> ApiResult<Option<atrium_core::design::DesignGenerationJobState>> {
+    raw.map(|value| {
+        atrium_core::design::DesignGenerationJobState::parse(value)
+            .ok_or_else(ApiError::internal_error)
+    })
+    .transpose()
+}
+
+fn contract_generation_job_state(
+    state: atrium_core::design::DesignGenerationJobState,
+) -> WireGenerationJobState {
+    match state {
+        atrium_core::design::DesignGenerationJobState::Queued => WireGenerationJobState::Queued,
+        atrium_core::design::DesignGenerationJobState::Running => WireGenerationJobState::Running,
+        atrium_core::design::DesignGenerationJobState::Succeeded => {
+            WireGenerationJobState::Succeeded
+        }
+        atrium_core::design::DesignGenerationJobState::Failed => WireGenerationJobState::Failed,
+        atrium_core::design::DesignGenerationJobState::Cancelled => {
+            WireGenerationJobState::Cancelled
+        }
     }
 }
 
@@ -673,7 +748,7 @@ pub(crate) fn study_view(record: &StudyRecord) -> ApiResult<DesignStudyDetailVie
     Ok(DesignStudyDetailView {
         id: DesignStudyId::from_uuid(record.id),
         project_id: ProjectId::from_uuid(record.project_id),
-        task_id: Some(TaskId::from_uuid(record.task_id)),
+        task_id: record.task_id.map(TaskId::from_uuid),
         title: record.title.clone(),
         brief: record.brief.clone(),
         status: contract_legacy_study_status(record.state),
@@ -682,6 +757,16 @@ pub(crate) fn study_view(record: &StudyRecord) -> ApiResult<DesignStudyDetailVie
         brief_approved_by: record.brief_approved_by.map(AccountId::from_uuid),
         brief_approved_at: timestamp_from_option(record.brief_approved_at)?,
         active_round_id: record.active_round_id.map(DesignRoundId::from_uuid),
+        generation_job_id: record
+            .generation_job_id
+            .map(DesignGenerationJobId::from_uuid),
+        generation_state: contract_generation_state(record.generation_state.as_deref())?
+            .map(contract_generation_job_state),
+        generation_failure_class: parse_failure_class(record.generation_failure_class.as_deref())?
+            .map(contract_failure_class),
+        generation_failure_code: record.generation_failure_code.clone(),
+        generation_failure_message: record.generation_failure_message.clone(),
+        generation_retryable: record.generation_retryable,
         created_by: AccountId::from_uuid(record.created_by),
         revision: record.revision,
         created_at: timestamp_from_datetime(record.created_at)?,
@@ -738,7 +823,7 @@ pub(crate) fn job_view(record: &RenderJobRecord) -> ApiResult<DesignRenderJobVie
         project_id: ProjectId::from_uuid(record.project_id),
         study_id: DesignStudyId::from_uuid(record.study_id),
         round_id: DesignRoundId::from_uuid(record.round_id),
-        task_id: TaskId::from_uuid(record.task_id),
+        task_id: record.task_id.map(TaskId::from_uuid),
         command_id: record.command_id.map(CommandId::from_uuid),
         idempotency_key: record.idempotency_key.clone(),
         request_id: RenderRequestId::from_uuid(record.request_id),

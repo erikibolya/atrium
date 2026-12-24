@@ -24,8 +24,8 @@ use atrium_desktop_lib::capture::limits::{MAX_THUMBNAIL_HEIGHT, MAX_THUMBNAIL_WI
 use atrium_desktop_lib::capture::media::{
     validate_snapshot_request, validate_source_id, validate_thumbnail_request, CaptureBackend,
     CaptureCapabilities, CaptureSourceInfo, CapturedImage, CapturedThumbnail, CapturedVideo,
-    SnapshotRequest, SystemCaptureBackend, ThumbnailRequest, UnavailableVideoBackend,
-    VideoBackend, VideoCapabilities, VideoStartRequest,
+    SnapshotRequest, SystemCaptureBackend, ThumbnailRequest, UnavailableVideoBackend, VideoBackend,
+    VideoCapabilities, VideoStartRequest,
 };
 use atrium_desktop_lib::capture::redaction::{redact_json_value, redact_text, REDACTED};
 use atrium_desktop_lib::capture::state::CaptureState;
@@ -854,6 +854,10 @@ fn video_session_requires_consent_caps_and_cleans_up() {
         .video_start(&start(true, Some(1280), Some(30)))
         .unwrap();
     assert!(status.recording);
+    assert!(
+        state.recording(),
+        "restart must be blocked during recording"
+    );
     assert_eq!(status.started_at_ms, Some(1_000));
     assert_eq!(status.max_duration_ms, 120_000);
     assert!(video.started.load(Ordering::SeqCst));
@@ -867,6 +871,7 @@ fn video_session_requires_consent_caps_and_cleans_up() {
 
     now.store(2_000, Ordering::SeqCst);
     let result = state.video_stop().unwrap();
+    assert!(!state.recording());
     assert_eq!(result.mime, "video/webm");
     assert_eq!(result.duration_ms, 1_000);
     assert_eq!(result.width, 1280);
@@ -886,6 +891,7 @@ fn video_session_requires_consent_caps_and_cleans_up() {
     // Explicit cancel returns to idle idempotently.
     state.video_start(&start(true, None, None)).unwrap();
     let cancelled = state.video_cancel().unwrap();
+    assert!(!state.recording());
     assert!(!cancelled.recording);
     assert!(state.video_cancel().unwrap().started_at_ms.is_none());
 

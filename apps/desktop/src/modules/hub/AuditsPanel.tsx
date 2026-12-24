@@ -277,6 +277,7 @@ export function AuditsPanel({ api, projectId, permissions, onSelectTask }: Audit
   return (
     <section
       data-hub-view="audits"
+      data-update-pending={pending !== null || Object.values(dismissReasons).some(Boolean)}
       aria-label={t("audits.title")}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas"
     >

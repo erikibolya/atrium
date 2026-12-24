@@ -141,6 +141,7 @@ describe("P9-07 audit remediation controls", () => {
     // Dismiss the open finding with a bounded reason.
     const reasonInput = within(openRow).getByLabelText("Reason for dismissal (optional)");
     await user.type(reasonInput, "Won't fix in this release");
+    expect(panel).toHaveAttribute("data-update-pending", "true");
     await user.click(within(openRow).getByRole("button", { name: "Dismiss finding" }));
     await waitFor(() =>
       expect(api.calls.some((call) => call.method === "dismissAuditFinding")).toBe(true),
@@ -161,6 +162,7 @@ describe("P9-07 audit remediation controls", () => {
     expect(within(dismissedMissingRow).getByText("Dismiss reason: Won't fix in this release")).toBeInTheDocument();
     expect(api.state.auditReports[0]?.findings[0]?.status).toBe("dismissed");
     expect(api.state.auditReports[0]?.findings[0]?.dismiss_reason).toBe("Won't fix in this release");
+    expect(panel).not.toHaveAttribute("data-update-pending", "true");
 
     // Restore it back to open.
     await user.click(

@@ -180,15 +180,26 @@ node scripts/desktop-release/package.mjs \
   --commit "$(git rev-parse HEAD)"
 ```
 
-`package.mjs` requires the NSIS setup executable and the updater artifact `.sig` (for Tauri's
-updater artifact, preferring `.nsis.zip` if the bundler emits one), copies the bundle artifacts,
-generates `latest.json` via `manifest.mjs`, verifies the manifest/checksum against the staged
-artifact bytes, and writes `SHA256SUMS.txt`. Standalone commands:
+`package.mjs` selects exactly `Atrium_<version>_x64-setup.exe` and its `.sig` from the
+Tauri 2 bundle directory. The output directory must be empty. It stages the installer and
+signature, adds release notes from `docs/release/<version>.md`, signs the exact bytes of
+`latest.json` into `latest.json.sig`, and writes all four checksums to `SHA256SUMS.txt`.
+Run the same offline check as the release job, with the approved public key and no private
+key in the verification process:
+
+```bash
+ATRIUM_UPDATER_ARTIFACT_BASE_URL="$ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL" \
+  cargo run --locked --manifest-path apps/desktop/src-tauri/Cargo.toml \
+  --example verify_desktop_release -- release-out/desktop-stable stable "$(git rev-parse HEAD)"
+```
+
+For inspecting a manifest during development, these commands check the structure and hash.
+Use the Rust verifier above to check both signatures before distribution.
 
 ```bash
 node scripts/desktop-release/manifest.mjs generate --channel dev \
   --version 0.2.0 --commit <sha> --artifact <file> --signature-file <file.sig> \
-  --url https://<download-host>/atrium/dev/<file> --out latest.json
+  --url https://<download-host>/atrium/dev/Atrium_0.2.0_x64-setup.exe --out latest.json
 node scripts/desktop-release/manifest.mjs verify --manifest latest.json --channel dev \
   --version 0.2.0 --commit <sha> --artifact <file>
 ```
@@ -213,7 +224,7 @@ JSON Schema 2020-12, `additionalProperties: false`:
   "schema_version": 1,
   "channel": "stable",
   "version": "0.2.0",
-  "commit": "<7..64 lowercase hex>",
+  "commit": "<full 40- or 64-character lowercase Git object ID>",
   "pub_date": "2026-12-16T00:00:00Z",
   "notes": "Release notes (plain text, <= 20000 chars)",
   "platforms": {
@@ -256,7 +267,8 @@ Committed `tauri.conf.json` → `plugins.updater`:
 4. HTTPS non-placeholder artifact URL without credentials/fragment;
 5. offered version strictly newer than running version, and equal to `expected_version` when
    pinned;
-6. explicit expected commit (missing/empty fails closed) matching manifest `commit` (7..64 hex);
+6. an explicit expected commit matching the full manifest `commit`; only the offline inspection
+   helper permits a short expected prefix. The release job compares the entire ID;
 7. configured valid minisign public key;
 8. non-empty base64 minisign signature;
 9. well-formed SHA-256, artifact `size_bytes` and SHA-256 equal to the actual artifact bytes;
@@ -270,19 +282,59 @@ Rejection codes are stable and value-free: `update_unsigned`, `update_signature_
 clearly non-production fixture under `scripts/desktop-release/tests/fixtures/p6_07_test_only/`
 (throwaway keypair; private key discarded and never committed).
 
-### Install/relaunch boundary
+### Check, install and restart
 
-P6-07 adds verification/status/config plus the channel tooling; it does **not** add an automatic
-install path or alter WebView capabilities (`capabilities/*.json` remain `core:default` only, and
-the updater plugin commands are not exposed to the WebView). Any future check/install/relaunch UI
-must:
+Use **Settings → General → Check for updates** or the tray menu. The tray also works before
+sign-in. Base builds explain that no signed channel is configured. A configured build checks
+only when asked. Save work in every window, close other dialogs and finish recordings and
+uploads. Review the channel, version, size and release notes before confirming **Install and
+restart**. The app does not schedule another attempt.
 
-- call a validated Rust command only (WebView never supplies endpoints/pubkeys);
-- show release notes/version and require explicit user confirmation before download/install;
-- use the existing exit flag (`BackendState::request_exit`) so tray close-hide does not block
-  relaunch, and drain/complete server work through normal server APIs (worker platform updates
-  remain the separate P3-09 flow);
-- refuse updates on any rejection above, surface the typed code and keep the current build intact.
+The native client requests `latest.json` (128 KiB maximum) and `latest.json.sig` (16 KiB)
+over HTTPS with a 15-second timeout, without app credentials, cookies or redirects. It checks
+the signature and the full release identity before displaying notes. Stable rejects prereleases.
+Equal semver precedence means up to date; a lower version is rejected. The WebView receives an
+opaque single-use offer ID bound to its window for ten minutes. A fresh check replaces the
+offer. An accepted offer pins the versioned URL under the compiled artifact base. Rust downloads
+once (128 MiB / 120 seconds), verifies size, SHA-256, minisign signature and signed version, and
+hands the authenticated metadata to the pinned Tauri plugin. The WebView has no updater plugin
+permission.
+
+Before handoff, the native side excludes new writes and requires affirmative replies from all
+open windows, including hidden editors, within six seconds. An unsaved draft, open form,
+recording, transfer, missing reply or change in window inventory cancels the restart.
+This includes model changes on another Settings tab, custom theme JSON, preference edits,
+audit dismissal reasons and beta candidate drafts. During preparation, opening a deep link
+cannot navigate a window that has already confirmed it is ready.
+`update_work_pending` means finish that work and check again. `update_expired` requires a new
+check. The plugin requests relaunch after successful NSIS setup. If Windows refuses to start
+the installer, the current app keeps its windows and tray. Confirm the new version after launch.
+
+### Upgrade an existing workstation after publication
+
+Older unsigned previews need a manual bootstrap. After the owner authorizes a particular
+release, obtain the approved installer SHA-256 independently from its release evidence. From
+a trusted checkout on Windows x64, run the following verification with Node 24:
+
+```powershell
+node scripts/desktop-release/workstation.mjs --channel dev --tag v0.1.2-dev.20261222 `
+  --version 0.1.2 --sha256 <approved-lowercase-sha256>
+```
+
+The command reads the public GitHub release for `erikibolya/atrium`, validates the tag,
+prerelease status, asset identities, size, GitHub digests and `SHA256SUMS.txt`, then checks
+the installer product and file version. `--bundle-dir <directory>` uses a local copy with
+the same checks. This path supports numeric Windows versions, stable tags `vX.Y.Z` and
+preview tags `vX.Y.Z-dev.<number>`. The check runs without installing anything. It cannot
+establish a publisher signature for an unsigned preview.
+
+After saving work, choose **Quit Atrium** in the tray. Repeat the verified command with
+`--install` only for an approved workstation upgrade. The helper requires an existing
+per-user installation, refuses downgrades and running copies, rechecks the staged bytes under a
+read lock and runs NSIS in passive update mode. It checks the installed file, process path,
+PID and running version. Record the resulting version and SHA-256, open the previous profile,
+and verify draft recovery. Never terminate the editor to make the check pass. No scheduled
+task or persistent execution policy is installed.
 
 ### Owner signing-key ceremony (requires explicit owner approval; not executed here)
 
@@ -300,9 +352,12 @@ must:
    the repository and restrict permissions.
 3. Configure channel variables `ATRIUM_UPDATER_DEV_ENDPOINT`,
    `ATRIUM_UPDATER_STABLE_ENDPOINT`, `ATRIUM_UPDATER_DEV_ARTIFACT_BASE_URL`,
-   `ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL` to the real HTTPS release hosts. Host `latest.json`
-   and artifacts at channel-specific paths; enable TLS and keep artifact bytes immutable per
-   version.
+   `ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL` to the real HTTPS release hosts. Serve the versioned
+   artifacts first, then atomically switch `latest.json` and `latest.json.sig` at the matching
+   channel path. Preserve the exact bytes, without redirects or query parameters. Publishing
+    GitHub assets alone does not populate these HTTPS endpoints. The built-in Ops static
+    server limits `/ops/updates/` files to 32 MiB; use a different approved HTTPS host
+    for larger installers. The native download limit is 128 MiB.
 4. Add required reviewers/restrictions to the GitHub `desktop-release` environment. Only the
    owner dispatches the manual release workflow.
 5. Verify a real signed dev build installs and updates on a clean profile (§6) before any stable
@@ -327,32 +382,22 @@ test-only and must never be configured in CI or a release build.
   release tag only when publishing);
 - top-level `permissions: contents: read`; all actions pinned to full commit SHAs;
 - `validate`: runs `check.mjs` and the Node release-script tests;
-- `windows-tauri-check`: builds tokens/UI/desktop frontend, then runs `cargo test --locked` and
-  `cargo check --all-targets --locked` in `apps/desktop/src-tauri` (fmt/clippy are not gated there
-  until pre-existing P6-01 formatting/lint drift is fixed);
+- `windows-tauri-check`: builds tokens, annotations, UI and desktop frontend; runs desktop UI
+  tests, rustfmt, Clippy, tests and checks in `apps/desktop/src-tauri`. The loopback HTTPS test
+  needs Node 24, project-local Tauri CLI and OpenSSL;
 - `package-windows` (environment `desktop-release`): builds/signs the NSIS installer + updater
   artifacts with `build.mjs --mode release --channel <channel>`, using repository variables for
-  public key/endpoints and secrets only in that job's step env; packages `latest.json` +
-  `SHA256SUMS.txt`; uploads a 14-day workflow artifact. `dry_run=true` only validates/prints the
-  plan;
+  public key/endpoints and secrets only in the build and signing steps; verifies the staged
+  release against the job SHA with Rust and uploads a 14-day workflow artifact.
+  `dry_run=true` only validates/prints the plan;
 - `publish` (only when `publish=true` and not dry-run; environment `desktop-release`, job-scoped
   `contents: write`): downloads the workflow artifact and runs `gh release upload` against the
-  existing `release_tag` supplied by the owner. It never creates tags, pushes branches or updates
-  `main`.
+  existing `release_tag` only after confirming the version, channel, tag commit and checksums.
+  Existing assets are never overwritten. Tag creation, publishing the channel and advancing
+  `main` remain separate owner decisions.
 
-**Needed `.github/workflows/ci.yml` additions (P0-04 owner; P6-07 did not edit `ci.yml`):**
-
-1. In/near `desktop-ui`: run `node scripts/desktop-release/check.mjs` and
-   `node --test scripts/desktop-release/tests/release-scripts.test.mjs` (Node 24.24.0).
-2. Add a Windows `src-tauri` job: setup Node 24.24.0 + pinned Rust stable; build
-   `packages/tokens`, `packages/ui` and `apps/desktop` frontend (so `frontendDist` exists), then
-   `cargo test --locked && cargo check --all-targets --locked` in `apps/desktop/src-tauri`. Note:
-   `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` currently report
-   pre-existing P6-01 formatting/lint issues in `src-tauri` (`settings.rs` test
-   `clippy::field_reassign_with_default` and rustfmt drift in several modules); fix those in a
-   separate P6-01-owned cleanup before enabling fmt/clippy gates for `src-tauri`.
-3. Keep signing secrets out of PR/fork jobs; release building belongs only to the manual workflow
-   above.
+PR CI runs the release tooling and workstation tests without signing credentials. The Windows
+release job is the native updater gate.
 
 ## 6. Clean-profile Windows smoke checklist (manual, owner-gated)
 
@@ -399,8 +444,8 @@ Steps:
 8. **Atrium Capture:** open Capture from rail/tray; confirm hotkey registration/toggle, capture
    draft save/redaction, offline queue/upload status and optional extension pairing flow using a
    scoped non-admin PAT; confirm token is not shown after pairing/logged; upload links to task/round.
-9. **Atrium Brief:** confirm placeholder window opens/reuses/focuses with theme, EN/CS catalog,
-   status bar; no fake briefs/documents or calls to unimplemented APIs.
+9. **Atrium Brief:** edit a node in a test brief and hide the window. Check that the update
+   is refused and the edit is still present. Save it, reopen the brief and confirm the revision.
 10. **Shell lifecycle:** close-to-tray hide, tray menu open windows/Check for updates/Quit, single
     instance (second launch focuses Hub), `atrium://open?window=...` open/focus, invalid
     schemes/links rejected, external links only http/https in system browser, autostart opt-in
@@ -432,7 +477,7 @@ without this owner-run evidence.
 - Verification failure happens before any installer runs; the running app and files stay intact.
   Check the typed rejection code and logs (no secrets) and retry after fixing the manifest,
   signature, hash, commit or channel.
-- **Dev rollback:** the owner may restore the previous signed `latest.json`/artifact pair on the
+- **Dev rollback:** the owner may restore the previous signed `latest.json`, signature and artifacts on the
   dev channel endpoint (keep old artifacts immutable). Builds on the higher version will not
   downgrade automatically because `allowDowngrades: false`; reinstall the older installer manually
   if a lower version is required.
@@ -453,9 +498,8 @@ without this owner-run evidence.
   `scripts/desktop-release/tests/fixtures/p6_07_test_only/` is not production material.
 - The clean-profile Windows smoke and real update install/relaunch have **not** been executed in
   this headless agent pass; §6 is the exact manual runbook.
-- Update check/install/relaunch UI and About/status wiring of `version_info`/server version are
-  frontend handoffs (P6-05/06 concurrent ownership and P8-05); only the Rust commands/guards and
-  status fields are delivered.
+- Automated handoff tests use an intentionally non-executable payload. A real Windows installation
+  and restart remain part of the clean-profile checklist.
 - Windows Authenticode code signing is optional later; not configured (SmartScreen may warn).
   MSI/WiX and Linux/macOS desktop packaging are out of scope for P6.
 - First NSIS bundle requires network access to populate `%LOCALAPPDATA%\tauri`; release workflow

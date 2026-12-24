@@ -255,6 +255,7 @@ describe("Notifications center, badge and tray state", () => {
     expect(within(status).getByText("1 need attention")).toBeInTheDocument();
     expect(document.querySelector('[data-slot="inspector"]')).toBeNull();
     expect(screen.queryByRole("button", { name: "Settings" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open command palette" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Account: Erik Bolya" })).toBeInTheDocument();
     await user.keyboard("{Control>}k{/Control}");
     const palette = await screen.findByRole("dialog");

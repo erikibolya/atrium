@@ -15,7 +15,7 @@ export {
 } from "./workspace";
 export { BriefApiError, createBriefApi, createFetchBriefTransport, createProxyBriefTransport } from "./api";
 export { briefRouteDescriptor, parseBriefRouteParams } from "./route";
-export type { BriefRouteDescriptor } from "./route";
+export type { BriefRouteDescriptor, BriefRouteParams } from "./route";
 export { BriefI18nProvider, useBriefI18n } from "./i18n";
 export {
   BRIEF_CATALOGS,
@@ -34,13 +34,23 @@ export type {
   BriefAuthStatus,
   BriefConnectionStatus,
   BriefContentView,
+  BriefDesignStudyHandler,
+  BriefDesignStudyRequest,
+  BriefDesignStudyResult,
+  BriefDesignStudyState,
   BriefDocumentView,
   BriefEdgeKind,
   BriefEdgeView,
   BriefGraphView,
+  BriefImageImportResponse,
+  BriefImageRegionInput,
+  BriefImageRegionView,
+  BriefImageUpload,
+  BriefImageView,
   BriefLinkKindView,
   BriefLinkView,
   BriefLocale,
+  BriefNavigationTarget,
   BriefNodeKind,
   BriefNodeLinkView,
   BriefNodeView,
@@ -62,6 +72,7 @@ export type {
   SketchShapeView,
   TaskKind,
   TaskView,
+  UpdateBriefImageRequest,
   UpdateBriefRequest,
   BriefWorkspaceActivity,
   BriefWorkspaceApp,

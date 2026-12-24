@@ -295,7 +295,7 @@ impl ObservabilityService {
                     t.title AS task_title, t.project_id, p.name AS project_name, \
                     w.name AS worker_name, w.last_heartbeat_at, \
                     lease.id AS lease_id, lease.claimed_at AS lease_claimed_at, \
-                    lease.lease_expires_at AS lease_expires_at, \
+                    lease.deadline AS lease_expires_at, \
                     le.type AS last_event_type, le.occurred_at AS last_event_at, \
                     le.payload AS last_event_payload \
              FROM runs r \
@@ -303,11 +303,12 @@ impl ObservabilityService {
              JOIN projects p ON p.id = t.project_id \
              LEFT JOIN workers w ON w.id = r.worker_id \
              LEFT JOIN LATERAL ( \
-                 SELECT c.id, c.claimed_at, c.lease_expires_at \
+                 SELECT c.id, c.claimed_at, \
+                        command_lease_deadline(c.lease_expires_at, c.lease_renewed_at, $7) AS deadline \
                  FROM worker_commands c \
                  WHERE c.run_id = r.id AND c.status IN ('claimed', 'running') \
-                 ORDER BY (c.lease_expires_at > $2) DESC NULLS LAST, \
-                          c.lease_expires_at DESC NULLS LAST, c.id DESC \
+                 ORDER BY (command_lease_deadline(c.lease_expires_at, c.lease_renewed_at, $7) > $2) DESC NULLS LAST, \
+                          deadline DESC NULLS LAST, c.id DESC \
                  LIMIT 1 \
              ) lease ON TRUE \
              LEFT JOIN LATERAL ( \
@@ -335,6 +336,7 @@ impl ObservabilityService {
             .bind(cursor_time)
             .bind(cursor_id)
             .bind(limit_i64)
+            .bind(crate::queue::DEFAULT_LEASE_TTL)
             .fetch_all(tx.as_mut())
             .await
             .map_err(|error| database_error(&error))?;
@@ -814,7 +816,7 @@ async fn load_run_summary_in_tx(
                   AND NOT EXISTS ( \
                       SELECT 1 FROM worker_commands c \
                       WHERE c.run_id = r.id AND c.status IN ('claimed', 'running') \
-                        AND c.lease_expires_at > $2 \
+                        AND command_lease_deadline(c.lease_expires_at, c.lease_renewed_at, $4) > $2 \
                   ) \
             )::bigint AS stuck, \
             COUNT(*) FILTER (WHERE r.status = 'waiting_for_approval')::bigint \
@@ -825,7 +827,7 @@ async fn load_run_summary_in_tx(
             )::bigint AS recent_failed, \
             (SELECT COUNT(*)::bigint FROM worker_commands c \
              WHERE c.status IN ('claimed', 'running') \
-               AND (c.lease_expires_at IS NULL OR c.lease_expires_at <= $2) \
+               AND (c.lease_expires_at IS NULL OR command_lease_deadline(c.lease_expires_at, c.lease_renewed_at, $4) <= $2) \
                AND ($1::uuid IS NULL OR c.project_id = $1)) AS expired_leases \
          FROM runs r JOIN tasks t ON t.id = r.task_id \
          WHERE ($1::uuid IS NULL OR t.project_id = $1)",
@@ -833,6 +835,7 @@ async fn load_run_summary_in_tx(
     .bind(project_id)
     .bind(now)
     .bind(recent_cutoff)
+    .bind(crate::queue::DEFAULT_LEASE_TTL)
     .fetch_one(conn)
     .await
     .map_err(|error| database_error(&error))?;
@@ -862,7 +865,7 @@ fn category_clause(category: Option<atrium_contracts::ops::OpsRunCategory>) -> &
              AND NOT EXISTS ( \
                  SELECT 1 FROM worker_commands c2 \
                  WHERE c2.run_id = r.id AND c2.status IN ('claimed', 'running') \
-                   AND c2.lease_expires_at > $2 \
+                   AND command_lease_deadline(c2.lease_expires_at, c2.lease_renewed_at, $7) > $2 \
              )"
         }
         Some(atrium_contracts::ops::OpsRunCategory::AwaitingReview) => {

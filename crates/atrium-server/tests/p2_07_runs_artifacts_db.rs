@@ -28,6 +28,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::types::Json;
 use time::OffsetDateTime;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -78,6 +79,114 @@ async fn setup_run(
         .expect("command");
     let run = claimed.run.clone().expect("run");
     (task_id, run.id, claimed)
+}
+
+#[tokio::test]
+async fn stopping_a_run_leaves_no_stranded_task_and_requires_an_explicit_retry() {
+    let Some(db) = migrated_test_db_or_skip("stop-run-recovery").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let owner = seed_account(&app.pool, "stop-run@example.test", "owner").await;
+    let project = seed_project(&app.pool, "stop-run", owner).await;
+    let session = login(&app, "stop-run@example.test").await;
+    let (task, run, claimed) = setup_run(&app, project, "stop-run@example.test").await;
+    let url = format!("/api/v1/runs/{run}/cancel");
+    let stop = || async {
+        let response = send_json(
+            &app,
+            Method::POST,
+            &url,
+            session.mutation_headers(),
+            Some(&json!({"reason":"Operator stop password=TEST_StopSecret"})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        assert_eq!(response.body["run"]["status"], "cancelled");
+    };
+    let persisted = || async {
+        sqlx::query_as::<_,(String,Option<String>,i32,i32,i64,i64)>(
+            "SELECT status,needs_attention_reason,attempts_used,infra_attempts,revision,
+                (SELECT count(*) FROM worker_commands WHERE task_id=$1 AND status IN ('queued','claimed','running'))
+                FROM tasks WHERE id=$1"
+        ).bind(task).fetch_one(&app.pool).await.unwrap()
+    };
+    let before = persisted().await;
+    assert_eq!(before.0, "running");
+    assert_eq!(before.2, 1);
+    let mut stale = session.mutation_headers();
+    stale.insert(header::IF_MATCH, "W/\"999999\"".parse().unwrap());
+    send_json(&app, Method::POST, &url, stale, Some(&json!({})))
+        .await
+        .assert_error(StatusCode::CONFLICT, "revision_conflict");
+    assert_eq!(persisted().await, before);
+    stop().await;
+    let stopped = persisted().await;
+    assert_eq!(
+        stopped,
+        (
+            "blocked".into(),
+            Some("run_stopped".into()),
+            0,
+            0,
+            before.4 + 1,
+            0
+        )
+    );
+    stop().await;
+    assert_eq!(persisted().await, stopped);
+    let retry = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/tasks/{task}/queue"),
+        session.mutation_headers(),
+        Some(&json!({"expected_revision":stopped.4})),
+    )
+    .await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text);
+    let queued = persisted().await;
+    assert_eq!(queued, ("ready".into(), None, 0, 0, stopped.4 + 1, 1));
+    stop().await;
+    assert_eq!(persisted().await, queued);
+    let next = QueueService::new(app.pool.clone())
+        .claim_next(&ClaimContext {
+            worker_id: claimed.command.worker_id.unwrap(),
+            allowed_project_ids: vec![project],
+            supported_kinds: vec![CommandKind::RunTask],
+            available_slots: 1,
+            now: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap()
+        .expect("explicit retry");
+    let second = next.run.unwrap();
+    assert_ne!(second.id, run);
+    assert_eq!(second.attempt_number, 2);
+    stop().await;
+    assert_eq!(
+        persisted().await,
+        ("running".into(), None, 1, 0, queued.4 + 1, 1)
+    );
+    let audit: Vec<Value> = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE action='run.stopped' AND target_id=$1",
+    )
+    .bind(run)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["reason"], "Operator stop password=[REDACTED]");
+    assert_eq!(audit[0]["task_blocked"], true);
+    let reservations:Vec<(Uuid,String,Option<String>)>=sqlx::query_as(
+        "SELECT run_id,status,released_reason FROM budget_reservations WHERE task_id=$1 ORDER BY created_at,id"
+    ).bind(task).fetch_all(&app.pool).await.unwrap();
+    assert_eq!(
+        reservations,
+        vec![
+            (run, "released".into(), Some("cancelled".into())),
+            (second.id, "active".into(), None)
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1052,6 +1161,107 @@ async fn artifacts_upload_download_safety_limits_and_audit() {
     );
 
     drop(small_app);
+    drop(app);
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn run_evidence_exposes_structured_provider_auth_diagnostics_only() {
+    let Some(db) =
+        migrated_test_db_or_skip("run_evidence_exposes_structured_provider_auth_diagnostics_only")
+            .await
+    else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let owner = seed_account(&app.pool, "provider-auth-owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "provider-auth-project", owner).await;
+    let session = login(&app, "provider-auth-owner@example.test").await;
+    let task_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tasks (id, project_id, title, description, status, created_by) \
+         VALUES ($1, $2, 'Provider auth evidence', '', 'blocked', $3)",
+    )
+    .bind(task_id)
+    .bind(project)
+    .bind(owner)
+    .execute(&app.pool)
+    .await
+    .expect("insert task");
+
+    let expired_text =
+        "OpenCode agent failed: This ChatGPT sign-in has expired or was revoked. Connect again.";
+    for (attempt, diagnostics, message, expected_auth) in [
+        (
+            1_i32,
+            json!({"opencode_error_code": "provider.auth"}),
+            "OpenCode agent failed: upstream request failed",
+            true,
+        ),
+        (2_i32, json!({}), expired_text, false),
+    ] {
+        let run_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO runs (id, task_id, attempt_number, status, failure_class, failure_reason, \
+             started_at, finished_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'failed', 'configuration', 'configuration_failed', now(), now(), now(), now())",
+        )
+        .bind(run_id)
+        .bind(task_id)
+        .bind(attempt)
+        .execute(&app.pool)
+        .await
+        .expect("insert run");
+        let result = json!({
+            "status": "failed",
+            "result": {
+                "failure": {
+                    "reason": "configuration_failed",
+                    "message": message,
+                    "diagnostics": diagnostics,
+                }
+            },
+            "error": {
+                "code": "opencode_config_invalid",
+                "message": message,
+                "details": diagnostics,
+            }
+        });
+        sqlx::query(
+            "INSERT INTO worker_commands (id, project_id, task_id, run_id, kind, status, \
+             idempotency_key, payload, result, priority, attempt, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, 'run_task', 'completed', $5, '{}'::jsonb, $6, 0, 1, now(), now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(project)
+        .bind(task_id)
+        .bind(run_id)
+        .bind(format!("provider-auth-result-{run_id}"))
+        .bind(Json(result))
+        .execute(&app.pool)
+        .await
+        .expect("insert worker result");
+        let detail = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/runs/{run_id}"),
+            session.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(detail.status, StatusCode::OK, "{}", detail.text);
+        assert_eq!(
+            detail.body["evidence"]["failure"]["provider_auth_required"],
+            json!(expected_auth),
+            "attempt {attempt}"
+        );
+        assert_eq!(
+            detail.body["evidence"]["failure"]["message"],
+            json!(message),
+            "attempt {attempt}"
+        );
+    }
+
     drop(app);
     db.cleanup().await.expect("cleanup");
 }

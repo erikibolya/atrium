@@ -190,8 +190,8 @@ async fn teams_roles_agents_and_boost_team_scope_persist_and_enforce_integrity()
         &format!("/api/v1/projects/{project}/roles"),
         manager_session.mutation_headers(),
         Some(&json!({
-            "key": "designer",
-            "name": "Designer",
+            "key": "design_lead",
+            "name": "Design Lead",
             "team_id": design_team,
             "agent_name": "designer-agent",
             "model": "openai/gpt-5",
@@ -252,7 +252,7 @@ async fn teams_roles_agents_and_boost_team_scope_persist_and_enforce_integrity()
     );
     let filtered = filtered_roles.body["items"].as_array().unwrap();
     assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0]["key"], "designer");
+    assert_eq!(filtered[0]["key"], "design_lead");
 
     let draft_one = send_json(
         &app,
@@ -287,7 +287,7 @@ async fn teams_roles_agents_and_boost_team_scope_persist_and_enforce_integrity()
         manager_session.mutation_headers(),
         Some(&json!({
             "name": "Iris",
-            "role_key": "designer",
+            "role_key": "design_lead",
             "team_id": design_team,
             "desk_index": 10,
             "model": "openai/gpt-5-mini",
@@ -309,7 +309,7 @@ async fn teams_roles_agents_and_boost_team_scope_persist_and_enforce_integrity()
         manager_session.mutation_headers(),
         Some(&json!({
             "name": "Desk Clash",
-            "role_key": "designer",
+            "role_key": "design_lead",
             "team_id": design_team,
             "desk_index": 10
         })),
@@ -324,7 +324,7 @@ async fn teams_roles_agents_and_boost_team_scope_persist_and_enforce_integrity()
         manager_session.mutation_headers(),
         Some(&json!({
             "name": "Wrong Team",
-            "role_key": "designer",
+            "role_key": "design_lead",
             "team_id": default_team
         })),
     )

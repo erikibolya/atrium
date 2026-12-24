@@ -31,9 +31,12 @@ pub mod brief_links;
 pub mod budgets;
 pub mod capabilities;
 pub mod capture;
+pub mod capture_chat;
 pub mod common;
 pub mod design;
+pub mod design_brief_link;
 pub mod domain;
+pub mod environments;
 pub mod errors;
 pub mod events;
 pub mod feedback;
@@ -42,6 +45,7 @@ pub mod knowledge;
 pub mod lifecycle;
 pub mod mcp;
 pub mod metrics;
+pub mod model_defaults;
 pub mod ops;
 pub mod ops_actions;
 pub mod ops_admin;
@@ -50,12 +54,14 @@ pub mod preferences;
 pub mod preview;
 pub mod projects;
 pub mod proof;
+pub mod quota;
 pub mod remediation_chat;
 pub mod renderer;
 pub mod reviews;
 pub mod runs;
 pub mod schema;
 pub mod scopes;
+pub mod supervisor;
 pub mod tasks;
 pub mod temporary_boosts;
 pub mod time;
@@ -130,11 +136,11 @@ pub use orchestrator::{
 };
 pub use projects::{
     AddMembershipRequest, AgentInstancePage, AgentInstanceView, AgentStatus, ArchiveProjectRequest,
-    CreateAgentRequest, CreateProjectRequest, CreateRoleRequest, MembershipPage, MembershipView,
-    OUTPUT_LANGUAGE_SETTING_KEY, OutputLanguage, ProjectPage, ProjectRole, ProjectStatus,
-    ProjectView, RolePage, RoleView, UpdateAgentRequest, UpdateMembershipRequest,
-    UpdateProjectRequest, UpdateRoleRequest, output_language_from_settings,
-    output_language_from_settings_value, validate_project_settings,
+    CANONICAL_ROLE_KEYS, CreateAgentRequest, CreateProjectRequest, CreateRoleRequest,
+    MembershipPage, MembershipView, OUTPUT_LANGUAGE_SETTING_KEY, OutputLanguage, ProjectPage,
+    ProjectRole, ProjectStatus, ProjectView, RolePage, RoleView, UpdateAgentRequest,
+    UpdateMembershipRequest, UpdateProjectRequest, UpdateRoleRequest,
+    output_language_from_settings, output_language_from_settings_value, validate_project_settings,
 };
 pub use remediation_chat::{
     MAX_REMEDIATION_CHAT_ANSWER_CHARS, MAX_REMEDIATION_CHAT_CONTEXT_CHARS,
@@ -165,6 +171,10 @@ pub use schema::{
 pub use scopes::{
     SCOPE_CATALOG, Scope, ScopeError, WORKER_SCOPE_CATALOG, is_known_scope, is_known_scope_str,
     is_worker_scope,
+};
+pub use supervisor::{
+    ReadyWaitCause, ReadyWaitIncidentStatus, ReadyWaitIncidentView, ReadyWaitResolution,
+    ReadyWaitSeverity, ReadyWaitState, ReadyWaitView,
 };
 pub use tasks::{
     CreateTaskRequest, GoalIntakeRequest, GoalIntakeResponse, GoalSummaryView,

@@ -915,6 +915,7 @@ impl BlockReason {
             Self::ConfigurationFailure => "configuration_failure",
             Self::BudgetExhausted => "budget_exhausted",
             Self::ReviewStalled => "review_stalled",
+            Self::ExternalDependency => "external_dependency",
             Self::ReviewConfigurationFailure => "review_configuration_failure",
         }
     }

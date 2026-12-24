@@ -331,7 +331,7 @@ pub struct ProposeKnowledgeRequest {
     pub body: String,
     /// Document scope (`project` or `role`).
     pub scope: KnowledgeScope,
-    /// Canonical role key (`programmer`, `reviewer`, `orchestrator`, `qa`) for role scope.
+    /// Canonical role key (`orchestrator`, `designer`, `programmer`, `reviewer`, `qa`) for role scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
     /// Optional team scope restricting the document to one team (omitted = project-wide).
@@ -437,7 +437,7 @@ impl Validate for KnowledgeListQuery {
             issues.push(ValidationIssue::query(
                 "/role_key",
                 "invalid_enum",
-                "Role key must be programmer, reviewer, orchestrator or qa.",
+                "Role key must be orchestrator, designer, programmer, reviewer or qa.",
             ));
         }
         if let Some(stable_key) = self.stable_key.as_deref()

@@ -160,7 +160,14 @@ export interface SubmitCaptureResult {
   uploaded_parts: unknown[];
 }
 
+export interface ApprovedDraft { turn_id: string; documentation: string; acceptance_criteria: string }
+export interface Question { request_id: string; question: string; draft: boolean }
+export interface Turn extends Partial<ApprovedDraft> {
+  turn_id: string; question: string; answer?: string; draft: boolean; status: string;
+}
+export interface Conversation { project_id: string; capture_id: string; turns: Turn[] }
 export interface CreateTaskFromCaptureInput {
+  approved_draft?: ApprovedDraft;
   title: string;
   description?: string;
   kind?: string;
@@ -588,6 +595,17 @@ export class AtriumApi {
     return isRecord(data) ? data : {};
   }
 
+  async conversation(project: string, capture: string, question?: Question): Promise<Conversation> {
+    const data = await this.request<Conversation>(
+      `/api/v1/projects/${encodeURIComponent(project)}/captures/${encodeURIComponent(capture)}/conversation`,
+      question ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(question) } : { method: "GET" },
+    );
+    if (data.project_id !== project || data.capture_id !== capture || !Array.isArray(data.turns)) {
+      throw new ApiError({ status: 502, code: "invalid_response", message: "Invalid discussion response." });
+    }
+    return data;
+  }
+
   /** POST /api/v1/captures/{capture_id}/task — create a task from an uploaded capture. */
   async createTaskFromCapture(
     captureId: string,
@@ -602,7 +620,7 @@ export class AtriumApi {
       throw new ApiError({ status: 422, code: "validation_failed", message: "A task title is required." });
     }
     const body: Record<string, unknown> = { title };
-    for (const key of ["description", "kind", "priority", "acceptance_criteria", "retry_guidance", "role_key", "round_id"] as const) {
+    for (const key of ["approved_draft", "description", "kind", "priority", "acceptance_criteria", "retry_guidance", "role_key", "round_id"] as const) {
       const value = input[key];
       if (value !== undefined && value !== "") body[key] = value;
     }
@@ -612,7 +630,7 @@ export class AtriumApi {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Idempotency-Key": this.#newId(),
+          "Idempotency-Key": input.approved_draft ? `capture-chat:${input.approved_draft.turn_id}` : this.#newId(),
           "X-Request-Id": this.#newId(),
         },
         body: JSON.stringify(body),

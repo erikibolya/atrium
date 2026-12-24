@@ -1,8 +1,12 @@
+import type { ProxyMultipart, ProxyMultipartField, ProxyMultipartFile } from "../../lib/runtime/types";
 import type {
   BriefApi,
   BriefApiErrorShape,
   BriefDocumentView,
   BriefIndexEntry,
+  BriefImageImportResponse,
+  BriefImageUpload,
+  BriefImageView,
   BriefLinkKindView,
   BriefLinkView,
   BriefReviewView,
@@ -16,6 +20,7 @@ import type {
   CursorPage,
   CreateBriefRequest,
   TaskView,
+  UpdateBriefImageRequest,
   UpdateBriefRequest,
 } from "./types";
 
@@ -66,6 +71,112 @@ function readCsrfCookie(): string | undefined {
   return match?.[1] ? decodeURIComponent(match[1]) : undefined;
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const chunk = bytes.subarray(offset, offset + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+async function blobBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === "function") {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error ?? new Error("Blob could not be read."));
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(new Uint8Array(reader.result));
+      } else {
+        reject(new Error("Blob could not be read."));
+      }
+    };
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+interface ProxyResponseLike {
+  status: number;
+  body: unknown;
+  etag?: string | null;
+  content_type?: string | null;
+  body_base64?: string | null;
+}
+
+interface BriefProxyLike {
+  raw: (method: string, path: string, body?: unknown) => Promise<ProxyResponseLike>;
+  rawMultipart?: (
+    method: string,
+    path: string,
+    multipart: ProxyMultipart,
+  ) => Promise<ProxyResponseLike>;
+  rawBinary?: (method: string, path: string) => Promise<ProxyResponseLike>;
+}
+
+async function formDataToMultipart(form: FormData): Promise<ProxyMultipart> {
+  const fields: ProxyMultipartField[] = [];
+  const files: ProxyMultipartFile[] = [];
+  for (const [name, value] of form.entries()) {
+    if (typeof value === "string") {
+      fields.push({ name, value });
+      continue;
+    }
+    const bytes = await blobBytes(value);
+    const candidate = value as Blob & { name?: string };
+    const filename =
+      typeof candidate.name === "string" && candidate.name.trim().length > 0
+        ? candidate.name
+        : "upload";
+    files.push({
+      name,
+      filename,
+      content_type: value.type || "application/octet-stream",
+      data_base64: bytesToBase64(bytes),
+    });
+  }
+  return { fields, files };
+}
+
+function normalizeProxyError(error: unknown): BriefTransportResponse {
+  const candidate =
+    error && typeof error === "object"
+      ? (error as {
+          status?: unknown;
+          code?: unknown;
+          message?: unknown;
+          retryable?: unknown;
+          requestId?: unknown;
+          request_id?: unknown;
+        })
+      : {};
+  const status = typeof candidate.status === "number" ? candidate.status : 0;
+  return {
+    status,
+    ok: false,
+    body: {
+      error: {
+        code: typeof candidate.code === "string" ? candidate.code : "network_error",
+        message:
+          typeof candidate.message === "string" && candidate.message.length > 0
+            ? candidate.message
+            : "Request failed.",
+        retryable: Boolean(candidate.retryable),
+        request_id:
+          typeof candidate.requestId === "string"
+            ? candidate.requestId
+            : typeof candidate.request_id === "string"
+              ? candidate.request_id
+              : null,
+      },
+    },
+    etag: null,
+  };
+}
+
 /**
  * Fetch transport for the Brief API. Sends cookies (session) and mirrors the double-submit CSRF
  * cookie into `X-CSRF-Token` for unsafe methods. Tokens are never placed in URLs or localStorage.
@@ -86,11 +197,16 @@ export function createFetchBriefTransport(options: {
       });
     }
     const unsafe = request.method !== "GET";
+    const isFormData =
+      typeof FormData !== "undefined" && request.body instanceof FormData;
+    const wantsDataUrl = request.response === "data_url";
     const headers: Record<string, string> = {
-      Accept: "application/json",
+      Accept: wantsDataUrl ? "image/*" : "application/json",
       ...(request.headers ?? {}),
     };
-    if (request.body !== undefined) headers["Content-Type"] = "application/json";
+    if (request.body !== undefined && !isFormData) {
+      headers["Content-Type"] = "application/json";
+    }
     if (unsafe) {
       const csrf = readCsrfCookie();
       if (csrf) headers["X-CSRF-Token"] = csrf;
@@ -101,7 +217,12 @@ export function createFetchBriefTransport(options: {
         method: request.method,
         credentials: "include",
         headers,
-        body: request.body === undefined ? undefined : JSON.stringify(request.body),
+        body:
+          request.body === undefined
+            ? undefined
+            : isFormData
+              ? (request.body as FormData)
+              : JSON.stringify(request.body),
       });
     } catch (error) {
       throw new BriefApiError(null, {
@@ -109,6 +230,18 @@ export function createFetchBriefTransport(options: {
         message: error instanceof Error ? error.message : "Network request failed.",
         retryable: true,
       });
+    }
+    const etag = response.headers.get("etag");
+    if (wantsDataUrl && response.ok) {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const contentType =
+        response.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
+      return {
+        status: response.status,
+        ok: true,
+        body: `data:${contentType};base64,${bytesToBase64(bytes)}`,
+        etag,
+      };
     }
     const text = await response.text();
     let body: unknown = null;
@@ -123,7 +256,7 @@ export function createFetchBriefTransport(options: {
       status: response.status,
       ok: response.ok,
       body,
-      etag: response.headers.get("etag"),
+      etag,
     };
   };
 }
@@ -131,36 +264,106 @@ export function createFetchBriefTransport(options: {
 /**
  * Adapter for the desktop Rust proxy `apiClient.raw(method, path, body)` shape. The shell can
  * pass `createBriefApi(createProxyBriefTransport(apiClient))` without letting tokens enter the
- * WebView. The proxy returns the JSON body as text; it is parsed here into the transport shape.
+ * WebView. Multipart imports and binary image bytes cross the proxy as bounded JSON/base64
+ * payloads so credentials stay in Rust and the WebView CSP stays closed. The proxy returns JSON
+ * bodies as text; it is parsed here into the transport shape.
  */
-export function createProxyBriefTransport(proxy: {
-  raw: (
-    method: string,
-    path: string,
-    body?: unknown,
-  ) => Promise<{ status: number; body: unknown; etag?: string | null }>;
-}): BriefTransport {
+export function createProxyBriefTransport(proxy: BriefProxyLike): BriefTransport {
   return async (request) => {
     const path = `${request.path}${encodeQuery(request.query)}`;
-    const response = await proxy.raw(request.method, path, request.body);
-    let body = response.body;
-    if (typeof body === "string") {
-      if (body.trim().length === 0) {
-        body = null;
+    try {
+      if (request.response === "data_url") {
+        if (!proxy.rawBinary) {
+          return {
+            status: 0,
+            ok: false,
+            body: {
+              error: {
+                code: "network_error",
+                message: "Desktop image transport is unavailable.",
+                retryable: false,
+              },
+            },
+            etag: null,
+          };
+        }
+        const response = await proxy.rawBinary(request.method, path);
+        const ok = response.status >= 200 && response.status < 300;
+        if (ok) {
+          if (!response.body_base64) {
+            return {
+              status: response.status,
+              ok: false,
+              body: {
+                error: {
+                  code: "invalid_server_response",
+                  message: "The server returned an empty image.",
+                  retryable: false,
+                },
+              },
+              etag: null,
+            };
+          }
+          const contentType =
+            response.content_type?.split(";")[0]?.trim() || "application/octet-stream";
+          return {
+            status: response.status,
+            ok: true,
+            body: `data:${contentType};base64,${response.body_base64}`,
+            etag: response.etag ?? null,
+          };
+        }
+        return {
+          status: response.status,
+          ok: false,
+          body: response.body,
+          etag: response.etag ?? null,
+        };
+      }
+      const isFormData =
+        typeof FormData !== "undefined" && request.body instanceof FormData;
+      let response: ProxyResponseLike;
+      if (isFormData) {
+        const multipart = await formDataToMultipart(request.body as FormData);
+        if (!proxy.rawMultipart) {
+          return {
+            status: 0,
+            ok: false,
+            body: {
+              error: {
+                code: "network_error",
+                message: "Desktop multipart transport is unavailable.",
+                retryable: false,
+              },
+            },
+            etag: null,
+          };
+        }
+        response = await proxy.rawMultipart(request.method, path, multipart);
       } else {
-        try {
-          body = JSON.parse(body) as unknown;
-        } catch {
+        response = await proxy.raw(request.method, path, request.body);
+      }
+      let body = response.body;
+      if (typeof body === "string") {
+        if (body.trim().length === 0) {
           body = null;
+        } else {
+          try {
+            body = JSON.parse(body) as unknown;
+          } catch {
+            body = null;
+          }
         }
       }
+      return {
+        status: response.status,
+        ok: response.status >= 200 && response.status < 300,
+        body,
+        etag: response.etag ?? null,
+      };
+    } catch (error) {
+      return normalizeProxyError(error);
     }
-    return {
-      status: response.status,
-      ok: response.status >= 200 && response.status < 300,
-      body,
-      etag: response.etag ?? null,
-    };
   };
 }
 
@@ -204,6 +407,12 @@ function briefPath(projectId: string, briefId?: string, suffix = ""): string {
 /** Creates the wire-accurate Brief API over an injectable transport. */
 export function createBriefApi(transport: BriefTransport): BriefApi {
   return {
+    async resolveStudyLink(projectId, studyId) {
+      return (await send<import("../studio/types").DesignStudyBriefLinkView>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/design/studies/${encodeURIComponent(studyId)}/brief-link`,
+      })).data;
+    },
     async listBriefIndex(projectId, cursor) {
       return (await send<CursorPage<BriefIndexEntry>>(transport, {
         method: "GET", path: briefPath(projectId, undefined, "/index"), query: { limit: 100, cursor },
@@ -336,6 +545,63 @@ export function createBriefApi(transport: BriefTransport): BriefApi {
         method: "GET",
         path: briefPath(projectId, briefId, "/reviews"),
       });
+      return data;
+    },
+    async listBriefImages(projectId, briefId) {
+      const { data } = await send<CursorPage<BriefImageView>>(transport, {
+        method: "GET",
+        path: briefPath(projectId, briefId, "/images"),
+      });
+      return data;
+    },
+    async importBriefImage(projectId, briefId, upload: BriefImageUpload) {
+      const form = new FormData();
+      form.append("file", upload.file, upload.filename);
+      if (upload.title !== undefined) form.append("title", upload.title);
+      if (upload.regions !== undefined) {
+        form.append("regions", JSON.stringify(upload.regions));
+      }
+      if (upload.preview) {
+        form.append("preview", upload.preview.file, upload.preview.filename);
+      }
+      const { data } = await send<BriefImageImportResponse>(transport, {
+        method: "POST",
+        path: briefPath(projectId, briefId, "/images"),
+        body: form,
+      });
+      return data;
+    },
+    async updateBriefImage(projectId, briefId, imageId, input, expectedRevision) {
+      const { data } = await send<BriefImageView>(transport, {
+        method: "PATCH",
+        path: briefPath(projectId, briefId, `/images/${encodeURIComponent(imageId)}`),
+        body: {
+          ...input,
+          ...(expectedRevision === undefined ? {} : { expected_revision: expectedRevision }),
+        },
+        ...(expectedRevision === undefined
+          ? {}
+          : { headers: { "If-Match": `W/"${expectedRevision}"` } }),
+      });
+      return data;
+    },
+    async loadBriefImageAsset(projectId, briefId, imageId, kind) {
+      const { data } = await send<string>(transport, {
+        method: "GET",
+        path: briefPath(
+          projectId,
+          briefId,
+          `/images/${encodeURIComponent(imageId)}/${kind === "preview" ? "preview" : "content"}`,
+        ),
+        response: "data_url",
+      });
+      if (typeof data !== "string" || !/^data:image\/(?:png|jpeg|webp|gif);base64,/.test(data)) {
+        throw new BriefApiError(null, {
+          code: "invalid_server_response",
+          message: "The server returned an unexpected image payload.",
+          retryable: false,
+        });
+      }
       return data;
     },
   };

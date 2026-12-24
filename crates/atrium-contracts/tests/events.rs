@@ -291,6 +291,8 @@ fn stream_reset_and_payload_families_roundtrip() {
     });
     roundtrip(&LoopUpdatedPayload {
         state: ProjectLoopState::Paused,
+        pause_reason: Some("provider_auth_required".to_owned()),
+        pause_detail: Some("Reconnect the expired provider sign-in.".to_owned()),
         updated_by: Some(id(ACCOUNT_ID)),
         stop_reason: None,
         stop_detail: None,
@@ -298,6 +300,8 @@ fn stream_reset_and_payload_families_roundtrip() {
         deadline_at: None,
     });
     roundtrip(&LoopUpdatedPayload {
+        pause_detail: None,
+        pause_reason: None,
         state: ProjectLoopState::Stopped,
         updated_by: None,
         stop_reason: Some(atrium_contracts::ops::ProjectLoopStopReason::Deadline),

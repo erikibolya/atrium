@@ -38,53 +38,162 @@ fn dt(value: &str) -> OffsetDateTime {
 }
 
 async fn seed_roles(pool: &PgPool, project: Uuid) {
-    for (key, name, description) in [
-        (
-            "orchestrator",
-            "Orchestrator",
-            "Coordinates tasks and reviews.",
-        ),
-        (
-            "programmer",
-            "Programmer",
-            "Implements tasks in a task worktree.",
-        ),
-        (
-            "reviewer",
-            "Reviewer",
-            "Reviews verified changes before merge.",
-        ),
-        ("designer", "Designer", "Designs UI changes."),
-    ] {
-        sqlx::query(
-            "INSERT INTO roles (id, project_id, key, name, description, system, status) \
-             VALUES ($1, $2, $3, $4, $5, true, 'active') \
-             ON CONFLICT (project_id, team_id, key) DO NOTHING",
-        )
-        .bind(Uuid::now_v7())
-        .bind(project)
-        .bind(key)
-        .bind(name)
-        .bind(description)
-        .execute(pool)
-        .await
-        .expect("insert role");
-    }
+    // Exercise the same shared roles and default team a new project receives.
+    let active: Vec<String> = sqlx::query_scalar(
+        "SELECT r.key FROM roles r JOIN agent_instances a ON a.role_id=r.id AND a.project_id=r.project_id
+         WHERE r.project_id=$1 AND r.team_id IS NULL AND r.status='active' AND a.status='active'
+         ORDER BY r.key",
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await
+    .expect("load default roster");
+    assert_eq!(
+        active,
+        ["designer", "orchestrator", "programmer", "qa", "reviewer"]
+    );
     sqlx::query("UPDATE projects SET verify_command = 'cargo test' WHERE id = $1")
         .bind(project)
         .execute(pool)
         .await
         .expect("set verify command");
-    // The default roster has no Designer agent; add one so designer child tasks have role capacity.
-    sqlx::query(
-        "INSERT INTO agent_instances (id, project_id, role_key, name, status) \
-         VALUES ($1, $2, 'designer', 'Designer', 'active')",
+}
+
+#[tokio::test]
+async fn membership_approval_holds_intake_until_designated_user_queues_it() {
+    let Some(db) = migrated_test_db_or_skip("intake_approval").await else {
+        return;
+    };
+    let app = TestApp::new(&db, dt("2026-12-16T12:00:00.000Z"));
+    let owner = seed_account(&app.pool, "owner@example.test", "owner").await;
+    let member = seed_account(&app.pool, "author@example.test", "member").await;
+    let other = seed_account(&app.pool, "other@example.test", "member").await;
+    let project = seed_project(&app.pool, "approval", "Approval", owner).await;
+    let normal = seed_project(&app.pool, "normal", "Normal", owner).await;
+    add_membership(&app.pool, normal, member, "member", owner).await;
+    add_membership(&app.pool, project, other, "member", owner).await;
+    let admin = login(&app, "owner@example.test").await;
+    let added = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project}/memberships"),
+        admin.mutation_headers(),
+        Some(&json!({"account_id":member,"role":"member","require_task_approval":true})),
     )
-    .bind(Uuid::now_v7())
+    .await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.text);
+    let author = login(&app, "author@example.test").await;
+    let colleague = login(&app, "other@example.test").await;
+    for (id, status) in [(normal, "ready"), (project, "backlog")] {
+        let response = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/projects/{id}/intake"),
+            author.mutation_headers(),
+            Some(&json!({"message":"Review this request"})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::CREATED, "{}", response.text);
+        assert_eq!(response.body["task"]["status"], status);
+    }
+    let task: Uuid = sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE project_id=$1 AND status='backlog' AND created_by=$2",
+    )
     .bind(project)
-    .execute(pool)
+    .bind(member)
+    .fetch_one(&app.pool)
     .await
-    .expect("insert designer agent");
+    .unwrap();
+    let read = async |path: String| {
+        let response = send_json(&app, Method::GET, &path, admin.read_headers(), None).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        response.body
+    };
+    let detail = format!("/api/v1/tasks/{task}");
+    let board = format!("/api/v1/projects/{project}/board?expanded={task}");
+    let list = format!("/api/v1/projects/{project}/tasks");
+    let check_submission = |view: &Value, id: Uuid| {
+        assert_eq!(view["id"], id.to_string());
+        assert_eq!(view["created_by_name"], "User author@example.test");
+        assert_eq!(view["pending_approver_id"], owner.to_string());
+    };
+    check_submission(&read(detail.clone()).await, task);
+    check_submission(&read(list).await["items"][0], task);
+    check_submission(&read(board.clone()).await["items"][0], task);
+    let waiting = read(format!("{board}&tab=backlog")).await;
+    check_submission(&waiting["items"][0], task);
+    assert_eq!(waiting["counts"]["backlog"], 1);
+    assert_eq!(waiting["counts"]["queued"], 0);
+    assert_eq!(
+        read(format!("{board}&tab=queued")).await["items"],
+        json!([])
+    );
+    let path = format!("/api/v1/tasks/{task}/queue");
+    for user in [&author, &colleague] {
+        let denied = send_json(
+            &app,
+            Method::POST,
+            &path,
+            user.mutation_headers(),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text);
+    }
+    let count = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM worker_commands WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&app.pool)
+    };
+    assert_eq!(count().await.unwrap(), 0);
+    let ok = send_json(
+        &app,
+        Method::POST,
+        &path,
+        admin.mutation_headers(),
+        Some(&json!({"expected_revision":1})),
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+    assert_eq!(ok.body["task"]["status"], "ready");
+    assert_eq!(count().await.unwrap(), 1);
+    let approved = read(detail).await;
+    assert_eq!(approved["created_by_name"], "User author@example.test");
+    assert!(approved.get("pending_approver_id").is_none());
+    let admitted = read(format!("{board}&tab=queued")).await;
+    assert_eq!(admitted["items"][0]["id"], task.to_string());
+    assert_eq!(admitted["counts"]["backlog"], 0);
+    assert_eq!(admitted["counts"]["queued"], 1);
+    let child = Uuid::now_v7();
+    let system = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tasks (id, project_id, parent_id, title, created_by, pending_approver_id) \
+         VALUES ($1,$2,$3,'Submission',$4,$5), ($6,$2,$3,'System',NULL,NULL)",
+    )
+    .bind(child)
+    .bind(project)
+    .bind(task)
+    .bind(member)
+    .bind(owner)
+    .bind(system)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let expanded = read(board).await;
+    let root = &expanded["items"][0];
+    assert!(root.get("pending_approver_id").is_none());
+    let children = read(format!("/api/v1/tasks/{task}/children")).await;
+    for items in [&root["children"], &children["items"]] {
+        let items = items.as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        check_submission(&items[0], child);
+        assert_eq!(items[1]["id"], system.to_string());
+        assert!(items[1].get("created_by_name").is_none());
+        assert!(items[1].get("pending_approver_id").is_none());
+    }
+    let system_task = read(format!("/api/v1/tasks/{system}")).await;
+    assert!(system_task.get("created_by_name").is_none());
+    db.cleanup().await.expect("cleanup");
 }
 
 #[tokio::test]
@@ -176,7 +285,7 @@ async fn intake_creates_queued_aria_goal_with_attachment_and_worker_can_download
     assert_eq!(artifact_task, Some(task_id));
 
     // Worker token can download the intake attachment through the worker route.
-    let (worker_token, _) = create_agent_token(
+    let (worker_token, token_id) = create_agent_token(
         &app.pool,
         owner,
         &[project],
@@ -194,6 +303,42 @@ async fn intake_creates_queued_aria_goal_with_attachment_and_worker_can_download
     .await;
     assert_eq!(downloaded.status, StatusCode::OK, "{}", downloaded.text);
     assert_eq!(downloaded.text, "hello attachment");
+
+    let other = Uuid::now_v7();
+    sqlx::query("INSERT INTO teams (id,project_id,name,slug) VALUES($1,$2,'Remote','remote')")
+        .bind(other)
+        .bind(project)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO agent_token_teams(token_id,team_id,created_at) VALUES($1,$2,now())")
+        .bind(token_id)
+        .bind(other)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let download = || async {
+        send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/worker/artifacts/{artifact_id}"),
+            bearer_headers(&worker_token),
+            None,
+        )
+        .await
+    };
+    let denied = download().await;
+    assert_eq!(denied.status, StatusCode::NOT_FOUND);
+    assert!(!denied.text.contains("hello attachment"));
+    sqlx::query("UPDATE tasks SET team_id=$2 WHERE id=$1")
+        .bind(task_id)
+        .bind(other)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let permitted = download().await;
+    assert_eq!(permitted.status, StatusCode::OK);
+    assert_eq!(permitted.text, "hello attachment");
 
     // Direct specialist intake is queued without creating an orchestrator goal.
     let direct = send_json(
@@ -688,7 +833,7 @@ async fn orchestrator_plan_with_dependencies_creates_edges_and_gates_claims() {
         .await
         .expect("claim child")
         .expect("first child claimable");
-    assert_eq!(first.command.task_id, implement_id);
+    assert_eq!(first.command.task_id, Some(implement_id));
     let blocked = service
         .claim_next(&ClaimContext {
             worker_id: worker,
@@ -752,7 +897,7 @@ async fn orchestrator_plan_with_dependencies_creates_edges_and_gates_claims() {
         .await
         .expect("claim after prerequisite done")
         .expect("dependent child claimable after prerequisite done");
-    assert_eq!(second.command.task_id, review_id);
+    assert_eq!(second.command.task_id, Some(review_id));
 
     let dependency_edge_event: Value = sqlx::query_scalar(
         "SELECT payload FROM events WHERE type = 'task.orchestrator_planned' AND task_id = $1",

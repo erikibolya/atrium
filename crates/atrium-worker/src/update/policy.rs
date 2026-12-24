@@ -420,7 +420,10 @@ impl WorkerBuildProfile {
         expected: &PlatformExpectation,
         command: &CommandEnvelope,
     ) -> Option<CommandError> {
-        if !matches!(command.payload, CommandPayload::DesignRender(_)) {
+        if !matches!(
+            command.payload,
+            CommandPayload::DesignRender(_) | CommandPayload::DesignGenerate(_)
+        ) {
             return None;
         }
         let evaluation = self.evaluate(expected);

@@ -17,7 +17,7 @@ use super::events::{OpenCodeEvent, OpenCodeEventKind};
 use super::runtime::{
     BoxFuture, CompletionSignal, CreateSessionRequest, EventCallback, OpenCodeRuntime,
     RuntimeHealth, RuntimeScope, SessionError, SessionInfo, SessionOutcome, SessionStats,
-    StreamOptions, StreamOutcome, TranscriptSummary, UsageInfo,
+    StreamOptions, StreamOutcome, StreamUsage, TranscriptSummary, UsageInfo,
 };
 
 /// Scripted file edit performed by the fake runtime when a prompt is sent.
@@ -32,6 +32,10 @@ pub struct FakeFileEdit {
 /// One deterministic scripted prompt run.
 #[derive(Debug, Clone)]
 pub struct FakeScript {
+    /// Synthetic response of the private plugin decisions RPC.
+    pub modulator_rpc: Option<String>,
+    /// Simulate a delayed response, including one beyond the caller's timeout.
+    pub rpc_delay: std::time::Duration,
     /// Latest assistant summary/verdict text returned by the transcript.
     pub summary: String,
     /// Session outcome returned by the transcript/stats.
@@ -42,10 +46,17 @@ pub struct FakeScript {
     pub events: Vec<OpenCodeEvent>,
     /// Input tokens reported by stats.
     pub input_tokens: u64,
+    /// False when input tokens are missing/unknown in stats.
+    pub input_tokens_known: bool,
     /// Output tokens reported by stats.
     pub output_tokens: u64,
+    /// False when output tokens are missing/unknown in stats.
+    pub output_tokens_known: bool,
     /// Cost in micro-USD reported by stats.
     pub cost_micros: u64,
+    /// False when the runtime reports missing/unknown cost (`cost_micros` is then ignored and
+    /// stats report `None`, never a fabricated zero).
+    pub cost_known: bool,
     /// Model reference reported by stats.
     pub model: Option<String>,
     /// Duration reported by stats.
@@ -58,24 +69,36 @@ pub struct FakeScript {
     pub prompt_error: Option<OpenCodeError>,
     /// Optional error returned by `abort`.
     pub abort_error: Option<OpenCodeError>,
+    /// Optional error returned by `stats` (models a failed final-stats fetch).
+    pub stats_error: Option<OpenCodeError>,
+    /// Optional allowlist of model references (`provider/id`); when set, other requested models
+    /// fail preflight/session setup with `ModelUnavailable` without prompting.
+    pub available_models: Option<Vec<String>>,
 }
 
 impl Default for FakeScript {
     fn default() -> Self {
         Self {
+            modulator_rpc: None,
+            rpc_delay: std::time::Duration::ZERO,
             summary: String::new(),
             outcome: SessionOutcome::Succeeded,
             error: None,
             events: Vec::new(),
             input_tokens: 0,
+            input_tokens_known: true,
             output_tokens: 0,
+            output_tokens_known: true,
             cost_micros: 0,
-            model: None,
+            cost_known: true,
+            model: Some("anthropic/claude-test".to_owned()),
             duration_ms: None,
             file_edits: Vec::new(),
             stream_error: None,
             prompt_error: None,
             abort_error: None,
+            stats_error: None,
+            available_models: None,
         }
     }
 }
@@ -101,7 +124,9 @@ impl FakeScript {
             text: Some(text.into()),
             tool_name: None,
             tool_status: None,
+            event_id: None,
             message_id: None,
+            part_id: None,
             input_tokens: None,
             output_tokens: None,
             cost_micros: None,
@@ -124,6 +149,19 @@ impl FakeScript {
         }
     }
 
+    /// Adds a scripted failed outcome with only a diagnostic message (no upstream error code).
+    #[must_use]
+    pub fn failed_without_code(message: impl Into<String>) -> Self {
+        Self {
+            outcome: SessionOutcome::Failed,
+            error: Some(SessionError {
+                code: None,
+                message: message.into(),
+            }),
+            ..Self::default()
+        }
+    }
+
     /// Sets usage stats.
     #[must_use]
     pub const fn with_usage(
@@ -133,8 +171,140 @@ impl FakeScript {
         cost_micros: u64,
     ) -> Self {
         self.input_tokens = input_tokens;
+        self.input_tokens_known = true;
         self.output_tokens = output_tokens;
+        self.output_tokens_known = true;
         self.cost_micros = cost_micros;
+        self.cost_known = true;
+        self
+    }
+
+    /// Sets usage fields independently so tests can model partial token/cost reporting where
+    /// missing values stay `None` instead of fabricated zero.
+    #[must_use]
+    pub const fn with_partial_usage(
+        mut self,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cost_micros: Option<u64>,
+    ) -> Self {
+        self.input_tokens = match input_tokens {
+            Some(value) => value,
+            None => 0,
+        };
+        self.input_tokens_known = input_tokens.is_some();
+        self.output_tokens = match output_tokens {
+            Some(value) => value,
+            None => 0,
+        };
+        self.output_tokens_known = output_tokens.is_some();
+        self.cost_micros = match cost_micros {
+            Some(value) => value,
+            None => 0,
+        };
+        self.cost_known = cost_micros.is_some();
+        self
+    }
+
+    /// Marks provider cost as missing/unknown while keeping token counts known.
+    #[must_use]
+    pub const fn with_unknown_cost(mut self) -> Self {
+        self.cost_known = false;
+        self
+    }
+
+    /// Adds one streamed usage event with known counters (as emitted by `OpenCode` progress
+    /// events before final session stats are fetched).
+    #[must_use]
+    pub fn with_usage_event(self, input_tokens: u64, output_tokens: u64, cost_micros: u64) -> Self {
+        self.with_partial_usage_event(Some(input_tokens), Some(output_tokens), Some(cost_micros))
+    }
+
+    /// Adds one streamed usage event preserving missing/unknown fields.
+    #[must_use]
+    pub fn with_partial_usage_event(
+        mut self,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cost_micros: Option<u64>,
+    ) -> Self {
+        self.events.push(OpenCodeEvent {
+            kind: OpenCodeEventKind::Usage,
+            event_type: "message.updated".to_owned(),
+            session_id: None,
+            text: None,
+            tool_name: None,
+            tool_status: None,
+            event_id: None,
+            message_id: None,
+            part_id: None,
+            input_tokens,
+            output_tokens,
+            cost_micros,
+            error_code: None,
+            truncated: false,
+        });
+        self
+    }
+
+    /// Adds one streamed usage event attributed to a distinct billed message/step.
+    #[must_use]
+    pub fn with_step_usage_event(
+        self,
+        message_id: impl Into<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_micros: u64,
+    ) -> Self {
+        self.with_partial_step_usage_event(
+            message_id,
+            Some(input_tokens),
+            Some(output_tokens),
+            Some(cost_micros),
+        )
+    }
+
+    /// Adds one partial streamed usage event for a distinct billed message/step, preserving
+    /// missing/unknown counters as `None`.
+    #[must_use]
+    pub fn with_partial_step_usage_event(
+        mut self,
+        message_id: impl Into<String>,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cost_micros: Option<u64>,
+    ) -> Self {
+        self.events.push(OpenCodeEvent {
+            kind: OpenCodeEventKind::Usage,
+            event_type: "message.updated".to_owned(),
+            session_id: None,
+            text: None,
+            tool_name: None,
+            tool_status: None,
+            event_id: None,
+            message_id: Some(message_id.into()),
+            part_id: None,
+            input_tokens,
+            output_tokens,
+            cost_micros,
+            error_code: None,
+            truncated: false,
+        });
+        self
+    }
+
+    /// Makes `stats` fail with the given typed error after the stream and transcript finish.
+    #[must_use]
+    pub fn with_stats_error(mut self, error: OpenCodeError) -> Self {
+        self.stats_error = Some(error);
+        self
+    }
+
+    /// Makes `prompt` fail with the given typed error (for example a lost acknowledgement after
+    /// the model already started).
+    #[must_use]
+    pub fn with_prompt_error(mut self, error: OpenCodeError) -> Self {
+        self.prompt_error = Some(error);
         self
     }
 
@@ -151,11 +321,24 @@ impl FakeScript {
         });
         self
     }
+
+    /// Restricts the fake model catalog to the supplied model references.
+    #[must_use]
+    pub fn with_available_models<I, S>(mut self, models: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.available_models = Some(models.into_iter().map(Into::into).collect());
+        self
+    }
 }
 
 /// Recorded calls made to the fake runtime for assertions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FakeRecorded {
+    /// Number of completed abort calls at each RPC start.
+    pub aborts_before_rpc: Vec<usize>,
     /// Prompts sent to the fake runtime in order.
     pub prompts: Vec<String>,
     /// Session creation requests in order.
@@ -177,10 +360,12 @@ struct FakeState {
     current_session: Option<String>,
     next_session: u64,
     recorded: FakeRecorded,
+    last_stream_usage: Option<(String, UsageInfo)>,
 }
 
 /// Deterministic in-memory [`OpenCodeRuntime`] implementation.
 pub struct FakeRuntime {
+    version: String,
     state: Mutex<FakeState>,
 }
 
@@ -210,6 +395,7 @@ impl FakeRuntime {
         let queue: VecDeque<FakeScript> = scripts.into_iter().collect();
         let last_script = queue.back().cloned().unwrap_or_default();
         Self {
+            version: "0.15.0-fake".into(),
             state: Mutex::new(FakeState {
                 queue,
                 last_script,
@@ -217,8 +403,16 @@ impl FakeRuntime {
                 current_session: None,
                 next_session: 1,
                 recorded: FakeRecorded::default(),
+                last_stream_usage: None,
             }),
         }
+    }
+
+    /// Selects the health response independently of scripted RPC data.
+    #[must_use]
+    pub fn with_version(mut self, version: &str) -> Self {
+        version.clone_into(&mut self.version);
+        self
     }
 
     /// Returns a snapshot of recorded calls for assertions.
@@ -241,14 +435,40 @@ impl FakeRuntime {
 }
 
 impl OpenCodeRuntime for FakeRuntime {
+    fn modulator_rpc<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let (response, delay) = {
+                let mut state = self.state.lock().ok()?;
+                if state.current_session.as_deref() != Some(id) {
+                    return None;
+                }
+                let aborted = state.recorded.aborts.len();
+                state.recorded.aborts_before_rpc.push(aborted);
+                (
+                    state.current_script.modulator_rpc.clone(),
+                    state.current_script.rpc_delay,
+                )
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            response
+        })
+    }
+
     fn start(&self, scope: RuntimeScope) -> BoxFuture<'_, OpenCodeResult<RuntimeHealth>> {
         Box::pin(async move {
             if let Ok(mut state) = self.state.lock() {
                 state.recorded.started_scope = Some(scope);
             }
             Ok(RuntimeHealth {
-                version: "0.15.0-fake".to_owned(),
-                accepted_versions: vec!["0.15".to_owned()],
+                version: self.version.clone(),
+                accepted_versions: vec![
+                    self.version
+                        .strip_suffix(".0-fake")
+                        .unwrap_or(&self.version)
+                        .to_owned(),
+                ],
                 health_path: "/fake".to_owned(),
             })
         })
@@ -263,11 +483,49 @@ impl OpenCodeRuntime for FakeRuntime {
             if request.title.trim().is_empty() {
                 return Err(OpenCodeError::config("session title must not be empty"));
             }
+            if let Some(model) = request.model.as_deref()
+                && let Err(error) = super::config::validate_model_ref(model)
+            {
+                let label = if super::config::is_credential_model_validation_error(error.message())
+                {
+                    "[REDACTED]".to_owned()
+                } else {
+                    model.to_owned()
+                };
+                return Err(OpenCodeError::model_unavailable(
+                    label.clone(),
+                    format!(
+                        "model reference '{label}' is invalid ({}); expected provider/id with optional #variant. The run was stopped before prompting; no fallback provider/model was attempted.",
+                        error.message()
+                    ),
+                ));
+            }
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| OpenCodeError::protocol("fake runtime", "state poisoned"))?;
-            let _script = Self::take_next_script(&mut state);
+            let script = Self::take_next_script(&mut state);
+            if let (Some(model), Some(available)) =
+                (request.model.as_deref(), script.available_models.as_ref())
+            {
+                let parsed = super::config::parse_model_ref(model).map_err(|_| {
+                    OpenCodeError::model_unavailable(
+                        model,
+                        "invalid model reference; expected provider/id with optional #variant; no fallback provider/model was attempted.",
+                    )
+                })?;
+                if !available
+                    .iter()
+                    .any(|candidate| super::config::model_ref_matches(candidate, &parsed))
+                {
+                    return Err(OpenCodeError::model_unavailable(
+                        model,
+                        format!(
+                            "model '{model}' is not in the fake runtime's available model list; the run was stopped before prompting and no fallback provider/model was attempted."
+                        ),
+                    ));
+                }
+            }
             let id = format!("fake-ses-{}", state.next_session);
             state.next_session = state.next_session.saturating_add(1);
             state.current_session = Some(id.clone());
@@ -333,7 +591,7 @@ impl OpenCodeRuntime for FakeRuntime {
             if cancel.is_cancelled() {
                 return Err(OpenCodeError::cancelled("event stream"));
             }
-            let state = self
+            let mut state = self
                 .state
                 .lock()
                 .map_err(|_| OpenCodeError::protocol("fake runtime", "state poisoned"))?;
@@ -344,17 +602,24 @@ impl OpenCodeRuntime for FakeRuntime {
                 ));
             }
             let script = state.current_script.clone();
+            state.last_stream_usage = None;
             drop(state);
             if let Some(error) = script.stream_error {
                 return Err(error);
             }
             let mut emitted = 0u64;
+            let mut observed_usage = StreamUsage::default();
             for mut event in script.events.clone() {
                 if event.session_id.is_none() {
                     event.session_id = Some(session_id.to_owned());
                 }
+                observed_usage.observe(&event);
                 on_event(&event);
                 emitted = emitted.saturating_add(1);
+            }
+            let usage = observed_usage.usage_info();
+            if let Ok(mut state) = self.state.lock() {
+                state.last_stream_usage = Some((session_id.to_owned(), usage.clone()));
             }
             Ok(StreamOutcome {
                 completion: CompletionSignal::Idle,
@@ -362,6 +627,7 @@ impl OpenCodeRuntime for FakeRuntime {
                 events_emitted: emitted,
                 skipped_events: 0,
                 events_truncated: false,
+                usage,
                 duration_ms: 1,
             })
         })
@@ -424,16 +690,22 @@ impl OpenCodeRuntime for FakeRuntime {
                 ));
             }
             let script = state.current_script.clone();
+            if let Some(error) = script.stats_error {
+                return Err(error);
+            }
             Ok(SessionStats {
                 session_id: session_id.to_owned(),
                 model: script.model,
                 usage: UsageInfo {
-                    input_tokens: Some(script.input_tokens),
-                    output_tokens: Some(script.output_tokens),
+                    input_tokens: script.input_tokens_known.then_some(script.input_tokens),
+                    output_tokens: script.output_tokens_known.then_some(script.output_tokens),
                     reasoning_tokens: None,
                     cache_read_tokens: None,
                     cache_write_tokens: None,
-                    cost_micros: Some(script.cost_micros),
+                    cost_micros: script.cost_known.then_some(script.cost_micros),
+                    input_complete: script.input_tokens_known,
+                    output_complete: script.output_tokens_known,
+                    cost_complete: script.cost_known,
                 },
                 outcome: Some(script.outcome),
                 duration_ms: script.duration_ms.or(Some(1)),
@@ -448,6 +720,24 @@ impl OpenCodeRuntime for FakeRuntime {
             }
             Ok(())
         })
+    }
+
+    fn stop_and_confirm(&self) -> BoxFuture<'_, bool> {
+        // The in-process fixture has no external child or background I/O.
+        Box::pin(async move { self.stop().await.is_ok() })
+    }
+
+    fn take_stream_usage(&self, session_id: &str) -> Option<UsageInfo> {
+        let mut state = self.state.lock().ok()?;
+        if state
+            .last_stream_usage
+            .as_ref()
+            .is_some_and(|(id, _)| id == session_id)
+        {
+            state.last_stream_usage.take().map(|(_, usage)| usage)
+        } else {
+            None
+        }
     }
 }
 

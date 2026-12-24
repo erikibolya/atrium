@@ -10,6 +10,8 @@ const rootDir = path.dirname(fileURLToPath(import.meta.url));
 // See docs/spikes/P0-07-feasibility.md §7.1.
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // Keep the test server's dependency cache and command lock separate from a running desktop.
+  cacheDir: process.env.ATRIUM_E2E_DEV_SERVER === "1" ? "node_modules/.vite-e2e" : undefined,
   clearScreen: false,
   envPrefix: ["VITE_", "TAURI_ENV_*"],
   resolve: {
@@ -26,6 +28,8 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     host: "127.0.0.1",
+    // Cargo replaces locked binaries while the desktop and Chrome suite are running.
+    watch: { ignored: ["**/src-tauri/target/**"] },
   },
   build: {
     target: "esnext",

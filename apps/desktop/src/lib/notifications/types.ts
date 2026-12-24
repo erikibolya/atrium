@@ -39,6 +39,7 @@ export interface NotificationView {
   task_id?: string | null;
   run_id?: string | null;
   round_id?: string | null;
+  study_id?: string | null;
   capture_id?: string | null;
   created_at: string;
   read_at?: string | null;
@@ -156,6 +157,7 @@ export function normalizeNotification(raw: unknown): NotificationView | null {
     task_id: optionalId(record.task_id),
     run_id: optionalId(record.run_id),
     round_id: optionalId(record.round_id),
+    study_id: optionalId(record.study_id),
     capture_id: optionalId(record.capture_id),
     created_at: createdAt,
     read_at: readAt,

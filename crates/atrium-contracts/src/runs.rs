@@ -15,6 +15,25 @@ use crate::validation::{Validate, ValidationIssue, push_bounds, push_optional_te
 /// Token usage alias used by run read models.
 pub type RunUsageView = TokenUsage;
 
+/// Visible escalation context attached to a run (triggering or escalated attempt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunEscalationView {
+    /// Stable reason label explaining why escalation occurred.
+    pub reason: String,
+    /// Failure reason that triggered the escalation, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<FailureReason>,
+    /// New failure hypothesis/signature that justified escalation.
+    pub hypothesis: String,
+    /// Approved stronger model selected for the next attempt.
+    pub model: String,
+    /// Estimated cost of the escalated attempt in integer micro-units.
+    pub estimated_cost_micros: u64,
+    /// Run that triggered the escalation (self for the triggering run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_run_id: Option<RunId>,
+}
+
 /// Run read model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunView {
@@ -70,6 +89,32 @@ pub struct RunView {
     /// Token/cost usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// Optional bounded escalation context (reason, model, estimated cost) for this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<RunEscalationView>,
+    /// Agent model recorded when this run was claimed (distinct from the current effective
+    /// model configured for subsequent work).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    /// Source layer of the recorded agent model (`agent`, `team_role`, `project_role`,
+    /// `global_default`, `worker_default` or `escalation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model_source: Option<String>,
+    /// Resolved team scope used for the recorded task-role model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_team_id: Option<String>,
+    /// Independent reviewer model recorded when this run was claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_model: Option<String>,
+    /// Source layer of the recorded reviewer model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_model_source: Option<String>,
+    /// Deterministic reviewer agent whose model was recorded when this run was claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_agent_id: Option<String>,
+    /// Resolved team scope used for the recorded independent reviewer model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_team_id: Option<String>,
     /// Timestamp the worker started the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
@@ -116,6 +161,11 @@ pub struct FailureSummaryView {
     /// Short bounded/redacted diagnostic message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// True when structured worker/server diagnostics identify an expired or revoked provider
+    /// sign-in that requires operator re-authentication (for example `opencode_error_code` =
+    /// `provider.auth`). Freeform failure text never sets this flag.
+    #[serde(default)]
+    pub provider_auth_required: bool,
 }
 
 /// Knowledge citation included in a rendered run prompt.
@@ -199,6 +249,12 @@ pub struct RunEvidenceView {
     /// Review summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewSummaryView>,
+    /// Actual model reported by the runtime for the implementation agent session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    /// Actual model reported by the runtime for the independent reviewer session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_model: Option<String>,
     /// Token/cost usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,

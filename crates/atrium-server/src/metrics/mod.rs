@@ -98,13 +98,11 @@ async fn get_project_metrics(
     )
     .await?;
     let (query, role_key) = parse_metrics_query_with_role(request.uri(), true)?;
-    if let Some(team_id) = query.team_id
-        && !actor.allows_team(Some(team_id.as_uuid()))
-    {
+    if !actor.allows_team(query.team_id.map(atrium_contracts::ids::TeamId::as_uuid)) {
         return Err(ApiError::not_found());
     }
     let now = state.auth().now();
-    let service = metrics_service_for(&state);
+    let service = metrics_service_for(&state).with_team_grants(actor.allowed_team_ids());
     let view = service
         .load_project_metrics_in_tx(&mut tx, project_id, &query, now)
         .await?;

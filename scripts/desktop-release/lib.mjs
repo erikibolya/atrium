@@ -29,8 +29,14 @@ export const EXPECTED_PNG_DIMENSIONS = {
 export const WINDOW_LABELS = ["hub", "studio", "capture", "brief"];
 export const BUILD_COMMIT_LIMIT = 128;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-const COMMIT_RE = /^[0-9a-fA-F]{7,64}$/;
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const MAX_INSTALLER_BYTES = 128 * 1024 * 1024;
+function isSemver(value) {
+  const parsed = typeof value === "string" && SEMVER_RE.exec(value);
+  if (!parsed || parsed.slice(1, 4).some(v => v.length > 20 || BigInt(v) > 0xffffffffffffffffn)) return false;
+  return !parsed[4]?.split(".").some(part => /^0\d+$/.test(part));
+}
 const PUB_DATE_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 // Assemble markers at runtime so this scanner source does not flag itself.
@@ -132,7 +138,7 @@ export function assertVersionsConsistent(root = REPO_ROOT) {
   const { packageVersion, cargoVersion, tauriVersion } = readVersions(root);
   const versions = { packageJson: packageVersion, cargoToml: cargoVersion, tauriConf: tauriVersion };
   for (const [name, value] of Object.entries(versions)) {
-    if (typeof value !== "string" || !SEMVER_RE.test(value)) {
+    if (!isSemver(value)) {
       throw new Error(`${name} version is missing or not semver: ${JSON.stringify(value)}`);
     }
   }
@@ -146,7 +152,7 @@ export function assertVersionsConsistent(root = REPO_ROOT) {
 }
 
 export function stampVersion(root, nextVersion, { dryRun = false } = {}) {
-  if (typeof nextVersion !== "string" || !SEMVER_RE.test(nextVersion)) {
+  if (!isSemver(nextVersion)) {
     throw new Error(`invalid version "${nextVersion}"; expected semver like 0.2.0`);
   }
   const paths = versionPaths(root);
@@ -256,6 +262,7 @@ export function resolveChannelConfig(root, channel, env = {}) {
   let artifactBase = null;
   try {
     const url = validateHttpsUrl(endpointRaw);
+    if (/[?#%]/.test(url.href)) throw new Error("endpoint must have a plain path without a query or fragment");
     if (!url.pathname.endsWith(`/${channel}/latest.json`)) {
       throw new Error(`endpoint path must end with /${channel}/latest.json`);
     }
@@ -269,6 +276,7 @@ export function resolveChannelConfig(root, channel, env = {}) {
   }
   try {
     const url = validateHttpsUrl(baseRaw);
+    if (/[?#%]/.test(url.href)) throw new Error("artifact base URL must have a plain path without a query or fragment");
     if (!url.pathname.endsWith(`/${channel}/`)) {
       throw new Error(`artifact base URL path must end with /${channel}/`);
     }
@@ -368,9 +376,10 @@ export function validateSignatureBase64(raw, { version } = {}) {
   if (!trustedLine) throw new Error("signature is missing the trusted comment");
   if (version) {
     const tokens = trustedLine.slice("trusted comment: ".length).split(/\s+/);
-    const signedVersion = tokens.find((token) => token.startsWith("version:"))?.slice(8);
-    if (!signedVersion) throw new Error("signature trusted comment is missing signed version");
-    const normalize = (v) => String(v).trim().replace(/^v/, "").split(/[+-]/)[0];
+    const versions = tokens.filter((token) => token.startsWith("version:"));
+    if (versions.length !== 1) throw new Error("signature must contain exactly one signed version");
+    const signedVersion = versions[0].slice(8);
+    const normalize = (v) => String(v).replace(/^v/, "");
     if (normalize(signedVersion) !== normalize(version)) {
       throw new Error(
         `signature signed version ${signedVersion} does not match manifest version ${version}`,
@@ -394,6 +403,17 @@ export function normalizeCommit(value) {
     throw new Error(`commit must be 7..64 hex characters and not all zeros: ${JSON.stringify(value)}`);
   }
   return commit;
+}
+
+export function assertReleaseIdentity(channel, version, commit) {
+  ensureChannel(channel);
+  if (!isSemver(version)) throw new Error("release version must be semver");
+  if (channel === "stable" && SEMVER_RE.exec(version)[4]) {
+    throw new Error("stable channel does not accept a prerelease version");
+  }
+  if (typeof commit !== "string" || !COMMIT_RE.test(commit) || /^0+$/.test(commit)) {
+    throw new Error("a full nonzero lowercase Git commit is required");
+  }
 }
 
 export function commitsMatch(expected, actual) {
@@ -422,11 +442,10 @@ export function validateManifestObject(manifest) {
   if (manifest.channel !== "dev" && manifest.channel !== "stable") {
     errors.push("channel must be dev or stable");
   }
-  if (typeof manifest.version !== "string" || !SEMVER_RE.test(manifest.version)) {
-    errors.push("version must be semver");
-  }
-  if (typeof manifest.commit !== "string" || !/^[0-9a-f]{7,64}$/.test(manifest.commit)) {
-    errors.push("commit must be 7..64 lowercase hex characters");
+  try {
+    assertReleaseIdentity(manifest.channel, manifest.version, manifest.commit);
+  } catch (error) {
+    errors.push(error.message);
   }
   if (typeof manifest.pub_date !== "string" || !PUB_DATE_RE.test(manifest.pub_date)) {
     errors.push("pub_date must be an ISO-8601 UTC/offset date-time");
@@ -453,7 +472,18 @@ export function validateManifestObject(manifest) {
         if (!(key in platform)) errors.push(`missing platform field: ${key}`);
       }
       try {
-        validateHttpsUrl(platform.url);
+        const url = validateHttpsUrl(platform.url);
+        const filename = encodeURIComponent(`Atrium_${manifest.version}_x64-setup.exe`);
+        const suffix = `/${manifest.channel}/${filename}`;
+        const other = manifest.channel === "dev" ? "stable" : "dev";
+        if (url.href !== platform.url || !url.href.endsWith(suffix) ||
+            url.pathname.includes(`/${other}/`) || url.pathname.slice(0, -suffix.length).includes("%")) {
+          throw new Error("expected the exact channel and versioned x64 installer path");
+        }
+        // The built-in Ops static server caps each file at OPS_UI_MAX_ASSET_BYTES.
+        if (url.pathname.startsWith("/ops/updates/") && platform.size_bytes > 32 * 1024 * 1024) {
+          errors.push("platform size_bytes exceeds the 32 MiB Ops update channel limit");
+        }
       } catch (error) {
         errors.push(`platform url: ${error.message}`);
       }
@@ -468,9 +498,9 @@ export function validateManifestObject(manifest) {
       if (
         !Number.isSafeInteger(platform.size_bytes) ||
         platform.size_bytes < 1 ||
-        platform.size_bytes > Number.MAX_SAFE_INTEGER
+        platform.size_bytes > MAX_INSTALLER_BYTES
       ) {
-        errors.push("platform size_bytes must be a positive integer");
+        errors.push("platform size_bytes must be a positive integer no greater than 128 MiB");
       }
     }
   }

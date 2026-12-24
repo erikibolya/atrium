@@ -124,11 +124,7 @@ async fn mcp_resources_are_scoped_and_agent_get_matches_roster_list() {
         .expect("archive project");
     // Replace auto-seeded default rosters with deterministic agents.
     for project in [project_a, project_b, project_c] {
-        sqlx::query("DELETE FROM agent_instances WHERE project_id = $1")
-            .bind(project)
-            .execute(pool)
-            .await
-            .expect("clear default agents");
+        support::db::clear_bootstrap_roster(pool, project).await;
     }
     let agent_one = insert_agent(pool, project_a, "Builder One").await;
     let agent_two = insert_agent(pool, project_a, "Builder Two").await;

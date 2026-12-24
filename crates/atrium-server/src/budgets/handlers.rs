@@ -29,6 +29,7 @@ use crate::budgets::gate::reconcile_waits_in_tx;
 use crate::budgets::limits::{
     BudgetLimitService, ReplaceBudgetLimitsInput, TaskBudgetLimitRecord, replace_limits_in_tx,
 };
+use crate::budgets::status::BudgetStatusService;
 use crate::error::{ApiError, ApiResult};
 
 fn parse_query<T: serde::de::DeserializeOwned>(request: &Request) -> ApiResult<T> {
@@ -40,6 +41,13 @@ fn parse_query<T: serde::de::DeserializeOwned>(request: &Request) -> ApiResult<T
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyQuery {}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BudgetStatusQuery {
+    #[serde(default)]
+    task_id: Option<uuid::Uuid>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +85,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/projects/{project_id}/budgets",
             get(get_budgets).put(put_budgets),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/budgets/status",
+            get(get_budget_status),
         )
         .route(
             "/api/v1/projects/{project_id}/boosts",
@@ -127,6 +139,41 @@ async fn get_budgets(
     let record = service.get_limits(project_id).await?;
     let view = record.to_view()?;
     json_ok(&view, Some(record.revision))
+}
+
+async fn get_budget_status(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project_id): Path<String>,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::ProjectRead,
+        &["project:read"],
+    )
+    .await?;
+    let query: BudgetStatusQuery = parse_query(&request)?;
+    if let Some(task_id) = query.task_id {
+        let exists: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = $1 AND project_id = $2")
+                .bind(task_id)
+                .bind(project_id)
+                .fetch_optional(state.pool())
+                .await
+                .map_err(|error| database_error(&error))?;
+        if exists.is_none() {
+            return Err(ApiError::not_found());
+        }
+    }
+    let service = BudgetStatusService::new(state.pool().clone());
+    let now = state.auth().now();
+    let view = service.status(project_id, query.task_id, now).await?;
+    json_ok(&view, None)
 }
 
 #[allow(clippy::too_many_lines)]

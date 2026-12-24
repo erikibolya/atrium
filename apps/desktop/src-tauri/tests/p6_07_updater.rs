@@ -389,6 +389,27 @@ fn wrong_commit_missing_expected_commit_and_unknown_platform_are_rejected() {
     };
     assert!(verify_channel_manifest(&manifest, &short_expected, &pubkey, &artifact).is_ok());
 
+    // The distributed manifest must always identify the full release commit,
+    // even if an operator uses a short prefix in the offline inspection tool.
+    for bad in [
+        &TEST_COMMIT[..7],
+        &"0".repeat(40),
+        &TEST_COMMIT.to_uppercase(),
+    ] {
+        let mut object: Value = serde_json::from_str(&manifest).unwrap();
+        object["commit"] = json!(bad);
+        assert_eq!(
+            verify_channel_manifest(
+                &object.to_string(),
+                &expectation(UpdateChannel::Stable),
+                &pubkey,
+                &artifact
+            ),
+            Err(UpdateRejection::CommitMismatch),
+            "{bad}"
+        );
+    }
+
     let bad_manifest_commit = manifest_json(
         "stable",
         "0.2.0",
@@ -434,6 +455,24 @@ fn wrong_commit_missing_expected_commit_and_unknown_platform_are_rejected() {
         ),
         Err(UpdateRejection::UnknownPlatform)
     );
+}
+
+#[test]
+fn signed_version_binds_the_entire_release_identity() {
+    let key = fixture_text("test_pubkey.txt");
+    let signature = fixture_text("artifact.bin.sig");
+    for version in ["0.2.0-beta.1", "0.2.0+other", "0.2.0-"] {
+        assert_eq!(
+            verify_minisign_signature(
+                &key,
+                &signature,
+                b"atrium-p6-07-test-artifact-v0.2.0\n",
+                Some(version),
+            ),
+            Err(UpdateRejection::SignatureInvalid),
+            "{version}"
+        );
+    }
 }
 
 #[test]

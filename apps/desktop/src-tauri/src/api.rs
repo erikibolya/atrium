@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use base64::Engine as _;
+use reqwest::header::{ACCEPT, CONTENT_TYPE, IF_MATCH};
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,14 @@ use crate::security::{resolve_api_url, ValidationError};
 
 /// Maximum response body forwarded to the WebView (bytes).
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum binary image response encoded as base64 for the WebView (matches the 25 MiB image cap).
+pub const MAX_BINARY_RESPONSE_BYTES: usize = 40 * 1024 * 1024;
+/// Maximum number of multipart parts accepted from the WebView.
+pub const MAX_MULTIPART_PARTS: usize = 16;
+/// Maximum decoded bytes of one multipart file part.
+pub const MAX_MULTIPART_FILE_BYTES: usize = 26 * 1024 * 1024;
+/// Maximum combined decoded multipart body bytes.
+pub const MAX_MULTIPART_TOTAL_BYTES: usize = 40 * 1024 * 1024;
 /// Maximum email length accepted by unauthenticated auth helper commands.
 pub const MAX_AUTH_EMAIL_CHARS: usize = 254;
 /// Maximum one-time invite/reset token length accepted by auth helper commands.
@@ -101,6 +110,41 @@ impl From<CredentialError> for ApiErrorPayload {
     }
 }
 
+/// One plain text multipart form field supplied by the WebView.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyMultipartField {
+    /// Form field name (`title`, `regions`, ...).
+    pub name: String,
+    /// UTF-8 plain text value.
+    pub value: String,
+}
+
+/// One binary multipart file part supplied by the WebView as base64.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyMultipartFile {
+    /// Form field name (`file`, `preview`, ...).
+    pub name: String,
+    /// Safe display filename (never a path).
+    pub filename: String,
+    /// Optional declared media type.
+    #[serde(default)]
+    pub content_type: Option<String>,
+    /// Base64-encoded file bytes.
+    pub data_base64: String,
+}
+
+/// Multipart envelope rebuilt into a genuine multipart/form-data request by Rust.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyMultipart {
+    /// Plain text fields.
+    pub fields: Vec<ProxyMultipartField>,
+    /// Binary file parts.
+    pub files: Vec<ProxyMultipartFile>,
+}
+
 /// WebView-facing request descriptor. Arbitrary headers are not accepted.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +156,31 @@ pub struct ProxyRequest {
     /// Optional JSON request body.
     #[serde(default)]
     pub body: Option<serde_json::Value>,
+    /// Optional multipart/form-data parts (mutually exclusive with `body`).
+    #[serde(default)]
+    pub multipart: Option<ProxyMultipart>,
+    /// Return binary response bytes base64-encoded in `body_base64`.
+    #[serde(default)]
+    pub response_binary: bool,
+    /// A bounded Studio retry key. The WebView cannot specify arbitrary HTTP headers.
+    #[serde(default, deserialize_with = "deserialize_idempotency_key")]
+    pub idempotency_key: Option<String>,
+    /// Only a numeric revision can be supplied. Rust builds the conditional header.
+    #[serde(default)]
+    pub if_match_revision: Option<u64>,
+}
+
+fn deserialize_idempotency_key<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let key = Option::<String>::deserialize(deserializer)?;
+    if key.as_ref().is_some_and(|value| {
+        value.is_empty() || value.len() > 200 || !value.bytes().all(|byte| byte.is_ascii_graphic())
+    }) {
+        return Err(serde::de::Error::custom("Invalid idempotency key"));
+    }
+    Ok(key)
 }
 
 /// Response forwarded to the WebView.
@@ -119,8 +188,14 @@ pub struct ProxyRequest {
 pub struct ApiResponse {
     /// HTTP status code.
     pub status: u16,
-    /// Raw body text (JSON or text).
+    /// Raw body text, or standard base64 for verified raster preview responses.
     pub body: String,
+    /// Health of a sanitized preview, including HTTP 200 placeholder pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_state: Option<String>,
+    /// Base64 binary response bytes when `response_binary` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
     /// Response content type.
     #[serde(default)]
     pub content_type: Option<String>,
@@ -365,6 +440,133 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .map(|seconds| seconds.saturating_mul(1000))
 }
 
+fn multipart_token_ok(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn multipart_filename_ok(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch == '"' || ch == '\\')
+        && !value.contains('/')
+}
+
+fn build_multipart_body(
+    multipart: &ProxyMultipart,
+    boundary: &str,
+) -> Result<Vec<u8>, ApiErrorPayload> {
+    let part_count = multipart.fields.len().saturating_add(multipart.files.len());
+    if part_count > MAX_MULTIPART_PARTS {
+        return Err(ApiErrorPayload::new(
+            "malformed_request",
+            "Multipart request contains too many parts.",
+        ));
+    }
+    let mut body = Vec::new();
+    let mut total = 0usize;
+    for field in &multipart.fields {
+        if !multipart_token_ok(&field.name) || field.value.len() > 256 * 1024 {
+            return Err(ApiErrorPayload::new(
+                "malformed_request",
+                "Multipart form field is invalid.",
+            ));
+        }
+        total = total.saturating_add(field.value.len());
+        if total > MAX_MULTIPART_TOTAL_BYTES {
+            return Err(ApiErrorPayload::new(
+                "payload_too_large",
+                "Multipart request exceeds the desktop size limit.",
+            )
+            .with_status(413));
+        }
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+                field.name
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(field.value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    for file in &multipart.files {
+        if !multipart_token_ok(&file.name) {
+            return Err(ApiErrorPayload::new(
+                "malformed_request",
+                "Multipart file field name is invalid.",
+            ));
+        }
+        if !multipart_filename_ok(&file.filename) {
+            return Err(ApiErrorPayload::new(
+                "malformed_request",
+                "Multipart filename is invalid.",
+            ));
+        }
+        let content_type = file
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream")
+            .trim()
+            .to_ascii_lowercase();
+        if content_type.is_empty()
+            || content_type.len() > 128
+            || !content_type.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'/' | b'+' | b'-' | b'.' | b';' | b' ')
+            })
+        {
+            return Err(ApiErrorPayload::new(
+                "malformed_request",
+                "Multipart content type is invalid.",
+            ));
+        }
+        if file.data_base64.len() as u64 > (MAX_MULTIPART_FILE_BYTES as u64).div_ceil(3) * 4 + 4 {
+            return Err(ApiErrorPayload::new(
+                "payload_too_large",
+                "Multipart file part exceeds the desktop size limit.",
+            )
+            .with_status(413));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(file.data_base64.as_bytes())
+            .map_err(|_| {
+                ApiErrorPayload::new("malformed_request", "Multipart file base64 is invalid.")
+            })?;
+        if bytes.is_empty() || bytes.len() > MAX_MULTIPART_FILE_BYTES {
+            return Err(ApiErrorPayload::new(
+                "payload_too_large",
+                "Multipart file part exceeds the desktop size limit.",
+            )
+            .with_status(413));
+        }
+        total = total.saturating_add(bytes.len());
+        if total > MAX_MULTIPART_TOTAL_BYTES {
+            return Err(ApiErrorPayload::new(
+                "payload_too_large",
+                "Multipart request exceeds the desktop size limit.",
+            )
+            .with_status(413));
+        }
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {content_type}\r\n\r\n",
+                file.name, file.filename
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok(body)
+}
+
 /// Executes a validated proxy request and returns the upstream response (including 4xx/5xx bodies
 /// for typed UI errors). Network/path validation failures are returned as `Err`.
 pub async fn execute_http(
@@ -398,10 +600,31 @@ pub async fn execute_http_with_cookies(
             builder = builder.header(name, value);
         }
     }
+    if let Some(key) = request.idempotency_key.as_deref() {
+        builder = builder.header("Idempotency-Key", key);
+    }
+    if let Some(revision) = request.if_match_revision {
+        builder = builder.header(IF_MATCH, format!("W/\"{revision}\""));
+    }
+    if request.body.is_some() && request.multipart.is_some() {
+        return Err(ApiErrorPayload::new(
+            "malformed_request",
+            "Request cannot include both JSON and multipart bodies.",
+        ));
+    }
     if let Some(body) = request.body.as_ref() {
         builder = builder.header(CONTENT_TYPE, "application/json").json(body);
+    } else if let Some(multipart) = request.multipart.as_ref() {
+        let boundary = format!("atrium-proxy-{}", uuid::Uuid::new_v4().simple());
+        let body = build_multipart_body(multipart, &boundary)?;
+        builder = builder
+            .header(
+                CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body);
     }
-    let response = builder
+    let mut response = builder
         .send()
         .await
         .map_err(|error| map_reqwest_error(&error))?;
@@ -429,12 +652,17 @@ pub async fn execute_http_with_cookies(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let retry_after_ms = parse_retry_after_ms(&headers);
+    let response_limit = if request.response_binary {
+        MAX_BINARY_RESPONSE_BYTES
+    } else {
+        MAX_RESPONSE_BYTES
+    };
     if let Some(length) = headers
         .get("content-length")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok())
     {
-        if length > MAX_RESPONSE_BYTES {
+        if length > response_limit {
             return Err(ApiErrorPayload::new(
                 "payload_too_large",
                 "The server response exceeded the desktop size limit.",
@@ -442,22 +670,61 @@ pub async fn execute_http_with_cookies(
             .with_status(413));
         }
     }
-    let bytes = response
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| map_reqwest_error(&error))?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(ApiErrorPayload::new(
-            "payload_too_large",
-            "The server response exceeded the desktop size limit.",
-        )
-        .with_status(413));
+        .map_err(|error| map_reqwest_error(&error))?
+    {
+        if chunk.len() > response_limit - bytes.len() {
+            return Err(ApiErrorPayload::new(
+                "payload_too_large",
+                "The server response exceeded the desktop size limit.",
+            )
+            .with_status(413));
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let preview_state = if method == Method::GET
+        && request.path.ends_with("/preview")
+        && (request.path.starts_with("/api/v1/artifacts/")
+            || request.path.starts_with("/api/v1/design/variants/"))
+    {
+        headers
+            .get("x-atrium-preview-state")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let mime = content_type
+        .as_deref()
+        .and_then(|value| value.split(';').next())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let (body, body_base64) = if request.response_binary && (200..300).contains(&status) {
+        (
+            String::new(),
+            Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+        )
+    } else if status == 200
+        && preview_state.as_deref() == Some("available")
+        && matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp")
+    {
+        (
+            base64::engine::general_purpose::STANDARD.encode(&bytes),
+            None,
+        )
+    } else {
+        (String::from_utf8_lossy(&bytes).into_owned(), None)
+    };
     Ok((
         ApiResponse {
             status,
             body,
+            preview_state,
+            body_base64,
             content_type,
             etag,
             stream_seq,
@@ -614,9 +881,13 @@ async fn public_auth_post(
         base_url,
         None,
         &ProxyRequest {
+            idempotency_key: None,
+            if_match_revision: None,
             method: "POST".to_owned(),
             path: path.to_owned(),
             body: Some(body),
+            multipart: None,
+            response_binary: false,
         },
     )
     .await
@@ -740,9 +1011,13 @@ pub async fn check_health(client: &Client, base_url: &str) -> Result<ApiResponse
         base_url,
         None,
         &ProxyRequest {
+            idempotency_key: None,
+            if_match_revision: None,
             method: "GET".to_owned(),
             path: "/health/live".to_owned(),
             body: None,
+            multipart: None,
+            response_binary: false,
         },
     )
     .await
@@ -759,9 +1034,13 @@ pub async fn fetch_me(
         base_url,
         Some(credential),
         &ProxyRequest {
+            idempotency_key: None,
+            if_match_revision: None,
             method: "GET".to_owned(),
             path: "/api/v1/auth/me".to_owned(),
             body: None,
+            multipart: None,
+            response_binary: false,
         },
     )
     .await
@@ -871,9 +1150,13 @@ pub async fn logout_session(
         base_url,
         Some(credential),
         &ProxyRequest {
+            idempotency_key: None,
+            if_match_revision: None,
             method: "POST".to_owned(),
             path: "/api/v1/auth/logout".to_owned(),
             body: Some(serde_json::json!({})),
+            multipart: None,
+            response_binary: false,
         },
     )
     .await
@@ -912,9 +1195,13 @@ pub async fn revoke_pat(client: &Client, base_url: &str, token: &str) -> bool {
         base_url,
         Some(&credential),
         &ProxyRequest {
+            idempotency_key: None,
+            if_match_revision: None,
             method: "DELETE".to_owned(),
             path,
             body: None,
+            multipart: None,
+            response_binary: false,
         },
     )
     .await
@@ -942,6 +1229,14 @@ mod tests {
         status_line: &'static str,
         headers: Vec<(&'static str, &'static str)>,
         body: &'static str,
+    ) -> (String, Arc<Mutex<Option<CapturedRequest>>>) {
+        spawn_bytes_server(status_line, headers, body.as_bytes())
+    }
+
+    fn spawn_bytes_server(
+        status_line: &'static str,
+        headers: Vec<(&'static str, &'static str)>,
+        body: &'static [u8],
     ) -> (String, Arc<Mutex<Option<CapturedRequest>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let addr = listener.local_addr().expect("local addr");
@@ -998,12 +1293,76 @@ mod tests {
                 }
                 response.push_str(&format!("content-length: {}\r\n", body.len()));
                 response.push_str("connection: close\r\n\r\n");
-                response.push_str(body);
                 let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
                 let _ = stream.flush();
             }
         });
         (format!("http://{addr}"), captured)
+    }
+
+    #[tokio::test]
+    async fn authenticated_preview_preserves_binary_bytes() {
+        let (base, captured) = spawn_bytes_server(
+            "200 OK",
+            vec![
+                ("content-type", "image/png"),
+                ("x-atrium-preview-state", "available"),
+            ],
+            b"\x89PNG\r\n\x1a\n",
+        );
+        let credential = StoredCredential::Session {
+            session_cookie: "sess".to_owned(),
+            csrf_token: "csrf".to_owned(),
+        };
+        let request = serde_json::from_value::<ProxyRequest>(serde_json::json!({
+            "method": "GET",
+            "path": "/api/v1/artifacts/0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f20/preview",
+        }))
+        .unwrap();
+        let response = execute_http(ApiClient::new().http(), &base, Some(&credential), &request)
+            .await
+            .unwrap();
+        assert!(captured
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .head
+            .contains("atrium_session=sess"));
+        assert_eq!(response.body, "iVBORw0KGgo=");
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["preview_state"],
+            "available"
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_proxy_preserves_placeholder_health_and_sanitized_html() {
+        let client = ApiClient::new();
+        for state in ["missing", "corrupt", "available"] {
+            let (base, _) = spawn_one_shot_server(
+                "200 OK",
+                vec![
+                    ("content-type", "text/html; charset=utf-8"),
+                    ("x-atrium-preview-state", state),
+                ],
+                "<h1>Preview</h1>",
+            );
+            let request = serde_json::from_value::<ProxyRequest>(serde_json::json!({
+                "method": "GET",
+                "path": "/api/v1/design/variants/0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f20/preview",
+            }))
+            .unwrap();
+            let response = execute_http(client.http(), &base, None, &request)
+                .await
+                .unwrap();
+            assert_eq!(response.body, "<h1>Preview</h1>");
+            assert_eq!(
+                serde_json::to_value(response).unwrap()["preview_state"],
+                state
+            );
+        }
     }
 
     #[test]
@@ -1180,6 +1539,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_encodes_a_numeric_revision_as_a_weak_if_match() {
+        let (base, captured) = spawn_one_shot_server(
+            "409 Conflict",
+            vec![("content-type", "application/json")],
+            r#"{"error":{"code":"revision_conflict","details":{"revision":6}}}"#,
+        );
+        let request = |revision: serde_json::Value| {
+            serde_json::from_value::<ProxyRequest>(serde_json::json!({
+                "method": "POST",
+                "path": "/api/v1/runs/r1/cancel",
+                "body": { "reason": "Stop" },
+                "if_match_revision": revision,
+            }))
+        };
+        for invalid in [
+            serde_json::json!("5\r\nX-Injected: test"),
+            serde_json::json!("*"),
+            serde_json::json!(-1),
+            serde_json::json!(5.5),
+        ] {
+            assert!(request(invalid).is_err());
+        }
+        let valid = request(serde_json::json!(5)).unwrap();
+        let response = execute_http(ApiClient::new().http(), &base, None, &valid)
+            .await
+            .unwrap();
+        assert_eq!(response.status, 409);
+        assert!(response.body.contains("revision_conflict"));
+        let captured = captured.lock().unwrap().clone().unwrap();
+        assert!(captured
+            .head
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("if-match: W/\"5\"")));
+        assert!(!captured.body.contains("if_match_revision"));
+    }
+
+    #[tokio::test]
+    async fn proxy_forwards_only_a_validated_idempotency_key() {
+        let (base, captured) = spawn_one_shot_server(
+            "201 Created",
+            vec![("content-type", "application/json")],
+            "{}",
+        );
+        let client = ApiClient::new();
+        let request = |key: &str| {
+            serde_json::from_value::<ProxyRequest>(serde_json::json!({
+                "method": "POST",
+                "path": "/api/v1/projects/p/design/studies",
+                "body": { "title": "Example" },
+                "idempotency_key": key,
+            }))
+        };
+        for invalid in ["", "key\r\nX-Injected: test", &"a".repeat(201)] {
+            assert!(request(invalid).is_err());
+        }
+        let valid = request("desktop-design_study:abc-123").unwrap();
+        execute_http(client.http(), &base, None, &valid)
+            .await
+            .unwrap();
+        let captured = captured.lock().unwrap().clone().unwrap();
+        assert!(captured
+            .head
+            .to_lowercase()
+            .contains("idempotency-key: desktop-design_study:abc-123"));
+        assert!(!captured.body.contains("idempotency_key"));
+    }
+
+    #[tokio::test]
     async fn proxy_request_rejects_traversal_and_worker_paths_before_network() {
         let client = ApiClient::new();
         let error = execute_http(
@@ -1187,9 +1614,13 @@ mod tests {
             "https://atrium.example.test",
             None,
             &ProxyRequest {
+                idempotency_key: None,
+                if_match_revision: None,
                 method: "GET".to_owned(),
                 path: "/api/v1/worker/claim".to_owned(),
                 body: None,
+                multipart: None,
+                response_binary: false,
             },
         )
         .await
@@ -1389,6 +1820,167 @@ mod tests {
         );
     }
 
+    #[test]
+    fn multipart_rebuild_encodes_fields_and_decoded_files_without_base64_leak() {
+        let uploaded = b"synthetic-png-original-bytes";
+        let multipart = ProxyMultipart {
+            fields: vec![
+                ProxyMultipartField {
+                    name: "title".to_owned(),
+                    value: "Checkout reference".to_owned(),
+                },
+                ProxyMultipartField {
+                    name: "regions".to_owned(),
+                    value: r#"[{"x":0.1}]"#.to_owned(),
+                },
+            ],
+            files: vec![ProxyMultipartFile {
+                name: "file".to_owned(),
+                filename: "reference.png".to_owned(),
+                content_type: Some("image/png".to_owned()),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(uploaded),
+            }],
+        };
+        let body = build_multipart_body(&multipart, "atrium-proxy-test").expect("multipart");
+        let text = String::from_utf8(body).expect("utf8 multipart");
+        assert!(text.starts_with("--atrium-proxy-test\r\n"));
+        assert!(text.contains(
+            "name=\"title\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nCheckout reference\r\n"
+        ));
+        assert!(text.contains("name=\"regions\""));
+        assert!(text.contains(
+            "name=\"file\"; filename=\"reference.png\"\r\nContent-Type: image/png\r\n\r\nsynthetic-png-original-bytes\r\n"
+        ));
+        assert!(text.ends_with("--atrium-proxy-test--\r\n"));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(uploaded);
+        assert!(!text.contains(&encoded));
+
+        let invalid_base64 = ProxyMultipart {
+            fields: Vec::new(),
+            files: vec![ProxyMultipartFile {
+                name: "file".to_owned(),
+                filename: "bad.png".to_owned(),
+                content_type: Some("image/png".to_owned()),
+                data_base64: "not base64!!!".to_owned(),
+            }],
+        };
+        assert_eq!(
+            build_multipart_body(&invalid_base64, "b").unwrap_err().code,
+            "malformed_request"
+        );
+        let path_filename = ProxyMultipart {
+            fields: Vec::new(),
+            files: vec![ProxyMultipartFile {
+                name: "file".to_owned(),
+                filename: "../escape.png".to_owned(),
+                content_type: Some("image/png".to_owned()),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"x"),
+            }],
+        };
+        assert_eq!(
+            build_multipart_body(&path_filename, "b").unwrap_err().code,
+            "malformed_request"
+        );
+        let too_many_fields = ProxyMultipart {
+            fields: (0..=MAX_MULTIPART_PARTS)
+                .map(|index| ProxyMultipartField {
+                    name: format!("field_{index}"),
+                    value: "value".to_owned(),
+                })
+                .collect(),
+            files: Vec::new(),
+        };
+        assert_eq!(
+            build_multipart_body(&too_many_fields, "b")
+                .unwrap_err()
+                .code,
+            "malformed_request"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_request_rebuilds_multipart_and_returns_binary_base64() {
+        let (base, captured) = spawn_one_shot_server(
+            "200 OK",
+            vec![("content-type", "image/png"), ("etag", "\"sha256:abc\"")],
+            "synthetic-png-response",
+        );
+        let client = ApiClient::new();
+        let uploaded = b"synthetic-png-original-bytes";
+        let request = ProxyRequest {
+            idempotency_key: None,
+            if_match_revision: None,
+            method: "POST".to_owned(),
+            path: "/api/v1/projects/proj/briefs/brief/images".to_owned(),
+            body: None,
+            multipart: Some(ProxyMultipart {
+                fields: vec![ProxyMultipartField {
+                    name: "title".to_owned(),
+                    value: "Reference".to_owned(),
+                }],
+                files: vec![ProxyMultipartFile {
+                    name: "file".to_owned(),
+                    filename: "reference.png".to_owned(),
+                    content_type: Some("image/png".to_owned()),
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(uploaded),
+                }],
+            }),
+            response_binary: false,
+        };
+        let response = execute_http(client.http(), &base, None, &request)
+            .await
+            .expect("multipart request");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "synthetic-png-response");
+        assert!(response.body_base64.is_none());
+        let captured = captured.lock().unwrap().clone().expect("request captured");
+        let head_lower = captured.head.to_ascii_lowercase();
+        assert!(head_lower.starts_with("post /api/v1/projects/proj/briefs/brief/images"));
+        assert!(head_lower.contains("content-type: multipart/form-data; boundary=atrium-proxy-"));
+        assert!(captured.body.contains("name=\"title\""));
+        assert!(captured.body.contains("Reference"));
+        assert!(captured.body.contains("filename=\"reference.png\""));
+        assert!(captured.body.contains("synthetic-png-original-bytes"));
+
+        let (binary_base, _captured) = spawn_one_shot_server(
+            "200 OK",
+            vec![("content-type", "image/png")],
+            "synthetic-png-binary-response",
+        );
+        let binary_request = ProxyRequest {
+            idempotency_key: None,
+            if_match_revision: None,
+            method: "GET".to_owned(),
+            path: "/api/v1/projects/proj/briefs/brief/images/image/content".to_owned(),
+            body: None,
+            multipart: None,
+            response_binary: true,
+        };
+        let binary_response = execute_http(client.http(), &binary_base, None, &binary_request)
+            .await
+            .expect("binary response");
+        assert_eq!(binary_response.status, 200);
+        assert!(binary_response.body.is_empty());
+        assert_eq!(binary_response.content_type.as_deref(), Some("image/png"));
+        let encoded = binary_response.body_base64.expect("base64 body");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded.as_bytes())
+            .expect("base64 decodes");
+        assert_eq!(decoded, b"synthetic-png-binary-response");
+
+        let (missing_base, _) = spawn_one_shot_server(
+            "404 Not Found",
+            vec![("content-type", "application/json")],
+            r#"{"error":{"code":"not_found"}}"#,
+        );
+        let missing = execute_http(client.http(), &missing_base, None, &binary_request)
+            .await
+            .expect("typed error");
+        assert_eq!(missing.status, 404);
+        assert!(missing.body_base64.is_none());
+        assert!(missing.body.contains("not_found"));
+    }
+
     #[tokio::test]
     async fn password_change_rotates_session_cookie_and_csrf_from_set_cookie() {
         let (base, captured) = spawn_one_shot_server(
@@ -1412,12 +2004,16 @@ mod tests {
             csrf_token: "old-csrf".to_owned(),
         };
         let request = ProxyRequest {
+            idempotency_key: None,
+            if_match_revision: None,
             method: "POST".to_owned(),
             path: "/api/v1/auth/change-password".to_owned(),
             body: Some(serde_json::json!({
                 "current_password": "old passphrase",
                 "new_password": "new passphrase long enough",
             })),
+            multipart: None,
+            response_binary: false,
         };
         let (response, set_cookies) =
             execute_http_with_cookies(client.http(), &base, Some(&session), &request)

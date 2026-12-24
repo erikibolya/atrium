@@ -144,9 +144,23 @@ impl RoleMetricsView {
             utilization_percent: self.capacity.utilization_percent,
         });
         self.hiring_projection = HiringProjectionView {
-            recommendation: recommendation.kind.as_str().to_owned(),
-            rationale: recommendation.rationale.to_owned(),
-            suggested_extra_agents: recommendation.suggested_extra_agents,
+            recommendation: if self.role_key == "orchestrator" {
+                "no_hire"
+            } else {
+                recommendation.kind.as_str()
+            }
+            .to_owned(),
+            rationale: if self.role_key == "orchestrator" {
+                "The system-managed Orchestrator is a singleton and cannot be hired."
+            } else {
+                recommendation.rationale
+            }
+            .to_owned(),
+            suggested_extra_agents: if self.role_key == "orchestrator" {
+                0
+            } else {
+                recommendation.suggested_extra_agents
+            },
             confidence: recommendation.confidence.as_str().to_owned(),
             evidence: HiringProjectionEvidence {
                 queue_depth: self.queue.queue_depth,
@@ -269,18 +283,24 @@ const RUN_AGGREGATE_SQL: &str = "SELECT \
     COUNT(*) FILTER (WHERE r.merge_commit IS NOT NULL)::bigint AS merged_runs \
  FROM runs r JOIN tasks t ON t.id = r.task_id \
  WHERE ($1::uuid IS NULL OR t.project_id = $1) \
-   AND r.created_at >= $2 AND r.created_at < $3";
+   AND r.created_at >= $2 AND r.created_at < $3 \
+   AND ($4::uuid IS NULL OR t.team_id = $4) \
+   AND ($5::uuid[] IS NULL OR array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $5)";
 
 const RUN_STATUS_SQL: &str = "SELECT r.status, COUNT(*)::bigint AS count \
  FROM runs r JOIN tasks t ON t.id = r.task_id \
  WHERE ($1::uuid IS NULL OR t.project_id = $1) \
    AND r.created_at >= $2 AND r.created_at < $3 \
+   AND ($4::uuid IS NULL OR t.team_id = $4) \
+   AND ($5::uuid[] IS NULL OR array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $5) \
  GROUP BY r.status";
 
 const RUN_FAILURE_SQL: &str = "SELECT r.failure_class, r.failure_reason, COUNT(*)::bigint AS count \
  FROM runs r JOIN tasks t ON t.id = r.task_id \
  WHERE ($1::uuid IS NULL OR t.project_id = $1) \
    AND r.created_at >= $2 AND r.created_at < $3 \
+   AND ($4::uuid IS NULL OR t.team_id = $4) \
+   AND ($5::uuid[] IS NULL OR array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $5) \
    AND r.failure_class IS NOT NULL \
  GROUP BY r.failure_class, r.failure_reason";
 
@@ -317,7 +337,10 @@ const REVIEW_SQL: &str = "SELECT \
         AS distinct_feedback_signatures \
  FROM review_decisions d JOIN tasks t ON t.id = d.task_id \
  WHERE ($1::uuid IS NULL OR t.project_id = $1) \
-   AND d.created_at >= $2 AND d.created_at < $3";
+   AND d.created_at >= $2 AND d.created_at < $3 \
+   AND ($4::uuid IS NULL OR t.team_id = $4) \
+   AND ($5::uuid[] IS NULL OR EXISTS (SELECT 1 FROM runs r WHERE r.id=d.run_id AND r.task_id=t.id \
+        AND array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $5))";
 
 const WORKER_ROWS_SQL: &str = "SELECT id, worker_key, name, version, build_commit, \
     opencode_version, platform, arch, capacity_slots, capacity_override, build_capacity_slots, \
@@ -329,8 +352,17 @@ const WORKER_ROWS_SQL: &str = "SELECT id, worker_key, name, version, build_commi
 #[derive(Debug, Clone)]
 pub struct MetricsService {
     pool: PgPool,
+    team_grants: Option<Vec<Uuid>>,
     expected_commit: Option<String>,
     worker_offline_after: Duration,
+}
+
+// The dashboard selects one current team. A narrowed credential must also
+// cover every historical assignment on a run, possibly across several teams.
+#[derive(Clone, Copy, Default)]
+struct TeamFilter<'a> {
+    selected: Option<Uuid>,
+    grants: Option<&'a [Uuid]>,
 }
 
 impl MetricsService {
@@ -339,9 +371,24 @@ impl MetricsService {
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
+            team_grants: None,
             expected_commit: None,
             worker_offline_after: DEFAULT_WORKER_OFFLINE_AFTER,
         }
+    }
+
+    pub(super) fn with_team_grants(mut self, grants: Option<Vec<Uuid>>) -> Self {
+        self.team_grants = grants;
+        self
+    }
+
+    fn team_filter(&self, query: &MetricsQuery) -> ApiResult<TeamFilter<'_>> {
+        let selected = query.team_id.map(atrium_contracts::ids::TeamId::as_uuid);
+        let grants = self.team_grants.as_deref();
+        if grants.is_some_and(|ids| !selected.is_some_and(|id| ids.contains(&id))) {
+            return Err(ApiError::not_found());
+        }
+        Ok(TeamFilter { selected, grants })
     }
 
     /// Sets the configured expected worker build commit echoed in Ops worker snapshots.
@@ -427,14 +474,17 @@ impl MetricsService {
         if exists.is_none() {
             return Err(ApiError::not_found());
         }
-        let as_of_seq = project_seq_in_tx(tx.as_mut(), project_id).await?;
-        let team_id = query.team_id.map(atrium_contracts::ids::TeamId::as_uuid);
+        let team = self.team_filter(query)?;
+        let team_id = team.selected;
+        let as_of_seq =
+            crate::api::team_scope::latest_project_seq_in_tx(tx.as_mut(), project_id, team.grants)
+                .await?;
         let runs =
-            load_run_metrics_in_tx(tx.as_mut(), Some(project_id), team_id, from_dt, to_dt).await?;
+            load_run_metrics_in_tx(tx.as_mut(), Some(project_id), team, from_dt, to_dt).await?;
         let throughput = load_throughput_in_tx(
             tx.as_mut(),
             Some(project_id),
-            team_id,
+            team,
             from_dt,
             to_dt,
             bucket,
@@ -443,15 +493,15 @@ impl MetricsService {
         .await?;
         let tasks = load_task_metrics_in_tx(tx.as_mut(), Some(project_id), team_id).await?;
         let failures =
-            load_failures_in_tx(tx.as_mut(), Some(project_id), team_id, from_dt, to_dt).await?;
+            load_failures_in_tx(tx.as_mut(), Some(project_id), team, from_dt, to_dt).await?;
         let reviews =
-            load_reviews_in_tx(tx.as_mut(), Some(project_id), team_id, from_dt, to_dt).await?;
+            load_reviews_in_tx(tx.as_mut(), Some(project_id), team, from_dt, to_dt).await?;
         let design =
             load_design_metrics_in_tx(tx.as_mut(), project_id, team_id, from_dt, to_dt).await?;
         let cost = load_cost_in_tx(
             tx.as_mut(),
             Some(project_id),
-            team_id,
+            team,
             from_dt,
             to_dt,
             bucket,
@@ -459,7 +509,8 @@ impl MetricsService {
         )
         .await?;
         let loop_summary =
-            load_project_loop_summary_in_tx(tx.as_mut(), project_id, &tasks, server_time).await?;
+            load_project_loop_summary_in_tx(tx.as_mut(), project_id, team, &tasks, server_time)
+                .await?;
         Ok(ProjectMetricsView {
             project_id: ProjectId::from_uuid(project_id),
             server_time,
@@ -532,6 +583,8 @@ impl MetricsService {
         let resolved = resolve_window(query, now_ms)?;
         let from_dt = datetime_from_timestamp(resolved.window.from)?;
         let to_dt = datetime_from_timestamp(resolved.window.to)?;
+        let team = self.team_filter(query)?;
+        let team_id = team.selected;
         let mut rows: BTreeMap<String, RoleMetricsView> = BTreeMap::new();
         fn role_entry<'a>(
             rows: &'a mut BTreeMap<String, RoleMetricsView>,
@@ -545,9 +598,10 @@ impl MetricsService {
                     COUNT(*) FILTER (WHERE a.status = 'active')::bigint AS active_agents, \
                     COUNT(*) FILTER (WHERE a.status = 'disabled')::bigint AS disabled_agents \
              FROM agent_instances a LEFT JOIN roles r ON r.id = a.role_id \
-             WHERE a.project_id = $1 GROUP BY 1",
+             WHERE a.project_id = $1 AND ($2::uuid IS NULL OR a.team_id = $2) GROUP BY 1",
         )
         .bind(project_id)
+        .bind(team_id)
         .fetch_all(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
@@ -567,10 +621,12 @@ impl MetricsService {
              JOIN temporary_agent_boosts b ON b.id = ta.boost_id \
              WHERE ta.project_id = $1 AND ta.status = 'active' AND b.status = 'active' \
                AND (b.mode = 'taskset' OR (b.expires_at IS NOT NULL AND b.expires_at > $2)) \
+               AND ($3::uuid IS NULL OR b.team_id = $3) \
              GROUP BY 1",
         )
         .bind(project_id)
         .bind(now)
+        .bind(team_id)
         .fetch_all(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
@@ -596,9 +652,11 @@ impl MetricsService {
                 COUNT(*) FILTER (WHERE status = 'cancelled')::bigint AS cancelled, \
                 COUNT(*) FILTER (WHERE status = 'ready' AND attempts_used < max_attempts)::bigint \
                     AS queue_depth \
-             FROM tasks WHERE project_id = $1 AND deleted_at IS NULL GROUP BY 1",
+             FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
+               AND ($2::uuid IS NULL OR team_id = $2) GROUP BY 1",
         )
         .bind(project_id)
+        .bind(team_id)
         .fetch_all(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
@@ -627,11 +685,15 @@ impl MetricsService {
                 COUNT(*) FILTER (WHERE r.status = 'cancelled')::bigint AS cancelled \
              FROM runs r JOIN tasks t ON t.id = r.task_id \
              WHERE t.project_id = $1 AND r.created_at >= $2 AND r.created_at < $3 \
+               AND ($4::uuid IS NULL OR t.team_id = $4) \
+               AND ($5::uuid[] IS NULL OR array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $5) \
              GROUP BY 1",
         )
         .bind(project_id)
         .bind(from_dt)
         .bind(to_dt)
+        .bind(team_id)
+        .bind(team.grants)
         .fetch_all(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
@@ -650,9 +712,13 @@ impl MetricsService {
             "SELECT COALESCE(t.role_key, 'unassigned') AS role_key, COUNT(*)::bigint AS active \
              FROM runs r JOIN tasks t ON t.id = r.task_id \
              WHERE t.project_id = $1 AND r.status IN ('starting','running','waiting_for_approval') \
+               AND ($2::uuid IS NULL OR t.team_id = $2) \
+               AND ($3::uuid[] IS NULL OR array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $3) \
              GROUP BY 1",
         )
         .bind(project_id)
+        .bind(team_id)
+        .bind(team.grants)
         .fetch_all(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
@@ -712,11 +778,12 @@ impl MetricsService {
         let to_dt = datetime_from_timestamp(resolved.window.to)?;
         let bucket = resolved.window.bucket;
         let as_of_seq = global_seq_in_tx(tx.as_mut()).await?;
-        let runs = load_run_metrics_in_tx(tx.as_mut(), None, None, from_dt, to_dt).await?;
+        let runs = load_run_metrics_in_tx(tx.as_mut(), None, TeamFilter::default(), from_dt, to_dt)
+            .await?;
         let throughput = load_throughput_in_tx(
             tx.as_mut(),
             None,
-            None,
+            TeamFilter::default(),
             from_dt,
             to_dt,
             bucket,
@@ -724,12 +791,14 @@ impl MetricsService {
         )
         .await?;
         let tasks = load_task_metrics_in_tx(tx.as_mut(), None, None).await?;
-        let failures = load_failures_in_tx(tx.as_mut(), None, None, from_dt, to_dt).await?;
-        let reviews = load_reviews_in_tx(tx.as_mut(), None, None, from_dt, to_dt).await?;
+        let failures =
+            load_failures_in_tx(tx.as_mut(), None, TeamFilter::default(), from_dt, to_dt).await?;
+        let reviews =
+            load_reviews_in_tx(tx.as_mut(), None, TeamFilter::default(), from_dt, to_dt).await?;
         let cost = load_cost_in_tx(
             tx.as_mut(),
             None,
-            None,
+            TeamFilter::default(),
             from_dt,
             to_dt,
             bucket,
@@ -857,11 +926,13 @@ impl MetricsService {
         let lease_rows = sqlx::query(
             "SELECT worker_id, COUNT(*)::bigint AS active_leases \
              FROM worker_commands \
-             WHERE status IN ('claimed', 'running') AND lease_expires_at > $1 \
+             WHERE status IN ('claimed', 'running') \
+               AND command_lease_deadline(lease_expires_at, lease_renewed_at, $2) > $1 \
                AND worker_id IS NOT NULL \
              GROUP BY worker_id",
         )
         .bind(datetime_from_unix_millis(now_ms)?)
+        .bind(crate::queue::DEFAULT_LEASE_TTL)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1061,22 +1132,11 @@ async fn global_seq_in_tx(conn: &mut PgConnection) -> ApiResult<u64> {
     u64::try_from(seq).map_err(|_| ApiError::internal_error())
 }
 
-async fn project_seq_in_tx(conn: &mut PgConnection, project_id: Uuid) -> ApiResult<u64> {
-    let seq: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(seq), 0)::bigint FROM events WHERE project_id = $1",
-    )
-    .bind(project_id)
-    .fetch_one(conn)
-    .await
-    .map_err(|error| database_error(&error))?;
-    u64::try_from(seq).map_err(|_| ApiError::internal_error())
-}
-
 #[allow(clippy::too_many_lines)]
 async fn load_run_metrics_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
-    team_id: Option<Uuid>,
+    team: TeamFilter<'_>,
     from: OffsetDateTime,
     to: OffsetDateTime,
 ) -> ApiResult<RunMetricsView> {
@@ -1084,7 +1144,8 @@ async fn load_run_metrics_in_tx(
         .bind(project_id)
         .bind(from)
         .bind(to)
-        .bind(team_id)
+        .bind(team.selected)
+        .bind(team.grants)
         .fetch_one(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1106,7 +1167,8 @@ async fn load_run_metrics_in_tx(
         .bind(project_id)
         .bind(from)
         .bind(to)
-        .bind(team_id)
+        .bind(team.selected)
+        .bind(team.grants)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1165,7 +1227,7 @@ async fn load_run_metrics_in_tx(
 async fn load_throughput_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
-    team_id: Option<Uuid>,
+    team: TeamFilter<'_>,
     from: OffsetDateTime,
     to: OffsetDateTime,
     bucket: MetricsBucket,
@@ -1179,13 +1241,15 @@ async fn load_throughput_in_tx(
          WHERE ($1::uuid IS NULL OR t.project_id = $1) \
            AND r.started_at >= $2 AND r.started_at < $3 \
            AND ($4::uuid IS NULL OR t.team_id = $4) \
+           AND ($5::uuid[] IS NULL OR array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $5) \
          GROUP BY 1 ORDER BY 1"
     );
     let started_rows = sqlx::query(sqlx::AssertSqlSafe(started_sql))
         .bind(project_id)
         .bind(from)
         .bind(to)
-        .bind(team_id)
+        .bind(team.selected)
+        .bind(team.grants)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1206,13 +1270,15 @@ async fn load_throughput_in_tx(
          WHERE ($1::uuid IS NULL OR t.project_id = $1) \
            AND r.finished_at >= $2 AND r.finished_at < $3 \
            AND ($4::uuid IS NULL OR t.team_id = $4) \
+           AND ($5::uuid[] IS NULL OR array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $5) \
          GROUP BY 1, 2 ORDER BY 1, 2"
     );
     let finished_rows = sqlx::query(sqlx::AssertSqlSafe(finished_sql))
         .bind(project_id)
         .bind(from)
         .bind(to)
-        .bind(team_id)
+        .bind(team.selected)
+        .bind(team.grants)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1295,7 +1361,7 @@ async fn load_task_metrics_in_tx(
 async fn load_failures_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
-    team_id: Option<Uuid>,
+    team: TeamFilter<'_>,
     from: OffsetDateTime,
     to: OffsetDateTime,
 ) -> ApiResult<FailureMetricsView> {
@@ -1303,7 +1369,8 @@ async fn load_failures_in_tx(
         .bind(project_id)
         .bind(from)
         .bind(to)
-        .bind(team_id)
+        .bind(team.selected)
+        .bind(team.grants)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1333,7 +1400,7 @@ async fn load_failures_in_tx(
 async fn load_reviews_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
-    team_id: Option<Uuid>,
+    team: TeamFilter<'_>,
     from: OffsetDateTime,
     to: OffsetDateTime,
 ) -> ApiResult<ReviewMetricsView> {
@@ -1341,7 +1408,8 @@ async fn load_reviews_in_tx(
         .bind(project_id)
         .bind(from)
         .bind(to)
-        .bind(team_id)
+        .bind(team.selected)
+        .bind(team.grants)
         .fetch_one(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1361,8 +1429,9 @@ async fn load_reviews_in_tx(
 /// Loads Design Studio activity counts for one project from the same snapshot window.
 ///
 /// Studies, variants, decisions and render jobs are filtered by `created_at` in `[from, to)` and
-/// optional team scope through the owning task. Design Studio is human-only, so all decision rows
-/// are human decisions; the query only reads durable domain tables (never preview blobs).
+/// optional team scope through the owning task. Standalone studies have no task and contribute
+/// only to the project totals. Decision rows are human decisions; the query only reads durable
+/// domain tables (never preview blobs).
 #[allow(clippy::too_many_lines)]
 async fn load_design_metrics_in_tx(
     conn: &mut PgConnection,
@@ -1380,7 +1449,7 @@ async fn load_design_metrics_in_tx(
                     AS awaiting_decision, \
                 COUNT(*) FILTER (WHERE ds.status = 'approved')::bigint AS approved, \
                 COUNT(*) FILTER (WHERE ds.status = 'rejected')::bigint AS rejected \
-         FROM design_studies ds JOIN tasks t ON t.id = ds.task_id \
+         FROM design_studies ds LEFT JOIN tasks t ON t.id = ds.task_id AND t.project_id = ds.project_id \
          WHERE ds.project_id = $1 AND ds.created_at >= $2 AND ds.created_at < $3 \
            AND ($4::uuid IS NULL OR t.team_id = $4)",
     )
@@ -1397,7 +1466,7 @@ async fn load_design_metrics_in_tx(
                 COUNT(*) FILTER (WHERE v.status = 'approved')::bigint AS approved, \
                 COUNT(*) FILTER (WHERE v.status = 'rejected')::bigint AS rejected \
          FROM design_variants v JOIN design_studies ds ON ds.id = v.study_id \
-         JOIN tasks t ON t.id = ds.task_id \
+         LEFT JOIN tasks t ON t.id = ds.task_id AND t.project_id = ds.project_id \
          WHERE ds.project_id = $1 AND v.created_at >= $2 AND v.created_at < $3 \
            AND ($4::uuid IS NULL OR t.team_id = $4)",
     )
@@ -1414,8 +1483,8 @@ async fn load_design_metrics_in_tx(
                 COUNT(*) FILTER (WHERE d.decision = 'approve_variant')::bigint AS approve_variant, \
                 COUNT(*) FILTER (WHERE d.decision = 'reject_variant')::bigint AS reject_variant, \
                 COUNT(*) FILTER (WHERE d.decision = 'request_revision')::bigint AS request_revision \
-         FROM design_decisions d JOIN design_studies ds ON ds.id = d.study_id \
-         JOIN tasks t ON t.id = ds.task_id \
+         FROM design_decisions d JOIN design_studies ds ON ds.id = d.study_id AND ds.project_id = d.project_id \
+         LEFT JOIN tasks t ON t.id = ds.task_id AND t.project_id = ds.project_id \
          WHERE d.project_id = $1 AND d.created_at >= $2 AND d.created_at < $3 \
            AND ($4::uuid IS NULL OR t.team_id = $4)",
     )
@@ -1432,7 +1501,7 @@ async fn load_design_metrics_in_tx(
                 COUNT(*) FILTER (WHERE j.state = 'succeeded')::bigint AS succeeded, \
                 COUNT(*) FILTER (WHERE j.state = 'failed')::bigint AS failed, \
                 COUNT(*) FILTER (WHERE j.state = 'cancelled')::bigint AS cancelled \
-         FROM design_render_jobs j JOIN tasks t ON t.id = j.task_id \
+         FROM design_render_jobs j LEFT JOIN tasks t ON t.id = j.task_id AND t.project_id = j.project_id \
          WHERE j.project_id = $1 AND j.created_at >= $2 AND j.created_at < $3 \
            AND ($4::uuid IS NULL OR t.team_id = $4)",
     )
@@ -1472,13 +1541,15 @@ async fn load_design_metrics_in_tx(
 async fn load_cost_in_tx(
     conn: &mut PgConnection,
     project_id: Option<Uuid>,
-    team_id: Option<Uuid>,
+    team: TeamFilter<'_>,
     from: OffsetDateTime,
     to: OffsetDateTime,
     bucket: MetricsBucket,
     bounds: &[BucketBounds],
 ) -> ApiResult<CostMetricsView> {
     let unit = bucket.as_str();
+    // Taskless Design generation and Capture chat share the project budget.
+    // Include their aggregate usage while excluding them from team breakdowns.
     let sql = format!(
         "SELECT date_trunc('{unit}', s.occurred_at, 'UTC') AS bucket_start, \
                 COUNT(*)::bigint AS entries, \
@@ -1492,17 +1563,21 @@ async fn load_cost_in_tx(
                 COUNT(*) FILTER (WHERE NOT s.cost_known)::bigint AS unknown_cost_entries, \
                 COUNT(*) FILTER (WHERE s.tokens_known)::bigint AS known_token_entries, \
                 COUNT(*) FILTER (WHERE NOT s.tokens_known)::bigint AS unknown_token_entries \
-         FROM spend_ledger s JOIN tasks t ON t.id = s.task_id \
+         FROM spend_ledger s LEFT JOIN tasks t ON t.id = s.task_id AND t.project_id = s.project_id \
          WHERE ($1::uuid IS NULL OR s.project_id = $1) \
            AND s.occurred_at >= $2 AND s.occurred_at < $3 \
            AND ($4::uuid IS NULL OR t.team_id = $4) \
+           AND ($5::uuid[] IS NULL OR s.run_id IS NULL OR EXISTS(SELECT 1 FROM runs r \
+                WHERE r.id=s.run_id AND r.task_id=t.id \
+                  AND array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $5)) \
          GROUP BY 1 ORDER BY 1"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
         .bind(from)
         .bind(to)
-        .bind(team_id)
+        .bind(team.selected)
+        .bind(team.grants)
         .fetch_all(&mut *conn)
         .await
         .map_err(|error| database_error(&error))?;
@@ -1539,6 +1614,7 @@ fn wire_loop_state(state: QueueLoopState) -> WireProjectLoopState {
 async fn load_project_loop_summary_in_tx(
     conn: &mut PgConnection,
     project_id: Uuid,
+    team: TeamFilter<'_>,
     tasks: &TaskMetricsView,
     fallback_updated_at: Timestamp,
 ) -> ApiResult<ProjectLoopSummaryView> {
@@ -1603,9 +1679,16 @@ async fn load_project_loop_summary_in_tx(
         "SELECT \
             COUNT(*) FILTER (WHERE status = 'queued')::bigint AS queued_commands, \
             COUNT(*) FILTER (WHERE status IN ('claimed', 'running'))::bigint AS active_commands \
-         FROM worker_commands WHERE project_id = $1",
+         FROM worker_commands c WHERE c.project_id = $1 \
+           AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM tasks t \
+                 WHERE t.id = c.task_id AND t.project_id = $1 AND t.team_id = $2))
+           AND ($3::uuid[] IS NULL OR c.run_id IS NULL OR EXISTS(SELECT 1 FROM runs r
+                 WHERE r.id=c.run_id AND r.task_id=c.task_id
+                   AND array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $3))",
     )
     .bind(project_id)
+    .bind(team.selected)
+    .bind(team.grants)
     .fetch_one(&mut *conn)
     .await
     .map_err(|error| database_error(&error))?;
@@ -1620,7 +1703,7 @@ async fn load_project_loop_summary_in_tx(
         queued_commands: row_u64(&command_row, "queued_commands")?,
         active_commands: row_u64(&command_row, "active_commands")?,
         stop_reason,
-        stop_detail,
+        stop_detail: stop_detail.filter(|_| team.grants.is_none()),
         stopped_at,
         deadline_at,
     })
@@ -1659,13 +1742,14 @@ async fn load_queue_health_in_tx(
     let lease_row = sqlx::query(
         "SELECT \
             COUNT(*) FILTER (WHERE status IN ('claimed', 'running') \
-                AND lease_expires_at > $1)::bigint AS active_leases, \
+                AND command_lease_deadline(lease_expires_at, lease_renewed_at, $2) > $1)::bigint AS active_leases, \
             COUNT(*) FILTER (WHERE status IN ('claimed', 'running') \
-                AND (lease_expires_at IS NULL OR lease_expires_at <= $1))::bigint \
+                AND (lease_expires_at IS NULL OR command_lease_deadline(lease_expires_at, lease_renewed_at, $2) <= $1))::bigint \
                 AS expired_leases \
          FROM worker_commands",
     )
     .bind(now)
+    .bind(crate::queue::DEFAULT_LEASE_TTL)
     .fetch_one(&mut *conn)
     .await
     .map_err(|error| database_error(&error))?;
@@ -1698,10 +1782,11 @@ async fn load_queue_health_in_tx(
            AND NOT EXISTS ( \
                SELECT 1 FROM worker_commands c \
                WHERE c.run_id = r.id AND c.status IN ('claimed', 'running') \
-                 AND c.lease_expires_at > $1 \
+                 AND command_lease_deadline(c.lease_expires_at, c.lease_renewed_at, $2) > $1 \
            )",
     )
     .bind(now)
+    .bind(crate::queue::DEFAULT_LEASE_TTL)
     .fetch_one(&mut *conn)
     .await
     .map_err(|error| database_error(&error))?;

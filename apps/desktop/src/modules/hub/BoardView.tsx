@@ -8,7 +8,7 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Badge,
   Button,
@@ -22,6 +22,7 @@ import { queryKeys } from "../../lib/events/reconcile";
 import { useHubI18n } from "./i18n";
 import { localizedError, isNetworkError } from "./errors";
 import { TaskCreateDialog } from "./TaskCreateDialog";
+import { Submission } from "./Submission";
 import type { HubMessageKey } from "./catalog";
 import type {
   BoardCardView,
@@ -33,18 +34,22 @@ import type {
   NeedsAttentionItemView,
   TaskKind,
   TaskStatus,
+  TaskView,
 } from "./types";
 import type { HubPermissions } from "./permissions";
 
-const DEFAULT_TABS: BoardTab[] = ["queued", "in_progress", "failed", "done"];
+const DEFAULT_TABS: BoardTab[] = ["backlog", "queued", "in_progress", "failed", "done"];
 
-type BoardViewTab = BoardTab | "attention";
+type BoardViewTab = BoardTab | "attention" | "approvals";
 
 const ATTENTION_REASON_KEYS: Record<string, HubMessageKey> = {
   blocked: "board.attention.reason.blocked",
   repeated_failure_signature: "board.attention.reason.repeated_failure_signature",
   attempts_exhausted: "board.attention.reason.attempts_exhausted",
   configuration_failure: "board.attention.reason.configuration_failure",
+  configuration_failed: "board.attention.reason.configuration_failed",
+  reviewer_config_failed: "board.attention.reason.reviewer_config_failed",
+  provider_auth_required: "board.attention.reason.provider_auth_required",
   awaiting_human_review: "board.attention.reason.awaiting_human_review",
   proof_ready: "board.attention.reason.proof_ready",
   design_decision_pending: "board.attention.reason.design_decision_pending",
@@ -54,6 +59,7 @@ const ATTENTION_REASON_KEYS: Record<string, HubMessageKey> = {
 };
 
 export interface BoardViewProps {
+  currentAccountId?: string;
   api: HubApi;
   projectId: string;
   permissions: HubPermissions;
@@ -71,6 +77,7 @@ const statusTone: Record<TaskStatus, "neutral" | "info" | "warning" | "success" 
 };
 
 const tabTone: Record<BoardTab, string> = {
+  backlog: "border-default text-secondary",
   queued: "border-default text-secondary",
   in_progress: "border-info-border text-info",
   failed: "border-danger-border text-danger",
@@ -86,7 +93,7 @@ function parsePriorityInput(raw: string): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-export function BoardView({ api, projectId, permissions, onSelectTask }: BoardViewProps) {
+export function BoardView({ api, projectId, permissions, onSelectTask, currentAccountId }: BoardViewProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
   const queryClient = useQueryClient();
@@ -104,6 +111,7 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
 
   const [createOpen, setCreateOpen] = React.useState(false);
   const [createdNotice, setCreatedNotice] = React.useState(false);
+  const [createdHeld, setCreatedHeld] = React.useState(false);
   const [temporaryAgents, setTemporaryAgents] = React.useState(0);
 
   const trimmedSearch = search.trim();
@@ -130,7 +138,8 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  const boardTab: BoardTab = activeTab === "attention" ? "queued" : activeTab;
+  const approvalsActive = activeTab === "approvals";
+  const boardTab: BoardTab = activeTab === "attention" || approvalsActive ? "queued" : activeTab;
   const attentionActive = activeTab === "attention";
 
   const query: BoardQueryParams = React.useMemo(
@@ -153,9 +162,18 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
   const boardQuery = useQuery({
     queryKey,
     queryFn: () => api.getBoard(projectId, query),
-    placeholderData: keepPreviousData,
+    placeholderData: (previous) => previous?.project_id === projectId ? previous : undefined,
   });
   const snapshot: BoardSnapshotView | null = boardQuery.data ?? null;
+  // Shell metadata and legacy snapshots do not advertise a separate Backlog.
+  const separateBacklog = typeof snapshot?.counts?.backlog === "number";
+  // Include children of collapsed goals and submissions beyond the current board page.
+  const approvals = useQuery({
+    queryKey: [...queryKeys.board(projectId), "approvals", currentAccountId],
+    queryFn: () => api.listProjectTasks(projectId, "backlog"),
+    enabled: approvalsActive,
+    select: tasks => tasks.filter(task => task.status === "backlog" && task.pending_approver_id),
+  });
 
   React.useEffect(() => {
     let cancelled = false;
@@ -188,31 +206,22 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
   }, [attentionItems]);
 
   React.useEffect(() => {
-    // Reset pagination extras and expansion when switching project.
     setExpandedIds([]);
     setExpansionTouched(false);
-    setExtraItems([]);
-    setExtraNextCursor(undefined);
-    setExtraHasMore(null);
-    setPageError(null);
     setCreatedNotice(false);
   }, [projectId]);
 
-  React.useEffect(() => {
+  // A page belongs to one particular first-page response. Even returning to
+  // the same filter can produce a new cursor while an older request is pending.
+  const pageGeneration = React.useRef(0);
+  React.useLayoutEffect(() => {
+    pageGeneration.current += 1;
+    setLoadingMore(false);
     setExtraItems([]);
     setExtraNextCursor(undefined);
     setExtraHasMore(null);
     setPageError(null);
-  }, [querySignature]);
-
-  const lastUpdatedAtRef = React.useRef(boardQuery.dataUpdatedAt);
-  React.useEffect(() => {
-    if (lastUpdatedAtRef.current === boardQuery.dataUpdatedAt) return;
-    lastUpdatedAtRef.current = boardQuery.dataUpdatedAt;
-    setExtraItems([]);
-    setExtraNextCursor(undefined);
-    setExtraHasMore(null);
-  }, [boardQuery.dataUpdatedAt]);
+  }, [querySignature, boardQuery.dataUpdatedAt]);
 
   const handleToggleGoal = (cardId: string, currentlyExpanded: boolean) => {
     setExpansionTouched(true);
@@ -222,17 +231,21 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
     });
   };
 
-  const nextCursor = extraHasMore === null ? snapshot?.next_cursor : extraNextCursor;
+  const nextCursor = boardQuery.isPlaceholderData
+    ? undefined
+    : extraHasMore === null ? snapshot?.next_cursor : extraNextCursor;
   const hasMore = extraHasMore === null ? Boolean(snapshot?.has_more) : extraHasMore;
 
   const handleLoadMore = async () => {
     if (!nextCursor || loadingMore) return;
+    const generation = pageGeneration.current;
     setLoadingMore(true);
     try {
       const result = await api.getBoard(projectId, {
         ...query,
         cursor: nextCursor,
       });
+      if (generation !== pageGeneration.current) return;
       setExtraItems((previous) => {
         const seen = new Set(previous.map((item) => item.id));
         return [...previous, ...result.items.filter((item) => !seen.has(item.id))];
@@ -241,35 +254,51 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
       setExtraHasMore(result.has_more);
       setPageError(null);
     } catch (caught) {
-      setPageError(caught);
+      if (generation === pageGeneration.current) setPageError(caught);
     } finally {
-      setLoadingMore(false);
+      if (generation === pageGeneration.current) setLoadingMore(false);
     }
   };
 
-  const handleTaskCreated = () => {
+  const handleTaskCreated = (task: TaskView) => {
+    setCreatedHeld(Boolean(task.pending_approver_id));
     setCreatedNotice(true);
+    setActiveTab(task.status === "backlog" && separateBacklog ? "backlog" : "queued");
+    setSearch("");
+    setPriorityInput("");
     void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
   };
 
   const items = React.useMemo(() => {
-    const base = snapshot?.items ?? [];
+    // Design Studio studies are decoupled entities, not board tasks (legacy DesignStudy task rows
+    // are filtered defensively even if an older server snapshot still contains one).
+    const base = (snapshot?.items ?? []).filter((item) => item.kind !== "design_study");
     if (extraItems.length === 0) return base;
     const seen = new Set(base.map((item) => item.id));
-    return [...base, ...extraItems.filter((item) => !seen.has(item.id))];
+    return [
+      ...base,
+      ...extraItems.filter(
+        (item) => item.kind !== "design_study" && !seen.has(item.id),
+      ),
+    ];
   }, [snapshot?.items, extraItems]);
 
-  const counts = snapshot?.counts ?? {
+  const counts = {
+    backlog: 0,
     queued: 0,
     in_progress: 0,
     failed: 0,
     done: 0,
     cancelled: 0,
     total: 0,
+    ...snapshot?.counts,
   };
+  const tabs = separateBacklog ? DEFAULT_TABS : DEFAULT_TABS.filter(tab => tab !== "backlog");
   const tabItems = items.filter((item) => item.tab === boardTab);
   const hasActiveFilter = Boolean(trimmedSearch) || priority !== undefined;
+  const legacyBacklog = !separateBacklog && boardTab === "queued" && !hasActiveFilter &&
+    !hasMore && !boardQuery.isFetching && tabItems.every(item => item.status === "backlog" && !item.active_child_count);
   const loading = boardQuery.isPending || (boardQuery.isFetching && !snapshot);
   const error = boardQuery.error ?? pageError;
   const canCreate = permissions.canWriteTask && !permissions.readOnlyProject;
@@ -287,13 +316,14 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
             onValueChange={(value) => setActiveTab(value as BoardViewTab)}
             className="min-w-0"
           >
-            <TabsList aria-label={t("board.tabs.aria")}>
-              {DEFAULT_TABS.map((tab) => (
+            <TabsList aria-label={t("board.tabs.aria")} className="h-auto max-w-full flex-wrap">
+              {tabs.map((tab) => (
                 <TabsTrigger
                   key={tab}
                   value={tab}
                   data-board-tab={tab}
                   data-tab-count={counts[tab]}
+                  aria-label={`${t(`board.tab.${tab}`)}: ${i18n.formatNumber(counts[tab])}`}
                   className="gap-1.5 motion-reduce:transition-none"
                 >
                   <span>{t(`board.tab.${tab}`)}</span>
@@ -306,6 +336,9 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
                   </Badge>
                 </TabsTrigger>
               ))}
+              <TabsTrigger value="approvals" data-board-tab="approvals">
+                {t("board.approvals")}
+              </TabsTrigger>
               <TabsTrigger
                 value="attention"
                 data-board-tab="attention"
@@ -421,13 +454,29 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
             data-board-notice="task-created"
             className="rounded-sm border border-success-border bg-success-bg px-2 py-1 text-xs text-success"
           >
-            {t("task.createDone")}
+            {t(createdHeld ? "board.approvalPending" : "task.createDone")}
           </p>
         ) : null}
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto p-2">
-        {attentionActive ? (
+        {approvalsActive ? (
+          <div className="grid gap-2">
+            {approvals.isPending ? <p role="status">{t("common.loading")}</p> : null}
+            {approvals.isError ? <p role="alert">{localizedError(i18n, approvals.error)}</p> : null}
+            {approvals.data?.length === 0 ? <p>{t("board.empty")}</p> : null}
+            {approvals.data?.filter(task =>
+              (priority === undefined || priority === task.priority) &&
+              `${task.title} ${task.created_by_name ?? ""} ${task.description ?? ""}`.toLowerCase().includes(trimmedSearch.toLowerCase())
+            ).map(task => (
+              <button type="button" className="grid gap-1 rounded-md border border-warning-border bg-warning-bg p-3 text-left hover:bg-hover"
+                key={task.id} onClick={() => onSelectTask(task.id)}>
+                <span className="font-medium">{task.title}</span>
+                <Submission task={task} account={currentAccountId} />
+              </button>
+            ))}
+          </div>
+        ) : attentionActive ? (
           <AttentionPanel
             query={attentionQuery}
             items={attentionItems}
@@ -494,6 +543,9 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
                   )}
                   {boardQuery.isFetching ? <span role="status">{t("common.loading")}</span> : null}
                 </div>
+                {(boardTab === "backlog" || legacyBacklog) && tabItems.length > 0 ? (
+                  <p className="text-xs text-secondary">{t("board.backlogOnly")}</p>
+                ) : null}
                 <ul
                   role="list"
                   aria-label={t(`board.tab.${boardTab}`)}
@@ -502,7 +554,9 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
                 >
                   {tabItems.map((item) => (
                     <BoardCard
+                      account={currentAccountId}
                       key={item.id}
+                      api={api}
                       item={item}
                       attention={attentionByTaskId.get(item.id)}
                       childAttention={attentionByTaskId}
@@ -543,6 +597,8 @@ export function BoardView({ api, projectId, permissions, onSelectTask }: BoardVi
 }
 
 interface BoardCardProps {
+  account?: string;
+  api: HubApi;
   item: BoardCardView;
   attention?: NeedsAttentionItemView;
   childAttention: Map<string, NeedsAttentionItemView>;
@@ -576,6 +632,8 @@ function attentionCountLabel(
 }
 
 function BoardCard({
+  account,
+  api,
   item,
   attention,
   childAttention,
@@ -584,7 +642,8 @@ function BoardCard({
   onToggleGoal,
 }: BoardCardProps) {
   const { t, formatNumber } = useHubI18n();
-  const showChildren = item.is_goal && item.expanded && item.children.length > 0;
+  const visibleChildren = item.children.filter((child) => child.kind !== "design_study");
+  const showChildren = item.is_goal && item.expanded && visibleChildren.length > 0;
   const projectedAttention = attention;
   const needsAttention = item.needs_attention || Boolean(projectedAttention);
   const attentionReason =
@@ -599,7 +658,9 @@ function BoardCard({
       data-needs-attention={needsAttention || item.attention_child_count > 0 ? "true" : "false"}
       className={cn(
         "rounded-md border bg-panel shadow-[var(--atrium-shadow-panel)] motion-reduce:transition-none",
-        needsAttention || item.attention_child_count > 0
+        item.status === "backlog" && item.pending_approver_id
+          ? "border-warning-border border-l-4 bg-warning-bg"
+          : needsAttention || item.attention_child_count > 0
           ? "border-warning-border"
           : "border-subtle",
       )}
@@ -624,6 +685,11 @@ function BoardCard({
             <Badge variant={item.priority >= 5 ? "warning" : "neutral"}>
               {t("board.priorityValue", { priority: item.priority })}
             </Badge>
+            <BoardDeploymentBadge
+              api={api}
+              taskId={item.id}
+              done={item.status === "done" || item.tab === "done"}
+            />
             {needsAttention ? (
               <Badge
                 variant="warning"
@@ -643,6 +709,7 @@ function BoardCard({
               </Badge>
             ) : null}
           </span>
+          <Submission task={item} account={account} />
           {attentionReason ? (
             <span className="mt-1 block text-xs text-warning" data-board-attention-reason="true">
               {t("board.reason", { reason: attentionReason })}
@@ -695,9 +762,11 @@ function BoardCard({
           aria-label={t("board.children")}
           className="space-y-1 border-t border-subtle bg-panel-raised p-2 pl-4"
         >
-          {item.children.map((child) => (
+          {visibleChildren.map((child) => (
             <BoardChild
+              account={account}
               key={child.id}
+              api={api}
               child={child}
               attention={childAttention.get(child.id)}
             />
@@ -708,11 +777,83 @@ function BoardCard({
   );
 }
 
+function BoardDeploymentBadge({
+  api,
+  taskId,
+  done,
+}: {
+  api: HubApi;
+  taskId: string;
+  done: boolean;
+}) {
+  const { t } = useHubI18n();
+  const deploymentsQuery = useQuery({
+    queryKey: queryKeys.taskDeployments(taskId),
+    queryFn: () => api.getTaskDeployments(taskId),
+    retry: false,
+  });
+  const summary = deploymentsQuery.data;
+  if (!summary) return null;
+  const deployedEnvironments = Array.from(
+    new Set(
+      summary.deployments
+        .filter((deployment) => deployment.deployed)
+        .map((deployment) => deployment.environment_name),
+    ),
+  );
+  const hasDeployments = summary.deployments.length > 0;
+  const show = summary.deployed || summary.checkout_sync_needs_attention || hasDeployments || done;
+  if (!show) return null;
+  if (summary.deployed) {
+    return (
+      <span className="inline-flex min-w-0 items-center gap-1" data-board-deployment-wrap="true">
+        <Badge variant="success" data-board-deployment="deployed">
+          {t("environments.task.deployed")}
+        </Badge>
+        {deployedEnvironments.length > 0 ? (
+          <span
+            className="truncate text-xs text-secondary"
+            data-board-deployment-environments={deployedEnvironments.join(",")}
+            title={deployedEnvironments.join(", ")}
+          >
+            {deployedEnvironments.join(", ")}
+          </span>
+        ) : null}
+      </span>
+    );
+  }
+  if (summary.checkout_sync_needs_attention) {
+    return (
+      <span className="inline-flex min-w-0 flex-wrap items-center gap-1">
+        <Badge
+          variant="warning"
+          data-board-deployment="needs_attention"
+          title={summary.checkout_sync_message ?? undefined}
+        >
+          {t("environments.task.notDeployed")}
+        </Badge>
+        <span className="text-xs text-warning" data-board-deployment-attention="true">
+          {t("board.deployment.needsAttention")}
+        </span>
+      </span>
+    );
+  }
+  return (
+    <Badge variant="outline" data-board-deployment="not_deployed">
+      {t("environments.task.notDeployed")}
+    </Badge>
+  );
+}
+
 function BoardChild({
+  account,
+  api,
   child,
   attention,
 }: {
+  api: HubApi;
   child: BoardChildView;
+  account?: string;
   attention?: NeedsAttentionItemView;
 }) {
   const { t } = useHubI18n();
@@ -732,10 +873,16 @@ function BoardChild({
       )}
     >
       <span className="min-w-0 flex-1 truncate text-primary">{child.title}</span>
+      <Submission task={child} account={account} />
       <Badge variant={statusTone[child.status]}>{t(`status.${child.status}`)}</Badge>
       {child.priority !== 0 ? (
         <Badge variant="outline">{t("board.priorityValue", { priority: child.priority })}</Badge>
       ) : null}
+      <BoardDeploymentBadge
+        api={api}
+        taskId={child.id}
+        done={child.status === "done"}
+      />
       {needsAttention ? (
         <Badge variant="warning" data-board-attention="child" title={attentionReason} className="gap-1">
           <AlertTriangle className="size-3" aria-hidden="true" />

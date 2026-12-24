@@ -61,13 +61,17 @@ use crate::queue::{
     load_task_in_tx,
 };
 
+mod images;
+mod journey;
+
 const BRIEF_COLUMNS: &str = concat!(
-    "id, project_id, title, description, schema_version, status, graph, sketches, workspace, ",
+    "id, project_id, title, description, schema_version, status, graph, sketches, ",
+    "brief_read_workspace(id, workspace) AS workspace, ",
     "revision, approved_revision, approved_by, approved_at, archived_at, created_by, updated_by, ",
     "created_at, updated_at, is_primary, is_reference"
 );
 
-const READ_SCOPES: &[&str] = &["task:read", "project:read"];
+pub(crate) const READ_SCOPES: &[&str] = &["task:read", "project:read"];
 const WRITE_SCOPES: &[&str] = &["task:write"];
 
 /// Returns the brief router merged by [`crate::build_router`].
@@ -113,6 +117,7 @@ pub fn router() -> Router<AppState> {
             "/api/v1/projects/{project_id}/briefs/{brief_id}/conversions",
             get(list_conversions),
         )
+        .merge(images::router())
         .layer(axum::middleware::from_fn(
             crate::auth::request_context_middleware,
         ))
@@ -397,6 +402,14 @@ pub(crate) async fn mcp_update_brief_workspace_draft(
     }
     let mut content = current.content.clone();
     content.workspace = workspace;
+    journey::validate_links(
+        &mut tx,
+        project_id,
+        brief_id,
+        &mut content.workspace,
+        journey::Source::Edit(&current.content.workspace),
+    )
+    .await?;
     let content = validate_content_dto(&content)?;
     let new_revision = current
         .revision
@@ -408,7 +421,7 @@ pub(crate) async fn mcp_update_brief_workspace_draft(
     let revision_i64 = i64::try_from(new_revision).map_err(|_| ApiError::internal_error())?;
     sqlx::query(
         "UPDATE brief_documents SET title = $1, description = $2, graph = $3, sketches = $4, \
-         workspace = $5, status = $6, revision = $7, approved_revision = NULL, approved_by = NULL, \
+         workspace = brief_pack_workspace($10, $5), status = $6, revision = $7, approved_revision = NULL, approved_by = NULL, \
          approved_at = NULL, updated_by = $8, updated_at = $9 WHERE id = $10",
     )
     .bind(&content.title)
@@ -516,7 +529,8 @@ pub(crate) async fn insert_revision_in_tx(
     sqlx::query(
         "INSERT INTO brief_revisions (id, brief_id, project_id, revision, schema_version, status, \
          title, description, graph, sketches, workspace, created_by, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
+                 (SELECT workspace FROM brief_documents WHERE id = $2 AND project_id = $3), $11, $12)",
     )
     .bind(Uuid::now_v7())
     .bind(brief_id)
@@ -528,7 +542,6 @@ pub(crate) async fn insert_revision_in_tx(
     .bind(&content.description)
     .bind(Json(&content.graph))
     .bind(Json(&content.sketches))
-    .bind(Json(&content.workspace))
     .bind(created_by)
     .bind(created_at)
     .execute(tx.as_mut())
@@ -800,15 +813,24 @@ async fn create_brief(
     let body: CreateBriefRequest =
         read_json_body_with_limit(request, MAX_BRIEF_JSON_BODY_BYTES).await?;
     validate_body(&body)?;
-    let content = validate_content_dto(&body.into_content())?;
     let now = state.auth().now();
     let brief_id = Uuid::now_v7();
+    let mut draft = body.into_content();
+    journey::validate_links(
+        &mut tx,
+        project_id,
+        brief_id,
+        &mut draft.workspace,
+        journey::Source::Create,
+    )
+    .await?;
+    let content = validate_content_dto(&draft)?;
     let schema_version =
         i32::try_from(core_brief::BRIEF_SCHEMA_VERSION).map_err(|_| ApiError::internal_error())?;
     sqlx::query(
         "INSERT INTO brief_documents (id, project_id, title, description, schema_version, \
          status, graph, sketches, workspace, revision, created_by, updated_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, $8, 1, $9, $9, $10, $10)",
+         VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, brief_pack_workspace($1, $8), 1, $9, $9, $10, $10)",
     )
     .bind(brief_id)
     .bind(project_id)
@@ -951,6 +973,14 @@ async fn update_brief(
     if let Some(workspace) = body.workspace {
         content.workspace = workspace;
     }
+    journey::validate_links(
+        &mut tx,
+        project_id,
+        brief_id,
+        &mut content.workspace,
+        journey::Source::Edit(&current.content.workspace),
+    )
+    .await?;
     let content = validate_content_dto(&content)?;
     let new_revision = current
         .revision
@@ -962,7 +992,7 @@ async fn update_brief(
     let revision_i64 = i64::try_from(new_revision).map_err(|_| ApiError::internal_error())?;
     sqlx::query(
         "UPDATE brief_documents SET title = $1, description = $2, graph = $3, sketches = $4, \
-         workspace = $5, status = $6, revision = $7, approved_revision = NULL, approved_by = NULL, \
+         workspace = brief_pack_workspace($10, $5), status = $6, revision = $7, approved_revision = NULL, approved_by = NULL, \
          approved_at = NULL, updated_by = $8, updated_at = $9 WHERE id = $10",
     )
     .bind(&content.title)
@@ -1252,7 +1282,7 @@ async fn list_revisions(
     };
     let mut builder = sqlx::QueryBuilder::<Postgres>::new(
         "SELECT brief_id, project_id, revision, schema_version, status, title, description, \
-         graph, sketches, workspace, created_by, created_at FROM brief_revisions WHERE brief_id = ",
+         graph, sketches, brief_read_workspace(brief_id, workspace) AS workspace, created_by, created_at FROM brief_revisions WHERE brief_id = ",
     );
     builder.push_bind(record.id);
     if let Some(cursor) = cursor {
@@ -1334,7 +1364,7 @@ async fn restore_revision(
     let revision_i64 = i64::try_from(restore_revision).map_err(|_| ApiError::not_found())?;
     let row = sqlx::query(
         "SELECT brief_id, project_id, revision, schema_version, status, title, description, \
-         graph, sketches, workspace, created_by, created_at FROM brief_revisions \
+         graph, sketches, brief_read_workspace(brief_id, workspace) AS workspace, created_by, created_at FROM brief_revisions \
          WHERE brief_id = $1 AND revision = $2",
     )
     .bind(brief_id)
@@ -1343,7 +1373,15 @@ async fn restore_revision(
     .await
     .map_err(|error| database_error(&error))?
     .ok_or_else(ApiError::not_found)?;
-    let snapshot = map_revision_row(&row)?;
+    let mut snapshot = map_revision_row(&row)?;
+    journey::validate_links(
+        &mut tx,
+        project_id,
+        brief_id,
+        &mut snapshot.content.workspace,
+        journey::Source::Restore,
+    )
+    .await?;
     let content = validate_content_dto(&snapshot.content)?;
     let new_revision = current
         .revision
@@ -1353,7 +1391,7 @@ async fn restore_revision(
     let new_revision_i64 = i64::try_from(new_revision).map_err(|_| ApiError::internal_error())?;
     sqlx::query(
         "UPDATE brief_documents SET title = $1, description = $2, graph = $3, sketches = $4, \
-         workspace = $5, status = 'draft', revision = $6, approved_revision = NULL, \
+         workspace = brief_pack_workspace($9, $5), status = 'draft', revision = $6, approved_revision = NULL, \
          approved_by = NULL, approved_at = NULL, updated_by = $7, updated_at = $8 WHERE id = $9",
     )
     .bind(&content.title)
@@ -2108,6 +2146,8 @@ fn task_view_from_record(
             .map(atrium_contracts::ids::AutonomyProposalId::from_uuid),
         autonomy_scope: task.autonomy_scope.clone(),
         created_by: task.created_by.map(AccountId::from_uuid),
+        created_by_name: None,
+        pending_approver_id: task.pending_approver_id.map(AccountId::from_uuid),
         updated_by: task.updated_by.map(AccountId::from_uuid),
         revision: task.revision,
         created_at: timestamp_from_datetime(task.created_at)?,

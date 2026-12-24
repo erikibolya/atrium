@@ -36,9 +36,236 @@ pub enum FakeServerScenario {
     Interrupted,
 }
 
+/// Wire shape used by the fake server for one scripted usage event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FakeUsageEventFormat {
+    /// Legacy per-message usage update (`message.updated`).
+    #[default]
+    MessageUpdated,
+    /// Session-level cumulative usage snapshot (`session.usage.updated`).
+    SessionSnapshot,
+    /// Legacy completed-step part update (`message.part.updated` with `type = step-finish`).
+    StepFinish,
+    /// v2 completed-step event (`session.step.ended`).
+    SessionStepEnded,
+}
+
+/// One scripted usage event emitted on the fake `OpenCode` SSE stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct FakeUsageEvent {
+    /// Optional root JSON event `id` field (for replay/distinct event-id deduplication tests).
+    pub event_id: Option<String>,
+    /// Optional explicit SSE transport `id:` line for this event. Events without one inherit the
+    /// previous last event id at the SSE parser level but must remain distinct billed steps.
+    pub transport_id: Option<String>,
+    /// Message/step id for per-step events; `None` emits a session-level cumulative snapshot.
+    pub message_id: Option<String>,
+    /// Optional `message.part.updated` part id (for `step-finish` part replay tests).
+    pub part_id: Option<String>,
+    /// When true, `session.step.ended` carries nested `part`/`message` identity objects instead
+    /// of a top-level `assistantMessageID`.
+    pub nested_session_ids: bool,
+    /// Input tokens when present.
+    pub input_tokens: Option<u64>,
+    /// Output tokens when present.
+    pub output_tokens: Option<u64>,
+    /// Cost in micro-USD when present.
+    pub cost_micros: Option<u64>,
+    /// When true, emit the explicit micro-unit field (`cost_micros`) instead of a dollar `cost`
+    /// number in the streamed event payload.
+    pub cost_micros_field: bool,
+    /// Wire event format used to emit this observation.
+    pub format: FakeUsageEventFormat,
+    /// When true, split `message.updated` counters across the outer `properties` object and its
+    /// nested `info` object instead of putting every counter inside `info`.
+    pub split_properties_and_info: bool,
+    /// When true, split `step-finish` counters across the `part` object (input tokens) and the
+    /// outer `properties` object (output tokens and cost) instead of keeping all inside `part`.
+    pub split_part_and_properties: bool,
+    /// When true, split root-session `session.step.ended` counters across the nested `part`
+    /// object (input tokens) and the outer `data` object (output tokens and cost).
+    pub split_nested_session_part_and_data: bool,
+    /// When true, emit a legacy `message.updated` payload while omitting the nested `info.id`
+    /// (and any message identity) so the same JSON event id can be replayed once with a message
+    /// identity and once without one in the legacy wire shape.
+    pub strip_message_identity: bool,
+}
+
+impl FakeUsageEvent {
+    /// A per-message/step usage event (`message.updated`).
+    #[must_use]
+    pub fn step(
+        message_id: impl Into<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_micros: u64,
+    ) -> Self {
+        Self {
+            event_id: None,
+            transport_id: None,
+            message_id: Some(message_id.into()),
+            part_id: None,
+            nested_session_ids: false,
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_tokens),
+            cost_micros: Some(cost_micros),
+            cost_micros_field: false,
+            format: FakeUsageEventFormat::MessageUpdated,
+            split_properties_and_info: false,
+            split_part_and_properties: false,
+            split_nested_session_part_and_data: false,
+            strip_message_identity: false,
+        }
+    }
+
+    /// A partial per-message/step event preserving missing counters.
+    #[must_use]
+    pub fn partial_step(
+        message_id: impl Into<String>,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cost_micros: Option<u64>,
+    ) -> Self {
+        Self {
+            event_id: None,
+            transport_id: None,
+            message_id: Some(message_id.into()),
+            part_id: None,
+            nested_session_ids: false,
+            input_tokens,
+            output_tokens,
+            cost_micros,
+            cost_micros_field: false,
+            format: FakeUsageEventFormat::MessageUpdated,
+            split_properties_and_info: false,
+            split_part_and_properties: false,
+            split_nested_session_part_and_data: false,
+            strip_message_identity: false,
+        }
+    }
+
+    /// A session-level cumulative usage snapshot (`session.usage.updated`).
+    #[must_use]
+    pub fn session_snapshot(
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cost_micros: Option<u64>,
+    ) -> Self {
+        Self {
+            event_id: None,
+            transport_id: None,
+            message_id: None,
+            part_id: None,
+            nested_session_ids: false,
+            input_tokens,
+            output_tokens,
+            cost_micros,
+            cost_micros_field: false,
+            format: FakeUsageEventFormat::SessionSnapshot,
+            split_properties_and_info: false,
+            split_part_and_properties: false,
+            split_nested_session_part_and_data: false,
+            strip_message_identity: false,
+        }
+    }
+
+    /// Overrides the wire event format used to emit this observation.
+    #[must_use]
+    pub const fn with_format(mut self, format: FakeUsageEventFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Sets an explicit `message.part.updated` part id (for replay/deduplication tests).
+    #[must_use]
+    pub fn with_part_id(mut self, part_id: impl Into<String>) -> Self {
+        self.part_id = Some(part_id.into());
+        self
+    }
+
+    /// Sets the root JSON event `id` field for replay/distinct event-id deduplication tests.
+    #[must_use]
+    pub fn with_event_id(mut self, event_id: impl Into<String>) -> Self {
+        self.event_id = Some(event_id.into());
+        self
+    }
+
+    /// Sets an explicit SSE `id:` transport field for replay/distinct transport-id tests.
+    #[must_use]
+    pub fn with_transport_id(mut self, transport_id: impl Into<String>) -> Self {
+        self.transport_id = Some(transport_id.into());
+        self
+    }
+
+    /// Emits nested `part`/`message` identity objects on `session.step.ended` events.
+    #[must_use]
+    pub const fn with_nested_session_ids(mut self) -> Self {
+        self.nested_session_ids = true;
+        self
+    }
+
+    /// Emits the cost as the explicit micro-unit field (`cost_micros`) instead of a dollar cost.
+    #[must_use]
+    pub const fn with_micro_unit_cost_field(mut self) -> Self {
+        self.cost_micros_field = true;
+        self
+    }
+
+    /// Splits `message.updated` counters across `properties` (input tokens) and nested `info`
+    /// (output tokens and cost). Only applies to `MessageUpdated` events with a message id.
+    #[must_use]
+    pub const fn with_split_properties_and_info(mut self) -> Self {
+        self.split_properties_and_info = true;
+        self
+    }
+
+    /// Splits `step-finish` counters across the nested `part` object (input tokens) and the outer
+    /// `properties` object (output tokens and cost). Only applies to `StepFinish` events.
+    #[must_use]
+    pub const fn with_split_part_and_properties(mut self) -> Self {
+        self.split_part_and_properties = true;
+        self
+    }
+
+    /// Splits root-session `session.step.ended` counters across the nested `part` object (input
+    /// tokens) and the outer `data` object (output tokens and cost).
+    #[must_use]
+    pub const fn with_split_nested_session_part_and_data(mut self) -> Self {
+        self.split_nested_session_part_and_data = true;
+        self
+    }
+
+    /// Emits a legacy `message.updated` payload without its nested `info.id` message identity.
+    #[must_use]
+    pub const fn with_stripped_message_identity(mut self) -> Self {
+        self.strip_message_identity = true;
+        self
+    }
+}
+
+/// Shape used when the fake server reports the selected model in session stats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReportedModelShape {
+    /// Nested `model: { providerID, id }` object (baseline response shape).
+    #[default]
+    NestedObject,
+    /// Flat top-level `providerID` + `modelID` fields.
+    FlatFields,
+    /// Flat top-level `providerID` + string `model` field.
+    FlatString,
+}
+
 /// Configuration for [`FakeOpenCodeServer`].
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct FakeServerConfig {
+    /// Primary agent IDs reported by the location-scoped V2 agent catalog.
+    pub primary_agents: Vec<String>,
+    /// Simulate a cold location: only built-ins are visible on the first few reads.
+    pub builtin_only_reads: usize,
+    /// Optional Go percentages before and after the current prompt, plus the next reset in ms.
+    pub go_usage: Option<(f64, f64, i64)>,
     /// Version returned by `/api/info` and `/global/health`.
     pub version: String,
     /// Scenario scripted by the server.
@@ -61,6 +288,26 @@ pub struct FakeServerConfig {
     pub cost_micros: f64,
     /// When true, stats contain only the session id (missing fields test).
     pub stats_missing_fields: bool,
+    /// When true, stats include tokens/model/outcome but omit the `cost` field entirely
+    /// (missing-cost parsing test: must stay unknown rather than zero).
+    pub stats_missing_cost: bool,
+    /// Input tokens included in busy poll responses when present.
+    pub poll_input_tokens: Option<u64>,
+    /// Output tokens included in busy poll responses when present.
+    pub poll_output_tokens: Option<u64>,
+    /// Cost in micro-USD included in busy poll responses when present.
+    pub poll_cost_micros: Option<u64>,
+    /// When set with `stats_error_status`, only fail session stats calls at/after this zero-based
+    /// non-busy call index so poll responses can still carry observed usage first.
+    pub stats_error_from_call: Option<usize>,
+    /// Simulate a final failed status after a successful poll and transcript.
+    pub failed_outcome_from_call: Option<usize>,
+    /// Simulate a runtime that ignores session permissions.
+    pub ignore_permissions: bool,
+    /// Simulate permissions dropped after model selection.
+    pub drop_permissions_on_read: bool,
+    /// Simulate a later agent grant overriding otherwise intact session restrictions.
+    pub append_edit_on_read: bool,
     /// When false, `/api/info` returns 404 so the adapter exercises legacy `/global/health`.
     pub health_v2_available: bool,
     /// Number of initial `GET /api/session/{id}` polls that report `busy` (poll-mode tests).
@@ -69,11 +316,40 @@ pub struct FakeServerConfig {
     pub slow_hold: Duration,
     /// HTTP status returned by `POST /api/session/{id}/interrupt` (default 204).
     pub abort_status: u16,
+    /// Usage events emitted on the SSE stream after the standard text/tool events.
+    pub usage_events: Vec<FakeUsageEvent>,
+    /// When true, the `Success` stream emits its usage events and then stays open until aborted
+    /// or `slow_hold` elapses instead of sending `session.idle` (timeout/cancellation tests).
+    pub hold_after_usage: bool,
+    /// When set, `GET /api/session/{id}` (final stats) fails with this HTTP status.
+    pub stats_error_status: Option<u16>,
+    /// When true, stats report model/outcome/time but omit usage tokens/cost fields.
+    pub stats_missing_usage_fields: bool,
+    /// When true, stats split usage fields across nested `usage.tokens` (input tokens) and the
+    /// top-level `tokens` + cost fields (output tokens and cost).
+    pub stats_split_nested_and_top_level: bool,
+    /// Optional allowlist of model references (`provider/id`); when set, selecting any other
+    /// model returns HTTP 404 with a model-not-found error before any prompt is accepted.
+    pub available_models: Option<Vec<String>>,
+    /// Provider id reported by session stats as the runtime-selected model.
+    pub reported_model_provider: String,
+    /// Model id reported by session stats as the runtime-selected model.
+    pub reported_model_id: String,
+    /// Response shape used to report the runtime model identity.
+    pub reported_model_shape: ReportedModelShape,
+    /// Optional variant appended to a reported string model reference.
+    pub reported_model_variant: Option<String>,
+    /// When set, session stats responses at or after this zero-based non-busy call index omit
+    /// the `model` field entirely (runtime omits model identity regression tests).
+    pub omit_model_from_call: Option<usize>,
 }
 
 impl Default for FakeServerConfig {
     fn default() -> Self {
         Self {
+            primary_agents: vec!["build".into(), "plan".into()],
+            builtin_only_reads: 0,
+            go_usage: None,
             version: "0.15.2".to_owned(),
             scenario: FakeServerScenario::Success,
             expected_basic_auth: None,
@@ -85,10 +361,30 @@ impl Default for FakeServerConfig {
             output_tokens: 45,
             cost_micros: 12_500.0,
             stats_missing_fields: false,
+            stats_missing_cost: false,
+            poll_input_tokens: None,
+            poll_output_tokens: None,
+            poll_cost_micros: None,
+            stats_error_from_call: None,
+            failed_outcome_from_call: None,
+            ignore_permissions: false,
+            drop_permissions_on_read: false,
+            append_edit_on_read: false,
             health_v2_available: true,
             poll_busy_polls: 0,
             slow_hold: Duration::from_secs(5),
             abort_status: 204,
+            usage_events: Vec::new(),
+            hold_after_usage: false,
+            stats_error_status: None,
+            stats_missing_usage_fields: false,
+            stats_split_nested_and_top_level: false,
+            available_models: None,
+            reported_model_provider: "anthropic".to_owned(),
+            reported_model_id: "claude-test".to_owned(),
+            reported_model_shape: ReportedModelShape::NestedObject,
+            reported_model_variant: None,
+            omit_model_from_call: None,
         }
     }
 }
@@ -114,7 +410,10 @@ struct SharedState {
     abort_notify: Notify,
     aborts: AtomicUsize,
     session_gets: AtomicUsize,
+    stats_responses: AtomicUsize,
     prompt_seen: Notify,
+    usage_notify: Notify,
+    usage_streams_sent: AtomicUsize,
 }
 
 /// Local fake `OpenCode` HTTP+SSE server.
@@ -161,7 +460,10 @@ impl FakeOpenCodeServer {
             abort_notify: Notify::new(),
             aborts: AtomicUsize::new(0),
             session_gets: AtomicUsize::new(0),
+            stats_responses: AtomicUsize::new(0),
             prompt_seen: Notify::new(),
+            usage_notify: Notify::new(),
+            usage_streams_sent: AtomicUsize::new(0),
         });
         let connection_tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let accept_state = Arc::clone(&state);
@@ -243,6 +545,25 @@ impl FakeOpenCodeServer {
             .is_ok()
     }
 
+    /// Waits until at least one SSE stream has emitted its scripted usage events.
+    pub async fn wait_for_usage_events(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.state.usage_streams_sent.load(Ordering::SeqCst) > 0 {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let _ = tokio::time::timeout(
+                remaining.min(Duration::from_millis(10)),
+                self.state.usage_notify.notified(),
+            )
+            .await;
+        }
+    }
+
     /// Returns the test-only request body for the first request whose path ends with `suffix`.
     #[must_use]
     pub fn request_body_ending_with(&self, suffix: &str) -> Option<String> {
@@ -287,6 +608,53 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) -> st
         (request.method.as_str(), path_only.to_owned())
     };
     match (method, path.as_str()) {
+        ("GET", "/api/agent") => {
+            let loading = state.config.builtin_only_reads > 0
+                && state.requests.lock().is_ok_and(|requests| {
+                    requests
+                        .iter()
+                        .filter(|r| r.path.starts_with("/api/agent?"))
+                        .count()
+                        <= state.config.builtin_only_reads
+                });
+            let data: Vec<_> = state
+                .config
+                .primary_agents
+                .iter()
+                .filter(|id| !loading || matches!(id.as_str(), "build" | "plan"))
+                // A selectable primary can have write access. Also model permissions
+                // inherited from the project that a review must not broaden.
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id, "mode":"primary", "hidden":false,
+                        "permissions": [
+                            {"action":"*","resource":"*","effect":"allow"},
+                            {"action":"read","resource":"*.env","effect":"ask"},
+                            {"action":"read","resource":"restricted.txt","effect":"deny"},
+                            {"action":"edit","resource":"*","effect":"allow"},
+                            {"action":"shell","resource":"*","effect":"allow"},
+                            {"action":"subagent","resource":"*","effect":"allow"}
+                        ]
+                    })
+                })
+                .collect();
+            write_json(&mut stream, 200, "OK", &serde_json::json!({"data":data})).await?;
+        }
+        ("GET", "/api/experimental/usage/limits") if state.config.go_usage.is_some() => {
+            let (before, after, reset) = state.config.go_usage.expect("configured Go fixture");
+            let prompted = state.requests.lock().is_ok_and(|requests| {
+                requests
+                    .iter()
+                    .rev()
+                    .take_while(|r| r.path != "/api/session")
+                    .any(|r| r.path.ends_with("/prompt"))
+            });
+            let percent = if prompted { after } else { before };
+            let meter = serde_json::json!({"percent":percent,"limited":false,"resetsAt":reset});
+            let data =
+                serde_json::json!({"data":{"go":{"rolling":meter,"weekly":meter,"monthly":meter}}});
+            write_json(&mut stream, 200, "OK", &data).await?;
+        }
         ("GET", "/api/info") if state.config.health_v2_available => {
             write_json(
                 &mut stream,
@@ -342,6 +710,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) -> st
                     "data": {
                         "id": state.config.session_id,
                         "location": { "directory": directory },
+                        "permissions": body.get("permissions").filter(|_| !state.config.ignore_permissions),
                         "title": title,
                     }
                 }),
@@ -352,11 +721,45 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) -> st
             state.prompt_seen.notify_waiters();
             write_response(&mut stream, 204, "No Content", None, &[]).await?;
         }
-        ("POST", _)
-            if path.starts_with("/api/session/")
-                && (path.ends_with("/agent") || path.ends_with("/model")) =>
-        {
+        ("POST", _) if path.starts_with("/api/session/") && path.ends_with("/agent") => {
             write_response(&mut stream, 204, "No Content", None, &[]).await?;
+        }
+        ("POST", _) if path.starts_with("/api/session/") && path.ends_with("/model") => {
+            let body: serde_json::Value =
+                serde_json::from_str(&request.body).unwrap_or_else(|_| serde_json::json!({}));
+            let model = body.get("model").and_then(serde_json::Value::as_object);
+            let provider = model
+                .and_then(|value| value.get("providerID"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let id = model
+                .and_then(|value| value.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let requested = format!("{provider}/{id}");
+            let rejected = match state.config.available_models.as_ref() {
+                Some(available) => match super::config::parse_model_ref(&requested) {
+                    Ok(parsed) => !available
+                        .iter()
+                        .any(|candidate| super::config::model_ref_matches(candidate, &parsed)),
+                    Err(_) => true,
+                },
+                None => super::config::parse_model_ref(&requested).is_err(),
+            };
+            if rejected {
+                write_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &serde_json::json!({
+                        "error": "model_not_found",
+                        "message": format!("model '{requested}' is not available")
+                    }),
+                )
+                .await?;
+            } else {
+                write_response(&mut stream, 204, "No Content", None, &[]).await?;
+            }
         }
         ("POST", _) if path.starts_with("/api/session/") && path.ends_with("/interrupt") => {
             state.aborts.fetch_add(1, Ordering::SeqCst);
@@ -372,18 +775,84 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) -> st
             write_response(&mut stream, status, reason, None, &[]).await?;
         }
         ("GET", _) if path.starts_with("/api/session/") && path.ends_with("/message") => {
-            write_json(&mut stream, 200, "OK", &messages_payload(&state.config)).await?;
+            let mut messages = messages_payload(&state.config);
+            if request.path.contains("order=desc") {
+                messages["data"]
+                    .as_array_mut()
+                    .expect("test messages")
+                    .reverse();
+            }
+            write_json(&mut stream, 200, "OK", &messages).await?;
         }
         ("GET", _) if path.starts_with("/api/session/") && path.matches('/').count() == 3 => {
             let count = state.session_gets.fetch_add(1, Ordering::SeqCst);
             let busy = count < state.config.poll_busy_polls;
-            write_json(
-                &mut stream,
-                200,
-                "OK",
-                &session_payload(&state.config, busy),
-            )
-            .await?;
+            let stats_call = if busy {
+                None
+            } else {
+                Some(state.stats_responses.fetch_add(1, Ordering::SeqCst))
+            };
+            let should_error = state.config.stats_error_status.filter(|_| {
+                match state.config.stats_error_from_call {
+                    Some(from) => stats_call.is_some_and(|call| call >= from),
+                    None => true,
+                }
+            });
+            if let Some(status) = should_error {
+                let reason = match status {
+                    400 => "Bad Request",
+                    404 => "Not Found",
+                    409 => "Conflict",
+                    500 => "Internal Server Error",
+                    503 => "Service Unavailable",
+                    _ => "Status",
+                };
+                write_json(
+                    &mut stream,
+                    status,
+                    reason,
+                    &serde_json::json!({"error": "stats_unavailable"}),
+                )
+                .await?;
+            } else {
+                let mut payload = session_payload(&state.config, busy, stats_call);
+                if let Some(agent) = state.requests.lock().ok().and_then(|requests| {
+                    let selection = requests
+                        .iter()
+                        .rev()
+                        .take_while(|r| r.path != "/api/session")
+                        .find(|r| r.method == "POST" && r.path.ends_with("/agent"))?;
+                    serde_json::from_str::<serde_json::Value>(&selection.body)
+                        .ok()?
+                        .get("agent")
+                        .cloned()
+                }) {
+                    payload["data"]["agent"] = agent;
+                }
+                if !state.config.drop_permissions_on_read
+                    && !state.config.ignore_permissions
+                    && let Some(rules) = state.requests.lock().ok().and_then(|requests| {
+                        let create = requests
+                            .iter()
+                            .rev()
+                            .find(|r| r.method == "POST" && r.path == "/api/session")?;
+                        serde_json::from_str::<serde_json::Value>(&create.body)
+                            .ok()?
+                            .get("permissions")
+                            .cloned()
+                    })
+                {
+                    payload["data"]["permissions"] = rules;
+                    if state.config.append_edit_on_read
+                        && let Some(rules) = payload["data"]["permissions"].as_array_mut()
+                    {
+                        rules.push(
+                            serde_json::json!({"action":"edit","resource":"*","effect":"allow"}),
+                        );
+                    }
+                }
+                write_json(&mut stream, 200, "OK", &payload).await?;
+            }
         }
         ("GET", "/event") => {
             stream_sse(&mut stream, &state).await?;
@@ -442,44 +911,151 @@ fn messages_payload(config: &FakeServerConfig) -> serde_json::Value {
     })
 }
 
-fn session_payload(config: &FakeServerConfig, busy: bool) -> serde_json::Value {
+fn insert_usage_fields(
+    data: &mut serde_json::Map<String, serde_json::Value>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cost_micros: Option<u64>,
+) {
+    if input_tokens.is_some() || output_tokens.is_some() {
+        let mut tokens = serde_json::Map::new();
+        if let Some(input) = input_tokens {
+            tokens.insert("input".to_owned(), serde_json::json!(input));
+        }
+        if let Some(output) = output_tokens {
+            tokens.insert("output".to_owned(), serde_json::json!(output));
+        }
+        data.insert("tokens".to_owned(), serde_json::Value::Object(tokens));
+    }
+    if let Some(cost_micros) = cost_micros {
+        let rendered = format!("{}.{:06}", cost_micros / 1_000_000, cost_micros % 1_000_000);
+        let cost =
+            serde_json::from_str::<serde_json::Value>(&rendered).unwrap_or(serde_json::Value::Null);
+        data.insert("cost".to_owned(), cost);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn session_payload(
+    config: &FakeServerConfig,
+    busy: bool,
+    stats_call: Option<usize>,
+) -> serde_json::Value {
     if busy {
-        return serde_json::json!({
-            "data": {
-                "id": config.session_id,
-                "status": "busy"
-            }
-        });
+        let mut data = serde_json::Map::new();
+        data.insert("id".to_owned(), serde_json::json!(config.session_id));
+        data.insert("status".to_owned(), serde_json::json!("busy"));
+        insert_usage_fields(
+            &mut data,
+            config.poll_input_tokens,
+            config.poll_output_tokens,
+            config.poll_cost_micros,
+        );
+        return serde_json::json!({ "data": serde_json::Value::Object(data) });
     }
     if config.stats_missing_fields {
         return serde_json::json!({
             "data": { "id": config.session_id }
         });
     }
+    let cost = config.cost_micros / 1_000_000.0;
+    let omit_model = config
+        .omit_model_from_call
+        .zip(stats_call)
+        .is_some_and(|(start, call)| call >= start);
     let outcome = match config.scenario {
+        _ if config
+            .failed_outcome_from_call
+            .zip(stats_call)
+            .is_some_and(|(start, call)| call >= start) =>
+        {
+            "failed"
+        }
         FakeServerScenario::AgentError | FakeServerScenario::IdleFailed => "failed",
         FakeServerScenario::Interrupted => "interrupted",
         FakeServerScenario::Success | FakeServerScenario::Malformed | FakeServerScenario::Slow => {
             "succeeded"
         }
     };
-    let cost = config.cost_micros / 1_000_000.0;
-    serde_json::json!({
-        "data": {
-            "id": config.session_id,
-            "model": { "providerID": "anthropic", "id": "claude-test" },
-            "outcome": outcome,
-            "cost": cost,
-            "tokens": {
-                "input": config.input_tokens,
-                "output": config.output_tokens,
-                "reasoning": 3,
-                "cache": { "read": 4, "write": 5 }
-            },
-            "time": { "created": 1000, "updated": 1450 },
-            "status": if busy { "busy" } else { "idle" }
+    let mut data = serde_json::Map::new();
+    data.insert("id".to_owned(), serde_json::json!(config.session_id));
+    data.insert("outcome".to_owned(), serde_json::json!(outcome));
+    data.insert(
+        "time".to_owned(),
+        serde_json::json!({ "created": 1000, "updated": 1450 }),
+    );
+    data.insert(
+        "status".to_owned(),
+        serde_json::json!(if busy { "busy" } else { "idle" }),
+    );
+    if !config.stats_missing_usage_fields {
+        if config.stats_split_nested_and_top_level {
+            // Input tokens live on nested `usage.tokens`; output tokens and cost live at the
+            // top level of the stats object.
+            data.insert(
+                "usage".to_owned(),
+                serde_json::json!({
+                    "tokens": { "input": config.input_tokens }
+                }),
+            );
+            data.insert(
+                "tokens".to_owned(),
+                serde_json::json!({ "output": config.output_tokens }),
+            );
+        } else {
+            data.insert(
+                "tokens".to_owned(),
+                serde_json::json!({
+                    "input": config.input_tokens,
+                    "output": config.output_tokens,
+                    "reasoning": 3,
+                    "cache": { "read": 4, "write": 5 }
+                }),
+            );
         }
-    })
+        if !config.stats_missing_cost {
+            data.insert("cost".to_owned(), serde_json::json!(cost));
+        }
+    }
+    if !omit_model {
+        match config.reported_model_shape {
+            ReportedModelShape::NestedObject => {
+                data.insert(
+                    "model".to_owned(),
+                    serde_json::json!({
+                        "providerID": config.reported_model_provider.clone(),
+                        "id": config.reported_model_id.clone(),
+                    }),
+                );
+                if let Some(variant) = &config.reported_model_variant {
+                    data["model"]["variant"] = serde_json::json!(variant);
+                }
+            }
+            ReportedModelShape::FlatFields => {
+                data.insert(
+                    "providerID".to_owned(),
+                    serde_json::json!(config.reported_model_provider.clone()),
+                );
+                data.insert(
+                    "modelID".to_owned(),
+                    serde_json::json!(config.reported_model_id.clone()),
+                );
+            }
+            ReportedModelShape::FlatString => {
+                data.insert(
+                    "providerID".to_owned(),
+                    serde_json::json!(config.reported_model_provider.clone()),
+                );
+                let mut reference = config.reported_model_id.clone();
+                if let Some(variant) = config.reported_model_variant.as_deref() {
+                    reference.push('#');
+                    reference.push_str(variant);
+                }
+                data.insert("model".to_owned(), serde_json::json!(reference));
+            }
+        }
+    }
+    serde_json::json!({ "data": serde_json::Value::Object(data) })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -532,6 +1108,27 @@ async fn stream_sse(stream: &mut TcpStream, state: &Arc<SharedState>) -> std::io
                 }),
             )
             .await?;
+            for usage in &config.usage_events {
+                send_sse_json_with_id(
+                    stream,
+                    &usage_event_payload(session_id, usage),
+                    usage.transport_id.as_deref(),
+                )
+                .await?;
+            }
+            if !config.usage_events.is_empty() {
+                state.usage_streams_sent.fetch_add(1, Ordering::SeqCst);
+                state.usage_notify.notify_waiters();
+            }
+            if config.hold_after_usage {
+                if state.aborts.load(Ordering::SeqCst) == 0 {
+                    tokio::select! {
+                        () = state.abort_notify.notified() => {}
+                        () = tokio::time::sleep(config.slow_hold) => {}
+                    }
+                }
+                return Ok(());
+            }
             send_sse_json(
                 stream,
                 &serde_json::json!({
@@ -641,11 +1238,231 @@ async fn stream_sse(stream: &mut TcpStream, state: &Arc<SharedState>) -> std::io
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
+fn usage_event_payload(session_id: &str, event: &FakeUsageEvent) -> serde_json::Value {
+    let mut tokens = serde_json::Map::new();
+    if let Some(input) = event.input_tokens {
+        tokens.insert("input".to_owned(), serde_json::json!(input));
+    }
+    if let Some(output) = event.output_tokens {
+        tokens.insert("output".to_owned(), serde_json::json!(output));
+    }
+    let cost = event.cost_micros.map(|micros| {
+        if event.cost_micros_field {
+            ("cost_micros", serde_json::json!(micros))
+        } else {
+            let rendered = format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000);
+            (
+                "cost",
+                serde_json::from_str::<serde_json::Value>(&rendered)
+                    .unwrap_or(serde_json::Value::Null),
+            )
+        }
+    });
+    let mut payload = match event.format {
+        FakeUsageEventFormat::MessageUpdated => {
+            let emit_message_updated = event.message_id.is_some() || event.strip_message_identity;
+            if emit_message_updated {
+                let message_id = if event.strip_message_identity {
+                    None
+                } else {
+                    event.message_id.as_deref()
+                };
+                if event.split_properties_and_info {
+                    let mut properties = serde_json::Map::new();
+                    properties.insert("sessionID".to_owned(), serde_json::json!(session_id));
+                    if let Some(input) = event.input_tokens {
+                        properties
+                            .insert("tokens".to_owned(), serde_json::json!({ "input": input }));
+                    }
+                    let mut info = serde_json::Map::new();
+                    if let Some(message_id) = message_id {
+                        info.insert("id".to_owned(), serde_json::json!(message_id));
+                    }
+                    if let Some(output) = event.output_tokens {
+                        info.insert("tokens".to_owned(), serde_json::json!({ "output": output }));
+                    }
+                    if let Some((cost_key, cost)) = cost.clone() {
+                        info.insert(cost_key.to_owned(), cost);
+                    }
+                    properties.insert("info".to_owned(), serde_json::Value::Object(info));
+                    serde_json::json!({
+                        "type": "message.updated",
+                        "properties": serde_json::Value::Object(properties),
+                    })
+                } else {
+                    let mut info = serde_json::Map::new();
+                    if let Some(message_id) = message_id {
+                        info.insert("id".to_owned(), serde_json::json!(message_id));
+                    }
+                    if !tokens.is_empty() {
+                        info.insert("tokens".to_owned(), serde_json::Value::Object(tokens));
+                    }
+                    if let Some((cost_key, cost)) = cost {
+                        info.insert(cost_key.to_owned(), cost);
+                    }
+                    serde_json::json!({
+                        "type": "message.updated",
+                        "properties": {
+                            "sessionID": session_id,
+                            "info": serde_json::Value::Object(info),
+                        }
+                    })
+                }
+            } else {
+                session_usage_payload(session_id, tokens, cost.clone())
+            }
+        }
+        FakeUsageEventFormat::SessionSnapshot => session_usage_payload(session_id, tokens, cost),
+        FakeUsageEventFormat::StepFinish => {
+            let mut part = serde_json::Map::new();
+            if let Some(part_id) = event.part_id.as_deref() {
+                part.insert("id".to_owned(), serde_json::json!(part_id));
+            } else if let Some(message_id) = event.message_id.as_deref() {
+                part.insert(
+                    "id".to_owned(),
+                    serde_json::json!(format!("prt_step_{message_id}")),
+                );
+            }
+            if let Some(message_id) = event.message_id.as_deref() {
+                part.insert("messageID".to_owned(), serde_json::json!(message_id));
+            }
+            part.insert("sessionID".to_owned(), serde_json::json!(session_id));
+            part.insert("type".to_owned(), serde_json::json!("step-finish"));
+            if event.split_part_and_properties {
+                let mut properties = serde_json::Map::new();
+                properties.insert("sessionID".to_owned(), serde_json::json!(session_id));
+                if let Some(input) = event.input_tokens {
+                    part.insert("tokens".to_owned(), serde_json::json!({ "input": input }));
+                }
+                if let Some(output) = event.output_tokens {
+                    properties.insert("tokens".to_owned(), serde_json::json!({ "output": output }));
+                }
+                if let Some((cost_key, cost)) = cost {
+                    properties.insert(cost_key.to_owned(), cost);
+                }
+                properties.insert("part".to_owned(), serde_json::Value::Object(part));
+                serde_json::json!({
+                    "type": "message.part.updated",
+                    "properties": serde_json::Value::Object(properties),
+                })
+            } else {
+                if !tokens.is_empty() {
+                    part.insert("tokens".to_owned(), serde_json::Value::Object(tokens));
+                }
+                if let Some((cost_key, cost)) = cost {
+                    part.insert(cost_key.to_owned(), cost);
+                }
+                serde_json::json!({
+                    "type": "message.part.updated",
+                    "properties": {
+                        "sessionID": session_id,
+                        "part": serde_json::Value::Object(part),
+                    }
+                })
+            }
+        }
+        FakeUsageEventFormat::SessionStepEnded => {
+            let mut data = serde_json::Map::new();
+            data.insert("sessionID".to_owned(), serde_json::json!(session_id));
+            if event.nested_session_ids {
+                if let Some(part_id) = event.part_id.as_deref() {
+                    let mut part = serde_json::Map::new();
+                    part.insert("id".to_owned(), serde_json::json!(part_id));
+                    if let Some(message_id) = event.message_id.as_deref() {
+                        part.insert("messageID".to_owned(), serde_json::json!(message_id));
+                    }
+                    if event.split_nested_session_part_and_data
+                        && let Some(input) = event.input_tokens
+                    {
+                        part.insert("tokens".to_owned(), serde_json::json!({ "input": input }));
+                    }
+                    data.insert("part".to_owned(), serde_json::Value::Object(part));
+                } else if let Some(message_id) = event.message_id.as_deref() {
+                    data.insert(
+                        "message".to_owned(),
+                        serde_json::json!({ "id": message_id }),
+                    );
+                }
+                if let Some(message_id) = event.message_id.as_deref()
+                    && event.part_id.is_some()
+                {
+                    data.insert(
+                        "message".to_owned(),
+                        serde_json::json!({ "id": message_id }),
+                    );
+                }
+            } else if let Some(message_id) = event.message_id.as_deref() {
+                data.insert(
+                    "assistantMessageID".to_owned(),
+                    serde_json::json!(message_id),
+                );
+            }
+            if event.split_nested_session_part_and_data {
+                let mut top_level_tokens = serde_json::Map::new();
+                if let Some(output) = event.output_tokens {
+                    top_level_tokens.insert("output".to_owned(), serde_json::json!(output));
+                }
+                if !top_level_tokens.is_empty() {
+                    data.insert(
+                        "tokens".to_owned(),
+                        serde_json::Value::Object(top_level_tokens),
+                    );
+                }
+            } else if !tokens.is_empty() {
+                data.insert("tokens".to_owned(), serde_json::Value::Object(tokens));
+            }
+            if let Some((cost_key, cost)) = cost {
+                data.insert(cost_key.to_owned(), cost);
+            }
+            serde_json::json!({
+                "type": "session.step.ended",
+                "data": serde_json::Value::Object(data),
+            })
+        }
+    };
+    if let Some(event_id) = event.event_id.as_deref()
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("id".to_owned(), serde_json::json!(event_id));
+    }
+    payload
+}
+
+fn session_usage_payload(
+    session_id: &str,
+    tokens: serde_json::Map<String, serde_json::Value>,
+    cost: Option<(&str, serde_json::Value)>,
+) -> serde_json::Value {
+    let mut data = serde_json::Map::new();
+    data.insert("sessionID".to_owned(), serde_json::json!(session_id));
+    if !tokens.is_empty() {
+        data.insert("tokens".to_owned(), serde_json::Value::Object(tokens));
+    }
+    if let Some((cost_key, cost)) = cost {
+        data.insert(cost_key.to_owned(), cost);
+    }
+    serde_json::json!({
+        "type": "session.usage.updated",
+        "data": serde_json::Value::Object(data),
+    })
+}
+
 async fn send_sse_json(stream: &mut TcpStream, value: &serde_json::Value) -> std::io::Result<()> {
+    send_sse_json_with_id(stream, value, None).await
+}
+
+async fn send_sse_json_with_id(
+    stream: &mut TcpStream,
+    value: &serde_json::Value,
+    id: Option<&str>,
+) -> std::io::Result<()> {
     let payload = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
-    stream
-        .write_all(format!("data: {payload}\n\n").as_bytes())
-        .await?;
+    let frame = match id {
+        Some(id) => format!("id: {}\ndata: {payload}\n\n", id.replace(['\r', '\n'], "")),
+        None => format!("data: {payload}\n\n"),
+    };
+    stream.write_all(frame.as_bytes()).await?;
     stream.flush().await
 }
 

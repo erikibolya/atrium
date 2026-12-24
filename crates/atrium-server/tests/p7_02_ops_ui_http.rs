@@ -144,6 +144,50 @@ fn ops_ui_dir_config_defaults_and_env_override() {
 }
 
 #[tokio::test]
+async fn signed_desktop_channel_returns_current_manifest_and_signature_without_spa_fallback() {
+    let Some(db) = migrated_test_db_or_skip("ops_desktop_channel").await else {
+        return;
+    };
+    let app = TestApp::new(&db, dt(NOW), None);
+    std::fs::write(app.ui_dir.join("index.html"), "<html>Ops</html>").unwrap();
+    let dir = app.ui_dir.join("updates/dev");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, data, mime) in [
+        ("latest.json", "{\"version\":\"0.1.3\"}", "application/json"),
+        ("latest.json.sig", "signature", "application/octet-stream"),
+        (
+            "Atrium_0.1.3_x64-setup.exe",
+            "fixture",
+            "application/octet-stream",
+        ),
+    ] {
+        std::fs::write(dir.join(name), data).unwrap();
+        let response = send(
+            &app,
+            Method::GET,
+            &format!("/ops/updates/dev/{name}"),
+            HeaderMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.text, data);
+        assert_eq!(response.header("content-type"), Some(mime));
+        assert_security_headers(&response, name.starts_with("latest."));
+    }
+    for path in [
+        "/ops/updates/stable/latest.json",
+        "/ops/updates/dev/latest",
+        "/ops/updates/dev/.staging/latest.json",
+    ] {
+        let response = send(&app, Method::GET, path, HeaderMap::new(), None).await;
+        assert_eq!(response.status, StatusCode::NOT_FOUND);
+        assert!(!response.text.contains("<html>Ops"));
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn ops_ui_static_serving_csp_cache_fallback_traversal_and_safe_errors() {
     let Some(db) = migrated_test_db_or_skip(
         "ops_ui_static_serving_csp_cache_fallback_traversal_and_safe_errors",

@@ -45,6 +45,8 @@ pub const SUPERVISOR_BASE_PROJECT_SLOTS_ENV: &str = "ATRIUM_SUPERVISOR_BASE_PROJ
 pub const WORKER_OFFLINE_AFTER_MS_ENV: &str = "ATRIUM_WORKER_OFFLINE_AFTER_MS";
 /// Environment variable configuring the default agent/OpenCode wall timeout in milliseconds.
 pub const AGENT_TIMEOUT_MS_ENV: &str = "ATRIUM_AGENT_TIMEOUT_MS";
+/// Environment variable configuring the Ready long-wait incident threshold in milliseconds.
+pub const SUPERVISOR_READY_WAIT_MS_ENV: &str = "ATRIUM_SUPERVISOR_READY_WAIT_MS";
 /// Environment variable overriding the built Atrium Ops static UI directory (`ATRIUM_OPS_UI_DIR`).
 pub const OPS_UI_DIR_ENV: &str = "ATRIUM_OPS_UI_DIR";
 
@@ -74,6 +76,8 @@ pub const DEFAULT_SUPERVISOR_WAKE_FALLBACK_MS: u64 = 5_000;
 pub const DEFAULT_DEPLOY_DRAIN_TIMEOUT_MS: u32 = 60_000;
 /// Default worker heartbeat staleness threshold in milliseconds (5 minutes).
 pub const DEFAULT_WORKER_OFFLINE_AFTER_MS: u64 = 300_000;
+/// Default Ready long-wait incident threshold in milliseconds (5 minutes).
+pub const DEFAULT_SUPERVISOR_READY_WAIT_MS: u64 = 300_000;
 
 /// Validated server configuration.
 ///
@@ -94,6 +98,7 @@ pub struct ServerConfig {
     supervisor_base_project_slots: Option<u32>,
     worker_offline_after_ms: u64,
     agent_timeout_ms: u64,
+    supervisor_ready_wait_ms: u64,
     ops_ui_dir: PathBuf,
     ai_provider: ProviderConfig,
     preview: PreviewConfig,
@@ -192,6 +197,11 @@ impl ServerConfig {
             DEFAULT_AGENT_TIMEOUT_MS,
             MAX_AGENT_TIMEOUT_MS,
         )?;
+        let supervisor_ready_wait_ms = parse_positive_u64(
+            SUPERVISOR_READY_WAIT_MS_ENV,
+            lookup_value(&lookup, SUPERVISOR_READY_WAIT_MS_ENV).as_deref(),
+            DEFAULT_SUPERVISOR_READY_WAIT_MS,
+        )?;
         let ops_ui_dir =
             lookup_value(&lookup, OPS_UI_DIR_ENV).map_or_else(default_ops_ui_dir, PathBuf::from);
         let ai_provider = parse_ai_provider(&lookup)?;
@@ -218,6 +228,7 @@ impl ServerConfig {
             supervisor_base_project_slots,
             worker_offline_after_ms,
             agent_timeout_ms,
+            supervisor_ready_wait_ms,
             ops_ui_dir,
             ai_provider,
             preview,
@@ -324,6 +335,12 @@ impl ServerConfig {
         }
     }
 
+    /// Ready long-wait incident threshold in milliseconds.
+    #[must_use]
+    pub const fn supervisor_ready_wait_ms(&self) -> u64 {
+        self.supervisor_ready_wait_ms
+    }
+
     /// Configured directory holding the built Atrium Ops static UI (`apps/ops/dist` by default).
     #[must_use]
     pub fn ops_ui_dir(&self) -> &Path {
@@ -400,6 +417,7 @@ impl fmt::Debug for ServerConfig {
             )
             .field("worker_offline_after_ms", &self.worker_offline_after_ms)
             .field("agent_timeout_ms", &self.agent_timeout_ms)
+            .field("supervisor_ready_wait_ms", &self.supervisor_ready_wait_ms)
             .field("ops_ui_dir", &self.ops_ui_dir)
             .field("ai_provider", &self.ai_provider)
             .field("preview", &self.preview)

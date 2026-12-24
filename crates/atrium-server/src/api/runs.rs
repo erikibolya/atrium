@@ -48,21 +48,21 @@ use crate::api::access::{
     Actor, authorize_project, load_run_authorized, map_queue_error, require_actor,
 };
 use crate::api::http::{
-    CursorPosition, check_expected_revision, conflict_error, database_error, datetime_from_micros,
-    datetime_micros, decode_cursor, encode_cursor, invalid_query_value, json_ok, parse_if_match,
-    parse_path_uuid, parse_query_pairs, parse_query_u32, parse_query_u64, parse_query_uuid,
-    query_validation_failed, read_json_body, read_json_body_or_default, reject_unknown_query,
-    single_query_value, timestamp_from_datetime, validate_body,
+    CursorPosition, check_expected_revision, database_error, datetime_from_micros, datetime_micros,
+    decode_cursor, encode_cursor, invalid_query_value, json_ok, parse_if_match, parse_path_uuid,
+    parse_query_pairs, parse_query_u32, parse_query_u64, parse_query_uuid, query_validation_failed,
+    read_json_body, read_json_body_or_default, reject_unknown_query, single_query_value,
+    timestamp_from_datetime, validate_body,
 };
 use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::queue::rows::{EVENT_COLUMNS, RUN_COLUMNS, map_event_row, map_run_row};
+use crate::queue::rows::{EVENT_COLUMNS, map_event_row, map_run_row};
 use crate::queue::{
     QueueService, ReviewDecisionRecord, ReviewDecisionSource, ReviewDecisionVerdict, RunRecord,
-    RunTransitionInput, lock_run_in_tx, parse_run_status, transition_run_in_tx,
+    lock_run_in_tx, parse_run_status,
 };
-use sqlx::{Postgres, QueryBuilder, Row};
+use sqlx::Row;
 
 const RUN_LIST_LIMIT_DEFAULT: u32 = 50;
 
@@ -124,6 +124,14 @@ pub(crate) fn run_view(run: &RunRecord, project_id: Uuid) -> ApiResult<RunView> 
         verify_exit_code: run.verify_exit_code,
         verify_output: run.verify_output.clone(),
         usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),
+        escalation: crate::runs::run_escalation_view(run),
+        agent_model: run.agent_model.clone(),
+        agent_model_source: run.agent_model_source.clone(),
+        agent_team_id: run.agent_team_id.map(|value| value.to_string()),
+        reviewer_model: run.reviewer_model.clone(),
+        reviewer_model_source: run.reviewer_model_source.clone(),
+        reviewer_agent_id: run.reviewer_agent_id.map(|value| value.to_string()),
+        reviewer_team_id: run.reviewer_team_id.map(|value| value.to_string()),
         started_at: run.started_at.map(timestamp_from_datetime).transpose()?,
         finished_at: run.finished_at.map(timestamp_from_datetime).transpose()?,
         created_at: timestamp_from_datetime(run.created_at)?,
@@ -299,9 +307,17 @@ async fn load_prompt_evidence(
     }))
 }
 
-fn extract_latest_result_fields(
-    result: &Value,
-) -> (Vec<String>, Option<String>, bool, Option<u64>) {
+#[derive(Default)]
+struct LatestResultFields {
+    changed_files: Vec<String>,
+    diff_stat: Option<String>,
+    timed_out: bool,
+    duration_ms: Option<u64>,
+    agent_model: Option<String>,
+    reviewer_model: Option<String>,
+}
+
+fn extract_latest_result_fields(result: &Value) -> LatestResultFields {
     let inner = find_task_result_value(result).unwrap_or(result);
     let changed_files = inner
         .get("changed_files")
@@ -324,7 +340,26 @@ fn extract_latest_result_fields(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let duration_ms = inner.get("duration_ms").and_then(Value::as_u64);
-    (changed_files, diff_stat, timed_out, duration_ms)
+    let agent_model = crate::runs::evidence::runtime_model_evidence(
+        inner
+            .get("agent")
+            .and_then(|agent| agent.get("model"))
+            .and_then(Value::as_str),
+    );
+    let reviewer_model = crate::runs::evidence::runtime_model_evidence(
+        inner
+            .get("reviewer")
+            .and_then(|reviewer| reviewer.get("model"))
+            .and_then(Value::as_str),
+    );
+    LatestResultFields {
+        changed_files,
+        diff_stat,
+        timed_out,
+        duration_ms,
+        agent_model,
+        reviewer_model,
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -343,17 +378,33 @@ async fn build_run_detail(
 
     let latest_result_row: Option<Value> = sqlx::query_scalar(
         "SELECT result FROM worker_commands \
-         WHERE run_id = $1 AND result IS NOT NULL \
+         WHERE run_id = $1 AND kind = 'run_task' AND result IS NOT NULL \
          ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(run.id)
     .fetch_optional(state.pool())
     .await
     .map_err(|error| database_error(&error))?;
-    let (changed_files, diff_stat, timed_out, duration_ms) = latest_result_row.as_ref().map_or(
-        (Vec::new(), None, false, None),
-        extract_latest_result_fields,
-    );
+    let LatestResultFields {
+        changed_files,
+        diff_stat,
+        timed_out,
+        duration_ms,
+        agent_model,
+        reviewer_model,
+    } = latest_result_row
+        .as_ref()
+        .map_or_else(LatestResultFields::default, extract_latest_result_fields);
+    let failure_message = latest_result_row
+        .as_ref()
+        .and_then(crate::runs::failure::stored_result_failure_message);
+    let provider_auth_required = crate::runs::failure::run_provider_auth_required_for_evidence(
+        state.pool(),
+        run.id,
+        latest_result_row.as_ref(),
+    )
+    .await
+    .map_err(map_queue_error)?;
     let (summary, reviewer_summary) = latest_result_row
         .as_ref()
         .map_or((None, None), extract_run_summaries);
@@ -416,7 +467,8 @@ async fn build_run_detail(
         (Some(class), Some(reason)) => Some(FailureSummaryView {
             class: WireFailureClass::from(class),
             reason: WireFailureReason::from(reason),
-            message: None,
+            message: failure_message,
+            provider_auth_required,
         }),
         _ => None,
     };
@@ -437,6 +489,8 @@ async fn build_run_detail(
         prompt,
         verify,
         review,
+        agent_model,
+        reviewer_model,
         usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),
         failure,
         artifacts,
@@ -488,18 +542,10 @@ async fn list_project_runs(
         None => Vec::new(),
     };
     let task_id = parse_query_uuid(&params, "task_id")?;
-    if let Some(task_id) = task_id {
-        let exists: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM tasks WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
-        )
-        .bind(task_id)
-        .bind(project_id)
-        .fetch_optional(state.pool())
-        .await
-        .map_err(|error| database_error(&error))?;
-        if exists.is_none() {
-            return Err(ApiError::not_found());
-        }
+    if let Some(task_id) = task_id
+        && actor.task_project(state.pool(), task_id).await? != project_id
+    {
+        return Err(ApiError::not_found());
     }
     let limit = parse_query_u32(&params, "limit")?.unwrap_or(RUN_LIST_LIMIT_DEFAULT);
     if !(1..=200).contains(&limit) {
@@ -522,13 +568,7 @@ async fn list_project_runs(
         .map(|raw| decode_cursor(raw, &scope))
         .transpose()?;
 
-    let mut builder = QueryBuilder::<Postgres>::new(format!(
-        "SELECT {RUN_COLUMNS} FROM runs \
-         WHERE task_id IN (SELECT id FROM tasks WHERE project_id = "
-    ));
-    builder
-        .push_bind(project_id)
-        .push(" AND deleted_at IS NULL)");
+    let mut builder = actor.runs_query(project_id);
     if let Some(task_id) = task_id {
         builder.push(" AND task_id = ").push_bind(task_id);
     }
@@ -566,6 +606,7 @@ async fn list_project_runs(
         });
         items.push(run_view(&run, project_id)?);
     }
+    actor.scope_run_views(state.pool(), &mut items).await?;
     let next_cursor = if has_more {
         last_cursor
             .map(|position| encode_cursor(&scope, position))
@@ -586,8 +627,11 @@ async fn get_run(
     let run_id = parse_path_uuid(&run_id)?;
     let access =
         load_run_authorized(&state, &actor, run_id, Capability::RunRead, &["run:read"]).await?;
-    let detail =
+    let mut detail =
         build_run_detail(&state, &access.run, access.task.id, access.task.project_id).await?;
+    actor
+        .scope_run_views(state.pool(), std::slice::from_mut(&mut detail.run))
+        .await?;
     json_ok(&detail, Some(access.run.revision))
 }
 
@@ -701,80 +745,51 @@ async fn cancel_run(
     .await?;
     let body: RunCancelRequest = read_json_body_or_default(request).await?;
     validate_body(&body)?;
-    check_expected_revision(None, if_match, access.run.revision)?;
     let now = state.auth().now();
-    if access.run.status == atrium_core::RunStatus::Cancelled {
-        let response = RunCancelResponse {
-            run: run_view(&access.run, access.task.project_id)?,
-        };
-        return json_ok(&response, Some(access.run.revision));
-    }
-    if access.run.status.is_terminal() {
-        return Err(conflict_error("Run already finished."));
-    }
-
     let mut tx = state
         .pool()
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
+    // Match claim and completion lock order, including a replacement merge
+    // queued by a concurrent completion. Cancel only this run's commands.
+    let locks = crate::queue::tx::lock_cancellation_in_tx(&mut tx, access.task.id)
+        .await
+        .map_err(map_queue_error)?;
     let run = lock_run_in_tx(&mut tx, run_id)
         .await
         .map_err(map_queue_error)?
         .ok_or_else(ApiError::not_found)?;
+    actor.require_run_teams(&locks.task, &run)?;
+    check_expected_revision(None, if_match, run.revision)?;
     if run.status == atrium_core::RunStatus::Cancelled {
-        tx.commit().await.map_err(|error| database_error(&error))?;
-        let response = RunCancelResponse {
-            run: run_view(&run, access.task.project_id)?,
-        };
-        return json_ok(&response, Some(run.revision));
+        return cancel_response(tx, &actor, &run, locks.task.project_id).await;
     }
-    if run.status.is_terminal() {
-        return Err(conflict_error("Run already finished."));
-    }
-    let active_command_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM worker_commands \
-         WHERE run_id = $1 AND status IN ('queued', 'claimed', 'running') \
-         ORDER BY created_at ASC, id ASC FOR UPDATE",
-    )
-    .bind(run_id)
-    .fetch_all(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    for command_id in active_command_ids {
-        crate::queue::tx::cancel_command_in_tx(&mut tx, command_id, actor.queue_actor(), now)
-            .await
-            .map_err(map_queue_error)?;
-    }
-    if !run
-        .status
-        .can_transition_to(atrium_core::RunStatus::Cancelled)
-    {
-        return Err(conflict_error(
-            "Run cannot be cancelled from its current status.",
-        ));
-    }
-    let updated = transition_run_in_tx(
+    let updated = crate::queue::tx::stop_locked_run_in_tx(
         &mut tx,
-        &RunTransitionInput {
-            run_id,
-            expected_status: Some(run.status),
-            expected_revision: Some(run.revision),
-            to: atrium_core::RunStatus::Cancelled,
-            failure_reason: None,
-            failure_feedback: None,
-            failure_message: None,
-            actor: actor.queue_actor(),
-            now,
-        },
+        &locks,
+        &run,
+        body.reason.as_deref(),
+        actor.queue_actor(),
+        now,
     )
     .await
     .map_err(map_queue_error)?;
+    cancel_response(tx, &actor, &updated, locks.task.project_id).await
+}
+
+async fn cancel_response(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &Actor<'_>,
+    run: &RunRecord,
+    project_id: Uuid,
+) -> ApiResult<Response> {
+    let mut view = run_view(run, project_id)?;
+    actor
+        .scope_run_views(tx.as_mut(), std::slice::from_mut(&mut view))
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
-    let response = RunCancelResponse {
-        run: run_view(&updated, access.task.project_id)?,
-    };
-    json_ok(&response, Some(updated.revision))
+    json_ok(&RunCancelResponse { run: view }, Some(run.revision))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -808,6 +823,7 @@ async fn submit_review(
             expected_revision: if_match,
             context: crate::review::HumanReviewContext {
                 request_id: Some(context.request_id),
+                allowed_team_ids: actor.allowed_team_ids(),
                 ip_address: context.ip_address.clone(),
                 user_agent: context.user_agent.clone(),
                 token_id: actor

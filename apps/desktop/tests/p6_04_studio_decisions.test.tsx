@@ -11,7 +11,6 @@ import {
 import {
   STUDIO_PROJECT_ID,
   STUDIO_STUDY_ID,
-  STUDIO_TASK_ID,
   STUDIO_VARIANT_A_ID,
   STUDIO_VARIANT_B_ID,
   createFakeStudioApi,
@@ -78,11 +77,12 @@ describe("Studio decisions, handoff and human-only gating", () => {
         "No merge is triggered; design branches and tasks never automerge.",
       ),
     ).toBeInTheDocument();
-    const handoffCheckbox = within(dialog).getByRole("checkbox");
-    expect(handoffCheckbox).toBeChecked();
     expect(
-      within(dialog).getByText("Create Implementation task (handoff) after approval"),
+      within(dialog).getByText(/Approving a variant creates and queues one linked Implementation task/),
     ).toBeInTheDocument();
+    expect(within(dialog).queryByRole("checkbox")).toBeNull();
+    // Nothing is handed off before the explicit human confirmation.
+    expect(api.state.handoffs[STUDIO_STUDY_ID]).toBeNull();
 
     await user.click(within(dialog).getByRole("button", { name: "Confirm decision" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -103,8 +103,9 @@ describe("Studio decisions, handoff and human-only gating", () => {
     const handoff = api.state.handoffs[STUDIO_STUDY_ID];
     expect(handoff).not.toBeNull();
     expect(handoff?.implementation_task.title).toContain("Tablet 768");
+    expect(handoff?.implementation_task.status).toBe("ready");
 
-    // Rendered link to the created Implementation task and notice.
+    // Rendered link to the created/queued Implementation task and notice.
     const result = await waitFor(() => {
       const node = document.querySelector('[data-handoff-result="true"]') as HTMLElement | null;
       expect(node).not.toBeNull();
@@ -116,6 +117,21 @@ describe("Studio decisions, handoff and human-only gating", () => {
     ).toBeInTheDocument();
     expect(result.querySelector("[data-handoff-task-id]")?.getAttribute("data-handoff-task-id")).toBe(
       handoff?.implementation_task.id,
+    );
+    expect(
+      result.querySelector("[data-handoff-task-status]")?.getAttribute("data-handoff-task-status"),
+    ).toBe("ready");
+    expect(within(result).getByText("Implementation task status: Queued")).toBeInTheDocument();
+    expect(
+      result.querySelector("[data-handoff-open-task]")?.getAttribute("data-deep-link"),
+    ).toContain(`window=hub`);
+    expect(
+      result.querySelector("[data-handoff-open-task]")?.getAttribute("data-deep-link"),
+    ).toContain(`task_id=${handoff?.implementation_task.id}`);
+    const deepLink = within(result).getByRole("link", { name: "Task link" });
+    expect(deepLink).toHaveAttribute(
+      "href",
+      `atrium://open?window=hub&project_id=${STUDIO_PROJECT_ID}&task_id=${handoff?.implementation_task.id}`,
     );
     expect(
       document.querySelector('[data-studio-notice="studio.decision.handoffCreated"]'),
@@ -133,32 +149,37 @@ describe("Studio decisions, handoff and human-only gating", () => {
     ).toContain("Variant approved");
   });
 
-  it("approves without handoff, then creates the implementation task through the explicit handoff action", async () => {
+  it("requires explicit human confirmation before approval creates and queues the implementation task", async () => {
     const user = userEvent.setup();
     const api = createFakeStudioApi();
-    const openTask = vi.fn();
-    renderStudy(api, { runtime: { openTask } });
+    renderStudy(api);
     await openDecisionTab(user);
 
     await user.click(screen.getByRole("button", { name: "Approve variant" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("checkbox"));
-    expect(within(dialog).getByRole("checkbox")).not.toBeChecked();
-    await user.click(within(dialog).getByRole("button", { name: "Confirm decision" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-
-    expect(api.state.studies[STUDIO_STUDY_ID]?.state).toBe("approved");
     expect(api.state.handoffs[STUDIO_STUDY_ID]).toBeNull();
-    expect(await screen.findByText(/Variant approved\. Create the Implementation task/)).toBeInTheDocument();
-    const createButton = screen.getByRole("button", { name: "Create implementation task" });
-    await user.click(createButton);
+    // Cancelling the confirmation leaves the study unapproved with no handoff task.
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.state.studies[STUDIO_STUDY_ID]?.state).toBe("variants_ready");
+    expect(api.state.handoffs[STUDIO_STUDY_ID]).toBeNull();
+    expect(api.calls.some((call) => call.method === "createVariantDecision")).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: "Approve variant" }));
+    const confirmed = await screen.findByRole("dialog");
+    await user.click(within(confirmed).getByRole("button", { name: "Confirm decision" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.state.studies[STUDIO_STUDY_ID]?.state).toBe("approved");
+    const handoff = api.state.handoffs[STUDIO_STUDY_ID];
+    expect(handoff).not.toBeNull();
+    expect(handoff?.implementation_task.status).toBe("ready");
     const result = await waitFor(() => {
       const node = document.querySelector('[data-handoff-result="true"]') as HTMLElement | null;
       expect(node).not.toBeNull();
       return node as HTMLElement;
     });
-    expect(api.state.handoffs[STUDIO_STUDY_ID]).not.toBeNull();
-    expect(within(result).getByRole("button", { name: "Open task" })).toBeInTheDocument();
+    expect(within(result).getByText("Implementation task created")).toBeInTheDocument();
+    expect(within(result).queryByRole("button", { name: /merge/i })).toBeNull();
   });
 
   it("requires feedback for reject and request-revision before calling the API", async () => {
@@ -228,23 +249,23 @@ describe("Studio decisions, handoff and human-only gating", () => {
     );
   });
 
-  it("handles handoff failure after approval and lets the human retry", async () => {
+  it("surfaces a handoff load failure after approval and lets the human retry", async () => {
     const user = userEvent.setup();
     const api = createFakeStudioApi();
-    api.failNext.createHandoff = new StudioApiError(409, {
-      code: "conflict",
-      message: "A handoff already exists.",
-    });
     renderStudy(api);
     await openDecisionTab(user);
+    api.failNext.getHandoff = new StudioApiError(0, {
+      code: "network_error",
+      message: "Network request failed.",
+      retryable: true,
+    });
     await user.click(screen.getByRole("button", { name: "Approve variant" }));
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Confirm decision" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    // Decision persisted even though handoff failed.
+    // Decision persisted and the server created the handoff; the UI shows a retryable error.
     expect(api.state.studies[STUDIO_STUDY_ID]?.state).toBe("approved");
     expect(api.state.decisions[STUDIO_STUDY_ID]).toHaveLength(1);
-    expect(api.state.handoffs[STUDIO_STUDY_ID]).toBeNull();
     const handoffError = await waitFor(() => {
       const node = document.querySelector('[data-handoff-error="true"]') as HTMLElement | null;
       expect(node).not.toBeNull();

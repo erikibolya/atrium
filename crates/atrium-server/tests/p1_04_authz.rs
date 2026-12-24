@@ -24,7 +24,8 @@ const ALL_PROJECT_ROLES: [ProjectRole; 4] = [
 fn expected_viewer_tester_capabilities() -> BTreeSet<Capability> {
     use Capability::{
         AgentRead, ArtifactRead, CaptureRead, CaptureWrite, CommentWrite, DesignRead,
-        KnowledgeRead, MembershipRead, ProjectEventsRead, ProjectRead, RoleRead, RunRead, TaskRead,
+        EnvironmentRead, KnowledgeRead, MembershipRead, ProjectEventsRead, ProjectRead, RoleRead,
+        RunRead, TaskRead,
     };
     [
         ProjectRead,
@@ -39,6 +40,7 @@ fn expected_viewer_tester_capabilities() -> BTreeSet<Capability> {
         CaptureWrite,
         CommentWrite,
         DesignRead,
+        EnvironmentRead,
         KnowledgeRead,
     ]
     .into_iter()
@@ -56,6 +58,7 @@ fn expected_member_capabilities() -> BTreeSet<Capability> {
         Capability::DesignWrite,
         Capability::DesignDecide,
         Capability::KnowledgePropose,
+        Capability::EnvironmentDeploy,
     ]);
     set
 }
@@ -71,6 +74,8 @@ fn expected_manager_capabilities() -> BTreeSet<Capability> {
         Capability::RoleManage,
         Capability::AgentManage,
         Capability::KnowledgeApprove,
+        Capability::EnvironmentApprove,
+        Capability::EnvironmentManage,
     ]);
     set
 }
@@ -117,6 +122,7 @@ fn capability_catalog_is_complete_and_unique() {
             Capability::ArtifactRead,
             Capability::CaptureRead,
             Capability::DesignRead,
+            Capability::EnvironmentRead,
             Capability::KnowledgeRead,
         ]
         .into_iter()

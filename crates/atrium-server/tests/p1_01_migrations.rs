@@ -265,6 +265,7 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "project_id",
             "account_id",
             "role",
+            "task_approver_id",
             "created_by",
             "created_at",
             "updated_at",
@@ -309,6 +310,8 @@ fn expected_columns() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "desk_index",
             "model",
             "avatar",
+            // Added additively by forward migration 0049_designer_orchestrator_singleton.sql.
+            "system_managed",
         ]),
     );
     tables.insert(
@@ -1400,6 +1403,29 @@ async fn timestamps_default_to_utc() {
     assert_eq!(column_type, "timestamp with time zone");
 
     db.cleanup().await.expect("cleanup test database");
+}
+
+#[tokio::test]
+async fn fixture_drop_finishes_cleanup_before_the_test_process_exits() {
+    let Some(observer) = empty_test_db_or_skip("fixture_drop_observer").await else {
+        return;
+    };
+    let db = empty_test_db_or_skip("fixture_drop_target").await.unwrap();
+    let name = db.name().to_owned();
+    let exists = async || {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM pg_database WHERE datname=$1)")
+            .bind(&name)
+            .fetch_one(observer.pool())
+            .await
+            .unwrap()
+    };
+    assert!(exists().await);
+    drop(db);
+    assert!(
+        !exists().await,
+        "last test left its temporary database behind"
+    );
+    observer.cleanup().await.unwrap();
 }
 
 #[tokio::test]

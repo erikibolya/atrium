@@ -9,6 +9,7 @@ import {
   loadBoardFixture,
   makePreferences,
   makeProject,
+  makeRunEvents,
 } from "./p6_03_fakes";
 
 function jsonResponse(body: unknown, init: { status?: number; etag?: string } = {}) {
@@ -21,6 +22,39 @@ function jsonResponse(body: unknown, init: { status?: number; etag?: string } = 
 }
 
 describe("Hub injectable API client (wire contract alignment)", () => {
+  it("only stops the run revision shown when the operator opened the dialog", async () => {
+    const calls: RequestInit[] = [];
+    const api = createHubApi(createFetchTransport({
+      baseUrl: "https://atrium.example.test",
+      fetchImpl: async (url, init) => {
+        expect(String(url)).toBe("https://atrium.example.test/api/v1/runs/run-1/cancel");
+        calls.push(init!);
+        return jsonResponse({ error: { code: "revision_conflict", details: { revision: 6 } } }, { status: 409 });
+      },
+    }));
+    await expect(api.cancelRun("run-1", "Pause for inspection", 5))
+      .rejects.toMatchObject({ status: 409, code: "revision_conflict", revision: 6 });
+    expect(new Headers(calls[0]?.headers).get("If-Match")).toBe('W/"5"');
+    expect(JSON.parse(String(calls[0]?.body))).toEqual({ reason: "Pause for inspection" });
+  });
+
+  it("rejects partial or cross-project board pages before caching them", async () => {
+    const snapshot = loadBoardFixture();
+    for (const body of [
+      { ...snapshot, counts: undefined },
+      { ...snapshot, counts: { ...snapshot.counts, backlog: null } },
+      { ...snapshot, items: null },
+      { ...snapshot, project_id: "another-project" },
+    ]) {
+      const api = createHubApi(createFetchTransport({
+        baseUrl: "https://atrium.example.test",
+        fetchImpl: async () => jsonResponse(body),
+      }));
+      await expect(api.getBoard(snapshot.project_id, { tab: "queued", cursor: "next" }))
+        .rejects.toMatchObject({ status: 502, code: "invalid_server_response" });
+    }
+  });
+
   it("builds strict snake_case paths/queries and delegates auth/CSRF headers to the shell", async () => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const fixture = loadBoardFixture();
@@ -315,6 +349,113 @@ describe("Hub injectable API client (wire contract alignment)", () => {
       url: `/api/v1/projects/${project.id}`,
       method: "DELETE",
     });
+  });
+
+  it("follows run event pagination cursors so late recovery events are loaded", async () => {
+    const [started] = makeRunEvents();
+    const recovery = {
+      ...makeRunEvents()[1]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ec2",
+      seq: 120,
+      type: "run.event",
+      payload: {
+        event_type: "run.infrastructure_failure",
+        failure_class: "infrastructure",
+        failure_reason: "lease_expired",
+        outcome: "auto_takeover",
+        task_status: "ready",
+        next_command_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ed2",
+      },
+    };
+    const urls: string[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes("cursor=cursor-page-2")) {
+        return jsonResponse({ items: [recovery], has_more: false });
+      }
+      return jsonResponse({
+        items: [started],
+        has_more: true,
+        next_cursor: "cursor-page-2",
+      });
+    });
+    const api = createHubApi(
+      createFetchTransport({
+        baseUrl: "https://atrium.example.test",
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      }),
+    );
+
+    const events = await api.listRunEvents("run-1");
+    expect(events.map((event) => event.seq)).toEqual([1, 120]);
+    expect(events.at(-1)?.payload.outcome).toBe("auto_takeover");
+    expect(urls).toEqual([
+      "https://atrium.example.test/api/v1/runs/run-1/events?limit=50",
+      "https://atrium.example.test/api/v1/runs/run-1/events?limit=50&cursor=cursor-page-2",
+    ]);
+  });
+
+  it("loads every run event page past the former fixed page cap and stops on a repeated cursor", async () => {
+    const [template] = makeRunEvents();
+    const urls: string[] = [];
+    const pageCount = 25;
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      urls.push(url);
+      const match = /[?&]cursor=page-(\d+)/.exec(url);
+      const page = match ? Number(match[1]) : 1;
+      const item = {
+        ...template!,
+        id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e${String(page).padStart(2, "0")}`,
+        seq: page,
+      };
+      return jsonResponse({
+        items: [item],
+        has_more: page < pageCount,
+        next_cursor: page < pageCount ? `page-${page + 1}` : undefined,
+      });
+    });
+    const api = createHubApi(
+      createFetchTransport({
+        baseUrl: "https://atrium.example.test",
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      }),
+    );
+
+    const events = await api.listRunEvents("run-1");
+    expect(events).toHaveLength(pageCount);
+    expect(events.map((event) => event.seq)).toEqual(
+      Array.from({ length: pageCount }, (_, index) => index + 1),
+    );
+    expect(urls).toHaveLength(pageCount);
+
+    const repeatedUrls: string[] = [];
+    const repeatedFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      repeatedUrls.push(url);
+      if (url.includes("cursor=stuck")) {
+        return jsonResponse({
+          items: [{ ...template!, seq: 2 }],
+          has_more: true,
+          next_cursor: "stuck",
+        });
+      }
+      return jsonResponse({
+        items: [{ ...template!, seq: 1 }],
+        has_more: true,
+        next_cursor: "stuck",
+      });
+    });
+    const repeatedApi = createHubApi(
+      createFetchTransport({
+        baseUrl: "https://atrium.example.test",
+        fetchImpl: repeatedFetch as unknown as typeof fetch,
+      }),
+    );
+    const repeatedEvents = await repeatedApi.listRunEvents("run-1");
+    expect(repeatedEvents.map((event) => event.seq)).toEqual([1, 2]);
+    expect(repeatedUrls).toHaveLength(2);
   });
 
   it("exposes a deterministic fake API contract used by the UI tests", async () => {

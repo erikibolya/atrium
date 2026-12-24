@@ -100,8 +100,14 @@ async fn get_board(
         return Err(ApiError::not_found());
     }
     let server_time = timestamp_from_datetime(state.auth().now())?;
-    let snapshot =
-        service::load_board_snapshot_in_tx(&mut tx, project_id, &query, server_time).await?;
+    let snapshot = service::scoped_board_in_tx(
+        &mut tx,
+        project_id,
+        &query,
+        server_time,
+        actor.allowed_team_ids().as_deref(),
+    )
+    .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     snapshot_response(&snapshot, snapshot.revision, snapshot.as_of_seq)
 }
@@ -132,6 +138,7 @@ async fn get_task_children(
         BOARD_READ_SCOPES,
     )
     .await?;
+    actor.require_team(task.team_id)?;
     let params = parse_query_pairs(request.uri());
     reject_unknown_query(&params, CHILDREN_QUERY_PARAMS)?;
     let limit_raw = match single_query_value(&params, "limit")? {
@@ -146,13 +153,14 @@ async fn get_task_children(
         .effective_limit()
         .map_err(|issue| validation_failed_error(vec![issue]))?;
     let server_time = timestamp_from_datetime(state.auth().now())?;
-    let page = service::load_task_children_in_tx(
+    let page = service::scoped_children_in_tx(
         &mut tx,
         task.project_id,
         task_id,
         limit,
         page_query.cursor.as_deref(),
         server_time,
+        actor.allowed_team_ids().as_deref(),
     )
     .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
@@ -244,6 +252,7 @@ fn parse_board_query(uri: &axum::http::Uri) -> ApiResult<BoardQuery> {
 
 fn parse_board_tab(raw: &str) -> ApiResult<BoardTab> {
     match raw {
+        "backlog" => Ok(BoardTab::Backlog),
         "queued" => Ok(BoardTab::Queued),
         "in_progress" => Ok(BoardTab::InProgress),
         "failed" => Ok(BoardTab::Failed),

@@ -1746,10 +1746,42 @@ pub fn validate_remote_url(url: &str, policy: RemoteUrlPolicy) -> Result<(), Rem
     if authority.is_empty() {
         return Err(RemoteUrlError::InvalidFormat);
     }
-    if authority.contains('@') {
-        return Err(RemoteUrlError::EmbeddedCredentials);
-    }
-    if authority.starts_with('-') || authority.ends_with('-') {
+    // SSH remotes may carry a non-secret login username (`ssh://git@host:2222/org/repo.git`).
+    // Passwords/tokens in userinfo (`user:secret@`), multiple `@` segments and HTTPS userinfo
+    // remain rejected as embedded credentials. A bare SCP-like `user@host:path` form is still
+    // rejected above before scheme parsing.
+    let host_port = if let Some((userinfo, host_port)) = authority.split_once('@') {
+        if scheme != "ssh" || host_port.contains('@') {
+            return Err(RemoteUrlError::EmbeddedCredentials);
+        }
+        if userinfo.is_empty() || userinfo.contains(':') {
+            return Err(RemoteUrlError::EmbeddedCredentials);
+        }
+        if userinfo.len() > 64
+            || !userinfo
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            || userinfo.starts_with('-')
+        {
+            return Err(RemoteUrlError::InvalidFormat);
+        }
+        host_port
+    } else {
+        authority
+    };
+    if scheme == "ssh" {
+        let host = if let Some((host, port)) = host_port.split_once(':') {
+            if !matches!(port.parse::<u16>(), Ok(1..=65535)) {
+                return Err(RemoteUrlError::InvalidFormat);
+            }
+            host
+        } else {
+            host_port
+        };
+        if host.is_empty() || host.contains(':') || host.starts_with('-') || host.ends_with('-') {
+            return Err(RemoteUrlError::InvalidFormat);
+        }
+    } else if host_port.is_empty() || host_port.starts_with('-') || host_port.ends_with('-') {
         return Err(RemoteUrlError::InvalidFormat);
     }
     Ok(())
@@ -2950,6 +2982,42 @@ mod tests {
         let prod = RemoteUrlPolicy { allow_local: false };
         assert!(validate_remote_url("https://git.example.invalid/org/repo.git", prod).is_ok());
         assert!(validate_remote_url("ssh://git.example.invalid/org/repo.git", prod).is_ok());
+        // Regression AT-S16: SSH login usernames and explicit ports are valid without credentials.
+        assert!(
+            validate_remote_url("ssh://git@git.example.org:2222/atrium/repo.git", prod).is_ok()
+        );
+        assert!(validate_remote_url("ssh://deploy@git.example.invalid/org/repo.git", prod).is_ok());
+        assert_eq!(
+            validate_remote_url(
+                "ssh://git:TEST_SECRET@git.example.org:2222/org/repo.git",
+                prod
+            ),
+            Err(RemoteUrlError::EmbeddedCredentials)
+        );
+        assert_eq!(
+            validate_remote_url("ssh://git:@git.example.invalid/org/repo.git", prod),
+            Err(RemoteUrlError::EmbeddedCredentials)
+        );
+        assert_eq!(
+            validate_remote_url("ssh://git@git.example.invalid:notaport/org/repo.git", prod),
+            Err(RemoteUrlError::InvalidFormat)
+        );
+        assert_eq!(
+            validate_remote_url("ssh://git@git.example.invalid:70000/org/repo.git", prod),
+            Err(RemoteUrlError::InvalidFormat)
+        );
+        assert_eq!(
+            validate_remote_url("ssh://-bad@git.example.invalid/org/repo.git", prod),
+            Err(RemoteUrlError::InvalidFormat)
+        );
+        assert_eq!(
+            validate_remote_url("ssh://git@host@evil.example.invalid/org/repo.git", prod),
+            Err(RemoteUrlError::EmbeddedCredentials)
+        );
+        assert_eq!(
+            validate_remote_url("https://git@git.example.org/org/repo.git", prod),
+            Err(RemoteUrlError::EmbeddedCredentials)
+        );
         assert_eq!(
             validate_remote_url(
                 "https://user:TEST_SECRET@git.example.invalid/repo.git",

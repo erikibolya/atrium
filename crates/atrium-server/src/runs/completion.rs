@@ -40,8 +40,10 @@ use crate::runs::evidence::{
     append_run_event_in_tx, bound_identifier, persist_run_task_evidence_in_tx, redact_bounded,
 };
 use crate::runs::failure::{
-    apply_configuration_block_in_tx, apply_infrastructure_failure_in_tx,
-    record_merge_infra_attempt_in_tx,
+    ConfigurationKind, apply_configuration_block_in_tx, apply_configuration_block_with_kind_in_tx,
+    apply_infrastructure_failure_in_tx, command_error_configuration_kind,
+    record_merge_infra_attempt_in_tx, reset_configuration_failure_streak_in_tx,
+    run_task_failure_configuration_kind,
 };
 use crate::runs::result::{ParsedStoredResult, combine_feedback, parse_stored_result};
 
@@ -60,7 +62,7 @@ impl RunsCompletionHook {
     }
 
     /// Overrides the review-feedback limits (tests inject stricter limits; production uses core
-    /// defaults `(1, 4, 2)`).
+    /// defaults `(1, 12, 2)`).
     #[must_use]
     pub const fn with_review_limits(mut self, limits: ReviewFeedbackLimits) -> Self {
         self.config.feedback_limits = limits;
@@ -83,7 +85,7 @@ impl CommandCompletionHook for RunsCompletionHook {
         Box::pin(async move {
             let parsed = parse_stored_result(context)?;
             match context.kind {
-                CommandKind::RunTask => self.handle_run_task(context, &parsed, tx).await,
+                CommandKind::RunTask => Box::pin(self.handle_run_task(context, &parsed, tx)).await,
                 CommandKind::MergeRun => self.handle_merge_run(context, &parsed, tx).await,
             }
         })
@@ -104,6 +106,46 @@ fn merge_task_branch(run: &RunRecord, task: &TaskRecord) -> String {
         .filter(|branch| !branch.is_empty())
         .unwrap_or_else(|| format!("atrium/task-{}", task.id))
 }
+
+/// Returns substantive escalation evidence only when the attached verification genuinely failed
+/// with a non-zero exit code and ran the project's configured verify command.
+///
+/// Successful verification output, verification timeouts (infrastructure-shaped retries that must
+/// never consume attempts or trigger escalation), mismatched verification commands and
+/// verification with no failing exit code attached to an unrelated agent/worker failure must never
+/// become a new failure hypothesis.
+fn verification_command_matches(
+    result: Option<&RunTaskResult>,
+    configured_verify: Option<&str>,
+) -> bool {
+    let Some(verify) = result.and_then(|result| result.verify.as_ref()) else {
+        return false;
+    };
+    let Some(configured) = configured_verify
+        .map(str::trim)
+        .filter(|configured| !configured.is_empty())
+    else {
+        return false;
+    };
+    verify.command.trim() == configured
+}
+
+fn failed_verification_escalation_evidence(
+    result: Option<&RunTaskResult>,
+    configured_verify: Option<&str>,
+) -> Option<String> {
+    let verify = result?.verify.as_ref()?;
+    if verify.timed_out || verify.exit_code.is_none_or(|code| code == 0) {
+        return None;
+    }
+    if !verification_command_matches(result, configured_verify) {
+        return None;
+    }
+    (!verify.output.trim().is_empty()).then(|| verify.output.clone())
+}
+
+const VERIFY_COMMAND_MISMATCH_FEEDBACK: &str =
+    "Verify evidence command does not match the project configuration.";
 
 fn merge_command_payload(
     run_id: Uuid,
@@ -228,6 +270,51 @@ impl RunsCompletionHook {
             run
         };
         let project = load_project_review_settings_in_tx(tx, task.project_id).await?;
+        if parsed.status == CommandCompletionStatus::Succeeded
+            && let Some((head, settings)) =
+                crate::queue::tx::existing_verification(tx, run.id).await?
+        {
+            let branch = format!("atrium/task-{}", task.id);
+            if task.kind != TaskKind::Implementation
+                || crate::queue::tx::verification_settings(
+                    &project.default_branch,
+                    project.verify_command.as_deref(),
+                )
+                .as_ref()
+                    != Some(&settings)
+                || !parsed.run_task.as_ref().is_some_and(|result| {
+                    result.head_commit.as_ref() == Some(&head)
+                        && result.branch_name.as_ref() == Some(&branch)
+                        && result.base_branch.as_ref() == Some(&project.default_branch)
+                        && result.base_commit.as_deref().is_some_and(|base| {
+                            atrium_contracts::worker::is_full_commit_sha(base) && base != head
+                        })
+                        && result.agent.as_ref().is_none_or(|stats| {
+                            stats.session_id.is_none()
+                                && stats.model.is_none()
+                                && stats.duration_ms.is_none()
+                                && stats
+                                    .stats
+                                    .get("ai_usage")
+                                    .and_then(|usage| usage.get("agent"))
+                                    .is_none()
+                        })
+                        && result
+                            .reviewer
+                            .as_ref()
+                            .and_then(|r| r.session_id.as_deref())
+                            .is_some_and(|id| !id.trim().is_empty())
+                        && result.verify.as_ref().is_some_and(|v| {
+                            Some(v.command.as_str())
+                                == project.verify_command.as_deref().map(str::trim)
+                        })
+                })
+            {
+                return Err(QueueError::Conflict(
+                    "Verification evidence does not match the admitted task commit.",
+                ));
+            }
+        }
         let mut repaired = parsed.clone();
         let server_branch = task
             .branch_name
@@ -257,9 +344,8 @@ impl RunsCompletionHook {
                     &task,
                     failure,
                     result,
-                    Some(parsed),
+                    project.verify_command.as_deref(),
                     actor,
-                    now,
                 )
                 .await?;
                 return Ok(());
@@ -273,8 +359,8 @@ impl RunsCompletionHook {
                     error,
                     result,
                     parsed.status,
+                    project.verify_command.as_deref(),
                     actor,
-                    now,
                 )
                 .await?;
                 return Ok(());
@@ -286,6 +372,9 @@ impl RunsCompletionHook {
                 &run,
                 &task,
                 FailureReason::Infrastructure,
+                ConfigurationKind::Local,
+                None,
+                None,
                 None,
                 None,
                 Some("Command was cancelled before completion.".to_owned()),
@@ -297,7 +386,7 @@ impl RunsCompletionHook {
                 },
                 self.config.feedback_limits,
                 actor,
-                now,
+                context,
             )
             .await?;
             return Ok(());
@@ -316,9 +405,8 @@ impl RunsCompletionHook {
                 &task,
                 failure,
                 Some(result),
-                Some(parsed),
+                project.verify_command.as_deref(),
                 actor,
-                now,
             )
             .await?;
             return Ok(());
@@ -389,6 +477,7 @@ impl RunsCompletionHook {
                 now,
             )
             .await?;
+            reset_configuration_failure_streak_in_tx(tx, task.project_id, now).await?;
             return Ok(());
         }
         if let Some(reviewer) = result.reviewer.as_ref() {
@@ -398,12 +487,14 @@ impl RunsCompletionHook {
                     failure.code.trim(),
                     failure.message.trim()
                 );
-                apply_configuration_block_in_tx(
+                let kind = command_error_configuration_kind(failure);
+                apply_configuration_block_with_kind_in_tx(
                     tx,
                     run.id,
                     task.id,
                     FailureReason::ReviewerConfigFailed,
                     Some(&message),
+                    kind,
                     actor,
                     now,
                 )
@@ -437,14 +528,20 @@ impl RunsCompletionHook {
                 &run,
                 &task,
                 FailureReason::VerifyDirtyTree,
+                ConfigurationKind::Local,
                 None,
+                None,
+                result
+                    .agent
+                    .as_ref()
+                    .and_then(|agent| agent.model.as_deref()),
                 feedback.clone(),
                 feedback.clone(),
                 diagnostic,
                 RunStatus::Failed,
                 self.config.feedback_limits,
                 actor,
-                now,
+                context,
             )
             .await?;
             return Ok(());
@@ -509,19 +606,35 @@ impl RunsCompletionHook {
                 Some(verify.command.as_str()),
                 result.summary.as_deref(),
             ]);
+            // A timed-out verify command is an infrastructure timeout: it must never consume a
+            // task attempt, never stop the repeated-failure gate and never trigger escalation.
+            // Otherwise escalation requires substantive failed verification evidence.
+            let failure_reason = if verify.timed_out {
+                FailureReason::Timeout
+            } else {
+                FailureReason::VerifyFailed
+            };
+            let escalation_evidence =
+                failed_verification_escalation_evidence(Some(result), Some(configured_verify));
             dispatch_run_task_failure_in_tx(
                 tx,
                 &run,
                 &task,
-                FailureReason::VerifyFailed,
+                failure_reason,
+                ConfigurationKind::Local,
                 None,
+                escalation_evidence,
+                result
+                    .agent
+                    .as_ref()
+                    .and_then(|agent| agent.model.as_deref()),
                 decision_feedback,
                 classifier_feedback,
                 diagnostic,
                 RunStatus::Failed,
                 self.config.feedback_limits,
                 actor,
-                now,
+                context,
             )
             .await?;
             return Ok(());
@@ -671,6 +784,9 @@ impl RunsCompletionHook {
         // full-autonomy review mode. It waits for a human decision on the autonomy review surface.
         let autonomy_linked = task.autonomy_session_id.is_some();
         let auto_merge = !autonomy_linked
+            && crate::queue::tx::verified_existing_head(tx, run.id)
+                .await?
+                .is_none()
             && auto_merge_permitted(task.kind, project.review_policy, true, true, false);
         if auto_merge {
             if !merge_target_permitted(&project.default_branch) {
@@ -818,6 +934,7 @@ impl RunsCompletionHook {
             )
             .await?;
         }
+        reset_configuration_failure_streak_in_tx(tx, task.project_id, now).await?;
         Ok(())
     }
 
@@ -830,44 +947,69 @@ impl RunsCompletionHook {
         task: &TaskRecord,
         failure: &RunTaskFailure,
         result: Option<&RunTaskResult>,
-        parsed: Option<&ParsedStoredResult>,
+        configured_verify: Option<&str>,
         actor: QueueActor,
-        now: OffsetDateTime,
     ) -> Result<(), QueueError> {
         let verify_output = result
             .and_then(|result| result.verify.as_ref())
             .map(|verify| verify.output.as_str());
-        let summary = result.and_then(|result| result.summary.as_deref());
         let diagnostics = serde_json::to_string(&Value::Object(failure.diagnostics.clone())).ok();
         let classifier_feedback = combine_feedback(&[
             Some(failure.message.as_str()),
             verify_output,
             diagnostics.as_deref(),
         ]);
-        let core_reason: FailureReason = failure.reason.into();
+        let mut core_reason: FailureReason = failure.reason.into();
+        // Verification timeout evidence is authoritative even if a worker mislabeled the reason as
+        // `VerifyFailed`: timeouts stay infrastructure failures and never spend a task attempt.
+        if core_reason == FailureReason::VerifyFailed
+            && result
+                .and_then(|result| result.verify.as_ref())
+                .is_some_and(|verify| verify.timed_out)
+        {
+            core_reason = FailureReason::Timeout;
+        }
         let decision_feedback = if core_reason == FailureReason::VerifyFailed {
-            verify_output
-                .filter(|text| !text.trim().is_empty())
-                .map(str::to_owned)
-                .or_else(|| Some(failure.message.clone()))
+            if result.and_then(|result| result.verify.as_ref()).is_some()
+                && !verification_command_matches(result, configured_verify)
+            {
+                // Mismatched command evidence must not seed persisted hypothesis history and
+                // thereby consume or block the task's single escalation later.
+                Some(VERIFY_COMMAND_MISMATCH_FEEDBACK.to_owned())
+            } else {
+                verify_output
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| Some(failure.message.clone()))
+            }
         } else {
             Some(failure.message.clone())
         };
         let diagnostic = Some(redact_bounded(&failure.message, 1_000));
-        let _ = (context, parsed, summary);
+        let configuration_kind = run_task_failure_configuration_kind(failure);
+        // Genuinely failed substantive verification output is the only escalation hypothesis
+        // source; generic worker failure messages, synthetic exit-code diagnostics and successful
+        // verification accompanying an unrelated failure fail closed.
+        let escalation_evidence =
+            failed_verification_escalation_evidence(result, configured_verify);
         dispatch_run_task_failure_in_tx(
             tx,
             run,
             task,
             core_reason,
+            configuration_kind,
             Some(proposed_classification_label(failure.classification)),
+            escalation_evidence,
+            result
+                .and_then(|result| result.agent.as_ref())
+                .and_then(|agent| agent.model.as_deref()),
             decision_feedback,
             classifier_feedback,
             diagnostic,
             RunStatus::Failed,
             self.config.feedback_limits,
             actor,
-            now,
+            context,
         )
         .await
     }
@@ -876,16 +1018,24 @@ impl RunsCompletionHook {
     async fn dispatch_command_error(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        _context: &CompletionContext,
+        context: &CompletionContext,
         run: &RunRecord,
         task: &TaskRecord,
         error: &CommandError,
         result: Option<&RunTaskResult>,
         status: CommandCompletionStatus,
+        configured_verify: Option<&str>,
         actor: QueueActor,
-        now: OffsetDateTime,
     ) -> Result<(), QueueError> {
-        let reason = map_command_error_reason(error);
+        let mut reason = map_command_error_reason(error);
+        if reason == FailureReason::VerifyFailed
+            && result
+                .and_then(|result| result.verify.as_ref())
+                .is_some_and(|verify| verify.timed_out)
+        {
+            reason = FailureReason::Timeout;
+        }
+        let configuration_kind = command_error_configuration_kind(error);
         let verify_output = result
             .and_then(|result| result.verify.as_ref())
             .map(|verify| verify.output.as_str());
@@ -897,17 +1047,34 @@ impl RunsCompletionHook {
             diag.as_deref(),
             summary,
         ]);
-        let decision_feedback = verify_output
-            .filter(|text| !text.trim().is_empty())
-            .map(str::to_owned)
-            .or_else(|| Some(error.message.clone()));
+        let decision_feedback = if reason == FailureReason::VerifyFailed
+            && result.and_then(|result| result.verify.as_ref()).is_some()
+            && !verification_command_matches(result, configured_verify)
+        {
+            Some(VERIFY_COMMAND_MISMATCH_FEEDBACK.to_owned())
+        } else {
+            verify_output
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| Some(error.message.clone()))
+        };
         let diagnostic = Some(redact_bounded(&error.message, 1_000));
+        // Escalation hypotheses must come from genuinely failed substantive verification evidence,
+        // not a generic worker error message, the synthetic verify diagnostic, or successful
+        // verification output accompanying an unrelated command error.
+        let escalation_evidence =
+            failed_verification_escalation_evidence(result, configured_verify);
         dispatch_run_task_failure_in_tx(
             tx,
             run,
             task,
             reason,
+            configuration_kind,
             Some(proposed_classification_label(error.classification)),
+            escalation_evidence,
+            result
+                .and_then(|result| result.agent.as_ref())
+                .and_then(|agent| agent.model.as_deref()),
             decision_feedback,
             classifier_feedback,
             diagnostic,
@@ -918,7 +1085,7 @@ impl RunsCompletionHook {
             },
             self.config.feedback_limits,
             actor,
-            now,
+            context,
         )
         .await
     }
@@ -964,6 +1131,7 @@ impl RunsCompletionHook {
             return Err(QueueError::Conflict("Run already finished."));
         }
         let result = parsed.merge_run.as_ref();
+        let adopted = crate::queue::tx::existing_verification(tx, run.id).await?;
         let outcome_error = result
             .and_then(|result| result.failure.as_ref())
             .or(parsed.error.as_ref());
@@ -996,6 +1164,29 @@ impl RunsCompletionHook {
                 ));
             };
             let target_branch = result.target_branch.trim();
+            if let Some((head, settings)) = &adopted
+                && (run.head_commit.as_ref() != Some(head)
+                    || crate::queue::tx::verification_settings(
+                        &project.default_branch,
+                        project.verify_command.as_deref(),
+                    )
+                    .as_ref()
+                        != Some(settings)
+                    || run.base_branch.as_ref() != Some(&project.default_branch)
+                    || result.task_branch.as_ref() != Some(&format!("atrium/task-{}", task.id))
+                    || !result
+                        .merge_commit
+                        .as_deref()
+                        .is_some_and(atrium_contracts::worker::is_full_commit_sha)
+                    || !result
+                        .target_head
+                        .as_deref()
+                        .is_some_and(atrium_contracts::worker::is_full_commit_sha))
+            {
+                return Err(QueueError::Conflict(
+                    "Invalid merge evidence for adopted task.",
+                ));
+            }
             if !merge_target_permitted(target_branch)
                 || target_branch != project.default_branch.trim()
             {
@@ -1138,6 +1329,7 @@ impl RunsCompletionHook {
                 }),
             )
             .await?;
+            reset_configuration_failure_streak_in_tx(tx, task.project_id, now).await?;
             return Ok(());
         }
 
@@ -1159,7 +1351,7 @@ impl RunsCompletionHook {
             // the conflict on its next attempt while the agent attempt budget allows it. Only
             // block for attention once the budget is exhausted.
             let mut next_command_id = None;
-            let updated_task = if task.attempts_used < task.max_attempts {
+            let updated_task = if adopted.is_none() && task.attempts_used < task.max_attempts {
                 let guidance = redact_bounded(
                     &format!(
                         "The automatic merge into `{}` conflicted and the target branch was left unchanged. Sync the latest `{}` into the task branch, resolve every merge conflict marker while preserving all required changes from both sides, run verification again, and commit a clean worktree.\nConflict: {}",
@@ -1361,6 +1553,7 @@ impl RunsCompletionHook {
                     json!({
                         "failure_reason": reason.as_str(),
                         "failure_class": "infrastructure",
+                        "outcome": "budget_blocked",
                         "infrastructure_budget_exhausted": true,
                         "message": diagnostic,
                         "task_status": blocked_task.status.as_str(),
@@ -1430,6 +1623,7 @@ impl RunsCompletionHook {
                 json!({
                     "failure_reason": reason.as_str(),
                     "failure_class": "infrastructure",
+                    "outcome": "merge_retry",
                     "message": diagnostic,
                     "infra_attempts": updated_task.infra_attempts,
                     "next_command_id": enqueue.command.id,
@@ -1458,6 +1652,7 @@ impl RunsCompletionHook {
             .await?;
             return Ok(());
         }
+        let attention_reason = reason.as_str();
         let blocked_task = transition_task_in_tx(
             tx,
             &TaskTransitionInput {
@@ -1465,7 +1660,7 @@ impl RunsCompletionHook {
                 expected_status: Some(TaskStatus::Review),
                 expected_revision: Some(task.revision),
                 to: TaskStatus::Blocked,
-                reason: Some(reason.as_str().to_owned()),
+                reason: Some(attention_reason.to_owned()),
                 attempt_budget: None,
                 actor,
                 now,
@@ -1497,6 +1692,9 @@ impl RunsCompletionHook {
             json!({
                 "failure_reason": reason.as_str(),
                 "failure_class": class.as_str(),
+                "attention_reason": attention_reason,
+                "provider_auth_required": false,
+                "next_step": null,
                 "message": diagnostic,
                 "task_status": blocked_task.status.as_str(),
                 "run_status": failed_run.status.as_str(),
@@ -1517,6 +1715,8 @@ impl RunsCompletionHook {
                 "task_id": task.id,
                 "failure_reason": reason.as_str(),
                 "failure_class": class.as_str(),
+                "attention_reason": attention_reason,
+                "provider_auth_required": false,
                 "task_status": blocked_task.status.as_str(),
             }),
         )
@@ -1529,26 +1729,48 @@ impl RunsCompletionHook {
 ///
 /// Worker-proposed classifications are evidence only: core classification decides between the
 /// infrastructure budget, configuration block and the review-feedback gate.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn dispatch_run_task_failure_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     run: &RunRecord,
     task: &TaskRecord,
     failure_reason: FailureReason,
+    configuration_kind: ConfigurationKind,
     proposed_classification: Option<&'static str>,
+    escalation_evidence: Option<String>,
+    reported_model: Option<&str>,
     decision_feedback: Option<String>,
     classifier_feedback: Option<String>,
     diagnostic_message: Option<String>,
     run_terminal: RunStatus,
     limits: ReviewFeedbackLimits,
     actor: QueueActor,
-    now: OffsetDateTime,
+    context: &CompletionContext,
 ) -> Result<(), QueueError> {
+    let now = context.recorded_at;
     let classifier_text = classifier_feedback
         .as_deref()
         .or(diagnostic_message.as_deref())
         .or(decision_feedback.as_deref());
-    let class = RunFailureClassifier::classify(failure_reason, classifier_text);
+    let effective_reason =
+        if configuration_kind.is_global() && !failure_reason.class().is_configuration() {
+            FailureReason::ConfigurationFailed
+        } else {
+            failure_reason
+        };
+    let class = RunFailureClassifier::classify(effective_reason, classifier_text);
+    // Verification evidence is a valid hypothesis source only for a genuine verification failure.
+    // Failed verification output attached to a non-verification task failure (for example an agent
+    // or worker error) is stale/unrelated evidence and must fail closed with `hypothesis_missing`
+    // rather than creating an escalation.
+    let escalation_hypothesis = (effective_reason == FailureReason::VerifyFailed
+        && class.is_task_attributable())
+    .then(|| {
+        escalation_evidence
+            .as_deref()
+            .and_then(atrium_core::normalize_escalation_hypothesis)
+    })
+    .flatten();
     match class {
         atrium_core::FailureClass::Infrastructure => {
             apply_infrastructure_failure_in_tx(
@@ -1567,15 +1789,16 @@ async fn dispatch_run_task_failure_in_tx(
             .await?;
         }
         atrium_core::FailureClass::Configuration => {
-            apply_configuration_block_in_tx(
+            apply_configuration_block_with_kind_in_tx(
                 tx,
                 run.id,
                 task.id,
-                failure_reason,
+                effective_reason,
                 diagnostic_message
                     .as_deref()
                     .or(decision_feedback.as_deref())
                     .or(classifier_text),
+                configuration_kind,
                 actor,
                 now,
             )
@@ -1586,14 +1809,14 @@ async fn dispatch_run_task_failure_in_tx(
             let failure_feedback = classifier_text.map(str::to_owned);
             let signature = SignatureEvidence {
                 verdict: ReviewVerdict::Reject,
-                error_code: Some(failure_reason.as_str().to_owned()),
+                error_code: Some(effective_reason.as_str().to_owned()),
                 summary: None,
                 error: diagnostic_message
                     .clone()
                     .or_else(|| decision_feedback.clone()),
                 feedback: decision_feedback.clone(),
             };
-            apply_rejection_gate_in_tx(
+            let outcome = apply_rejection_gate_in_tx(
                 tx,
                 RejectionGateContext {
                     run_id: run.id,
@@ -1604,11 +1827,11 @@ async fn dispatch_run_task_failure_in_tx(
                     feedback: decision_feedback,
                     findings: Vec::new(),
                     signature,
-                    failure_reason,
+                    failure_reason: effective_reason,
                     failure_feedback,
                     policy_snapshot: json!({
                         "decision": "system_failure",
-                        "failure_reason": failure_reason.as_str(),
+                        "failure_reason": effective_reason.as_str(),
                         "task_kind": task.kind.as_str(),
                         "proposed_classification": proposed_classification,
                     }),
@@ -1618,6 +1841,25 @@ async fn dispatch_run_task_failure_in_tx(
                 },
             )
             .await?;
+            if class.is_task_attributable() {
+                let retry_allowed =
+                    outcome.resolution.is_retry() && outcome.task.status == TaskStatus::Ready;
+                crate::escalation::maybe_escalate_after_failure_in_tx(
+                    tx,
+                    &outcome.task,
+                    &outcome.run,
+                    failure_reason,
+                    class,
+                    escalation_hypothesis.as_deref(),
+                    reported_model,
+                    outcome.decision.id,
+                    retry_allowed,
+                    outcome.next_command_id,
+                    actor,
+                    context,
+                )
+                .await?;
+            }
         }
     }
     Ok(())

@@ -62,6 +62,8 @@ pub struct HumanReviewContext {
     pub user_agent: Option<String>,
     /// Authenticating PAT id, when the caller used a bearer PAT.
     pub token_id: Option<Uuid>,
+    /// Optional team grants to recheck under the task and run locks.
+    pub allowed_team_ids: Option<Vec<Uuid>>,
 }
 
 /// Input for [`ReviewService::submit_human_review`].
@@ -163,8 +165,7 @@ impl ReviewService {
             .request
             .validate()
             .map_err(|_| QueueError::Validation("Review request failed validation."))?;
-        self.submit_human_review_with_surface_in_tx(tx, request, true)
-            .await
+        Box::pin(self.submit_human_review_with_surface_in_tx(tx, request, true)).await
     }
 
     async fn submit_with_surface(
@@ -173,9 +174,12 @@ impl ReviewService {
         allow_autonomy_linked: bool,
     ) -> Result<HumanReviewOutcome, QueueError> {
         let mut tx = self.pool.begin().await?;
-        let outcome = self
-            .submit_human_review_with_surface_in_tx(&mut tx, request, allow_autonomy_linked)
-            .await?;
+        let outcome = Box::pin(self.submit_human_review_with_surface_in_tx(
+            &mut tx,
+            request,
+            allow_autonomy_linked,
+        ))
+        .await?;
         tx.commit().await?;
         Ok(outcome)
     }
@@ -195,14 +199,17 @@ impl ReviewService {
         let task = lock_task_in_tx(tx, task_id)
             .await?
             .ok_or(QueueError::NotFound("task"))?;
+        let run = lock_run_in_tx(tx, request.run_id)
+            .await?
+            .ok_or(QueueError::NotFound("run"))?;
+        if !run.in_team_scope(&task, request.context.allowed_team_ids.as_deref()) {
+            return Err(QueueError::NotFound("run"));
+        }
         if task.autonomy_session_id.is_some() && !allow_autonomy_linked {
             return Err(QueueError::Conflict(
                 "Autonomy-linked runs must be decided on the autonomy session review surface.",
             ));
         }
-        let run = lock_run_in_tx(tx, request.run_id)
-            .await?
-            .ok_or(QueueError::NotFound("run"))?;
         if let Some(expected) = request.expected_revision
             && expected != run.revision
         {
@@ -256,8 +263,31 @@ impl ReviewService {
 
         match decision_verdict {
             WireReviewDecisionVerdict::Approve => {
+                let adopted = crate::queue::tx::existing_verification(tx, run.id).await?;
+                if let Some((head, settings)) = &adopted
+                    && (task.kind != TaskKind::Implementation
+                        || crate::queue::tx::verification_settings(
+                            &project.default_branch,
+                            project.verify_command.as_deref(),
+                        )
+                        .as_ref()
+                            != Some(settings)
+                        || run.head_commit.as_ref() != Some(head)
+                        || !run
+                            .base_commit
+                            .as_deref()
+                            .is_some_and(atrium_contracts::worker::is_full_commit_sha)
+                        || run.base_commit == run.head_commit
+                        || run.base_branch.as_ref() != Some(&project.default_branch)
+                        || run.branch_name.as_ref() != Some(&format!("atrium/task-{}", task.id))
+                        || run.verify_exit_code != Some(0))
+                {
+                    return Err(QueueError::Conflict(
+                        "Run no longer matches the verified commit.",
+                    ));
+                }
                 let merge_policy = merge_policy_label(project.review_policy);
-                let policy_snapshot = json!({
+                let mut policy_snapshot = json!({
                     "review_policy": merge_policy,
                     "task_kind": task.kind.as_str(),
                     "decision": "approve",
@@ -267,6 +297,11 @@ impl ReviewService {
                     "autonomy_linked": task.autonomy_session_id.is_some(),
                     "autonomy_session_id": task.autonomy_session_id,
                 });
+                if let Some((head, settings)) = &adopted {
+                    policy_snapshot["approved_head"] = json!(head);
+                    policy_snapshot["approved_base"] = json!(run.base_commit);
+                    policy_snapshot["verification_settings"] = json!(settings);
+                }
                 let decision = insert_review_decision_in_tx(
                     tx,
                     &InsertReviewDecisionInput {
@@ -391,17 +426,21 @@ impl ReviewService {
                         },
                     )
                     .await?;
+                    let mut payload = json!({
+                        "run_id": run.id,
+                        "task_id": task.id,
+                        "task_branch": task_branch,
+                        "target_branch": target_branch,
+                    });
+                    if let Some((_, settings)) = adopted {
+                        payload["verification_settings"] = json!(settings);
+                    }
                     let enqueue = enqueue_merge_run_in_tx(
                         tx,
                         &EnqueueMergeRunRequest {
                             run_id: run.id,
                             idempotency_key: None,
-                            payload: json!({
-                                "run_id": run.id,
-                                "task_id": task.id,
-                                "task_branch": task_branch,
-                                "target_branch": target_branch,
-                            }),
+                            payload,
                             priority: None,
                             actor,
                             now,
@@ -489,7 +528,7 @@ impl ReviewService {
                     error: None,
                     feedback: request.request.feedback.clone(),
                 };
-                let gate = apply_rejection_gate_in_tx(
+                let gate = Box::pin(apply_rejection_gate_in_tx(
                     tx,
                     RejectionGateContext {
                         run_id: run.id,
@@ -515,7 +554,7 @@ impl ReviewService {
                         actor,
                         now,
                     },
-                )
+                ))
                 .await?;
                 record_human_audit_in_tx(
                     tx,

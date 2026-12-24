@@ -223,6 +223,7 @@ fn request_dtos_validate_bounds_and_reject_unknown_fields() {
     );
 
     let empty_title = CreateTaskFromCaptureRequest {
+        approved_draft: None,
         title: " ".to_owned(),
         description: None,
         kind: None,
@@ -235,6 +236,7 @@ fn request_dtos_validate_bounds_and_reject_unknown_fields() {
     };
     assert!(empty_title.validate().is_err());
     let valid_task = CreateTaskFromCaptureRequest {
+        approved_draft: None,
         title: "Fix checkout button overlap".to_owned(),
         description: Some("From capture".to_owned()),
         kind: Some(TaskKind::VisualTask),

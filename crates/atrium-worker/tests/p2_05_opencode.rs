@@ -14,9 +14,10 @@ use atrium_core::{FailureClass, FailureReason};
 use atrium_worker::exec::{CancelToken, CommandRunner, ExecPolicy};
 use atrium_worker::opencode::{
     CompletionSignal, EventMode, FakeOpenCodeServer, FakeRuntime, FakeScript, FakeServerConfig,
-    FakeServerScenario, OpenCodeClient, OpenCodeConfig, OpenCodeError, OpenCodeEvent,
-    OpenCodeEventKind, OpenCodeProcessConfig, OpenCodeRuntime, PromptRunRequest, RuntimeScope,
-    SessionOutcome, StreamOptions, run_agent_prompt,
+    FakeServerScenario, FakeUsageEvent, FakeUsageEventFormat, OpenCodeClient, OpenCodeConfig,
+    OpenCodeError, OpenCodeEvent, OpenCodeEventKind, OpenCodeProcessConfig, OpenCodeRuntime,
+    PromptRunRequest, ReportedModelShape, RuntimeScope, SessionOutcome, StreamOptions,
+    run_agent_prompt,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -695,6 +696,48 @@ async fn timeout_and_cancellation_abort_the_session() {
 }
 
 #[tokio::test]
+async fn runtime_model_identity_is_normalized_for_nested_flat_and_string_shapes() {
+    for (shape, provider, id, variant, expected) in [
+        (
+            ReportedModelShape::NestedObject,
+            " ACME ",
+            " Impl-Model ",
+            None,
+            "ACME/Impl-Model",
+        ),
+        (
+            ReportedModelShape::FlatFields,
+            " acme ",
+            " impl-model ",
+            None,
+            "acme/impl-model",
+        ),
+        (
+            ReportedModelShape::FlatString,
+            "acme",
+            "impl-model",
+            Some("high"),
+            "acme/impl-model#high",
+        ),
+    ] {
+        let mut config = FakeServerConfig::default();
+        config.reported_model_shape = shape;
+        config.reported_model_provider = provider.to_owned();
+        config.reported_model_id = id.to_owned();
+        config.reported_model_variant = variant.map(str::to_owned);
+        let server = FakeOpenCodeServer::start(config)
+            .await
+            .expect("start fake server");
+        let client = client_for(server.base_url());
+        let stats = client
+            .get_stats("ses_fake_1", &CancelToken::new())
+            .await
+            .expect("stats");
+        assert_eq!(stats.model.as_deref(), Some(expected), "shape={shape:?}");
+    }
+}
+
+#[tokio::test]
 async fn poll_mode_and_missing_stats_fields_are_honest() {
     let mut server_config = FakeServerConfig::default();
     server_config.poll_busy_polls = 1;
@@ -750,6 +793,70 @@ async fn poll_mode_and_missing_stats_fields_are_honest() {
     assert_eq!(stats.usage.total_tokens(), None);
     assert_eq!(stats.outcome, None);
     assert_eq!(stats.duration_ms, None);
+
+    // A full prompt run must fail closed when the runtime omits the actual model identity.
+    let mut missing_model_config = FakeServerConfig::default();
+    missing_model_config.stats_missing_fields = true;
+    let server = FakeOpenCodeServer::start(missing_model_config)
+        .await
+        .expect("start missing model server");
+    let client = client_for(server.base_url());
+    let dir = TempDir::new("missing-model");
+    let mut events = Vec::new();
+    let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+    let error = client
+        .run_prompt(
+            &request_for(dir.path(), "Missing model identity"),
+            CancelToken::new(),
+            &mut on_event,
+        )
+        .await
+        .expect_err("missing model identity must fail closed");
+    assert!(matches!(error, OpenCodeError::ModelIdentityMissing { .. }));
+    assert_eq!(error.code(), "model_identity_missing");
+    assert_eq!(error.failure_reason(), FailureReason::ConfigurationFailed);
+    assert_eq!(error.failure_class(), FailureClass::Configuration);
+    assert!(error.message().contains("failed closed"));
+    assert!(error.message().contains("no fallback provider/model"));
+}
+
+#[tokio::test]
+async fn missing_session_cost_stays_unknown_and_explicit_zero_stays_known() {
+    let mut missing_config = FakeServerConfig::default();
+    missing_config.stats_missing_cost = true;
+    let missing_server = FakeOpenCodeServer::start(missing_config)
+        .await
+        .expect("start missing-cost server");
+    let missing_client = client_for(missing_server.base_url());
+    let missing = missing_client
+        .get_stats("ses_fake_1", &CancelToken::new())
+        .await
+        .expect("stats without cost");
+    assert_eq!(missing.usage.input_tokens, Some(120));
+    assert_eq!(missing.usage.output_tokens, Some(45));
+    assert_eq!(
+        missing.usage.cost_micros, None,
+        "missing cost must remain unknown, never fabricated zero"
+    );
+    assert_eq!(missing.usage.to_contract_usage(), (120, 45, 0));
+
+    let mut zero_config = FakeServerConfig::default();
+    zero_config.cost_micros = 0.0;
+    let zero_server = FakeOpenCodeServer::start(zero_config)
+        .await
+        .expect("start zero-cost server");
+    let zero_client = client_for(zero_server.base_url());
+    let zero = zero_client
+        .get_stats("ses_fake_1", &CancelToken::new())
+        .await
+        .expect("stats with explicit zero cost");
+    assert_eq!(zero.usage.input_tokens, Some(120));
+    assert_eq!(zero.usage.output_tokens, Some(45));
+    assert_eq!(
+        zero.usage.cost_micros,
+        Some(0),
+        "explicit zero cost must stay a known zero"
+    );
 }
 
 #[tokio::test]
@@ -887,7 +994,7 @@ async fn fake_runtime_scripts_edits_verdicts_failures_and_classification() {
 
 #[tokio::test]
 async fn error_classification_uses_shared_core_rules() {
-    let cases: [(OpenCodeError, FailureReason, FailureClass, bool); 6] = [
+    let cases: [(OpenCodeError, FailureReason, FailureClass, bool); 12] = [
         (
             OpenCodeError::config("bad"),
             FailureReason::ConfigurationFailed,
@@ -924,17 +1031,102 @@ async fn error_classification_uses_shared_core_rules() {
             FailureClass::TaskAttributable,
             false,
         ),
+        (
+            OpenCodeError::agent_failed(
+                Some("ProviderError".to_owned()),
+                "authentication failed; connect again; provider.auth",
+            ),
+            FailureReason::OpencodeFailed,
+            FailureClass::TaskAttributable,
+            false,
+        ),
+        (
+            OpenCodeError::agent_failed(
+                Some("provider.auth".to_owned()),
+                "This ChatGPT sign-in has expired or was revoked. Connect again.",
+            ),
+            FailureReason::ConfigurationFailed,
+            FailureClass::Configuration,
+            false,
+        ),
+        (
+            OpenCodeError::agent_failed(
+                Some("provider.auth".to_owned()),
+                "upstream request failed",
+            ),
+            FailureReason::ConfigurationFailed,
+            FailureClass::Configuration,
+            false,
+        ),
+        (
+            OpenCodeError::agent_failed(
+                Some("ProviderError".to_owned()),
+                "This ChatGPT sign-in has expired or was revoked. Connect again.",
+            ),
+            FailureReason::OpencodeFailed,
+            FailureClass::TaskAttributable,
+            false,
+        ),
+        (
+            OpenCodeError::agent_failed(
+                Some("provider.config".to_owned()),
+                "Provider configuration is invalid.",
+            ),
+            FailureReason::ConfigurationFailed,
+            FailureClass::Configuration,
+            false,
+        ),
+        (
+            OpenCodeError::agent_failed(
+                Some("provider.config".to_owned()),
+                "upstream request failed",
+            ),
+            FailureReason::ConfigurationFailed,
+            FailureClass::Configuration,
+            false,
+        ),
     ];
     for (error, reason, class, infrastructure) in cases {
         assert_eq!(error.failure_reason(), reason);
         assert_eq!(error.failure_class(), class);
         assert_eq!(error.is_infrastructure(), infrastructure);
-        assert_eq!(error.is_task_attributable(), !infrastructure);
+        assert_eq!(
+            error.is_task_attributable(),
+            class.counts_toward_failure_streak()
+        );
         assert_eq!(
             error.is_infrastructure(),
             atrium_core::RunFailureClassifier::is_infrastructure(reason, None)
         );
     }
+
+    let provider_auth = OpenCodeError::agent_failed(
+        Some("provider.auth".to_owned()),
+        "This ChatGPT sign-in has expired or was revoked. Connect again.",
+    );
+    assert_eq!(provider_auth.code(), "opencode_config_invalid");
+    assert!(provider_auth.is_provider_auth_failure());
+    assert!(provider_auth.is_agent_configuration_failure());
+    assert!(!provider_auth.is_task_attributable());
+    assert!(!provider_auth.retryable());
+
+    // Code-only provider.auth (no expired-sign-in text) still classifies as configuration.
+    let code_only = OpenCodeError::agent_failed(Some("provider.auth".to_owned()), "failed");
+    assert_eq!(code_only.code(), "opencode_config_invalid");
+    assert!(code_only.is_provider_auth_failure());
+    assert_eq!(
+        code_only.failure_reason(),
+        FailureReason::ConfigurationFailed
+    );
+
+    // An explicit non-provider code wins over freeform sign-in text.
+    let generic = OpenCodeError::agent_failed(
+        Some("ProviderError".to_owned()),
+        "This ChatGPT sign-in has expired or was revoked. Connect again.",
+    );
+    assert_eq!(generic.code(), "opencode_failed");
+    assert!(!generic.is_provider_auth_failure());
+    assert_eq!(generic.failure_reason(), FailureReason::OpencodeFailed);
 }
 
 #[tokio::test]
@@ -1029,11 +1221,1667 @@ async fn process_launch_through_runner_isolates_dirs_and_maps_spawn_failure() {
         })
         .await
         .expect_err("spawn failure");
-    assert!(matches!(error, OpenCodeError::Offline { .. }));
-    assert!(error.is_infrastructure());
     assert!(!format!("{error} {error:?}").contains(secret));
+    assert!(
+        matches!(error, OpenCodeError::Offline { .. }),
+        "startup should report the spawn failure: {error}"
+    );
+    assert!(error.is_infrastructure());
     assert!(run_root.join("opencode").join("config").is_dir());
     assert!(run_root.join("opencode").join("data").is_dir());
     assert!(run_root.join("opencode").join("cache").is_dir());
     client.stop_runtime().await.expect("stop");
+}
+
+#[tokio::test]
+async fn managed_startup_observes_process_exit_and_deadline_during_stalled_health() {
+    use tokio::io::AsyncReadExt as _;
+
+    const CONTROL: &str = "TEST_MANAGED_STARTUP_CONTROL_PORT";
+    if let Ok(port) = std::env::var(CONTROL) {
+        // The real command runner launches this exact test as the managed child.
+        // Its lifetime is controlled independently of the unresponsive HTTP listener.
+        let mut channel =
+            tokio::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap()))
+                .await
+                .expect("child control connection");
+        let _ = channel.read_u8().await;
+        return;
+    }
+
+    for action in ["exit", "deadline", "replace"] {
+        let dir = TempDir::new("managed-stalled-health");
+        let run_root = dir.path().join("run");
+        fs::create_dir_all(&run_root).unwrap();
+        let binary = std::env::current_exe().unwrap();
+        let policy = ExecPolicy::builder()
+            .allowed_root(dir.path())
+            .run_root(&run_root)
+            .path_dir(binary.parent().unwrap())
+            .build()
+            .unwrap();
+        let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let process = OpenCodeProcessConfig {
+            program: binary.file_name().unwrap().to_str().unwrap().to_owned(),
+            args: vec![
+                "--exact".into(),
+                "managed_startup_observes_process_exit_and_deadline_during_stalled_health".into(),
+            ],
+            port: health.local_addr().unwrap().port(),
+            startup_timeout: Duration::from_secs(2),
+            process_timeout: Duration::from_secs(15),
+            ..OpenCodeProcessConfig::default()
+        };
+        let config = OpenCodeConfig::new(format!("http://{}", health.local_addr().unwrap()))
+            .with_accepted_versions(["2.5.1"])
+            .with_health_timeout(Duration::from_secs(10))
+            .with_process_secret_env(CONTROL, control.local_addr().unwrap().port().to_string())
+            .with_process(process);
+        let client =
+            OpenCodeClient::with_runner(config, CommandRunner::with_direct_sandbox(policy))
+                .unwrap();
+        let scope = RuntimeScope {
+            working_directory: Some(dir.path().to_path_buf()),
+            run_root: Some(run_root),
+        };
+        let mut start = Box::pin(client.start_runtime(scope.clone()));
+        let (mut child, _pending_health) = tokio::select! {
+            result = &mut start => panic!("startup ended before both listeners were reached: {result:?}"),
+            sockets = async {
+                let (health_socket, _) = health.accept().await.unwrap();
+                let (control_socket, _) = control.accept().await.unwrap();
+                (control_socket, health_socket)
+            } => sockets,
+        };
+        if action == "replace" {
+            let respond = async {
+                let (mut probe, _) = health.accept().await.unwrap();
+                let (channel, _) = control.accept().await.unwrap();
+                let mut header = [0; 1024];
+                assert!(probe.read(&mut header).await.unwrap() > 0);
+                let body = r#"{"version":"2.5.1"}"#;
+                probe.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+                channel
+            };
+            let (new_start, mut new_child) = tokio::time::timeout(Duration::from_secs(6), async {
+                tokio::join!(client.start_runtime(scope), respond)
+            })
+            .await
+            .expect("replacement takes ownership promptly");
+            new_start.expect("replacement is healthy");
+            tokio::time::timeout(Duration::from_secs(1), &mut start)
+                .await
+                .expect("replaced startup must observe the old exit")
+                .expect_err("superseded");
+            assert!(
+                matches!(new_child.try_read(&mut [0]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+            );
+            client.stop_runtime().await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), new_child.read_u8())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            continue;
+        }
+        if action == "exit" {
+            child.write_u8(1).await.unwrap();
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(4), &mut start).await;
+        assert!(client.stop_and_confirm().await, "reaped {action} startup");
+        assert!(!client.stop_and_confirm().await, "stale exit confirmation");
+        let error = outcome
+            .expect("an in-flight health read must not outlive startup")
+            .expect_err("the unresponsive server cannot be ready");
+        if action == "exit" {
+            assert!(matches!(error, OpenCodeError::Offline { .. }), "{error}");
+        } else {
+            assert!(
+                matches!(&error, OpenCodeError::Timeout { stage, timeout_ms: 2_000 } if stage == "startup"),
+                "{error}"
+            );
+        }
+        assert!(error.is_infrastructure());
+    }
+}
+
+#[tokio::test]
+async fn run_prompt_retains_streamed_usage_when_final_stats_are_missing_or_fail() {
+    let dir = TempDir::new("streamed-usage");
+    let mut on_event = |_: &OpenCodeEvent| {};
+
+    let missing = FakeRuntime::new(
+        FakeScript::success("done")
+            .with_partial_usage(None, None, None)
+            .with_usage_event(50, 25, 2500),
+    );
+    let result = run_agent_prompt(
+        &missing,
+        &request_for(dir.path(), "Missing stats"),
+        CancelToken::new(),
+        &mut on_event,
+    )
+    .await
+    .expect("missing stats fallback");
+    assert_eq!(result.stats.usage.input_tokens, Some(50));
+    assert_eq!(result.stats.usage.output_tokens, Some(25));
+    assert_eq!(result.stats.usage.cost_micros, Some(2500));
+
+    let failed = FakeRuntime::new(
+        FakeScript::success("done")
+            .with_stats_error(OpenCodeError::protocol(
+                "fake stats",
+                "stats endpoint failed",
+            ))
+            .with_usage_event(50, 25, 2500),
+    );
+    let result = run_agent_prompt(
+        &failed,
+        &request_for(dir.path(), "Failed stats"),
+        CancelToken::new(),
+        &mut on_event,
+    )
+    .await
+    .expect("failed stats fallback");
+    assert_eq!(result.stats.usage.input_tokens, Some(50));
+    assert_eq!(result.stats.usage.output_tokens, Some(25));
+    assert_eq!(result.stats.usage.cost_micros, Some(2500));
+}
+
+#[tokio::test]
+async fn run_prompt_sums_distinct_streamed_steps_once_across_both_event_paths() {
+    let dir = TempDir::new("streamed-steps");
+    let mut on_event = |_: &OpenCodeEvent| {};
+    let runtime = FakeRuntime::new(
+        FakeScript::success("done")
+            .with_partial_usage(None, None, None)
+            .with_step_usage_event("step-1", 100, 20, 60)
+            .with_step_usage_event("step-1", 100, 20, 60)
+            .with_step_usage_event("step-2", 40, 10, 30)
+            .with_step_usage_event("step-2", 40, 10, 30)
+            .with_usage_event(140, 30, 90),
+    );
+    let result = run_agent_prompt(
+        &runtime,
+        &request_for(dir.path(), "Distinct steps"),
+        CancelToken::new(),
+        &mut on_event,
+    )
+    .await
+    .expect("distinct step fallback");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(140), Some(30), Some(90)),
+        "distinct steps sum once while repeated updates and the cumulative session snapshot do not double count"
+    );
+    assert!(result.stats.usage.cost_micros.is_some());
+}
+
+#[tokio::test]
+async fn http_stream_uses_complete_cumulative_snapshot_over_incomplete_step_coverage() {
+    let dir = TempDir::new("http-incomplete-steps");
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.usage_events = vec![
+        FakeUsageEvent::step("agent-step-1", 100, 20, 60),
+        // Complete cumulative snapshot covering the missing second step as well.
+        FakeUsageEvent::session_snapshot(Some(140), Some(30), Some(90)),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start fake server");
+    let client = client_for(server.base_url());
+    let mut events = Vec::new();
+    let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Incomplete steps"),
+            CancelToken::new(),
+            &mut on_event,
+        )
+        .await
+        .expect("run prompt with incomplete step coverage");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(140), Some(30), Some(90)),
+        "complete cumulative snapshot must supply usage missing from per-step events without double counting"
+    );
+    assert!(events.iter().any(|event| {
+        event.kind == OpenCodeEventKind::Usage
+            && event.message_id.as_deref() == Some("agent-step-1")
+    }));
+}
+
+#[tokio::test]
+async fn usage_after_max_events_survives_missing_or_failed_final_stats() {
+    let dir = TempDir::new("usage-after-max-events");
+
+    // Missing final stats fields: two step usage events arrive after the callback cap was hit.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.usage_events = vec![
+        FakeUsageEvent::step("late-step-1", 100, 20, 60),
+        FakeUsageEvent::step("late-step-2", 40, 10, 30),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start missing-stats server");
+    let client = OpenCodeClient::new(OpenCodeConfig::new(server.base_url()).with_max_events(1))
+        .expect("capped client");
+    let mut events = Vec::new();
+    let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Late usage missing stats"),
+            CancelToken::new(),
+            &mut on_event,
+        )
+        .await
+        .expect("run prompt with usage after max_events");
+    assert_eq!(result.events_emitted, 1);
+    assert!(result.events_truncated);
+    assert_eq!(
+        events.len(),
+        1,
+        "callback must remain bounded by max_events while usage is still captured"
+    );
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(140), Some(30), Some(90)),
+        "usage arriving after max_events must be retained once when final stats fields are missing"
+    );
+
+    // Failed final stats call: step event plus a complete cumulative snapshot arrive after cap.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_error_status = Some(500);
+    server_config.usage_events = vec![
+        FakeUsageEvent::partial_step("late-step-1", Some(100), Some(20), Some(60)),
+        FakeUsageEvent::session_snapshot(Some(140), Some(30), Some(90)),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start failed-stats server");
+    let client = OpenCodeClient::new(OpenCodeConfig::new(server.base_url()).with_max_events(1))
+        .expect("capped client");
+    let mut events = Vec::new();
+    let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Late usage failed stats"),
+            CancelToken::new(),
+            &mut on_event,
+        )
+        .await
+        .expect("run prompt with failed final stats");
+    assert_eq!(result.events_emitted, 1);
+    assert!(result.events_truncated);
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(140), Some(30), Some(90)),
+        "usage arriving after max_events must be retained once when final stats call fails"
+    );
+}
+
+#[tokio::test]
+async fn transcript_uses_latest_complete_turn_even_when_first_page_contains_approval() {
+    let approve = r#"{"verdict":"approve"}"#;
+    let reject = r#"{"verdict":"reject","feedback":"Failed verification."}"#;
+    let assistant = |text: &str| {
+        serde_json::json!({
+            "type":"assistant", "content":[{"type":"text","text":text}]
+        })
+    };
+    let idle = serde_json::json!({"type":"idle","outcome":"succeeded"});
+    let mut messages = vec![
+        assistant(approve),
+        idle.clone(),
+        serde_json::json!({"type":"user"}),
+    ];
+    messages.resize(120, serde_json::json!({"type":"system"}));
+    messages.extend([assistant(reject), idle.clone()]);
+    let transcript = get_message_page(messages).await.expect("latest turn");
+    assert_eq!(transcript.summary, reject);
+    assert_eq!(transcript.outcome, Some(SessionOutcome::Succeeded));
+    assert_eq!(transcript.message_count, 100);
+    for messages in [
+        vec![assistant(approve), idle.clone(), assistant(reject)],
+        vec![
+            assistant(approve),
+            idle.clone(),
+            serde_json::json!({"type":"user"}),
+            idle.clone(),
+        ],
+        vec![assistant(approve), assistant(""), idle.clone()],
+        vec![assistant(approve), serde_json::json!({"type":"idle"})],
+        vec![
+            assistant(approve),
+            serde_json::json!({"type":"assistant","finish":"length","text":approve}),
+            idle,
+        ],
+    ] {
+        if let Ok(incomplete) = get_message_page(messages).await {
+            assert_ne!(
+                incomplete.summary, approve,
+                "must never recycle an older answer"
+            );
+        }
+    }
+}
+
+async fn get_message_page(
+    mut messages: Vec<Value>,
+) -> Result<atrium_worker::opencode::TranscriptSummary, OpenCodeError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        reader.read_line(&mut request).await.unwrap();
+        while let Ok(Some(line)) = (&mut reader).lines().next_line().await {
+            if line.is_empty() {
+                break;
+            }
+        }
+        if request.contains("order=desc") {
+            messages.reverse();
+        }
+        messages.truncate(100);
+        let body = serde_json::json!({"data":messages,"cursor":{"next":"older"}}).to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        reader
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+    });
+    let client = OpenCodeClient::new(OpenCodeConfig::new(base)).unwrap();
+    let response = client
+        .fetch_transcript("ses_review", &CancelToken::new())
+        .await;
+    server.await.unwrap();
+    response
+}
+
+#[tokio::test]
+async fn dropping_a_stalled_stream_keeps_usage_past_the_callback_cap() {
+    let config = FakeServerConfig {
+        stats_error_status: Some(500),
+        hold_after_usage: true,
+        slow_hold: Duration::from_secs(30),
+        usage_events: vec![
+            FakeUsageEvent::step("a", 100, 20, 60),
+            FakeUsageEvent::step("b", 40, 10, 30),
+        ],
+        ..FakeServerConfig::default()
+    };
+    let server = FakeOpenCodeServer::start(config).await.unwrap();
+    let client = OpenCodeClient::new(
+        OpenCodeConfig::new(server.base_url())
+            .with_max_events(1)
+            .with_stream_idle_timeout(Duration::from_secs(20)),
+    )
+    .unwrap();
+    let cancel = CancelToken::new();
+    let mut callbacks = 0;
+    let options = StreamOptions::default();
+    let mut callback = |_: &OpenCodeEvent| callbacks += 1;
+    let stream = client.stream_until_complete("ses_fake_1", &options, &cancel, &mut callback);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), stream)
+            .await
+            .is_err()
+    );
+    assert!(server.wait_for_usage_events(Duration::from_secs(1)).await);
+    assert_eq!(callbacks, 1);
+    let usage = client
+        .take_stream_usage("ses_fake_1")
+        .expect("observed usage before drop");
+    assert_eq!(usage.to_contract_usage(), (140, 30, 90));
+    assert!(client.take_stream_usage("ses_fake_1").is_none());
+}
+
+#[tokio::test]
+async fn usage_after_max_events_survives_timeout_and_cancel_without_final_stats() {
+    let dir = TempDir::new("usage-after-max-events-timeout-cancel");
+
+    // Timeout after the callback cap with final stats failing.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_error_status = Some(500);
+    server_config.hold_after_usage = true;
+    server_config.slow_hold = Duration::from_secs(5);
+    server_config.usage_events = vec![
+        FakeUsageEvent::step("late-step-1", 100, 20, 60),
+        FakeUsageEvent::step("late-step-2", 40, 10, 30),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start timeout server");
+    let client = OpenCodeClient::new(
+        OpenCodeConfig::new(server.base_url())
+            .with_max_events(1)
+            .with_prompt_timeout(Duration::from_millis(1_000))
+            .with_stream_idle_timeout(Duration::from_millis(250)),
+    )
+    .expect("timeout client");
+    let mut events = Vec::new();
+    let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+    let error = client
+        .run_prompt(
+            &request_for(dir.path(), "Timeout after capped usage"),
+            CancelToken::new(),
+            &mut on_event,
+        )
+        .await
+        .expect_err("stream must time out while idle after usage");
+    assert!(matches!(error, OpenCodeError::Timeout { .. }), "{error:?}");
+    assert_eq!(events.len(), 1, "callback must stay bounded by max_events");
+    let usage = OpenCodeRuntime::take_stream_usage(&client, "ses_fake_1")
+        .expect("usage observed after max_events must survive timeout");
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cost_micros),
+        (Some(140), Some(30), Some(90)),
+        "timeout must retain complete post-cap streamed usage without final stats"
+    );
+    assert!(
+        server.wait_for_abort(Duration::from_secs(1)).await,
+        "timeout must still abort the session"
+    );
+
+    // Cancellation after the callback cap with final stats missing fields.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.hold_after_usage = true;
+    server_config.slow_hold = Duration::from_secs(5);
+    server_config.usage_events = vec![
+        FakeUsageEvent::step("late-step-1", 100, 20, 60),
+        FakeUsageEvent::step("late-step-2", 40, 10, 30),
+    ];
+    let server = Arc::new(
+        FakeOpenCodeServer::start(server_config)
+            .await
+            .expect("start cancel server"),
+    );
+    let client = Arc::new(
+        OpenCodeClient::new(
+            OpenCodeConfig::new(server.base_url())
+                .with_max_events(1)
+                .with_stream_idle_timeout(Duration::from_secs(5)),
+        )
+        .expect("cancel client"),
+    );
+    let cancel = CancelToken::new();
+    let run_cancel = cancel.clone();
+    let request = request_for(dir.path(), "Cancel after capped usage");
+    let task_client = Arc::clone(&client);
+    let task = tokio::spawn(async move {
+        let mut events = Vec::new();
+        let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+        let result = task_client
+            .run_prompt(&request, run_cancel, &mut on_event)
+            .await;
+        (result, events)
+    });
+    assert!(
+        server.wait_for_usage_events(Duration::from_secs(2)).await,
+        "fake SSE server must send post-cap usage events"
+    );
+    // Let the loopback SSE chunks be consumed before cancellation interrupts the read.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cancel.cancel();
+    let (error, events) = task.await.expect("cancel task join");
+    let error = error.expect_err("cancelled stream");
+    assert!(
+        matches!(error, OpenCodeError::Cancelled { .. }),
+        "{error:?}"
+    );
+    assert_eq!(events.len(), 1, "callback must stay bounded by max_events");
+    let usage = OpenCodeRuntime::take_stream_usage(client.as_ref(), "ses_fake_1")
+        .expect("usage observed after max_events must survive cancellation");
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cost_micros),
+        (Some(140), Some(30), Some(90)),
+        "cancellation must retain complete post-cap streamed usage without final stats"
+    );
+    assert!(server.wait_for_abort(Duration::from_secs(1)).await);
+}
+
+#[tokio::test]
+async fn http_stream_merges_complementary_token_and_cost_usage() {
+    let dir = TempDir::new("http-complementary-usage");
+
+    // Step event reports tokens only; cumulative snapshot reports cost only.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.usage_events = vec![
+        FakeUsageEvent::partial_step("step-1", Some(100), Some(20), None),
+        FakeUsageEvent::session_snapshot(None, None, Some(90)),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start tokens-then-cost server");
+    let client = client_for(server.base_url());
+    let mut events = Vec::new();
+    let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Complementary tokens then cost"),
+            CancelToken::new(),
+            &mut on_event,
+        )
+        .await
+        .expect("run complementary tokens then cost");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(100), Some(20), Some(90)),
+        "cost-only snapshot must combine with token-only step event"
+    );
+
+    // Reverse: step event reports cost only; cumulative snapshot reports tokens only.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.usage_events = vec![
+        FakeUsageEvent::partial_step("step-1", None, None, Some(60)),
+        FakeUsageEvent::session_snapshot(Some(140), Some(30), None),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start cost-then-tokens server");
+    let client = client_for(server.base_url());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Complementary cost then tokens"),
+            CancelToken::new(),
+            &mut on_event,
+        )
+        .await
+        .expect("run complementary cost then tokens");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(140), Some(30), Some(60)),
+        "token-only snapshot must combine with cost-only step event"
+    );
+
+    // Final stats supply tokens while the streamed event supplies the missing cost.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_cost = true;
+    server_config.input_tokens = 120;
+    server_config.output_tokens = 45;
+    server_config.usage_events = vec![FakeUsageEvent::session_snapshot(
+        None,
+        None,
+        Some(12_500_000),
+    )];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start stats-plus-stream server");
+    let client = client_for(server.base_url());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Complementary stats and stream"),
+            CancelToken::new(),
+            &mut on_event,
+        )
+        .await
+        .expect("run complementary stats and stream");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(120), Some(45), Some(12_500_000)),
+        "missing final-stats cost must be filled from streamed usage while reported tokens stay authoritative"
+    );
+}
+
+#[tokio::test]
+async fn http_stream_merges_step_finish_counters_split_across_part_and_properties() {
+    for (label, stats_error_status, stats_missing_usage_fields) in [
+        ("split-part-properties-stats-error", Some(500), false),
+        ("split-part-properties-stats-missing", None, true),
+    ] {
+        let dir = TempDir::new(label);
+        let mut server_config = FakeServerConfig::default();
+        server_config.stats_error_status = stats_error_status;
+        server_config.stats_missing_usage_fields = stats_missing_usage_fields;
+        server_config.usage_events = vec![
+            FakeUsageEvent::partial_step("agent-split-part", Some(140), Some(20), Some(30))
+                .with_format(FakeUsageEventFormat::StepFinish)
+                .with_split_part_and_properties(),
+        ];
+        let server = FakeOpenCodeServer::start(server_config)
+            .await
+            .expect("start split part/properties server");
+        let client = client_for(server.base_url());
+        let result = client
+            .run_prompt(
+                &request_for(dir.path(), "Split part and properties"),
+                CancelToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .expect("run prompt with split part/properties counters");
+        assert_eq!(
+            (
+                result.stats.usage.input_tokens,
+                result.stats.usage.output_tokens,
+                result.stats.usage.cost_micros
+            ),
+            (Some(140), Some(20), Some(30)),
+            "{label}: step-finish counters split across part and properties must all be retained"
+        );
+        assert!(
+            result.stats.usage.tokens_complete() && result.stats.usage.cost_complete,
+            "{label}: every split counter was reported, so completeness stays true"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_stream_dedupes_repeated_root_event_ids_and_sums_distinct_events_without_message_or_part_id()
+ {
+    for (label, stats_error_status, stats_missing_usage_fields, include_unreported) in [
+        ("root-event-stats-error-complete", Some(500), false, false),
+        ("root-event-stats-missing-complete", None, true, false),
+        ("root-event-stats-error-incomplete", Some(500), false, true),
+        ("root-event-stats-missing-incomplete", None, true, true),
+    ] {
+        let dir = TempDir::new(label);
+        let root_event = |event_id: &str,
+                          format: FakeUsageEventFormat,
+                          input: Option<u64>,
+                          output: Option<u64>,
+                          cost: Option<u64>| {
+            let mut event = FakeUsageEvent::partial_step("ignored", input, output, cost)
+                .with_format(format)
+                .with_event_id(event_id);
+            event.message_id = None;
+            event
+        };
+        let mut usage_events = vec![
+            // Root ids repeated with no message/part identity must count once.
+            root_event(
+                "evt_root_shared",
+                FakeUsageEventFormat::StepFinish,
+                Some(70),
+                Some(10),
+                Some(15),
+            ),
+            root_event(
+                "evt_root_shared",
+                FakeUsageEventFormat::StepFinish,
+                Some(70),
+                Some(10),
+                Some(15),
+            ),
+            // A distinct root id with identical counters is a separate billed step.
+            root_event(
+                "evt_root_distinct",
+                FakeUsageEventFormat::SessionStepEnded,
+                Some(70),
+                Some(10),
+                Some(15),
+            ),
+            root_event(
+                "evt_root_distinct",
+                FakeUsageEventFormat::SessionStepEnded,
+                Some(70),
+                Some(10),
+                Some(15),
+            ),
+        ];
+        if include_unreported {
+            usage_events.push(root_event(
+                "evt_root_unreported",
+                FakeUsageEventFormat::SessionStepEnded,
+                None,
+                None,
+                None,
+            ));
+        }
+        let mut server_config = FakeServerConfig::default();
+        server_config.stats_error_status = stats_error_status;
+        server_config.stats_missing_usage_fields = stats_missing_usage_fields;
+        server_config.usage_events = usage_events;
+        let server = FakeOpenCodeServer::start(server_config)
+            .await
+            .expect("start root event id server");
+        let client = client_for(server.base_url());
+        let mut events = Vec::new();
+        let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+        let result = client
+            .run_prompt(
+                &request_for(dir.path(), "Root event id dedupe"),
+                CancelToken::new(),
+                &mut on_event,
+            )
+            .await
+            .expect("run prompt with root event ids");
+        assert_eq!(
+            (
+                result.stats.usage.input_tokens,
+                result.stats.usage.output_tokens,
+                result.stats.usage.cost_micros
+            ),
+            (Some(140), Some(20), Some(30)),
+            "{label}: repeated root event ids must count once and distinct ids must sum"
+        );
+        assert_eq!(
+            result.stats.usage.tokens_complete() && result.stats.usage.cost_complete,
+            !include_unreported,
+            "{label}: a distinct unreported root event keeps every counter incomplete"
+        );
+        assert!(
+            events.iter().any(|event| {
+                event.kind == OpenCodeEventKind::Usage
+                    && event.event_id.as_deref() == Some("evt_root_shared")
+            }),
+            "{label}: root event id must survive raw HTTP/SSE mapping"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_stream_transport_ids_inherited_ids_and_nested_root_session_ids_with_unavailable_stats()
+ {
+    for (label, stats_error_status, stats_missing_usage_fields, include_inherited_unreported) in [
+        (
+            "transport-ids-stats-error-complete",
+            Some(500),
+            false,
+            false,
+        ),
+        ("transport-ids-stats-missing-complete", None, true, false),
+        (
+            "transport-ids-stats-error-incomplete",
+            Some(500),
+            false,
+            true,
+        ),
+        ("transport-ids-stats-missing-incomplete", None, true, true),
+    ] {
+        let dir = TempDir::new(label);
+        let mut server_config = FakeServerConfig::default();
+        server_config.stats_error_status = stats_error_status;
+        server_config.stats_missing_usage_fields = stats_missing_usage_fields;
+
+        let transport_event =
+            |transport_id: &str, input: u64, output: u64, cost: u64| -> FakeUsageEvent {
+                let mut event =
+                    FakeUsageEvent::partial_step("ignored", Some(input), Some(output), Some(cost))
+                        .with_format(FakeUsageEventFormat::StepFinish)
+                        .with_transport_id(transport_id);
+                event.message_id = None;
+                event
+            };
+        let nested_part_event = |part_id: &str,
+                                 message_id: &str,
+                                 input: u64,
+                                 output: u64,
+                                 cost: u64|
+         -> FakeUsageEvent {
+            FakeUsageEvent::partial_step(message_id, Some(input), Some(output), Some(cost))
+                .with_format(FakeUsageEventFormat::SessionStepEnded)
+                .with_part_id(part_id)
+                .with_nested_session_ids()
+        };
+        let nested_message_event = |message_id: &str,
+                                    root_event_id: &str,
+                                    input: u64,
+                                    output: u64,
+                                    cost: u64|
+         -> FakeUsageEvent {
+            FakeUsageEvent::partial_step(message_id, Some(input), Some(output), Some(cost))
+                .with_format(FakeUsageEventFormat::SessionStepEnded)
+                .with_event_id(root_event_id)
+                .with_nested_session_ids()
+        };
+
+        let mut events = vec![
+            // Explicit SSE transport id replay: same id repeated counts once (40/5/10).
+            transport_event("transport_shared", 40, 5, 10),
+            transport_event("transport_shared", 40, 5, 10),
+            // Distinct explicit transport ids with identical counters are distinct billed steps.
+            transport_event("transport_distinct", 30, 5, 5),
+            transport_event("transport_distinct", 30, 5, 5),
+            // Root-session events with nested part identity: replay across different transport
+            // ids still dedupes by part id (30/5/5 once instead of twice = 60/10/10).
+            nested_part_event("prt_root_shared", "msg_root_shared", 30, 5, 5)
+                .with_transport_id("transport_nested_part_a"),
+            nested_part_event("prt_root_shared", "msg_root_shared", 30, 5, 5)
+                .with_transport_id("transport_nested_part_b"),
+            // Root-session events with nested message identity only: different root JSON event
+            // ids still dedupe by the nested message id (40/5/10 once).
+            nested_message_event("msg_root_only", "evt_nested_message_a", 40, 5, 10),
+            nested_message_event("msg_root_only", "evt_nested_message_b", 40, 5, 10),
+        ];
+        if include_inherited_unreported {
+            // After an explicit transport id, an event without its own `id:` inherits the last
+            // SSE id at the transport layer. That inherited value is not an event identity: the
+            // unreported completed step is distinct and keeps every counter incomplete.
+            let mut inherited = FakeUsageEvent::partial_step("ignored", None, None, None)
+                .with_format(FakeUsageEventFormat::StepFinish);
+            inherited.message_id = None;
+            events.push(inherited);
+        }
+        server_config.usage_events = events;
+
+        let server = FakeOpenCodeServer::start(server_config)
+            .await
+            .expect("start transport-id root-session server");
+        let client = client_for(server.base_url());
+        let mut mapped_events = Vec::new();
+        let mut on_event = |event: &OpenCodeEvent| mapped_events.push(event.clone());
+        let result = client
+            .run_prompt(
+                &request_for(dir.path(), "Transport ids and nested root-session ids"),
+                CancelToken::new(),
+                &mut on_event,
+            )
+            .await
+            .expect("run prompt with transport ids");
+        assert_eq!(
+            (
+                result.stats.usage.input_tokens,
+                result.stats.usage.output_tokens,
+                result.stats.usage.cost_micros
+            ),
+            (Some(140), Some(20), Some(30)),
+            "{label}: transport-id dedupe, distinct ids, inherited-id separation and nested \
+             root-session identities must settle exact totals"
+        );
+        assert_eq!(
+            result.stats.usage.tokens_complete() && result.stats.usage.cost_complete,
+            !include_inherited_unreported,
+            "{label}: inherited unreported step must keep completeness false"
+        );
+        assert!(
+            mapped_events.iter().any(|event| {
+                event.kind == OpenCodeEventKind::Usage
+                    && event.event_id.as_deref() == Some("transport_shared")
+            }),
+            "{label}: explicit SSE transport id must survive raw HTTP/SSE mapping"
+        );
+        assert!(
+            mapped_events.iter().any(|event| {
+                event.kind == OpenCodeEventKind::Usage
+                    && event.part_id.as_deref() == Some("prt_root_shared")
+                    && event.message_id.as_deref() == Some("msg_root_shared")
+            }),
+            "{label}: nested root-session part/message ids must survive mapping"
+        );
+        assert!(
+            mapped_events.iter().any(|event| {
+                event.kind == OpenCodeEventKind::Usage
+                    && event.message_id.as_deref() == Some("msg_root_only")
+            }),
+            "{label}: nested root-session message id must survive mapping"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_stream_nested_root_session_part_split_counters_dedupe_when_stats_unavailable() {
+    for (label, stats_error_status, stats_missing_usage_fields) in [
+        ("nested-root-split-stats-error", Some(500), false),
+        ("nested-root-split-stats-missing", None, true),
+    ] {
+        let dir = TempDir::new(label);
+        let mut server_config = FakeServerConfig::default();
+        server_config.stats_error_status = stats_error_status;
+        server_config.stats_missing_usage_fields = stats_missing_usage_fields;
+        // The same nested root-session part id is replayed under different transport ids with
+        // counters split between the nested part (input) and outer data (output and cost).
+        server_config.usage_events = vec![
+            FakeUsageEvent::partial_step("msg_root_split", Some(140), Some(20), Some(30))
+                .with_format(FakeUsageEventFormat::SessionStepEnded)
+                .with_part_id("prt_root_split")
+                .with_transport_id("transport_root_split_a")
+                .with_nested_session_ids()
+                .with_split_nested_session_part_and_data(),
+            FakeUsageEvent::partial_step("msg_root_split", Some(140), Some(20), Some(30))
+                .with_format(FakeUsageEventFormat::SessionStepEnded)
+                .with_part_id("prt_root_split")
+                .with_transport_id("transport_root_split_b")
+                .with_nested_session_ids()
+                .with_split_nested_session_part_and_data(),
+        ];
+        let server = FakeOpenCodeServer::start(server_config)
+            .await
+            .expect("start nested root-session split server");
+        let client = client_for(server.base_url());
+        let result = client
+            .run_prompt(
+                &request_for(dir.path(), "Nested root-session split counters"),
+                CancelToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .expect("run prompt with nested root-session split counters");
+        assert_eq!(
+            (
+                result.stats.usage.input_tokens,
+                result.stats.usage.output_tokens,
+                result.stats.usage.cost_micros
+            ),
+            (Some(140), Some(20), Some(30)),
+            "{label}: replayed nested root-session part with split nested/top-level counters must settle exactly once"
+        );
+        assert!(
+            result.stats.usage.tokens_complete() && result.stats.usage.cost_complete,
+            "{label}: every split counter was reported, so completeness stays true"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_stats_split_nested_usage_and_top_level_settle_without_streamed_events() {
+    let dir = TempDir::new("split-final-stats-nested-top-level");
+    let mut server_config = FakeServerConfig::default();
+    server_config.input_tokens = 140;
+    server_config.output_tokens = 20;
+    server_config.cost_micros = 30.0;
+    server_config.stats_split_nested_and_top_level = true;
+    // No streamed usage events: final stats are the only usage source, so nested/top-level
+    // splitting must be parsed without relying on streamed fallback.
+    server_config.usage_events = Vec::new();
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start split final-stats server");
+    let client = client_for(server.base_url());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Split final stats nested/top-level"),
+            CancelToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .expect("run prompt with split final stats");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(140), Some(20), Some(30)),
+        "final stats split across nested usage.tokens (input) and top-level tokens/cost (output, cost) must retain every counter"
+    );
+    assert!(
+        result.stats.usage.tokens_complete() && result.stats.usage.cost_complete,
+        "all split final-stats counters were reported, so completeness stays true"
+    );
+    assert!(
+        result.stats.usage.reasoning_tokens.is_none()
+            && result.stats.usage.cache_read_tokens.is_none()
+            && result.stats.usage.cache_write_tokens.is_none(),
+        "split stats that omit reasoning/cache fields must keep them unknown instead of fabricating values"
+    );
+}
+
+#[tokio::test]
+async fn http_stream_merges_counters_split_across_properties_and_info_when_stats_unavailable() {
+    for (label, stats_error_status, stats_missing_usage_fields) in [
+        ("split-properties-info-stats-error", Some(500), false),
+        ("split-properties-info-stats-missing", None, true),
+    ] {
+        let dir = TempDir::new(label);
+        let mut server_config = FakeServerConfig::default();
+        server_config.stats_error_status = stats_error_status;
+        server_config.stats_missing_usage_fields = stats_missing_usage_fields;
+        server_config.usage_events = vec![
+            FakeUsageEvent::partial_step("agent-split-step", Some(140), Some(20), Some(30))
+                .with_split_properties_and_info(),
+        ];
+        let server = FakeOpenCodeServer::start(server_config)
+            .await
+            .expect("start split properties/info server");
+        let client = client_for(server.base_url());
+        let result = client
+            .run_prompt(
+                &request_for(dir.path(), "Split properties and info"),
+                CancelToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .expect("run prompt with split properties/info counters");
+        assert_eq!(
+            (
+                result.stats.usage.input_tokens,
+                result.stats.usage.output_tokens,
+                result.stats.usage.cost_micros
+            ),
+            (Some(140), Some(20), Some(30)),
+            "{label}: counters split across properties and nested info must all be retained"
+        );
+        assert!(
+            result.stats.usage.tokens_complete() && result.stats.usage.cost_complete,
+            "{label}: every split counter was reported, so completeness stays true"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_stream_mixed_partial_counters_across_distinct_steps_keep_known_subtotals() {
+    let dir = TempDir::new("http-mixed-partial-steps");
+
+    // Distinct steps: step-1 omits cost while step-2 reports cost. Tokens are complete across
+    // both steps; the known cost subtotal is retained with cost_complete=false.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.usage_events = vec![
+        FakeUsageEvent::partial_step("step-1", Some(100), Some(20), None),
+        FakeUsageEvent::step("step-2", 40, 10, 30),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start missing-cost step server");
+    let client = client_for(server.base_url());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Mixed partial steps cost"),
+            CancelToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .expect("run mixed partial steps cost");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(140), Some(30), Some(30)),
+        "one missing step cost retains the known subtotal while incomplete"
+    );
+    assert!(result.stats.usage.tokens_complete());
+    assert!(!result.stats.usage.cost_complete);
+
+    // Distinct steps: each step is missing a different token counter but both report cost.
+    // Known token subtotals are retained while completeness stays false; cost sums exactly.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.usage_events = vec![
+        FakeUsageEvent::partial_step("step-1", Some(100), None, Some(60)),
+        FakeUsageEvent::partial_step("step-2", None, Some(30), Some(30)),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start mixed token step server");
+    let client = client_for(server.base_url());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Mixed partial steps tokens"),
+            CancelToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .expect("run mixed partial steps tokens");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(100), Some(30), Some(90)),
+        "known token subtotals survive per-counter incompleteness while complete cost sums exactly"
+    );
+    assert!(!result.stats.usage.tokens_complete());
+    assert!(result.stats.usage.cost_complete);
+
+    // Mixed partial counters where one step preserves a known input side while the other step
+    // lacks output and the first lacks cost.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.usage_events = vec![
+        FakeUsageEvent::partial_step("step-1", Some(100), Some(20), None),
+        FakeUsageEvent::partial_step("step-2", Some(40), None, Some(30)),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start mixed complete-input server");
+    let client = client_for(server.base_url());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Mixed complete input step"),
+            CancelToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .expect("run mixed complete input");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(140), Some(20), Some(30)),
+        "mixed steps retain every known subtotal with incomplete output and cost flags"
+    );
+    assert!(!result.stats.usage.tokens_complete());
+    assert!(!result.stats.usage.cost_complete);
+}
+
+#[tokio::test]
+async fn http_stream_unreported_completed_step_keeps_known_subtotals_incomplete_both_formats() {
+    for (label, format) in [
+        ("step-finish", FakeUsageEventFormat::StepFinish),
+        ("session.step.ended", FakeUsageEventFormat::SessionStepEnded),
+    ] {
+        for (unavailable, stats_error_status, stats_missing_usage_fields) in [
+            ("failing-stats", Some(500), false),
+            ("missing-stats-fields", None, true),
+        ] {
+            let dir = TempDir::new(&format!("http-unreported-step-{label}-{unavailable}"));
+            let mut server_config = FakeServerConfig::default();
+            server_config.stats_error_status = stats_error_status;
+            server_config.stats_missing_usage_fields = stats_missing_usage_fields;
+            server_config.usage_events = vec![
+                FakeUsageEvent::step("agent-step-1", 140, 20, 30).with_format(format),
+                FakeUsageEvent::partial_step("agent-step-2", None, None, None).with_format(format),
+            ];
+            let server = FakeOpenCodeServer::start(server_config)
+                .await
+                .expect("start unreported completed-step server");
+            let client = client_for(server.base_url());
+            let mut events = Vec::new();
+            let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+            let result = client
+                .run_prompt(
+                    &request_for(
+                        dir.path(),
+                        &format!("Unreported step {label} {unavailable}"),
+                    ),
+                    CancelToken::new(),
+                    &mut on_event,
+                )
+                .await
+                .expect("run prompt with unreported completed step");
+            assert_eq!(
+                (
+                    result.stats.usage.input_tokens,
+                    result.stats.usage.output_tokens,
+                    result.stats.usage.cost_micros
+                ),
+                (Some(140), Some(20), Some(30)),
+                "{label}/{unavailable}: reported step subtotal must survive without double counting"
+            );
+            assert!(
+                !result.stats.usage.input_complete
+                    && !result.stats.usage.output_complete
+                    && !result.stats.usage.cost_complete,
+                "{label}/{unavailable}: an entirely unreported completed step must keep completeness false"
+            );
+            assert!(
+                events.iter().any(|event| {
+                    event.kind == OpenCodeEventKind::Usage
+                        && event.message_id.as_deref() == Some("agent-step-2")
+                        && event.input_tokens.is_none()
+                        && event.output_tokens.is_none()
+                        && event.cost_micros.is_none()
+                }),
+                "{label}/{unavailable}: raw SSE must map the unreported completed step as an empty usage observation"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_stream_unidentified_completed_steps_sum_and_keep_incomplete_flags_both_formats() {
+    for (label, format) in [
+        ("step-finish", FakeUsageEventFormat::StepFinish),
+        ("session.step.ended", FakeUsageEventFormat::SessionStepEnded),
+    ] {
+        let dir = TempDir::new(&format!("http-unidentified-steps-{label}"));
+        let mut first =
+            FakeUsageEvent::partial_step("ignored", Some(100), Some(20), None).with_format(format);
+        first.message_id = None;
+        let mut second =
+            FakeUsageEvent::partial_step("ignored", Some(40), None, Some(30)).with_format(format);
+        second.message_id = None;
+        let mut unreported =
+            FakeUsageEvent::partial_step("ignored", None, None, None).with_format(format);
+        unreported.message_id = None;
+        let mut server_config = FakeServerConfig::default();
+        server_config.stats_missing_usage_fields = true;
+        server_config.usage_events = vec![first, second, unreported];
+        let server = FakeOpenCodeServer::start(server_config)
+            .await
+            .expect("start unidentified completed-step server");
+        let client = client_for(server.base_url());
+        let result = client
+            .run_prompt(
+                &request_for(dir.path(), &format!("Unidentified completed steps {label}")),
+                CancelToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .expect("run unidentified completed steps");
+        assert_eq!(
+            (
+                result.stats.usage.input_tokens,
+                result.stats.usage.output_tokens,
+                result.stats.usage.cost_micros
+            ),
+            (Some(140), Some(20), Some(30)),
+            "{label}: unidentified completed steps must sum as distinct steps, never merge as snapshots"
+        );
+        assert!(
+            !result.stats.usage.input_complete
+                && !result.stats.usage.output_complete
+                && !result.stats.usage.cost_complete,
+            "{label}: missing output/cost and an unreported step must keep every completeness flag false"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_stream_replayed_step_finish_part_id_dedupes_while_distinct_identical_parts_sum() {
+    let dir = TempDir::new("http-replayed-step-finish-part");
+    let part = |part_id: &str, input: Option<u64>, output: Option<u64>, cost: Option<u64>| {
+        let mut event = FakeUsageEvent::partial_step("ignored", input, output, cost)
+            .with_format(FakeUsageEventFormat::StepFinish)
+            .with_part_id(part_id);
+        event.message_id = None;
+        event
+    };
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.usage_events = vec![
+        part("prt_step_shared", Some(70), Some(10), Some(15)),
+        // Replay of the same `step-finish` part id without a message id must not double count.
+        part("prt_step_shared", Some(70), Some(10), Some(15)),
+        // Distinct part id with identical counters is a separate billed step.
+        part("prt_step_distinct", Some(70), Some(10), Some(15)),
+        part("prt_step_distinct", Some(70), Some(10), Some(15)),
+        // Unreported distinct part keeps all known subtotals incomplete.
+        part("prt_step_unreported", None, None, None),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start step-finish part replay server");
+    let client = client_for(server.base_url());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Replayed step-finish part id"),
+            CancelToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .expect("run step-finish part replay");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(140), Some(20), Some(30)),
+        "each distinct part id contributes once (70/10/15 x 2) while replayed parts add nothing"
+    );
+    assert!(
+        !result.stats.usage.input_complete
+            && !result.stats.usage.output_complete
+            && !result.stats.usage.cost_complete,
+        "an unreported distinct completed part keeps every known subtotal incomplete"
+    );
+}
+
+#[tokio::test]
+async fn http_stream_same_step_finish_part_id_with_and_without_message_id_dedupes_both_orders() {
+    let part = |part_id: &str,
+                message_id: Option<&str>,
+                input: Option<u64>,
+                output: Option<u64>,
+                cost: Option<u64>| {
+        let mut event = FakeUsageEvent::partial_step("ignored", input, output, cost)
+            .with_format(FakeUsageEventFormat::StepFinish)
+            .with_part_id(part_id);
+        event.message_id = message_id.map(str::to_owned);
+        event
+    };
+    for message_first in [true, false] {
+        let dir = TempDir::new(&format!("http-partid-message-order-{message_first}"));
+        let with_message = part(
+            "prt_step_shared",
+            Some("msg_shared"),
+            Some(70),
+            Some(10),
+            Some(15),
+        );
+        let without_message = part("prt_step_shared", None, Some(70), Some(10), Some(15));
+        let mut events = if message_first {
+            vec![with_message, without_message]
+        } else {
+            vec![without_message, with_message]
+        };
+        // A distinct part id with identical counters is a separate billed step; an entirely
+        // unreported distinct part keeps the known subtotals incomplete.
+        events.push(part(
+            "prt_step_distinct",
+            Some("msg_distinct"),
+            Some(70),
+            Some(10),
+            Some(15),
+        ));
+        events.push(part(
+            "prt_step_distinct",
+            None,
+            Some(70),
+            Some(10),
+            Some(15),
+        ));
+        events.push(part("prt_step_unreported", None, None, None, None));
+        let mut server_config = FakeServerConfig::default();
+        server_config.stats_missing_usage_fields = true;
+        server_config.usage_events = events;
+        let server = FakeOpenCodeServer::start(server_config)
+            .await
+            .expect("start step-finish part/message replay server");
+        let client = client_for(server.base_url());
+        let result = client
+            .run_prompt(
+                &request_for(dir.path(), "Same part id with and without message id"),
+                CancelToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .expect("run step-finish part/message replay");
+        assert_eq!(
+            (
+                result.stats.usage.input_tokens,
+                result.stats.usage.output_tokens,
+                result.stats.usage.cost_micros
+            ),
+            (Some(140), Some(20), Some(30)),
+            "message_first={message_first}: same part with/without message id contributes once; distinct identical parts sum"
+        );
+        assert!(
+            !result.stats.usage.input_complete
+                && !result.stats.usage.output_complete
+                && !result.stats.usage.cost_complete,
+            "message_first={message_first}: unreported distinct part keeps every known subtotal incomplete"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_cost_after_max_events_is_not_fabricated_from_partial_callback_events() {
+    let dir = TempDir::new("max-events-missing-cost");
+
+    // max_events=4 forwards session.created, text, tool and step-1 to the callback, while step-2
+    // (missing cost) arrives after the cap. The complete stream aggregate retains the known cost
+    // subtotal with cost_complete=false rather than discarding it or marking it a complete total.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.usage_events = vec![
+        FakeUsageEvent::step("step-1", 100, 20, 60),
+        FakeUsageEvent::partial_step("step-2", Some(40), Some(10), None),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start missing-cost cap server");
+    let client = OpenCodeClient::new(OpenCodeConfig::new(server.base_url()).with_max_events(4))
+        .expect("capped client");
+    let mut events = Vec::new();
+    let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Missing cost after event cap"),
+            CancelToken::new(),
+            &mut on_event,
+        )
+        .await
+        .expect("run missing cost after cap");
+    assert_eq!(result.events_emitted, 4);
+    assert!(result.events_truncated);
+    assert_eq!(events.len(), 4, "callback remains bounded by max_events");
+    assert!(events.iter().any(|event| {
+        event.kind == OpenCodeEventKind::Usage
+            && event.message_id.as_deref() == Some("step-1")
+            && event.cost_micros == Some(60)
+    }));
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(140), Some(30), Some(60)),
+        "known cost subtotal from pre-cap step survives while cost_complete stays false"
+    );
+    assert!(!result.stats.usage.cost_complete);
+
+    // Same post-cap semantics when final stats fail outright.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_error_status = Some(500);
+    server_config.usage_events = vec![
+        FakeUsageEvent::step("step-1", 100, 20, 60),
+        FakeUsageEvent::partial_step("step-2", Some(40), Some(10), None),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start failed-stats cap server");
+    let client = OpenCodeClient::new(OpenCodeConfig::new(server.base_url()).with_max_events(4))
+        .expect("failed-stats capped client");
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Missing cost after cap failed stats"),
+            CancelToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .expect("run missing cost after cap failed stats");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(140), Some(30), Some(60)),
+        "failed final stats still retain known tokens and the partial cost subtotal"
+    );
+    assert!(!result.stats.usage.cost_complete);
+
+    // Mixed partial token counters across distinct steps: step-2 is missing input tokens, so the
+    // complete aggregate reports input unknown while output/cost are complete. The partial
+    // pre-cap callback must not fabricate input=100 from step-1 alone.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.usage_events = vec![
+        FakeUsageEvent::step("step-1", 100, 20, 60),
+        FakeUsageEvent::partial_step("step-2", None, Some(10), Some(30)),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start mixed-token cap server");
+    let client = OpenCodeClient::new(OpenCodeConfig::new(server.base_url()).with_max_events(4))
+        .expect("mixed-token capped client");
+    let result = client
+        .run_prompt(
+            &request_for(dir.path(), "Mixed token counters after cap"),
+            CancelToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .expect("run mixed token counters after cap");
+    assert_eq!(
+        (
+            result.stats.usage.input_tokens,
+            result.stats.usage.output_tokens,
+            result.stats.usage.cost_micros
+        ),
+        (Some(100), Some(30), Some(90)),
+        "known input subtotal survives with input_complete=false while output/cost sum exactly"
+    );
+    assert!(!result.stats.usage.input_complete);
+    assert!(result.stats.usage.output_complete);
+    assert!(result.stats.usage.cost_complete);
+}
+
+#[tokio::test]
+async fn missing_cost_after_max_events_survives_timeout_and_cancel_without_final_stats() {
+    let dir = TempDir::new("max-events-missing-cost-timeout-cancel");
+
+    // Timeout after the cap with unavailable final stats.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_error_status = Some(500);
+    server_config.hold_after_usage = true;
+    server_config.slow_hold = Duration::from_secs(5);
+    server_config.usage_events = vec![
+        FakeUsageEvent::step("step-1", 100, 20, 60),
+        FakeUsageEvent::partial_step("step-2", Some(40), Some(10), None),
+    ];
+    let server = FakeOpenCodeServer::start(server_config)
+        .await
+        .expect("start timeout missing-cost server");
+    let client = OpenCodeClient::new(
+        OpenCodeConfig::new(server.base_url())
+            .with_max_events(4)
+            .with_prompt_timeout(Duration::from_millis(1_000))
+            .with_stream_idle_timeout(Duration::from_millis(250)),
+    )
+    .expect("timeout client");
+    let mut events = Vec::new();
+    let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+    let error = client
+        .run_prompt(
+            &request_for(dir.path(), "Timeout missing cost after cap"),
+            CancelToken::new(),
+            &mut on_event,
+        )
+        .await
+        .expect_err("timeout with missing cost");
+    assert!(matches!(error, OpenCodeError::Timeout { .. }), "{error:?}");
+    assert_eq!(events.len(), 4, "callback bounded by max_events");
+    let usage = OpenCodeRuntime::take_stream_usage(&client, "ses_fake_1")
+        .expect("usage after timeout must be retained");
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cost_micros),
+        (Some(140), Some(30), Some(60)),
+        "timeout without final stats keeps tokens and the known partial cost subtotal after cap"
+    );
+    assert!(!usage.cost_complete);
+    assert!(server.wait_for_abort(Duration::from_secs(1)).await);
+
+    // Cancellation after the cap with missing final stats fields.
+    let mut server_config = FakeServerConfig::default();
+    server_config.stats_missing_usage_fields = true;
+    server_config.hold_after_usage = true;
+    server_config.slow_hold = Duration::from_secs(5);
+    server_config.usage_events = vec![
+        FakeUsageEvent::step("step-1", 100, 20, 60),
+        FakeUsageEvent::partial_step("step-2", Some(40), Some(10), None),
+    ];
+    let server = Arc::new(
+        FakeOpenCodeServer::start(server_config)
+            .await
+            .expect("start cancel missing-cost server"),
+    );
+    let client = Arc::new(
+        OpenCodeClient::new(
+            OpenCodeConfig::new(server.base_url())
+                .with_max_events(4)
+                .with_stream_idle_timeout(Duration::from_secs(5)),
+        )
+        .expect("cancel client"),
+    );
+    let cancel = CancelToken::new();
+    let run_cancel = cancel.clone();
+    let request = request_for(dir.path(), "Cancel missing cost after cap");
+    let task_client = Arc::clone(&client);
+    let task = tokio::spawn(async move {
+        let mut events = Vec::new();
+        let mut on_event = |event: &OpenCodeEvent| events.push(event.clone());
+        let result = task_client
+            .run_prompt(&request, run_cancel, &mut on_event)
+            .await;
+        (result, events)
+    });
+    assert!(
+        server.wait_for_usage_events(Duration::from_secs(2)).await,
+        "fake SSE server must send post-cap usage events"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cancel.cancel();
+    let (error, events) = task.await.expect("cancel task join");
+    let error = error.expect_err("cancelled stream");
+    assert!(
+        matches!(error, OpenCodeError::Cancelled { .. }),
+        "{error:?}"
+    );
+    assert_eq!(events.len(), 4, "callback bounded by max_events");
+    let usage = OpenCodeRuntime::take_stream_usage(client.as_ref(), "ses_fake_1")
+        .expect("usage after cancellation must be retained");
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cost_micros),
+        (Some(140), Some(30), Some(60)),
+        "cancellation without final stats keeps tokens and the known partial cost subtotal after cap"
+    );
+    assert!(!usage.cost_complete);
+    assert!(server.wait_for_abort(Duration::from_secs(1)).await);
+}
+
+#[test]
+fn opencode_config_rejects_credential_bearing_model_reference_without_echo() {
+    for (model, secret) in [
+        (
+            "https://alice:hunter2@models.example.test/openai/gpt",
+            "hunter2",
+        ),
+        (
+            "openai/gpt-6.3-astra?api_key=TEST_ATS03_CREDENTIAL",
+            "TEST_ATS03_CREDENTIAL",
+        ),
+        (
+            "openai/sk-1234567890abcdefghijklmnopqrstuv",
+            "sk-1234567890abcdefghijklmnopqrstuv",
+        ),
+    ] {
+        let error =
+            OpenCodeClient::new(OpenCodeConfig::new("http://127.0.0.1:4096").with_model(model))
+                .expect_err("credential-bearing model must be rejected");
+        assert_eq!(error.code(), "opencode_config_invalid");
+        assert_eq!(error.failure_reason(), FailureReason::ConfigurationFailed);
+        let diagnostics = format!("{error} {error:?}");
+        assert!(
+            !diagnostics.contains(secret),
+            "credential leaked into config diagnostics: {diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains(model),
+            "invalid model echoed into config diagnostics: {diagnostics}"
+        );
+    }
 }

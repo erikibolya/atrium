@@ -224,6 +224,27 @@
           <h2 id="receipt-heading" class="card-title" data-i18n="receipt.heading">Last upload</h2>
         </div>
         <p id="receipt-line" class="context-line"></p>
+        <button id="chat-open" class="button" type="button" data-i18n="chat.open">Discuss with AI</button>
+        <section id="chat-panel" hidden>
+          <p class="context-line" data-i18n="chat.privacy"></p>
+          <div id="chat-log" role="log"></div>
+          <p class="status" id="chat-status" role="status"></p>
+          <label class="field"><span class="field-label" data-i18n="chat.question"></span>
+            <textarea class="input" id="chat-question" maxlength="4000"></textarea></label>
+          <div class="button-row">
+            <button type="button" class="button" id="chat-send" data-i18n="chat.send"></button>
+            <button type="button" class="button" id="chat-draft" data-i18n="chat.draft"></button>
+            <button type="button" class="button" id="chat-retry" data-i18n="chat.retry" hidden></button>
+            <button type="button" class="button" id="chat-close" data-i18n="chat.close"></button>
+          </div>
+          <div id="chat-review" hidden>
+            <label class="field"><span class="field-label" data-i18n="chat.review"></span>
+              <textarea class="input" id="chat-documentation" rows="6" maxlength="10000"></textarea></label>
+            <label class="field"><span class="field-label" data-i18n="chat.criteria"></span>
+              <textarea class="input" id="chat-criteria" maxlength="4000"></textarea></label>
+            <label><input id="chat-approve" type="checkbox" /><span data-i18n="chat.approve"></span></label>
+          </div>
+        </section>
         <label class="field">
           <span class="field-label" data-i18n="receipt.taskTitle">Task title</span>
           <input id="receipt-task-title" class="input" type="text" maxlength="200" placeholder="Fix the visual issue" data-i18n-placeholder="receipt.taskTitlePlaceholder" />

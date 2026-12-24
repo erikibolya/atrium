@@ -142,6 +142,7 @@ export function RemediationChatPanel({
   return (
     <section
       data-testid="remediation-chat"
+      data-update-pending={Boolean(draft || sending)}
       data-chat-status={status}
       className="rounded-md border border-subtle bg-panel p-3"
     >

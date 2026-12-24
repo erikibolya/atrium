@@ -11,10 +11,10 @@ use atrium_server::artifacts::{
     ArtifactConfig, ArtifactInspectionError, ArtifactStore, CleanupPolicy,
     DEFAULT_DOCUMENT_MAX_BYTES, DEFAULT_IMAGE_MAX_BYTES, DEFAULT_JSON_MAX_BYTES,
     DEFAULT_PROJECT_QUOTA_BYTES, DEFAULT_TEXT_MAX_BYTES, DEFAULT_VIDEO_MAX_BYTES, StoredBlobCheck,
-    content_sha256, detect_mime, detect_upload_mime, is_active_content_mime, is_valid_storage_key,
-    parse_content_hash, sanitize_filename, scan_bytes_for_secrets, sha256_hex, storage_key_for,
-    validate_filename, validate_kind, validate_media_constraints, validate_sha256_hex,
-    validate_storage_key,
+    StoredBlobProbe, content_sha256, detect_mime, detect_upload_mime, is_active_content_mime,
+    is_valid_storage_key, parse_content_hash, sanitize_filename, scan_bytes_for_secrets,
+    sha256_hex, storage_key_for, validate_filename, validate_kind, validate_media_constraints,
+    validate_sha256_hex, validate_storage_key,
 };
 use uuid::Uuid;
 
@@ -130,6 +130,36 @@ fn mime_sniffing_uses_content_magic_and_allowlist_only() {
     assert!(is_active_content_mime("image/svg+xml"));
     assert!(is_active_content_mime("text/css"));
     assert!(!is_active_content_mime("image/png"));
+}
+
+#[test]
+fn css_child_selectors_are_detected_without_treating_markup_as_css() {
+    let css = "main > h1, .card>button { display: block; }";
+    assert_eq!(detect_upload_mime(css.as_bytes()), Some("text/css"));
+    for (payload, mime) in [
+        (format!("<html><style>{css}</style></html>"), "text/html"),
+        (format!("<svg><style>{css}</style></svg>"), "image/svg+xml"),
+        (format!("{css}<script>alert(1)</script>"), "text/plain"),
+        (format!("{css}{}<svg/>", " ".repeat(2048)), "text/plain"),
+    ] {
+        assert_eq!(detect_upload_mime(payload.as_bytes()), Some(mime));
+    }
+}
+
+#[test]
+fn staged_css_child_selectors_cannot_hide_markup_beyond_the_upload_prefix() {
+    let root = std::env::temp_dir().join(format!("atrium-p401-css-{}", Uuid::now_v7()));
+    let store = ArtifactStore::new(ArtifactConfig::new(root.clone(), 128 * 1024));
+    let css = format!("main > h1 {{ display: block; }}{}", " ".repeat(64 * 1024));
+    let mimes = ["", "<html></html>"].map(|suffix| {
+        let mut staged = store.stage_upload().unwrap();
+        staged.append(css.as_bytes()).unwrap();
+        staged.append(suffix.as_bytes()).unwrap();
+        staged.finish().unwrap();
+        store.inspect_staged(&staged).unwrap().mime
+    });
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(mimes, ["text/css", "text/plain"]);
 }
 
 #[test]
@@ -423,6 +453,27 @@ fn storage_staging_temp_cleanup_and_verified_commit_are_safe() {
             sha256_hex: hex.clone()
         }
     );
+    assert_eq!(
+        store.probe_stored_blob(&key).expect("probe"),
+        StoredBlobProbe::Present {
+            size_bytes: bytes.len() as u64
+        }
+    );
+    // A same-size content change keeps the metadata probe cheap (no hash) while full inspection
+    // detects the corruption when a selected image is actually verified.
+    let blob_path = store.open_blob_path(&key).expect("blob path");
+    fs::write(&blob_path, vec![b'x'; bytes.len()]).expect("rewrite same size");
+    assert_eq!(
+        store.probe_stored_blob(&key).expect("probe changed"),
+        StoredBlobProbe::Present {
+            size_bytes: bytes.len() as u64
+        }
+    );
+    assert!(matches!(
+        store.inspect_stored_blob(&key).expect("inspect changed"),
+        StoredBlobCheck::Present { sha256_hex, .. } if sha256_hex != hex
+    ));
+    fs::write(&blob_path, &bytes).expect("restore blob");
     // Staging dropped without promotion cleans its temp file.
     let mut abandoned = store.stage_upload().expect("stage abandoned");
     let abandoned_path = abandoned.path().to_path_buf();
@@ -442,6 +493,10 @@ fn storage_staging_temp_cleanup_and_verified_commit_are_safe() {
     assert!(matches!(
         store.inspect_stored_blob(&key).expect("inspect missing"),
         StoredBlobCheck::Missing
+    ));
+    assert!(matches!(
+        store.probe_stored_blob(&key).expect("probe missing"),
+        StoredBlobProbe::Missing
     ));
     let _ = fs::remove_dir_all(&root);
 }

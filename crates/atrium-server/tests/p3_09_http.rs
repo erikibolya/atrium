@@ -655,6 +655,7 @@ async fn checkout_sync_worker_endpoints_and_ops_listing() {
     let recorded = record_checkout_sync_after_merge_completion(
         &mut tx,
         &CompletionContext {
+            queue_config: atrium_server::queue::QueueConfig::default(),
             command_id: Uuid::now_v7(),
             project_id: project,
             task_id: task,
@@ -700,6 +701,33 @@ async fn checkout_sync_worker_endpoints_and_ops_listing() {
         worker_id: p3_09_support::worker_id(worker),
     })
     .expect("claim");
+    let restrict = || async {
+        sqlx::query(
+            "INSERT INTO agent_token_teams(token_id,team_id)
+            SELECT a.id,t.id FROM agent_tokens a JOIN teams t ON t.project_id=$2 AND t.is_default
+            WHERE a.worker_id=$1",
+        )
+        .bind(worker)
+        .bind(project)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    let restore = || async {
+        sqlx::query("DELETE FROM agent_token_teams t USING agent_tokens a WHERE a.id=t.token_id AND a.worker_id=$1")
+            .bind(worker).execute(&pool).await.unwrap();
+    };
+    restrict().await;
+    let skipped = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/checkout-sync/claim",
+        role_headers.clone(),
+        Some(&claim_body),
+    )
+    .await;
+    assert_eq!(skipped.status, StatusCode::NO_CONTENT);
+    restore().await;
     let claimed = send_json(
         &app,
         Method::POST,
@@ -764,6 +792,17 @@ async fn checkout_sync_worker_endpoints_and_ops_listing() {
         retryable: false,
     })
     .expect("result body");
+    restrict().await;
+    let denied = send_json(
+        &app,
+        Method::POST,
+        &result_uri,
+        role_headers.clone(),
+        Some(&result_body),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::NOT_FOUND);
+    restore().await;
     let succeeded = send_json(
         &app,
         Method::POST,
@@ -787,6 +826,19 @@ async fn checkout_sync_worker_endpoints_and_ops_listing() {
     assert_eq!(replay.status, StatusCode::OK, "body: {}", replay.text);
     assert_eq!(replay.body["replayed"], true);
     assert_eq!(replay.header("x-atrium-idempotent-replay"), Some("true"));
+
+    sqlx::query("DELETE FROM agent_token_projects p USING agent_tokens a WHERE a.id=p.token_id AND a.worker_id=$1")
+        .bind(worker).execute(&pool).await.unwrap();
+    let removed = send_json(
+        &app,
+        Method::POST,
+        &result_uri,
+        role_headers.clone(),
+        Some(&result_body),
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::NOT_FOUND);
+    assert!(!removed.text.contains(&merge_commit));
 
     // Token without worker:execute scope cannot claim sync jobs.
     let no_scope_worker = seed_worker(&pool, "p309-sync-scope-worker").await;

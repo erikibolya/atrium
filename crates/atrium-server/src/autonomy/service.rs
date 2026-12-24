@@ -2964,7 +2964,7 @@ async fn generate_deterministic_proposals_in_tx(
     let failed_tasks = sqlx::query(
         "SELECT DISTINCT t.id, t.title, t.status, t.role_key, t.needs_attention_reason \
          FROM tasks t \
-         WHERE t.project_id = $1 AND t.deleted_at IS NULL AND ( \
+         WHERE t.project_id = $1 AND t.deleted_at IS NULL AND t.kind <> 'design_study' AND ( \
             t.status = 'blocked' \
             OR (t.needs_attention_reason IS NOT NULL AND btrim(t.needs_attention_reason) <> '') \
             OR EXISTS (SELECT 1 FROM runs r WHERE r.task_id = t.id AND r.status = 'failed' \
@@ -4179,9 +4179,15 @@ pub async fn apply_autonomy_in_tx(
                 i64::try_from(duration_nanos).unwrap_or(i64::MAX),
             ))
             .unwrap_or(occurrence);
+        // Wait for a concurrent operator selection before deciding whether to create
+        // an active session. Keep the loop locked until the decision commits.
         let project_policy_row = sqlx::query(
-            "SELECT p.status, p.review_policy, p.deleted_at, COALESCE(pl.state, 'active') AS loop_state \
-             FROM projects p LEFT JOIN project_loops pl ON pl.project_id = p.id \
+            "WITH locked_loop AS MATERIALIZED ( \
+                 SELECT project_id, state, only_task_id FROM project_loops \
+                 WHERE project_id = $1 FOR UPDATE \
+             ) SELECT p.status, p.review_policy, p.deleted_at, COALESCE(pl.state, 'active') AS loop_state, \
+                    pl.only_task_id IS NOT NULL AS task_restricted \
+             FROM projects p LEFT JOIN locked_loop pl ON pl.project_id = p.id \
              WHERE p.id = $1",
         )
         .bind(schedule.project_id)
@@ -4219,6 +4225,14 @@ pub async fn apply_autonomy_in_tx(
                 Some((
                     "autonomy_requires_human_review",
                     HUMAN_REVIEW_REQUIRED_MESSAGE,
+                ))
+            } else if project_row
+                .try_get::<bool, _>("task_restricted")
+                .map_err(|_| ApiError::internal_error())?
+            {
+                Some((
+                    "supervisor_busy",
+                    "The project is restricted to a selected task.",
                 ))
             } else if active_session_exists {
                 Some((

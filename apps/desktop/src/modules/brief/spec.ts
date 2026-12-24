@@ -268,6 +268,10 @@ export interface SpecSearchFilters {
   withSources?: boolean;
 }
 
+// Workspace edits replace changed nodes. Unchanged nodes can share their normalized
+// text across keystrokes and tabs without retaining a discarded document.
+const searchText = new WeakMap<BriefSpecNode, string>();
+
 export function searchSpecNodes(
   index: BriefSpecIndex,
   query: string,
@@ -285,24 +289,28 @@ export function searchSpecNodes(
     if (filters.withScreen && !resolveNodeScreen(index, node)) return false;
     if (filters.withSources && !(node.source_refs?.length ?? 0)) return false;
     if (tokens.length === 0) return true;
-    const haystack = [
-      node.id,
-      node.title,
-      node.summary,
-      node.detail,
-      node.route,
-      node.app_key,
-      node.kind,
-      node.status,
-      node.actor,
-      node.trigger,
-      node.outcome,
-      ...(node.tags ?? []),
-      ...(node.source_refs ?? []).map((ref) => `${ref.label} ${ref.url ?? ""} ${ref.path ?? ""}`),
-    ]
-      .filter(Boolean)
-      .join(" ")
-      .toLocaleLowerCase("cs");
+    let haystack = searchText.get(node);
+    if (haystack === undefined) {
+      haystack = [
+        node.id,
+        node.title,
+        node.summary,
+        node.detail,
+        node.route,
+        node.app_key,
+        node.kind,
+        node.status,
+        node.actor,
+        node.trigger,
+        node.outcome,
+        ...(node.tags ?? []),
+        ...(node.source_refs ?? []).map((ref) => `${ref.label} ${ref.url ?? ""} ${ref.path ?? ""}`),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLocaleLowerCase("cs");
+      searchText.set(node, haystack);
+    }
     return tokens.every((token) => haystack.includes(token));
   });
 }

@@ -12,10 +12,10 @@ use atrium_worker::config::{
     BUILD_CAPACITY_ENV, BUILD_CLEANUP_ENV, CAPABILITY_TAGS_ENV, CAPACITY_ENV, ConfigError,
     DATA_DIR_ENV, DEFAULT_OPENCODE_ACCEPTED_VERSIONS, HEARTBEAT_INTERVAL_ENV, LEASE_TTL_ENV,
     LOG_FILTER_ENV, OPENCODE_ACCEPTED_VERSIONS_ENV, OPENCODE_BIN_ENV, OPENCODE_CONFIG_DIR_ENV,
-    OPENCODE_SECRET_ENV_ENV, POLL_INTERVAL_ENV, REPO_ROOT_ENV, RUNTIME_ENV, SERVER_URL_ENV,
-    TMP_ROOT_ENV, TOKEN_FILE_ENV, TOOLCHAIN_PATH_ENV, WORKER_KEY_FILE_NAME, WORKER_NAME_ENV,
-    WORKTREE_ROOT_ENV, WorkerConfig, WorkerRuntimeKind, build_commit, token_mode_is_secure,
-    validate_token_mode, worker_version,
+    OPENCODE_MODEL_ENV, OPENCODE_MODELS_ENV, OPENCODE_SECRET_ENV_ENV, POLL_INTERVAL_ENV,
+    REPO_ROOT_ENV, RUNTIME_ENV, SERVER_URL_ENV, TMP_ROOT_ENV, TOKEN_FILE_ENV, TOOLCHAIN_PATH_ENV,
+    WORKER_KEY_FILE_NAME, WORKER_NAME_ENV, WORKTREE_ROOT_ENV, WorkerConfig, WorkerRuntimeKind,
+    build_commit, token_mode_is_secure, validate_token_mode, worker_version,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -152,6 +152,55 @@ fn load_err(env: &HashMap<String, String>) -> ConfigError {
         Ok(_) => panic!("expected configuration error"),
         Err(error) => error,
     }
+}
+
+#[test]
+fn opencode_version_uses_a_private_writable_home_without_the_owner_profile() {
+    let fixture = TempFixture::new("probe");
+    let mut env = fixture.base_env("http://127.0.0.1:8080");
+    let executable = fixture
+        .toolchain_dir
+        .join(if cfg!(windows) { "probe.cmd" } else { "probe" });
+    #[cfg(windows)]
+    fs::write(
+        &executable,
+        concat!(
+            "@echo off\r\n",
+            "if not defined HOME exit /b 2\r\n",
+            "if not defined XDG_DATA_HOME exit /b 3\r\n",
+            "if defined ATRIUM_WORKER_TOKEN_FILE exit /b 4\r\n",
+            "if defined OPENCODE_CONFIG_DIR exit /b 5\r\n",
+            "if not \"%CD%\"==\"%HOME%\" exit /b 6\r\n",
+            "echo check > \"%XDG_DATA_HOME%\\probe.log\" || exit /b 7\r\n",
+            "echo opencode v2.5.1\r\n"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+test "$1" = --version
+test "$PWD" = "$HOME"
+test -z "${ATRIUM_WORKER_TOKEN_FILE:-}${OPENCODE_CONFIG_DIR:-}"
+test -d "$XDG_CONFIG_HOME" && test -d "$XDG_STATE_HOME" && test -d "$XDG_CACHE_HOME" || exit 6
+echo check > "$XDG_DATA_HOME/probe.log"
+echo 'opencode v2.5.1'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    env.insert(
+        OPENCODE_BIN_ENV.to_owned(),
+        executable.to_string_lossy().into_owned(),
+    );
+    let config = load(&env).unwrap();
+    assert_eq!(config.detected_opencode_version(), "v2.5.1");
+    assert_eq!(fs::read_dir(&fixture.tmp_root).unwrap().count(), 0);
 }
 
 #[test]
@@ -424,6 +473,34 @@ fn config_validation_rejects_missing_and_invalid_values_without_echoing_inputs()
         opencode_config.opencode_secret_env()[0].1.expose_secret(),
         "TEST_ConfigProviderSecret_123"
     );
+    assert_eq!(opencode_config.opencode_models(), None);
+    let mut models_env = env.clone();
+    models_env.insert(
+        OPENCODE_MODELS_ENV.to_owned(),
+        "deepseek/deepseek-flash, openai/gpt-6.3-astra#high, deepseek/deepseek-flash".to_owned(),
+    );
+    let advertised = load(&models_env).expect("model catalog config");
+    assert_eq!(
+        advertised.opencode_models(),
+        Some(
+            [
+                "deepseek/deepseek-flash".to_owned(),
+                "openai/gpt-6.3-astra#high".to_owned(),
+            ]
+            .as_slice()
+        )
+    );
+    let mut bad_models = env.clone();
+    bad_models.insert(OPENCODE_MODELS_ENV.to_owned(), "not-a-model".to_owned());
+    assert_eq!(load_err(&bad_models), ConfigError::InvalidOpencodeModels);
+    let mut secret_models = env.clone();
+    secret_models.insert(
+        OPENCODE_MODELS_ENV.to_owned(),
+        "https://user:TEST_secret@example.test/openai/gpt".to_owned(),
+    );
+    let error = load(&secret_models).expect_err("credential-bearing model catalog");
+    assert_eq!(error, ConfigError::InvalidOpencodeModels);
+    assert!(!error.to_string().contains("TEST_secret"));
     let debug = format!("{opencode_config:?}");
     assert!(debug.contains("OPENAI_API_KEY"));
     assert!(!debug.contains("TEST_ConfigProviderSecret_123"));
@@ -448,6 +525,24 @@ fn config_validation_rejects_missing_and_invalid_values_without_echoing_inputs()
         load_err(&empty_versions),
         ConfigError::InvalidOpencodeAcceptedVersions
     );
+    let mut catalog = env.clone();
+    catalog.insert(
+        OPENCODE_MODELS_ENV.to_owned(),
+        "anthropic/claude-opus-4, openai/gpt-5#high anthropic/claude-opus-4".to_owned(),
+    );
+    let model_config = load(&catalog).expect("opencode models config");
+    assert_eq!(
+        model_config
+            .opencode_models()
+            .expect("explicit model catalog"),
+        ["anthropic/claude-opus-4", "openai/gpt-5#high"]
+    );
+    let mut bad_models = env.clone();
+    bad_models.insert(
+        OPENCODE_MODELS_ENV.to_owned(),
+        "missing-provider".to_owned(),
+    );
+    assert_eq!(load_err(&bad_models), ConfigError::InvalidOpencodeModels);
     let mut bad_secret_key = env.clone();
     bad_secret_key.insert(
         OPENCODE_SECRET_ENV_ENV.to_owned(),
@@ -565,6 +660,124 @@ fn token_file_permissions_and_format_are_enforced_without_leaking_secrets() {
         dir.to_string_lossy().into_owned(),
     );
     assert_eq!(load_err(&dir_env), ConfigError::TokenFileNotRegular);
+}
+
+#[test]
+fn opencode_default_model_rejects_invalid_and_credential_values_without_echo() {
+    let fixture = TempFixture::new("model");
+    let env = fixture.base_env("http://127.0.0.1:8080");
+
+    let mut canonical_env = env.clone();
+    canonical_env.insert(
+        OPENCODE_MODEL_ENV.to_owned(),
+        " acme / model-family #high ".to_owned(),
+    );
+    let config = load(&canonical_env).expect("valid model reference");
+    assert_eq!(
+        config.opencode_default_model(),
+        Some("acme/model-family#high")
+    );
+    let debug = format!("{config:?}");
+    assert!(debug.contains("acme/model-family#high"));
+    assert!(!debug.contains(TEST_TOKEN));
+
+    let secret_cases = [
+        (
+            "https://alice:hunter2@models.example.test/openai/gpt",
+            "hunter2",
+        ),
+        (
+            "openai/gpt-6.3-astra?api_key=TEST_ATS03_CREDENTIAL",
+            "TEST_ATS03_CREDENTIAL",
+        ),
+        (
+            "openai/gpt-6.3-astra%3Fapi_key%3DTEST_ATS03_CREDENTIAL",
+            "TEST_ATS03_CREDENTIAL",
+        ),
+        (
+            "openai/sk-1234567890abcdefghijklmnopqrstuv",
+            "sk-1234567890abcdefghijklmnopqrstuv",
+        ),
+        ("sk-1234567890abcdefghijklmnopqrstuv", "sk-1234567890"),
+    ];
+    for (value, secret) in secret_cases {
+        let mut invalid = env.clone();
+        invalid.insert(OPENCODE_MODEL_ENV.to_owned(), value.to_owned());
+        let error = load(&invalid).expect_err("credential-bearing model must be rejected");
+        assert_eq!(error, ConfigError::InvalidOpencodeModel);
+        let diagnostics = format!("{error:?} {error}");
+        assert!(
+            !diagnostics.contains(secret),
+            "invalid model value leaked into diagnostics: {diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains(value),
+            "invalid model value echoed in diagnostics: {diagnostics}"
+        );
+    }
+
+    for value in [
+        "missing-provider",
+        "openai/",
+        "/gpt",
+        "openai/gpt 4",
+        "openai/gpt#bad variant",
+        "openai/gpt#high#extra",
+    ] {
+        let mut invalid = env.clone();
+        invalid.insert(OPENCODE_MODEL_ENV.to_owned(), value.to_owned());
+        assert_eq!(
+            load(&invalid).expect_err("malformed model must be rejected"),
+            ConfigError::InvalidOpencodeModel
+        );
+    }
+}
+
+#[test]
+fn opencode_advertised_models_use_credential_safe_validation_without_echo() {
+    let fixture = TempFixture::new("advertised-models");
+    let env = fixture.base_env("http://127.0.0.1:8080");
+
+    let secret_cases = [
+        "https://alice:hunter2@models.example.test/openai/gpt",
+        "openai/gpt-6.3-astra?api_key=TEST_ATS05_CREDENTIAL",
+        "openai/gpt-6.3-astra%3Fapi_key%3DTEST_ATS05_CREDENTIAL",
+        "openai/sk-1234567890abcdefghijklmnopqrstuv",
+        "sk-1234567890abcdefghijklmnopqrstuv",
+    ];
+    for value in secret_cases {
+        let mut invalid = env.clone();
+        invalid.insert(OPENCODE_MODELS_ENV.to_owned(), value.to_owned());
+        let error = load(&invalid).expect_err("credential-bearing advertisement must be rejected");
+        assert_eq!(error, ConfigError::InvalidOpencodeModels);
+        let diagnostics = format!("{error:?} {error}");
+        assert!(
+            !diagnostics.contains(value),
+            "advertised model value echoed in diagnostics: {diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains("TEST_ATS05_CREDENTIAL")
+                && !diagnostics.contains("hunter2")
+                && !diagnostics.contains("sk-1234567890abcdefghijklmnopqrstuv"),
+            "advertised credential leaked into diagnostics: {diagnostics}"
+        );
+    }
+
+    for value in [
+        "missing-provider",
+        "openai/",
+        "/gpt",
+        "openai/gpt 4",
+        "openai/gpt#bad variant",
+        "openai/gpt#high#extra",
+    ] {
+        let mut invalid = env.clone();
+        invalid.insert(OPENCODE_MODELS_ENV.to_owned(), value.to_owned());
+        assert_eq!(
+            load(&invalid).expect_err("malformed advertisement must be rejected"),
+            ConfigError::InvalidOpencodeModels
+        );
+    }
 }
 
 #[test]

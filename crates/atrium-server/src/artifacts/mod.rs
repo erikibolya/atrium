@@ -21,6 +21,8 @@ pub mod model;
 pub mod service;
 pub mod storage;
 
+pub(crate) use handlers::authorize_brief_blobs;
+
 use atrium_contracts::artifacts::ArtifactView;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -54,11 +56,11 @@ pub use storage::{
     DEFAULT_SOFT_DELETE_GRACE_SECONDS, DEFAULT_TEXT_MAX_BYTES, DEFAULT_TOMBSTONE_RETENTION_SECONDS,
     DEFAULT_TOTAL_QUOTA_BYTES, DEFAULT_TOTAL_QUOTA_COUNT, DEFAULT_VIDEO_MAX_BYTES,
     InspectedArtifact, MULTIPART_OVERHEAD_BYTES, MediaInfo, StagedUpload, StoredBlob,
-    StoredBlobCheck, ascii_filename_fallback, content_sha256, detect_mime, detect_upload_mime,
-    encode_content_disposition_filename, is_active_content_mime, is_allowed_mime,
-    is_valid_storage_key, parse_content_hash, sanitize_filename, scan_bytes_for_secrets,
-    sha256_hex, storage_key_for, validate_filename, validate_kind, validate_media_constraints,
-    validate_sha256_hex, validate_storage_key,
+    StoredBlobCheck, StoredBlobProbe, ascii_filename_fallback, content_sha256, detect_mime,
+    detect_upload_mime, encode_content_disposition_filename, is_active_content_mime,
+    is_allowed_mime, is_valid_storage_key, parse_content_hash, sanitize_filename,
+    scan_bytes_for_secrets, sha256_hex, storage_key_for, validate_filename, validate_kind,
+    validate_media_constraints, validate_sha256_hex, validate_storage_key,
 };
 
 /// Returns the artifact router merged by [`crate::api::router`].

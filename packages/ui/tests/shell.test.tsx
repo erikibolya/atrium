@@ -119,6 +119,56 @@ describe("ActivityRail", () => {
     expect(tooltip).toHaveTextContent("Ctrl 1");
   });
 
+  it("renders structured activity badges with semantic tones, accessible labels and live summaries", async () => {
+    const user = userEvent.setup();
+    render(
+      <ActivityRail
+        items={[
+          {
+            id: "design",
+            label: "Design",
+            icon: <PenTool />,
+            activityBadge: {
+              label: "2 failed",
+              count: 2,
+              tone: "danger",
+              status: "failed",
+            },
+          },
+          {
+            id: "capture",
+            label: "Capture",
+            icon: <LayoutDashboard />,
+            activityBadge: {
+              label: "1 generating",
+              count: 1,
+              tone: "info",
+              status: "generating",
+              dot: true,
+            },
+          },
+        ]}
+        activeId="design"
+        onSelect={vi.fn()}
+      />,
+    );
+    const failed = screen.getByRole("status", { name: "Design: 2 failed" });
+    expect(failed).toHaveTextContent("2");
+    expect(failed).toHaveClass("bg-danger-bg", "text-danger", "border-danger-border");
+    expect(failed).toHaveAttribute("data-activity-tone", "danger");
+    const generating = screen.getByRole("status", { name: "Capture: 1 generating" });
+    expect(generating).toHaveAttribute("data-activity-status", "generating");
+    expect(generating.querySelector('[data-slot="activity-rail-badge-dot"]')).toHaveClass(
+      "bg-info",
+    );
+    const live = document.querySelector('[data-slot="activity-rail-live"]') as HTMLElement;
+    expect(live).toHaveTextContent("Design: 2 failed");
+    expect(live).toHaveTextContent("Capture: 1 generating");
+    await user.hover(screen.getByRole("button", { name: "Design" }));
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("2 failed");
+  });
+
   it("expands and collapses with persisted state, visible labels and sibling detach actions", async () => {
     const user = userEvent.setup();
     const onDetach = vi.fn();
@@ -188,6 +238,71 @@ describe("ActivityRail", () => {
       "false",
     );
     expect(window.localStorage.getItem("atrium.activity-rail.expanded")).toBe("false");
+  });
+
+  it("updates rail badges from changing authoritative counts and clears removed badges", async () => {
+    const user = userEvent.setup();
+    const withBadge = (count?: string) =>
+      items.map((item) =>
+        item.id === "design" ? { ...item, badge: count } : item,
+      );
+    const view = render(
+      <ActivityRail items={withBadge("3")} activeId="hub" onSelect={vi.fn()} />,
+    );
+    const badge = () => {
+      const button = screen.getByRole("button", { name: "Design" });
+      const last = button.lastElementChild;
+      return last instanceof HTMLElement &&
+        last.tagName === "SPAN" &&
+        last.classList.contains("rounded-full")
+        ? last
+        : null;
+    };
+    let design = screen.getByRole("button", { name: "Design" });
+    expect(design).toHaveTextContent("3");
+    const initialBadge = badge();
+    expect(initialBadge).not.toBeNull();
+    expect(initialBadge).toHaveClass("bg-brand", "text-on-brand", "rounded-full");
+    // Stays a real button with an accessible name and keyboard focus ring.
+    expect(design).toHaveAttribute("type", "button");
+    expect(design).toHaveClass("focus-visible:ring-2", "focus-visible:ring-focus-ring");
+    expect(design).toHaveAccessibleName("Design");
+
+    view.rerender(
+      <ActivityRail items={withBadge("7")} activeId="hub" onSelect={vi.fn()} />,
+    );
+    design = screen.getByRole("button", { name: "Design" });
+    expect(design).toHaveTextContent("7");
+    expect(design).not.toHaveTextContent("3");
+
+    view.rerender(
+      <ActivityRail items={withBadge(undefined)} activeId="hub" onSelect={vi.fn()} />,
+    );
+    design = screen.getByRole("button", { name: "Design" });
+    expect(design).not.toHaveTextContent("7");
+    expect(badge()).toBeNull();
+
+    // Expanded rail shows the label and badge without nesting the detach action inside the button.
+    await user.click(screen.getByRole("button", { name: "Expand activity rail" }));
+    view.rerender(
+      <ActivityRail
+        items={items.map((item) =>
+          item.id === "design"
+            ? { ...item, badge: "2", detachLabel: "Detach Design to a new window" }
+            : item,
+        )}
+        activeId="hub"
+        onSelect={vi.fn()}
+        onDetach={vi.fn()}
+      />,
+    );
+    const nav = screen.getByRole("navigation", { name: "Workspace modules" });
+    const expandedDesign = within(nav).getByRole("button", { name: "Design" });
+    expect(expandedDesign).toHaveTextContent("Design");
+    expect(expandedDesign).toHaveTextContent("2");
+    expect(
+      within(nav).getByRole("button", { name: "Detach Design to a new window" }),
+    ).toBeInTheDocument();
   });
 });
 

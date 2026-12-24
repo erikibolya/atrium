@@ -32,12 +32,17 @@ mod events;
 mod fake;
 mod fake_server;
 mod http;
+pub(crate) mod modulator;
+pub use modulator::Activation;
 mod process;
+pub(crate) mod quota;
 mod redact;
 mod runtime;
 mod sse;
 
 pub use client::OpenCodeClient;
+pub(crate) use config::model_identity_mismatch;
+pub(crate) use config::normalize_model_ref;
 pub use config::{
     DEFAULT_BASE_URL, DEFAULT_BASIC_AUTH_USERNAME, DEFAULT_CONNECT_TIMEOUT, DEFAULT_EVENT_PATH,
     DEFAULT_HEALTH_PATH, DEFAULT_HEALTH_TIMEOUT, DEFAULT_MAX_DIAGNOSTIC_BYTES,
@@ -46,18 +51,22 @@ pub use config::{
     DEFAULT_PROMPT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, DEFAULT_STREAM_IDLE_TIMEOUT,
     DEFAULT_STREAM_MAX_RECONNECTS, DEFAULT_STREAM_RECONNECT_DELAY, EventMode, LEGACY_EVENT_PATH,
     LEGACY_HEALTH_PATH, OpenCodeConfig, OpenCodeProcessConfig, PINNED_OPENCODE_VERSION,
-    SecretValue,
+    SecretValue, validate_model_ref,
 };
+pub(crate) use config::{is_credential_model_validation_error, validate_and_normalize_model_ref};
 pub use error::{OpenCodeError, OpenCodeResult};
 pub use events::{OpenCodeEvent, OpenCodeEventKind};
 pub use fake::{FakeFileEdit, FakeRecorded, FakeRuntime, FakeScript};
 pub use fake_server::{
-    FakeOpenCodeServer, FakeServerConfig, FakeServerScenario, RecordedHttpRequest,
+    FakeOpenCodeServer, FakeServerConfig, FakeServerScenario, FakeUsageEvent, FakeUsageEventFormat,
+    RecordedHttpRequest, ReportedModelShape,
 };
+pub(crate) use runtime::model_identity_mismatch_error;
+pub(crate) use runtime::validate_and_sanitize_session_stats;
 pub use runtime::{
     BoxFuture, CompletionSignal, CreateSessionRequest, EventCallback, OpenCodeRuntime,
     PromptRunRequest, PromptRunResult, RuntimeHealth, RuntimeScope, SessionError, SessionInfo,
-    SessionOutcome, SessionStats, StreamOptions, StreamOutcome, TranscriptSummary, UsageInfo,
-    run_agent_prompt,
+    SessionOutcome, SessionStats, StreamOptions, StreamOutcome, StreamUsage, TranscriptSummary,
+    UsageInfo, run_agent_prompt,
 };
 pub use sse::{SseEvent, SseItem, SseParser};

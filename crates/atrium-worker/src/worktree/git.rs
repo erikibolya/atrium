@@ -183,13 +183,19 @@ impl GitClient<'_> {
 
     /// Lists all registered worktrees of a repository.
     pub(crate) fn worktree_list(&self, repo: &Path) -> Result<Vec<WorktreeEntry>, WorktreeError> {
-        let output = self.run_checked(
-            repo,
-            &["worktree", "list", "--porcelain"],
-            false,
-            "worktree list",
-        )?;
-        Ok(parse_worktree_list(&output))
+        let result = self.run(repo, &["worktree", "list", "--porcelain"], false)?;
+        if !result.success() {
+            return Err(self.failure("worktree list", &result));
+        }
+        // A partial record can omit the lock flag or an additional checkout of the task.
+        if result.stdout.truncated {
+            return Err(WorktreeError::GitFailed {
+                operation: "worktree list",
+                exit_code: result.exit.code,
+                summary: "worktree list was truncated".to_owned(),
+            });
+        }
+        Ok(parse_worktree_list(&result.stdout.text))
     }
 
     /// Returns true when `ancestor` is an ancestor of `descendant` (or equal).
@@ -252,6 +258,39 @@ impl GitClient<'_> {
             });
         }
         Ok(ids)
+    }
+
+    /// Finds the oldest merge commit reachable from `target_head` that merged `task_head`.
+    ///
+    /// A task branch is merged with `--no-ff`, so the introducing commit is a merge commit with
+    /// `task_head` as a parent. Returns `None` when no such merge commit exists in the range
+    /// (for example when `task_head` is not reachable from `target_head` or target advanced by
+    /// fast-forward).
+    pub(crate) fn merge_commit_introducing(
+        &self,
+        repo: &Path,
+        task_head: &str,
+        target_head: &str,
+    ) -> Result<Option<String>, WorktreeError> {
+        let range = format!("{task_head}..{target_head}");
+        let output = self.run_checked(
+            repo,
+            &["rev-list", "--merges", "--parents", "--reverse", &range],
+            false,
+            "rev-list merge commit",
+        )?;
+        for line in output.lines() {
+            let mut fields = line.split_whitespace();
+            let Some(commit) = fields.next() else {
+                continue;
+            };
+            let parents: Vec<&str> = fields.collect();
+            if parents.len() >= 2 && parents.contains(&task_head) {
+                validate_commit_oid(commit)?;
+                return Ok(Some(commit.to_ascii_lowercase()));
+            }
+        }
+        Ok(None)
     }
 
     /// Stages all changes (including untracked files) in a worktree.
@@ -329,7 +368,8 @@ impl GitClient<'_> {
         target: Option<&Path>,
     ) -> Result<DirtyInfo, WorktreeError> {
         let target_arg = target.map(git_path_arg);
-        let mut status_args: Vec<&str> = Vec::new();
+        // Inspecting a checkout we may have to preserve must not refresh its index on disk.
+        let mut status_args = vec!["--no-optional-locks"];
         if let Some(arg) = target_arg.as_deref() {
             status_args.push("-C");
             status_args.push(arg);

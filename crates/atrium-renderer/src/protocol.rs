@@ -219,8 +219,8 @@ pub async fn run_adapter_protocol(
             read_stderr(pipe, max_output, stderr_tx).await;
         })
     });
-    let mut wait_task: JoinHandle<std::io::Result<ExitStatus>> =
-        tokio::spawn(async move { child.wait().await });
+    let mut wait_task: Option<JoinHandle<std::io::Result<ExitStatus>>> =
+        Some(tokio::spawn(async move { child.wait().await }));
 
     let mut terminal: Option<AdapterMessage> = None;
     let mut stdout_closed = stdout_task.is_none();
@@ -322,7 +322,14 @@ pub async fn run_adapter_protocol(
                     }
                 }
             }
-            event = &mut wait_task, if exit_status.is_none() => {
+            event = async {
+                if let Some(handle) = wait_task.as_mut() {
+                    handle.await
+                } else {
+                    std::future::pending().await
+                }
+            }, if wait_task.is_some() && exit_status.is_none() => {
+                wait_task = None;
                 match event {
                     Ok(Ok(status)) => exit_status = Some(status),
                     Ok(Err(_)) | Err(_) => {
@@ -604,24 +611,39 @@ pub fn supervisor_kill_process_tree(pid: u32, force: bool) -> bool {
 
 async fn terminate_process(
     pid: Option<u32>,
-    wait_task: &mut JoinHandle<std::io::Result<ExitStatus>>,
+    wait_task: &mut Option<JoinHandle<std::io::Result<ExitStatus>>>,
     force_only: bool,
 ) {
     if let Some(pid) = pid {
         if !force_only {
             let _ = supervisor_kill_process_tree(pid, false);
-            if tokio::time::timeout(TERMINATE_GRACE, &mut *wait_task)
-                .await
-                .is_ok()
-            {
+            if wait_for_exit(wait_task, TERMINATE_GRACE).await {
                 return;
             }
         }
         let _ = supervisor_kill_process_tree(pid, true);
     }
-    let _ = tokio::time::timeout(KILL_WAIT, &mut *wait_task).await;
-    if !wait_task.is_finished() {
-        wait_task.abort();
+    let _ = wait_for_exit(wait_task, KILL_WAIT).await;
+    if let Some(handle) = wait_task.take()
+        && !handle.is_finished()
+    {
+        handle.abort();
+    }
+}
+
+/// Polls the process wait handle at most once and consumes it on completion.
+async fn wait_for_exit(
+    wait_task: &mut Option<JoinHandle<std::io::Result<ExitStatus>>>,
+    grace: Duration,
+) -> bool {
+    let Some(handle) = wait_task.as_mut() else {
+        return true;
+    };
+    if tokio::time::timeout(grace, handle).await.is_ok() {
+        *wait_task = None;
+        true
+    } else {
+        false
     }
 }
 

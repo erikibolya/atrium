@@ -11,7 +11,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
-  assertChannelConfigured,
+  assertReleaseIdentity,
   assertRepoChecks,
   assertVersionsConsistent,
   buildCommitFromEnvOrGit,
@@ -48,6 +48,7 @@ export function prepareBuild({
         "release build requires ATRIUM_BUILD_COMMIT (or git HEAD) so build provenance is explicit",
       );
     }
+    assertReleaseIdentity(resolvedChannel, version, commit);
   }
   const tauriDir = path.join(root, "apps/desktop/src-tauri");
   const overlayPath = path.join(
@@ -71,6 +72,11 @@ export function prepareBuild({
   );
   let endpoint = null;
   const channelConfig = resolveChannelConfig(root, resolvedChannel, env);
+  // Only a validated public base URL is compiled into the native downloader.
+  delete childEnv.ATRIUM_UPDATER_ARTIFACT_BASE_URL;
+  if (channelConfig.configured) {
+    childEnv.ATRIUM_UPDATER_ARTIFACT_BASE_URL = channelConfig.artifact_base_url;
+  }
 
   if (mode === "release") {
     const pubkey = resolveUpdaterPubkeyOptional(env);

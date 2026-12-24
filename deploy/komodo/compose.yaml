@@ -28,6 +28,7 @@ services:
       RUST_LOG: ${RUST_LOG:-atrium_server=info}
     volumes:
       - /mnt/user/appdata/atrium/artifacts:/var/lib/atrium-server/artifacts
+      - /mnt/user/appdata/atrium/updates:/app/ops/updates:ro
     expose:
       - "8080"
     security_opt:

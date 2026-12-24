@@ -42,6 +42,27 @@ function makeApi(handler: (request: ProxyRequest) => ApiResponse | Promise<ApiRe
 }
 
 describe("P6-05 runtime module clients and context mappers", () => {
+  it("keeps the run revision and the safe conflict reason through the native transport", async () => {
+    const { api, requests } = makeApi(() => jsonResponse(409, { error: {
+      code: "conflict", message: "Merge started", details: {
+        reason_code: "merge_started", revision: 6, diagnostic: "private diagnostic",
+      },
+    } }));
+    const transport = createHubBridgeTransport(api);
+    const stop = { method: "POST" as const, path: "/api/v1/runs/r1/cancel", body: { reason: "Stop" } };
+    const rejected = await transport({ ...stop, ifMatch: 'W/"5"' });
+    expect(requests).toEqual([{ ...stop, if_match_revision: 5 }]);
+    expect(rejected.status).toBe(409);
+    expect(rejected.body).toMatchObject({ error: {
+      code: "conflict", details: { reason_code: "merge_started", revision: 6 },
+    } });
+    expect(JSON.stringify(rejected.body)).not.toContain("private diagnostic");
+    for (const ifMatch of ['W/"5"\r\nX-Injection: bad', "*", 'W/"9007199254740993"', "", 'W/"-1"']) {
+      expect((await transport({ ...stop, ifMatch })).ok).toBe(false);
+    }
+    expect(requests).toHaveLength(1);
+  });
+
   it("routes Hub JSON through the P6-01 Rust proxy with encoded queries, bodies and typed errors", async () => {
     const { api, requests } = makeApi((request) => {
       if (request.path.startsWith("/api/v1/projects?")) {
@@ -139,11 +160,12 @@ describe("P6-05 runtime module clients and context mappers", () => {
     expect(patched.status).toBe(200);
     expect(patched.etag).toBe('W/"6"');
     expect(patched.body).toEqual({ id: "study-1", revision: 6 });
-    // The bridge forwards only method/path/body through the existing proxy contract.
     expect(requests[1]).toEqual({
       method: "PATCH",
       path: "/api/v1/projects/p1/design/studies/s1",
       body: { title: "New", expected_revision: 5 },
+      idempotency_key: "idem-1",
+      if_match_revision: 5,
     });
   });
 

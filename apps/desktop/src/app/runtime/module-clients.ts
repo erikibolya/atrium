@@ -6,6 +6,7 @@
  * intake use the P5-05 Rust capture commands through the injected Tauri invoke bridge.
  */
 import type { AtriumApiClient } from "../../lib/api/client";
+import { protectedPreview } from "../../modules/studio/protected-preview";
 import { toAtriumApiError } from "../../lib/api/errors";
 import type { DesktopRuntime } from "../../lib/runtime/types";
 import type { ConnectionState } from "../../lib/events/client";
@@ -54,14 +55,26 @@ async function requestThroughProxy(
     path: string;
     query?: Record<string, QueryValue>;
     body?: unknown;
+    idempotencyKey?: string;
+    ifMatch?: string;
   },
 ): Promise<StudioTransportResponse> {
   const path = `${request.path}${encodeQuery(request.query)}`;
+  let revision: number | undefined;
+  if (request.ifMatch !== undefined) {
+    const digits = /^W\/"(0|[1-9]\d*)"$/.exec(request.ifMatch)?.[1];
+    revision = Number(digits);
+    if (!Number.isSafeInteger(revision)) {
+      return { status: 400, ok: false, body: { error: { code: "malformed_request", message: "Invalid revision." } } };
+    }
+  }
   try {
     const response = await apiClient.raw(
       request.method,
       path,
-      request.body === undefined ? undefined : request.body,
+      request.body,
+      request.idempotencyKey,
+      revision,
     );
     const etag = response.etag ?? undefined;
     return {
@@ -83,6 +96,7 @@ async function requestThroughProxy(
           message: typed.message,
           request_id: typed.requestId,
           retryable: typed.retryable,
+          ...(typed.details && { details: typed.details }),
         },
       },
     };
@@ -90,8 +104,7 @@ async function requestThroughProxy(
 }
 
 /**
- * Hub API transport over the P6-01 Rust proxy. Hub keeps ETag/If-Match in its response/body;
- * the proxy only forwards method/path/JSON body (no arbitrary headers leave the WebView).
+ * Hub API transport over the Rust proxy. Only numeric revisions cross the bridge.
  */
 export function createHubBridgeTransport(apiClient: AtriumApiClient): HubTransport {
   return async (request: HubTransportRequest): Promise<HubTransportResponse> => {
@@ -100,22 +113,28 @@ export function createHubBridgeTransport(apiClient: AtriumApiClient): HubTranspo
       path: request.path,
       query: request.query as Record<string, QueryValue> | undefined,
       body: request.body,
+      ifMatch: request.ifMatch,
     });
     return response;
   };
 }
 
-/** Studio API transport over the P6-01 Rust proxy (expected_revision travels in JSON bodies). */
+/** Studio requests can carry both a revision and a bounded idempotency key. */
 export function createStudioBridgeTransport(apiClient: AtriumApiClient): StudioTransport {
-  return async (request: StudioTransportRequest): Promise<StudioTransportResponse> => {
+  const transport: StudioTransport = async (request: StudioTransportRequest): Promise<StudioTransportResponse> => {
     const response = await requestThroughProxy(apiClient, {
       method: request.method,
       path: request.path,
       query: request.query as Record<string, QueryValue> | undefined,
       body: request.body,
+      ifMatch: request.ifMatch,
+      idempotencyKey: request.idempotencyKey,
     });
     return response;
   };
+  transport.loadPreview = (path, mode, artifacts) =>
+    protectedPreview((url) => apiClient.raw("GET", url), path, mode, artifacts);
+  return transport;
 }
 
 /** Connection state mapping for the P5-05 Capture module context. */

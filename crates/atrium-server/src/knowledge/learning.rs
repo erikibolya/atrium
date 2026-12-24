@@ -368,7 +368,7 @@ pub(crate) async fn propose_run_learning_in_tx(
 pub(crate) async fn propose_design_learning_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
-    task_id: Uuid,
+    task_id: Option<Uuid>,
     decision_id: Uuid,
     decision_label: &str,
     study_title: &str,
@@ -424,10 +424,17 @@ pub(crate) async fn propose_design_learning_in_tx(
     if body.trim().is_empty() || title.trim().is_empty() {
         return Ok(None);
     }
-    let citations = vec![KnowledgeCitation {
-        kind: CitationKind::Task,
-        reference: task_id.to_string(),
-        label: Some("Design study task".to_owned()),
+    let citations = vec![match task_id {
+        Some(task) => KnowledgeCitation {
+            kind: CitationKind::Task,
+            reference: task.to_string(),
+            label: Some("Design study task".to_owned()),
+        },
+        None => KnowledgeCitation {
+            kind: CitationKind::Project,
+            reference: project_id.to_string(),
+            label: Some("Design study project".to_owned()),
+        },
     }];
     let draft = KnowledgeDocumentDraft {
         stable_key: Some(stable.clone()),
@@ -465,13 +472,13 @@ pub(crate) async fn propose_design_learning_in_tx(
             provenance: json!({
                 "path": "design_approval",
                 "source_design_decision_id": decision_id.to_string(),
-                "task_id": task_id.to_string(),
+                "task_id": task_id,
                 "study_title": bounded_redacted(study_title, 200, 400),
             }),
             event_payload: json!({
                 "source": "design_approval",
                 "source_design_decision_id": decision_id.to_string(),
-                "task_id": task_id.to_string(),
+                "task_id": task_id,
             }),
             now,
         },

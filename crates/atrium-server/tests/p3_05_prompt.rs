@@ -166,6 +166,8 @@ fn prompt_input(
     AgentPromptInput {
         project_name: "Atrium".to_owned(),
         role_key: Some(role_key.to_owned()),
+        role_instructions: None,
+        agent_instructions: None,
         default_branch: "dev".to_owned(),
         verify_command: Some("cargo test".to_owned()),
         task_title: "Knowledge prompt integration".to_owned(),

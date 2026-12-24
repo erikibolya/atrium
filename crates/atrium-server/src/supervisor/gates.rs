@@ -291,5 +291,14 @@ mod tests {
             Some("infrastructure"),
             None
         ));
+        assert!(
+            !task_attributable_failure(Some("review_rejected"), Some("review_rejection"), None),
+            "routine review rejections must not stop the project loop"
+        );
+        assert!(!task_attributable_failure(
+            Some("review_rejected"),
+            None,
+            Some("please add a test")
+        ));
     }
 }

@@ -48,6 +48,8 @@ pub struct BackendState {
     api: ApiClient,
     streams: Arc<StreamRegistry>,
     exit_requested: AtomicBool,
+    update_exit: AtomicBool,
+    updates: updater::native::Coordinator,
 }
 
 impl BackendState {
@@ -63,6 +65,8 @@ impl BackendState {
             api: ApiClient::new(),
             streams: Arc::new(StreamRegistry::new()),
             exit_requested: AtomicBool::new(false),
+            update_exit: AtomicBool::new(false),
+            updates: updater::native::Coordinator::default(),
         }
     }
 
@@ -149,29 +153,53 @@ impl BackendState {
         self.exit_requested.store(true, Ordering::SeqCst);
     }
 
+    fn set_update_exit(&self, pending: bool) {
+        self.update_exit.store(pending, Ordering::SeqCst);
+    }
+
     /// Returns true once an explicit exit was requested.
     #[must_use]
     pub fn is_exit_requested(&self) -> bool {
-        self.exit_requested.load(Ordering::SeqCst)
+        self.exit_requested.load(Ordering::SeqCst) || self.update_exit.load(Ordering::SeqCst)
     }
 }
 
 /// Opens or focuses a window using remembered bounds and the active native theme.
-pub fn open_window(app: &AppHandle, label: WindowLabel) {
+pub fn open_window<R: tauri::Runtime>(app: &AppHandle<R>, label: WindowLabel) {
+    open_window_then(app, label, || {});
+}
+
+// Keep presentation and event delivery under one guard. In particular an
+// already-open editor must not receive navigation after confirming readiness.
+fn open_window_then<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    label: WindowLabel,
+    notify: impl FnOnce(),
+) {
     if let Some(state) = app.try_state::<BackendState>() {
+        let Ok(_work) = state.updates.begin_work() else {
+            return;
+        };
         windows::show_or_create(app, label, state.bounds_for(label), state.native_theme());
+        notify();
     } else {
         windows::show_or_create(app, label, None, NativeTheme::default());
+        notify();
     }
 }
 
 /// Opens the target window for a validated deep link and notifies the UI (ids only, no tokens).
-pub fn handle_deep_link(app: &AppHandle, action: DeepLinkAction) {
-    open_window(app, action.window);
-    emit_to_ui(app, "atrium://deep-link", action);
+pub fn handle_deep_link<R: tauri::Runtime>(app: &AppHandle<R>, action: DeepLinkAction) {
+    open_window_then(app, action.window, || {
+        emit_to_ui(app, "atrium://deep-link", action);
+    });
 }
 
-fn emit_to_ui<T: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
+fn emit_to_ui<R: tauri::Runtime, T: serde::Serialize + Clone>(
+    app: &AppHandle<R>,
+    event: &str,
+    payload: T,
+) {
     let _ = app.emit(event, payload);
 }
 
@@ -315,6 +343,10 @@ pub fn run() {
             notifications::notification_show,
             notifications::tray_set_badge,
             updater::updater_status,
+            updater::native::updater_check,
+            updater::native::updater_install,
+            updater::native::updater_install_result,
+            updater::native::updater_ready,
             version::version_info,
             capture::commands::capture_capabilities,
             capture::commands::capture_list_sources,
@@ -331,6 +363,7 @@ pub fn run() {
             capture::commands::capture_draft_list,
             capture::commands::capture_draft_delete,
             capture::commands::capture_upload,
+            capture::commands::capture_conversation,
             capture::commands::capture_intake_create_task,
             capture::commands::capture_intake_attach,
         ])
@@ -343,6 +376,7 @@ pub fn run() {
             let state = BackendState::new(config_dir, Arc::new(KeyringBackend));
             let startup_theme = state.native_theme();
             app.manage(state);
+            updater::native::configure(app.handle());
             let capture_data_dir = app
                 .path()
                 .app_data_dir()
@@ -490,7 +524,15 @@ mod tests {
         let state = BackendState::new(dir.clone(), Arc::new(MemoryCredentialBackend::new()));
         assert_eq!(state.settings().locale, "en");
         assert!(!state.is_exit_requested());
+        state.set_update_exit(true);
+        assert!(state.is_exit_requested());
+        state.set_update_exit(false);
+        assert!(
+            !state.is_exit_requested(),
+            "failed installer must restore close-to-tray"
+        );
         state.request_exit();
+        state.set_update_exit(false);
         assert!(state.is_exit_requested());
 
         state.save_bounds(

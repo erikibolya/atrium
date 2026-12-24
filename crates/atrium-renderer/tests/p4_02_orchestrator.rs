@@ -457,6 +457,89 @@ async fn orchestrator_enforces_output_and_artifact_caps() {
 }
 
 #[tokio::test]
+async fn orchestrator_never_repolls_completed_wait_task() {
+    let (root, repo, commit) = setup("wait-task");
+    let git = find_git();
+    let fake = find_test_adapter();
+    let orchestrator = orchestrator(
+        &root,
+        &git,
+        fake_registry(&fake),
+        RendererSandboxMode::Process,
+    );
+
+    for mode in ["oversize_stdout", "oversize_stderr"] {
+        for iteration in 0..8 {
+            let mut request = request_with_mode(&commit, mode, &[]);
+            request.limits.max_output_bytes = 4096;
+            let error = match orchestrator
+                .run(RenderInvocation::new(request, repo.clone()))
+                .await
+            {
+                Err(OrchestratorError::Renderer(error)) => error,
+                other => panic!("mode {mode} iteration {iteration} unexpected result: {other:?}"),
+            };
+            assert_eq!(
+                error.code,
+                RendererErrorCode::OutputLimit,
+                "mode {mode} iteration {iteration}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        for mode in ["oversize_stdout_after_exit", "oversize_stderr_after_exit"] {
+            let mut request = request_with_mode(&commit, mode, &[]);
+            request.limits.max_output_bytes = 4096;
+            request.limits.wall_timeout_ms = 5_000;
+            let error = match orchestrator
+                .run(RenderInvocation::new(request, repo.clone()))
+                .await
+            {
+                Err(OrchestratorError::Renderer(error)) => error,
+                other => panic!("mode {mode} unexpected result: {other:?}"),
+            };
+            assert_eq!(
+                error.code,
+                RendererErrorCode::OutputLimit,
+                "mode {mode}: {error:?}"
+            );
+        }
+
+        let mut timeout_request = request_with_mode(&commit, "exit_hold", &[]);
+        timeout_request.limits.wall_timeout_ms = 250;
+        let error = match orchestrator
+            .run(RenderInvocation::new(timeout_request, repo.clone()))
+            .await
+        {
+            Err(OrchestratorError::Renderer(error)) => error,
+            other => panic!("timeout unexpected result: {other:?}"),
+        };
+        assert_eq!(error.code, RendererErrorCode::Timeout);
+
+        let mut cancel_request = request_with_mode(&commit, "exit_hold", &[]);
+        cancel_request.limits.wall_timeout_ms = 10_000;
+        let cancel = RenderCancelFlag::new();
+        let cancel_clone = cancel.clone();
+        let orchestrator_for_task = orchestrator.clone();
+        let repo_for_task = repo.clone();
+        let task = tokio::spawn(async move {
+            orchestrator_for_task
+                .run(RenderInvocation::new(cancel_request, repo_for_task).with_cancel(cancel))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        cancel_clone.cancel();
+        let result = task.await.expect("join");
+        assert!(matches!(result, Err(OrchestratorError::Cancelled)));
+    }
+
+    assert_eq!(settle(&root.join("render-workspaces")), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn orchestrator_timeout_and_cancellation_kill_process_tree() {
     let (root, repo, commit) = setup("timeout");
     let git = find_git();

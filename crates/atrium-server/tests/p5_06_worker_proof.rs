@@ -254,6 +254,88 @@ async fn setup(app: &TestApp, label: &str) -> Setup {
 }
 
 #[tokio::test]
+async fn proof_and_files_require_a_team_grant_even_with_a_valid_lease() {
+    let Some(db) = migrated_test_db_or_skip("team-proof-upload").await else {
+        return;
+    };
+    let app = default_app(&db);
+    let s = setup(&app, "team-proof").await;
+    let other = Uuid::now_v7();
+    sqlx::query("INSERT INTO teams (id,project_id,name,slug) VALUES($1,$2,'Remote','remote')")
+        .bind(other)
+        .bind(s.project)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_token_teams(token_id,team_id,created_at)
+        SELECT id,$2,now() FROM agent_tokens WHERE worker_id=$1",
+    )
+    .bind(s.worker_id)
+    .bind(other)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let bytes = png_bytes(320, 200, 7);
+    let upload = || async {
+        let parts = proof_parts(
+            &s.claimed,
+            &proof_metadata(None, vec![], "Layout verified"),
+            "proof.png",
+            &bytes,
+            None,
+            None,
+            None,
+        );
+        upload_proof_round_multipart(
+            &app,
+            s.run_id,
+            &bearer_headers(&s.worker_token),
+            parts,
+            Some("scope-file"),
+        )
+        .await
+    };
+    let denied = upload().await;
+    let (mime, body) = multipart_request_body(&[
+        text_part("command_id", &s.claimed.command.id.to_string()),
+        text_part("lease_id", &s.claimed.lease_id.to_string()),
+        text_part("lease_token", &s.claimed.lease_token),
+        text_part("kind", "screenshot"),
+        file_part("file", Some("layout.png"), Some("image/png"), &bytes),
+    ]);
+    let mut headers = bearer_headers(&s.worker_token);
+    headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
+    let file = send(
+        &app,
+        Method::POST,
+        "/api/v1/worker/artifacts",
+        headers,
+        Some(body),
+    )
+    .await;
+    let rows: (i64, i64) = sqlx::query_as(
+        "SELECT
+        (SELECT count(*) FROM visual_rounds WHERE run_id=$1 AND kind='proof'),
+        (SELECT count(*) FROM artifacts WHERE run_id=$1)",
+    )
+    .bind(s.run_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (denied.status, file.status, rows),
+        (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND, (0, 0))
+    );
+    sqlx::query("INSERT INTO agent_token_teams(token_id,team_id,created_at)
+        SELECT a.id,t.id,now() FROM agent_tokens a JOIN teams t ON t.project_id=$2 AND t.is_default WHERE a.worker_id=$1")
+        .bind(s.worker_id).bind(s.project).execute(&app.pool).await.unwrap();
+    let allowed = upload().await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.text);
+    assert_eq!(allowed.body["round"]["run_id"], s.run_id.to_string());
+}
+
+#[tokio::test]
 async fn worker_proof_round_upload_creates_linked_proof_with_artifacts_annotations_events_and_idempotency()
  {
     let Some(db) =
@@ -747,7 +829,8 @@ async fn worker_proof_route_auth_lease_ownership_and_project_isolation() {
 
     // Stale lease -> 409 lease_lost and no proof round created.
     sqlx::query(
-        "UPDATE worker_commands SET lease_expires_at = now() - interval '5 seconds' WHERE id = $1",
+        "UPDATE worker_commands SET lease_expires_at = now() + interval '90 minutes', \
+         updated_at = now() - interval '3 minutes' WHERE id = $1",
     )
     .bind(s.claimed.command.id)
     .execute(&app.pool)
@@ -1639,6 +1722,8 @@ async fn visual_prompt_evidence_is_bounded_delimited_redacted_and_project_scoped
     let input = atrium_core::prompt::AgentPromptInput {
         project_name: "Project proof-prompt-p5".to_owned(),
         role_key: Some("programmer".to_owned()),
+        role_instructions: None,
+        agent_instructions: None,
         default_branch: "dev".to_owned(),
         verify_command: Some("cargo test".to_owned()),
         task_title: "Visual proof task".to_owned(),

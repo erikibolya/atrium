@@ -17,6 +17,21 @@ use crate::windows::WindowLabel;
 pub struct TrayHandles {
     /// "Needs attention (N)" menu item.
     pub attention: MenuItem<Wry>,
+    check_updates: MenuItem<Wry>,
+}
+
+fn check_label(locale: &str) -> &'static str {
+    if locale == "cs" {
+        "Zkontrolovat aktualizace"
+    } else {
+        "Check for updates"
+    }
+}
+
+pub(crate) fn update_locale(app: &AppHandle, locale: &str) {
+    if let Some(handles) = app.try_state::<TrayHandles>() {
+        let _ = handles.check_updates.set_text(check_label(locale));
+    }
 }
 
 /// Registers the Atrium tray icon and its menu.
@@ -35,7 +50,7 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
     let check_updates = MenuItem::with_id(
         app,
         "check-updates",
-        "Check for updates",
+        check_label(&app.state::<crate::BackendState>().settings().locale),
         true,
         None::<&str>,
     )?;
@@ -67,10 +82,9 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
             "open-capture" => open_window(app, WindowLabel::Capture),
             "open-brief" => open_window(app, WindowLabel::Brief),
             "check-updates" => {
-                open_window(app, WindowLabel::Hub);
-                // P6-07 wires the updater plugin/channel endpoint; this event asks the Hub
-                // window to show the update check status surface.
-                let _ = tauri::Emitter::emit(app, "atrium://check-updates", ());
+                crate::open_window_then(app, WindowLabel::Hub, || {
+                    let _ = tauri::Emitter::emit_to(app, "hub", "atrium://check-updates", ());
+                });
             }
             "quit" => {
                 if let Some(state) = app.try_state::<crate::BackendState>() {
@@ -95,7 +109,10 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
         builder = builder.icon(icon);
     }
     builder.build(app)?;
-    app.manage(TrayHandles { attention });
+    app.manage(TrayHandles {
+        attention,
+        check_updates,
+    });
     Ok(())
 }
 
@@ -134,6 +151,12 @@ pub fn update_tray_badge(app: &AppHandle, badge: TrayBadge) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_action_follows_the_desktop_locale() {
+        assert_eq!(check_label("cs"), "Zkontrolovat aktualizace");
+        assert_eq!(check_label("en"), "Check for updates");
+    }
 
     #[test]
     fn tray_tooltip_and_attention_label_reflect_counts() {

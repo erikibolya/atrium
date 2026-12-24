@@ -1,6 +1,7 @@
 import type { BadgeVariant } from "@atrium/ui";
 
 import type { BriefMessageKey } from "./catalog";
+import type { BriefSpecIndex } from "./spec";
 import type {
   BriefWorkspaceDiagram,
   BriefWorkspaceDiagramEdge,
@@ -17,7 +18,9 @@ export type WorkspaceTranslate = (
 ) => string;
 
 export interface WorkspaceSectionProps {
+  designAction?: (nodeId: string, screen: string) => React.ReactNode;
   workspace: BriefWorkspaceView;
+  mapIndex?: BriefSpecIndex;
   t: WorkspaceTranslate;
   disabled?: boolean;
   onChange: (next: BriefWorkspaceView) => void;

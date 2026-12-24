@@ -136,9 +136,8 @@ with the same idempotency key.
 The capture editor exposes three actions only: **Save draft** (local), **Create task** and
 **Create design study**. Create task uploads the capture, creates an implementation/orchestrator
 goal with an auto-derived title and atomically queues it (`queue: true`) so Aria plans the work;
-Create design study uploads the capture and creates a Design Studio study with its backing
-`DesignStudy` backlog task. There is no separate Submit/Receipt step; successful actions show
-`Open task` for the created task.
+Create design study uploads the capture and starts a standalone study. Successful actions
+show **Open task** or **Open design study** directly in the editor.
 
 ## Manual screenshot import
 
@@ -148,6 +147,20 @@ PNG, JPEG and WebP up to 25 MiB, validates magic bytes and dimensions, normalize
 PNG, and opens the result as a normal local screenshot draft ready for annotation, offline
 export and upload. Manual import works even when the native screen-capture backend is
 unavailable.
+
+## Capture → Design Studio
+
+The editor exposes **Create design study**: the shell injects `createDesignStudy` (wired
+to the Studio `POST .../design/studies` auto-start generation API) and `onOpenDesignStudy`. The
+study title defaults to the captured page title or the summary for native display captures.
+For screenshots the brief includes the bounded summary and page title. A typed
+`source_capture` holds the upload receipt's capture and visual round IDs. The server
+checks access and adds the selected screenshot's notes to generation. No image, trace
+or URL is attached by this action. Start directly in Studio for an independent text study.
+The study has no `DesignStudy` backing task. Success shows a primary **Open design study**
+deep link (`atrium://open?window=studio&project_id=...&study_id=...`) to the Studio study detail
+for human variant review/approval. Failures are localized with idempotent retry keys, and the
+section has EN/CS labels plus status/alert regions.
 
 ## Local verification
 

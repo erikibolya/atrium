@@ -141,8 +141,12 @@ fn audit_report_failure_shared_classifier_policy() {
             .is_infrastructure()
     );
     assert!(
-        RunFailureClassifier::classify(FailureReason::AuditReportInvalid, None)
+        !RunFailureClassifier::classify(FailureReason::AuditReportInvalid, None)
             .counts_toward_failure_streak()
+    );
+    assert!(
+        !RunFailureClassifier::classify(FailureReason::AuditReportInvalid, None)
+            .consumes_agent_attempt()
     );
 
     // Audit worktree mutation is task-attributable: consumes an attempt and follows the feedback

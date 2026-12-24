@@ -263,6 +263,7 @@ pub fn settings_update(
     state: State<'_, BackendState>,
     patch: SettingsPatch,
 ) -> Result<Settings, ApiErrorPayload> {
+    let _work = state.updates.begin_work()?;
     if let Some(enabled) = patch.autostart {
         use tauri_plugin_autostart::ManagerExt;
         let manager = app.autolaunch();
@@ -283,6 +284,9 @@ pub fn settings_update(
         .map_err(|(code, message)| ApiErrorPayload::new(code, message))?;
     if patch.theme_appearance.is_some() || patch.theme_background.is_some() {
         crate::windows::apply_native_theme_all(&app, state.native_theme());
+    }
+    if patch.locale.is_some() {
+        crate::tray::update_locale(&app, &updated.locale);
     }
     emit_event(&app, "atrium://settings-changed", updated.clone());
     Ok(updated)
@@ -338,6 +342,7 @@ pub fn profile_save(
     state: State<'_, BackendState>,
     input: ProfileInput,
 ) -> Result<ProfilesView, ApiErrorPayload> {
+    let _work = state.updates.begin_work()?;
     let outcome = save_profile(&state, input)?;
     emit_event(&app, "atrium://profiles-changed", outcome.view.clone());
     if outcome.authentication_invalidated {
@@ -361,6 +366,7 @@ pub fn profile_remove(
     state: State<'_, BackendState>,
     profile_id: String,
 ) -> Result<ProfilesView, ApiErrorPayload> {
+    let _work = state.updates.begin_work()?;
     let existed = state.settings().profile(&profile_id).is_some();
     if !existed {
         return Err(ApiErrorPayload::new(
@@ -393,6 +399,7 @@ pub fn profile_set_active(
     state: State<'_, BackendState>,
     profile_id: String,
 ) -> Result<ProfilesView, ApiErrorPayload> {
+    let _work = state.updates.begin_work()?;
     if state.settings().profile(&profile_id).is_none() {
         return Err(ApiErrorPayload::new(
             "profile_not_found",
@@ -472,6 +479,7 @@ pub async fn auth_login_pat(
     profile_id: String,
     token: String,
 ) -> Result<AuthStatusView, ApiErrorPayload> {
+    let _work = state.updates.begin_work()?;
     let profile = resolve_profile(&state, Some(&profile_id))?;
     let (credential, body) =
         login_with_pat(state.api().http(), &profile.server_url, &token).await?;
@@ -507,6 +515,7 @@ pub async fn auth_login_password(
     email: String,
     password: String,
 ) -> Result<AuthStatusView, ApiErrorPayload> {
+    let _work = state.updates.begin_work()?;
     let profile = resolve_profile(&state, Some(&profile_id))?;
     let (credential, body) =
         login_with_password(state.api().http(), &profile.server_url, &email, &password).await?;
@@ -542,6 +551,7 @@ pub async fn auth_logout(
     profile_id: Option<String>,
     revoke: bool,
 ) -> Result<AuthStatusView, ApiErrorPayload> {
+    let _work = state.updates.begin_work()?;
     let keyring = state.credentials().kind().to_owned();
     let profile = match profile_id.as_deref() {
         Some(id) => state.settings().profile(id).cloned(),
@@ -588,6 +598,7 @@ pub async fn auth_password_forgot(
     profile_id: String,
     email: String,
 ) -> Result<PasswordForgotAccepted, ApiErrorPayload> {
+    let _work = state.updates.begin_work()?;
     let profile = resolve_profile(&state, Some(&profile_id))?;
     request_password_reset(state.api().http(), &profile.server_url, &email).await
 }
@@ -602,6 +613,7 @@ pub async fn auth_password_reset(
     token: String,
     new_password: String,
 ) -> Result<PasswordResetCompleted, ApiErrorPayload> {
+    let _work = state.updates.begin_work()?;
     let profile = resolve_profile(&state, Some(&profile_id))?;
     reset_password(
         state.api().http(),
@@ -623,6 +635,7 @@ pub async fn auth_invite_accept(
     display_name: String,
     password: String,
 ) -> Result<InviteAccepted, ApiErrorPayload> {
+    let _work = state.updates.begin_work()?;
     let profile = resolve_profile(&state, Some(&profile_id))?;
     accept_invite(
         state.api().http(),
@@ -642,6 +655,10 @@ pub async fn api_request(
     profile_id: Option<String>,
     request: ProxyRequest,
 ) -> Result<ApiResponse, ApiErrorPayload> {
+    let _work = match request.method.as_str() {
+        "GET" | "HEAD" => None,
+        _ => Some(state.updates.begin_work()?),
+    };
     let profile = resolve_profile(&state, profile_id.as_deref())?;
     let credential = state.credentials().get(&profile.id)?;
     let is_health = request.path == "/health/live" || request.path == "/health/ready";

@@ -200,7 +200,7 @@ fn spend_ledger_and_gate_dtos_round_trip_with_utc_bucket_dates() {
     let entry = SpendLedgerEntryView {
         id: SpendLedgerEntryId::from_uuid(id()),
         project_id: ProjectId::from_uuid(id()),
-        task_id: TaskId::from_uuid(id()),
+        task_id: Some(TaskId::from_uuid(id())),
         run_id: Some(RunId::from_uuid(id())),
         attempt: Some(2),
         source: "run_usage".to_owned(),
@@ -483,9 +483,9 @@ fn additive_event_payloads_and_schemas_are_derivable() {
     );
     let recorded = BudgetSpendRecordedPayload {
         project_id,
-        task_id,
-        run_id: RunId::from_uuid(id()),
-        attempt: 1,
+        task_id: Some(task_id),
+        run_id: Some(RunId::from_uuid(id())),
+        attempt: Some(1),
         bucket_date: SpendBucketDate::parse("2026-12-15").expect("bucket"),
         cost_micros: 250,
         tokens_in: 10,

@@ -67,6 +67,7 @@ fn worker_capabilities() -> WorkerCapabilities {
         }],
         renderers: Vec::new(),
         opencode: OpencodeCapability {
+            models: None,
             version: "0.15.2".to_owned(),
         },
         git: None,
@@ -297,6 +298,7 @@ async fn run_prompt_evidence_and_post_run_knowledge_proposal_require_human_activ
             stats: serde_json::Map::new(),
         }),
         reviewer: Some(ReviewerOutcome {
+            model: None,
             verdict: Some(ReviewVerdict::Approve),
             findings: vec![atrium_contracts::domain::ReviewFinding {
                 file: "src/receipt.rs".to_owned(),
@@ -510,10 +512,8 @@ async fn design_approval_proposes_project_knowledge_without_activating_it() {
     .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.text);
     let study_id = created.body["id"].as_str().expect("study id").to_owned();
-    let study_task_id = created.body["task_id"]
-        .as_str()
-        .expect("study task id")
-        .to_owned();
+    // A standalone study has no implementation task until the human handoff.
+    assert!(created.body["task_id"].is_null());
 
     let decided = send_json(
         &app,
@@ -556,7 +556,7 @@ async fn design_approval_proposes_project_knowledge_without_activating_it() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| { c["kind"] == "task" && c["reference"] == study_task_id })
+            .any(|c| { c["kind"] == "project" && c["reference"] == project.to_string() })
     );
 
     let provider = ActiveKnowledgeProvider::new(app.pool.clone());

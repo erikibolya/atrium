@@ -23,7 +23,7 @@
 //! ## Placement tabs
 //!
 //! Children never own top-level cards or tab counts. A task with no descendants is placed by its
-//! own status: `backlog`/`ready` -> [`BoardTab::Queued`], `running`/`review` ->
+//! own status: `backlog` -> [`BoardTab::Backlog`], `ready` -> [`BoardTab::Queued`], `running`/`review` ->
 //! [`BoardTab::InProgress`], `blocked` -> [`BoardTab::Failed`], `done` -> [`BoardTab::Done`] and
 //! `cancelled` -> [`BoardTab::Cancelled`].
 //!
@@ -32,10 +32,9 @@
 //!
 //! - if any child is active (`running` or `review`), the goal is placed in
 //!   [`BoardTab::InProgress`] regardless of the other child statuses;
-//! - otherwise [`ParentGoalStatusRule::derive`] supplies the derived status (`backlog` while any
-//!   child is open, `done` when every child is `done`/`cancelled`) and that status is mapped to a
-//!   tab through [`BoardTab::from_status`] (`backlog` -> `Queued`, `done` -> `Done`). The derived
-//!   status is exposed on the card while the persisted root status remains available separately.
+//! - a goal with ready work is queued; a goal with blocked work and no ready or active
+//!   children is blocked. Other open goals stay in Backlog. Closed goals appear in Done.
+//!   The goal's stored status and [`ParentGoalStatusRule::derive`] remain separately available.
 //!
 //! Cancelled top-level cards are excluded from cards and tab counts by default. Setting
 //! `include_cancelled = true` includes them in the `cancelled` tab. Cancelled children remain
@@ -80,7 +79,9 @@ pub const MAX_BOARD_SEARCH_CHARS: usize = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BoardTab {
-    /// `backlog` and `ready` work.
+    /// Saved work waiting for explicit queueing.
+    Backlog,
+    /// Ready work, including goals with a ready child and no active child.
     Queued,
     /// `running` and `review` work, plus goals with an active child.
     InProgress,
@@ -94,9 +95,16 @@ pub enum BoardTab {
 
 impl BoardTab {
     /// Default product tabs in display order; `Cancelled` is excluded from default counts/cards.
-    pub const DEFAULT_TABS: [Self; 4] = [Self::Queued, Self::InProgress, Self::Failed, Self::Done];
+    pub const DEFAULT_TABS: [Self; 5] = [
+        Self::Backlog,
+        Self::Queued,
+        Self::InProgress,
+        Self::Failed,
+        Self::Done,
+    ];
     /// Every tab value in deterministic declaration order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Backlog,
         Self::Queued,
         Self::InProgress,
         Self::Failed,
@@ -108,6 +116,7 @@ impl BoardTab {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Backlog => "backlog",
             Self::Queued => "queued",
             Self::InProgress => "in_progress",
             Self::Failed => "failed",
@@ -120,7 +129,8 @@ impl BoardTab {
     #[must_use]
     pub const fn from_status(status: TaskStatus) -> Self {
         match status {
-            TaskStatus::Backlog | TaskStatus::Ready => Self::Queued,
+            TaskStatus::Backlog => Self::Backlog,
+            TaskStatus::Ready => Self::Queued,
             TaskStatus::Running | TaskStatus::Review => Self::InProgress,
             TaskStatus::Blocked => Self::Failed,
             TaskStatus::Done => Self::Done,
@@ -128,7 +138,7 @@ impl BoardTab {
         }
     }
 
-    /// True for the four default tabs (everything except [`BoardTab::Cancelled`]).
+    /// True for the five default tabs (everything except [`BoardTab::Cancelled`]).
     #[must_use]
     pub const fn is_default(self) -> bool {
         !matches!(self, Self::Cancelled)
@@ -141,6 +151,8 @@ impl BoardTab {
 /// cancelled cards are excluded).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardTabCounts {
+    /// Cards placed in [`BoardTab::Backlog`].
+    pub backlog: u32,
     /// Cards placed in [`BoardTab::Queued`].
     pub queued: u32,
     /// Cards placed in [`BoardTab::InProgress`].
@@ -160,6 +172,7 @@ impl BoardTabCounts {
     #[must_use]
     pub const fn count(&self, tab: BoardTab) -> u32 {
         match tab {
+            BoardTab::Backlog => self.backlog,
             BoardTab::Queued => self.queued,
             BoardTab::InProgress => self.in_progress,
             BoardTab::Failed => self.failed,
@@ -177,7 +190,8 @@ impl BoardTabCounts {
     /// Sums the per-tab fields with saturation.
     #[must_use]
     pub fn sum_tabs(&self) -> u32 {
-        self.queued
+        self.backlog
+            .saturating_add(self.queued)
             .saturating_add(self.in_progress)
             .saturating_add(self.failed)
             .saturating_add(self.done)
@@ -186,6 +200,7 @@ impl BoardTabCounts {
 
     fn increment(&mut self, tab: BoardTab) {
         match tab {
+            BoardTab::Backlog => self.backlog = self.backlog.saturating_add(1),
             BoardTab::Queued => self.queued = self.queued.saturating_add(1),
             BoardTab::InProgress => self.in_progress = self.in_progress.saturating_add(1),
             BoardTab::Failed => self.failed = self.failed.saturating_add(1),
@@ -659,6 +674,10 @@ fn placement(root: &BoardTask, children: &[&BoardTask]) -> (BoardTab, Option<Tas
     let derived = ParentGoalStatusRule::derive(&statuses).unwrap_or(TaskStatus::Backlog);
     let tab = if statuses.iter().any(|status| is_active_status(*status)) {
         BoardTab::InProgress
+    } else if statuses.contains(&TaskStatus::Ready) {
+        BoardTab::Queued
+    } else if statuses.contains(&TaskStatus::Blocked) {
+        BoardTab::Failed
     } else {
         BoardTab::from_status(derived)
     };

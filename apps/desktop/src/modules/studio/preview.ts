@@ -49,6 +49,11 @@ export const PREVIEW_CSP =
 const CONTROL_OR_SPACE = /[\u0000-\u0020\u007f]/;
 const ALLOWED_ABSOLUTE = /^https?:\/\/[^/]/i;
 
+/** Only a bounded cache version and a plain fragment can accompany a preview. */
+export function safePreviewSuffix(value: string) {
+  return /^[^?#]*(?:\?v=[a-z0-9._-]{1,64})?(?:#[a-z0-9._:-]{1,128})?$/i.test(value);
+}
+
 /**
  * Returns a safe preview URL or `null`. Only same-origin absolute paths (`/...`, never `//...`)
  * and explicit `http:`/`https:` URLs are accepted; `javascript:`, `data:`, `blob:`, `file:`,
@@ -59,7 +64,7 @@ export function sanitizePreviewUrl(raw: string | null | undefined): string | nul
   if (typeof raw !== "string") return null;
   const value = raw.trim();
   if (!value) return null;
-  if (CONTROL_OR_SPACE.test(value)) return null;
+  if (CONTROL_OR_SPACE.test(value) || !safePreviewSuffix(value)) return null;
   // Backslashes are normalized inconsistently by browsers; reject them outright.
   if (value.includes("\\")) return null;
 

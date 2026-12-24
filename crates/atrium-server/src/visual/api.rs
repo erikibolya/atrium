@@ -53,6 +53,14 @@ use crate::visual::service::{
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
+            "/api/v1/projects/{project_id}/captures/{capture_id}/conversation/{turn_id}/cancel",
+            post(super::conversation::cancel),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/captures/{capture_id}/conversation",
+            get(super::conversation::history).post(super::conversation::ask),
+        )
+        .route(
             "/api/v1/projects/{project_id}/captures",
             get(list_captures).post(upload_capture),
         )

@@ -34,7 +34,7 @@ use atrium_contracts::worker::{
 use atrium_core::redaction::{RedactionConfig, bound_text};
 use atrium_core::renderer::{RendererErrorKind, VersionConstraint, validate_error_classification};
 use atrium_renderer::registry::{
-    RendererRegistry, STATIC_HTML_ADAPTER_NAME, find_adapter_executable,
+    RendererRegistry, adapter_executable_label, executable_exists, find_adapter_executable,
 };
 
 use atrium_renderer::sandbox::{probe_sandbox_capabilities, sandbox_config_from_lookup};
@@ -65,6 +65,8 @@ pub struct RendererService {
     orchestrator: Orchestrator,
     uploader: Arc<dyn RenderArtifactUploader>,
     adapter_version_constraint: String,
+    sandbox_modes: Vec<SandboxMode>,
+    configured_sandbox_available: bool,
 }
 
 impl std::fmt::Debug for RendererService {
@@ -156,33 +158,42 @@ impl RendererService {
         adapter_version_constraint: String,
     ) -> Result<Self, String> {
         let orchestrator = Orchestrator::new(registry, config)?;
+        // Use the same startup probe for both registration fields. A packaged binary
+        // alone cannot run design.render if the container denies namespace creation.
+        let sandbox = &orchestrator.config().sandbox;
+        let available = probe_sandbox_capabilities(sandbox).available_mode_names();
+        let configured_sandbox_available = available.contains(&sandbox.mode.as_str());
+        let sandbox_modes = available
+            .into_iter()
+            .filter_map(|name| match name {
+                "bubblewrap" => Some(SandboxMode::Bubblewrap),
+                "docker" => Some(SandboxMode::Docker),
+                "process" => Some(SandboxMode::Process),
+                _ => None,
+            })
+            .collect();
         Ok(Self {
             orchestrator,
             uploader,
             adapter_version_constraint,
+            sandbox_modes,
+            configured_sandbox_available,
         })
     }
 
     /// Registered adapter descriptors for worker capabilities/version reporting.
     #[must_use]
     pub fn registrations(&self) -> Vec<RendererRegistration> {
+        if !self.configured_sandbox_available {
+            return Vec::new();
+        }
         self.orchestrator.registry().registrations()
     }
 
     /// Honestly probed sandbox modes available on this host for worker registration.
     #[must_use]
     pub fn sandbox_modes(&self) -> Vec<SandboxMode> {
-        let capabilities = probe_sandbox_capabilities(&self.orchestrator.config().sandbox);
-        let mut modes = Vec::new();
-        for name in capabilities.available_mode_names() {
-            match name {
-                "bubblewrap" => modes.push(SandboxMode::Bubblewrap),
-                "docker" => modes.push(SandboxMode::Docker),
-                "process" => modes.push(SandboxMode::Process),
-                _ => {}
-            }
-        }
-        modes
+        self.sandbox_modes.clone()
     }
 
     /// Orchestrator configuration (for diagnostics/tests).
@@ -294,6 +305,34 @@ impl RendererDispatchHandler {
                 .insert("issue_count".to_owned(), json!(issues.len()));
             emit_failure_log(&context, "config_invalid").await;
             return CommandExecutionResult::failed(error);
+        }
+        // design.generate has its own static verifier. Only explicit design.render
+        // commands require a registered executable for the requested adapter.
+        if !self
+            .service
+            .orchestrator
+            .registry()
+            .registrations()
+            .iter()
+            .any(|adapter| {
+                adapter.name == payload.adapter
+                    && adapter
+                        .protocol_versions
+                        .contains(&RENDERER_PROTOCOL_VERSION)
+            })
+        {
+            emit_failure_log(&context, "renderer_stale_build").await;
+            return CommandExecutionResult::failed(CommandError::new(
+                "renderer_stale_build",
+                ProtocolFailureClass::Infrastructure,
+                true,
+                format!(
+                    "design.render requires {} protocol v{RENDERER_PROTOCOL_VERSION}. \
+                     No compatible adapter is registered on this worker. \
+                     Check the renderer executable and worker registration before retrying.",
+                    adapter_wire_name(payload.adapter)
+                ),
+            ));
         }
         let source_commit = payload
             .source_commit
@@ -761,7 +800,7 @@ where
         .filter(|value| !value.is_empty())
     {
         let path = PathBuf::from(raw);
-        if path.is_file() {
+        if executable_exists(&path) {
             return Ok(Some(path));
         }
         return Err(format!(
@@ -775,7 +814,9 @@ where
         dirs.push(parent.to_path_buf());
     }
     dirs.extend(toolchain_paths.iter().cloned());
-    let program = find_adapter_executable(&dirs, STATIC_HTML_ADAPTER_NAME);
+    // The protocol uses "static-html"; the packaged binary has a prefix.
+    let program =
+        find_adapter_executable(&dirs, adapter_executable_label(RendererAdapter::StaticHtml));
     Ok(program)
 }
 

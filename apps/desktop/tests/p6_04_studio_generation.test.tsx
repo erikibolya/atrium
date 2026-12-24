@@ -1,0 +1,646 @@
+import { describe, expect, it, vi } from "vitest";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import {
+  StudioModule,
+  StudioApiError,
+  type StudioRealtimeEvent,
+} from "../src/modules/studio";
+import {
+  STUDIO_PROJECT_ID,
+  STUDIO_ROUND1_ID,
+  STUDIO_STUDY_ID,
+  STUDIO_VARIANT_A_ID,
+  STUDIO_VARIANT_B_ID,
+  createFakeStudioApi,
+  makeGenerationJob,
+  makeRound,
+  makeSecondVariant,
+  makeStudy,
+  makeVariant,
+  type FakeStudioApi,
+} from "./p6_04_fakes";
+
+function eventBridge() {
+  const listeners = new Set<(event: StudioRealtimeEvent) => void>();
+  const subscribeEvents = (listener: (event: StudioRealtimeEvent) => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const emit = (event: StudioRealtimeEvent) => {
+    for (const listener of [...listeners]) listener(event);
+  };
+  return { subscribeEvents, emit };
+}
+
+function thirdVariant() {
+  return makeSecondVariant({
+    id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f23",
+    variant_key: "compact",
+    name: "Concept C — Compact",
+    theme: "compact",
+    position: 2,
+    metadata: {
+      source_ref: "dev",
+      source_commit: "abcdef1234567890abcdef1234567890abcdef12",
+      isolated_ref: "refs/heads/atrium/design/study/job",
+      isolated_commit: "1234567890abcdef1234567890abcdef12345678",
+      generation_job_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f32",
+    },
+  });
+}
+
+function renderLive(api: FakeStudioApi, emitBridge: ReturnType<typeof eventBridge>) {
+  return render(
+    <StudioModule
+      api={api}
+      locale="en"
+      initialStudyId={STUDIO_STUDY_ID}
+      runtime={{
+        session: api.state.session,
+        projects: api.state.projects,
+        subscribeEvents: emitBridge.subscribeEvents,
+      }}
+    />,
+  );
+}
+
+describe("Studio automatic generation, live updates and human-approved handoff", () => {
+  it.each([
+    ["draft", "en", "Generate variants", "Candidate variants"],
+    ["brief_approved", "cs", "Vygenerovat varianty", "Kandidátní varianty"],
+  ] as const)("starts the first generation from an existing %s study", async (state, locale, label, count) => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({
+      study: makeStudy({ state, status: state === "draft" ? "draft" : "brief_ready", revision: 1 }),
+      generationJobs: [], variants: [], rounds: [makeRound({ state: "draft" })],
+    });
+    const props = { api, locale, initialStudyId: STUDIO_STUDY_ID,
+      runtime: { session: api.state.session, projects: api.state.projects } };
+    const mounted = render(<StudioModule {...props} />);
+    const button = await screen.findByRole("button", { name: label });
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Request render" })).toBeNull();
+    await user.selectOptions(screen.getByLabelText(count), "2");
+    await user.click(button);
+    await waitFor(() => expect(document.querySelector('[data-generation-state="queued"]')).toBeVisible());
+    expect(api.state.studies[STUDIO_STUDY_ID]).toMatchObject({ state: "generating", revision: 2 });
+    const jobs = api.state.generationJobs[STUDIO_STUDY_ID];
+    expect(jobs).toHaveLength(1);
+    expect(jobs?.[0]?.variants).toHaveLength(2);
+    expect(api.calls.filter(c => c.method === "requestGeneration").map(c => c.args)).toEqual([
+      [STUDIO_PROJECT_ID, STUDIO_STUDY_ID, { variant_count: 2 }, 1],
+    ]);
+    mounted.unmount();
+    render(<StudioModule {...props} />);
+    await waitFor(() => expect(document.querySelector('[data-generation-state="queued"]')).toBeVisible());
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]).toHaveLength(1);
+  });
+
+  it.each(["empty", "read-only"])("does not offer generation for a %s draft", async (condition) => {
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "draft", status: "draft", brief: condition === "empty" ? "  " : "A checkout" }),
+      generationJobs: [], variants: [],
+    });
+    if (condition === "read-only") api.state.session.principal.read_only = true;
+    renderLive(api, eventBridge());
+    await waitFor(() => expect(document.querySelector("[data-variant-stage=empty]")).toBeVisible());
+    expect(screen.queryByRole("button", { name: "Generate variants" })).toBeNull();
+    expect(api.calls.some(c => c.method === "requestGeneration")).toBe(false);
+  });
+
+  it("recovers a temporary server error when opening a newly generated study", async () => {
+    const api = createFakeStudioApi();
+    const read = vi.fn(api.listVariants.bind(api));
+    api.listVariants = read;
+    api.failNext.listVariants = new StudioApiError(503, { code: "dependency_unavailable" });
+    renderLive(api, eventBridge());
+    await waitFor(() => expect(document.querySelector("[data-variant-id]")).toBeVisible());
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(document.body).toHaveTextContent("Checkout redesign");
+  });
+
+  it.each([403, 404, 503])("limits retries and keeps a failed initial read closed on %i", async (status) => {
+    const api = createFakeStudioApi();
+    const read = vi.fn(api.listVariants.bind(api)).mockRejectedValue(new StudioApiError(status, null));
+    api.listVariants = read;
+    renderLive(api, eventBridge());
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(status === 503 ? 2 : 1);
+    expect(document.querySelector("[data-variant-id]")).toBeNull();
+    expect(document.body).not.toHaveTextContent("Checkout redesign");
+  });
+
+  it("rereads variants when a successful generation commits between concurrent detail requests", async () => {
+    const job = makeGenerationJob({ state: "succeeded" });
+    const api = createFakeStudioApi({
+      study: makeStudy({ generation_state: "succeeded", generation_job_id: job.id }),
+      generationJobs: [job], variants: [makeVariant()],
+    });
+    const read = vi.fn(api.listVariants.bind(api)).mockResolvedValueOnce([]);
+    api.listVariants = read;
+    renderLive(api, eventBridge());
+    await waitFor(() => expect(document.querySelector("[data-variant-id]")).toBeVisible());
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(document.querySelector("[data-generation-state=succeeded]")).toBeVisible();
+  });
+
+  it.each([403, 404])("drops all study data and revokes the Blob after a silent %i", async (status) => {
+    const api = createFakeStudioApi({ study: makeStudy({ title: "Restricted project draft" }) });
+    const bridge = eventBridge();
+    const revoke = vi.fn();
+    vi.stubGlobal("URL", class extends URL {
+      static override createObjectURL = () => "blob:restricted";
+      static override revokeObjectURL = revoke;
+    });
+    api.loadPreview = async () => new Blob(["private"], { type: "text/html" });
+    const refresh = () => bridge.emit({ type: "design.study_updated", project_id: STUDIO_PROJECT_ID,
+      payload: { study_id: STUDIO_STUDY_ID } });
+    try {
+      renderLive(api, bridge);
+      await waitFor(() => expect(document.querySelector("iframe")).toHaveAttribute("src", "blob:restricted"));
+      expect(document.body).toHaveTextContent("Restricted project draft");
+      api.failNext.getStudy = new StudioApiError(503, { code: "unavailable", message: "offline" });
+      await act(async () => refresh());
+      expect(screen.getByText(/Study data may be out of date/)).toBeVisible();
+      expect(document.querySelector("iframe")).toHaveAttribute("src", "blob:restricted");
+      revoke.mockClear();
+      // A failure on another route must not hide a later denial from getStudy.
+      api.failNext.listGenerationJobs = new StudioApiError(503, { code: "unavailable", message: "offline" });
+      const read = api.getStudy.bind(api);
+      api.getStudy = async (...args) => { await Promise.resolve(); return read(...args); };
+      api.failNext.getStudy = new StudioApiError(status, { code: status === 403 ? "forbidden" : "not_found", message: "hidden" });
+      await act(async () => refresh());
+      expect(document.querySelector("iframe")).toBeNull();
+      expect(revoke).toHaveBeenCalledWith("blob:restricted");
+      expect(document.body).not.toHaveTextContent("Restricted project draft");
+      expect(document.querySelector("[data-variant-id]")).toBeNull();
+      expect(screen.queryByText(/Study data may be out of date/)).toBeNull();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("finishes a 20s poll at 15s cadence, then stops on variants", async () => {
+    const job = makeGenerationJob({ state: "queued" });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generating", generation_state: "queued", generation_job_id: job.id }),
+      generationJobs: [job], variants: [],
+    });
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => { renderLive(api, eventBridge()); });
+      expect(document.querySelector("[data-generation-state=queued]")).toBeVisible();
+      const read = api.getStudy.bind(api);
+      const slow = vi.fn(async (...args: Parameters<typeof read>) => {
+        await new Promise((resolve) => setTimeout(resolve, 20_000));
+        return read(...args);
+      });
+      api.getStudy = slow;
+      api.state.generationJobs[STUDIO_STUDY_ID]![0]!.state = "succeeded";
+      Object.assign(api.state.studies[STUDIO_STUDY_ID]!, { generation_state: "succeeded", state: "variants_ready" });
+      api.state.variants[STUDIO_STUDY_ID] = [makeVariant()];
+      await act(async () => vi.advanceTimersByTimeAsync(35_000));
+      expect(document.querySelector("[data-generation-state=succeeded]")).toBeVisible();
+      expect(document.querySelector("[data-variant-id]")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(slow).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("coalesces invalidations during refresh and isolates late results after changing study", async () => {
+    const api = createFakeStudioApi();
+    const bridge = eventBridge();
+    const mounted = renderLive(api, bridge);
+    await waitFor(() => expect(document.querySelector("[data-study-refresh]")).toBeVisible());
+    const read = api.getStudy.bind(api);
+    let release!: () => void;
+    const delayed = async (...args: Parameters<typeof read>) => {
+      const result = await read(...args);
+      await new Promise<void>((resolve) => { release = resolve; });
+      return result;
+    };
+    const calls = vi.fn(read).mockImplementationOnce(delayed);
+    api.getStudy = calls;
+    const emit = () => bridge.emit({ type: "design.study_updated", project_id: STUDIO_PROJECT_ID,
+      payload: { study_id: STUDIO_STUDY_ID } });
+    await act(async () => { emit(); emit(); emit(); });
+    expect(calls).toHaveBeenCalledTimes(1);
+    api.state.studies[STUDIO_STUDY_ID]!.title = "Latest snapshot";
+    await act(async () => release());
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect(document.body).toHaveTextContent("Latest snapshot");
+    calls.mockImplementationOnce(delayed);
+    await act(async () => { emit(); emit(); });
+    const other = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eee";
+    api.state.studies[other] = makeStudy({ id: other, title: "Other study" });
+    mounted.rerender(<StudioModule api={api} initialStudyId={other}
+      runtime={{ session: api.state.session, projects: api.state.projects, subscribeEvents: bridge.subscribeEvents }} />);
+    await waitFor(() => expect(document.body).toHaveTextContent("Other study"));
+    await act(async () => release());
+    expect(document.body).not.toHaveTextContent("Latest snapshot");
+    expect(calls).toHaveBeenCalledTimes(4);
+  });
+  it("recovers a missed completion event while generation is active", async () => {
+    const job = makeGenerationJob({ state: "queued" });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generating", generation_state: "queued", generation_job_id: job.id }),
+      generationJobs: [job],
+    });
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const mounted = renderLive(api, eventBridge());
+      await waitFor(() => expect(document.querySelector("[data-generation-state=queued]")).toBeVisible());
+      api.state.generationJobs[STUDIO_STUDY_ID]![0]!.state = "succeeded";
+      Object.assign(api.state.studies[STUDIO_STUDY_ID]!, { generation_state: "succeeded", state: "variants_ready" });
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      expect(document.querySelector("[data-generation-state=succeeded]")).toBeVisible();
+      mounted.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("reports failed background refresh and clears the warning after a manual refresh", async () => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi();
+    const bridge = eventBridge();
+    renderLive(api, bridge);
+    await waitFor(() => expect(document.querySelector("[data-study-refresh]")).toBeVisible());
+    api.failNext.listGenerationJobs = new Error("offline");
+    bridge.emit({
+      type: "design.generation_completed",
+      project_id: STUDIO_PROJECT_ID,
+      resource: { kind: "design_study", id: STUDIO_STUDY_ID },
+      payload: { study_id: STUDIO_STUDY_ID },
+    });
+    expect(await screen.findByText(/Study data may be out of date/)).toBeVisible();
+    await user.click(document.querySelector("[data-study-refresh]")!);
+    await waitFor(() => expect(document.querySelector("[data-study-detail=loaded]")).toBeVisible());
+    expect(screen.queryByText(/Study data may be out of date/)).toBeNull();
+  });
+
+  it.each([
+    ["loop_paused", "en", "The project loop is paused"],
+    ["task_only", "cs", "Projekt teď zpracovává jen vybraný úkol"],
+    ["designer_model_unavailable", "en", "No connected worker offers the selected Designer model"],
+    ["designer_model_unavailable", "cs", "Vybraný model pro návrhy není dostupný"],
+  ] as const)("shows why generation is waiting on %s and leaves the queue alone", async (generation, locale, text) => {
+    const job = makeGenerationJob({ state: "queued", metadata: { availability: { generation } } });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generating", generation_state: "queued", generation_job_id: job.id }),
+      generationJobs: [job], variants: [],
+    });
+    render(<StudioModule api={api} locale={locale} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+    await waitFor(() => expect(document.querySelector("[data-generation-state=queued]")).toHaveTextContent(text));
+    expect(screen.queryByText(/Waiting for supervisor dispatch|Čeká na předání úlohy/)).toBeNull();
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]).toHaveLength(1);
+    expect(api.calls.some(c => c.method === "requestGeneration")).toBe(false);
+  });
+
+  it("shows auto-approved generating state, updates live to 2-3 variants with previews and source refs", async () => {
+    const user = userEvent.setup();
+    const job = makeGenerationJob({
+      state: "queued",
+      metadata: { availability: { generation: "opencode_offline", static_html_renderer: false } },
+      source_ref: "dev",
+      source_commit: "abcdef1234567890abcdef1234567890abcdef12",
+      isolated_ref: undefined,
+      isolated_commit: undefined,
+    });
+    const api = createFakeStudioApi({
+      study: makeStudy({
+        state: "generating",
+        status: "brief_ready",
+        generation_job_id: job.id,
+        generation_state: "queued",
+        generation_failure_class: undefined,
+        generation_failure_code: undefined,
+        generation_failure_message: undefined,
+        generation_retryable: false,
+        selected_variant_id: undefined,
+      }),
+      rounds: [makeRound({ state: "render_requested", source_ref: "dev" })],
+      variants: [],
+      generationJobs: [job],
+    });
+    const bridge = eventBridge();
+    renderLive(api, bridge);
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-study-detail="loaded"]')).not.toBeNull(),
+    );
+    expect(screen.queryByText(/A human approves the study brief here/)).toBeNull();
+    expect(screen.getByText(/Project Brief approval is separate/)).toBeVisible();
+    // Auto-approved brief: no manual Approve brief step; generating progress is announced.
+    expect(screen.queryByRole("button", { name: "Approve brief" })).toBeNull();
+    expect(document.querySelector('[data-brief-auto-approved="true"]')).not.toBeNull();
+    expect(document.querySelector('[data-brief-approved="true"]')?.textContent).toContain(
+      "Auto-approved for generation",
+    );
+    const panel = document.querySelector("[data-generation-panel]") as HTMLElement;
+    expect(panel).toHaveTextContent("OpenCode offline");
+    expect(panel).toHaveTextContent("design.render");
+    expect(panel).toHaveTextContent("Waiting for supervisor dispatch");
+    expect(panel.getAttribute("data-generation-state")).toBe("queued");
+    expect(panel.textContent).toContain("3 candidate variants");
+    expect(
+      panel.querySelector('[role="progressbar"]')?.getAttribute("aria-valuetext"),
+    ).toBe("Waiting to start");
+    expect(
+      panel.querySelector('[role="status"]')?.textContent,
+    ).toContain("Waiting to start");
+    expect(document.querySelector('[data-variant-generating="true"]')).not.toBeNull();
+
+    // Simulate the shell SSE/reconciliation event after generation completed with 3 variants.
+    const completedJob = makeGenerationJob({
+      ...job,
+      state: "succeeded",
+      isolated_ref: "refs/heads/atrium/design/study/job",
+      isolated_commit: "1234567890abcdef1234567890abcdef12345678",
+      updated_at: "2026-12-15T12:30:00.000Z",
+      finished_at: "2026-12-15T12:30:00.000Z",
+    });
+    const variants = [
+      makeVariant({
+        state: "ready",
+        status: "ready",
+        metadata: {
+          source_ref: "dev",
+          source_commit: "abcdef1234567890abcdef1234567890abcdef12",
+          isolated_ref: "refs/heads/atrium/design/study/job",
+          isolated_commit: "1234567890abcdef1234567890abcdef12345678",
+          generation_job_id: completedJob.id,
+        },
+      }),
+      makeSecondVariant({
+        state: "ready",
+        status: "ready",
+        metadata: {
+          source_ref: "dev",
+          source_commit: "abcdef1234567890abcdef1234567890abcdef12",
+          generation_job_id: completedJob.id,
+        },
+      }),
+      thirdVariant(),
+    ];
+    const study = api.state.studies[STUDIO_STUDY_ID]!;
+    study.state = "variants_ready";
+    study.status = "awaiting_decision";
+    study.generation_state = "succeeded";
+    study.generation_job_id = completedJob.id;
+    study.revision += 1;
+    api.state.generationJobs[STUDIO_STUDY_ID] = [completedJob];
+    api.state.rounds[STUDIO_STUDY_ID] = [makeRound({ state: "ready", source_ref: "dev" })];
+    api.state.variants[STUDIO_STUDY_ID] = variants;
+
+    bridge.emit({
+      type: "design.generation_completed",
+      project_id: STUDIO_PROJECT_ID,
+      resource: { kind: "design_generation_job", id: completedJob.id },
+      payload: {
+        study_id: STUDIO_STUDY_ID,
+        job_id: completedJob.id,
+        round_id: STUDIO_ROUND1_ID,
+        state: "succeeded",
+        variant_count: 3,
+      },
+    });
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-generation-panel]')).toHaveAttribute(
+        "data-generation-state",
+        "succeeded",
+      ),
+    );
+    await waitFor(() =>
+      expect(document.querySelectorAll('[data-variant-strip] [role="option"]')).toHaveLength(3),
+    );
+    const updatedPanel = document.querySelector("[data-generation-panel]") as HTMLElement;
+    expect(updatedPanel.textContent).toContain("3 generated variants ready");
+    expect(updatedPanel.textContent).toContain("Source ref");
+    expect(updatedPanel.textContent).toContain("dev");
+    expect(updatedPanel.textContent).toContain("Isolated ref");
+    expect(updatedPanel.textContent).toContain("refs/heads/atrium/design/study/job");
+    expect(
+      updatedPanel.querySelector('[role="progressbar"]')?.getAttribute("aria-valuetext"),
+    ).toBe("Generated variants ready for human review");
+    expect(updatedPanel.textContent).toContain(
+      "Review 2–3 generated variants below; only a human can approve one and hand it off.",
+    );
+
+    // Selected variant renders preview metadata incl. source ref/commit and isolated provenance.
+    const metadata = document.querySelector("[data-variant-metadata]") as HTMLElement;
+    expect(metadata.querySelector('[data-meta="source-ref"]')?.textContent).toContain("dev");
+    expect(metadata.querySelector('[data-meta="source-commit"]')?.textContent).toContain(
+      "abcdef123456",
+    );
+    expect(metadata.querySelector('[data-meta="isolated-ref"]')?.textContent).toContain(
+      "refs/heads/atrium/design/study/job",
+    );
+    expect(document.querySelector("[data-variant-metadata]")).toBeInTheDocument();
+
+    // Grid shows all 3 generated variants with sandboxed previews and per-card source refs.
+    await user.click(screen.getByRole("button", { name: "Compare grid" }));
+    expect(document.querySelectorAll("[data-compare-card]")).toHaveLength(3);
+    expect(document.querySelectorAll("[data-compare-grid] iframe")).toHaveLength(3);
+    const cards = Array.from(document.querySelectorAll("[data-compare-card]"));
+    for (const card of cards) {
+      expect(card.getAttribute("data-card-source-ref")).toBe("dev");
+    }
+    expect(
+      within(document.querySelector(`[data-compare-card="${STUDIO_VARIANT_A_ID}"]`) as HTMLElement)
+        .getByRole("button", { name: "Select variant Desktop 1440" }),
+    ).toBeInTheDocument();
+    expect(
+      within(document.querySelector(`[data-compare-card="${STUDIO_VARIANT_B_ID}"]`) as HTMLElement)
+        .getByRole("button", { name: "Select variant Tablet 768" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Decision" }));
+    expect(
+      screen.getByText(
+        "Human selection and approval are required before implementation handoff.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve variant" })).toBeEnabled();
+  });
+
+  it("renders retryable generation failures and retries through the generation API", async () => {
+    const user = userEvent.setup();
+    const failedJob = makeGenerationJob({
+      state: "failed",
+      attempt: 1,
+      infrastructure_attempts: 1,
+      retryable: true,
+      failure_class: "infrastructure",
+      failure_code: "timeout",
+      failure_message: "Generation timed out after 120s",
+    });
+    const api = createFakeStudioApi({
+      study: makeStudy({
+        state: "generation_failed",
+        status: "failed",
+        generation_job_id: failedJob.id,
+        generation_state: "failed",
+        generation_failure_class: "infrastructure",
+        generation_failure_code: "timeout",
+        generation_failure_message: "Generation timed out after 120s",
+        generation_retryable: true,
+        selected_variant_id: undefined,
+      }),
+      rounds: [makeRound({ state: "failed" })],
+      variants: [],
+      generationJobs: [failedJob],
+    });
+    const bridge = eventBridge();
+    const mounted = renderLive(api, bridge);
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-generation-panel]')).toHaveAttribute(
+        "data-generation-state",
+        "failed",
+      ),
+    );
+    const panel = document.querySelector("[data-generation-panel]") as HTMLElement;
+    expect(panel.getAttribute("role")).toBe("region");
+    const failure = panel.querySelector('[data-generation-failure="true"]') as HTMLElement;
+    expect(failure).toHaveAttribute("role", "alert");
+    expect(failure.textContent).toContain("Generation failure");
+    expect(failure.textContent).toContain("infrastructure");
+    expect(failure.textContent).toContain("timeout");
+    expect(failure.textContent).toContain("Generation timed out after 120s");
+    expect(failure.textContent).toContain(
+      "Infrastructure failure — retry does not consume task attempts.",
+    );
+    expect(failure.textContent).not.toContain("automerge");
+    expect(document.querySelector('[data-variant-stage="empty"] button')).toBeNull();
+    api.failNext.listGenerationJobs = new Error("offline after retry");
+    await user.click(within(failure).getByRole("button", { name: "Retry generation" }));
+    expect(await screen.findByText(/Study data may be out of date/)).toBeVisible();
+
+    await waitFor(() =>
+      expect(api.state.generationJobs[STUDIO_STUDY_ID]?.[0]?.state).toBe("queued"),
+    );
+    expect(api.calls.some((call) => call.method === "retryGeneration")).toBe(true);
+    await waitFor(() =>
+      expect(document.querySelector('[data-generation-panel]')).toHaveAttribute(
+        "data-generation-state",
+        "queued",
+      ),
+    );
+    expect(
+      document.querySelector('[data-studio-notice="studio.generation.retried"]')?.textContent,
+    ).toBe("Generation retried");
+    expect(api.state.studies[STUDIO_STUDY_ID]?.state).toBe("generating");
+    mounted.unmount();
+    renderLive(api, bridge);
+    await waitFor(() => expect(document.querySelector("[data-generation-panel]"))
+      .toHaveAttribute("data-generation-state", "queued"));
+    expect(api.calls.filter((call) => call.method === "retryGeneration")).toHaveLength(1);
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]?.[0]?.id).toBe(failedJob.id);
+  });
+
+  it("does not retry a different job when the current snapshot is missing", async () => {
+    const api = createFakeStudioApi({
+      study: makeStudy({
+        state: "generation_failed", generation_job_id: "new-job", generation_state: "failed",
+        generation_retryable: true, generation_failure_message: "Current failure",
+      }),
+      generationJobs: [makeGenerationJob({ state: "failed", retryable: true, failure_message: "Old failure" })],
+    });
+    renderLive(api, eventBridge());
+    expect(await screen.findByText("Current failure")).toBeVisible();
+    expect(screen.queryByText("Old failure")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry generation" })).toBeNull();
+  });
+
+  it("shows non-retryable failure messaging and starts a fresh 2-variant generation", async () => {
+    const user = userEvent.setup();
+    const failedJob = makeGenerationJob({
+      state: "failed",
+      retryable: false,
+      failure_class: "task_attributable",
+      failure_code: "manifest_invalid",
+      failure_message: "Generated manifest failed validation.",
+    });
+    const api = createFakeStudioApi({
+      study: makeStudy({
+        state: "generation_failed",
+        status: "failed",
+        generation_job_id: failedJob.id,
+        generation_state: "failed",
+        generation_failure_class: "task_attributable",
+        generation_failure_code: "manifest_invalid",
+        generation_failure_message: "Generated manifest failed validation.",
+        generation_retryable: false,
+        selected_variant_id: undefined,
+      }),
+      rounds: [makeRound({ state: "failed" })],
+      variants: [],
+      generationJobs: [failedJob],
+    });
+    const bridge = eventBridge();
+    renderLive(api, bridge);
+    await waitFor(() =>
+      expect(document.querySelector('[data-generation-panel]')).toHaveAttribute(
+        "data-generation-state",
+        "failed",
+      ),
+    );
+    const panel = document.querySelector("[data-generation-panel]") as HTMLElement;
+    expect(panel.textContent).toContain("Task-attributable failure");
+    expect(panel.textContent).toContain(
+      "This generation cannot be retried. Start a new generation instead.",
+    );
+    expect(panel.querySelector("[data-generation-retry]")).toBeNull();
+
+    await user.selectOptions(
+      screen.getByLabelText("Candidate variants"),
+      "2",
+    );
+    await user.click(screen.getByRole("button", { name: "Generate again" }));
+    await waitFor(() => expect(api.calls.some((call) => call.method === "requestGeneration")).toBe(true));
+    const requestCall = api.calls.find((call) => call.method === "requestGeneration");
+    expect(requestCall?.args[2]).toEqual({ variant_count: 2 });
+    await waitFor(() =>
+      expect(document.querySelector('[data-generation-panel]')).toHaveAttribute(
+        "data-generation-state",
+        "queued",
+      ),
+    );
+    expect(
+      document.querySelector('[data-studio-notice="studio.generation.requested"]')?.textContent,
+    ).toBe("Generation started");
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]?.[0]?.variants).toHaveLength(2);
+  });
+
+  it("updates the studies list live on design study events", async () => {
+    const api = createFakeStudioApi();
+    const bridge = eventBridge();
+    render(
+      <StudioModule
+        api={api}
+        locale="en"
+        runtime={{
+          session: api.state.session,
+          projects: api.state.projects,
+          subscribeEvents: bridge.subscribeEvents,
+        }}
+      />,
+    );
+    expect(
+      await screen.findByRole("button", { name: "Open study Checkout redesign" }),
+    ).toBeInTheDocument();
+    const listCallsBefore = api.calls.filter((call) => call.method === "listStudies").length;
+    bridge.emit({
+      type: "design.study_created",
+      project_id: STUDIO_PROJECT_ID,
+      payload: { study_id: STUDIO_STUDY_ID },
+    });
+    await waitFor(() =>
+      expect(api.calls.filter((call) => call.method === "listStudies").length).toBeGreaterThan(
+        listCallsBefore,
+      ),
+    );
+    vi.restoreAllMocks();
+  });
+});

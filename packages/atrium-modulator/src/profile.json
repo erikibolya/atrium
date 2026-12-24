@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "model": "deepseek/deepseek-flash",
+  "max_doses": 2,
+  "cooldown_ms": 30000,
+  "templates": ["build", "facts", "shell", "overlap", "ambiguous", "anchor", "partial", "missing", "batch", "broad"]
+}

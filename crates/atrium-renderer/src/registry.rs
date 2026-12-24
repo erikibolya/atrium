@@ -400,7 +400,7 @@ pub fn find_adapter_executable(dirs: &[PathBuf], label: &str) -> Option<PathBuf>
     for dir in dirs {
         for name in &names {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if executable_exists(&candidate) {
                 return Some(candidate);
             }
         }
@@ -411,12 +411,30 @@ pub fn find_adapter_executable(dirs: &[PathBuf], label: &str) -> Option<PathBuf>
 /// Returns true when `program` is an executable regular file.
 #[must_use]
 pub fn executable_exists(program: &Path) -> bool {
-    program.is_file()
+    let Ok(metadata) = program.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn adapter_discovery_requires_a_regular_executable() {
+        let package = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(find_adapter_executable(&[package], "Cargo.toml"), None);
+        assert!(executable_exists(&std::env::current_exe().unwrap()));
+    }
 
     #[test]
     fn static_html_registration_and_selection_are_deterministic() {

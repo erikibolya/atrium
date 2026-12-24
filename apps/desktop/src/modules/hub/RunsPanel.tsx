@@ -4,6 +4,13 @@ import { Badge, Button, Input, Select } from "@atrium/ui";
 import type { HubPermissions } from "./permissions";
 import { isNetworkError, isRevokedError, isUnavailableError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
+import { RunCitations } from "./RunCitations";
+import {
+  RunEscalationBadge,
+  RunEscalationNotice,
+  RunEscalationSkipNotice,
+} from "./RunEscalationNotice";
+import { RunFailureNotice } from "./RunFailureNotice";
 import type {
   HubApi,
   RunDetailView,
@@ -63,6 +70,9 @@ export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPan
   const [selectedRunId, setSelectedRunId] = React.useState<string | undefined>(undefined);
   const [runDetail, setRunDetail] = React.useState<RunDetailView | null>(null);
   const [runEvents, setRunEvents] = React.useState<RunEventView[]>([]);
+  const [runEventsByRunId, setRunEventsByRunId] = React.useState<
+    Record<string, RunEventView[]>
+  >({});
   const [detailLoading, setDetailLoading] = React.useState(false);
   const [detailError, setDetailError] = React.useState<unknown>(null);
 
@@ -98,6 +108,7 @@ export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPan
     setSelectedRunId(undefined);
     setRunDetail(null);
     setRunEvents([]);
+    setRunEventsByRunId({});
     setDetailError(null);
   }, [projectId]);
 
@@ -109,13 +120,17 @@ export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPan
       return;
     }
     let cancelled = false;
+    const runId = selectedRunId;
     setDetailLoading(true);
     setDetailError(null);
-    Promise.all([api.getRunDetail(selectedRunId), api.listRunEvents(selectedRunId)])
+    Promise.all([api.getRunDetail(runId), api.listRunEvents(runId)])
       .then(([detail, events]) => {
         if (cancelled) return;
         setRunDetail(detail);
         setRunEvents(events);
+        setRunEventsByRunId((previous) =>
+          previous[runId] === events ? previous : { ...previous, [runId]: events },
+        );
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
@@ -292,6 +307,11 @@ export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPan
                         <Badge variant={runStatusTone[run.status]}>
                           {t(`status.${run.status}`)}
                         </Badge>
+                        <RunEscalationBadge
+                          escalation={run.escalation}
+                          runId={run.id}
+                          events={runEventsByRunId[run.id]}
+                        />
                         <span className="text-muted">{i18n.formatDate(run.created_at)}</span>
                       </span>
                       <span className="text-xs text-muted">
@@ -366,7 +386,7 @@ export function RunsPanel({ api, projectId, permissions, onSelectTask }: RunsPan
                   {t("runs.error")} {localizedError(i18n, detailError)}
                 </p>
               ) : null}
-              {runDetail ? (
+              {runDetail?.run.id === selectedRunId ? (
                 <RunDetailContent
                   detail={runDetail}
                   events={runEvents}
@@ -414,6 +434,12 @@ function RunDetailContent({
           />
         ) : null}
         <Meta label={t("runs.branch")} value={evidence.branch_name ?? run.branch_name ?? "—"} />
+        {evidence.agent_model ? (
+          <Meta label={t("runs.agentModel")} value={evidence.agent_model} />
+        ) : null}
+        {evidence.reviewer_model ? (
+          <Meta label={t("runs.reviewerModel")} value={evidence.reviewer_model} />
+        ) : null}
         <Meta label={t("runs.baseCommit")} value={evidence.base_commit ?? run.base_commit ?? "—"} />
         <Meta label={t("runs.headCommit")} value={evidence.head_commit ?? run.head_commit ?? "—"} />
         {evidence.merge_commit ?? run.merge_commit ? (
@@ -436,21 +462,17 @@ function RunDetailContent({
         <span className="font-mono text-xs text-muted">{run.id}</span>
       </div>
 
-      {evidence.failure ? (
-        <div
-          data-run-failure={evidence.failure.class}
-          className="rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-danger"
-        >
-          <span className="font-semibold">
-            {t("runs.failure")}:{" "}
-            {evidence.failure.class === "infrastructure"
-              ? t("runs.failureInfra")
-              : t("runs.failureTask")}
-          </span>{" "}
-          <span className="font-mono">{evidence.failure.reason}</span>
-          {evidence.failure.message ? <p>{evidence.failure.message}</p> : null}
-        </div>
-      ) : null}
+      <RunFailureNotice failure={evidence.failure} events={events} />
+      {run.escalation ? (
+        <RunEscalationNotice
+          escalation={run.escalation}
+          runId={run.id}
+          events={events}
+          usage={usage}
+        />
+      ) : (
+        <RunEscalationSkipNotice runId={run.id} events={events} />
+      )}
 
       {evidence.summary ? (
         <div data-run-summary="agent">
@@ -493,26 +515,7 @@ function RunDetailContent({
               </pre>
             </div>
           ) : null}
-          {[
-            ...evidence.prompt.agent_citations,
-            ...evidence.prompt.reviewer_citations,
-          ].length > 0 ? (
-            <div data-run-citations="true">
-              <h5 className="text-xs uppercase tracking-wide text-muted">
-                {t("runs.knowledgeCitations")}
-              </h5>
-              <ul className="list-disc pl-4 text-xs text-primary">
-                {[
-                  ...evidence.prompt.agent_citations,
-                  ...evidence.prompt.reviewer_citations,
-                ].map((citation) => (
-                  <li key={`${citation.marker}-${citation.document_id}`}>
-                    <span className="font-mono">{citation.marker}</span> {citation.title}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
+          <RunCitations prompt={evidence.prompt} />
         </div>
       ) : null}
       {evidence.diff_stat ? (

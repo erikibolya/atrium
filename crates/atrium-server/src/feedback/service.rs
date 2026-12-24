@@ -37,7 +37,7 @@ use atrium_core::split::{
     SplitChildDraft, SplitError, SplitFinding, SplitLimits, SplitPlanInput, SplitTaskNode,
     UnblockInput, drafts_from_findings, plan_split, plan_unblock, validate_retry_guidance,
 };
-use atrium_core::{TaskKind, TaskStatus};
+use atrium_core::{ReviewFeedbackPolicy, TaskKind, TaskStatus};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -425,6 +425,31 @@ impl FeedbackService {
         idempotency_key: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<UnblockOutcome, FeedbackError> {
+        // A queue actor alone cannot prove session authentication (PATs are users too).
+        Self::unblock_authenticated_in_tx(
+            tx,
+            task_id,
+            request,
+            actor,
+            false,
+            expected_revision,
+            idempotency_key,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub(super) async fn unblock_authenticated_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        task_id: Uuid,
+        request: &UnblockRequest,
+        actor: QueueActor,
+        session: bool,
+        expected_revision: Option<u64>,
+        idempotency_key: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<UnblockOutcome, FeedbackError> {
         let issues = request.validation_issues();
         if !issues.is_empty() {
             return Err(validation_issues(issues));
@@ -477,6 +502,37 @@ impl FeedbackService {
                 current: task.revision,
             });
         }
+        let reason = task.needs_attention_reason.as_deref();
+        let protected = ReviewFeedbackPolicy::requires_guidance(reason)
+            || (task.status == TaskStatus::Blocked
+                && (request.grant_extra_attempts > 0
+                    || ReviewFeedbackPolicy::is_review_block(reason))
+                && crate::review::gate::prior_recovery_unblocks(tx, task.id).await?
+                    >= ReviewFeedbackPolicy::RECOVERY_LIMIT);
+        let guidance = if protected {
+            let note = request
+                .reason
+                .as_deref()
+                .and_then(|text| text.trim().strip_prefix("Guidance:"));
+            let guidance =
+                validate_retry_guidance(note).map_err(|error| map_split_error(&error, "reason"))?;
+            if !session
+                || actor.account_id().is_none()
+                || expected_revision.is_none()
+                || guidance.is_none()
+            {
+                return Err(FeedbackError::Conflict(
+                    if reason == Some("external_dependency") {
+                        "External evidence required. Use a reviewer session, current revision and 'Guidance: <supplied evidence>'."
+                    } else {
+                        "Scope/budget escalation: split remaining reviewer findings into child tasks via /split, or use a reviewer session, current revision and 'Guidance: <revised scope>'."
+                    },
+                ));
+            }
+            guidance
+        } else {
+            None
+        };
         let plan = plan_unblock(&UnblockInput {
             status: task.status,
             kind: task.kind,
@@ -498,23 +554,25 @@ impl FeedbackService {
             .map(|value| redact_bounded(value, 1_000))
             .filter(|value| !value.is_empty());
         let mut current = task.clone();
-        if request.reset_signature_streak {
+        if request.reset_signature_streak || guidance.is_some() {
             current = update_task_review_state_in_tx(
                 tx,
                 &TaskReviewStateInput {
                     task_id,
                     expected_revision: Some(current.revision),
-                    last_feedback_signature: Some(None),
-                    same_signature_streak: Some(0),
+                    last_feedback_signature: request.reset_signature_streak.then_some(None),
+                    same_signature_streak: request.reset_signature_streak.then_some(0),
                     needs_attention_reason: None,
                     branch_name: None,
-                    retry_guidance: None,
+                    retry_guidance: guidance.map(Some),
                     actor,
                     now,
                 },
             )
             .await?;
-            if let Some(account_id) = actor.account_id() {
+            if request.reset_signature_streak
+                && let Some(account_id) = actor.account_id()
+            {
                 let latest_run: Option<Uuid> = sqlx::query_scalar(
                     "SELECT id FROM runs WHERE task_id = $1 \
                      ORDER BY attempt_number DESC, id DESC LIMIT 1",
@@ -554,7 +612,7 @@ impl FeedbackService {
                 update_task_max_attempts_in_tx(tx, &current, plan.max_attempts_after, actor, now)
                     .await?;
         }
-        let updated = transition_task_in_tx(
+        let mut updated = crate::queue::tx::transition_unblocked_task_in_tx(
             tx,
             &TaskTransitionInput {
                 task_id,
@@ -568,7 +626,7 @@ impl FeedbackService {
             },
         )
         .await?;
-        let enqueue = enqueue_run_task_in_tx(
+        let next_command_id = match enqueue_run_task_in_tx(
             tx,
             &EnqueueRunTaskRequest {
                 task_id,
@@ -579,8 +637,17 @@ impl FeedbackService {
                 now,
             },
         )
-        .await?;
-        let next_command_id = Some(enqueue.command.id);
+        .await
+        {
+            Ok(enqueue) => Some(enqueue.command.id),
+            Err(crate::queue::QueueError::BudgetUnavailable(_)) => {
+                if let Some(refreshed) = lock_task_in_tx(tx, task_id).await? {
+                    updated = refreshed;
+                }
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
         let mut payload_value = serde_json::to_value(TaskUnblockedEventPayload {
             task_id: TaskId::from_uuid(updated.id),
             from_status: WireTaskStatus::from(TaskStatus::Blocked),
@@ -998,6 +1065,8 @@ pub fn task_view_from_record(task: &TaskRecord) -> Result<TaskView, FeedbackErro
             .map(atrium_contracts::ids::AutonomyProposalId::from_uuid),
         autonomy_scope: task.autonomy_scope.clone(),
         created_by: task.created_by.map(AccountId::from_uuid),
+        created_by_name: None,
+        pending_approver_id: task.pending_approver_id.map(AccountId::from_uuid),
         updated_by: task.updated_by.map(AccountId::from_uuid),
         revision: task.revision,
         created_at: timestamp_from_datetime(task.created_at)?,

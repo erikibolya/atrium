@@ -15,8 +15,9 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::budgets::BudgetActor;
+use crate::budgets::ai::estimate_and_reserve_run_in_tx;
 use crate::budgets::boosts::active_boosts_in_tx;
-use crate::budgets::gate::{GateOutcome, GateRequest, gate_and_reserve_in_tx};
+use crate::budgets::gate::{GateOutcome, GateRequest};
 use crate::queue::tx::{
     NewEvent, append_event_in_tx,
     apply_project_loop_transition_in_tx as queue_apply_loop_transition_in_tx,
@@ -132,6 +133,52 @@ impl SupervisorService {
         &self.config
     }
 
+    /// Runs only the deterministic long-waiting Ready check for every active project at an
+    /// explicit `now`, maintaining incident rows inside one transaction. It never enqueues work
+    /// or mutates tasks/runs/commands.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage or malformed-row errors.
+    pub async fn check_ready_wait(&self, now: OffsetDateTime) -> Result<usize, SupervisorError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(crate::supervisor::ready_wait::SUPERVISOR_READY_WAIT_LOCK_KEY)
+            .execute(tx.as_mut())
+            .await?;
+        let changed =
+            crate::supervisor::ready_wait::check_all_in_tx(&mut tx, now, &self.config).await?;
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    /// Reads the live long-waiting Ready diagnostics for one project at an explicit `now`,
+    /// returning the current explanation/recommendation plus persisted incident history.
+    ///
+    /// This read path (used by the diagnostics GET endpoint) is read-only: it never reconciles,
+    /// inserts, updates or resolves incident rows, never appends events/audit rows, and never
+    /// enqueues or modifies queue/task work.
+    ///
+    /// # Errors
+    ///
+    /// Returns not-found, storage or malformed-row errors.
+    pub async fn project_ready_wait(
+        &self,
+        project_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<atrium_contracts::supervisor::ReadyWaitView, SupervisorError> {
+        let mut tx = self.pool.begin().await?;
+        let view = crate::supervisor::ready_wait::read_project_in_tx(
+            &mut tx,
+            project_id,
+            now,
+            &self.config,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
     /// Runs one deterministic supervisor tick with an explicit server time.
     ///
     /// The tick acquires a durable transaction-scoped advisory lock and row lock on
@@ -155,9 +202,18 @@ impl SupervisorService {
         // this tick's fair-share plan, then run the deterministic autonomy scheduler (due
         // sessions/start/stop/report/proposals) in the same serialized transaction.
         crate::schedule::apply_schedules_in_tx(&mut tx, now).await?;
+        pause_finished_selections_in_tx(&mut tx, now).await?;
         crate::autonomy::apply_autonomy_in_tx(&mut tx, now)
             .await
             .map_err(|_| SupervisorError::Internal("autonomy scheduler tick failed"))?;
+        advance_generating_studies_in_tx(&mut tx, now).await?;
+        crate::design::generation::dispatch_pending_generation_jobs_in_tx(
+            &mut tx,
+            now,
+            state.deploy_draining,
+        )
+        .await
+        .map_err(|_| SupervisorError::Internal("design generation dispatch failed"))?;
 
         // Evaluate deterministic loop safety gates (deadline, budget, repeated task-attributable
         // failures) before building the plan so a stopped loop cannot be scheduled in the same
@@ -175,6 +231,7 @@ impl SupervisorService {
                 None,
                 now,
                 &ProjectLoopTransitionOptions {
+                    selection: crate::queue::model::LoopSelection::Preserve,
                     stop_reason: Some(stop.reason),
                     stop_detail: Some(stop.detail),
                     deadline_at: None,
@@ -300,7 +357,8 @@ impl SupervisorService {
                 let request = GateRequest::new(task.project_id, now)
                     .with_task(task_id)
                     .with_actor(BudgetActor::system());
-                let outcome = gate_and_reserve_in_tx(&mut tx, &request).await?;
+                let (outcome, _estimate) =
+                    estimate_and_reserve_run_in_tx(&mut tx, &request).await?;
                 if outcome.wait_started || outcome.wait_cleared || outcome.task_blocked {
                     budget_transitions = budget_transitions.saturating_add(1);
                 }
@@ -660,6 +718,10 @@ impl SupervisorService {
         let drained_projects = evaluate_project_drains_in_tx(&mut tx, now).await?;
         let deploy_drain =
             evaluate_deploy_drain_in_tx(&mut tx, &mut state, now, QueueActor::System).await?;
+        // Deterministic long-waiting Ready check: classifies legitimate waits/pauses without
+        // alarms and maintains at most one durable incident per actionable project episode. It
+        // only writes incident bookkeeping/events/audit and never enqueues or modifies work.
+        crate::supervisor::ready_wait::check_all_in_tx(&mut tx, now, &self.config).await?;
         tx.commit().await?;
 
         let plan = match published_plan {
@@ -1784,6 +1846,39 @@ fn project_base_capacity(settings: &Value, fallback: u32) -> u32 {
     configured.unwrap_or(fallback)
 }
 
+async fn pause_finished_selections_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    now: OffsetDateTime,
+) -> Result<(), SupervisorError> {
+    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT pl.project_id, pl.revision FROM project_loops pl \
+         WHERE pl.state='active' AND pl.only_task_id IS NOT NULL AND NOT EXISTS ( \
+             SELECT 1 FROM tasks t WHERE t.project_id=pl.project_id AND t.id=pl.only_task_id \
+             AND t.deleted_at IS NULL AND t.kind='implementation' \
+             AND COALESCE(t.role_key,'programmer') IN ('programmer','qa') \
+             AND t.status IN ('ready','running','review')) \
+         ORDER BY pl.project_id FOR UPDATE OF pl SKIP LOCKED",
+    )
+    .fetch_all(tx.as_mut())
+    .await?;
+    for (project_id, revision) in rows {
+        apply_project_loop_transition_in_tx(
+            tx,
+            project_id,
+            ProjectLoopState::Paused,
+            Some(
+                u64::try_from(revision)
+                    .map_err(|_| SupervisorError::Internal("invalid selection revision"))?,
+            ),
+            None,
+            now,
+            &ProjectLoopTransitionOptions::default(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_lines)]
 async fn load_ready_snapshot_locked_in_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -1803,10 +1898,12 @@ async fn load_ready_snapshot_locked_in_tx(
         } else {
             sqlx::query(
                 "SELECT id, project_id, team_id, role_key, kind, priority, created_at FROM tasks \
-                 WHERE status = 'ready' AND deleted_at IS NULL AND project_id = ANY($1) \
+                 WHERE status = 'ready' AND deleted_at IS NULL AND kind <> 'design_study' AND project_id = ANY($1) \
+                   AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=tasks.project_id \
+                       AND pl.only_task_id IS NOT NULL AND pl.only_task_id <> tasks.id) \
                    AND NOT EXISTS ( \
                        SELECT 1 FROM task_dependencies td \
-                       LEFT JOIN tasks dep ON dep.id = td.depends_on_task_id AND dep.deleted_at IS NULL \
+                       LEFT JOIN tasks dep ON dep.id = td.depends_on_task_id AND dep.deleted_at IS NULL AND kind <> 'design_study' \
                        WHERE td.task_id = tasks.id \
                          AND (dep.id IS NULL OR dep.status <> 'done') \
                    ) \
@@ -1913,6 +2010,9 @@ async fn load_ready_snapshot_locked_in_tx(
                 SELECT wc.id AS lane_id, wc.project_id \
                 FROM worker_commands wc \
                 WHERE wc.status IN ('queued', 'claimed', 'running') \
+                  AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=wc.project_id \
+                    AND wc.status='queued' AND pl.only_task_id IS NOT NULL AND \
+                    (pl.only_task_id IS DISTINCT FROM wc.task_id OR wc.kind NOT IN ('run_task','merge_run'))) \
                 UNION ALL \
                 SELECT r.id AS lane_id, t.project_id \
                 FROM runs r JOIN tasks t ON t.id = r.task_id \
@@ -1942,6 +2042,9 @@ async fn load_ready_snapshot_locked_in_tx(
                     SELECT wc.id AS lane_id, wc.task_id \
                     FROM worker_commands wc \
                     WHERE wc.status IN ('queued', 'claimed', 'running') \
+                      AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=wc.project_id \
+                        AND wc.status='queued' AND pl.only_task_id IS NOT NULL AND \
+                        (pl.only_task_id IS DISTINCT FROM wc.task_id OR wc.kind NOT IN ('run_task','merge_run'))) \
                     UNION ALL \
                     SELECT r.id AS lane_id, r.task_id \
                     FROM runs r \
@@ -2051,6 +2154,9 @@ async fn load_project_agent_capacity_in_tx(
              UNION \
              SELECT wc.task_id FROM worker_commands wc \
              WHERE wc.kind = 'run_task' AND wc.status IN ('queued', 'claimed', 'running') \
+               AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=wc.project_id \
+                 AND wc.status='queued' AND pl.only_task_id IS NOT NULL \
+                 AND pl.only_task_id IS DISTINCT FROM wc.task_id) \
          ) \
          SELECT t.project_id, t.team_id, t.role_key, COUNT(*)::bigint AS active \
          FROM work JOIN tasks t ON t.id = work.task_id AND t.deleted_at IS NULL \
@@ -2390,11 +2496,12 @@ async fn count_active_leases_in_tx(
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM worker_commands \
          WHERE status IN ('claimed', 'running') \
-           AND lease_expires_at IS NOT NULL AND lease_expires_at > $2 \
+           AND command_lease_deadline(lease_expires_at, lease_renewed_at, $3) > $2 \
            AND ($1::uuid IS NULL OR project_id = $1)",
     )
     .bind(project_id)
     .bind(now)
+    .bind(crate::queue::DEFAULT_LEASE_TTL)
     .fetch_one(tx.as_mut())
     .await?;
     Ok(u64::try_from(count.max(0)).unwrap_or(0))
@@ -2409,9 +2516,10 @@ async fn count_active_lease_summary_in_tx(
                 count(DISTINCT project_id)::bigint AS active_projects \
          FROM worker_commands \
          WHERE status IN ('claimed', 'running') \
-           AND lease_expires_at IS NOT NULL AND lease_expires_at > $1",
+           AND command_lease_deadline(lease_expires_at, lease_renewed_at, $2) > $1",
     )
     .bind(now)
+    .bind(crate::queue::DEFAULT_LEASE_TTL)
     .fetch_one(tx.as_mut())
     .await?;
     let active_leases: i64 = row.try_get("active_leases")?;
@@ -2468,4 +2576,37 @@ fn unix_millis(value: OffsetDateTime) -> i64 {
 fn duration_from_std(value: std::time::Duration) -> Duration {
     let millis = i64::try_from(value.as_millis()).unwrap_or(i64::MAX);
     Duration::milliseconds(millis)
+}
+
+/// Deterministic supervisor trigger for Design Studio studies in the `generating` state:
+/// ensures each study has an active automatic generation render job/command without any task row.
+async fn advance_generating_studies_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    now: OffsetDateTime,
+) -> Result<(), SupervisorError> {
+    let study_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM design_studies WHERE state = 'generating' \
+         ORDER BY created_at ASC, id ASC LIMIT 50 FOR UPDATE SKIP LOCKED",
+    )
+    .fetch_all(tx.as_mut())
+    .await?;
+    for study_id in study_ids {
+        let sql = format!(
+            "SELECT {} FROM design_studies WHERE id = $1",
+            crate::design::model::STUDY_SELECT
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(study_id)
+            .fetch_optional(tx.as_mut())
+            .await?;
+        let Some(row) = row else {
+            continue;
+        };
+        let study = crate::design::model::map_study_row(&row)
+            .map_err(|_| SupervisorError::Internal("design study row decode failed"))?;
+        crate::design::service::ensure_generation_in_tx(tx, &study, now)
+            .await
+            .map_err(|_| SupervisorError::Internal("design generation trigger failed"))?;
+    }
+    Ok(())
 }

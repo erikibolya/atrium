@@ -181,6 +181,7 @@ export function TaskComments({
   return (
     <section
       data-hub-comments="true"
+      data-update-pending={Boolean(draft || editingId || busy)}
       aria-label={t("task.section.comments")}
       className="rounded-md border border-subtle bg-panel p-3"
     >

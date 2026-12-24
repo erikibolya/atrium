@@ -27,6 +27,7 @@ import { localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
 import type { HubPermissions } from "./permissions";
 import { PermanentDeleteDialog } from "./PermanentDeleteDialog";
+import { QuotaTab } from "./settings/QuotaTab";
 import { BudgetBoostsTab } from "./settings/BudgetBoostsTab";
 import { MembersTab } from "./settings/MembersTab";
 import { RolesAgentsTab } from "./settings/RolesAgentsTab";
@@ -38,6 +39,7 @@ export type ProjectSettingsTab =
   | "general"
   | "teams"
   | "roles-agents"
+  | "quota"
   | "budgets"
   | "schedule"
   | "members";
@@ -340,6 +342,7 @@ export function ProjectSettingsDialog({
               <TabsTrigger className="text-sm" value="teams">{t("settings.tab.teams")}</TabsTrigger>
               <TabsTrigger className="text-sm" value="roles-agents">{t("settings.tab.rolesAgents")}</TabsTrigger>
               <TabsTrigger className="text-sm" value="budgets">{t("settings.tab.budgets")}</TabsTrigger>
+              <TabsTrigger className="text-sm" value="quota">{t("settings.tab.quota")}</TabsTrigger>
               <TabsTrigger className="text-sm" value="schedule">{t("settings.tab.schedule")}</TabsTrigger>
               <TabsTrigger className="text-sm" value="members">{t("settings.tab.members")}</TabsTrigger>
             </TabsList>
@@ -527,6 +530,9 @@ export function ProjectSettingsDialog({
             </TabsContent>
             <TabsContent value="roles-agents" className="outline-none">
               <RolesAgentsTab api={api} projectId={activeProject.id} canManage={canManage} />
+            </TabsContent>
+            <TabsContent value="quota" className="outline-none">
+              <QuotaTab api={api} projectId={activeProject.id} canManage={canManage} />
             </TabsContent>
             <TabsContent value="budgets" className="outline-none">
               <BudgetBoostsTab api={api} projectId={activeProject.id} canManage={canManage} />

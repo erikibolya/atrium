@@ -107,7 +107,7 @@ async fn creating_project_bootstraps_default_team_roles_and_agent_roster() {
         .iter()
         .filter_map(|role| role["key"].as_str())
         .collect();
-    for key in ["orchestrator", "programmer", "reviewer", "qa"] {
+    for key in ["orchestrator", "designer", "programmer", "reviewer", "qa"] {
         assert!(role_keys.contains(key), "missing role {key}");
     }
     let qa_role = roles.body["items"]
@@ -121,6 +121,18 @@ async fn creating_project_bootstraps_default_team_roles_and_agent_roster() {
         qa_role["prompt"]
             .as_str()
             .is_some_and(|prompt| prompt.to_lowercase().contains("qa"))
+    );
+    let designer_role = roles.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["key"] == "designer")
+        .expect("designer role");
+    assert_eq!(designer_role["is_system"], true);
+    assert!(
+        designer_role["prompt"]
+            .as_str()
+            .is_some_and(|prompt| prompt.to_lowercase().contains("designer"))
     );
 
     let agents = send(
@@ -141,16 +153,27 @@ async fn creating_project_bootstraps_default_team_roles_and_agent_roster() {
         .iter()
         .filter_map(|agent| agent["role_key"].as_str())
         .collect();
-    for key in ["orchestrator", "programmer", "reviewer", "qa"] {
+    for key in ["orchestrator", "designer", "programmer", "reviewer", "qa"] {
         assert!(agent_roles.contains(key), "missing roster role {key}");
     }
-    assert!(
+    assert_eq!(
         agent_items
             .iter()
             .filter(|agent| agent["role_key"] == "programmer")
-            .count()
-            >= 2
+            .count(),
+        1
     );
+    let nova = agent_items
+        .iter()
+        .find(|agent| agent["name"] == "Nova")
+        .expect("Nova in roster");
+    assert_eq!(nova["role_key"], "designer");
+    let aria = agent_items
+        .iter()
+        .find(|agent| agent["name"] == "Aria")
+        .expect("Aria in roster");
+    assert_eq!(aria["system_managed"], true);
+    assert_eq!(aria["immutable"], true);
 
     // QA role-scoped knowledge proposal is accepted through the API and DB constraint.
     let knowledge = send_json(
@@ -171,6 +194,30 @@ async fn creating_project_bootstraps_default_team_roles_and_agent_roster() {
     assert_eq!(knowledge.status, StatusCode::OK, "{}", knowledge.text);
     assert_eq!(knowledge.body["role_key"], "qa");
 
+    // Designer role-scoped knowledge proposal is accepted through the API and DB constraint.
+    let designer_knowledge = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project_id}/knowledge"),
+        session.mutation_headers(),
+        Some(&json!({
+            "title": "Designer visual guidance",
+            "summary": "How designers implement UI work",
+            "body": "Use semantic tokens and add UI tests.",
+            "scope": "role",
+            "role_key": "designer",
+            "citations": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        designer_knowledge.status,
+        StatusCode::OK,
+        "{}",
+        designer_knowledge.text
+    );
+    assert_eq!(designer_knowledge.body["role_key"], "designer");
+
     // Settings flows still work on seeded agents: edit, disable, delete.
     let aria = agent_items
         .iter()
@@ -187,6 +234,8 @@ async fn creating_project_bootstraps_default_team_roles_and_agent_roster() {
     .await;
     assert_eq!(edited.status, StatusCode::OK, "{}", edited.text);
     assert_eq!(edited.body["name"], "Aria Prime");
+    assert_eq!(edited.body["system_managed"], true);
+    assert_eq!(edited.body["immutable"], true);
     let disabled = send_json(
         &app,
         Method::PATCH,
@@ -195,8 +244,49 @@ async fn creating_project_bootstraps_default_team_roles_and_agent_roster() {
         Some(&json!({"status": "disabled"})),
     )
     .await;
-    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.text);
-    assert_eq!(disabled.body["status"], "disabled");
+    assert_eq!(disabled.status, StatusCode::CONFLICT, "{}", disabled.text);
+    let role_change = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/projects/{project_id}/agents/{aria_id}"),
+        session.mutation_headers(),
+        Some(&json!({"role_key": "programmer"})),
+    )
+    .await;
+    assert_eq!(
+        role_change.status,
+        StatusCode::CONFLICT,
+        "{}",
+        role_change.text
+    );
+    let delete_aria = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/projects/{project_id}/agents/{aria_id}"),
+        session.mutation_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        delete_aria.status,
+        StatusCode::CONFLICT,
+        "{}",
+        delete_aria.text
+    );
+    let second_orchestrator = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/projects/{project_id}/agents"),
+        session.mutation_headers(),
+        Some(&json!({"name": "Aria Two", "role_key": "orchestrator"})),
+    )
+    .await;
+    assert_eq!(
+        second_orchestrator.status,
+        StatusCode::CONFLICT,
+        "{}",
+        second_orchestrator.text
+    );
     let qa_agent = agent_items
         .iter()
         .find(|agent| agent["role_key"] == "qa")

@@ -15,6 +15,7 @@ import {
   makeProject,
   makeSession,
   makeTask,
+  makeAgent,
   PROJECT_ID,
   TASK_ID,
 } from "./p6_03_fakes";
@@ -59,6 +60,16 @@ function makeEnvelope(
 }
 
 describe("Hub navigation and partial loading", () => {
+  it("refreshes the roster model when a run starts without reopening project settings", async () => {
+    const queryClient = new QueryClient();
+    const api = createFakeHubApi({state: {agents: [makeAgent({model:"Configured default"})]}});
+    render(<HubModule api={api} queryClient={queryClient} preferencesCache={memoryCache()} />);
+    expect(await screen.findByText("Configured default")).toBeVisible();
+    api.state.agents[0]!.active_model = "New dispatch";
+    new RealtimeQueryBridge(queryClient).apply(makeEnvelope("run.status_changed"));
+    expect(await screen.findByText("New dispatch")).toBeVisible();
+    expect(screen.queryByText("Configured default")).toBeNull();
+  });
   it("keeps daily work first and lets keyboard users reach advanced sections and settings", async () => {
     const user = userEvent.setup();
     render(<HubModule api={createFakeHubApi()} preferencesCache={memoryCache()} connectionSlot={null} />);
@@ -67,7 +78,9 @@ describe("Hub navigation and partial loading", () => {
     expect(tabs.slice(0, 3).map(tab => tab.textContent)).toEqual(["Board", "Runs", "Knowledge"]);
     expect(document.querySelector("[data-connection]")).toBeNull();
     const advanced = within(nav).getByRole("group", { name: "Advanced" });
-    expect(within(advanced).getAllByRole("tab")).toHaveLength(4);
+    expect(within(advanced).getAllByRole("tab").map(tab => tab.getAttribute("aria-label"))).toEqual([
+      "Autonomy", "Audits", "Environments", "Metrics", "Theme",
+    ]);
     await user.click(within(nav).getByRole("tab", { name: "Knowledge" }));
     await user.keyboard("{ArrowRight}");
     expect(within(advanced).getByRole("tab", { name: "Autonomy" })).toHaveFocus();

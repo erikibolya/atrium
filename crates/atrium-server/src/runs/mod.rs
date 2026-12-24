@@ -26,3 +26,24 @@ pub(crate) mod result;
 
 pub use completion::RunsCompletionHook;
 pub use feedback::{TaskFeedbackContext, load_task_feedback_for_run};
+
+/// Builds the visible run escalation context from persisted run columns.
+pub(crate) fn run_escalation_view(
+    run: &crate::queue::RunRecord,
+) -> Option<atrium_contracts::runs::RunEscalationView> {
+    let reason = run.escalation_reason.clone()?;
+    let hypothesis = run.escalation_hypothesis.clone()?;
+    let model = run.escalation_model.clone()?;
+    Some(atrium_contracts::runs::RunEscalationView {
+        reason,
+        failure_reason: run
+            .escalation_failure_reason
+            .map(atrium_contracts::domain::FailureReason::from),
+        hypothesis,
+        model,
+        estimated_cost_micros: run.escalation_estimated_cost_micros.unwrap_or(0),
+        trigger_run_id: run
+            .escalation_trigger_run_id
+            .map(atrium_contracts::ids::RunId::from_uuid),
+    })
+}

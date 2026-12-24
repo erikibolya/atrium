@@ -662,6 +662,7 @@ fn validate_task_create_body(request: &Value) -> CaptureResult<()> {
         "description",
         "kind",
         "priority",
+        "approved_draft",
         "acceptance_criteria",
         "retry_guidance",
         "role_key",
@@ -743,6 +744,45 @@ fn validate_attach_body(request: &Value) -> CaptureResult<()> {
     Ok(())
 }
 
+pub(super) async fn conversation(
+    app: Option<&AppHandle>,
+    state: &BackendState,
+    profile_id: Option<&str>,
+    project: &str,
+    capture: &str,
+    request: Option<&Value>,
+) -> CaptureResult<Value> {
+    let project = validate_canonical_uuid(project, "Invalid project id.")?;
+    let capture = validate_canonical_uuid(capture, "Invalid capture id.")?;
+    let (method, bytes) = if let Some(value) = request {
+        if redact_json_value(value) != *value {
+            return Err(invalid("Remove sensitive data from the question."));
+        }
+        let bytes = serde_json::to_vec(value).map_err(|_| invalid("Invalid question."))?;
+        if bytes.len() > 32768 {
+            return Err(invalid("Question is too long."));
+        }
+        (Method::POST, bytes)
+    } else {
+        (Method::GET, Vec::new())
+    };
+    let (profile, credential) = resolve_profile_and_credential(state, profile_id)?;
+    let path = format!("/api/v1/projects/{project}/captures/{capture}/conversation");
+    let (status, body, retry, id) = send_authorized(
+        state,
+        &profile,
+        &credential,
+        method,
+        &path,
+        None,
+        "application/json",
+        bytes,
+        INTAKE_TIMEOUT,
+    )
+    .await?;
+    response_to_result(app, state, &profile.id, status, &body, retry, id)
+}
+
 async fn perform_intake(
     app: Option<&AppHandle>,
     state: &BackendState,
@@ -760,6 +800,9 @@ async fn perform_intake(
         validate_attach_body(request)?;
     }
     let redacted = redact_json_value(request);
+    if request.get("approved_draft") != redacted.get("approved_draft") {
+        return Err(invalid("Remove sensitive data from the approved draft."));
+    }
     let body = serde_json::to_vec(&redacted)
         .map_err(|_| invalid("Intake request could not be serialized."))?;
     if body.len() > MAX_INTAKE_BODY_BYTES {
@@ -834,4 +877,34 @@ pub async fn perform_attach_capture(
         "attach",
     )
     .await
+}
+
+#[cfg(test)]
+mod discussion_tests {
+    use super::*;
+    use crate::auth::MemoryCredentialBackend;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn conversation_rejects_bad_ids_and_oversized_questions_before_transport() {
+        let state = BackendState::new(
+            std::env::temp_dir().join(Uuid::new_v4().to_string()),
+            Arc::new(MemoryCredentialBackend::new()),
+        );
+        let id = "01900000-0000-7000-8000-000000000001";
+        let long = json!({"question":"x".repeat(32768)});
+        for (project, capture, request) in
+            [("../", id, None), (id, "../", None), (id, id, Some(&long))]
+        {
+            let error = conversation(None, &state, None, project, capture, request)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "invalid_request");
+        }
+        let error = conversation(None, &state, Some("missing"), id, id, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "profile_not_found");
+    }
 }

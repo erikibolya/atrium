@@ -642,6 +642,390 @@ pub fn evaluate_budget_gate(
     }
 }
 
+/// Estimated input/output token counts for one model call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenEstimate {
+    /// Expected input/prompt tokens.
+    pub input_tokens: u64,
+    /// Expected output/completion tokens (the bounded maximum).
+    pub output_tokens: u64,
+}
+
+impl TokenEstimate {
+    /// Creates a token estimate.
+    #[must_use]
+    pub const fn new(input_tokens: u64, output_tokens: u64) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+        }
+    }
+
+    /// Total estimated tokens (`input + output`), saturating at `u64::MAX`.
+    #[must_use]
+    pub const fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// Default estimated token counts for the main agent model call.
+pub const DEFAULT_AGENT_TOKEN_ESTIMATE: TokenEstimate = TokenEstimate::new(8_192, 4_096);
+/// Default estimated token counts for the reviewer model call.
+pub const DEFAULT_REVIEWER_TOKEN_ESTIMATE: TokenEstimate = TokenEstimate::new(4_096, 2_048);
+
+/// Per-million-token model pricing in integer micro-units.
+///
+/// A price with all fields zero is an explicit *known free/zero* price. An unknown price is
+/// represented by `None` (never by a fabricated zero price).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPrice {
+    /// Cost in micro-units per one million input tokens.
+    pub input_micros_per_million_tokens: u64,
+    /// Cost in micro-units per one million output tokens.
+    pub output_micros_per_million_tokens: u64,
+}
+
+impl ModelPrice {
+    /// Marks an explicitly free (zero-cost) model.
+    pub const FREE: Self = Self {
+        input_micros_per_million_tokens: 0,
+        output_micros_per_million_tokens: 0,
+    };
+
+    /// Creates a price from per-million-token integer micro-unit rates.
+    #[must_use]
+    pub const fn new(
+        input_micros_per_million_tokens: u64,
+        output_micros_per_million_tokens: u64,
+    ) -> Self {
+        Self {
+            input_micros_per_million_tokens,
+            output_micros_per_million_tokens,
+        }
+    }
+
+    /// Conservative (ceiling) cost estimate for one call, saturating at `u64::MAX`.
+    #[must_use]
+    pub fn estimate_cost_micros(&self, tokens: TokenEstimate) -> u64 {
+        let one_million = u128::from(1_000_000u64);
+        let input = u128::from(tokens.input_tokens)
+            .saturating_mul(u128::from(self.input_micros_per_million_tokens));
+        let output = u128::from(tokens.output_tokens)
+            .saturating_mul(u128::from(self.output_micros_per_million_tokens));
+        let total = input.saturating_add(output);
+        let rounded_up = if total == 0 {
+            0
+        } else {
+            total.saturating_add(one_million - 1) / one_million
+        };
+        clamp_u128(rounded_up)
+    }
+}
+
+/// Model call phase used for AI budget estimates and reservations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCallPhase {
+    /// Main implementation/agent model call.
+    Agent,
+    /// Reviewer model call.
+    Reviewer,
+}
+
+impl ModelCallPhase {
+    /// Stable lowercase wire/storage name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
+/// Deterministic estimate for one model call.
+///
+/// `cost_micros = Some(0)` means the configured price is explicitly zero; `None` means the
+/// price/usage is unknown and must not be treated as free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCallEstimate {
+    /// Call phase.
+    pub phase: ModelCallPhase,
+    /// Expected token counts.
+    pub tokens: TokenEstimate,
+    /// Estimated cost; `None` when pricing is unknown, `Some(0)` when explicitly free.
+    pub cost_micros: Option<u64>,
+    /// Whether the token estimate is configured/available.
+    pub tokens_known: bool,
+}
+
+impl ModelCallEstimate {
+    /// True when the estimated cost is known (including an explicit zero price).
+    #[must_use]
+    pub const fn cost_known(&self) -> bool {
+        self.cost_micros.is_some()
+    }
+
+    /// Reservation amount for this estimate. Unknown cost reserves zero cost with
+    /// `cost_known = false`; known zero stays a known zero reservation.
+    #[must_use]
+    pub const fn reservation_amount(&self) -> SpendAmount {
+        SpendAmount {
+            cost_micros: match self.cost_micros {
+                Some(value) => value,
+                None => 0,
+            },
+            input_tokens: if self.tokens_known {
+                self.tokens.input_tokens
+            } else {
+                0
+            },
+            output_tokens: if self.tokens_known {
+                self.tokens.output_tokens
+            } else {
+                0
+            },
+        }
+    }
+}
+
+/// Deterministic estimate for a whole `run_task` (agent plus optional reviewer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunBudgetEstimate {
+    /// Main agent model call estimate.
+    pub agent: ModelCallEstimate,
+    /// Reviewer model call estimate (`None` for audit runs that never review).
+    pub reviewer: Option<ModelCallEstimate>,
+    /// Total estimated cost; `None` if any included phase has unknown pricing.
+    pub cost_micros: Option<u64>,
+    /// Total estimated tokens.
+    pub tokens: TokenEstimate,
+    /// False when any included phase has unknown pricing.
+    pub cost_known: bool,
+    /// False when any included phase has unknown token estimates.
+    pub tokens_known: bool,
+}
+
+impl RunBudgetEstimate {
+    /// Combined reservation amount (cost + tokens) including the reviewer when present.
+    #[must_use]
+    pub const fn reservation_amount(&self) -> SpendAmount {
+        SpendAmount {
+            cost_micros: match self.cost_micros {
+                Some(value) => value,
+                None => 0,
+            },
+            input_tokens: if self.tokens_known {
+                self.tokens.input_tokens
+            } else {
+                0
+            },
+            output_tokens: if self.tokens_known {
+                self.tokens.output_tokens
+            } else {
+                0
+            },
+        }
+    }
+}
+
+/// Estimates one model call. `price = None` keeps the cost unknown; `Some(ModelPrice::FREE)`
+/// yields a known zero cost.
+#[must_use]
+pub fn estimate_model_call(
+    phase: ModelCallPhase,
+    tokens: TokenEstimate,
+    price: Option<ModelPrice>,
+) -> ModelCallEstimate {
+    ModelCallEstimate {
+        phase,
+        tokens,
+        cost_micros: price.map(|price| price.estimate_cost_micros(tokens)),
+        tokens_known: true,
+    }
+}
+
+/// Estimates a full run including the reviewer phase when `reviewer_tokens` is supplied.
+#[must_use]
+pub fn estimate_run_budget(
+    agent_tokens: TokenEstimate,
+    reviewer_tokens: Option<TokenEstimate>,
+    price: Option<ModelPrice>,
+) -> RunBudgetEstimate {
+    let agent = estimate_model_call(ModelCallPhase::Agent, agent_tokens, price);
+    let reviewer =
+        reviewer_tokens.map(|tokens| estimate_model_call(ModelCallPhase::Reviewer, tokens, price));
+    let mut cost: Option<u64> = Some(0);
+    let mut cost_known = true;
+    let mut tokens_known = true;
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    for phase in std::iter::once(&agent).chain(reviewer.as_ref()) {
+        cost_known &= phase.cost_known();
+        tokens_known &= phase.tokens_known;
+        cost = match (cost, phase.cost_micros) {
+            (Some(total), Some(value)) => Some(total.saturating_add(value)),
+            _ => None,
+        };
+        input_tokens = input_tokens.saturating_add(phase.tokens.input_tokens);
+        output_tokens = output_tokens.saturating_add(phase.tokens.output_tokens);
+    }
+    if !cost_known {
+        cost = None;
+    }
+    RunBudgetEstimate {
+        agent,
+        reviewer,
+        cost_micros: cost,
+        tokens: TokenEstimate::new(input_tokens, output_tokens),
+        cost_known,
+        tokens_known,
+    }
+}
+
+/// Parsed project AI budget settings (pricing/estimates) used before model launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiBudgetConfig {
+    /// Optional model pricing; `None` means price is unknown (not zero).
+    pub price: Option<ModelPrice>,
+    /// Estimated agent tokens.
+    pub agent_tokens: TokenEstimate,
+    /// Estimated reviewer tokens.
+    pub reviewer_tokens: TokenEstimate,
+}
+
+impl Default for AiBudgetConfig {
+    fn default() -> Self {
+        Self {
+            price: None,
+            agent_tokens: DEFAULT_AGENT_TOKEN_ESTIMATE,
+            reviewer_tokens: DEFAULT_REVIEWER_TOKEN_ESTIMATE,
+        }
+    }
+}
+
+fn json_u64(object: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<u64> {
+    object.get(key).and_then(serde_json::Value::as_u64)
+}
+
+/// Parses AI budget settings from project `settings` JSON. Both `ai_budget` and `budget`
+/// sections are accepted; missing pricing stays `None` (unknown) while explicit zero rates
+/// produce `Some(ModelPrice::FREE)`.
+#[must_use]
+pub fn parse_ai_budget_config(settings: &serde_json::Value) -> AiBudgetConfig {
+    let mut config = AiBudgetConfig::default();
+    let Some(section) = settings
+        .get("ai_budget")
+        .or_else(|| settings.get("budget"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return config;
+    };
+    if let Some(value) = json_u64(section, "agent_input_tokens") {
+        config.agent_tokens.input_tokens = value;
+    }
+    if let Some(value) = json_u64(section, "agent_output_tokens") {
+        config.agent_tokens.output_tokens = value;
+    }
+    if let Some(value) = json_u64(section, "reviewer_input_tokens") {
+        config.reviewer_tokens.input_tokens = value;
+    }
+    if let Some(value) = json_u64(section, "reviewer_output_tokens") {
+        config.reviewer_tokens.output_tokens = value;
+    }
+    let pricing_section = section
+        .get("pricing")
+        .or_else(|| section.get("price"))
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(section);
+    let input = json_u64(pricing_section, "input_micros_per_million_tokens").or_else(|| {
+        json_u64(pricing_section, "input_micros_per_token")
+            .map(|value| value.saturating_mul(1_000_000))
+    });
+    let output = json_u64(pricing_section, "output_micros_per_million_tokens").or_else(|| {
+        json_u64(pricing_section, "output_micros_per_token")
+            .map(|value| value.saturating_mul(1_000_000))
+    });
+    if let (Some(input), Some(output)) = (input, output) {
+        config.price = Some(ModelPrice::new(input, output));
+    }
+    config
+}
+
+/// Reported provider/runtime usage where `None` preserves missing/unknown values.
+///
+/// This is distinct from flattening zero and missing: `Some(0)` is a known zero price/token count
+/// and `None` is unknown/unreported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedUsage {
+    /// Input tokens (`None` unknown, `Some(0)` known zero).
+    pub input_tokens: Option<u64>,
+    /// Output tokens (`None` unknown, `Some(0)` known zero).
+    pub output_tokens: Option<u64>,
+    /// Cost in micro-units (`None` unknown, `Some(0)` known zero).
+    pub cost_micros: Option<u64>,
+}
+
+impl ReportedUsage {
+    /// Unknown usage (all fields missing).
+    pub const UNKNOWN: Self = Self {
+        input_tokens: None,
+        output_tokens: None,
+        cost_micros: None,
+    };
+
+    /// Known usage including explicit zero values.
+    #[must_use]
+    pub const fn known(input_tokens: u64, output_tokens: u64, cost_micros: u64) -> Self {
+        Self {
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_tokens),
+            cost_micros: Some(cost_micros),
+        }
+    }
+
+    /// True when cost is known (including known zero).
+    #[must_use]
+    pub const fn cost_known(&self) -> bool {
+        self.cost_micros.is_some()
+    }
+
+    /// True when both token counters are known (including known zero).
+    #[must_use]
+    pub const fn tokens_known(&self) -> bool {
+        self.input_tokens.is_some() && self.output_tokens.is_some()
+    }
+
+    /// Total tokens when known.
+    #[must_use]
+    pub const fn total_tokens(&self) -> Option<u64> {
+        match (self.input_tokens, self.output_tokens) {
+            (Some(input), Some(output)) => Some(input.saturating_add(output)),
+            _ => None,
+        }
+    }
+
+    /// Combines two reported usage values; an unknown component stays unknown rather than being
+    /// silently replaced by zero.
+    #[must_use]
+    pub const fn combine(self, other: Self) -> Self {
+        Self {
+            input_tokens: match (self.input_tokens, other.input_tokens) {
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                _ => None,
+            },
+            output_tokens: match (self.output_tokens, other.output_tokens) {
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                _ => None,
+            },
+            cost_micros: match (self.cost_micros, other.cost_micros) {
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                _ => None,
+            },
+        }
+    }
+}
+
 fn parse_date_digits(slice: &[u8]) -> Option<i32> {
     let mut value: i32 = 0;
     for byte in slice {

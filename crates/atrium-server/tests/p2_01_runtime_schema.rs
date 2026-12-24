@@ -158,6 +158,86 @@ async fn runtime_migration_applies_from_clean_database_and_is_idempotent() {
 }
 
 #[tokio::test]
+async fn command_lease_upgrade_snapshots_legacy_activity_once_and_tracks_rolling_renewals() {
+    let Some(db) = empty_test_db_or_skip("command_lease_upgrade").await else {
+        return;
+    };
+    let pool = db.pool();
+    for sql in [
+        include_str!("../migrations/0001_baseline.sql"),
+        include_str!("../migrations/0002_runtime.sql"),
+    ] {
+        sqlx::raw_sql(sql)
+            .execute(pool)
+            .await
+            .expect("runtime schema");
+    }
+    let (_, project) = insert_account_project(pool, "lease-upgrade").await;
+    let task = insert_task(pool, project, "Legacy command").await;
+    let worker = insert_worker(pool, "lease-upgrade-worker").await;
+    let command = new_id();
+    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    sqlx::query(
+        "INSERT INTO worker_commands (id, project_id, task_id, kind, status, idempotency_key, \
+         worker_id, lease_id, claimed_at, updated_at, lease_expires_at) VALUES \
+         ($1,$2,$3,'run_task','running','legacy',$4,$5,$6 - interval '1 hour',$6,$6 + interval '90 minutes')",
+    ).bind(command).bind(project).bind(task).bind(worker).bind(new_id()).bind(now)
+        .execute(pool).await.expect("legacy command");
+    let upgrade = include_str!("../migrations/0084_command_lease_renewal.sql");
+    sqlx::raw_sql(upgrade).execute(pool).await.expect("upgrade");
+    sqlx::query(
+        "UPDATE worker_commands SET updated_at=updated_at + interval '30 seconds' WHERE id=$1",
+    )
+    .bind(command)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(upgrade).execute(pool).await.expect("reapply");
+    let read = || {
+        sqlx::query_scalar::<_, OffsetDateTime>(
+            "SELECT lease_renewed_at FROM worker_commands WHERE id=$1",
+        )
+        .bind(command)
+        .fetch_one(pool)
+    };
+    assert_eq!(read().await.unwrap(), now);
+    sqlx::raw_sql(include_str!(
+        "../migrations/0085_command_lease_deadline.sql"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    let deadline = |ttl: time::Duration| {
+        sqlx::query_scalar::<_, OffsetDateTime>(
+            "SELECT command_lease_deadline(lease_expires_at, lease_renewed_at, $2) \
+             FROM worker_commands WHERE id=$1",
+        )
+        .bind(command)
+        .bind(ttl)
+        .fetch_one(pool)
+    };
+    for seconds in [47, 173] {
+        let ttl = time::Duration::seconds(seconds);
+        assert_eq!(deadline(ttl).await.unwrap(), now + ttl);
+    }
+    // Pre-upgrade binaries can still serve lease requests during a rolling deployment.
+    sqlx::query("UPDATE worker_commands SET lease_expires_at=$1, updated_at=$2 WHERE id=$3")
+        .bind(now + time::Duration::minutes(3))
+        .bind(now + time::Duration::minutes(1))
+        .bind(command)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await.unwrap(), now + time::Duration::minutes(1));
+    // The stored expiry remains an upper bound even with a longer configured TTL.
+    assert_eq!(
+        deadline(time::Duration::minutes(5)).await.unwrap(),
+        now + time::Duration::minutes(3)
+    );
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn runtime_migration_upgrades_p1_baseline_data_and_backfills_project_loops() {
     let Some(db) = empty_test_db_or_skip(
         "runtime_migration_upgrades_p1_baseline_data_and_backfills_project_loops",

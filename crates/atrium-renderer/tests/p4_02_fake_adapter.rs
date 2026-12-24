@@ -260,6 +260,25 @@ fn run() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        #[cfg(unix)]
+        "oversize_stdout_after_exit" | "oversize_stderr_after_exit" | "exit_hold" => {
+            // Exiting the adapter before the inherited pipe closes reproduces the race where
+            // `wait_task` is completed while stdout/stderr are still being drained.
+            let script = match mode {
+                "oversize_stdout_after_exit" => {
+                    "/bin/sleep 0.2; i=0; while [ $i -lt 100 ]; do printf '%0200d' 0; i=$((i+1)); done"
+                }
+                "oversize_stderr_after_exit" => {
+                    "/bin/sleep 0.2; i=0; while [ $i -lt 100 ]; do printf '%0200d' 0 >&2; i=$((i+1)); done"
+                }
+                _ => "/bin/sleep 5",
+            };
+            let _ = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .spawn();
+            return ExitCode::SUCCESS;
+        }
         "validate_ok" => {
             let artifacts = Vec::new();
             let mut manifest = base_manifest(

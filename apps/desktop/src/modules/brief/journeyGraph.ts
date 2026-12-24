@@ -11,16 +11,19 @@ export function journeyGraph(index: BriefSpecIndex, selected: BriefSpecNode, mod
   const path = journey && Array.isArray(journey.main) ? journey.main : [];
   const pathMode = !!journey && mode !== "focus";
   if (pathMode) {
-    const ids = mode === "path" ? path : childrenOf(index, journey.id).map(n => n.id);
-    for (const id of ids.slice(0, 64)) if (index.byId.has(id)) visible.add(id);
+    const sequence = mode === "path" ? path : childrenOf(index, journey.id).map(n => n.id);
+    // Keep both neighbours for long paths and retain the whole path for numbering.
+    const start = Math.max(0, Math.min(sequence.indexOf(selected.id) - 32, sequence.length - 64));
+    const ids = sequence.slice(start, start + 64);
+    for (const id of ids) if (index.byId.has(id)) visible.add(id);
     if (mode === "path") {
-      for (let i = 1; i < ids.length && i < 64; i++) {
+      for (let i = 1; i < ids.length; i++) {
         const from = ids[i - 1]!, to = ids[i]!;
         const match = index.outgoing.get(from)?.find(e => e.to === to);
-        edges.push(match ?? { id: `next:${i}`, from, to, kind: "navigation" });
+        edges.push(match ?? { id: `next:${start+i}`, from, to, kind: "navigation" });
       }
     } else {
-      for (const id of ids.slice(0, 64)) {
+      for (const id of ids) {
         for (const edge of index.outgoing.get(id) ?? []) {
           if (edge.kind !== "navigation" && edge.kind !== "branches_to") continue;
           if (visible.size < 70) visible.add(edge.to);

@@ -318,7 +318,8 @@ fn channel_templates_and_manifest_schema_are_separate_and_placeholders() {
 fn release_workflow_is_manual_least_privilege_pinned_and_never_pushes() {
     let workflow =
         std::fs::read_to_string(repo_root().join(".github/workflows/desktop-release.yml"))
-            .expect("read release workflow");
+            .expect("read release workflow")
+            .replace("\r\n", "\n");
     assert!(workflow.contains("workflow_dispatch:"));
     for line in workflow.lines() {
         let trimmed = line.trim();
@@ -339,6 +340,19 @@ fn release_workflow_is_manual_least_privilege_pinned_and_never_pushes() {
         workflow.contains("TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}")
     );
     assert!(workflow.contains("environment: desktop-release"));
+    assert_eq!(
+        workflow
+            .matches("npm run build --prefix packages/annotations")
+            .count(),
+        2,
+        "both clean Windows builds need the local annotations package"
+    );
+    assert!(workflow.contains("--example verify_desktop_release"));
+    assert!(
+        !workflow.contains("--clobber"),
+        "never overwrite a published installer"
+    );
+    assert!(workflow.contains("github.repository"));
     let mut uses_count = 0;
     for line in workflow.lines() {
         let trimmed = line.trim();

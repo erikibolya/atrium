@@ -131,6 +131,7 @@ async fn merge_completion_records_idempotent_sync_job_and_skips_without_remote()
     .await;
     let run_id = run_id.expect("run");
     let context = CompletionContext {
+        queue_config: atrium_server::queue::QueueConfig::default(),
         command_id: Uuid::now_v7(),
         project_id: project,
         task_id,
@@ -216,6 +217,7 @@ async fn merge_completion_records_idempotent_sync_job_and_skips_without_remote()
     )
     .await;
     let no_remote_context = CompletionContext {
+        queue_config: atrium_server::queue::QueueConfig::default(),
         command_id: Uuid::now_v7(),
         project_id: no_remote_project,
         task_id: task2,

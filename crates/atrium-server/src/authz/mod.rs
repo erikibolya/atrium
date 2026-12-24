@@ -140,6 +140,14 @@ pub enum Capability {
     KnowledgePropose,
     /// Approve/activate or reject proposed knowledge documents.
     KnowledgeApprove,
+    /// Read project environments, deployments, candidates and task deployment projections.
+    EnvironmentRead,
+    /// Trigger/cancel/rollback non-production deployments and create/promote beta candidates.
+    EnvironmentDeploy,
+    /// Approve production deployments and perform protected rollbacks.
+    EnvironmentApprove,
+    /// Create, update and delete environment configuration/provider references.
+    EnvironmentManage,
 }
 
 impl Capability {
@@ -174,6 +182,10 @@ impl Capability {
         Self::KnowledgeRead,
         Self::KnowledgePropose,
         Self::KnowledgeApprove,
+        Self::EnvironmentRead,
+        Self::EnvironmentDeploy,
+        Self::EnvironmentApprove,
+        Self::EnvironmentManage,
     ];
 
     /// Returns a stable `snake_case` capability name for audit/log context.
@@ -209,6 +221,10 @@ impl Capability {
             Self::KnowledgeRead => "knowledge_read",
             Self::KnowledgePropose => "knowledge_propose",
             Self::KnowledgeApprove => "knowledge_approve",
+            Self::EnvironmentRead => "environment_read",
+            Self::EnvironmentDeploy => "environment_deploy",
+            Self::EnvironmentApprove => "environment_approve",
+            Self::EnvironmentManage => "environment_manage",
         }
     }
 
@@ -231,6 +247,7 @@ impl Capability {
                 | Self::CaptureRead
                 | Self::DesignRead
                 | Self::KnowledgeRead
+                | Self::EnvironmentRead
         )
     }
 }
@@ -378,6 +395,8 @@ impl AccessPolicy {
                 | Capability::RoleManage
                 | Capability::AgentManage
                 | Capability::KnowledgeApprove
+                | Capability::EnvironmentApprove
+                | Capability::EnvironmentManage
         )
     }
 
@@ -397,6 +416,7 @@ impl AccessPolicy {
                 | Capability::CommentWrite
                 | Capability::DesignRead
                 | Capability::KnowledgeRead
+                | Capability::EnvironmentRead
         )
     }
 
@@ -412,6 +432,7 @@ impl AccessPolicy {
                     | Capability::DesignWrite
                     | Capability::DesignDecide
                     | Capability::KnowledgePropose
+                    | Capability::EnvironmentDeploy
             )
     }
 }

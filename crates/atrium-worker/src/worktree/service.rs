@@ -109,6 +109,15 @@ pub struct PreparedWorktree {
     /// Conflict summary when syncing the default branch conflicted; the merge is materialized
     /// in the run worktree so the coding agent can resolve it before committing.
     pub sync_conflict: Option<String>,
+    // Only the creator of a pinned checkout can release that particular Git registration.
+    pinned_owner: Option<Box<PinnedOwner>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PinnedOwner {
+    marker: PathBuf,
+    base: String,
+    head: String,
 }
 
 /// Inspection snapshot of a worktree.
@@ -737,6 +746,7 @@ impl WorktreeService {
                 reused: false,
                 synced: false,
                 sync_conflict: None,
+                pinned_owner: None,
             });
         };
 
@@ -807,6 +817,7 @@ impl WorktreeService {
                     reused: true,
                     synced: merged_synced,
                     sync_conflict: None,
+                    pinned_owner: None,
                 });
             }
             let git_dir = git.absolute_git_dir(&canonical_run)?;
@@ -838,6 +849,7 @@ impl WorktreeService {
                 reused: true,
                 synced: false,
                 sync_conflict: Some(summary),
+                pinned_owner: None,
             });
         }
         let head_commit = git.head_commit(&canonical_run)?;
@@ -858,6 +870,7 @@ impl WorktreeService {
             reused: true,
             synced,
             sync_conflict: None,
+            pinned_owner: None,
         })
     }
 
@@ -984,6 +997,256 @@ impl WorktreeService {
         if !result.success() {
             return Err(git.failure("worktree add", &result));
         }
+        Ok(())
+    }
+
+    /// Checks out an existing pinned implementation without syncing, pruning or reusing
+    /// any checkout. A clean registration alone is never evidence that its owner stopped.
+    ///
+    /// # Errors
+    ///
+    /// Rejects occupied paths, changed pins, invalid ancestry, dirty checkouts and Git errors.
+    pub fn prepare_existing(
+        &self,
+        request: &PrepareRequest,
+        expected: &str,
+    ) -> Result<PreparedWorktree, WorktreeError> {
+        validate_identifier("project", &request.project_id)?;
+        validate_identifier("task", &request.task_id)?;
+        validate_identifier("run", &request.run_id)?;
+        let branch = task_branch_name(&request.task_id)?;
+        let base_branch = self.resolve_base_branch_name(request.default_branch.as_deref())?;
+        if base_branch == branch || base_branch != self.config.default_branch {
+            return Err(WorktreeError::TargetBranchMismatch {
+                expected: self.config.default_branch.clone(),
+                actual: base_branch,
+            });
+        }
+        let _locks = self.acquire_locks(&request.project_id, &request.task_id, &branch)?;
+        let repo = self.repo_path(&request.project_id)?;
+        let git = self.git();
+        git.verify_repository(&repo)?;
+        let base_commit =
+            git.branch_head(&repo, &base_branch)?
+                .ok_or_else(|| WorktreeError::BaseRefMissing {
+                    branch: base_branch.clone(),
+                })?;
+        let head_commit =
+            git.branch_head(&repo, &branch)?
+                .ok_or_else(|| WorktreeError::TaskBranchMissing {
+                    branch: branch.clone(),
+                })?;
+        if head_commit != expected {
+            return Err(WorktreeError::BranchHeadMismatch {
+                branch,
+                expected: expected.to_owned(),
+                actual: head_commit,
+            });
+        }
+        if base_commit == head_commit || !git.is_ancestor(&repo, &base_commit, &head_commit)? {
+            return Err(WorktreeError::InvalidCommit(head_commit));
+        }
+        let task_dir = self.task_dir_path(&request.project_id, &request.task_id);
+        self.check_pinned_entries(&repo, &task_dir, &branch, None)?;
+        let dir = ensure_safe_dir(
+            &self.worktree_root,
+            &[
+                &request.project_id,
+                &format!("{TASK_DIR_PREFIX}{}", request.task_id),
+            ],
+        )?;
+        let run_path = dir.join(format!("{RUN_DIR_PREFIX}{}", request.run_id));
+        Self::create_worktree(&git, &repo, &run_path, None, Some(&branch))?;
+        let path = canonical_contained_dir(&run_path, &self.worktree_root)?;
+        Self::verify_worktree(&git, &path, &branch, expected)?;
+        if git.dirty_info_cwd(&path)?.dirty {
+            return Err(WorktreeError::WorktreeDirty {
+                path,
+                reason: "Dirty verification checkout".to_owned(),
+            });
+        }
+        // A remove/add at the same path can reuse both the branch and Git's admin directory
+        // name. Keep a per-registration marker there, outside the source tree. Git removes
+        // it with this worktree; a recreated checkout cannot inherit it.
+        let admin = self.pinned_admin_dir(&git, &repo, &path)?;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|error| WorktreeError::Io {
+            operation: "identify pinned checkout",
+            message: error.to_string(),
+        })?;
+        let marker = admin.join(format!("atrium-pin-{:032x}", u128::from_ne_bytes(nonce)));
+        fs::File::create_new(&marker).map_err(|error| WorktreeError::Io {
+            operation: "record pinned checkout ownership",
+            message: error.to_string(),
+        })?;
+        Ok(PreparedWorktree {
+            pinned_owner: Some(Box::new(PinnedOwner {
+                marker,
+                base: base_commit.clone(),
+                head: head_commit.clone(),
+            })),
+            path,
+            branch,
+            base_branch,
+            base_commit,
+            head_commit,
+            reused: true,
+            synced: false,
+            sync_conflict: None,
+        })
+    }
+
+    // Admission requires no associated worktree. Release requires exactly the registration
+    // this worker created. Git's porcelain paths omit the Windows verbatim prefix.
+    fn check_pinned_entries(
+        &self,
+        repo: &Path,
+        task_dir: &Path,
+        branch: &str,
+        mut owned: Option<&PreparedWorktree>,
+    ) -> Result<(), WorktreeError> {
+        let git = self.git();
+        let task_dir = PathBuf::from(git_path_arg(task_dir));
+        for entry in git.worktree_list(repo)? {
+            let matches_branch = entry.branch.as_deref() == Some(branch);
+            if matches_branch || entry.path.starts_with(&task_dir) {
+                if !owned.take().is_some_and(|tree| {
+                    matches_branch
+                        && entry.path == Path::new(&git_path_arg(&tree.path))
+                        && entry.head.as_ref() == Some(&tree.head_commit)
+                        && !entry.locked
+                        && !entry.prunable
+                        && !entry.detached
+                        && !entry.bare
+                }) {
+                    return Err(WorktreeError::PathOccupied(entry.path));
+                }
+            } else if !entry.bare
+                && entry.branch.as_deref() == Some(&self.config.default_branch)
+                && git.dirty_info_external(repo, &entry.path)?.dirty
+            {
+                return Err(WorktreeError::WorktreeDirty {
+                    path: entry.path,
+                    reason: "Dirty default branch checkout".to_owned(),
+                });
+            }
+        }
+        if let Some(missing) = owned {
+            return Err(WorktreeError::WorktreeMissing(missing.path.clone()));
+        }
+        Ok(())
+    }
+
+    fn pinned_admin_dir(
+        &self,
+        git: &GitClient<'_>,
+        repo: &Path,
+        path: &Path,
+    ) -> Result<PathBuf, WorktreeError> {
+        let gitfile = path.join(".git");
+        if !fs::symlink_metadata(&gitfile).is_ok_and(|meta| meta.is_file()) {
+            return Err(WorktreeError::PathEscape(gitfile));
+        }
+        let common = git.run_checked(
+            repo,
+            &["rev-parse", "--git-common-dir"],
+            false,
+            "resolve worktree registry",
+        )?;
+        let common = canonical_contained_dir(&repo.join(common.trim()), &self.repo_root)?;
+        let worktrees = common.join("worktrees");
+        if canonical_contained_dir(&worktrees, &self.repo_root)? != worktrees {
+            return Err(WorktreeError::PathEscape(worktrees));
+        }
+        let admin = git.absolute_git_dir(path)?;
+        let canonical = canonical_contained_dir(&admin, &worktrees)?;
+        if canonical.parent() != Some(&worktrees) || Path::new(&git_path_arg(&canonical)) != admin {
+            return Err(WorktreeError::PathEscape(admin));
+        }
+        for name in ["gitdir", "commondir", "HEAD", "index"] {
+            let file = canonical.join(name);
+            if !fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
+                return Err(WorktreeError::PathEscape(file));
+            }
+        }
+        Ok(canonical)
+    }
+
+    /// Releases the original pinned checkout after the verifier and reviewers have stopped.
+    /// The caller must have awaited the command runner. Never call this from `Drop`: abandoning
+    /// an executor future can leave a blocking command still draining. No other run may take
+    /// over the checkout; a replacement will prepare a fresh one under its own run ID.
+    ///
+    /// # Errors
+    ///
+    /// Preserves the checkout on ownership, path, branch, commit, lock or cleanliness failures.
+    pub fn release_verification(
+        &self,
+        request: &PrepareRequest,
+        prepared: &PreparedWorktree,
+    ) -> Result<(), WorktreeError> {
+        let path =
+            self.run_worktree_path(&request.project_id, &request.task_id, &request.run_id)?;
+        let branch = task_branch_name(&request.task_id)?;
+        let base = self.resolve_base_branch_name(request.default_branch.as_deref())?;
+        let occupied = || WorktreeError::PathOccupied(path.clone());
+        let owner = prepared.pinned_owner.as_ref().ok_or_else(occupied)?;
+        if path != prepared.path
+            || prepared.branch != branch
+            || prepared.base_branch != base
+            || base != self.config.default_branch
+            || prepared.base_commit != owner.base
+            || prepared.head_commit != owner.head
+        {
+            return Err(occupied());
+        }
+        let _locks = self.acquire_locks(&request.project_id, &request.task_id, &branch)?;
+        let task = self.task_dir_path(&request.project_id, &request.task_id);
+        for dir in [&self.worktree_root.join(&request.project_id), &task, &path] {
+            if self.canonical_worktree(dir)? != *dir {
+                return Err(WorktreeError::PathEscape(dir.clone()));
+            }
+        }
+        let repo = self.repo_path(&request.project_id)?;
+        let git = self.git();
+        let admin = self.pinned_admin_dir(&git, &repo, &path)?;
+        if owner.marker.parent() != Some(&admin)
+            || !fs::symlink_metadata(&owner.marker).is_ok_and(|meta| meta.is_file())
+        {
+            return Err(occupied());
+        }
+        for name in ["index.lock", "HEAD.lock", "locked"] {
+            if !fs::symlink_metadata(admin.join(name))
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            {
+                return Err(WorktreeError::WorktreeLocked {
+                    resource: name.to_owned(),
+                });
+            }
+        }
+        self.check_pinned_entries(&repo, &task, &branch, Some(prepared))?;
+        if git.branch_head(&repo, &branch)?.as_ref() != Some(&prepared.head_commit)
+            || git.branch_head(&repo, &base)?.as_ref() != Some(&prepared.base_commit)
+        {
+            return Err(occupied());
+        }
+        Self::verify_worktree(&git, &path, &branch, &prepared.head_commit)?;
+        let info = git.dirty_info_cwd(&path)?;
+        if info.dirty {
+            return Err(WorktreeError::WorktreeDirty {
+                path,
+                reason: info
+                    .reason
+                    .unwrap_or_else(|| "dirty verification checkout".to_owned()),
+            });
+        }
+        // No force, branch deletion, prune of unrelated registrations or dirty quarantine.
+        git.run_checked(
+            &repo,
+            &["worktree", "remove", &git_path_arg(&path)],
+            false,
+            "release pinned checkout",
+        )?;
         Ok(())
     }
 
@@ -1357,12 +1620,15 @@ impl WorktreeService {
         // Cleanup can delete the task branch before the server acknowledges the result.
         // A replay without that ref is a no-op only if the target contains the verified head.
         if git.is_ancestor(&repo, &expected_head, &actual_target_head)? {
+            let merge_commit = git
+                .merge_commit_introducing(&repo, &expected_head, &actual_target_head)?
+                .unwrap_or_else(|| actual_target_head.clone());
             return Ok(MergeOutcome {
                 task_branch,
                 task_head: expected_head,
                 target_branch,
-                target_head: actual_target_head.clone(),
-                merge_commit: actual_target_head,
+                target_head: actual_target_head,
+                merge_commit,
                 already_merged: true,
             });
         }
@@ -1685,6 +1951,120 @@ impl WorktreeService {
         }
         outcome.branch_present = git.branch_head(&repo, &task_branch)?.is_some();
         Ok(outcome)
+    }
+
+    /// Discards one failed isolated design-generation attempt: force-removes its worker-owned
+    /// generation worktree (even when partially written/dirty) and force-deletes the isolated
+    /// generation branch so a retry can prepare cleanly from the default branch. Only
+    /// `design-*` task ids under the generation task layout are accepted; normal task worktrees
+    /// keep the dirty-preserving [`Self::cleanup`] policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, lock, path containment and git/runner errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn discard_generation_attempt(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        run_id: &str,
+    ) -> Result<CleanupOutcome, WorktreeError> {
+        validate_identifier("project", project_id)?;
+        validate_identifier("task", task_id)?;
+        validate_identifier("run", run_id)?;
+        if !task_id.starts_with("design-") {
+            return Err(WorktreeError::InvalidConfig(
+                "discard_generation_attempt only accepts isolated design generation worktrees"
+                    .to_owned(),
+            ));
+        }
+        let task_branch = task_branch_name(task_id)?;
+        let _locks = self.acquire_locks(project_id, task_id, &task_branch)?;
+        let repo = self.repo_path(project_id)?;
+        let git = self.git();
+        git.verify_repository(&repo)?;
+        git.prune_worktrees(&repo)?;
+        let entries = git.worktree_list(&repo)?;
+        let task_dir = self.task_dir_path(project_id, task_id);
+        let expected_run_path = self.run_worktree_path(project_id, task_id, run_id)?;
+        let mut outcome = CleanupOutcome::default();
+        for entry in &entries {
+            let metadata = match fs::symlink_metadata(&entry.path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(WorktreeError::Io {
+                        operation: "inspect generation worktree",
+                        message: error.to_string(),
+                    });
+                }
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            let canonical = fs::canonicalize(&entry.path).map_err(|error| WorktreeError::Io {
+                operation: "canonicalize generation worktree",
+                message: error.to_string(),
+            })?;
+            if canonical != expected_run_path {
+                continue;
+            }
+            if !canonical.starts_with(&task_dir) || !canonical.starts_with(&self.worktree_root) {
+                outcome.preserved_outside_root.push(canonical);
+                continue;
+            }
+            if entry.locked {
+                outcome.preserved_other.push(canonical);
+                continue;
+            }
+            self.remove_registered_worktree_forced(&git, &repo, &canonical)?;
+            outcome.removed_worktrees.push(canonical);
+        }
+        if git.branch_head(&repo, &task_branch)?.is_some() {
+            let remaining = git.worktree_list(&repo)?;
+            let in_use = remaining.iter().any(|entry| {
+                entry.branch.as_deref() == Some(task_branch.as_str())
+                    && fs::symlink_metadata(&entry.path).is_ok()
+            });
+            if !in_use {
+                let result = git.run(&repo, &["branch", "-D", &task_branch], false)?;
+                if result.success() {
+                    outcome.removed_branch = true;
+                } else if result.exit.code == Some(1) && !result.timed_out && !result.cancelled {
+                    // Branch disappeared concurrently.
+                } else {
+                    return Err(git.failure("branch -D", &result));
+                }
+            }
+        }
+        outcome.branch_present = git.branch_head(&repo, &task_branch)?.is_some();
+        Ok(outcome)
+    }
+
+    fn remove_registered_worktree_forced(
+        &self,
+        git: &GitClient<'_>,
+        repo: &Path,
+        path: &Path,
+    ) -> Result<(), WorktreeError> {
+        let canonical = canonical_contained_dir(path, &self.worktree_root)?;
+        let result = git.run(
+            repo,
+            &["worktree", "remove", "--force", &git_path_arg(&canonical)],
+            false,
+        )?;
+        if !result.success() {
+            return Err(git.failure("worktree remove --force", &result));
+        }
+        if fs::symlink_metadata(&canonical).is_ok() {
+            return Err(WorktreeError::GitFailed {
+                operation: "worktree remove --force",
+                exit_code: Some(0),
+                summary: "generation worktree directory remains after forced removal".to_owned(),
+            });
+        }
+        git.prune_worktrees(repo)?;
+        Ok(())
     }
 
     /// Removes clean stale `atrium/task-*` worktrees under the configured root.

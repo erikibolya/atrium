@@ -92,8 +92,9 @@ try {
     Write-Host "Local dev installer: $installer"
 
     if (-not $NoInstall) {
-        Get-Process atrium-desktop -ErrorAction SilentlyContinue | Stop-Process -Force
-        Start-Sleep -Milliseconds 500
+        if (Get-Process atrium-desktop -ErrorAction SilentlyContinue) {
+            throw "Save your work and use Quit Atrium from the tray before installing a development build."
+        }
         $setup = Start-Process -FilePath $installer -ArgumentList "/S" -PassThru -Wait
         if ($setup.ExitCode -ne 0) {
             throw "Installer failed with exit code $($setup.ExitCode)"
@@ -101,10 +102,13 @@ try {
         Write-Host "Installed current-user dev build to $(Join-Path $env:LOCALAPPDATA 'Atrium')"
     }
 
-    if (-not $NoLaunch) {
+    if (-not $NoInstall -and -not $NoLaunch) {
         $exe = Join-Path $env:LOCALAPPDATA "Atrium\atrium-desktop.exe"
         if (-not (Test-Path $exe)) {
             throw "Installed executable was not found: $exe"
+        }
+        if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $version) {
+            throw "Installed version does not match the development build."
         }
         Start-Process -FilePath $exe
         Write-Host "Launched local dev build."

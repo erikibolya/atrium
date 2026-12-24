@@ -10,8 +10,12 @@ export type {
 export { ProjectRosterPanel } from "./ProjectRosterPanel";
 export type { ProjectRosterPanelProps } from "./ProjectRosterPanel";
 export { RunsPanel } from "./RunsPanel";
+export { BudgetStatusBar } from "./BudgetStatusBar";
 export { AutonomyPanel } from "./AutonomyPanel";
 export { AuditsPanel } from "./AuditsPanel";
+export { EnvironmentsPanel } from "./EnvironmentsPanel";
+export type { EnvironmentsPanelProps } from "./EnvironmentsPanel";
+export * from "./environments";
 export { TaskCreateDialog } from "./TaskCreateDialog";
 export { HubI18nProvider, useHubI18n } from "./i18n";
 export { hubRouteDescriptor } from "./route";
@@ -52,6 +56,8 @@ export {
   type BoostStatus,
   type BoostView,
   type BudgetLimitsView,
+  type BudgetStatusView,
+  type BudgetWaitStatusView,
   type CreateAgentInput,
   type CreateAutonomyScheduleInput,
   type CreateBoostInput,
@@ -72,6 +78,10 @@ export {
   type ProjectMetricsQuery,
   type ProjectScheduleView,
   type PutProjectScheduleInput,
+  type ReadyWaitCause,
+  type ReadyWaitIncidentView,
+  type ReadyWaitState,
+  type ReadyWaitView,
   type RoleDraftAssistantInput,
   type RoleDraftAssistantView,
   type RoleListQuery,

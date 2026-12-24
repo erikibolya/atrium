@@ -3,6 +3,21 @@
  * injectable `HubApi` adapter surface used by the Hub/Board module.
  */
 
+import type {
+  CreateCandidateInput,
+  CreateEnvironmentInput,
+  EnvironmentCandidateView,
+  EnvironmentDeploymentEventView,
+  EnvironmentDeploymentView,
+  EnvironmentView,
+  ProductionDeployInput,
+  ProductionTargetView,
+  RollbackDeploymentInput,
+  TaskDeploymentSummaryView,
+  TriggerDeploymentInput,
+  UpdateEnvironmentInput,
+} from "./environments";
+
 export type HubLocale = "en" | "cs";
 
 export type GlobalRole = "owner" | "admin" | "member";
@@ -18,7 +33,7 @@ export type TaskStatus =
   | "blocked"
   | "cancelled";
 export type TaskKind = "implementation" | "design_study" | "audit" | "visual_task";
-export type BoardTab = "queued" | "in_progress" | "failed" | "done" | "cancelled";
+export type BoardTab = "backlog" | "queued" | "in_progress" | "failed" | "done" | "cancelled";
 export type RunStatus =
   | "starting"
   | "running"
@@ -90,6 +105,8 @@ export interface CursorPage<T> {
 export type ProjectPage = CursorPage<ProjectView>;
 
 export interface BoardTabCounts {
+  /** Servers predating the separate tab include backlog items in queued. */
+  backlog?: number;
   queued: number;
   in_progress: number;
   failed: number;
@@ -98,7 +115,12 @@ export interface BoardTabCounts {
   total: number;
 }
 
-export interface BoardChildView {
+export interface SubmissionInfo {
+  created_by_name?: string;
+  pending_approver_id?: string;
+}
+
+export interface BoardChildView extends SubmissionInfo {
   id: string;
   parent_id?: string;
   title: string;
@@ -112,7 +134,7 @@ export interface BoardChildView {
   updated_at: string;
 }
 
-export interface BoardCardView {
+export interface BoardCardView extends SubmissionInfo {
   id: string;
   title: string;
   description?: string;
@@ -174,7 +196,7 @@ export interface BoardQueryParams {
   cursor?: string;
 }
 
-export interface TaskView {
+export interface TaskView extends SubmissionInfo {
   id: string;
   project_id: string;
   parent_id?: string;
@@ -506,6 +528,15 @@ export interface TokenUsage {
   cost_micros?: number;
 }
 
+export interface RunEscalationView {
+  reason: string;
+  failure_reason?: string;
+  hypothesis: string;
+  model: string;
+  estimated_cost_micros: number;
+  trigger_run_id?: string;
+}
+
 export interface RunView {
   id: string;
   task_id: string;
@@ -526,6 +557,19 @@ export interface RunView {
   verify_exit_code?: number;
   verify_output?: string;
   usage?: TokenUsage;
+  escalation?: RunEscalationView;
+  /** Agent model snapshotted when the run was claimed (distinct from next-work settings). */
+  agent_model?: string;
+  agent_model_source?: string;
+  /** Resolved team scope for the recorded task-role model. */
+  agent_team_id?: string;
+  /** Independent reviewer model snapshotted when the run was claimed. */
+  reviewer_model?: string;
+  reviewer_model_source?: string;
+  /** Deterministic reviewer agent whose model was recorded when the run was claimed. */
+  reviewer_agent_id?: string;
+  /** Resolved team scope for the recorded independent reviewer model. */
+  reviewer_team_id?: string;
   started_at?: string;
   finished_at?: string;
   created_at: string;
@@ -546,6 +590,7 @@ export interface FailureSummaryView {
   class: string;
   reason: string;
   message?: string;
+  provider_auth_required?: boolean;
 }
 
 export interface ReviewSummaryView {
@@ -603,6 +648,8 @@ export interface RunEvidenceView {
   prompt?: RunPromptEvidenceView;
   verify?: VerifyResultView;
   review?: ReviewSummaryView;
+  agent_model?: string;
+  reviewer_model?: string;
   usage?: TokenUsage;
   failure?: FailureSummaryView;
   artifacts: ArtifactView[];
@@ -906,6 +953,13 @@ export interface RoleView {
   required_capabilities?: string[];
   agent_name: string;
   model?: string;
+  /** Effective full model reference resolved through the inheritance chain. */
+  effective_model?: string;
+  effective_model_name?: string;
+  effective_model_variant?: string;
+  effective_variant?: string;
+  effective_model_source?: string;
+  effective_source?: string;
   prompt: string;
   permissions: Record<string, string>;
   agent_count: number;
@@ -962,14 +1016,58 @@ export interface AgentRosterView {
   status: AgentStatus;
   desk_index?: number;
   model?: string;
+  /** Effective full model reference resolved through the inheritance chain. */
+  effective_model?: string;
+  effective_model_name?: string;
+  effective_model_variant?: string;
+  effective_variant?: string;
+  effective_model_source?: string;
+  effective_source?: string;
   avatar?: string;
   active_run_id?: string;
   active_task_id?: string;
   active_run_status?: string;
+  active_model?: string;
   config: Record<string, unknown>;
   revision: number;
   created_at: string;
   updated_at: string;
+}
+
+export type ModelAvailabilityReason =
+  | "agent_model_not_offered"
+  | "reviewer_model_not_offered"
+  | "agent_model_missing"
+  | "reviewer_model_missing"
+  | string;
+
+export interface ModelAvailabilityPauseView {
+  id: string;
+  project_id: string;
+  task_id: string;
+  task_title?: string;
+  /** Resolved team scope used when the unavailable requirement was selected. */
+  team_id?: string;
+  /** Deterministic agent whose requirement was unavailable, when resolved. */
+  agent_id?: string;
+  command_id?: string;
+  worker_id?: string;
+  worker_name: string;
+  role_key: string;
+  role_name: string;
+  required_model?: string;
+  reviewer_model?: string;
+  reason: ModelAvailabilityReason;
+  status: "active" | "resolved" | string;
+  created_at: string;
+  updated_at: string;
+  resolved_at?: string;
+}
+
+export interface ModelAvailabilityView {
+  project_id: string;
+  generated_at: string;
+  items: ModelAvailabilityPauseView[];
 }
 
 export interface AgentExtPage extends CursorPage<AgentRosterView> {}
@@ -1026,6 +1124,54 @@ export interface BudgetLimitsView {
   tasks: TaskBudgetLimitView[];
   revision: number;
   updated_at: string;
+}
+
+export interface BudgetWaitStatusView {
+  task_id: string;
+  task_title: string;
+  reason_code: string;
+  reasons: Array<Record<string, unknown>>;
+  wake_at?: string;
+  started_at: string;
+}
+
+export interface BudgetStatusView {
+  project_id: string;
+  task_id?: string;
+  decision: "allow" | "wait" | "block";
+  reasons: Array<{
+    code: string;
+    metric?: string;
+    spent?: number;
+    limit?: number;
+    over_by?: number;
+  }>;
+  project_spent_micros: number;
+  project_spent_tokens: number;
+  project_limit_micros?: number;
+  project_limit_tokens?: number;
+  project_remaining_micros?: number;
+  project_remaining_tokens?: number;
+  daily_spent_micros: number;
+  daily_spent_tokens: number;
+  daily_limit_micros?: number;
+  daily_limit_tokens?: number;
+  daily_remaining_micros?: number;
+  daily_remaining_tokens?: number;
+  task_spent_micros: number;
+  task_spent_tokens: number;
+  task_limit_micros?: number;
+  task_limit_tokens?: number;
+  task_remaining_micros?: number;
+  task_remaining_tokens?: number;
+  reserved_micros: number;
+  reserved_tokens: number;
+  unknown_cost_entries: number;
+  unknown_token_entries: number;
+  waits: BudgetWaitStatusView[];
+  bucket_date: string;
+  next_utc_day_rollover: string;
+  evaluated_at: string;
 }
 
 export interface UpdateBudgetLimitsInput {
@@ -1573,6 +1719,58 @@ export interface MembershipView {
 
 export interface MembershipPage extends CursorPage<MembershipView> {}
 
+export type ReadyWaitCause =
+  | "worker_unavailable"
+  | "capacity"
+  | "dependencies"
+  | "working_hours"
+  | "review"
+  | "budget";
+
+export type ReadyWaitState = "healthy" | "waiting" | "alert" | "suppressed";
+
+export interface ReadyWaitIncidentView {
+  id: string;
+  project_id: string;
+  cause: ReadyWaitCause;
+  status: "open" | "resolved";
+  severity: "warning" | "critical";
+  ready_task_count: number;
+  oldest_ready_at: string;
+  oldest_wait_ms: number;
+  summary: string;
+  explanation: string;
+  recommendation: string;
+  task_ids: string[];
+  opened_at: string;
+  last_observed_at: string;
+  resolved_at?: string;
+  resolution?: "picked_up" | "legitimate_wait" | "cleared";
+}
+
+export interface ReadyWaitView {
+  project_id: string;
+  evaluated_at: string;
+  threshold_ms: number;
+  state: ReadyWaitState;
+  cause?: ReadyWaitCause;
+  alert: boolean;
+  total_ready_count: number;
+  long_waiting_count: number;
+  primary_task_count: number;
+  primary_oldest_ready_at?: string;
+  primary_oldest_wait_ms?: number;
+  oldest_ready_at?: string;
+  oldest_wait_ms?: number;
+  task_ids: string[];
+  summary: string;
+  explanation: string;
+  recommendation: string;
+  cause_counts: Record<string, number>;
+  open_incident?: ReadyWaitIncidentView;
+  incidents: ReadyWaitIncidentView[];
+}
+
 export interface AddMembershipInput {
   account_id: string;
   role: ProjectRole;
@@ -1875,7 +2073,7 @@ export interface HubApi {
     projectId: string,
     query?: ProjectArtifactsQuery,
   ): Promise<ArtifactPage>;
-  listProjectTasks(projectId: string): Promise<TaskView[]>;
+  listProjectTasks(projectId: string, status?: TaskStatus): Promise<TaskView[]>;
   getTask(taskId: string): Promise<TaskView>;
   updateTask(taskId: string, input: UpdateTaskInput): Promise<TaskView>;
   updateRetryGuidance(taskId: string, input: UpdateRetryGuidanceInput): Promise<TaskView>;
@@ -1924,7 +2122,7 @@ export interface HubApi {
   unblockTask(taskId: string, input: UnblockRequest): Promise<UnblockResponse>;
   splitTask(taskId: string, input: SplitTaskRequest): Promise<SplitTaskResponse>;
   submitReview(runId: string, input: ReviewSubmitRequest): Promise<ReviewSubmitResponse>;
-  cancelRun(runId: string, reason?: string): Promise<RunCancelResponse>;
+  cancelRun(runId: string, reason: string | undefined, expectedRevision: number): Promise<RunCancelResponse>;
   listKnowledge(
     projectId: string,
     statuses: KnowledgeStatus[],
@@ -1990,6 +2188,10 @@ export interface HubApi {
   createRole(projectId: string, input: CreateRoleInput): Promise<RoleView>;
   updateRole(projectId: string, roleId: string, input: UpdateRoleInput): Promise<RoleView>;
   listAgents(projectId: string, query?: AgentListQuery): Promise<AgentRosterView[]>;
+  listModelAvailability(
+    projectId: string,
+    includeResolved?: boolean,
+  ): Promise<ModelAvailabilityPauseView[]>;
   createAgent(projectId: string, input: CreateAgentInput): Promise<AgentRosterView>;
   updateAgent(
     projectId: string,
@@ -1997,7 +2199,10 @@ export interface HubApi {
     input: UpdateAgentInput,
   ): Promise<AgentRosterView>;
   deleteAgent(projectId: string, agentId: string): Promise<void>;
+  getQuota(projectId: string): Promise<import("./settings/quota").QuotaView>;
+  saveQuota(projectId: string, input: import("./settings/quota").Manual): Promise<void>;
   getBudgets(projectId: string): Promise<BudgetLimitsView>;
+  getBudgetStatus(projectId: string, taskId?: string): Promise<BudgetStatusView>;
   putBudgets(projectId: string, input: UpdateBudgetLimitsInput): Promise<BudgetLimitsView>;
   listBoosts(projectId: string, query?: BoostListQuery): Promise<BoostView[]>;
   getBoost(projectId: string, boostId: string): Promise<BoostView>;
@@ -2018,6 +2223,7 @@ export interface HubApi {
     projectId: string,
     input: PutProjectScheduleInput,
   ): Promise<ProjectScheduleView>;
+  getReadyWait(projectId: string): Promise<ReadyWaitView>;
   listAutonomySchedules(
     projectId: string,
     query?: { state?: string; cadence?: string },
@@ -2119,6 +2325,68 @@ export interface HubApi {
     input: UpdatePreferencesRequest,
     ifMatchRevision?: number,
   ): Promise<PreferencesSnapshot>;
+  listEnvironments(projectId: string): Promise<EnvironmentView[]>;
+  createEnvironment(projectId: string, input: CreateEnvironmentInput): Promise<EnvironmentView>;
+  updateEnvironment(
+    projectId: string,
+    environmentId: string,
+    input: UpdateEnvironmentInput,
+  ): Promise<EnvironmentView>;
+  deleteEnvironment(
+    projectId: string,
+    environmentId: string,
+    expectedRevision?: number,
+  ): Promise<void>;
+  listEnvironmentDeployments(
+    projectId: string,
+    environmentId: string,
+  ): Promise<EnvironmentDeploymentView[]>;
+  listEnvironmentEvents(
+    projectId: string,
+    environmentId: string,
+  ): Promise<EnvironmentDeploymentEventView[]>;
+  triggerEnvironmentDeployment(
+    projectId: string,
+    environmentId: string,
+    input: TriggerDeploymentInput,
+  ): Promise<EnvironmentDeploymentView>;
+  refreshEnvironmentDeployment(
+    projectId: string,
+    environmentId: string,
+    deploymentId: string,
+  ): Promise<EnvironmentDeploymentView>;
+  cancelEnvironmentDeployment(
+    projectId: string,
+    environmentId: string,
+    deploymentId: string,
+    reason?: string,
+  ): Promise<EnvironmentDeploymentView>;
+  rollbackEnvironmentDeployment(
+    projectId: string,
+    environmentId: string,
+    input: RollbackDeploymentInput,
+  ): Promise<EnvironmentDeploymentView>;
+  listEnvironmentCandidates(projectId: string): Promise<EnvironmentCandidateView[]>;
+  createEnvironmentCandidate(
+    projectId: string,
+    input: CreateCandidateInput,
+  ): Promise<EnvironmentCandidateView>;
+  promoteEnvironmentCandidate(
+    projectId: string,
+    environmentId: string,
+    candidateId: string,
+    input?: { reason?: string; version_tag?: string; expected_revision?: number },
+  ): Promise<EnvironmentDeploymentView>;
+  getProductionTarget(
+    projectId: string,
+    environmentId: string,
+  ): Promise<ProductionTargetView>;
+  deployProduction(
+    projectId: string,
+    environmentId: string,
+    input: ProductionDeployInput,
+  ): Promise<EnvironmentDeploymentView>;
+  getTaskDeployments(taskId: string): Promise<TaskDeploymentSummaryView>;
 }
 
 export interface HubTransportRequest {

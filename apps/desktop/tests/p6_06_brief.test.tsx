@@ -69,7 +69,10 @@ describe("P6-06 Atrium Brief shell placeholder", () => {
     expect(briefRouteDescriptor.matches("brief")).toBe(true);
     expect(briefRouteDescriptor.matches("hub")).toBe(false);
     expect(briefRouteDescriptor.matches("studio")).toBe(false);
-    expect(parseBriefRouteParams("?window=brief&project_id=abc")).toEqual({ projectId: "abc" });
+    expect(parseBriefRouteParams(`?window=brief&project_id=${PROJECT.id}`)).toEqual({
+      projectId: PROJECT.id,
+    });
+    expect(parseBriefRouteParams("?window=brief&project_id=abc")).toEqual({});
     expect(parseBriefRouteParams("?window=brief")).toEqual({});
     expect(BriefModule).toBeTypeOf("function");
 

@@ -8,13 +8,14 @@
 
 use std::collections::BTreeSet;
 
+use atrium_core::budget::BudgetGateDecision;
 use atrium_core::{
     FailureReason, ParentGoalStatusRule, RunStateMachine, RunStatus, TaskKind, TaskStateMachine,
     TaskStatus, classify_failure,
 };
 use serde_json::{Value, json};
 use sqlx::types::Json;
-use sqlx::{Postgres, QueryBuilder, Row, Transaction};
+use sqlx::{Acquire, Postgres, QueryBuilder, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -25,7 +26,7 @@ use crate::queue::dependencies::{
 use crate::queue::error::{QueueError, is_unique_violation};
 use crate::queue::model::{
     CancelTaskRequest, CommandKind, CommandStatus, CreateTaskInput, EnqueueMergeRunRequest,
-    EnqueueOutcome, EnqueueRunTaskRequest, EventRecord, InsertReviewDecisionInput,
+    EnqueueOutcome, EnqueueRunTaskRequest, EventRecord, InsertReviewDecisionInput, LoopSelection,
     MAX_PAYLOAD_BYTES, MAX_TASK_TEXT_CHARS, MAX_TASK_TITLE_CHARS, ProjectLoopRecord,
     ProjectLoopState, ProjectLoopStopReason, QueueActor, ReviewDecisionRecord, RunRecord,
     RunTransitionInput, TaskRecord, TaskReviewStateInput, TaskTransitionInput, UpdateRunInput,
@@ -37,6 +38,18 @@ use crate::queue::rows::{
     COMMAND_COLUMNS, EVENT_COLUMNS, LOOP_COLUMNS, REVIEW_COLUMNS, RUN_COLUMNS, TASK_COLUMNS,
     map_command_row, map_event_row, map_loop_row, map_review_row, map_run_row, map_task_row,
 };
+
+pub(crate) async fn pending_approver(
+    tx: &mut Transaction<'_, Postgres>,
+    task: Uuid,
+) -> Result<Option<Uuid>, QueueError> {
+    Ok(
+        sqlx::query_scalar("SELECT pending_approver_id FROM tasks WHERE id=$1")
+            .bind(task)
+            .fetch_one(tx.as_mut())
+            .await?,
+    )
+}
 
 /// Event to append to the immutable transactional event stream/outbox.
 #[derive(Debug, Clone)]
@@ -376,6 +389,8 @@ pub async fn load_run_in_tx(
 }
 
 pub(crate) struct LockedCommand {
+    // The raw expiry on record is retained for classifying a lost legacy lease.
+    pub deadline: Option<OffsetDateTime>,
     pub record: WorkerCommandRecord,
     pub lease_token_hash: Option<String>,
 }
@@ -383,33 +398,26 @@ pub(crate) struct LockedCommand {
 pub(crate) async fn lock_command_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     command_id: Uuid,
+    ttl: time::Duration,
 ) -> Result<Option<LockedCommand>, QueueError> {
     let sql = format!(
-        "SELECT {COMMAND_COLUMNS}, lease_token_hash FROM worker_commands WHERE id = $1 FOR UPDATE"
+        "SELECT {COMMAND_COLUMNS}, lease_token_hash, \
+         command_lease_deadline(lease_expires_at, lease_renewed_at, $2) AS deadline \
+         FROM worker_commands WHERE id = $1 FOR UPDATE"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(command_id)
+        .bind(ttl)
         .fetch_optional(tx.as_mut())
         .await?;
     let Some(row) = row else {
         return Ok(None);
     };
     Ok(Some(LockedCommand {
+        deadline: row.try_get("deadline")?,
         record: map_command_row(&row)?,
         lease_token_hash: row.try_get("lease_token_hash")?,
     }))
-}
-
-pub(crate) async fn load_command_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    command_id: Uuid,
-) -> Result<Option<WorkerCommandRecord>, QueueError> {
-    let sql = format!("SELECT {COMMAND_COLUMNS} FROM worker_commands WHERE id = $1");
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(command_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
-    row.as_ref().map(map_command_row).transpose()
 }
 
 async fn task_project_id_in_tx(
@@ -436,6 +444,24 @@ pub async fn transition_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &TaskTransitionInput,
 ) -> Result<TaskRecord, QueueError> {
+    transition_checked_in_tx(tx, input, false).await
+}
+
+/// Only used after the feedback service has checked the recovery limit,
+/// session guidance and effective budget in this transaction.
+pub(crate) async fn transition_unblocked_task_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &TaskTransitionInput,
+) -> Result<TaskRecord, QueueError> {
+    transition_checked_in_tx(tx, input, true).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn transition_checked_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &TaskTransitionInput,
+    unblock: bool,
+) -> Result<TaskRecord, QueueError> {
     let task = lock_task_in_tx(tx, input.task_id)
         .await?
         .ok_or(QueueError::NotFound("task"))?;
@@ -455,6 +481,25 @@ pub async fn transition_task_in_tx(
     }
     let next = TaskStateMachine::transition(task.status, input.to, task.kind)
         .map_err(|_| QueueError::Conflict("Task transition is not allowed."))?;
+    if !unblock
+        && task.status == TaskStatus::Blocked
+        && next == TaskStatus::Ready
+        && atrium_core::ReviewFeedbackPolicy::is_review_block(
+            task.needs_attention_reason.as_deref(),
+        )
+    {
+        return Err(QueueError::Conflict(
+            "Review block requires explicit recovery via /unblock.",
+        ));
+    }
+    if task.status == TaskStatus::Backlog
+        && next != TaskStatus::Cancelled
+        && pending_approver(tx, task.id).await?.is_some()
+    {
+        return Err(QueueError::Forbidden(
+            "This submission requires explicit approval before starting.",
+        ));
+    }
     if next != input.to {
         return Err(QueueError::Conflict("Task transition is not allowed."));
     }
@@ -571,6 +616,13 @@ async fn reconcile_ancestor_goals_after_child_closed_in_tx(
         let Some(parent) = lock_task_in_tx(tx, id).await? else {
             break;
         };
+        if parent.status == TaskStatus::Blocked
+            && atrium_core::ReviewFeedbackPolicy::requires_guidance(
+                parent.needs_attention_reason.as_deref(),
+            )
+        {
+            break;
+        }
         let status_rows: Vec<String> = sqlx::query_scalar(
             "SELECT status FROM tasks WHERE parent_id = $1 AND deleted_at IS NULL \
              ORDER BY created_at ASC, id ASC",
@@ -1013,11 +1065,19 @@ pub async fn create_task_with_dependencies_in_tx(
 
     let id = Uuid::now_v7();
     let created_by = input.actor.account_id();
+    let resolved_role_key = atrium_core::roles::resolve_task_role_key(
+        input.role_key.as_deref(),
+        input.kind,
+        &input.title,
+        input.description.as_deref(),
+        input.acceptance_criteria.as_deref(),
+    );
     let sql = format!(
         "INSERT INTO tasks (id, project_id, parent_id, team_id, required_capabilities, title, \
          description, kind, status, priority, role_key, acceptance_criteria, retry_guidance, \
-         created_by, updated_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'backlog', $9, $10, $11, $12, $13, $13, $14, $14) \
+         created_by, updated_by, created_at, updated_at, pending_approver_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'backlog', $9, $10, $11, $12, $13, $13, $14, $14, \
+         (SELECT task_approver_id FROM project_memberships WHERE project_id=$2 AND account_id=$13)) \
          RETURNING {TASK_COLUMNS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -1030,7 +1090,7 @@ pub async fn create_task_with_dependencies_in_tx(
         .bind(input.description.as_deref().unwrap_or(""))
         .bind(input.kind.as_str())
         .bind(input.priority)
-        .bind(input.role_key.as_deref())
+        .bind(resolved_role_key.as_str())
         .bind(input.acceptance_criteria.as_deref())
         .bind(input.retry_guidance.as_deref())
         .bind(created_by)
@@ -1053,6 +1113,7 @@ pub async fn create_task_with_dependencies_in_tx(
         "kind": task.kind.as_str(),
         "status": task.status.as_str(),
         "priority": task.priority,
+        "role_key": task.role_key.clone(),
     });
     if !task.depends_on_task_ids.is_empty()
         && let Some(object) = payload.as_object_mut()
@@ -1088,6 +1149,7 @@ pub async fn create_task_with_dependencies_in_tx(
             "kind": task.kind.as_str(),
             "priority": task.priority,
             "depends_on_task_ids": task.depends_on_task_ids,
+            "role_key": task.role_key.clone(),
         }),
     )
     .await?;
@@ -1124,6 +1186,14 @@ pub async fn update_task_with_dependencies_in_tx(
     let task = lock_task_in_tx(tx, input.task_id)
         .await?
         .ok_or(QueueError::NotFound("task"))?;
+    if let Some(user) = input.actor.account_id()
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM project_memberships WHERE project_id=$1 AND account_id=$2 AND task_approver_id IS NOT NULL)",
+        ).bind(task.project_id).bind(user).fetch_one(tx.as_mut()).await?
+        && (task.created_by != Some(user) || pending_approver(tx,task.id).await?.is_none())
+    {
+        return Err(QueueError::Forbidden("Only your pending submissions can be edited."));
+    }
     if let Some(expected) = input.expected_revision
         && expected != task.revision
     {
@@ -1163,6 +1233,32 @@ pub async fn update_task_with_dependencies_in_tx(
     };
     if let Some(team_id) = input.team_id {
         validate_task_team_scope_in_tx(tx, task.project_id, team_id).await?;
+    }
+    // Claim holds this same task lock until the run and its assignment are durable.
+    // The worker builds its envelope afterwards, using these routing fields again.
+    let routing_changed = input
+        .role_key
+        .as_ref()
+        .is_some_and(|role| *role != task.role_key)
+        || input.team_id.is_some_and(|team| Some(team) != task.team_id)
+        || normalized_capabilities.as_ref().is_some_and(|tags| {
+            tags.len() != task.required_capabilities.len()
+                || tags
+                    .iter()
+                    .any(|tag| !task.required_capabilities.contains(tag))
+        });
+    if routing_changed
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE task_id = $1 \
+             AND status IN ('starting', 'running', 'waiting_for_approval'))",
+        )
+        .bind(task.id)
+        .fetch_one(tx.as_mut())
+        .await?
+    {
+        return Err(QueueError::Conflict(
+            "Role, team and required capabilities cannot change during an active run.",
+        ));
     }
     if let Some(title) = input.title.as_deref() {
         validate_required_text(
@@ -1473,20 +1569,205 @@ pub async fn update_task_review_state_in_tx(
     Ok(updated)
 }
 
+pub(crate) struct CancellationLocks {
+    pub task: TaskRecord,
+    pub commands: Vec<Uuid>,
+}
+
+pub(crate) async fn lock_cancellation_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: Uuid,
+) -> Result<CancellationLocks, QueueError> {
+    // Delivery and claim lock command -> task. A waiting SELECT FOR UPDATE can
+    // lose its original row to completion without seeing the replacement merge
+    // in the same statement snapshot. Recheck under the task lock, which guards
+    // enqueue. Never wait for another command while holding that task lock.
+    loop {
+        let mut locks = tx.begin().await?;
+        let commands: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM worker_commands WHERE task_id = $1 \
+             AND status IN ('queued', 'claimed', 'running') \
+             ORDER BY created_at, id FOR UPDATE",
+        )
+        .bind(task_id)
+        .fetch_all(locks.as_mut())
+        .await?;
+        let task = lock_task_in_tx(&mut locks, task_id)
+            .await?
+            .ok_or(QueueError::NotFound("task"))?;
+        let missed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM worker_commands WHERE task_id = $1 \
+             AND status IN ('queued', 'claimed', 'running') AND NOT (id = ANY($2)))",
+        )
+        .bind(task_id)
+        .bind(&commands)
+        .fetch_one(locks.as_mut())
+        .await?;
+        if !missed {
+            locks.commit().await?;
+            return Ok(CancellationLocks { task, commands });
+        }
+        locks.rollback().await?;
+    }
+}
+
+/// A lost lease may leave a *queued* replacement after Git has already advanced.
+/// Check the whole merge history of the affected runs under the command locks.
+async fn require_unstarted_merge(
+    tx: &mut Transaction<'_, Postgres>,
+    runs: &[Uuid],
+) -> Result<(), QueueError> {
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let started: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM worker_commands WHERE run_id=ANY($1)
+            AND kind='merge_run' AND (status IN ('claimed','running') OR claimed_at IS NOT NULL))",
+    )
+    .bind(runs)
+    .fetch_one(tx.as_mut())
+    .await?;
+    if started {
+        return Err(QueueError::MergeStarted);
+    }
+    Ok(())
+}
+
+/// Stop a single run after the caller has authorized the locked task and run.
+/// Keep its evidence and spend. Only the operator can requeue the stopped task.
+pub(crate) async fn stop_locked_run_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    locks: &CancellationLocks,
+    run: &RunRecord,
+    reason: Option<&str>,
+    actor: QueueActor,
+    now: OffsetDateTime,
+) -> Result<RunRecord, QueueError> {
+    let task = &locks.task;
+    if run.task_id != task.id {
+        return Err(QueueError::NotFound("run"));
+    }
+    if run.status.is_terminal() {
+        return Err(QueueError::Conflict("Run already finished."));
+    }
+    require_unstarted_merge(tx, &[run.id]).await?;
+    let commands: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM worker_commands WHERE run_id=$1 AND id=ANY($2)
+         AND kind IN ('run_task','merge_run') ORDER BY created_at,id",
+    )
+    .bind(run.id)
+    .bind(&locks.commands)
+    .fetch_all(tx.as_mut())
+    .await?;
+    if commands.is_empty() {
+        // The implementation command has finished while a human decision is pending.
+        crate::budgets::gate::release_reservations_for_run_in_tx(tx, run.id, "cancelled", now)
+            .await?;
+    }
+    for id in commands {
+        cancel_command_in_tx(tx, id, actor, now).await?;
+    }
+    let stopped = transition_run_in_tx(
+        tx,
+        &RunTransitionInput {
+            run_id: run.id,
+            expected_status: Some(run.status),
+            expected_revision: Some(run.revision),
+            to: RunStatus::Cancelled,
+            failure_reason: None,
+            failure_feedback: None,
+            failure_message: None,
+            actor,
+            now,
+        },
+    )
+    .await?;
+    // A stale active run must never block, refund or cancel a newer attempt.
+    // Independent Studio jobs may share a task ID and own separate reservations.
+    let block = matches!(task.status, TaskStatus::Running | TaskStatus::Review)
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS(SELECT 1 FROM runs WHERE task_id=$1
+               AND (status IN ('starting','running','waiting_for_approval') OR attempt_number>$2))
+             AND NOT EXISTS(SELECT 1 FROM worker_commands WHERE task_id=$1
+               AND kind IN ('run_task','merge_run') AND status IN ('queued','claimed','running'))",
+        )
+        .bind(task.id)
+        .bind(i64::from(run.attempt_number))
+        .fetch_one(tx.as_mut())
+        .await?;
+    if block {
+        transition_task_in_tx(
+            tx,
+            &TaskTransitionInput {
+                task_id: task.id,
+                expected_status: Some(task.status),
+                expected_revision: Some(task.revision),
+                to: TaskStatus::Blocked,
+                reason: Some("run_stopped".to_owned()),
+                attempt_budget: Some(task.attempt_budget().refund_agent_attempt()),
+                actor,
+                now,
+            },
+        )
+        .await?;
+    }
+    record_audit_in_tx(
+        tx,
+        actor,
+        "run.stopped",
+        Some(task.project_id),
+        "run",
+        run.id,
+        json!({"task_id":task.id, "task_blocked":block, "reason":normalize_reason(reason)}),
+    )
+    .await?;
+    Ok(stopped)
+}
+
+// A requeue gets a different command ID, so a later claim cannot close the old warning.
+async fn close_cancelled_command_pauses(
+    tx: &mut Transaction<'_, Postgres>,
+    command: &WorkerCommandRecord,
+    actor: QueueActor,
+    now: OffsetDateTime,
+) -> Result<(), QueueError> {
+    if command.kind == CommandKind::RunTask {
+        crate::model_defaults::availability::resolve_command_pauses_in_tx(
+            tx,
+            command.id,
+            actor.audit_actor(),
+            now,
+        )
+        .await
+        .map_err(|_| QueueError::Internal("model pause cancellation failed"))?;
+    }
+    Ok(())
+}
+
 /// Cancels a task, its active commands and their active runs atomically and idempotently.
 ///
 /// # Errors
 ///
 /// Returns [`QueueError::NotFound`], [`QueueError::RevisionConflict`], or
 /// [`QueueError::Conflict`] for already-terminal tasks that are not cancelled.
-#[allow(clippy::too_many_lines)]
 pub async fn cancel_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     request: &CancelTaskRequest,
 ) -> Result<crate::queue::model::TaskCancelOutcome, QueueError> {
-    let task = lock_task_in_tx(tx, request.task_id)
-        .await?
-        .ok_or(QueueError::NotFound("task"))?;
+    let locks = lock_cancellation_in_tx(tx, request.task_id).await?;
+    cancel_locked_task_in_tx(tx, request, locks).await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn cancel_locked_task_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    request: &CancelTaskRequest,
+    locks: CancellationLocks,
+) -> Result<crate::queue::model::TaskCancelOutcome, QueueError> {
+    let CancellationLocks {
+        task,
+        commands: active_command_ids,
+    } = locks;
     if let Some(expected) = request.expected_revision
         && expected != task.revision
     {
@@ -1498,12 +1779,23 @@ pub async fn cancel_task_in_tx(
         return Ok(crate::queue::model::TaskCancelOutcome {
             task,
             cancelled_commands: Vec::new(),
+            cancelled_command_count: 0,
             replayed: true,
         });
     }
     if task.status == TaskStatus::Done {
         return Err(QueueError::Conflict("Completed tasks cannot be cancelled."));
     }
+    // A completed implementation command can leave its run waiting for human approval.
+    // The run still owns an agent desk even though no active command points to it.
+    let active_runs: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM runs WHERE task_id = $1 \
+         AND status IN ('starting', 'running', 'waiting_for_approval') ORDER BY id FOR UPDATE",
+    )
+    .bind(task.id)
+    .fetch_all(tx.as_mut())
+    .await?;
+    require_unstarted_merge(tx, &active_runs).await?;
     let reason = normalize_reason(request.reason.as_deref());
     let next = TaskStateMachine::transition(task.status, TaskStatus::Cancelled, task.kind)
         .map_err(|_| QueueError::Conflict("Task cannot be cancelled from its current status."))?;
@@ -1530,55 +1822,55 @@ pub async fn cancel_task_in_tx(
     let mut updated_task = map_task_row(&row)?;
     hydrate_task_dependency(tx.as_mut(), &mut updated_task).await?;
 
-    let active_command_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM worker_commands \
-         WHERE task_id = $1 AND status IN ('queued', 'claimed', 'running') \
-         ORDER BY created_at ASC, id ASC FOR UPDATE",
-    )
-    .bind(task.id)
-    .fetch_all(tx.as_mut())
-    .await?;
-    let mut cancelled_commands = Vec::with_capacity(active_command_ids.len());
+    for run_id in active_runs {
+        transition_run_in_tx(
+            tx,
+            &RunTransitionInput {
+                run_id,
+                expected_status: None,
+                expected_revision: None,
+                to: RunStatus::Cancelled,
+                failure_reason: None,
+                failure_feedback: None,
+                failure_message: None,
+                actor: request.actor,
+                now: request.now,
+            },
+        )
+        .await?;
+    }
+
+    let cancelled_command_count = active_command_ids.len();
+    let mut cancelled_commands = Vec::with_capacity(cancelled_command_count);
     for command_id in active_command_ids {
-        let command = load_command_in_tx(tx, command_id)
-            .await?
-            .ok_or(QueueError::Internal("command reload"))?;
-        if let Some(run_id) = command.run_id {
-            let run = lock_run_in_tx(tx, run_id).await?;
-            if let Some(run) = run
-                && !run.status.is_terminal()
-                && RunStateMachine::can_transition(run.status, RunStatus::Cancelled)
-            {
-                let transition = RunTransitionInput {
-                    run_id: run.id,
-                    expected_status: Some(run.status),
-                    expected_revision: Some(run.revision),
-                    to: RunStatus::Cancelled,
-                    failure_reason: None,
-                    failure_feedback: None,
-                    failure_message: None,
-                    actor: request.actor,
-                    now: request.now,
-                };
-                transition_run_in_tx(tx, &transition).await?;
-            }
-        }
         let update_sql = format!(
             "UPDATE worker_commands SET status = 'cancelled', finished_at = $1, updated_at = $2, \
-             lease_token_hash = NULL \
+             lease_token_hash = CASE WHEN kind IN ('run_task','design.generate') THEN lease_token_hash END \
              WHERE id = $3 AND status IN ('queued', 'claimed', 'running') \
              RETURNING {COMMAND_COLUMNS}"
         );
-        let updated = sqlx::query(sqlx::AssertSqlSafe(update_sql))
+        let row = sqlx::query(sqlx::AssertSqlSafe(update_sql))
             .bind(request.now)
             .bind(request.now)
-            .bind(command.id)
-            .fetch_optional(tx.as_mut())
+            .bind(command_id)
+            .fetch_one(tx.as_mut())
             .await?;
-        if let Some(row) = updated {
-            cancelled_commands.push(map_command_row(&row)?);
+        if matches!(row.try_get::<&str, _>("kind")?, "run_task" | "merge_run") {
+            let command = map_command_row(&row)?;
+            close_cancelled_command_pauses(tx, &command, request.actor, request.now).await?;
+            cancelled_commands.push(command);
         }
     }
+    crate::design::cancel::cancel_task_jobs_in_tx(tx, &task, request.now).await?;
+
+    crate::budgets::gate::release_reservations_for_task_in_tx(
+        tx,
+        task.id,
+        "cancelled",
+        request.now,
+    )
+    .await
+    .map_err(QueueError::from)?;
 
     let mut payload = json!({
         "from_status": task.status.as_str(),
@@ -1609,7 +1901,7 @@ pub async fn cancel_task_in_tx(
         json!({
             "from_status": task.status.as_str(),
             "reason": reason,
-            "cancelled_command_count": cancelled_commands.len(),
+            "cancelled_command_count": cancelled_command_count,
         }),
     )
     .await?;
@@ -1628,6 +1920,7 @@ pub async fn cancel_task_in_tx(
     Ok(crate::queue::model::TaskCancelOutcome {
         task: updated_task,
         cancelled_commands,
+        cancelled_command_count,
         replayed: false,
     })
 }
@@ -1645,7 +1938,7 @@ pub async fn cancel_command_in_tx(
     actor: QueueActor,
     now: OffsetDateTime,
 ) -> Result<crate::queue::model::CommandCancelOutcome, QueueError> {
-    let locked = lock_command_in_tx(tx, command_id)
+    let locked = lock_command_in_tx(tx, command_id, crate::queue::DEFAULT_LEASE_TTL)
         .await?
         .ok_or(QueueError::NotFound("command"))?;
     if locked.record.status == CommandStatus::Cancelled {
@@ -1659,9 +1952,16 @@ pub async fn cancel_command_in_tx(
     {
         return Err(QueueError::Conflict("Command already finished."));
     }
+    if locked.record.kind == CommandKind::MergeRun {
+        let run = locked
+            .record
+            .run_id
+            .ok_or(QueueError::CorruptRow("merge run"))?;
+        require_unstarted_merge(tx, &[run]).await?;
+    }
     let sql = format!(
         "UPDATE worker_commands SET status = 'cancelled', finished_at = $1, updated_at = $2, \
-         lease_token_hash = NULL \
+         lease_token_hash = CASE WHEN kind = 'run_task' THEN lease_token_hash END \
          WHERE id = $3 AND status IN ('queued', 'claimed', 'running') \
          RETURNING {COMMAND_COLUMNS}"
     );
@@ -1677,6 +1977,16 @@ pub async fn cancel_command_in_tx(
         ));
     };
     let command = map_command_row(&row)?;
+    crate::budgets::gate::release_reservations_for_scope_in_tx(
+        tx,
+        command.task_id,
+        command.run_id,
+        "cancelled",
+        now,
+    )
+    .await
+    .map_err(QueueError::from)?;
+    close_cancelled_command_pauses(tx, &locked.record, actor, now).await?;
     record_audit_in_tx(
         tx,
         actor,
@@ -1691,6 +2001,110 @@ pub async fn cancel_command_in_tx(
         command,
         replayed: false,
     })
+}
+
+/// Bind approval to the effective target and verification command without
+/// copying a command (which can include private arguments) into audit metadata.
+pub(crate) fn verification_settings(branch: &str, command: Option<&str>) -> Option<String> {
+    let command = command?.trim();
+    if command.is_empty() || !crate::review::policy::merge_target_permitted(branch) {
+        return None;
+    }
+    // Neither PostgreSQL text field can contain NUL.
+    Some(crate::artifacts::content_sha256(
+        format!("{branch}\0{command}").as_bytes(),
+    ))
+}
+
+/// Return the settings fingerprint only if the task is still eligible. The
+/// caller holds the task row. A pending escalation belongs to its original retry.
+pub(crate) async fn eligible_existing_settings(
+    tx: &mut Transaction<'_, Postgres>,
+    task: &TaskRecord,
+    now: OffsetDateTime,
+) -> Result<Option<String>, QueueError> {
+    let branch = format!("atrium/task-{}", task.id);
+    if task.kind != atrium_core::TaskKind::Implementation
+        || !matches!(task.status, TaskStatus::Backlog | TaskStatus::Ready)
+        || task.pending_approver_id.is_some()
+        || task.needs_attention_reason.is_some()
+        || task.attempts_used >= task.max_attempts
+        || task.infra_attempts >= task.max_infra_attempts
+        || task
+            .branch_name
+            .as_ref()
+            .is_some_and(|name| name != &branch)
+        || !matches!(task.role_key.as_deref(), None | Some("programmer" | "qa"))
+    {
+        return Ok(None);
+    }
+    // A released run retains its original expiry for late accounting. A server
+    // cancellation, however, can still be waiting for the worker to stop.
+    let settings: Option<(String, String)> = sqlx::query_as(
+        "SELECT default_branch, verify_command FROM projects WHERE id=$1 AND status='active' AND deleted_at IS NULL
+         AND btrim(verify_command) <> ''
+         AND NOT EXISTS (SELECT 1 FROM tasks WHERE parent_id=$2 AND deleted_at IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM runs WHERE task_id=$2 AND status IN ('starting','running','waiting_for_approval'))
+         AND NOT EXISTS (SELECT 1 FROM task_escalations WHERE task_id=$2
+             AND escalated_run_id IS NULL AND invalidated_at IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM worker_commands WHERE task_id=$2 AND
+             (status IN ('claimed','running') OR (status='queued' AND kind <> 'run_task')
+              OR (lease_expires_at > $3 AND status NOT IN ('completed','failed'))))",
+    )
+    .bind(task.project_id)
+    .bind(task.id)
+    .bind(now)
+    .fetch_optional(tx.as_mut())
+    .await?;
+    Ok(settings
+        .filter(|(name, _)| name != &branch)
+        .and_then(|(name, command)| verification_settings(&name, Some(&command))))
+}
+
+/// Read the original admission, never an identity supplied in a worker result.
+pub(crate) async fn existing_verification(
+    tx: &mut Transaction<'_, Postgres>,
+    run: Uuid,
+) -> Result<Option<(String, String)>, QueueError> {
+    let admission = sqlx::query_as(
+        "SELECT payload->>'verify_existing_sha', payload->>'verification_settings' FROM worker_commands
+         WHERE run_id=$1 AND kind='run_task' AND payload ? 'verify_existing_sha'",
+    )
+    .bind(run)
+    .fetch_optional(tx.as_mut())
+    .await?;
+    Ok(admission)
+}
+
+pub(crate) async fn verified_existing_head(
+    tx: &mut Transaction<'_, Postgres>,
+    run: Uuid,
+) -> Result<Option<String>, QueueError> {
+    Ok(existing_verification(tx, run).await?.map(|(head, _)| head))
+}
+
+async fn ensure_enqueue_reservation_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    task: &TaskRecord,
+    now: OffsetDateTime,
+) -> Result<(), QueueError> {
+    match crate::budgets::ai::ensure_run_admission_reservation_in_tx(
+        tx,
+        task.project_id,
+        task.id,
+        now,
+    )
+    .await
+    .map_err(QueueError::from)?
+    {
+        BudgetGateDecision::Allow => Ok(()),
+        BudgetGateDecision::Wait => Err(QueueError::BudgetUnavailable(
+            "Task is waiting for AI budget capacity.",
+        )),
+        BudgetGateDecision::Block => Err(QueueError::BudgetUnavailable(
+            "Task is blocked by AI budget limits.",
+        )),
+    }
 }
 
 /// Enqueues a `run_task` command for a `Ready` task idempotently inside a transaction.
@@ -1715,7 +2129,7 @@ pub async fn enqueue_run_task_in_tx(
             "Idempotency key must be 1..=300 characters.",
         ));
     }
-    let payload = normalize_object_payload(&request.payload, MAX_PAYLOAD_BYTES)?;
+    let mut payload = normalize_object_payload(&request.payload, MAX_PAYLOAD_BYTES)?;
     let task = lock_task_in_tx(tx, request.task_id)
         .await?
         .ok_or(QueueError::NotFound("task"))?;
@@ -1755,10 +2169,16 @@ pub async fn enqueue_run_task_in_tx(
             let existing = map_command_row(&row)?;
             if existing.kind == CommandKind::RunTask
                 && existing.project_id == task.project_id
-                && existing.task_id == task.id
+                && existing.task_id == Some(task.id)
                 && existing.priority == priority
                 && existing.payload == payload
             {
+                if matches!(
+                    existing.status,
+                    CommandStatus::Queued | CommandStatus::Claimed | CommandStatus::Running
+                ) {
+                    ensure_enqueue_reservation_in_tx(tx, &task, request.now).await?;
+                }
                 return Ok(EnqueueOutcome {
                     command: existing,
                     replayed: true,
@@ -1780,10 +2200,32 @@ pub async fn enqueue_run_task_in_tx(
         .fetch_optional(tx.as_mut())
         .await?
     {
+        ensure_enqueue_reservation_in_tx(tx, &task, request.now).await?;
         return Ok(EnqueueOutcome {
             command: map_command_row(&row)?,
             replayed: true,
         });
+    }
+
+    // Every new run admission must hold an atomic whole-run (agent + reviewer) reservation before
+    // the command exists; there is no unreserved queue path.
+    ensure_enqueue_reservation_in_tx(tx, &task, request.now).await?;
+
+    // Reservation expiry, budget reconciliation, lease recovery and supervisor
+    // retries may all recreate a command. An adopted task must never implicitly
+    // become builder work. Only a fresh explicit adoption can select another SHA.
+    if payload.get("verify_existing_sha").is_none()
+        && let Some(previous) = sqlx::query_scalar::<_, Json<Value>>(
+            "SELECT payload FROM worker_commands WHERE task_id=$1 AND kind='run_task'
+             AND payload ? 'verify_existing_sha' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(task.id)
+        .fetch_optional(tx.as_mut())
+        .await?
+    {
+        payload = previous.0;
+        payload["ready_revision"] = json!(task.revision);
+        payload["inherited"] = json!(true);
     }
 
     let next_epoch = task
@@ -1918,7 +2360,7 @@ pub async fn enqueue_merge_run_in_tx(
             if existing.kind == CommandKind::MergeRun
                 && existing.run_id == Some(run.id)
                 && existing.project_id == task.project_id
-                && existing.task_id == task.id
+                && existing.task_id == Some(task.id)
                 && existing.priority == priority
                 && existing.payload == payload
             {
@@ -1944,7 +2386,7 @@ pub async fn enqueue_merge_run_in_tx(
             if existing.kind == CommandKind::MergeRun
                 && existing.run_id == Some(run.id)
                 && existing.project_id == task.project_id
-                && existing.task_id == task.id
+                && existing.task_id == Some(task.id)
                 && existing.priority == priority
                 && existing.payload == payload
             {
@@ -2157,6 +2599,28 @@ pub async fn insert_review_decision_in_tx(
     Ok(decision)
 }
 
+/// Re-check the restriction after locking the command. The supervisor may already
+/// own the loop and need this command, so skip a contended loop until the next claim.
+/// Distinguish a locked row from a legacy project that has no loop row yet.
+/// Non-task queues pass `None` even when their job links to a task.
+pub(crate) async fn loop_permits_claim_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    task: Option<Uuid>,
+    now: OffsetDateTime,
+) -> Result<bool, QueueError> {
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=$1 AND status='active' \
+           AND deleted_at IS NULL FOR KEY SHARE SKIP LOCKED) AND COALESCE( \
+           (SELECT state = 'active' AND (only_task_id IS NULL OR \
+             (only_task_id = $2 AND $2 IS NOT NULL AND deadline_at IS NOT NULL AND deadline_at > $3)) \
+            FROM project_loops WHERE project_id = $1 FOR SHARE SKIP LOCKED), \
+           NOT EXISTS(SELECT 1 FROM project_loops WHERE project_id = $1))",
+    )
+    .bind(project_id).bind(task).bind(now).fetch_one(tx.as_mut()).await?;
+    Ok(allowed)
+}
+
 /// Creates a project loop row when missing (idempotent).
 ///
 /// # Errors
@@ -2242,7 +2706,8 @@ fn loop_timestamp_payload(value: OffsetDateTime) -> Option<String> {
 /// stop metadata. Transitioning to `active` sets the repeated-failure streak scope (`started_at`)
 /// when coming from a non-active state, applies an explicit `deadline_at` when supplied, and
 /// otherwise preserves a still-future deadline (shifted by the paused duration for `paused`) while
-/// clearing an elapsed deadline so a resume never immediately re-trips the deadline gate.
+/// clearing an elapsed deadline. A restricted task keeps its absolute deadline across pauses;
+/// after expiry a new deadline must be explicitly supplied before resuming the selected task.
 ///
 /// # Errors
 ///
@@ -2281,6 +2746,44 @@ pub async fn apply_project_loop_transition_in_tx(
         });
     }
 
+    let only_task_id = match options.selection {
+        LoopSelection::Preserve => locked.only_task_id,
+        LoopSelection::Only(id) => Some(id),
+        LoopSelection::All => None,
+    };
+    if locked.only_task_id.is_some()
+        && options.selection == LoopSelection::Preserve
+        && options.deadline_at.is_some()
+        && options.deadline_at != locked.deadline_at
+    {
+        return Err(QueueError::Conflict(
+            "Changing a restricted deadline requires selecting the task again with the current revision.",
+        ));
+    }
+    if options.selection != LoopSelection::Preserve {
+        if state != ProjectLoopState::Active
+            || actor_account_id.is_none()
+            || expected_revision.is_none()
+            || !matches!(
+                locked.state,
+                ProjectLoopState::Paused | ProjectLoopState::Stopped
+            )
+        {
+            return Err(QueueError::Conflict(
+                "Changing task scope requires a versioned operator resume.",
+            ));
+        }
+        let busy: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM worker_commands WHERE project_id=$1 AND status IN ('claimed','running')) \
+             OR EXISTS(SELECT 1 FROM autonomy_sessions WHERE project_id=$1 AND state IN ('starting','running','finalizing'))",
+        ).bind(project_id).fetch_one(tx.as_mut()).await?;
+        if busy {
+            return Err(QueueError::Conflict(
+                "Wait for the project's active work to finish before changing scope.",
+            ));
+        }
+    }
+
     let (next_stop_reason, next_stop_detail, next_stopped_at, next_stopped_by) = if state
         == ProjectLoopState::Stopped
     {
@@ -2311,6 +2814,10 @@ pub async fn apply_project_loop_transition_in_tx(
         ProjectLoopState::Active => {
             if let Some(explicit) = options.deadline_at {
                 Some(explicit)
+            } else if only_task_id.is_some() {
+                // The operator authorized one task until an absolute time. A pause
+                // (manual or scheduled) never grants extra time or clears this limit.
+                locked.deadline_at
             } else {
                 let candidate = match locked.state {
                     ProjectLoopState::Paused => locked.deadline_at.map(|deadline| {
@@ -2329,6 +2836,15 @@ pub async fn apply_project_loop_transition_in_tx(
         }
     };
 
+    if state == ProjectLoopState::Active
+        && only_task_id.is_some()
+        && !next_deadline_at
+            .is_some_and(|until| until > now && until <= now + time::Duration::days(1))
+    {
+        return Err(QueueError::Conflict(
+            "A restricted loop needs a future deadline within 24 hours.",
+        ));
+    }
     let next_started_at =
         if state == ProjectLoopState::Active && locked.state != ProjectLoopState::Active {
             Some(now)
@@ -2339,9 +2855,9 @@ pub async fn apply_project_loop_transition_in_tx(
     let locking_revision =
         i64::try_from(locked.revision).map_err(|_| QueueError::Internal("revision"))?;
     let update_sql = format!(
-        "UPDATE project_loops SET state = $1, revision = revision + 1, updated_by = $2, \
+        "UPDATE project_loops SET state = $1, pause_reason = NULL, pause_detail = NULL, consecutive_configuration_failures = 0, revision = revision + 1, updated_by = $2, \
          paused_by_schedule = false, stop_reason = $3, stop_detail = $4, stopped_at = $5, \
-         stopped_by = $6, deadline_at = $7, started_at = $8, updated_at = $9, \
+         stopped_by = $6, deadline_at = $7, started_at = $8, updated_at = $9, only_task_id = $12, \
          active_autonomy_session_id = CASE WHEN $1 = 'active' \
              THEN active_autonomy_session_id ELSE NULL END \
          WHERE project_id = $10 AND revision = $11 \
@@ -2359,6 +2875,7 @@ pub async fn apply_project_loop_transition_in_tx(
         .bind(now)
         .bind(project_id)
         .bind(locking_revision)
+        .bind(only_task_id)
         .fetch_optional(tx.as_mut())
         .await?;
     let Some(row) = row else {
@@ -2370,6 +2887,9 @@ pub async fn apply_project_loop_transition_in_tx(
     let actor = actor_account_id.map_or(QueueActor::System, QueueActor::User);
     let mut payload = json!({
         "state": updated.state.as_str(),
+        "task_restricted": updated.only_task_id.is_some(),
+        "pause_reason": updated.pause_reason,
+        "pause_detail": updated.pause_detail,
         "previous_state": locked.state.as_str(),
         "revision": updated.revision,
     });
@@ -2417,6 +2937,8 @@ pub async fn apply_project_loop_transition_in_tx(
     append_event_in_tx(tx, &event).await?;
     let mut audit_metadata = json!({
         "state": updated.state.as_str(),
+        "only_task_id": updated.only_task_id,
+        "previous_only_task_id": locked.only_task_id,
         "previous_state": locked.state.as_str(),
         "revision": updated.revision,
     });

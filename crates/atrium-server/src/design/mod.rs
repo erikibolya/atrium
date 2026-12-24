@@ -9,6 +9,11 @@
 //! merge command.
 
 pub(crate) mod artifacts;
+mod availability;
+pub(crate) mod brief_link;
+pub(crate) mod cancel;
+pub(crate) mod generation;
+mod generation_handlers;
 mod handlers;
 pub(crate) mod live_preview;
 pub(crate) mod live_preview_host;
@@ -32,5 +37,5 @@ use crate::AppState;
 
 /// Returns the Design Studio router merged by [`crate::build_router`].
 pub fn router() -> Router<AppState> {
-    handlers::router()
+    handlers::router().merge(generation_handlers::router())
 }

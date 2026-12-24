@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::MAX_PAGE_LIMIT;
 use crate::domain::{TaskKind, TaskStatus};
-use crate::ids::{ProjectId, TaskId, TeamId};
+use crate::ids::{AccountId, ProjectId, TaskId, TeamId};
 use crate::time::Timestamp;
 use crate::validation::{Validate, ValidationIssue, push_bounds, push_bounds_i64};
 
@@ -24,7 +24,9 @@ pub const MAX_BOARD_SEARCH_CHARS: usize = 200;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum BoardTab {
-    /// `backlog` and `ready` work.
+    /// Saved work waiting for explicit queueing.
+    Backlog,
+    /// Ready work, including goals with a ready child and no active child.
     Queued,
     /// `running` and `review` work, plus goals with an active child.
     InProgress,
@@ -38,9 +40,16 @@ pub enum BoardTab {
 
 impl BoardTab {
     /// Default product tabs in display order; `Cancelled` is excluded from default counts/cards.
-    pub const DEFAULT_TABS: [Self; 4] = [Self::Queued, Self::InProgress, Self::Failed, Self::Done];
+    pub const DEFAULT_TABS: [Self; 5] = [
+        Self::Backlog,
+        Self::Queued,
+        Self::InProgress,
+        Self::Failed,
+        Self::Done,
+    ];
     /// Every tab value in deterministic declaration order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Backlog,
         Self::Queued,
         Self::InProgress,
         Self::Failed,
@@ -52,6 +61,7 @@ impl BoardTab {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Backlog => "backlog",
             Self::Queued => "queued",
             Self::InProgress => "in_progress",
             Self::Failed => "failed",
@@ -60,7 +70,7 @@ impl BoardTab {
         }
     }
 
-    /// True for the four default tabs (everything except [`BoardTab::Cancelled`]).
+    /// True for the five default tabs (everything except [`BoardTab::Cancelled`]).
     #[must_use]
     pub const fn is_default(self) -> bool {
         !matches!(self, Self::Cancelled)
@@ -70,6 +80,7 @@ impl BoardTab {
 impl From<atrium_core::board::BoardTab> for BoardTab {
     fn from(value: atrium_core::board::BoardTab) -> Self {
         match value {
+            atrium_core::board::BoardTab::Backlog => Self::Backlog,
             atrium_core::board::BoardTab::Queued => Self::Queued,
             atrium_core::board::BoardTab::InProgress => Self::InProgress,
             atrium_core::board::BoardTab::Failed => Self::Failed,
@@ -82,6 +93,7 @@ impl From<atrium_core::board::BoardTab> for BoardTab {
 impl From<BoardTab> for atrium_core::board::BoardTab {
     fn from(value: BoardTab) -> Self {
         match value {
+            BoardTab::Backlog => Self::Backlog,
             BoardTab::Queued => Self::Queued,
             BoardTab::InProgress => Self::InProgress,
             BoardTab::Failed => Self::Failed,
@@ -97,6 +109,9 @@ impl From<BoardTab> for atrium_core::board::BoardTab {
 /// explicitly includes cancelled cards.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BoardTabCounts {
+    /// Cards placed in the `backlog` tab. Older servers combined saved and ready work.
+    #[serde(default)]
+    pub backlog: u32,
     /// Cards placed in the `queued` tab.
     pub queued: u32,
     /// Cards placed in the `in_progress` tab.
@@ -116,6 +131,7 @@ impl BoardTabCounts {
     #[must_use]
     pub const fn count(&self, tab: BoardTab) -> u32 {
         match tab {
+            BoardTab::Backlog => self.backlog,
             BoardTab::Queued => self.queued,
             BoardTab::InProgress => self.in_progress,
             BoardTab::Failed => self.failed,
@@ -129,7 +145,8 @@ impl BoardTabCounts {
     pub fn is_consistent(&self) -> bool {
         self.total
             == self
-                .queued
+                .backlog
+                .saturating_add(self.queued)
                 .saturating_add(self.in_progress)
                 .saturating_add(self.failed)
                 .saturating_add(self.done)
@@ -142,6 +159,12 @@ impl BoardTabCounts {
 pub struct BoardChildView {
     /// Child task id.
     pub id: TaskId,
+    /// Creator's current display name, omitted for system tasks or when unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_name: Option<String>,
+    /// Account designated to approve this submission before queueing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approver_id: Option<AccountId>,
     /// Original parent link (may point at an intermediate node in a flattened legacy chain).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<TaskId>,
@@ -171,6 +194,12 @@ pub struct BoardChildView {
 pub struct BoardCardView {
     /// Root task id.
     pub id: TaskId,
+    /// Creator's current display name, omitted for system tasks or when unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_name: Option<String>,
+    /// Account designated to approve this submission before queueing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approver_id: Option<AccountId>,
     /// Root title.
     pub title: String,
     /// Root description; omitted when empty.

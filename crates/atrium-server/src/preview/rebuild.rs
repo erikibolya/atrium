@@ -562,12 +562,21 @@ fn limits_within_server_caps(limits: &RenderLimits) -> bool {
 
 async fn adapter_worker_available_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
     adapter: &str,
 ) -> ApiResult<bool> {
-    let rows = sqlx::query("SELECT capabilities FROM workers WHERE revoked_at IS NULL")
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
+    let rows = sqlx::query(
+        "SELECT capabilities FROM workers w WHERE w.revoked_at IS NULL AND NOT w.stale_build
+        AND EXISTS (SELECT 1 FROM agent_tokens t JOIN agent_token_projects tp ON tp.token_id=t.id
+          WHERE t.worker_id=w.id AND tp.project_id=$1 AND t.revoked_at IS NULL
+            AND (t.expires_at IS NULL OR t.expires_at > now())
+            AND ('worker:claim'=ANY(t.scopes) OR 'worker:*'=ANY(t.scopes))
+            AND NOT EXISTS (SELECT 1 FROM agent_token_teams tt WHERE tt.token_id=t.id))",
+    )
+    .bind(project_id)
+    .fetch_all(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
     for row in rows {
         let capabilities: Json<Value> = row
             .try_get("capabilities")
@@ -585,9 +594,16 @@ async fn adapter_worker_available_in_tx(
             .get("renderers")
             .and_then(Value::as_array)
             .is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item.get("name").and_then(Value::as_str) == Some(adapter))
+                items.iter().any(|item| {
+                    item.get("name").and_then(Value::as_str) == Some(adapter)
+                        && item["protocol_versions"]
+                            .as_array()
+                            .is_some_and(|versions| {
+                                versions.iter().any(|v| {
+                                    v == atrium_contracts::renderer::RENDERER_PROTOCOL_VERSION
+                                })
+                            })
+                })
             });
         if has_kind && has_renderer {
             return Ok(true);
@@ -601,7 +617,7 @@ async fn append_rebuild_event_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     event_type: &str,
     project_id: Uuid,
-    task_id: Uuid,
+    task_id: Option<Uuid>,
     worker_id: Option<Uuid>,
     actor: QueueActor,
     payload: Value,
@@ -611,7 +627,7 @@ async fn append_rebuild_event_in_tx(
     now: OffsetDateTime,
 ) -> Result<(), QueueError> {
     let event = NewEvent::new(event_type, Some(project_id), actor, payload, now)
-        .with_links(Some(task_id), None, worker_id)
+        .with_links(task_id, None, worker_id)
         .with_resource(resource_kind, resource_id.to_string(), resource_revision);
     append_event_in_tx(tx, &event).await.map(|_| ())
 }
@@ -624,7 +640,7 @@ async fn record_rebuild_event_audit_api(
     queue_actor: QueueActor,
     action: &str,
     project_id: Uuid,
-    task_id: Uuid,
+    task_id: Option<Uuid>,
     worker_id: Option<Uuid>,
     resource_kind: &str,
     resource_id: Uuid,
@@ -778,7 +794,7 @@ async fn dispatch_rebuild_job_in_tx(
         .await;
     }
     let adapter = job.adapter;
-    if !adapter_worker_available_in_tx(tx, adapter_name(adapter)).await? {
+    if !adapter_worker_available_in_tx(tx, record.project_id, adapter_name(adapter)).await? {
         return mark_unrecoverable_in_tx(
             tx,
             record,
@@ -1016,7 +1032,7 @@ async fn record_requested_event_audit(
     context: &RequestContext,
     actor: &Actor<'_>,
     record: &PreviewRebuildRecord,
-    task_id: Uuid,
+    task_id: Option<Uuid>,
     requeued: bool,
     now: OffsetDateTime,
 ) -> ApiResult<()> {
@@ -1568,7 +1584,7 @@ pub(crate) async fn lock_preview_rebuild_for_design_job(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn record_rebuild_failure_in_tx(
+pub(crate) async fn record_rebuild_failure_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     job: &RenderJobRecord,
     rebuild: &PreviewRebuildRecord,

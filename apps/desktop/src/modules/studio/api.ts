@@ -1,7 +1,11 @@
+import { newIdempotencyKey } from "../../lib/api/idempotency";
 import { isNotFoundError } from "./errors";
+import { protectedPreview } from "./protected-preview";
 import { sanitizeExternalUrl, sanitizePreviewUrl } from "./preview";
 import {
   StudioApiError,
+  type CreateBriefDesignStudyRequest,
+  type CreateBriefDesignStudyResponse,
   type CreateDesignCommentRequest,
   type CreateDesignDecisionRequest,
   type CreateDesignHandoffRequest,
@@ -11,10 +15,15 @@ import {
   type DesignCommentView,
   type DesignDecisionDetailView,
   type DesignDecisionResponse,
+  type DesignGenerationJobView,
+  type DesignGenerationResponse,
   type DesignRenderJobView,
   type DesignRoundView,
+  type DesignStudioActivityView,
+  type DesignStudyBriefLinkView,
   type DesignStudyDetailView,
   type DesignVariantDetailView,
+  type RequestDesignGenerationRequest,
   type RequestDesignRenderRequest,
   type RequestDesignRenderResponse,
   type StudioApi,
@@ -124,14 +133,6 @@ function withBody<T extends object>(value: T): T | undefined {
   return Object.keys(value).length > 0 ? value : undefined;
 }
 
-function defaultIdempotencyKey(): string {
-  const cryptoObj = globalThis.crypto;
-  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
-    return cryptoObj.randomUUID();
-  }
-  return `studio-${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`;
-}
-
 function studySnapshot(study: DesignStudyDetailView, response: StudioTransportResponse): StudioStudySnapshot {
   const revision = typeof study.revision === "number" ? study.revision : 0;
   const etag = response.etag ?? headerValue(response, "etag");
@@ -218,7 +219,7 @@ export function createStudioApi(
   options: StudioApiOptions = {},
 ): StudioApi {
   const preview = options.preview ?? {};
-  const nextKey = options.idempotencyKey ?? defaultIdempotencyKey;
+  const nextKey = options.idempotencyKey ?? newIdempotencyKey;
   const resolveKey = (explicit?: string) => explicit ?? nextKey();
   const base = `/api/v1/projects`;
   const studyBase = (projectId: string, studyId: string) =>
@@ -292,6 +293,8 @@ export function createStudioApi(
   }
 
   const api: StudioApi = {
+    ...(transport.loadPreview && !preview.baseUrl && !preview.previewPath && !preview.screenshotPath
+      ? { loadPreview: transport.loadPreview } : {}),
     async getSession(): Promise<StudioSessionView> {
       const { data } = await send<StudioSessionView>(transport, {
         method: "GET",
@@ -323,6 +326,14 @@ export function createStudioApi(
       });
     },
 
+    async getActivity(projectId: string): Promise<DesignStudioActivityView> {
+      const { data } = await send<DesignStudioActivityView>(transport, {
+        method: "GET",
+        path: `${base}/${encodeURIComponent(projectId)}/design/activity`,
+      });
+      return data;
+    },
+
     async listStudies(
       projectId: string,
       query: StudioListStudiesQuery = {},
@@ -345,16 +356,60 @@ export function createStudioApi(
       input: CreateDesignStudyRequest,
       idempotencyKey?: string,
     ): Promise<StudioStudySnapshot> {
+      // Server auto-approves the brief and queues deterministic automatic generation (2-3
+      // variants); no DesignStudy task row is created.
       const { data, response } = await send<DesignStudyDetailView>(transport, {
         method: "POST",
         path: `${base}/${encodeURIComponent(projectId)}/design/studies`,
         body: withBody({
           title: input.title,
-          ...(input.brief !== undefined ? { brief: input.brief } : {}),
-        }),
+          brief: input.brief,
+          ...(input.source_capture ? { source_capture: input.source_capture } : {}),
+        })!,
         idempotencyKey: resolveKey(idempotencyKey),
       });
       return studySnapshot(data, response);
+    },
+
+    async createStudyFromBrief(
+      projectId: string,
+      briefId: string,
+      input: CreateBriefDesignStudyRequest,
+      idempotencyKey?: string,
+    ): Promise<CreateBriefDesignStudyResponse> {
+      const body: Record<string, unknown> = {
+        brief_revision: input.brief_revision,
+        node_id: input.node_id,
+        screen: input.screen ?? "brief_editor",
+        state: input.state ?? {},
+      };
+      if (input.title !== undefined) body.title = input.title;
+      if (input.brief !== undefined) body.brief = input.brief;
+      const { data } = await send<CreateBriefDesignStudyResponse>(transport, {
+        method: "POST",
+        path: `${base}/${encodeURIComponent(projectId)}/briefs/${encodeURIComponent(
+          briefId,
+        )}/design-studies`,
+        body,
+        idempotencyKey: resolveKey(idempotencyKey),
+      });
+      return data;
+    },
+
+    async getBriefLink(
+      projectId: string,
+      studyId: string,
+    ): Promise<DesignStudyBriefLinkView | null> {
+      try {
+        const { data } = await send<DesignStudyBriefLinkView>(transport, {
+          method: "GET",
+          path: `${studyBase(projectId, studyId)}/brief-link`,
+        });
+        return data;
+      } catch (error) {
+        if (isNotFoundError(error)) return null;
+        throw error;
+      }
     },
 
     async getStudy(projectId: string, studyId: string): Promise<StudioStudySnapshot> {
@@ -472,6 +527,72 @@ export function createStudioApi(
         path: `${studyBase(projectId, studyId)}/renders/${encodeURIComponent(jobId)}`,
       });
       return data;
+    },
+
+    async listGenerationJobs(
+      projectId: string,
+      studyId: string,
+    ): Promise<DesignGenerationJobView[]> {
+      return collectPages<DesignGenerationJobView>(
+        transport,
+        `${studyBase(projectId, studyId)}/generations`,
+        { limit: 50 },
+        (body) => body as CursorPage<DesignGenerationJobView>,
+      );
+    },
+
+    async getGenerationJob(
+      projectId: string,
+      studyId: string,
+      jobId: string,
+    ): Promise<DesignGenerationJobView> {
+      const { data } = await send<DesignGenerationJobView>(transport, {
+        method: "GET",
+        path: `${studyBase(projectId, studyId)}/generations/${encodeURIComponent(jobId)}`,
+      });
+      return data;
+    },
+
+    async requestGeneration(
+      projectId: string,
+      studyId: string,
+      input: RequestDesignGenerationRequest,
+      expectedRevision: number,
+      idempotencyKey?: string,
+    ): Promise<DesignGenerationResponse> {
+      const body: Record<string, unknown> = { expected_revision: expectedRevision };
+      if (input.variant_count !== undefined) body.variant_count = input.variant_count;
+      const { data, response } = await send<DesignGenerationResponse>(transport, {
+        method: "POST",
+        path: `${studyBase(projectId, studyId)}/generations`,
+        body,
+        ifMatch: `W/"${expectedRevision}"`,
+        idempotencyKey: resolveKey(idempotencyKey),
+      });
+      const replayed =
+        Boolean(data?.replayed) ||
+        headerValue(response, "x-atrium-idempotent-replay") === "true";
+      return { ...data, replayed };
+    },
+
+    async retryGeneration(
+      projectId: string,
+      studyId: string,
+      jobId: string,
+      expectedRevision: number,
+      idempotencyKey?: string,
+    ): Promise<DesignGenerationResponse> {
+      const { data, response } = await send<DesignGenerationResponse>(transport, {
+        method: "POST",
+        path: `${studyBase(projectId, studyId)}/generations/${encodeURIComponent(jobId)}/retry`,
+        body: { expected_revision: expectedRevision },
+        ifMatch: `W/"${expectedRevision}"`,
+        idempotencyKey: resolveKey(idempotencyKey),
+      });
+      const replayed =
+        Boolean(data?.replayed) ||
+        headerValue(response, "x-atrium-idempotent-replay") === "true";
+      return { ...data, replayed };
     },
 
     async requestRender(
@@ -673,7 +794,7 @@ export interface StudioFetchTransportOptions {
  */
 export function createFetchTransport(options: StudioFetchTransportOptions = {}): StudioTransport {
   const baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
-  return async (request) => {
+  const transport: StudioTransport = async (request) => {
     const fetchImpl = options.fetchImpl ?? globalThis.fetch;
     if (!fetchImpl) {
       throw new StudioApiError(0, { code: "network_error", message: "fetch is unavailable" });
@@ -717,6 +838,29 @@ export function createFetchTransport(options: StudioFetchTransportOptions = {}):
       headers: responseHeaders,
     };
   };
+  transport.loadPreview = (path, mode, artifacts) => protectedPreview(async (url) => {
+    const response = await (options.fetchImpl ?? globalThis.fetch)(`${baseUrl}${url}`, {
+      method: "GET",
+      credentials: options.credentials ?? "include",
+      headers: await options.headers?.(),
+      redirect: "error",
+    });
+    const content_type = response.headers.get("content-type");
+    const preview_state = response.headers.get("x-atrium-preview-state");
+    if (!response.ok || preview_state !== "available") throw new Error("Preview unavailable");
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length > 16 * 1024 * 1024) throw new Error("Preview too large");
+    let body = "";
+    if (content_type?.startsWith("image/")) {
+      for (let i = 0; i < bytes.length; i += 0x6000) {
+        body += btoa(String.fromCharCode(...bytes.subarray(i, i + 0x6000)));
+      }
+    } else {
+      body = new TextDecoder().decode(bytes);
+    }
+    return { status: response.status, body, content_type, preview_state };
+  }, path, mode, artifacts);
+  return transport;
 }
 
 

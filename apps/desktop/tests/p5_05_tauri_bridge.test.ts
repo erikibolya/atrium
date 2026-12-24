@@ -261,6 +261,12 @@ describe("P5-05 Tauri capture bridge mapping", () => {
     expect(metadata.source).toBe("desktop");
     expect(metadata.task_id).toBe(TASK_ID);
 
+    const request = { request_id: ROUND_ID, question: "Why?", draft: true };
+    await api.conversation!(PROJECT_ID, CAPTURE_ID, request);
+    expect(calls.at(-1)).toEqual({ command: "capture_conversation", args: {
+      profileId: "profile-1", projectId: PROJECT_ID, captureId: CAPTURE_ID, request,
+    } });
+    const approved_draft = { turn_id: ROUND_ID, documentation: "Reviewed", acceptance_criteria: "Verify" };
     const taskResult = await api.createTaskFromCapture({
       capture_id: CAPTURE_ID,
       idempotency_key: "desktop-task:1",
@@ -269,6 +275,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
         kind: "implementation",
         role_key: "orchestrator",
         queue: true,
+        approved_draft,
       },
     });
     expect(taskResult).toEqual({
@@ -288,6 +295,7 @@ describe("P5-05 Tauri capture bridge mapping", () => {
         kind: "implementation",
         role_key: "orchestrator",
         queue: true,
+        approved_draft,
       },
     });
 

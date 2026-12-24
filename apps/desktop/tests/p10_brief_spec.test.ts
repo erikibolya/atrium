@@ -8,6 +8,42 @@ import {
   specCoverage,
 } from "../src/modules/brief/spec";
 import type { BriefWorkspaceView } from "../src/modules/brief/types";
+import { journeyGraph } from "../src/modules/brief/journeyGraph";
+
+it("keeps the selected state in the bounded graph beyond the first 64 entries", () => {
+  const states = Array.from({length: 300}, (_, order) => ({
+    id: `s${order}`, title: `Screen ${order}`, kind: "state", parent_id: "path", order,
+  }));
+  const index = buildSpecIndex({spec_nodes:[
+    {kind:"journey", id:"path", title:"Path", main:states.map(n => n.id)}, ...states,
+  ]});
+  for (const mode of ["path","all"] as const) {
+    const graph = journeyGraph(index, states[299]!, mode);
+    expect(graph.nodes).toHaveLength(64);
+    expect(graph.nodes.at(-1)?.id).toBe("s299");
+    if (mode === "path") {
+      expect(graph.edges).toHaveLength(63);
+      expect(graph.edges.at(-1)).toMatchObject({from:"s298",to:"s299"});
+    }
+  }
+});
+
+it("normalizes search fields once per immutable node and refreshes edited results", () => {
+  let reads = 0;
+  const node = {
+    id: "sample", kind: "state", title: "Test", status: "draft",
+    get summary() { reads++; return "Příliš"; },
+  };
+  const index = buildSpecIndex({spec_nodes: [node]});
+  expect(searchSpecNodes(index, "", {status: "draft"})).toHaveLength(1);
+  expect(reads).toBe(0);
+  expect(searchSpecNodes(index, "PŘÍ")).toHaveLength(1);
+  expect(searchSpecNodes(index, "příliš test")).toHaveLength(1);
+  expect(reads).toBe(1);
+  const edited = buildSpecIndex({spec_nodes: [{...node, summary: "Nový"}]});
+  expect(searchSpecNodes(edited, "příliš")).toHaveLength(0);
+  expect(searchSpecNodes(edited, "NOVÝ")).toHaveLength(1);
+});
 
 function makeWorkspace(): BriefWorkspaceView {
   return {

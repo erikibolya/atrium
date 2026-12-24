@@ -6,6 +6,8 @@ import { PIN_RADIUS_FRACTION } from "@atrium/annotations";
 import {
   CaptureModule,
   annotationColorHex,
+  captureDesignStudyDeepLink,
+  type CaptureCreateDesignStudyRequest,
   type CaptureProvider,
   type CaptureRuntimeContext,
   type DesktopCaptureDraft,
@@ -588,6 +590,21 @@ describe("P5-05 annotation editor UI, geometry, notes, keyboard and CS localizat
 });
 
 describe("P5-05 drafts, upload queue and one-step create actions", () => {
+  it("reports a held capture instead of a successful dispatch", async () => {
+    const api = createFakeApi({ createTask: async input => ({
+      capture_id: input.capture_id, task_id: TASK_ID, task_title: input.request.title,
+      round_id: null, link_kind: "created_task", held: true,
+    }) });
+    renderModule({ provider: createFakeProvider(), api, storage: createFakeStorage(), runtime: makeRuntime() });
+    const user = userEvent.setup();
+    await screen.findByRole("button", { name: /Display 1/ });
+    await user.click(screen.getByTestId("capture-capture-button"));
+    await screen.findByTestId("capture-editor");
+    await user.click(screen.getByTestId("capture-create-task"));
+    await screen.findByTestId("capture-action-result");
+    expect(screen.getByTestId("capture-notice")).toHaveTextContent("Task saved. Awaiting approval.");
+  });
+
   it("saves a draft locally and Create task uploads, queues an orchestrator task and opens it", async () => {
     const provider = createFakeProvider();
     const api = createFakeApi();
@@ -689,8 +706,19 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
     const provider = createFakeProvider();
     const api = createFakeApi();
     const storage = createFakeStorage();
-    const onOpenTask = vi.fn();
-    renderModule({ provider, api, storage, runtime: makeRuntime(), onOpenTask });
+    const studyId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f01";
+    const onOpenDesignStudy = vi.fn();
+    const createDesignStudy = vi.fn(async (request: CaptureCreateDesignStudyRequest) => ({
+      project_id: request.project_id,
+      study_id: studyId,
+      title: request.title,
+      state: "generating",
+      status: "brief_ready",
+      revision: 1,
+      generation_started: true,
+      deep_link: captureDesignStudyDeepLink(request.project_id, studyId),
+    }));
+    renderModule({ provider, api, storage, runtime: makeRuntime(), createDesignStudy, onOpenDesignStudy });
     const user = userEvent.setup();
     await screen.findByRole("button", { name: /Display 1/ });
     await user.click(screen.getByTestId("capture-capture-button"));
@@ -698,20 +726,32 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
     fireEvent.change(screen.getByLabelText("Summary"), {
       target: { value: "Redesign checkout footer" },
     });
+    const surface = screen.getByTestId("capture-surface");
+    mockRect(surface, { left: 0, top: 0, width: 1000, height: 500 });
+    selectTool(/^Rectangle/);
+    fireEvent.pointerDown(surface, { clientX: 100, clientY: 100, button: 0, pointerId: 1 });
+    fireEvent.pointerUp(surface, { clientX: 300, clientY: 200, pointerId: 1 });
+    fireEvent.change(screen.getByLabelText("Note for Rectangle"), {
+      target: { value: "Align footer labels" },
+    });
+    expect(screen.getByTestId("capture-create-study")).toHaveAccessibleDescription(/description and notes/);
 
     await user.click(screen.getByTestId("capture-create-study"));
-    expect(await screen.findByTestId("capture-action-result")).toHaveTextContent(TASK_ID);
-    expect(screen.getByTestId("capture-notice")).toHaveTextContent("Design study created.");
+    expect(await screen.findByTestId("capture-design-study-result")).toHaveTextContent(studyId);
     expect(api.calls.upload).toHaveLength(1);
-    expect(api.calls.createTask[0]).toMatchObject({
+    expect(api.calls.upload[0]?.metadata.annotations).toMatchObject([{ note: "Align footer labels" }]);
+    expect(createDesignStudy.mock.calls[0]?.[0].brief).not.toContain("Align footer labels");
+    expect(api.calls.createTask).toHaveLength(0);
+    expect(createDesignStudy).toHaveBeenCalledWith(expect.objectContaining({
+      project_id: PROJECT_ID,
       capture_id: CAPTURE_ID,
-      request: { title: "Redesign checkout footer", kind: "design_study" },
-    });
-    expect(api.calls.createTask[0]!.request.role_key).toBeUndefined();
-    expect(api.calls.createTask[0]!.request.queue).toBeUndefined();
-    expect(api.calls.createTask[0]!.idempotency_key).toMatch(/^desktop-design_study:/);
-    await user.click(screen.getByTestId("capture-open-task"));
-    expect(onOpenTask).toHaveBeenCalledWith({ projectId: PROJECT_ID, taskId: TASK_ID });
+      round_id: ROUND_ID,
+      title: "Redesign checkout footer",
+      brief: expect.stringContaining("Redesign checkout footer"),
+      idempotency_key: expect.stringMatching(/^desktop-design_study:/),
+    }));
+    await user.click(screen.getByTestId("capture-open-design-study"));
+    expect(onOpenDesignStudy).toHaveBeenCalledWith({ projectId: PROJECT_ID, studyId });
   });
 
   it("shows typed upload errors, retry/cancel queue controls and restores/deletes drafts with confirmation", async () => {
@@ -930,4 +970,348 @@ describe("P5-05 drafts, upload queue and one-step create actions", () => {
     expect(imported.summary).toContain("[REDACTED]");
     expect(JSON.stringify(storage.snapshot())).not.toContain("atr_pat_TEST_");
   });
+});
+
+describe("P9 Capture → design study auto-generation and deep link", () => {
+  const STUDY_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f01";
+
+  function uploadedDraft() {
+    return makeDraft({
+      draft_id: DRAFT_ID,
+      page_title: "Checkout page",
+      summary: "Fix the overlapping checkout button",
+      upload_state: "uploaded",
+      receipt: defaultReceipt(),
+    });
+  }
+
+  it("ignores an earlier study response after changing the capture destination", async () => {
+    const user = userEvent.setup();
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const createDesignStudy = vi.fn(async (request: CaptureCreateDesignStudyRequest) => {
+      await pending;
+      return {
+        project_id: request.project_id,
+        study_id: STUDY_ID,
+        title: request.title,
+        state: "generating",
+        status: "brief_ready",
+        revision: 1,
+        generation_started: true,
+        deep_link: captureDesignStudyDeepLink(request.project_id, STUDY_ID),
+      };
+    });
+    renderModule({
+      storage: createFakeStorage([uploadedDraft()]),
+      initialDraftId: DRAFT_ID,
+      createDesignStudy,
+    });
+    await screen.findByTestId("capture-editor");
+    const action = screen.getByTestId("capture-create-study");
+    expect(action).toBeEnabled();
+    await user.click(action);
+    await waitFor(() => expect(createDesignStudy).toHaveBeenCalledOnce());
+    const project = document.getElementById("capture-project")!;
+    await user.selectOptions(project, "");
+    await act(async () => { finish(); await pending; });
+    expect(project).toHaveValue("");
+    expect(screen.queryByTestId("capture-design-study-result")).toBeNull();
+    expect(screen.queryByTestId("capture-open-design-study")).toBeNull();
+    expect(screen.queryByTestId("capture-notice")).toBeNull();
+    expect(screen.getByTestId("capture-create-study")).toBeEnabled();
+  });
+
+  it("creates a study through the auto-start generation API and makes Open design study the primary deep link", async () => {
+    const user = userEvent.setup();
+    const api = createFakeApi();
+    const storage = createFakeStorage([uploadedDraft()]);
+    let restore!: () => void;
+    const loading = new Promise<void>((resolve) => { restore = resolve; });
+    vi.spyOn(storage, "list").mockImplementationOnce(async () => {
+      await loading;
+      return storage.snapshot();
+    });
+    const onOpenDesignStudy = vi.fn();
+    const createDesignStudy = vi.fn(async (request: CaptureCreateDesignStudyRequest) => ({
+      project_id: request.project_id,
+      study_id: STUDY_ID,
+      title: request.title,
+      state: "generating",
+      status: "brief_ready",
+      revision: 1,
+      generation_started: true,
+      // Even if a caller supplies a legacy task-target link, Capture renders the canonical
+      // Studio study detail deep link and never opens a DesignStudy task.
+      deep_link: `atrium://open?window=hub&project_id=${request.project_id}&task_id=0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03`,
+    }));
+    renderModule({
+      api,
+      storage,
+      runtime: makeRuntime(),
+      initialDraftId: DRAFT_ID,
+      createDesignStudy,
+      onOpenDesignStudy,
+    });
+
+    const action = await screen.findByTestId("capture-create-study");
+    expect(action).toBeDisabled();
+    await user.click(action);
+    expect(createDesignStudy).not.toHaveBeenCalled();
+    await act(async () => { restore(); await loading; });
+    expect(await screen.findByLabelText("Summary")).toHaveValue("Fix the overlapping checkout button");
+    expect(screen.getByTestId("capture-create-study")).toBeEnabled();
+    await user.click(screen.getByTestId("capture-create-study"));
+    await waitFor(() => expect(createDesignStudy).toHaveBeenCalledTimes(1));
+    const request = createDesignStudy.mock.calls[0]![0];
+    expect(request).toMatchObject({
+      project_id: PROJECT_ID,
+      capture_id: CAPTURE_ID,
+      round_id: ROUND_ID,
+      title: "Checkout page",
+    });
+    expect(request.brief).toContain("Fix the overlapping checkout button");
+    expect(request.brief).toContain("Checkout page");
+    expect(request.idempotency_key).toMatch(/^desktop-design_study:/);
+    // Never creates a DesignStudy backing task.
+    expect(api.calls.createTask).toHaveLength(0);
+
+    const result = await screen.findByTestId("capture-design-study-result");
+    expect(result).toHaveAttribute("role", "status");
+    expect(result).toHaveTextContent("Design study created — generating variants");
+    expect(result).toHaveTextContent("Generating variants");
+    expect(result).toHaveTextContent(STUDY_ID);
+    expect(screen.getByTestId("capture-notice")).toHaveTextContent(
+      "Design study created — generating variants",
+    );
+
+    const link = screen.getByTestId("capture-open-design-study");
+    expect(link.tagName).toBe("A");
+    const expectedDeepLink = `atrium://open?window=studio&project_id=${PROJECT_ID}&study_id=${STUDY_ID}`;
+    expect(link).toHaveAttribute("href", expectedDeepLink);
+    expect(link).toHaveAttribute("data-deep-link", expectedDeepLink);
+    expect(link).toHaveAttribute("data-project-id", PROJECT_ID);
+    expect(link).toHaveAttribute("data-study-id", STUDY_ID);
+    expect(link).toHaveTextContent("Open design study");
+    expect(link).toHaveClass("bg-brand");
+    expect(screen.getByRole("link", { name: "Open design study" })).toBe(link);
+
+    await user.click(link);
+    expect(onOpenDesignStudy).toHaveBeenCalledWith({
+      projectId: PROJECT_ID,
+      studyId: STUDY_ID,
+    });
+    expect(api.calls.createTask).toHaveLength(0);
+  });
+
+  it("surfaces a retryable create-study error and reuses the idempotency key on retry", async () => {
+    const user = userEvent.setup();
+    const storage = createFakeStorage([uploadedDraft()]);
+    const createDesignStudy = vi
+      .fn()
+      .mockRejectedValueOnce(apiError(503, "internal_error", { status: 503, retryable: true }))
+      .mockImplementation(async (request: CaptureCreateDesignStudyRequest) => ({
+        project_id: request.project_id,
+        study_id: STUDY_ID,
+        title: request.title,
+        state: "generating",
+        status: "brief_ready",
+        revision: 1,
+        generation_started: true,
+        deep_link: captureDesignStudyDeepLink(request.project_id, STUDY_ID),
+      }));
+    renderModule({
+      api: createFakeApi(),
+      storage,
+      runtime: makeRuntime(),
+      initialDraftId: DRAFT_ID,
+      createDesignStudy,
+    });
+    await screen.findByTestId("capture-editor");
+    await user.click(screen.getByTestId("capture-create-study"));
+    expect(await screen.findByTestId("capture-action-error")).toHaveTextContent(
+      "The server failed to create the design study. Try again later.",
+    );
+    expect(screen.queryByTestId("capture-design-study-result")).toBeNull();
+    await user.click(screen.getByTestId("capture-create-study"));
+    await screen.findByTestId("capture-design-study-result");
+    expect(createDesignStudy).toHaveBeenCalledTimes(2);
+    const firstKey = (createDesignStudy.mock.calls[0]![0] as CaptureCreateDesignStudyRequest)
+      .idempotency_key;
+    const secondKey = (createDesignStudy.mock.calls[1]![0] as CaptureCreateDesignStudyRequest)
+      .idempotency_key;
+    expect(secondKey).toBe(firstKey);
+    await user.click(screen.getByTestId("capture-create-study"));
+    await waitFor(() => expect(createDesignStudy).toHaveBeenCalledTimes(3));
+    const newStudyKey = (createDesignStudy.mock.calls[2]![0] as CaptureCreateDesignStudyRequest)
+      .idempotency_key;
+    expect(newStudyKey).toMatch(/^desktop-design_study:/);
+    expect(newStudyKey).not.toBe(firstKey);
+    expect(await screen.findByTestId("capture-design-study-result")).toHaveTextContent(STUDY_ID);
+  });
+
+  it("renders Czech design-study labels and the deep-link action", async () => {
+    const user = userEvent.setup();
+    const storage = createFakeStorage([uploadedDraft()]);
+    const createDesignStudy = vi.fn(async (request: CaptureCreateDesignStudyRequest) => ({
+      project_id: request.project_id,
+      study_id: STUDY_ID,
+      title: request.title,
+      state: "generating",
+      status: "brief_ready",
+      revision: 1,
+      generation_started: true,
+      deep_link: captureDesignStudyDeepLink(request.project_id, STUDY_ID),
+    }));
+    renderModule({
+      api: createFakeApi(),
+      storage,
+      runtime: makeRuntime(),
+      locale: "cs",
+      initialDraftId: DRAFT_ID,
+      createDesignStudy,
+    });
+    await screen.findByTestId("capture-editor");
+    await user.click(screen.getByRole("button", { name: "Vytvořit designovou studii" }));
+    const link = await screen.findByRole("link", { name: "Otevřít designovou studii" });
+    expect(link).toHaveAttribute(
+      "href",
+      `atrium://open?window=studio&project_id=${PROJECT_ID}&study_id=${STUDY_ID}`,
+    );
+  });
+});
+
+it("discusses the uploaded screenshot in Czech and includes only reviewed changes", async () => {
+  const api = createFakeApi();
+  const turns: import("../src/modules/capture/types").CaptureTurn[] = [];
+  api.conversation = async (project_id, capture_id, request) => {
+    expect([project_id, capture_id]).toEqual([PROJECT_ID, CAPTURE_ID]);
+    if (request) turns.push({ ...request, status: "completed", turn_id: request.request_id,
+      answer: request.draft ? "Zde je návrh" : "Jaký je postup?",
+      ...(request.draft ? { documentation: "Návrh", acceptance_criteria: "Test" } : {}) });
+    return { project_id, capture_id, turns: [...turns] };
+  };
+  const storage = createFakeStorage();
+  renderModule({ api, storage, locale: "cs" });
+  const user = userEvent.setup();
+  await screen.findByRole("button", { name: /Display 1/ });
+  await user.click(screen.getByTestId("capture-capture-button"));
+  await user.click(await screen.findByText("Nahrát a probrat s AI"));
+  expect(await screen.findByAltText(CAPTURE_ID)).toHaveAttribute("src", PNG_DATA_URL);
+  expect(storage.snapshot()[0]?.receipt?.capture_id).toBe(CAPTURE_ID);
+  await user.type(screen.getByRole("textbox", { name: "Otázka ke snímku" }), "Soukromá otázka");
+  await user.click(screen.getByText("Odeslat otázku"));
+  expect(await screen.findByText("Jaký je postup?")).toBeVisible();
+  await user.click(screen.getByText("Navrhnout dokumentaci"));
+  await screen.findByText("Zde je návrh");
+  await user.click(screen.getByText("Zavřít diskusi"));
+  await user.click(screen.getByText("Nahrát a probrat s AI"));
+  expect(await screen.findByText("Soukromá otázka")).toBeVisible();
+  fireEvent.change(screen.getByLabelText("Dokumentace"), { target: { value: "Schváleno" } });
+  fireEvent.change(screen.getByLabelText("Kritéria přijetí"), { target: { value: "Čitelné" } });
+  await user.click(screen.getByLabelText(/Připojit zkontrolovaný/));
+  await user.click(screen.getByTestId("capture-create-task"));
+  await screen.findByTestId("capture-action-result");
+  expect(api.calls.upload).toHaveLength(1);
+  expect(api.calls.createTask[0]?.request.approved_draft).toEqual({ turn_id: turns[1]?.turn_id, documentation: "Schváleno", acceptance_criteria: "Čitelné" });
+  expect(JSON.stringify(api.calls.createTask)).not.toContain("Soukromá");
+});
+
+it("shows cancellation separately and never resends a cancelled question on reopen", async () => {
+  const api = createFakeApi();
+  const questions: string[] = [];
+  api.conversation = async (project_id, capture_id, request) => {
+    if (request) questions.push(request.question);
+    return { project_id, capture_id, turns: [
+      { turn_id: ROUND_ID, question: "Zrušený dotaz", draft: false, status: "cancelled" },
+    ] };
+  };
+  renderModule({ api, locale: "cs" });
+  const user = userEvent.setup();
+  await screen.findByRole("button", { name: /Display 1/ });
+  await user.click(screen.getByTestId("capture-capture-button"));
+  await user.click(await screen.findByText("Nahrát a probrat s AI"));
+  expect(await screen.findByText("Dotaz byl zrušen.")).toBeVisible();
+  expect(screen.getByText("Zrušený dotaz")).toBeVisible();
+  expect(screen.queryByText("Zkusit diskusi znovu")).toBeNull();
+  await user.click(screen.getByText("Zavřít diskusi"));
+  await user.click(screen.getByText("Nahrát a probrat s AI"));
+  expect(await screen.findByText("Dotaz byl zrušen.")).toBeVisible();
+  expect(questions).toEqual([]);
+});
+
+it("keeps task intake usable on AI failure and drops discussion on project changes", async () => {
+  const api = createFakeApi();
+  api.conversation = async () => { throw Error(); };
+  renderModule({ api });
+  const user = userEvent.setup();
+  await screen.findByRole("button", { name: /Display 1/ });
+  await user.click(screen.getByTestId("capture-capture-button"));
+  await user.click(await screen.findByText("Upload and discuss with AI"));
+  expect(await screen.findByText(/AI unavailable/)).toBeVisible();
+  await user.click(screen.getByTestId("capture-create-task"));
+  await screen.findByTestId("capture-action-result");
+  expect(api.calls.createTask[0]?.request.approved_draft).toBeUndefined();
+  fireEvent.change(document.getElementById("capture-project")!, { target: { value: "" } });
+  expect(screen.queryByAltText(CAPTURE_ID)).toBeNull();
+});
+
+it.each([false, true])("retry replaces the draft and requires fresh approval (approve again: %s)", async (approveAgain) => {
+  const api = createFakeApi();
+  const original = { turn_id: ROUND_ID, documentation: "Earlier draft", acceptance_criteria: "Earlier check" };
+  const updated = { turn_id: DRAFT_ID_2, documentation: "Replacement draft", acceptance_criteria: "Replacement check" };
+  let lostRequest: string | undefined;
+  api.conversation = async (project_id, capture_id, request) => {
+    if (request && !lostRequest) {
+      lostRequest = request.request_id;
+      throw Error("response lost");
+    }
+    if (request) expect(request.request_id).toBe(lostRequest);
+    const drafts = request ? [original, updated] : [original];
+    return { project_id, capture_id, turns: drafts.map(d => ({ ...d, question: "Draft", draft: true, status: "completed", answer: "Ready" })) };
+  };
+  renderModule({ api });
+  const user = userEvent.setup();
+  await screen.findByRole("button", { name: /Display 1/ });
+  await user.click(screen.getByTestId("capture-capture-button"));
+  await user.click(await screen.findByText("Upload and discuss with AI"));
+  await screen.findByDisplayValue(original.documentation);
+  await user.click(screen.getByText("Draft documentation"));
+  await screen.findByText(/AI unavailable/);
+  const approve = screen.getByLabelText(/Include the reviewed text/);
+  await user.click(approve);
+  expect(approve).toBeChecked();
+  await user.click(screen.getByText("Retry discussion"));
+  await screen.findByDisplayValue(updated.documentation);
+  expect(approve).not.toBeChecked();
+  if (approveAgain) await user.click(approve);
+  await user.click(screen.getByTestId("capture-create-task"));
+  await screen.findByTestId("capture-action-result");
+  expect(api.calls.createTask[0]?.request.approved_draft).toEqual(approveAgain ? updated : undefined);
+});
+
+it("switching screenshots after approval clears the discussion and the submitted draft", async () => {
+  const api = createFakeApi();
+  const storage = createFakeStorage([
+    makeDraft({ page_title: "First image", upload_state: "uploaded", receipt: defaultReceipt() }),
+    makeDraft({ draft_id: DRAFT_ID_2, page_title: "Other image", upload_state: "uploaded", receipt: { ...defaultReceipt(), capture_id: DRAFT_ID_2 } }),
+  ]);
+  api.conversation = async (project_id, capture_id) => ({ project_id, capture_id, turns: capture_id === CAPTURE_ID ? [{
+    turn_id: ROUND_ID, question: "Private question", draft: true, status: "completed", documentation: "Private draft", acceptance_criteria: "First check",
+  }] : [] });
+  renderModule({ api, storage });
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: /Restore: First image/ }));
+  await user.click(await screen.findByText("Upload and discuss with AI"));
+  await user.click(await screen.findByLabelText(/Include the reviewed text/));
+  expect(screen.getByLabelText(/Include the reviewed text/)).toBeChecked();
+  await user.click(screen.getByRole("button", { name: /Restore: Other image/ }));
+  await user.click(await screen.findByText("Upload and discuss with AI"));
+  expect(await screen.findByAltText(DRAFT_ID_2)).toBeVisible();
+  expect(screen.queryByText("Private question")).toBeNull();
+  expect(screen.queryByDisplayValue("Private draft")).toBeNull();
+  await user.click(screen.getByTestId("capture-create-task"));
+  await screen.findByTestId("capture-action-result");
+  expect(api.calls.createTask[0]?.capture_id).toBe(DRAFT_ID_2);
+  expect(api.calls.createTask[0]?.request.approved_draft).toBeUndefined();
 });

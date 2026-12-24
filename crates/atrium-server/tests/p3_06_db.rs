@@ -632,6 +632,7 @@ async fn audit_completion_persists_redacted_report_done_no_review_merge_and_repl
     let non_audit_outcome = record_audit_report_after_completion(
         &mut tx,
         &atrium_server::queue::CompletionContext {
+            queue_config: atrium_server::queue::QueueConfig::default(),
             command_id: Uuid::now_v7(),
             project_id: fixture.project,
             task_id: fixture.task_id,
@@ -1393,7 +1394,7 @@ async fn remediation_archived_isolation_and_generated_task_queue_claim() {
         .await
         .expect("claim generated task")
         .expect("generated task claimed");
-    assert_eq!(claimed.command.task_id, generated_task);
+    assert_eq!(claimed.command.task_id, Some(generated_task));
     assert_eq!(claimed.command.kind, CommandKind::RunTask);
     let generated_run_id = claimed.run.as_ref().expect("generated run").id;
     let generated_task_status: String =

@@ -881,8 +881,19 @@ async fn artifact_worker_upload_is_lease_bound_scope_safe_and_redacted() {
     .unwrap();
     let expired = upload_worker_artifact(&app, &agent_headers, &worker_parts(&run, None)).await;
     expired.assert_error(StatusCode::CONFLICT, "lease_lost");
+    // A long legacy lease also expires before recovery.
     sqlx::query(
-        "UPDATE worker_commands SET lease_expires_at = now() + interval '10 minutes' WHERE id = $1",
+        "UPDATE worker_commands SET lease_expires_at = now() + interval '90 minutes', \
+         updated_at = now() - interval '3 minutes' WHERE id = $1",
+    )
+    .bind(run.command_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let expired = upload_worker_artifact(&app, &agent_headers, &worker_parts(&run, None)).await;
+    expired.assert_error(StatusCode::CONFLICT, "lease_lost");
+    sqlx::query(
+        "UPDATE worker_commands SET lease_expires_at = now() + interval '10 minutes', updated_at = now() WHERE id = $1",
     )
     .bind(run.command_id)
     .execute(&app.pool)

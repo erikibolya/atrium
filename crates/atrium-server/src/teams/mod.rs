@@ -708,6 +708,9 @@ async fn list_teams(
         team_columns()
     ));
     builder.push_bind(project_id);
+    if let Some(teams) = principal.allowed_team_ids() {
+        builder.push(" AND t.id=ANY(").push_bind(teams).push(")");
+    }
     if let Some(cursor) = cursor {
         builder
             .push(" AND (t.created_at, t.id) < (")
@@ -848,6 +851,9 @@ async fn get_team(
     let actor = require_actor(&principal)?;
     let project_id = parse_path_uuid(&project_id)?;
     let team_id = parse_path_uuid(&team_id)?;
+    if !principal.allows_team(Some(team_id)) {
+        return Err(ApiError::not_found());
+    }
     let mut connection = state
         .pool()
         .acquire()
@@ -986,6 +992,20 @@ async fn archive_team(
     let team = lock_team_in_tx(&mut tx, project_id, team_id, false).await?;
     if team.is_default {
         return Err(conflict_error("Default team cannot be archived."));
+    }
+    let has_system_orchestrator: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent_instances \
+         WHERE project_id = $1 AND team_id = $2 AND system_managed)",
+    )
+    .bind(project_id)
+    .bind(team_id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    if has_system_orchestrator {
+        return Err(conflict_error(
+            "A team containing the system-managed Orchestrator cannot be archived.",
+        ));
     }
     if team.archived_at.is_some() {
         tx.commit().await.map_err(|error| database_error(&error))?;
@@ -1196,6 +1216,41 @@ async fn delete_team(
                     "boosts": team.boost_count,
                 })),
         );
+    }
+    // Cascading the last grant would turn a team credential into a
+    // project-wide credential. ON DELETE SET NULL would also make historical
+    // run assignments indistinguishable from intentionally shared roles.
+    let referenced: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM personal_access_token_teams g
+            JOIN personal_access_tokens p ON p.id=g.token_id
+            WHERE g.team_id=$1 AND p.revoked_at IS NULL)
+          OR EXISTS(SELECT 1 FROM agent_token_teams g JOIN agent_tokens a ON a.id=g.token_id
+            WHERE g.team_id=$1 AND a.revoked_at IS NULL)
+          OR EXISTS(SELECT 1 FROM runs WHERE agent_team_id=$1 OR reviewer_team_id=$1)
+          OR EXISTS(SELECT 1 FROM knowledge_documents WHERE team_id=$1)",
+    )
+    .bind(team_id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    if referenced {
+        return Err(conflict_error(
+            "This team still has token grants, run history or knowledge. Archive it to preserve access restrictions.",
+        ));
+    }
+    let has_system_orchestrator: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent_instances \
+         WHERE project_id = $1 AND team_id = $2 AND system_managed)",
+    )
+    .bind(project_id)
+    .bind(team_id)
+    .fetch_one(tx.as_mut())
+    .await
+    .map_err(|error| database_error(&error))?;
+    if has_system_orchestrator {
+        return Err(conflict_error(
+            "The system-managed Orchestrator's team cannot be deleted.",
+        ));
     }
     let active_teams: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM teams WHERE project_id = $1 AND archived_at IS NULL",

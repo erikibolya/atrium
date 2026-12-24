@@ -276,12 +276,15 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 /// Prior automatic review rejection signatures, newest first.
 ///
-/// A human decision breaks the automatic feedback chain at the persistence layer; callers only
-/// include the consecutive automatic rejections after that boundary.
+/// A substantive human decision ends the automatic history. A synthetic unblock
+/// only starts a new streak; older signatures remain in the distinct count.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewFeedbackHistory {
     /// Signatures of prior automatic rejections, newest first.
     pub signatures: Vec<String>,
+    /// Older signatures separated by a streak reset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_reset: Vec<String>,
 }
 
 impl ReviewFeedbackHistory {
@@ -290,6 +293,7 @@ impl ReviewFeedbackHistory {
     pub fn new(signatures_newest_first: Vec<String>) -> Self {
         Self {
             signatures: signatures_newest_first,
+            before_reset: Vec::new(),
         }
     }
 
@@ -299,7 +303,10 @@ impl ReviewFeedbackHistory {
         let mut signatures = Vec::with_capacity(self.signatures.len() + 1);
         signatures.push(signature.into());
         signatures.extend(self.signatures.iter().cloned());
-        Self { signatures }
+        Self {
+            signatures,
+            before_reset: self.before_reset.clone(),
+        }
     }
 
     /// Counts consecutive prior signatures equal to `signature` from the newest entry.
@@ -341,7 +348,7 @@ impl ReviewFeedbackHistory {
         {
             distinct.insert(current);
         }
-        for prior in &self.signatures {
+        for prior in self.signatures.iter().chain(&self.before_reset) {
             distinct.insert(prior.as_str());
         }
 
@@ -362,10 +369,14 @@ pub struct ReviewFeedbackLimits {
 }
 
 impl ReviewFeedbackLimits {
-    /// Safe defaults matching `AgentAtrium`: `(1, 4, 2)`.
+    /// Safe defaults tuned for autonomous review iteration: `(1, 12, 2)`.
+    ///
+    /// A repeated identical signature still stalls immediately after one repeat and two
+    /// independent blockers still split, while progressing review rounds can continue through
+    /// up to twelve distinct feedback signatures before requiring human unblocking.
     pub const DEFAULT: Self = Self {
         same_signature_limit: 1,
-        max_distinct_attempts: 4,
+        max_distinct_attempts: 12,
         multiple_blocker_limit: 2,
     };
 }
@@ -379,7 +390,7 @@ impl Default for ReviewFeedbackLimits {
 /// Extra agent attempts automatically granted for a progressing review rejection.
 pub const REVIEW_PROGRESS_EXTENSION_STEP: u32 = 2;
 /// Hard cap for automatic review-progress attempt extensions.
-pub const REVIEW_PROGRESS_EXTENSION_CAP: u32 = 10;
+pub const REVIEW_PROGRESS_EXTENSION_CAP: u32 = 24;
 
 /// Returns the extended `max_attempts` when a new, progressing reviewer rejection has exhausted
 /// the agent budget and remains within the same-signature, blocker and distinct-signature limits.
@@ -460,6 +471,10 @@ impl fmt::Display for ReviewFeedbackAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewFeedbackReason {
+    /// A prerequisite can only be supplied by a human.
+    ExternalDependency,
+    /// Repeated recoveries have failed; offer a split to a human.
+    ScopeBudgetEscalation,
     /// Feedback changed (or is under the limits); return to `Ready`.
     NewFeedback,
     /// The same signature repeated beyond the configured limit.
@@ -481,6 +496,8 @@ impl ReviewFeedbackReason {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ExternalDependency => "external_dependency",
+            Self::ScopeBudgetEscalation => "scope_budget_escalation",
             Self::NewFeedback => "new_feedback",
             Self::SameSignature => "same_signature",
             Self::DistinctSignatureLimit => "distinct_signature_limit",
@@ -499,8 +516,16 @@ impl fmt::Display for ReviewFeedbackReason {
 }
 
 /// Inputs for one deterministic review-feedback decision.
+// Evidence, configuration and both budgets are independent and may coincide.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewFeedbackInput {
+    /// Required evidence cannot be produced by another implementation run.
+    #[serde(default)]
+    pub requires_human_evidence: bool,
+    /// Committed recovery unblocks for this task, across streak resets.
+    #[serde(default)]
+    pub prior_recovery_unblocks: u32,
     /// Composable feedback signature for the current rejection.
     pub signature: Option<String>,
     /// Number of times the current signature has repeated, including this rejection.
@@ -520,6 +545,8 @@ pub struct ReviewFeedbackInput {
 impl Default for ReviewFeedbackInput {
     fn default() -> Self {
         Self {
+            requires_human_evidence: false,
+            prior_recovery_unblocks: 0,
             signature: None,
             same_signature_repeat: 1,
             distinct_signatures: 1,
@@ -575,11 +602,71 @@ impl ReviewResolution {
 pub struct ReviewFeedbackPolicy;
 
 impl ReviewFeedbackPolicy {
+    /// Lifetime limit on unattended review recoveries per task.
+    pub const RECOVERY_LIMIT: u32 = 2;
+
+    /// Stable reasons where a normal queue action would bypass review recovery.
+    #[must_use]
+    pub fn is_review_block(reason: Option<&str>) -> bool {
+        matches!(
+            reason,
+            Some(
+                "same_signature"
+                    | "distinct_signature_limit"
+                    | "multiple_blockers"
+                    | "agent_budget"
+                    | "max_attempts"
+                    | "external_dependency"
+                    | "scope_budget_escalation"
+            )
+        )
+    }
+
+    /// These blocks require explicit guidance even with remaining budget.
+    #[must_use]
+    pub fn requires_guidance(reason: Option<&str>) -> bool {
+        matches!(
+            reason,
+            Some("external_dependency" | "scope_budget_escalation")
+        )
+    }
+
+    /// A reserved finding category or an explicit sentence requesting owner evidence.
+    /// Do not infer this from references to builds, digests, missing tests or documents.
+    #[must_use]
+    pub fn requires_human_evidence(text: &str) -> bool {
+        if text.trim_start().starts_with("[requires_human_evidence]") {
+            return true;
+        }
+        text.split(['.', '!', '?', ';', '\n']).any(|sentence| {
+            let normalized = sentence
+                .trim_start_matches([' ', '-', '*', '\t'])
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            [
+                "deployment-owner evidence is required",
+                "requires deployment-owner evidence",
+                "deployment-owner evidence required",
+                "only the deployment owner can provide",
+                "owner-supplied evidence is required",
+            ]
+            .iter()
+            .any(|phrase| {
+                normalized
+                    .strip_prefix(phrase)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', ':', ',']))
+            })
+        })
+    }
+
     /// Evaluates one review rejection deterministically.
     ///
     /// Evaluation order is deliberate:
     ///
-    /// 1. Invalid reviewer configuration/evidence or an exhausted spend budget blocks for a human.
+    /// 1. Invalid configuration, external evidence or exhausted spend blocks for a human.
+    ///    After two recoveries, a further stall or agent exhaustion recommends a split.
     /// 2. Multiple independent blockers split immediately.
     /// 3. A repeated signature beyond `same_signature_limit` splits as stalled.
     /// 4. Too many distinct signatures splits as unbounded review churn.
@@ -619,6 +706,14 @@ impl ReviewFeedbackPolicy {
             );
         }
 
+        if input.requires_human_evidence {
+            return decision(
+                ReviewFeedbackAction::Block,
+                ReviewFeedbackReason::ExternalDependency,
+                TaskStatus::Blocked,
+            );
+        }
+
         if input.budget_exhausted {
             return decision(
                 ReviewFeedbackAction::Block,
@@ -627,42 +722,39 @@ impl ReviewFeedbackPolicy {
             );
         }
 
+        let stalled = |reason| {
+            if input.prior_recovery_unblocks >= Self::RECOVERY_LIMIT {
+                decision(
+                    ReviewFeedbackAction::Split,
+                    ReviewFeedbackReason::ScopeBudgetEscalation,
+                    TaskStatus::Blocked,
+                )
+            } else if reason == ReviewFeedbackReason::AgentBudget {
+                decision(ReviewFeedbackAction::Block, reason, TaskStatus::Blocked)
+            } else {
+                decision(ReviewFeedbackAction::Split, reason, TaskStatus::Blocked)
+            }
+        };
         if limits.multiple_blocker_limit > 0
             && i64::from(blockers) >= i64::from(limits.multiple_blocker_limit)
         {
-            return decision(
-                ReviewFeedbackAction::Split,
-                ReviewFeedbackReason::MultipleBlockers,
-                TaskStatus::Blocked,
-            );
+            return stalled(ReviewFeedbackReason::MultipleBlockers);
         }
 
         if limits.same_signature_limit >= 0
             && i64::from(repeat) > i64::from(limits.same_signature_limit)
         {
-            return decision(
-                ReviewFeedbackAction::Split,
-                ReviewFeedbackReason::SameSignature,
-                TaskStatus::Blocked,
-            );
+            return stalled(ReviewFeedbackReason::SameSignature);
         }
 
         if limits.max_distinct_attempts > 0
             && i64::from(distinct) > i64::from(limits.max_distinct_attempts)
         {
-            return decision(
-                ReviewFeedbackAction::Split,
-                ReviewFeedbackReason::DistinctSignatureLimit,
-                TaskStatus::Blocked,
-            );
+            return stalled(ReviewFeedbackReason::DistinctSignatureLimit);
         }
 
         if input.agent_budget_exhausted {
-            return decision(
-                ReviewFeedbackAction::Block,
-                ReviewFeedbackReason::AgentBudget,
-                TaskStatus::Blocked,
-            );
+            return stalled(ReviewFeedbackReason::AgentBudget);
         }
 
         decision(

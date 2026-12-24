@@ -1075,7 +1075,8 @@ async fn needs_attention_matches_board_snapshot_and_redacts_details() {
         &review_task.to_string(),
         "awaiting_human_review"
     ));
-    assert!(reason_for(
+    // Legacy DesignStudy tasks are hidden from the needs-attention task projection.
+    assert!(!reason_for(
         &design_task.to_string(),
         "design_decision_pending"
     ));

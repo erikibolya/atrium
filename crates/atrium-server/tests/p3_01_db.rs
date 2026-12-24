@@ -434,7 +434,7 @@ async fn publish_vs_claim_race_keeps_plan_order_and_single_active_run() {
         claimed.command.id, first_command,
         "worker claims the published plan's first command"
     );
-    assert_eq!(claimed.command.task_id, t1);
+    assert_eq!(claimed.command.task_id, Some(t1));
     let _ = tick_result;
     let active_runtime_dup: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM ( \
@@ -655,7 +655,7 @@ async fn project_pause_resume_and_drain_filter_claims_and_emit_drain_once() {
         .await
         .expect("claim")
         .expect("claimed");
-    assert_eq!(claimed1.command.task_id, task1);
+    assert_eq!(claimed1.command.task_id, Some(task1));
     let claimed2 = queue
         .claim_next(&ClaimContext {
             available_slots: 2,
@@ -664,7 +664,7 @@ async fn project_pause_resume_and_drain_filter_claims_and_emit_drain_once() {
         .await
         .expect("claim2")
         .expect("claimed2");
-    assert_eq!(claimed2.command.task_id, task2);
+    assert_eq!(claimed2.command.task_id, Some(task2));
 
     // Pause stops new claims; active runs stay active.
     let paused = service
@@ -1060,8 +1060,21 @@ async fn budget_wait_keeps_task_ready_cancels_queued_command_and_clears_on_raise
     .expect("queued after");
     assert_eq!(queued_after, 1);
 
-    // Task-level cap blocks for attention through the same gate.
+    // Task-level cap blocks for attention through the same gate. Queue the task while it is
+    // still admissible (every new queue admission now reserves capacity before the command
+    // exists), then apply the task cap and spend so the supervisor gates the queued task.
     let task2 = seed_ready_task(pool, project, "B2", 0, 4).await;
+    queue
+        .queue_task(&QueueTaskRequest {
+            task_id: task2,
+            expected_revision: None,
+            payload: Some(json!({})),
+            priority: None,
+            actor: QueueActor::User(account),
+            now: fixed(4),
+        })
+        .await
+        .expect("prequeue task2");
     limits
         .replace_limits(
             project,
@@ -1086,7 +1099,8 @@ async fn budget_wait_keeps_task_ready_cancels_queued_command_and_clears_on_raise
         &mut tx,
         &NewSpendEntry {
             project_id: project,
-            task_id: task2,
+            task_id: Some(task2),
+            design_generation_job_id: None,
             run_id: None,
             attempt: None,
             source: "test_adjustment".to_owned(),
@@ -1103,17 +1117,7 @@ async fn budget_wait_keeps_task_ready_cancels_queued_command_and_clears_on_raise
     .await
     .expect("spend2");
     tx.commit().await.expect("commit spend2");
-    // Queue it through the P2 path, then let the supervisor gate it to Blocked.
-    let _ = queue
-        .queue_task(&QueueTaskRequest {
-            task_id: task2,
-            expected_revision: None,
-            payload: Some(json!({})),
-            priority: None,
-            actor: QueueActor::User(account),
-            now: fixed(4),
-        })
-        .await;
+    // Let the supervisor gate the queued task to Blocked.
     let blocked = service.tick(fixed(5)).await.expect("block tick");
     let blocked_plan = blocked.plan.expect("blocked plan");
     let blocked_entry = blocked_plan

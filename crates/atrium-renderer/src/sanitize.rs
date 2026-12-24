@@ -152,7 +152,7 @@ pub fn sanitize_html(
         }
         if rest.starts_with("<!") || rest.starts_with("<?") {
             state.removed("removed HTML declaration/processing instruction");
-            index = find_tag_end(input, index + 2).unwrap_or(bytes.len());
+            index = after_declaration(input, index);
             continue;
         }
         if rest.starts_with("</") {
@@ -271,7 +271,7 @@ pub fn sanitize_html(
                 match attr_lower.as_str() {
                     "rel" => is_stylesheet = decoded.trim().eq_ignore_ascii_case("stylesheet"),
                     "href" => {
-                        if is_safe_local_url(&decoded, false) {
+                        if is_safe_local_url(&decoded, false) && asset_path(&decoded).is_some() {
                             href = Some(decoded.trim().to_owned());
                         } else {
                             rejected = true;
@@ -348,7 +348,9 @@ pub fn sanitize_html(
                 continue;
             }
             if matches!(attr_lower.as_str(), "href" | "src") {
-                if !is_safe_local_url(&decoded, attr_lower == "href") {
+                if !is_safe_local_url(&decoded, attr_lower == "href")
+                    || asset_path(&decoded).is_none()
+                {
                     state.removed("stripped unsafe or external URL");
                     continue;
                 }
@@ -425,6 +427,12 @@ fn find_comment_end(input: &str, start: usize) -> Option<usize> {
     input[start + 4..]
         .find("-->")
         .map(|offset| start + 4 + offset + 3)
+}
+
+// A stray `>` would be escaped as text before the root, so upload inspection
+// would classify the sanitized document as plain text.
+fn after_declaration(input: &str, start: usize) -> usize {
+    find_tag_end(input, start + 2).map_or(input.len(), |end| end + 1)
 }
 
 fn find_tag_end(input: &str, start: usize) -> Option<usize> {
@@ -1201,6 +1209,66 @@ fn find_top_level_brace(content: &str) -> Option<usize> {
     None
 }
 
+fn asset_path(reference: &str) -> Option<&str> {
+    let (main, fragment) = reference.split_once('#').unwrap_or((reference, ""));
+    let (path, query) = main.split_once('?').unwrap_or((main, ""));
+    let simple = |s: &str| {
+        s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    };
+    if fragment.len() > 128 || !fragment.split(':').all(simple) {
+        return None;
+    }
+    if !query.is_empty() {
+        let version = query.strip_prefix("v=")?;
+        if version.is_empty() || version.len() > 64 || !simple(version) {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+// Keep network-capable CSS out of sanitized output. The desktop can resolve the
+// inert marker against the stylesheet's own manifest, including sibling folders.
+fn inert_rasters(value: &str) -> Option<String> {
+    use std::fmt::Write;
+    let lower = value.to_ascii_lowercase();
+    let mut output = String::new();
+    let mut cursor = 0;
+    while let Some(index) = lower[cursor..].find("url(") {
+        let start = cursor + index;
+        output.push_str(&value[cursor..start]);
+        let (raw, rest) = value[start + 4..].split_once(')')?;
+        let raw = raw.trim();
+        let reference = match raw.as_bytes().first()? {
+            b'"' => raw.strip_prefix('"')?.strip_suffix('"')?,
+            b'\'' => raw.strip_prefix('\'')?.strip_suffix('\'')?,
+            _ => raw,
+        };
+        let path = asset_path(reference)?;
+        if path.len() > 1024
+            || path.starts_with('/')
+            || !path
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"./_-".contains(&c))
+            || !matches!(
+                path.rsplit_once('.')?.1.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp"
+            )
+        {
+            return None;
+        }
+        output.push_str("var(--atrium-raster-");
+        for byte in path.bytes() {
+            write!(output, "{byte:02x}").ok()?;
+        }
+        output.push(')');
+        cursor = value.len() - rest.len();
+    }
+    output.push_str(&value[cursor..]);
+    Some(output)
+}
+
 fn sanitize_declaration_list(content: &str, state: &mut Sanitizer) -> String {
     let mut output = String::new();
     let mut pieces = Vec::new();
@@ -1229,6 +1297,11 @@ fn sanitize_declaration_list(content: &str, state: &mut Sanitizer) -> String {
             state.removed("stripped unsafe CSS value");
             continue;
         }
+        let Some(resolved) = inert_rasters(value) else {
+            state.removed("stripped unsafe CSS asset");
+            continue;
+        };
+        let value = resolved.as_str();
         let combined = format!("{property}:{value}");
         if css_text_is_dangerous(&combined) {
             state.removed("stripped unsafe CSS declaration");
@@ -1449,7 +1522,7 @@ pub fn sanitize_svg(
         }
         if rest.starts_with("<!") || rest.starts_with("<?") {
             state.removed("removed SVG declaration/processing instruction");
-            index = find_tag_end(input, index + 2).unwrap_or(bytes.len());
+            index = after_declaration(input, index);
             continue;
         }
         if rest.starts_with("</") {

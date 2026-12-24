@@ -166,7 +166,7 @@ describe("DropdownMenu", () => {
     expect(edit).toHaveClass("data-[highlighted]:bg-hover");
     expect(remove).toHaveClass("text-danger");
     const menu = screen.getByRole("menu");
-    expect(menu).toHaveClass("bg-overlay", "border-default");
+    expect(menu).toHaveClass("bg-overlay", "border-default", "z-[var(--atrium-z-dropdown)]");
     await user.click(edit);
     expect(onEdit).toHaveBeenCalledTimes(1);
     await waitFor(() => {
@@ -202,6 +202,46 @@ describe("DropdownMenu", () => {
     await waitFor(() => {
       expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     });
+  });
+
+  it("elevates and keeps pointer events for menus opened inside a modal dialog", async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    render(
+      <Dialog open>
+        <DialogContent>
+          <DialogTitle>Settings</DialogTitle>
+          <DropdownMenu>
+            <DropdownMenuTrigger>Theme</DropdownMenuTrigger>
+            <DropdownMenuContent>
+              <DropdownMenuItem onSelect={onSelect}>Atrium Light</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </DialogContent>
+      </Dialog>,
+    );
+    const trigger = screen.getByRole("button", { name: "Theme" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    const menu = await screen.findByRole("menu");
+    expect(menu).toHaveClass("z-[var(--atrium-z-modal)]", "pointer-events-auto");
+    expect(menu).not.toHaveClass("z-[var(--atrium-z-dropdown)]");
+    await user.keyboard("{ArrowDown}");
+    await user.keyboard("{Enter}");
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
   });
 });
 

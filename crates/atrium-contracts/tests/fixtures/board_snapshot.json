@@ -4,6 +4,7 @@
   "as_of_seq": 42,
   "server_time": "2026-12-15T12:35:56.789Z",
   "counts": {
+    "backlog": 0,
     "queued": 1,
     "in_progress": 1,
     "failed": 0,

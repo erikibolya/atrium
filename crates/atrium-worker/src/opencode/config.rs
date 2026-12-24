@@ -8,6 +8,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use atrium_contracts::model_defaults::parse_model_reference;
 use base64::Engine as _;
 
 use url::Url;
@@ -158,6 +159,8 @@ impl Default for OpenCodeProcessConfig {
 /// [`SecretValue`], which redacts itself.
 #[derive(Debug, Clone)]
 pub struct OpenCodeConfig {
+    /// Per-run guard policy, absent on every non-programmer session.
+    pub modulator: Option<super::Activation>,
     /// Base URL of the local `OpenCode` HTTP server (plain `http://`; loopback by default).
     pub base_url: String,
     /// Basic-auth username (default `opencode`).
@@ -239,6 +242,7 @@ impl Default for OpenCodeConfig {
             legacy_health_path: LEGACY_HEALTH_PATH.to_owned(),
             event_path: DEFAULT_EVENT_PATH.to_owned(),
             legacy_event_path: LEGACY_EVENT_PATH.to_owned(),
+            modulator: None,
             owner_config_dir: None,
             event_mode: EventMode::Sse,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -537,7 +541,7 @@ impl ResolvedConfig {
             ));
         }
         if let Some(model) = config.model.as_deref() {
-            parse_model_ref(model)?;
+            validate_model_ref(model)?;
         }
         if let Some(agent) = config.agent.as_deref()
             && agent.trim().is_empty()
@@ -634,6 +638,32 @@ pub(crate) struct ModelRef {
 }
 
 impl ModelRef {
+    /// Canonical normalized reference (`provider/id` with optional `#variant`) with every
+    /// component trimmed.
+    pub(crate) fn canonical(&self) -> String {
+        let mut value = format!("{}/{}", self.provider_id, self.id);
+        if let Some(variant) = self.variant.as_deref() {
+            value.push('#');
+            value.push_str(variant);
+        }
+        value
+    }
+
+    /// True when both references identify the same provider (case-insensitive after trim).
+    pub(crate) fn same_provider(&self, other: &Self) -> bool {
+        self.provider_id.eq_ignore_ascii_case(&other.provider_id)
+    }
+
+    /// True when both references identify the same model id (case-insensitive after trim).
+    pub(crate) fn same_model(&self, other: &Self) -> bool {
+        self.id.eq_ignore_ascii_case(&other.id)
+    }
+
+    /// True when both references identify the same provider and model (ignoring `#variant`).
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+        self.same_provider(other) && self.same_model(other)
+    }
+
     pub(crate) fn parse(value: &str) -> Result<Self, OpenCodeError> {
         let trimmed = value.trim();
         if trimmed.is_empty() {
@@ -673,4 +703,132 @@ impl ModelRef {
 
 pub(crate) fn parse_model_ref(value: &str) -> Result<ModelRef, OpenCodeError> {
     ModelRef::parse(value)
+}
+
+/// Normalizes a configured model reference into canonical `provider/id#variant` form.
+///
+/// # Errors
+///
+/// Returns a redacted configuration error when the reference is empty or malformed.
+pub(crate) fn normalize_model_ref(value: &str) -> Result<String, OpenCodeError> {
+    Ok(ModelRef::parse(value)?.canonical())
+}
+
+/// Normalizes runtime-reported provider/model parts into a canonical `provider/id[#variant]`
+/// identity string. Handles padded/mixed-case fields and alternate nested or flat response shapes;
+/// a missing provider is preserved as a bare id rather than fabricated (callers fail closed).
+pub(crate) fn normalize_reported_model(
+    provider: Option<&str>,
+    id: Option<&str>,
+    variant: Option<&str>,
+) -> Option<String> {
+    let id = id.map(str::trim).filter(|value| !value.is_empty())?;
+    let provider = provider.map(str::trim).filter(|value| !value.is_empty());
+    let variant = variant.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(provider) = provider {
+        let mut normalized = format!("{provider}/{id}");
+        if let Some(variant) = variant {
+            normalized.push('#');
+            normalized.push_str(variant);
+        }
+        return Some(normalized);
+    }
+    if let Ok(parsed) = ModelRef::parse(id) {
+        let mut normalized = parsed.canonical();
+        if parsed.variant.is_none()
+            && let Some(variant) = variant
+        {
+            normalized.push('#');
+            normalized.push_str(variant);
+        }
+        return Some(normalized);
+    }
+    Some(id.to_owned())
+}
+
+/// Validates and canonicalizes a model reference using the shared credential-safe parser.
+///
+/// The reference is first normalized to `provider/id#variant` form (trimming component padding
+/// accepted by existing worker callers), then checked with
+/// [`atrium_contracts::model_defaults::parse_model_reference`] so malformed syntax and
+/// credential-bearing/secret-looking references are rejected with fixed messages that never echo
+/// the supplied value.
+///
+/// # Errors
+///
+/// Returns a redacted configuration error when the reference is empty, malformed or
+/// credential-bearing.
+pub(crate) fn validate_and_normalize_model_ref(value: &str) -> Result<String, OpenCodeError> {
+    let canonical = normalize_model_ref(value)?;
+    parse_model_reference(&canonical).map_err(OpenCodeError::config)?;
+    Ok(canonical)
+}
+
+/// Validates a model reference (`provider/id` with optional `#variant`) without performing I/O.
+///
+/// Uses the shared credential-safe parser so invalid or credential-bearing references cannot be
+/// accepted or echoed in diagnostics.
+///
+/// # Errors
+///
+/// Returns a redacted configuration error when the reference is empty, malformed or
+/// credential-bearing.
+pub fn validate_model_ref(value: &str) -> Result<(), OpenCodeError> {
+    validate_and_normalize_model_ref(value).map(|_| ())
+}
+
+/// True when a model validation error came from the shared credential/secret checks.
+pub(crate) fn is_credential_model_validation_error(message: &str) -> bool {
+    message.contains("credential") || message.contains("secret")
+}
+
+/// Returns true when `provider_id`/`id` (ignoring `#variant`) matches the parsed reference.
+pub(crate) fn model_ref_matches(available: &str, requested: &ModelRef) -> bool {
+    ModelRef::parse(available).is_ok_and(|candidate| candidate.same_identity(requested))
+}
+
+/// Normalized provider/model identity mismatch between the selected and runtime-reported model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelIdentityMismatch {
+    pub(crate) provider_changed: bool,
+    pub(crate) model_changed: bool,
+    pub(crate) selected_provider: String,
+    pub(crate) reported_provider: String,
+    pub(crate) selected_model: String,
+    pub(crate) reported_model: String,
+}
+
+/// Returns a normalized identity mismatch when the runtime-reported model reference cannot be
+/// verified as the same provider and model as the selected reference (ignoring `#variant`).
+///
+/// Provider and model identity components are trimmed and compared case-insensitively. A reported
+/// model that cannot be parsed as `provider/id` is treated as an unverifiable mismatch so neither a
+/// provider nor a model substitution is ever silently accepted.
+pub(crate) fn model_identity_mismatch(
+    requested: &str,
+    reported: &str,
+) -> Option<ModelIdentityMismatch> {
+    let selected = ModelRef::parse(requested).ok()?;
+    match ModelRef::parse(reported) {
+        Ok(actual) => {
+            let provider_changed = !selected.same_provider(&actual);
+            let model_changed = !selected.same_model(&actual);
+            (provider_changed || model_changed).then(|| ModelIdentityMismatch {
+                provider_changed,
+                model_changed,
+                selected_provider: selected.provider_id.clone(),
+                reported_provider: actual.provider_id.clone(),
+                selected_model: selected.id.clone(),
+                reported_model: actual.id.clone(),
+            })
+        }
+        Err(_) => Some(ModelIdentityMismatch {
+            provider_changed: true,
+            model_changed: false,
+            selected_provider: selected.provider_id,
+            reported_provider: "unknown".to_owned(),
+            selected_model: selected.id,
+            reported_model: reported.trim().to_owned(),
+        }),
+    }
 }

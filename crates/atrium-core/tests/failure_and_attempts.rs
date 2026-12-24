@@ -3,8 +3,10 @@
 use atrium_core::{
     AttemptBudget, AttemptError, BlockReason, DEFAULT_MAX_ATTEMPTS,
     DEFAULT_MAX_INFRASTRUCTURE_ATTEMPTS, FailureAction, FailureClass, FailureReason,
-    FailureResolution, RepeatedFailureGate, RunFailureClassifier, TaskStatus, classify_failure,
-    contains_msb_lock_marker, is_infrastructure, is_task_attributable_failure,
+    FailureResolution, RepeatedFailureGate, RunFailureClassifier, TaskStatus,
+    agent_error_failure_reason, classify_failure, configuration_agent_error_code,
+    contains_msb_lock_marker, is_configuration_agent_error_code, is_infrastructure,
+    is_provider_auth_error, is_task_attributable_failure,
 };
 
 const ALL_REASONS: [FailureReason; 20] = [
@@ -68,7 +70,7 @@ fn every_failure_reason_maps_to_the_expected_class() {
         );
         assert_eq!(
             is_task_attributable_failure(reason, None),
-            !expected.is_infrastructure()
+            expected.counts_toward_failure_streak()
         );
         assert_eq!(RunFailureClassifier::classify(reason, None), expected);
         assert_eq!(
@@ -77,7 +79,7 @@ fn every_failure_reason_maps_to_the_expected_class() {
         );
         assert_eq!(
             RunFailureClassifier::is_task_attributable(reason, None),
-            !expected.is_infrastructure()
+            expected.counts_toward_failure_streak()
         );
     }
 }
@@ -91,13 +93,21 @@ fn failure_classes_describe_streak_and_attempt_rules() {
     for class in [
         FailureClass::TaskAttributable,
         FailureClass::ReviewRejection,
-        FailureClass::Configuration,
     ] {
         assert!(!class.is_infrastructure());
-        assert!(class.counts_toward_failure_streak());
         assert!(class.consumes_agent_attempt());
         assert_eq!(class.to_string(), class.as_str());
     }
+    assert!(FailureClass::TaskAttributable.counts_toward_failure_streak());
+    assert!(
+        !FailureClass::ReviewRejection.counts_toward_failure_streak(),
+        "routine review iterations must not stop the project loop"
+    );
+    // Configuration failures block for a human: they never consume an agent attempt and never
+    // advance the repeated task-failure gate.
+    assert!(!FailureClass::Configuration.is_infrastructure());
+    assert!(!FailureClass::Configuration.counts_toward_failure_streak());
+    assert!(!FailureClass::Configuration.consumes_agent_attempt());
     assert!(FailureClass::TaskAttributable.is_task_attributable());
     assert!(!FailureClass::ReviewRejection.is_task_attributable());
     assert!(FailureClass::ReviewRejection.is_review_rejection());
@@ -476,30 +486,36 @@ fn review_rejection_returns_ready_until_attempt_budget_exhausted() {
 }
 
 #[test]
-fn configuration_and_budget_failures_block_without_consuming_extra_attempts() {
-    let claimed = AttemptBudget::new(5, 5).claim().expect("claim");
+fn configuration_and_budget_failures_refund_only_the_current_claim() {
+    let prior = AttemptBudget::new(5, 5)
+        .claim()
+        .expect("previous attempt")
+        .record_infrastructure_failure();
+    let claimed = prior.claim().expect("current claim");
 
     let config = claimed.apply_failure(FailureReason::ConfigurationFailed, None);
     assert_eq!(config.action, FailureAction::Block);
     assert_eq!(config.next_status, TaskStatus::Blocked);
     assert_eq!(config.block_reason, Some(BlockReason::ConfigurationFailure));
     assert_eq!(config.failure_class, FailureClass::Configuration);
-    assert_eq!(config.budget.agent_attempts, 1);
+    assert_eq!(config.budget, prior);
 
     let reviewer = claimed.apply_failure(FailureReason::ReviewerConfigFailed, None);
+    assert_eq!(reviewer.budget, prior);
     assert_eq!(
         reviewer.block_reason,
         Some(BlockReason::ConfigurationFailure)
     );
 
     let audit = claimed.apply_failure(FailureReason::AuditReportInvalid, None);
+    assert_eq!(audit.budget, prior);
     assert_eq!(audit.block_reason, Some(BlockReason::ConfigurationFailure));
 
     let budget = claimed.apply_failure(FailureReason::BudgetExhausted, None);
     assert_eq!(budget.action, FailureAction::Block);
     assert_eq!(budget.block_reason, Some(BlockReason::BudgetExhausted));
     assert_eq!(budget.failure_class, FailureClass::Configuration);
-    assert_eq!(budget.budget.agent_attempts, 1);
+    assert_eq!(budget.budget, prior);
 }
 
 #[test]
@@ -572,11 +588,179 @@ fn repeated_failure_gate_excludes_infrastructure_failures() {
 }
 
 #[test]
-fn configuration_and_review_rejections_count_in_failure_streak() {
+fn configuration_failures_and_review_rejections_do_not_stop_the_streak() {
     let gate = RepeatedFailureGate::new(3)
         .observe(FailureReason::ReviewRejected, None)
+        .observe(FailureReason::ReviewRejected, None)
+        .observe(FailureReason::ReviewRejected, None);
+    assert_eq!(
+        gate.consecutive_task_failures, 0,
+        "routine review iterations must not trip the repeated-failure gate"
+    );
+    assert!(!gate.is_tripped());
+    let gate = gate
         .observe(FailureReason::ConfigurationFailed, None)
-        .observe(FailureReason::BudgetExhausted, None);
-    assert_eq!(gate.consecutive_task_failures, 3);
-    assert!(gate.is_tripped());
+        .observe(FailureReason::BudgetExhausted, None)
+        .observe(FailureReason::ReviewerConfigFailed, None)
+        .observe(FailureReason::AuditReportInvalid, None);
+    assert_eq!(gate.consecutive_task_failures, 0);
+    assert!(!gate.is_tripped());
+
+    let rejected = gate
+        .observe(FailureReason::ReviewRejected, None)
+        .observe(FailureReason::ReviewRejected, None);
+    assert_eq!(rejected.consecutive_task_failures, 0);
+    assert!(!rejected.is_tripped());
+}
+
+#[test]
+fn provider_auth_and_config_agent_errors_are_configuration_not_task_failures() {
+    for (code, message, provider_auth) in [
+        (
+            Some("provider.auth"),
+            "This ChatGPT sign-in has expired or was revoked. Connect again.",
+            true,
+        ),
+        (
+            Some("ProviderAuthError"),
+            "Provider sign-in expired; connect again.",
+            true,
+        ),
+        (Some("provider.auth"), "upstream request failed", true),
+        (Some("provider.auth"), "", true),
+        (
+            Some("provider.unauthorized"),
+            "Provider rejected credentials.",
+            true,
+        ),
+        (Some("invalid_api_key"), "API key is invalid.", true),
+        (
+            Some("provider.config"),
+            "Provider is not configured.",
+            false,
+        ),
+        (Some("provider.config"), "upstream request failed", false),
+        (
+            Some("ProviderConfigError"),
+            "Missing provider configuration.",
+            false,
+        ),
+        (
+            None,
+            "This ChatGPT sign-in has expired or was revoked. Connect again.",
+            true,
+        ),
+        (None, "Provider configuration is invalid.", false),
+    ] {
+        assert_eq!(
+            is_provider_auth_error(code, message),
+            provider_auth,
+            "{code:?} {message:?} provider auth marker"
+        );
+        assert_eq!(
+            agent_error_failure_reason(code, message),
+            FailureReason::ConfigurationFailed,
+            "{code:?} {message:?}"
+        );
+        assert!(
+            is_configuration_agent_error_code(code.unwrap_or("provider.config")),
+            "{code:?}"
+        );
+        assert_eq!(
+            configuration_agent_error_code(code, message),
+            Some(if provider_auth {
+                "provider.auth"
+            } else {
+                "provider.config"
+            }),
+            "{code:?} {message:?} canonical configuration code"
+        );
+        let configuration =
+            RepeatedFailureGate::new(1).observe(FailureReason::ConfigurationFailed, Some(message));
+        assert_eq!(configuration.consecutive_task_failures, 0);
+        assert!(!configuration.is_tripped());
+        assert!(!is_task_attributable_failure(
+            FailureReason::ConfigurationFailed,
+            None
+        ));
+    }
+}
+
+#[test]
+fn provider_auth_freeform_text_and_generic_codes_stay_task_attributable() {
+    // Generic error codes, partial/prefixed diagnostic text and code-like substrings never
+    // trigger provider auth/config classification.
+    for (code, message) in [
+        (Some("ProviderError"), "provider rejected request"),
+        (
+            Some("ProviderError"),
+            "authentication failed; connect again",
+        ),
+        (
+            Some("ProviderError"),
+            "This ChatGPT sign-in has expired or was revoked. Connect again.",
+        ),
+        (Some("auth"), "authentication failed"),
+        (Some("config"), "configuration error"),
+        (
+            Some("ProviderError"),
+            "verify output mentions provider.auth",
+        ),
+        (None, "This ChatGPT sign-in has expired"),
+        (None, "sign-in has expired"),
+        (None, "sign-in was revoked"),
+        (
+            None,
+            "OpenCode agent failed: This ChatGPT sign-in has expired or was revoked. Connect again.",
+        ),
+        (None, "Provider is not configured in this workspace"),
+        (None, "provider.config"),
+        (None, "provider configuration is invalid"),
+    ] {
+        assert!(
+            !is_provider_auth_error(code, message),
+            "{code:?} {message:?}"
+        );
+        assert_eq!(
+            agent_error_failure_reason(code, message),
+            FailureReason::OpencodeFailed,
+            "{code:?} {message:?}"
+        );
+        assert_eq!(
+            configuration_agent_error_code(code, message),
+            None,
+            "{code:?} {message:?}"
+        );
+    }
+    for code in [
+        "ProviderError",
+        "auth",
+        "config",
+        "forbidden",
+        "unauthorized",
+        "opencode_failed",
+        "",
+    ] {
+        assert!(!is_configuration_agent_error_code(code), "{code}");
+    }
+    assert_eq!(
+        agent_error_failure_reason(Some("ProviderError"), "provider rejected request"),
+        FailureReason::OpencodeFailed
+    );
+    // Freeform feedback/verify output is not scanned for provider auth markers.
+    assert_eq!(
+        classify_failure(
+            FailureReason::OpencodeFailed,
+            Some("This ChatGPT sign-in has expired or was revoked. Connect again.")
+        ),
+        FailureClass::TaskAttributable
+    );
+    assert!(is_task_attributable_failure(
+        FailureReason::OpencodeFailed,
+        Some("provider rejected request")
+    ));
+    assert!(is_task_attributable_failure(
+        FailureReason::VerifyFailed,
+        Some("OpenCode agent failed: This ChatGPT sign-in has expired or was revoked.")
+    ));
 }

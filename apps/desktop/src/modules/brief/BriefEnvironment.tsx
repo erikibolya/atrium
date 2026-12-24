@@ -32,6 +32,7 @@ import type {
   BriefWorkspaceView,
 } from "./types";
 import type { WorkspaceTranslate } from "./workspace";
+import { buildSpecIndex } from "./spec";
 
 export { buildPrototypeSrcDoc, PROTOTYPE_CSP, workspaceHasContent } from "./workspace";
 
@@ -72,9 +73,10 @@ type TabDefinition = {
   icon: React.ComponentType<{ className?: string; "aria-hidden"?: boolean | "true" }>;
 };
 
+const STEPS_TAB: TabDefinition = { id: "steps", labelKey: "brief.env.nav.steps", icon: ListTree };
 const LEGACY_TABS: TabDefinition[] = [
   { id: "overview", labelKey: "brief.env.nav.overview", icon: LayoutDashboard },
-  { id: "steps", labelKey: "brief.env.nav.steps", icon: ListTree },
+  STEPS_TAB,
   { id: "diagrams", labelKey: "brief.env.nav.diagrams", icon: Workflow },
   { id: "data_models", labelKey: "brief.env.nav.dataModels", icon: Database },
   { id: "prototype", labelKey: "brief.env.nav.prototype", icon: Monitor },
@@ -94,7 +96,10 @@ const V2_TABS: TabDefinition[] = [
   { id: "agents", labelKey: "brief.env.nav.agents", icon: Bot },
 ];
 
+const MIXED_TABS = [...V2_TABS.slice(0, 1), STEPS_TAB, ...V2_TABS.slice(1)];
+
 export interface BriefEnvironmentProps {
+  api?: import("./types").BriefApi;
   brief: BriefDocumentView;
   workspace: BriefWorkspaceView;
   title: string;
@@ -112,9 +117,13 @@ export interface BriefEnvironmentProps {
   onReloadLatest: () => void;
   onBack: () => void;
   onSwitchToClassic: () => void;
+  initialNodeId?: string;
+  initialScreen?: string;
+  designAction?: (nodeId: string, screen: string) => React.ReactNode;
 }
 
 export function BriefEnvironment({
+  api,
   brief,
   workspace,
   title,
@@ -132,14 +141,24 @@ export function BriefEnvironment({
   onReloadLatest,
   onBack,
   onSwitchToClassic,
+  initialNodeId, initialScreen, designAction,
 }: BriefEnvironmentProps) {
   const isV2 = (workspace.spec_nodes?.length ?? 0) > 0 || (workspace.screens?.length ?? 0) > 0;
   const hasJourneys = workspace.spec_nodes?.some(n => n.kind === "journey");
-  const tabs = isV2 ? V2_TABS : LEGACY_TABS;
+  const tabs = !isV2 ? LEGACY_TABS : workspace.steps?.length ? MIXED_TABS : V2_TABS;
+  const [tab, frame] = initialScreen?.split(":") ?? [];
   const [activeTab, setActiveTab] = React.useState<WorkspaceTab>(() =>
-    hasJourneys ? "journeys" : "overview");
+    tabs.find(item => initialNodeId && item.id === tab)?.id ?? (hasJourneys ? "journeys" : "overview"));
+  const mapActive = activeTab === "journeys" || activeTab === "map";
+  const mapIndex = React.useMemo(
+    () => mapActive ? buildSpecIndex(workspace) : undefined,
+    [mapActive, workspace.spec_nodes, workspace.spec_edges, workspace.screens, workspace.overview?.sources],
+  );
   const [originals, setOriginals] = React.useState<Map<string, string>>();
-  const [selection, setSelection] = React.useState<{ id: string | null; frame?: number }>({ id: null });
+  const [selection, setSelection] = React.useState<{ id: string | null; frame?: number }>({
+    id: initialNodeId ?? null,
+    frame: tab === "journeys" && frame && /^\d+$/.test(frame) ? Number(frame) : undefined,
+  });
   const selectNode = React.useCallback((id: string | null, frame?: number) => {
     setSelection({ id, frame });
   }, []);
@@ -166,6 +185,7 @@ export function BriefEnvironment({
       t,
       disabled: locked || saving,
       onChange: onWorkspaceChange,
+      designAction,
       selectedNodeId: selection.id,
       selectedFrame: selection.frame,
       onSelectNode: selectNode,
@@ -188,9 +208,9 @@ export function BriefEnvironment({
           />
         );
       case "map":
-        return <BriefEnvironmentFlowMap {...sectionProps} />;
+        return <BriefEnvironmentFlowMap {...sectionProps} mapIndex={mapIndex} />;
       case "journeys":
-        return <BriefJourneys {...sectionProps} projectId={brief.project_id} briefId={brief.id}
+        return <BriefJourneys {...sectionProps} api={api} mapIndex={mapIndex} projectId={brief.project_id} briefId={brief.id}
           originals={originals} setOriginals={setOriginals} />;
       case "catalog":
         return <BriefEnvironmentCatalog {...sectionProps} />;

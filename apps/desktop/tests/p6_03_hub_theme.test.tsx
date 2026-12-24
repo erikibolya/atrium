@@ -145,6 +145,7 @@ describe("Hub theme settings and preferences sync", () => {
     const inspectorPercent = screen.getByLabelText("Inspector split %");
     await user.clear(inspectorPercent);
     await user.type(inspectorPercent, "65");
+    expect(document.querySelector('[data-hub-view="theme"]')).toHaveAttribute("data-update-pending", "true");
     await user.click(screen.getByRole("button", { name: "Save preferences" }));
 
     await waitFor(() => {
@@ -171,6 +172,7 @@ describe("Hub theme settings and preferences sync", () => {
     await waitFor(() => expect(cache.load()?.locale).toBe("cs"));
     expect(densities.at(-1)).toBe("comfortable");
     expect(cache.load()?.layout.inspector_width).toBe(360);
+    expect(document.querySelector('[data-hub-view="theme"]')).not.toHaveAttribute("data-update-pending", "true");
   });
 
   it("shows a revision conflict with the current revision and reloads server preferences", async () => {
@@ -224,6 +226,8 @@ describe("Hub theme settings and preferences sync", () => {
     const idInput = await screen.findByLabelText("Theme id");
     expect(idInput).toHaveValue("custom-theme-1");
     expect(screen.getByLabelText("Theme name")).toHaveValue("Custom theme 1");
+    const editor = document.querySelector('[data-hub-view="theme"]');
+    expect(editor).toHaveAttribute("data-update-pending", "true");
     // Live preview uses draft token values as scoped CSS custom properties.
     const preview = document.querySelector("[data-theme-preview]") as HTMLElement;
     expect(preview.style.getPropertyValue("--atrium-bg-window")).toBe(
@@ -321,6 +325,11 @@ describe("Hub theme settings and preferences sync", () => {
     const customRow = document.querySelector('[data-custom-theme="custom-low-contrast"]') as HTMLElement;
     expect(customRow).not.toBeNull();
     expect(within(customRow).getByText("Low Contrast Custom")).toBeInTheDocument();
+    expect(editor).not.toHaveAttribute("data-update-pending", "true");
+    fireEvent.change(jsonArea, { target: { value: "{ partial import" } });
+    expect(editor).toHaveAttribute("data-update-pending", "true");
+    await user.click(screen.getByRole("button", { name: "Export JSON" }));
+    expect(editor).not.toHaveAttribute("data-update-pending", "true");
 
     // Selecting the synced custom theme applies its tokens to the document root.
     await user.click(screen.getByRole("radio", { name: /Low Contrast Custom/ }));
@@ -336,6 +345,7 @@ describe("Hub theme settings and preferences sync", () => {
     // Reset restores built-in token values while keeping id/name; deleting the theme falls back.
     await user.click(screen.getByRole("button", { name: "Reset" }));
     expect(await screen.findByText("Draft reset to built-in")).toBeInTheDocument();
+    expect(editor).toHaveAttribute("data-update-pending", "true");
     expect(screen.getByLabelText("surfaces.bg-window")).toHaveValue(
       dark.tokens.surfaces["bg-window"],
     );

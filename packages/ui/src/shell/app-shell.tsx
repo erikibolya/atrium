@@ -1,6 +1,7 @@
 import * as React from "react";
 import { ChevronLeft, ChevronRight, ExternalLink } from "lucide-react";
 import { cn } from "../lib/cn";
+import { Badge, type BadgeVariant } from "../components/badge";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../components/tooltip";
 
 export interface AppShellProps extends React.HTMLAttributes<HTMLDivElement> {
@@ -111,12 +112,53 @@ export function TitleBar({
   );
 }
 
+export type ActivityRailBadgeTone =
+  | "brand"
+  | "attention"
+  | "info"
+  | "danger"
+  | "success"
+  | "neutral";
+
+/** Structured, accessible activity badge rendered on a rail item (semantic token tones only). */
+export interface ActivityRailBadge {
+  /** Localized status summary shown in the badge accessible name and tooltip. */
+  label: string;
+  /** Visible count; when omitted or `dot` is true a compact status dot is rendered. */
+  count?: number;
+  tone?: ActivityRailBadgeTone;
+  /** Render a status dot instead of the numeric count. */
+  dot?: boolean;
+  /** Machine-readable status mirrored to data attributes for styling/tests. */
+  status?: string;
+}
+
+const ACTIVITY_BADGE_VARIANT: Record<ActivityRailBadgeTone, BadgeVariant> = {
+  brand: "brand",
+  attention: "warning",
+  info: "info",
+  danger: "danger",
+  success: "success",
+  neutral: "neutral",
+};
+
+const ACTIVITY_BADGE_DOT: Record<ActivityRailBadgeTone, string> = {
+  brand: "bg-brand",
+  attention: "bg-warning",
+  info: "bg-info",
+  danger: "bg-danger",
+  success: "bg-success",
+  neutral: "bg-muted",
+};
+
 export interface ActivityRailItem {
   id: string;
   label: string;
   icon: React.ReactNode;
   shortcut?: string;
   badge?: React.ReactNode;
+  /** Structured activity badge with localized accessible label, count/dot and semantic tone. */
+  activityBadge?: ActivityRailBadge;
   disabled?: boolean;
   /** Accessible label for the opt-in detach action; enables the control when onDetach is set. */
   detachLabel?: string;
@@ -191,6 +233,10 @@ export function ActivityRail({
     onExpandedChange?.(next);
   };
 
+  const activitySummaries = items
+    .filter((item) => item.activityBadge !== undefined)
+    .map((item) => `${item.label}: ${item.activityBadge!.label}`);
+
   return (
     <TooltipProvider delayDuration={250}>
       <nav
@@ -252,7 +298,47 @@ export function ActivityRail({
                           {item.label}
                         </span>
                       ) : null}
-                      {item.badge !== undefined ? (
+                      {item.activityBadge !== undefined ? (
+                        (() => {
+                          const badge = item.activityBadge;
+                          const tone = badge.tone ?? "brand";
+                          const showDot = badge.dot === true || badge.count === undefined;
+                          const badgeLabel = `${item.label}: ${badge.label}`;
+                          return (
+                            <Badge
+                              variant={ACTIVITY_BADGE_VARIANT[tone]}
+                              role="status"
+                              aria-live="polite"
+                              aria-label={badgeLabel}
+                              data-slot="activity-rail-badge"
+                              data-activity-badge={item.id}
+                              data-activity-tone={tone}
+                              data-activity-status={badge.status}
+                              data-activity-count={badge.count ?? 0}
+                              className={cn(
+                                "gap-0 rounded-full px-1 py-0 text-[9px] font-semibold leading-3",
+                                showDot
+                                  ? "size-2 min-w-0 border-0 bg-transparent p-0"
+                                  : "min-w-3 border",
+                                isExpanded ? "ml-auto shrink-0" : "absolute right-0.5 top-0.5",
+                              )}
+                            >
+                              {showDot ? (
+                                <span
+                                  aria-hidden="true"
+                                  data-slot="activity-rail-badge-dot"
+                                  className={cn(
+                                    "block size-1.5 rounded-full",
+                                    ACTIVITY_BADGE_DOT[tone],
+                                  )}
+                                />
+                              ) : (
+                                <span aria-hidden="true">{badge.count}</span>
+                              )}
+                            </Badge>
+                          );
+                        })()
+                      ) : item.badge !== undefined ? (
                         <span
                           className={cn(
                             "inline-flex min-w-3 items-center justify-center rounded-full bg-brand px-1 text-[9px] font-semibold leading-3 text-on-brand",
@@ -264,13 +350,25 @@ export function ActivityRail({
                       ) : null}
                     </button>
                   </TooltipTrigger>
-                  <TooltipContent side="right" className="flex items-center gap-1.5">
-                    <span>{item.label}</span>
-                    {item.shortcut ? (
-                      <kbd className="rounded-sm border border-default bg-panel px-1 font-mono text-[10px] text-muted">
-                        {item.shortcut}
-                      </kbd>
-                    ) : null}
+                  <TooltipContent side="right">
+                    <div className="flex flex-col gap-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <span>{item.label}</span>
+                        {item.shortcut ? (
+                          <kbd className="rounded-sm border border-default bg-panel px-1 font-mono text-[10px] text-muted">
+                            {item.shortcut}
+                          </kbd>
+                        ) : null}
+                      </div>
+                      {item.activityBadge !== undefined ? (
+                        <span
+                          data-slot="activity-rail-tooltip-status"
+                          className="text-[11px] text-secondary"
+                        >
+                          {item.activityBadge.label}
+                        </span>
+                      ) : null}
+                    </div>
                   </TooltipContent>
                 </Tooltip>
                 {showDetach ? (
@@ -294,6 +392,14 @@ export function ActivityRail({
               </div>
             );
           })}
+          <div
+            data-slot="activity-rail-live"
+            className="sr-only"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            {activitySummaries.join(". ")}
+          </div>
         </div>
         <div
           className={cn(

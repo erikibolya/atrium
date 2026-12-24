@@ -2,6 +2,7 @@
 //! intake task links, confirm/STOP semantics and needs-attention projections (P5-02 / P5-07).
 
 pub mod api;
+pub(crate) mod conversation;
 pub mod media;
 pub mod repo;
 pub mod service;

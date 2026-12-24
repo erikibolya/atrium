@@ -14,10 +14,10 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::exec::{CancelToken, CommandResult, CommandRunner, CommandSpec, ExecError, RunOptions};
+use crate::exec::{CancelToken, CommandRunner, CommandSpec, RunOptions};
 
 use super::config::{OpenCodeConfig, OpenCodeProcessConfig};
 use super::error::{OpenCodeError, OpenCodeResult};
@@ -32,43 +32,74 @@ const MAX_OWNER_DEPTH: usize = 8;
 /// Running managed `OpenCode` process tracked by a client.
 pub(crate) struct ManagedProcess {
     cancel: CancelToken,
-    task: JoinHandle<Result<CommandResult, ExecError>>,
+    task: JoinHandle<bool>,
+    reaped: Option<bool>,
+    exit: watch::Receiver<Option<String>>,
+    pub(crate) modulator_location: Option<String>,
+}
+
+/// Bound to a single launch. A dropped startup future must cancel its own process even
+/// when another caller already replaced the process in the shared slot.
+pub(crate) struct PendingStartup {
+    cancel: Option<CancelToken>,
+    exit: watch::Receiver<Option<String>>,
+}
+
+impl Drop for PendingStartup {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
+    }
+}
+
+impl PendingStartup {
+    pub(crate) async fn exited(&mut self) -> String {
+        let _ = self.exit.changed().await;
+        self.exit
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| "OpenCode process task failed".to_owned())
+    }
+
+    pub(crate) fn ready(&mut self) {
+        self.cancel = None;
+    }
 }
 
 impl ManagedProcess {
-    /// Cancels the process group and waits briefly for the runner task to reap it.
-    pub(crate) async fn stop(self) {
-        self.cancel.cancel();
-        // If the grace timeout elapses, the runner's drop guard cancels the blocking process and
-        // reaps the process group.
-        let _ = tokio::time::timeout(STOP_GRACE, self.task).await;
-    }
-
-    /// True when the process task already exited.
-    pub(crate) fn has_exited(&self) -> bool {
-        self.task.is_finished()
-    }
-
-    /// Awaits an early process exit and formats a bounded, secret-free diagnostic.
-    pub(crate) async fn early_exit_diagnostic(self) -> String {
-        match self.task.await {
-            Ok(Ok(result)) => {
-                let exit = result
-                    .exit
-                    .code
-                    .map_or_else(|| "signal".to_owned(), |code| code.to_string());
-                let stderr = crate::opencode::redact::cap_utf8(result.stderr.text.trim(), 512);
-                if stderr.is_empty() {
-                    format!("OpenCode process exited before becoming healthy (exit {exit})")
-                } else {
-                    format!(
-                        "OpenCode process exited before becoming healthy (exit {exit}): {stderr}"
-                    )
-                }
-            }
-            Ok(Err(error)) => format!("OpenCode process could not run: {}", error.failure_reason()),
-            Err(error) => format!("OpenCode process task failed: {error}"),
+    pub(crate) fn starting(&self) -> PendingStartup {
+        PendingStartup {
+            cancel: Some(self.cancel.clone()),
+            exit: self.exit.clone(),
         }
+    }
+
+    pub(crate) fn owns(&self, startup: &PendingStartup) -> bool {
+        self.exit.same_channel(&startup.exit)
+    }
+
+    /// Cancels the process group and waits briefly for the runner task to reap it.
+    pub(crate) async fn stop(&mut self) -> bool {
+        if let Some(reaped) = self.reaped {
+            return reaped;
+        }
+        self.cancel.cancel();
+        // A failed startup may have already joined this exact launch. Keep
+        // confirmation with its handle until the executor consumes the slot.
+        // A timeout leaves the handle pending, never proof of termination.
+        let Ok(result) = tokio::time::timeout(STOP_GRACE, &mut self.task).await else {
+            return false;
+        };
+        let reaped = result.unwrap_or(false);
+        self.reaped = Some(reaped);
+        reaped
+    }
+}
+
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -91,6 +122,7 @@ pub(crate) fn spawn_managed_process(
     config: &OpenCodeConfig,
     process: &OpenCodeProcessConfig,
     scope: &RuntimeScope,
+    plugin_config: Option<String>,
 ) -> OpenCodeResult<ManagedProcess> {
     let working_directory = scope.working_directory.as_ref().ok_or_else(|| {
         OpenCodeError::config("process launch requires a prepared working directory")
@@ -133,6 +165,25 @@ pub(crate) fn spawn_managed_process(
         .env("XDG_CACHE_HOME", path_to_utf8(&directories.xdg_cache_home)?)
         .env("XDG_STATE_HOME", path_to_utf8(&directories.xdg_state_home)?)
         .timeout(process.process_timeout);
+    // The runner clears the environment. Winsock needs the system directory even for
+    // a loopback-only child. Never pass through provider or user environment variables.
+    #[cfg(windows)]
+    if let Ok(root) = std::env::var("SystemRoot")
+        && Path::new(&root).is_absolute()
+        && Path::new(&root).join("System32").is_dir()
+    {
+        spec = spec.env("SYSTEMROOT", root);
+    }
+    // Recheck after preflight/staging, immediately before spawn. Never disable
+    // project configuration: permissions must apply even if a file just appeared.
+    let plugin_config = plugin_config
+        .filter(|_| !super::modulator::configuration_conflict(config, working_directory));
+    let modulator_location = plugin_config
+        .as_ref()
+        .and_then(|_| working_directory.to_str().map(str::to_owned));
+    if let Some(content) = plugin_config {
+        spec = spec.env("OPENCODE_CONFIG_CONTENT", content);
+    }
     for (key, secret) in &config.process_secret_env {
         spec = spec.secret_env(key.clone(), secret.expose_secret());
     }
@@ -140,11 +191,33 @@ pub(crate) fn spawn_managed_process(
     let cancel = CancelToken::new();
     let run_cancel = cancel.clone();
     let runner = runner.clone();
+    let (notify, exit) = watch::channel(None);
     let task = tokio::spawn(async move {
         let options = RunOptions::new().with_cancel(run_cancel);
-        runner.run(&spec, options).await
+        let result = runner.run(&spec, options).await;
+        let reaped = result.is_ok();
+        let diagnostic = match result {
+            Ok(result) => {
+                let code = result
+                    .exit
+                    .code
+                    .map_or_else(|| "signal".to_owned(), |code| code.to_string());
+                // A managed server can print newly generated credentials at startup. They
+                // are unknown to the redactor, so never forward child stdout or stderr.
+                format!("OpenCode process exited before becoming healthy (exit {code})")
+            }
+            Err(error) => format!("OpenCode process could not run: {}", error.failure_reason()),
+        };
+        let _ = notify.send(Some(diagnostic));
+        reaped
     });
-    Ok(ManagedProcess { cancel, task })
+    Ok(ManagedProcess {
+        cancel,
+        task,
+        reaped: None,
+        exit,
+        modulator_location,
+    })
 }
 
 #[derive(Debug)]
