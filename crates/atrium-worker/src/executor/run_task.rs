@@ -279,6 +279,12 @@ impl RunTaskResultBuilder {
     }
 }
 
+struct VerificationPin {
+    request: PrepareRequest,
+    checkout: PreparedWorktree,
+    active: crate::cleanup::ActiveWorktreeGuard,
+}
+
 /// Executes one `run_task` command.
 pub(super) async fn execute(
     provider: &RuntimeProvider,
@@ -312,20 +318,26 @@ pub(super) async fn execute(
     if matches!(
         context.cancellation.reason(),
         Some(CommandCancelReason::LeaseLost | CommandCancelReason::ServerRequested)
-    ) && let Some((request, checkout)) = pin
+    ) && let Some(pin) = pin
     {
         let service = context.services.worktree().clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            // Hold the permit through Git removal even if the async caller is dropped.
+        let cleanup = tokio::task::spawn_blocking(move || {
+            // A replacement and the idle sweeper must wait through Git removal,
+            // even if the async caller has already returned the usage report.
             let _guard = guard;
-            if let Err(error) = service.release_lost_verification(&request, &checkout) {
+            let _active = pin.active;
+            if let Err(error) = service.release_lost_verification(&pin.request, &pin.checkout) {
                 tracing::warn!(
                     kind = worktree_error_kind(&error),
                     "Preserved pinned checkout after cancellation"
                 );
             }
-        })
-        .await;
+        });
+        // A repository lock alone can outlast the cancellation deadline.
+        // With no model usage, keep the synchronous verification-only path.
+        if result.usage.is_none() {
+            let _ = cleanup.await;
+        }
     }
     result
 }
@@ -337,7 +349,7 @@ async fn execute_inner(
     attachment_fetcher: Option<Arc<dyn AttachmentFetcher>>,
     context: &CommandContext,
     payload: &RunTaskPayload,
-    pin: &mut Option<(PrepareRequest, PreparedWorktree)>,
+    pin: &mut Option<VerificationPin>,
 ) -> CommandExecutionResult {
     let redactor = ExecRedactor::from_context(context);
     let events = events_for(context, &redactor);
@@ -437,9 +449,13 @@ async fn execute_inner(
             .await;
         }
     };
-    let _active_worktree_guard = context.services.active_worktrees().register(&prepared.path);
+    let active = context.services.active_worktrees().register(&prepared.path);
     if payload.verify_existing_sha.is_some() {
-        *pin = Some((prepare_request, prepared.clone()));
+        *pin = Some(VerificationPin {
+            request: prepare_request,
+            checkout: prepared.clone(),
+            active,
+        });
     }
     if context.cancellation.is_cancelled() {
         return acc.cancelled(context);
@@ -1541,6 +1557,11 @@ async fn checked_review(
             acc.record_phase_usage("reviewer", stats);
         }
 
+        // Cancellation cannot produce an accepted verdict or a correction. The
+        // original owner's release path checks the tree before removing it.
+        if context.cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
         // Check the branch as well as HEAD and the index even if the session itself failed.
         // Never start a correction on a tree changed by the first session.
         let tree = context

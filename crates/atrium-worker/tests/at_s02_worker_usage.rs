@@ -400,6 +400,7 @@ async fn worker_mixed_partial_steps_keep_agent_subtotals_with_incomplete_flags()
 struct ReviewTestRuntime {
     inner: FakeRuntime,
     lose_lease_on_stop: Option<(Cancellation, bool)>,
+    hold_repo_on_stop: Option<std::path::PathBuf>,
     cancel_after_first: Option<Cancellation>,
     cancel_during_correction: Option<Cancellation>,
     stop_calls: AtomicUsize,
@@ -414,6 +415,7 @@ impl ReviewTestRuntime {
         Self {
             inner,
             lose_lease_on_stop: None,
+            hold_repo_on_stop: None,
             cancel_after_first,
             cancel_during_correction: None,
             stop_calls: AtomicUsize::new(0),
@@ -512,6 +514,9 @@ impl OpenCodeRuntime for ReviewTestRuntime {
             let result = self.inner.stop().await;
             let call = self.stop_calls.fetch_add(1, Ordering::SeqCst) + 1;
             if let Some((cancellation, stopped)) = &self.lose_lease_on_stop {
+                if let Some(path) = &self.hold_repo_on_stop {
+                    std::fs::File::create_new(path).unwrap();
+                }
                 cancellation.cancel(CommandCancelReason::LeaseLost);
                 if !stopped {
                     return Err(OpenCodeError::timeout("stop", Duration::from_secs(3)));
@@ -529,6 +534,74 @@ impl OpenCodeRuntime for ReviewTestRuntime {
     fn stop_and_confirm(&self) -> BoxFuture<'_, bool> {
         Box::pin(async move { self.stop().await.is_ok() })
     }
+}
+
+#[tokio::test]
+async fn pinned_review_returns_usage_while_git_is_waiting_for_the_repository_lock() {
+    let env = TestEnv::new("pin-usage-lock");
+    let repo = env.init_repo(PROJECT_ID);
+    let branch = atrium_worker::worktree::task_branch_name(TASK_ID).unwrap();
+    env.fixture_git_ok(&repo, &["checkout", "-b", &branch]);
+    let head = env.commit_file(&repo, "feature.txt", "ready\n", "prepared");
+    env.fixture_git_ok(&repo, &["checkout", "dev"]);
+    let services = env.services();
+    let lock = services
+        .worktree()
+        .lock_paths(PROJECT_ID, TASK_ID, &branch)
+        .unwrap()
+        .repo_lock;
+    let cancellation = Cancellation::new();
+    let mut runtime = ReviewTestRuntime::new(
+        FakeRuntime::new(FakeScript::success(approve_json()).with_usage(12, 4, 17)),
+        None,
+    );
+    runtime.hold_repo_on_stop = Some(lock.clone());
+    runtime.lose_lease_on_stop = Some((cancellation.clone(), true));
+    let mut payload = run_task_payload(Some(&verify_ok_command()));
+    payload.verify_existing_sha = Some(head.clone());
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(payload),
+        cancellation.clone(),
+    );
+    let mut owner = tokio::spawn(async move {
+        run_context(
+            AtriumExecutor::with_runtime(Arc::new(runtime)),
+            context,
+            &mut receiver,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(60), cancellation.cancelled())
+        .await
+        .unwrap();
+    // Keep the lock until we have the usage. A lock wait can exceed the
+    // worker's entire cancellation deadline, even when the child already exited.
+    let outcome = tokio::time::timeout(Duration::from_secs(3), &mut owner).await;
+    let protected = services.active_worktrees().is_active(&env.worktree_path());
+    let still_checked_out = env.worktree_path().exists();
+    std::fs::remove_file(lock).unwrap();
+    if outcome.is_err() {
+        owner.await.unwrap();
+        panic!("reporting reviewer usage was blocked on Git cleanup");
+    }
+    let (execution, _) = outcome.unwrap().unwrap();
+    assert_eq!(execution.status, CommandResultStatus::Cancelled);
+    assert_eq!(execution.usage.unwrap().cost_micros, 17);
+    assert!(protected && still_checked_out);
+    wait_for_pin_release(&env, &services).await;
+    assert_eq!(env.head_of(&repo, &branch), head);
+}
+
+async fn wait_for_pin_release(env: &TestEnv, services: &atrium_worker::runtime::WorkerServices) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while services.active_worktrees().is_active(&env.worktree_path()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cleanup did not release its checkout guard");
+    assert!(!env.worktree_path().exists());
 }
 
 #[tokio::test]
@@ -550,11 +623,9 @@ async fn pinned_review_lease_loss_preserves_usage_and_releases_only_after_confir
         let runtime = Arc::new(runtime);
         let mut payload = run_task_payload(Some(&verify_ok_command()));
         payload.verify_existing_sha = Some(head.clone());
-        let (context, mut receiver) = context_for(
-            &env.services(),
-            CommandPayload::RunTask(payload),
-            cancellation,
-        );
+        let services = env.services();
+        let (context, mut receiver) =
+            context_for(&services, CommandPayload::RunTask(payload), cancellation);
         let (execution, _) = run_context(
             AtriumExecutor::with_runtime(runtime.clone()),
             context,
@@ -565,6 +636,9 @@ async fn pinned_review_lease_loss_preserves_usage_and_releases_only_after_confir
         assert_eq!(execution.usage.unwrap().cost_micros, 17);
         assert_eq!(runtime.inner.recorded().prompts.len(), 1);
         assert_eq!(runtime.stop_calls.load(Ordering::SeqCst), 1);
+        if stopped {
+            wait_for_pin_release(&env, &services).await;
+        }
         assert_eq!(
             env.worktree_path().exists(),
             !stopped,
