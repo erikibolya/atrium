@@ -355,7 +355,9 @@ task or persistent execution policy is installed.
    `ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL` to the real HTTPS release hosts. Serve the versioned
    artifacts first, then atomically switch `latest.json` and `latest.json.sig` at the matching
    channel path. Preserve the exact bytes, without redirects or query parameters. Publishing
-   GitHub assets alone does not populate these HTTPS endpoints.
+    GitHub assets alone does not populate these HTTPS endpoints. The built-in Ops static
+    server limits `/ops/updates/` files to 32 MiB; use a different approved HTTPS host
+    for larger installers. The native download limit is 128 MiB.
 4. Add required reviewers/restrictions to the GitHub `desktop-release` environment. Only the
    owner dispatches the manual release workflow.
 5. Verify a real signed dev build installs and updates on a clean profile (§6) before any stable

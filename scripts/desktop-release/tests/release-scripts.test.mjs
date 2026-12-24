@@ -67,6 +67,14 @@ function manifestFixture(overrides = {}) {
   });
 }
 
+test("the built-in Ops channel rejects installers beyond its static file limit", () => {
+  const limit = 32 * 1024 * 1024;
+  const url = TEST_URL.replace("/atrium/", "/ops/updates/");
+  assert.deepEqual(validateManifestObject(manifestFixture({ url, sizeBytes: limit })), []);
+  assert.throws(() => manifestFixture({ url, sizeBytes: limit + 1 }), /32 MiB/);
+  assert.deepEqual(validateManifestObject(manifestFixture({ sizeBytes: limit + 1 })), []);
+});
+
 test("version metadata is consistent across package.json, Cargo.toml and tauri.conf.json", () => {
   assert.match(DESKTOP_VERSION, /^\d+\.\d+\.\d+$/);
   assert.equal(assertVersionsConsistent(REPO_ROOT), DESKTOP_VERSION);

@@ -115,8 +115,9 @@ async fn serve_path(
     if !valid_relative_path(&raw_path) {
         return safe_error(StatusCode::NOT_FOUND, "Not found.");
     }
-    let looks_like_file =
-        raw_path.starts_with("assets/") || Path::new(&raw_path).extension().is_some();
+    let looks_like_file = raw_path.starts_with("assets/")
+        || raw_path.starts_with("updates/")
+        || Path::new(&raw_path).extension().is_some();
     let root = state.config().ops_ui_dir().to_path_buf();
     let path = raw_path.clone();
     match tokio::task::spawn_blocking(move || load_asset(&root, &path)).await {
@@ -252,7 +253,10 @@ fn load_asset(root: &Path, relative: &str) -> Result<Option<StaticFile>, StaticF
     let (content_type, content_disposition) = content_type_for(&canonical);
     let cache_control = if relative.starts_with("assets/") {
         CACHE_IMMUTABLE
-    } else if relative == "index.html" || canonical.extension().is_some_and(|ext| ext == "html") {
+    } else if relative.starts_with("updates/")
+        || relative == "index.html"
+        || canonical.extension().is_some_and(|ext| ext == "html")
+    {
         CACHE_NO_STORE
     } else {
         CACHE_SHORT

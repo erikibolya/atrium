@@ -480,6 +480,10 @@ export function validateManifestObject(manifest) {
             url.pathname.includes(`/${other}/`) || url.pathname.slice(0, -suffix.length).includes("%")) {
           throw new Error("expected the exact channel and versioned x64 installer path");
         }
+        // The built-in Ops static server caps each file at OPS_UI_MAX_ASSET_BYTES.
+        if (url.pathname.startsWith("/ops/updates/") && platform.size_bytes > 32 * 1024 * 1024) {
+          errors.push("platform size_bytes exceeds the 32 MiB Ops update channel limit");
+        }
       } catch (error) {
         errors.push(`platform url: ${error.message}`);
       }

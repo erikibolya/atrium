@@ -24,6 +24,28 @@ const release = {
   assets: [asset("Atrium_0.1.1_x64-setup.exe", installer), asset(name, installer), asset("SHA256SUMS.txt", checksum)],
 };
 
+test("the publish workflow accepts exactly the tags supported by workstation upgrades", () => {
+  const workflow = fs.readFileSync(path.join(REPO_ROOT, ".github/workflows/desktop-release.yml"), "utf8");
+  const gate = workflow.replaceAll("\r\n", "\n").match(/if \[\[ "\$CHANNEL" == stable \]\]; then[\s\S]*?(?=\n +gh release view)/)?.[0];
+  assert.ok(gate, "tag check before GitHub release lookup");
+  const bash = process.platform === "win32"
+    ? path.resolve(spawnSync("git", ["--exec-path"], { encoding: "utf8" }).stdout.trim(), "../../../bin/bash.exe")
+    : "bash";
+  for (const [channel, candidate] of [
+    ["dev", tag], ["dev", `${tag}.2`], ["stable", `v${version}`],
+    ["dev", `v${version}`], ["dev", `v${version}-dev.beta`], ["dev", `${tag}.`],
+    ["stable", tag], ["dev", "v0.1.20-dev.1"],
+  ]) {
+    let supported = true;
+    try { validateRequest({ ...options, channel, tag: candidate }); } catch { supported = false; }
+    const result = spawnSync(bash, ["--noprofile", "--norc", "-ec", gate], {
+      env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, CHANNEL: channel, RELEASE_TAG: candidate, version },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status === 0, supported, `${channel}: ${candidate}`);
+  }
+});
+
 function provider(overrides = {}) {
   const seen = [];
   return {
