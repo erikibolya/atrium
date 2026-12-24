@@ -94,9 +94,12 @@ impl OpenCodeClient {
             .request_timeout
             .min(Duration::from_secs(8));
         let deadline = TokioInstant::now() + timeout;
+        let canonical = atrium_core::roles::role_definition(role)
+            .is_some_and(|definition| definition.agent_name == requested);
         // OpenCode 2.5.1 can report healthy, then an empty catalog, then
-        // built-ins, before loading configured agents. Give the location time
-        // to register its own names. Never cache a catalog across worktrees.
+        // built-ins, before loading configured agents. Only a canonical role
+        // may resolve to a built-in. Give explicit names the full lookup
+        // budget, stopping on the last read before the next poll is due.
         let mut registered_at = None;
         loop {
             if cancel.is_cancelled() {
@@ -113,7 +116,9 @@ impl OpenCodeClient {
             if agents.iter().any(Agent::selectable) {
                 let ready = registered_at.get_or_insert_with(TokioInstant::now);
                 if agents.iter().any(|a| a.id == requested)
-                    || ready.elapsed() >= Duration::from_millis(600)
+                    || (canonical && ready.elapsed() >= Duration::from_secs(2))
+                    || deadline.saturating_duration_since(TokioInstant::now())
+                        <= Duration::from_millis(100)
                 {
                     let selected = choose(
                         &agents,
@@ -143,6 +148,39 @@ impl OpenCodeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cold_location_can_register_a_custom_reviewer_after_the_builtins() {
+        use crate::opencode::{
+            FakeOpenCodeServer, FakeServerConfig, OpenCodeConfig, OpenCodeRuntime,
+        };
+        let server = FakeOpenCodeServer::start(FakeServerConfig {
+            version: "2.5.1".into(),
+            primary_agents: vec!["build".into(), "plan".into(), "custom-review".into()],
+            builtin_only_reads: 9,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let client = OpenCodeClient::new(OpenCodeConfig::new(server.base_url())).unwrap();
+        let cancel = CancelToken::new();
+        let request = CreateSessionRequest {
+            working_directory: "/fixture".into(),
+            title: "review".into(),
+            agent: Some("custom-review".into()),
+            model: None,
+        };
+        let agent = client
+            .resolve_role_agent(&request, "reviewer", true, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(agent.as_deref(), Some("custom-review"));
+        client.create_session(&request, &cancel).await.unwrap();
+        let body = server.request_body_ending_with("/api/session").unwrap();
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["permissions"][0]["effect"], "deny");
+        assert!(server.request_body_ending_with("/prompt").is_none());
+    }
 
     #[test]
     fn disabled_or_child_only_agent_does_not_authorize_another_profile() {

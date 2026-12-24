@@ -262,6 +262,8 @@ pub enum ReportedModelShape {
 pub struct FakeServerConfig {
     /// Primary agent IDs reported by the location-scoped V2 agent catalog.
     pub primary_agents: Vec<String>,
+    /// Simulate a cold location: only built-ins are visible on the first few reads.
+    pub builtin_only_reads: usize,
     /// Optional Go percentages before and after the current prompt, plus the next reset in ms.
     pub go_usage: Option<(f64, f64, i64)>,
     /// Version returned by `/api/info` and `/global/health`.
@@ -346,6 +348,7 @@ impl Default for FakeServerConfig {
     fn default() -> Self {
         Self {
             primary_agents: vec!["build".into(), "plan".into()],
+            builtin_only_reads: 0,
             go_usage: None,
             version: "0.15.2".to_owned(),
             scenario: FakeServerScenario::Success,
@@ -606,10 +609,19 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) -> st
     };
     match (method, path.as_str()) {
         ("GET", "/api/agent") => {
+            let loading = state.config.builtin_only_reads > 0
+                && state.requests.lock().is_ok_and(|requests| {
+                    requests
+                        .iter()
+                        .filter(|r| r.path.starts_with("/api/agent?"))
+                        .count()
+                        <= state.config.builtin_only_reads
+                });
             let data: Vec<_> = state
                 .config
                 .primary_agents
                 .iter()
+                .filter(|id| !loading || matches!(id.as_str(), "build" | "plan"))
                 // A selectable primary can have write access. Also model permissions
                 // inherited from the project that a review must not broaden.
                 .map(|id| {
