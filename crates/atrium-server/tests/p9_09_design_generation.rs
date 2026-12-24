@@ -1692,6 +1692,217 @@ async fn generation_lease_expiry_is_infrastructure_and_brief_edit_cancels_pendin
     db.cleanup().await.expect("cleanup");
 }
 
+// Match the task-backed drafts preserved by the 0045 upgrade, before automatic generation.
+async fn legacy_draft(app: &TestApp, project: Uuid, author: Uuid, brief: &str) -> (Uuid, Uuid) {
+    let task = Uuid::now_v7();
+    let study = Uuid::now_v7();
+    sqlx::query(
+        "WITH legacy AS (INSERT INTO tasks (id, project_id, kind, title, created_by) \
+         VALUES ($1, $2, 'design_study', 'Legacy design', $3) RETURNING id) \
+         INSERT INTO design_studies (id, project_id, task_id, title, brief, created_by) \
+         SELECT $4, $2, id, 'Legacy draft', $5, $3 FROM legacy",
+    )
+    .bind(task)
+    .bind(project)
+    .bind(author)
+    .bind(study)
+    .bind(brief)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    (study, task)
+}
+
+#[tokio::test]
+async fn legacy_draft_generation_creates_round_one_while_paused() {
+    check_legacy_draft_generation(None).await;
+}
+
+#[tokio::test]
+async fn legacy_draft_generation_reuses_existing_round_on_restricted_loop() {
+    check_legacy_draft_generation(Some(Uuid::now_v7())).await;
+}
+
+async fn check_legacy_draft_generation(existing_round: Option<Uuid>) {
+    let Some(db) = migrated_test_db_or_skip("legacy_draft_generation").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, member, _, _, _, project, _, _, session, writer, ..) =
+        p406::seed_design_project(&app).await;
+    let (token, worker) = register_generation_worker_token(&app, manager, project).await;
+    let brief = format!("Checkout {SECRET_SENTINEL}");
+    let (study, task) = legacy_draft(&app, project, manager, &brief).await;
+    let loop_url = format!("/api/v1/projects/{project}/loop");
+    let paused = send_json(
+        &app,
+        Method::POST,
+        &format!("{loop_url}/pause"),
+        session.mutation_headers(),
+        Some(&json!({"expected_revision":1})),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK);
+    if let Some(round) = existing_round {
+        sqlx::query(
+            "INSERT INTO design_rounds (id, study_id, round_number, brief_snapshot) \
+             VALUES ($1, $2, 1, 'Original snapshot')",
+        )
+        .bind(round)
+        .bind(study)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+        let selected = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tasks (id, project_id, title, role_key, status) \
+             VALUES ($1, $2, 'Isolated repair', 'programmer', 'ready')",
+        )
+        .bind(selected)
+        .bind(project)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+        let deadline = atrium_contracts::time::Timestamp::from_unix_millis(
+            (OffsetDateTime::now_utc().unix_timestamp() + 1800) * 1000,
+        )
+        .unwrap();
+        let restricted = send_json(
+            &app,
+            Method::POST,
+            &format!("{loop_url}/resume"),
+            session.mutation_headers(),
+            Some(&json!({"expected_revision":2,"only_task_id":selected,"deadline_at":deadline})),
+        )
+        .await;
+        assert_eq!(restricted.status, StatusCode::OK);
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let path = study_child_url(project, study, "/generations");
+    let url = format!("http://{}{path}", listener.local_addr().unwrap());
+    let router = app.router.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let narrow = p207::create_pat(
+        &app.pool,
+        member,
+        &[project],
+        &["design:write", "capture:read", "artifact:read"],
+        false,
+        "missing task read",
+    )
+    .await;
+    let submit = |headers, revision| {
+        http.post(&url)
+            .headers(with_idempotency(headers, "legacy-generation"))
+            .json(&json!({"expected_revision":revision,"variant_count":3}))
+            .send()
+    };
+    for (headers, revision, status) in [
+        (pat_headers(&narrow), 1, StatusCode::FORBIDDEN),
+        (writer.read_headers(), 1, StatusCode::FORBIDDEN),
+        (writer.mutation_headers(), 9, StatusCode::CONFLICT),
+    ] {
+        let denied = submit(headers, revision).await.unwrap();
+        assert_eq!(denied.status(), status);
+        assert!(!denied.text().await.unwrap().contains("Checkout"));
+    }
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM design_rounds WHERE study_id=$1")
+        .bind(study)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, i64::from(existing_round.is_some()));
+
+    // A retry can arrive before the first response. Both requests carry the original revision.
+    let (a, b) = tokio::join!(
+        submit(writer.mutation_headers(), 1),
+        submit(writer.mutation_headers(), 1)
+    );
+    let first: Value = a.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let second: Value = b.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_ne!(first["replayed"], second["replayed"]);
+    assert_eq!(first["job"]["id"], second["job"]["id"]);
+    let job: Uuid = serde_json::from_value(first["job"]["id"].clone()).unwrap();
+    assert_eq!(first["study"]["id"], json!(study));
+    assert_eq!(first["study"]["revision"], 2);
+    assert_eq!(first["study"]["state"], "generating");
+    assert_eq!(first["study"]["task_id"], json!(task));
+    assert_eq!(first["job"]["task_id"], json!(task));
+    assert_eq!(first["job"]["variants"].as_array().unwrap().len(), 3);
+    let replay = submit(pat_headers(&narrow), 1).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    server.abort();
+
+    tick(&app).await;
+    assert_eq!(
+        claim_generation(&app, &token, worker).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let rounds: Vec<(Uuid, i32, String)> = sqlx::query_as(
+        "SELECT id, round_number, brief_snapshot FROM design_rounds WHERE study_id=$1",
+    )
+    .bind(study)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(rounds.len(), 1);
+    let (round, number, snapshot) = &rounds[0];
+    assert_eq!(*number, 1);
+    assert_eq!(first["study"]["active_round_id"], json!(round));
+    assert_eq!(first["job"]["round_id"], json!(round));
+    if let Some(original) = existing_round {
+        assert_eq!(*round, original);
+        assert_eq!(snapshot, "Original snapshot");
+    } else {
+        assert!(snapshot.starts_with("Checkout ") && !snapshot.contains(SECRET_SENTINEL));
+    }
+    let jobs: Vec<(Uuid, String, Option<Uuid>, i64)> = sqlx::query_as(
+        "SELECT j.id, j.state, j.command_id, \
+         (SELECT count(*) FROM budget_reservations WHERE design_generation_job_id=j.id) \
+         FROM design_generation_jobs j WHERE j.study_id=$1",
+    )
+    .bind(study)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(jobs, [(job, "queued".to_owned(), None, 0)]);
+    assert_no_secret_anywhere(&app, project).await;
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_draft_generation_rejects_empty_brief_without_initializing_round() {
+    let Some(db) = migrated_test_db_or_skip("legacy_empty_brief").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, session, _, _, _) =
+        p406::seed_design_project(&app).await;
+    let (study, _) = legacy_draft(&app, project, manager, "   ").await;
+    let response = send_json(
+        &app,
+        Method::POST,
+        &study_child_url(project, study, "/generations"),
+        session.mutation_headers(),
+        Some(&json!({"expected_revision":1})),
+    )
+    .await;
+    response.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT state='draft' AND revision=1 AND generation_job_id IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM design_rounds WHERE study_id=$1) \
+         FROM design_studies WHERE id=$1",
+    )
+    .bind(study)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(untouched);
+    db.cleanup().await.unwrap();
+}
+
 #[tokio::test]
 async fn request_generation_from_variants_ready_creates_new_round_without_variant_key_collision() {
     let Some(db) = migrated_test_db_or_skip(

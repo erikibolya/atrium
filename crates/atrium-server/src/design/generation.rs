@@ -3700,9 +3700,30 @@ pub(crate) async fn request_generation(
     }
     // Invalidate stale failed/retryable jobs before superseding them with a fresh job.
     let _ = cancel_active_generation_in_tx(&mut tx, study_id, actor.queue_actor(), now).await?;
-    let active_round_id = study
-        .active_round_id
-        .ok_or_else(|| conflict_error("Study has no active round."))?;
+    let active_round_id = match study.active_round_id {
+        Some(id) => id,
+        // Legacy drafts can predate their first round. The study row is locked above;
+        // a rejected brief or failed job creation rolls the round back with the request.
+        None if study.state == DesignStudyState::Draft => {
+            let id = Uuid::now_v7();
+            let brief = study.brief.as_deref().unwrap_or_default().trim();
+            sqlx::query(
+                "INSERT INTO design_rounds \
+                 (id, study_id, round_number, brief_snapshot, state, created_by, created_at, updated_at) \
+                 VALUES ($1, $2, 1, $3, 'brief_ready', $4, $5, $5)",
+            )
+            .bind(id)
+            .bind(study_id)
+            .bind(sanitize_design_text(brief, 16_000))
+            .bind(actor.account_id)
+            .bind(now)
+            .execute(tx.as_mut())
+            .await
+            .map_err(|error| database_error(&error))?;
+            id
+        }
+        None => return Err(conflict_error("Study has no active round.")),
+    };
     let round_id = if study.state == DesignStudyState::VariantsReady {
         let previous_round_number: i32 = sqlx::query_scalar(
             "SELECT round_number FROM design_rounds WHERE id = $1 AND study_id = $2",

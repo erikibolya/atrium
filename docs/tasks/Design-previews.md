@@ -6,6 +6,18 @@ repository in an isolated worktree, calls OpenCode, verifies static output and u
 artifacts under the lease. A successful result binds the variants to those artifacts.
 The worker generates HTML; a raster screenshot is optional. Selection remains human-only.
 
+## Generate previews for an existing draft
+
+For a draft with a non-empty brief, `POST /api/v1/projects/{project_id}/design/studies/{study_id}/generations`
+with `{"expected_revision":N,"variant_count":3}` using the current study revision and a fresh
+`Idempotency-Key`. Reuse the key and body if the response is lost. A task-linked draft requires
+`task:read`, `capture:read` and `artifact:read` in addition to `design:write`.
+
+The request retains the study and task link, reuses the latest round or creates round 1 if
+missing, and queues one generation job in the same transaction. Opening a draft does not start
+generation. A paused or single-task loop holds the job without a worker command or budget
+reservation. Resuming all tasks also permits unrelated work in that project.
+
 ## Diagnose before retrying
 
 - Inspect the current job via `GET …/design/studies/{study_id}/generations`.
