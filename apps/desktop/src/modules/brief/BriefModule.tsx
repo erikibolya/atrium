@@ -1688,6 +1688,8 @@ function BriefEditorSession({
   const [decisionFeedback, setDecisionFeedback] = React.useState("");
   const [reviewBusy, setReviewBusy] = React.useState(false);
   const [reviewError, setReviewError] = React.useState<string | null>(null);
+  // Review text survives view switches but isn't part of the saved document or its recovery copy.
+  const reviewPending = reviewBusy || Boolean(reviewNote || decisionFeedback);
 
   const addLink = async () => {
     if (linksLocked) return;
@@ -1838,6 +1840,7 @@ function BriefEditorSession({
   if (view === "environment" && workspaceHasContent(content.workspace)) {
     return (
       <>
+      {reviewPending && <span hidden data-update-pending="true" />}
       {discardDialog}
       {recovery.warning}
       {targetBanner}
@@ -1878,6 +1881,7 @@ function BriefEditorSession({
       data-brief-workspace-view="editor"
       data-brief-id={initialBrief.id}
       data-brief-status={status}
+      data-update-pending={reviewPending}
       data-brief-screen={linkedScreen}
       data-brief-linked-study={linkedStudyId ?? undefined}
       data-brief-linked-variant={linkedVariantId ?? undefined}
@@ -2829,7 +2833,7 @@ function BriefEditorSession({
                   <span>{t("brief.review.submitNote")}</span>
                   <Textarea
                     aria-label={t("brief.review.submitNote")}
-                    disabled={isReference}
+                    disabled={isReference || reviewBusy}
                     rows={2}
                     value={reviewNote}
                     onChange={(event) => setReviewNote(event.target.value)}
@@ -2851,7 +2855,7 @@ function BriefEditorSession({
                   <span>{t("brief.review.feedback")}</span>
                   <Textarea
                     aria-label={t("brief.review.feedback")}
-                    disabled={isReference}
+                    disabled={isReference || reviewBusy}
                     rows={2}
                     value={decisionFeedback}
                     onChange={(event) => setDecisionFeedback(event.target.value)}

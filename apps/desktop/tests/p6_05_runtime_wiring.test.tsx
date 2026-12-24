@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 
 import { App } from "../src/app/App";
 import { ModuleErrorBoundary } from "../src/app/runtime/module-error-boundary";
+import * as brief from "../src/modules/brief";
 import { CAPTURE_PAIRING_SCOPES } from "../src/modules/capture/connection";
 import {
   RUNTIME_CREATED_TOKEN,
@@ -18,6 +19,7 @@ import {
   makeRuntimeServer,
   type RuntimeTokenMeta,
 } from "./p6_05_runtime_fakes";
+import { BRIEF_ID, createFakeBriefApi } from "./p8_01_brief_fakes";
 
 async function renderWindow(options: {
   initialLabel: "hub" | "studio" | "capture" | "brief";
@@ -190,11 +192,121 @@ describe("P6-05 runtime shell module wiring", () => {
     expect(draft()).toEqual(before);
   });
 
+  it.each([
+    { status: "draft", label: "Submission note (optional)", button: "Submit for review", method: "submitReview" },
+    { status: "in_review", label: "Feedback (required to request changes)", button: "Request changes", method: "requestChanges" },
+    { status: "in_review", label: "Feedback (required to request changes)", button: "Approve brief", method: "approveBrief" },
+  ] as const)("protects unsent text in a hidden Brief until cleared or sent: $button", async ({ status, label, button, method }) => {
+    const user = userEvent.setup();
+    const api = createFakeBriefApi({ project_id: RUNTIME_PROJECT_ID, status });
+    vi.spyOn(brief, "createBriefApi").mockReturnValue(api);
+    const { fake } = await renderWindow({ initialLabel: "brief" });
+    const ready = vi.spyOn(fake.bridge, "updaterReady");
+    await screen.findByText("Live updates");
+    await user.click(await screen.findByRole("button", { name: "Open brief: Checkout brief" }));
+    const input = await screen.findByLabelText(label);
+    const send = screen.getByRole("button", { name: button });
+    const restartWhileHidden = async (id: string, allowed: boolean) => {
+      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+      await act(async () => fake.emit("atrium://prepare-update", id));
+      expect(ready).toHaveBeenCalledWith(id, allowed);
+      expect(ready).not.toHaveBeenCalledWith(id, !allowed);
+      await act(async () => fake.emit("atrium://finish-update", id));
+      hidden.mockRestore();
+      visibility.mockRestore();
+    };
+
+    await user.type(input, "First draft");
+    await restartWhileHidden("unsent", false);
+    expect(input).toHaveValue("First draft");
+    await user.clear(input);
+    await restartWhileHidden("cleared", true);
+
+    let failSend!: () => void;
+    vi.spyOn(api, method).mockImplementationOnce(() =>
+      new Promise<never>((_, reject) => { failSend = () => reject(new Error("Review failed")); }));
+    await user.type(input, "Check the total");
+    await user.click(send);
+    await restartWhileHidden("sending", false);
+    expect(input).toBeDisabled();
+    await act(async () => failSend());
+    expect(await screen.findByText("Review failed")).toBeVisible();
+    await restartWhileHidden("failed", false);
+    expect(input).toHaveValue("Check the total");
+    expect(api.state.reviews.get(BRIEF_ID)).toHaveLength(0);
+
+    await user.click(send);
+    await waitFor(() => expect(document.querySelector("[data-review-action]")).toHaveTextContent("Check the total"));
+    expect(api.state.reviews.get(BRIEF_ID)).toEqual([expect.objectContaining({ feedback: "Check the total" })]);
+    await restartWhileHidden("sent", true);
+  });
+
+  it("keeps a review note protected when the Brief workspace hides the classic editor", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(brief, "createBriefApi").mockReturnValue(createFakeBriefApi({
+      project_id: RUNTIME_PROJECT_ID, workspace: { overview: { summary: "Checkout" } },
+    }));
+    const { fake } = await renderWindow({ initialLabel: "brief" });
+    const ready = vi.spyOn(fake.bridge, "updaterReady");
+    await screen.findByText("Live updates");
+    await user.click(await screen.findByRole("button", { name: "Open brief: Checkout brief" }));
+    await user.click(await screen.findByRole("button", { name: "Classic graph editor" }));
+    await user.type(screen.getByLabelText("Submission note (optional)"), "Review the totals");
+    await user.click(screen.getByRole("button", { name: "Brief workspace" }));
+    expect(screen.queryByLabelText("Submission note (optional)")).toBeNull();
+    await act(async () => fake.emit("atrium://prepare-update", "workspace"));
+    expect(ready).toHaveBeenCalledExactlyOnceWith("workspace", false);
+    await act(async () => fake.emit("atrium://finish-update", "workspace"));
+    await user.click(screen.getByRole("button", { name: "Classic graph editor" }));
+    expect(screen.getByLabelText("Submission note (optional)")).toHaveValue("Review the totals");
+  });
+
+  it("keeps a second window frozen past 30 seconds until native aborts the handoff", async () => {
+    const { fake } = await renderWindow({ initialLabel: "brief" });
+    const ready = vi.spyOn(fake.bridge, "updaterReady");
+    vi.useFakeTimers();
+    try {
+      act(() => fake.emit("atrium://prepare-update", "slow"));
+      expect(ready).toHaveBeenCalledWith("slow", true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_001); });
+      expect(screen.getByText("Preparing to restart Atrium…")).toBeVisible();
+      expect(fireEvent.keyDown(document.body, { key: "a" })).toBe(false);
+      act(() => fake.emit("atrium://finish-update", "slow"));
+      expect(screen.queryByText("Preparing to restart Atrium…")).toBeNull();
+      expect(fireEvent.keyDown(document.body, { key: "a" })).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recovers a missed finish only after native confirms expiry, even if a readiness reply is lost", async () => {
+    const { fake } = await renderWindow({ initialLabel: "brief" });
+    const ready = vi.spyOn(fake.bridge, "updaterReady")
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("IPC interrupted"))
+      .mockImplementationOnce(() => new Promise<void>(() => {}))
+      .mockRejectedValueOnce({ code: "update_expired", message: "Request ended" });
+    vi.useFakeTimers();
+    try {
+      await act(async () => fake.emit("atrium://prepare-update", "missed"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(screen.getByText("Preparing to restart Atrium…")).toBeVisible();
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(ready).toHaveBeenLastCalledWith("missed", true);
+      expect(screen.queryByText("Preparing to restart Atrium…")).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(ready).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not unlock the current restart when an earlier readiness reply expires late", async () => {
     const { fake } = await renderWindow({ initialLabel: "hub" });
     let rejectFirst!: () => void;
     const ready = vi.spyOn(fake.bridge, "updaterReady").mockImplementationOnce(() =>
-      new Promise<void>((_, reject) => { rejectFirst = () => reject(new Error("expired")); }));
+      new Promise<void>((_, reject) => { rejectFirst = () => reject({ code: "update_expired", message: "Request ended" }); }));
     act(() => fake.emit("atrium://prepare-update", "first"));
     await waitFor(() => expect(ready).toHaveBeenCalledWith("first", true));
     act(() => fake.emit("atrium://finish-update", "first"));

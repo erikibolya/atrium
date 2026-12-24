@@ -139,14 +139,20 @@ export function DesktopUpdates({ native, windowLabel, children }: {
   // requires a reply from every window, including hidden Brief and Capture editors.
   React.useEffect(() => {
     if (!preparing) return;
-    const release = () => {
+    const ready = !draftDirty && !editorPending();
+    const acknowledge = () => {
       if (restartId.current !== preparing) return;
-      restartId.current = null;
-      setPreparing(null);
+      void native.updaterReady(preparing, ready).catch((cause) => {
+        if (restartId.current !== preparing || failureCode(cause) !== "update_expired") return;
+        restartId.current = null;
+        setPreparing(null);
+      });
     };
-    void native.updaterReady(preparing, !draftDirty && !editorPending()).catch(release);
-    const timer = window.setTimeout(release, 30_000);
-    return () => window.clearTimeout(timer);
+    acknowledge();
+    // Native accepts duplicate replies throughout installer handoff. If finish-update
+    // is lost, repeat the vote until native confirms the request has expired.
+    const timer = window.setInterval(acknowledge, 30_000);
+    return () => window.clearInterval(timer);
   }, [native, preparing, draftDirty]);
 
   const actions = React.useMemo(() => ({
