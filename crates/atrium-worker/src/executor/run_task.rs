@@ -387,7 +387,29 @@ pub(super) async fn execute(
         }
     };
     let _active_worktree_guard = context.services.active_worktrees().register(&prepared.path);
+    // Owner-only release, at points where no child is using the checkout. A
+    // dropped handler cannot establish that the verifier has finished draining.
+    let release_lost_pin = async || {
+        if payload.verify_existing_sha.is_none()
+            || context.cancellation.reason() != Some(CommandCancelReason::LeaseLost)
+        {
+            return;
+        }
+        let service = context.services.worktree().clone();
+        let request = prepare_request.clone();
+        let checkout = prepared.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = service.release_lost_verification(&request, &checkout) {
+                tracing::warn!(
+                    kind = worktree_error_kind(&error),
+                    "Preserved pinned checkout after lease loss"
+                );
+            }
+        })
+        .await;
+    };
     if context.cancellation.is_cancelled() {
+        release_lost_pin().await;
         return acc.cancelled(context);
     }
     acc.base_branch = Some(prepared.base_branch.clone());
@@ -784,7 +806,10 @@ pub(super) async fn execute(
     .await
     {
         Ok(files) => files,
-        Err(git_facts::GitFactError::Cancelled) => return acc.cancelled(context),
+        Err(git_facts::GitFactError::Cancelled) => {
+            release_lost_pin().await;
+            return acc.cancelled(context);
+        }
         Err(git_facts::GitFactError::Failed(message)) => {
             let failure = ExecFailure::new(
                 FailureReason::WorktreeFailed,
@@ -846,12 +871,14 @@ pub(super) async fn execute(
         .await;
     events.progress(0.55, "changes committed").await;
     if context.cancellation.is_cancelled() {
+        release_lost_pin().await;
         return acc.cancelled(context);
     }
 
     // 4. Execute the project verify command through the bounded P2-04 runner.
     events.phase("verify").await;
     let Some(build_permit) = context.acquire_build_slot().await else {
+        release_lost_pin().await;
         return cancelled_result(context);
     };
     if payload.verify_existing_sha.is_some()
@@ -921,6 +948,9 @@ pub(super) async fn execute(
         .await;
     drop(build_permit);
     if context.cancellation.is_cancelled() {
+        if verify_result.is_ok() {
+            release_lost_pin().await;
+        }
         return acc.cancelled(context);
     }
     let mut verify_highlights: Option<String> = None;
@@ -1165,6 +1195,7 @@ pub(super) async fn execute(
         }
     }
     if context.cancellation.is_cancelled() {
+        release_lost_pin().await;
         return acc.cancelled(context);
     }
     // 5. Reviewer agent runs only after verify passed, in a second session, without modifying the
@@ -1255,6 +1286,9 @@ pub(super) async fn execute(
         trace.meter.finish(context).await;
     }
     if context.cancellation.is_cancelled() {
+        if !trace.unconfirmed_stop {
+            release_lost_pin().await;
+        }
         return acc.cancelled(context);
     }
     let combined_usage = acc.total_usage;
@@ -1381,12 +1415,14 @@ pub(super) async fn execute(
 }
 
 #[derive(Default)]
-struct ReviewTrace {
+pub(super) struct ReviewTrace {
     // A denied correction must retain the first review; a denied first call has no outcome.
     attempted: bool,
     session_ids: Vec<String>,
     model: Option<String>,
-    meter: super::quota::ReviewMeter,
+    pub(super) meter: super::quota::ReviewMeter,
+    // Both the initial session and any format correction must have stopped.
+    pub(super) unconfirmed_stop: bool,
 }
 
 /// One review, at most one formatting correction. Both calls share the original evidence,
@@ -1457,7 +1493,7 @@ async fn checked_review(
             identity,
             remaining,
             redactor,
-            &mut trace.meter,
+            trace,
         )
         .await;
         let (session_id, stats) = match &result {
@@ -1967,7 +2003,7 @@ async fn run_reviewer_phase(
     identity: &RunIdentity,
     timeout: Duration,
     redactor: &ExecRedactor,
-    meter: &mut super::quota::ReviewMeter,
+    trace: &mut ReviewTrace,
 ) -> Result<SessionSuccess, SessionFailure> {
     let run_dir =
         prepare_run_dir(context, "reviewer", redactor).map_err(|failure| SessionFailure {
@@ -2021,7 +2057,7 @@ async fn run_reviewer_phase(
         context.exec_cancel_token(),
         context,
         redactor,
-        Some(meter),
+        Some(trace),
     )
     .await;
     remove_run_dir(&run_dir);

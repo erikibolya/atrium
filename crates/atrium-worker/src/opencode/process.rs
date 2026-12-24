@@ -32,7 +32,7 @@ const MAX_OWNER_DEPTH: usize = 8;
 /// Running managed `OpenCode` process tracked by a client.
 pub(crate) struct ManagedProcess {
     cancel: CancelToken,
-    task: JoinHandle<()>,
+    task: JoinHandle<bool>,
     exit: watch::Receiver<Option<String>>,
     pub(crate) modulator_location: Option<String>,
 }
@@ -79,9 +79,12 @@ impl ManagedProcess {
     }
 
     /// Cancels the process group and waits briefly for the runner task to reap it.
-    pub(crate) async fn stop(mut self) {
+    pub(crate) async fn stop(mut self) -> bool {
         self.cancel.cancel();
-        let _ = tokio::time::timeout(STOP_GRACE, &mut self.task).await;
+        matches!(
+            tokio::time::timeout(STOP_GRACE, &mut self.task).await,
+            Ok(Ok(true))
+        )
     }
 }
 
@@ -182,7 +185,9 @@ pub(crate) fn spawn_managed_process(
     let (notify, exit) = watch::channel(None);
     let task = tokio::spawn(async move {
         let options = RunOptions::new().with_cancel(run_cancel);
-        let diagnostic = match runner.run(&spec, options).await {
+        let result = runner.run(&spec, options).await;
+        let reaped = result.is_ok();
+        let diagnostic = match result {
             Ok(result) => {
                 let code = result
                     .exit
@@ -195,6 +200,7 @@ pub(crate) fn spawn_managed_process(
             Err(error) => format!("OpenCode process could not run: {}", error.failure_reason()),
         };
         let _ = notify.send(Some(diagnostic));
+        reaped
     });
     Ok(ManagedProcess {
         cancel,

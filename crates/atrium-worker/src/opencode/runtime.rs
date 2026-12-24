@@ -979,6 +979,15 @@ pub trait OpenCodeRuntime: Send + Sync {
     /// Stops a managed runtime process (no-op for externally managed/fake runtimes).
     fn stop(&self) -> BoxFuture<'_, OpenCodeResult<()>>;
 
+    /// Stop and attest that the runtime has finished using the checkout. The default
+    /// preserves it: a successful no-op stop of an external service is insufficient.
+    fn stop_and_confirm(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let _ = self.stop().await;
+            false
+        })
+    }
+
     /// Takes usage observed during the most recent stream for `session_id`, including usage
     /// events that arrived after the callback event cap or after a timeout/cancellation ended
     /// the stream in an error. Callers merge it once as a cumulative snapshot so actual model

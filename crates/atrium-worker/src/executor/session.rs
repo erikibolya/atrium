@@ -179,7 +179,7 @@ pub(super) async fn run_prompt_session(
     cancel: CancelToken,
     context: &crate::runtime::CommandContext,
     redactor: &ExecRedactor,
-    review: Option<&mut super::quota::ReviewMeter>,
+    mut review: Option<&mut super::run_task::ReviewTrace>,
 ) -> Result<SessionSuccess, SessionFailure> {
     let started = Instant::now();
     let mut progress = SessionProgress {
@@ -194,7 +194,7 @@ pub(super) async fn run_prompt_session(
         context,
         redactor,
         &mut progress,
-        review,
+        review.as_mut().map(|trace| &mut trace.meter),
     );
     // A reviewer correction only receives the balance of the original review deadline.
     // Bound preflight, prompt, transcript and stats as well as the stream. Cleanup may
@@ -231,7 +231,11 @@ pub(super) async fn run_prompt_session(
     } else {
         run.await
     };
-    let _ = runtime.stop().await;
+    if let Some(trace) = review {
+        trace.unconfirmed_stop |= !runtime.stop_and_confirm().await;
+    } else {
+        let _ = runtime.stop().await;
+    }
     result
 }
 

@@ -2622,6 +2622,26 @@ fn build_result_request(
     request
 }
 
+// A command-level cancellation changes the report to late usage, but cannot
+// bypass Retry-After. A credential or protocol revocation stops delivery.
+async fn wait_for_usage_retry(
+    delay: Duration,
+    state: &SharedState,
+    shutdown: &Cancellation,
+) -> bool {
+    let retry_at = tokio::time::Instant::now() + delay;
+    tokio::select! {
+        () = tokio::time::sleep_until(retry_at) => {}
+        () = shutdown.cancelled() => {
+            if state.fatal().is_some() || shutdown.reason() != Some(CommandCancelReason::Shutdown) {
+                return false;
+            }
+            tokio::time::sleep_until(retry_at).await;
+        }
+    }
+    state.fatal().is_none()
+}
+
 async fn submit_result_with_retry(
     client: &WorkerClient,
     command_id: CommandId,
@@ -2709,20 +2729,8 @@ async fn submit_result_with_retry(
                     "result submission failed; retrying idempotently"
                 );
                 if request_has_ai_usage(&request) {
-                    // Cancellation changes the kind of usage report we may deliver.
-                    // It must never let a cancelled token bypass Retry-After.
-                    let retry_at = tokio::time::Instant::now() + delay;
-                    tokio::select! {
-                        () = tokio::time::sleep_until(retry_at) => {}
-                        () = shutdown.cancelled() => {
-                            // Revocation overrides a previous command-level lease loss.
-                            if state.fatal().is_some()
-                                || shutdown.reason() != Some(CommandCancelReason::Shutdown)
-                            {
-                                return;
-                            }
-                            tokio::time::sleep_until(retry_at).await;
-                        }
+                    if !wait_for_usage_retry(delay, state, shutdown).await {
+                        return;
                     }
                 } else {
                     let _ = sleep_or_cancel(delay, cancellation).await;

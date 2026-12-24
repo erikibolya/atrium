@@ -399,6 +399,7 @@ async fn worker_mixed_partial_steps_keep_agent_subtotals_with_incomplete_flags()
 /// Controlled transcript, stats and cancellation failures at review session boundaries.
 struct ReviewTestRuntime {
     inner: FakeRuntime,
+    lose_lease_on_stop: Option<(Cancellation, bool)>,
     cancel_after_first: Option<Cancellation>,
     cancel_during_correction: Option<Cancellation>,
     stop_calls: AtomicUsize,
@@ -412,6 +413,7 @@ impl ReviewTestRuntime {
     fn new(inner: FakeRuntime, cancel_after_first: Option<Cancellation>) -> Self {
         Self {
             inner,
+            lose_lease_on_stop: None,
             cancel_after_first,
             cancel_during_correction: None,
             stop_calls: AtomicUsize::new(0),
@@ -509,6 +511,12 @@ impl OpenCodeRuntime for ReviewTestRuntime {
         Box::pin(async move {
             let result = self.inner.stop().await;
             let call = self.stop_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some((cancellation, stopped)) = &self.lose_lease_on_stop {
+                cancellation.cancel(CommandCancelReason::LeaseLost);
+                if !stopped {
+                    return Err(OpenCodeError::timeout("stop", Duration::from_secs(3)));
+                }
+            }
             if call == 2
                 && let Some(cancellation) = &self.cancel_after_first
             {
@@ -516,6 +524,54 @@ impl OpenCodeRuntime for ReviewTestRuntime {
             }
             result
         })
+    }
+
+    fn stop_and_confirm(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.stop().await.is_ok() })
+    }
+}
+
+#[tokio::test]
+async fn pinned_review_lease_loss_preserves_usage_and_releases_only_after_confirmed_stop() {
+    for stopped in [false, true] {
+        let env = TestEnv::new("pin-drain");
+        let repo = env.init_repo(PROJECT_ID);
+        let base = env.head_of(&repo, "dev");
+        let branch = atrium_worker::worktree::task_branch_name(TASK_ID).unwrap();
+        env.fixture_git_ok(&repo, &["checkout", "-b", &branch]);
+        let head = env.commit_file(&repo, "feature.txt", "ready\n", "prepared");
+        env.fixture_git_ok(&repo, &["checkout", "dev"]);
+        let cancellation = Cancellation::new();
+        let mut runtime = ReviewTestRuntime::new(
+            FakeRuntime::new(FakeScript::success(approve_json()).with_usage(12, 4, 17)),
+            None,
+        );
+        runtime.lose_lease_on_stop = Some((cancellation.clone(), stopped));
+        let runtime = Arc::new(runtime);
+        let mut payload = run_task_payload(Some(&verify_ok_command()));
+        payload.verify_existing_sha = Some(head.clone());
+        let (context, mut receiver) = context_for(
+            &env.services(),
+            CommandPayload::RunTask(payload),
+            cancellation,
+        );
+        let (execution, _) = run_context(
+            AtriumExecutor::with_runtime(runtime.clone()),
+            context,
+            &mut receiver,
+        )
+        .await;
+        assert_eq!(execution.status, CommandResultStatus::Cancelled);
+        assert_eq!(execution.usage.unwrap().cost_micros, 17);
+        assert_eq!(runtime.inner.recorded().prompts.len(), 1);
+        assert_eq!(runtime.stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            env.worktree_path().exists(),
+            !stopped,
+            "confirmed stop: {stopped}"
+        );
+        assert_eq!(env.head_of(&repo, &branch), head);
+        assert_eq!(env.head_of(&repo, "dev"), base);
     }
 }
 

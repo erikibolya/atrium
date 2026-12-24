@@ -15,6 +15,7 @@ use atrium_worker::executor::AtriumExecutor;
 use atrium_worker::opencode::{FakeRuntime, FakeScript};
 use atrium_worker::runtime::{
     Cancellation, CommandCancelReason, CommandExecutionResult, CommandHandler,
+    PhaseAuthorizationError, PhaseBudgetGate,
 };
 use atrium_worker::worktree::{PrepareRequest, WorktreeError, task_branch_name};
 use support::*;
@@ -112,6 +113,91 @@ async fn pinned_retry_refuses_a_live_owner_and_preserves_a_dirty_cancelled_check
     assert_eq!(env.head_of(&repo, &branch), head);
     assert_eq!(env.head_of(&repo, "dev"), base);
     assert_eq!(fake.recorded().sessions.len(), 0);
+}
+
+#[tokio::test]
+async fn executor_releases_its_clean_pin_on_lease_loss_and_allows_the_replacement_to_verify() {
+    let env = TestEnv::new("pin-executor");
+    let (repo, base, head) = prepared_branch(&env);
+    let services = env.services();
+    let fake = Arc::new(FakeRuntime::new(FakeScript::success(approve_json())));
+    let mut payload = run_task_payload(Some(wait_for_cancellation()));
+    payload.verify_existing_sha = Some(head.clone());
+    let cancel = Cancellation::new();
+    let (context, mut rx) =
+        context_for(&services, CommandPayload::RunTask(payload), cancel.clone());
+    let executor = AtriumExecutor::with_runtime(fake.clone());
+    let owner = tokio::spawn(async move { executor.handle(context).await });
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(event) = rx.recv().await {
+            if event.payload["signal"] == "verify.started" {
+                return;
+            }
+        }
+        panic!("verification did not start");
+    })
+    .await
+    .unwrap();
+    assert!(services.active_worktrees().is_active(&env.worktree_path()));
+    cancel.cancel(CommandCancelReason::LeaseLost);
+    assert_eq!(owner.await.unwrap().status, CommandResultStatus::Cancelled);
+    assert!(
+        !env.worktree_path().exists(),
+        "an abandoned checkout would block the next lease"
+    );
+    assert!(fake.recorded().sessions.is_empty());
+    let result = retry(&env, &head, &fake).await;
+    assert_eq!(
+        result.status,
+        CommandResultStatus::Succeeded,
+        "{:?}",
+        result.error
+    );
+    assert_eq!(fake.recorded().sessions.len(), 1);
+    assert_eq!(env.head_of(&repo, "dev"), base);
+    assert_eq!(
+        env.head_of(&repo, &task_branch_name(TASK_ID).unwrap()),
+        head
+    );
+}
+
+#[tokio::test]
+async fn lease_loss_at_reviewer_authorization_releases_the_pin_without_a_prompt() {
+    struct LostLease(Cancellation);
+    impl PhaseBudgetGate for LostLease {
+        fn authorize_phase<'a>(
+            &'a self,
+            phase: &'a str,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), PhaseAuthorizationError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                assert_eq!(phase, "reviewer");
+                self.0.cancel(CommandCancelReason::LeaseLost);
+                Err(PhaseAuthorizationError::Cancelled)
+            })
+        }
+    }
+    let env = TestEnv::new("pin-review");
+    let (_, _, head) = prepared_branch(&env);
+    let fake = Arc::new(FakeRuntime::new(FakeScript::success(approve_json())));
+    let mut payload = run_task_payload(Some(&verify_ok_command()));
+    payload.verify_existing_sha = Some(head.clone());
+    let cancel = Cancellation::new();
+    let (mut context, mut rx) = context_for(
+        &env.services(),
+        CommandPayload::RunTask(payload),
+        cancel.clone(),
+    );
+    context.phase_budget_gate = Some(Arc::new(LostLease(cancel)));
+    let (result, _) =
+        run_context(AtriumExecutor::with_runtime(fake.clone()), context, &mut rx).await;
+    assert_eq!(result.status, CommandResultStatus::Cancelled);
+    assert!(fake.recorded().sessions.is_empty());
+    assert!(!env.worktree_path().exists());
+    assert_eq!(
+        retry(&env, &head, &fake).await.status,
+        CommandResultStatus::Succeeded
+    );
 }
 
 #[tokio::test]

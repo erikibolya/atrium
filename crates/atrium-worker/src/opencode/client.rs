@@ -1359,6 +1359,16 @@ impl OpenCodeRuntime for OpenCodeClient {
         self.runtime_process_stop()
     }
 
+    fn stop_and_confirm(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let mut slot = self.process_slot.mutex().lock().await;
+            match slot.take() {
+                Some(process) => process.stop().await,
+                None => false,
+            }
+        })
+    }
+
     fn take_stream_usage(&self, session_id: &str) -> Option<UsageInfo> {
         self.observed_stream_usage
             .lock()
