@@ -1358,7 +1358,9 @@ impl QueueService {
     /// infrastructure classification, its run transitioned to `Failed` with
     /// [`FailureReason::LeaseExpired`], the task moved through the core attempt budget (refunding
     /// the claimed agent attempt and spending the infrastructure budget) and a fresh command
-    /// enqueued when the task returns to `Ready`. Repeated/concurrent sweeps are safe and never
+    /// enqueued when the task returns to `Ready` in an active project. Archived projects
+    /// retain the refund without a retry; an uncertain merge requires reconciliation.
+    /// Repeated/concurrent sweeps are safe and never
     /// duplicate transitions or events. A command with a long legacy deadline loses ownership
     /// after a full TTL without its own renewal, even while the worker serves other commands.
     ///
@@ -2738,6 +2740,14 @@ async fn expire_command_in_tx(
         return Ok(None);
     };
     let command = map_command_row(&command_row)?;
+    // Archive and restore lock the project row. Keep this decision stable through
+    // enqueue: an archived command must not roll back the global recovery batch.
+    let active_project: bool = sqlx::query_scalar(
+        "SELECT status='active' AND deleted_at IS NULL FROM projects WHERE id=$1 FOR SHARE",
+    )
+    .bind(command.project_id)
+    .fetch_one(tx.as_mut())
+    .await?;
     crate::budgets::gate::release_reservations_for_scope_in_tx(
         tx,
         command.task_id,
@@ -2815,7 +2825,7 @@ async fn expire_command_in_tx(
                         now,
                     };
                     let mut updated_task = transition_task_in_tx(tx, &transition).await?;
-                    if updated_task.status == TaskStatus::Ready {
+                    if active_project && updated_task.status == TaskStatus::Ready {
                         let enqueue = EnqueueRunTaskRequest {
                             task_id: updated_task.id,
                             idempotency_key: None,
@@ -2872,6 +2882,8 @@ async fn expire_command_in_tx(
                     "auto_takeover"
                 } else if infrastructure_budget_exhausted {
                     "budget_blocked"
+                } else if !active_project {
+                    "project_archived"
                 } else {
                     "no_action"
                 };
@@ -2899,6 +2911,8 @@ async fn expire_command_in_tx(
                             "The worker connection was lost, not a task failure. The task was requeued automatically without consuming an attempt; a replacement command is queued and a worker will take over, and a late result from the old worker is ignored."
                         } else if infrastructure_budget_exhausted {
                             "The infrastructure budget was exhausted. The task is blocked for a human and nothing was requeued automatically; no duplicate merge was scheduled. Check worker connectivity or infrastructure health, then unblock the task."
+                        } else if !active_project {
+                            "The project is archived. The attempt was refunded and no replacement was queued."
                         } else {
                             "No task attempt was consumed (the claimed attempt was refunded) and the infrastructure failure was recorded on the separate infrastructure budget; no replacement command was enqueued because the task is no longer running. Review the task state and worker or infrastructure health."
                         },
@@ -2924,9 +2938,14 @@ async fn expire_command_in_tx(
                     .filter(|task| !run.status.is_terminal() && task.status == TaskStatus::Review)
                 {
                     let budget = task.attempt_budget().record_infrastructure_failure();
-                    if budget.is_infrastructure_budget_exhausted() {
-                        // Exhausted merge infrastructure budget blocks for a human and never
-                        // enqueues another merge command.
+                    if !active_project || budget.is_infrastructure_budget_exhausted() {
+                        // Git may have already advanced. Never redispatch an archived
+                        // merge or claim it completed without evidence from the worker.
+                        let block_reason = if active_project {
+                            "infrastructure_exhausted"
+                        } else {
+                            "merge_reconciliation_required"
+                        };
                         let blocked_task = transition_task_in_tx(
                             tx,
                             &TaskTransitionInput {
@@ -2934,7 +2953,7 @@ async fn expire_command_in_tx(
                                 expected_status: Some(TaskStatus::Review),
                                 expected_revision: Some(task.revision),
                                 to: TaskStatus::Blocked,
-                                reason: Some("infrastructure_exhausted".to_owned()),
+                                reason: Some(block_reason.to_owned()),
                                 attempt_budget: Some(budget),
                                 actor,
                                 now,
@@ -2967,15 +2986,19 @@ async fn expire_command_in_tx(
                                 "event_type": "merge.failed",
                                 "failure_reason": reason.as_str(),
                                 "failure_class": "infrastructure",
-                                "outcome": "budget_blocked",
-                                "infrastructure_budget_exhausted": true,
+                                "outcome": if active_project { "budget_blocked" } else { "project_archived" },
+                                "infrastructure_budget_exhausted": budget.is_infrastructure_budget_exhausted(),
                                 "lease_expires_at_ms": lease_expires_at_ms,
                                 "recovered_at_ms": recovered_at_ms,
                                 "recovery_delay_ms": recovery_delay_ms,
                                 "message": "Merge command lease expired (infrastructure).",
                                 "task_status": blocked_task.status.as_str(),
                                 "run_status": failed_run.status.as_str(),
-                                "next_step": "Check worker connectivity, then unblock the task. No duplicate merge was scheduled.",
+                                "next_step": if active_project {
+                                    "Check worker connectivity, then unblock the task. No duplicate merge was scheduled."
+                                } else {
+                                    "The project is archived. Check the target branch for the approved commit before resuming work. No merge retry was scheduled."
+                                },
                             }),
                             now,
                         )

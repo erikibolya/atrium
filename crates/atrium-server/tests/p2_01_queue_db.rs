@@ -1143,6 +1143,71 @@ async fn stale_commands_are_cancelled_and_claim_scans_next_candidate() {
 }
 
 #[tokio::test]
+async fn expired_archived_run_does_not_block_another_projects_claim() {
+    let Some(db) = migrated_test_db_or_skip("archived_lease_recovery").await else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::with_config(
+        pool.clone(),
+        QueueConfig {
+            lease_ttl: Duration::seconds(60),
+            recover_expired_before_claim: true,
+            ..QueueConfig::default()
+        },
+    );
+    let worker = insert_worker(&pool, "archived-recovery-worker", at(0)).await;
+    let (owner, project) = seed_project(&pool, "archived-recovery").await;
+    let task = create_task(&service, project, owner, "Lost lease", 0, at(0)).await;
+    queue_task(&service, task.id, owner, None, serde_json::json!({}), at(1)).await;
+    let claimed = service
+        .claim_next(&claim_context(worker, &[project], run_kinds(), 1, at(2)))
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE projects SET status='archived', archived_at=$2 WHERE id=$1")
+        .bind(project)
+        .bind(at(3))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (other, active) = seed_project(&pool, "unrelated-active").await;
+    let next = create_task(&service, active, other, "Available", 0, at(4)).await;
+    let queued = queue_task(&service, next.id, other, None, serde_json::json!({}), at(5)).await;
+    let replacement = service
+        .claim_next(&claim_context(worker, &[active], run_kinds(), 1, at(63)))
+        .await
+        .expect("an archived project must not poison global lease recovery")
+        .unwrap();
+    assert_eq!(replacement.command.id, queued.command.id);
+    let row: (String, i32, i32, String, String, i64, i64) = sqlx::query_as(
+        "SELECT t.status,t.attempts_used,t.infra_attempts,c.status,r.status,
+            (SELECT count(*) FROM worker_commands WHERE task_id=t.id),
+            (SELECT count(*) FROM budget_reservations WHERE task_id=t.id AND status='active')
+         FROM tasks t JOIN worker_commands c ON c.task_id=t.id JOIN runs r ON r.id=c.run_id
+         WHERE c.id=$1",
+    )
+    .bind(claimed.command.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        ("ready".into(), 0, 1, "failed".into(), "failed".into(), 1, 0)
+    );
+    assert!(
+        service
+            .recover_expired(at(64))
+            .await
+            .unwrap()
+            .recovered_commands
+            .is_empty()
+    );
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn lease_renewal_ownership_expiry_release_and_restart_recovery() {
     let Some(db) =
         migrated_test_db_or_skip("lease_renewal_ownership_expiry_release_and_restart_recovery")

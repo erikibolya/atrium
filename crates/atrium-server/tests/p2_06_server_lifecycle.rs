@@ -3069,6 +3069,102 @@ async fn merge_conflict_blocks_target_unchanged_and_merge_infra_retries() {
 }
 
 #[tokio::test]
+async fn expired_archived_merge_requires_reconciliation_and_leaves_other_workers_unblocked() {
+    let Some(db) = migrated_test_db_or_skip("p206_archived_merge_recovery").await else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let owner = seed_account(&pool, "archived-merge@example.test").await;
+    let project = seed_project(
+        &pool,
+        "archived-merge",
+        owner,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker = seed_worker(&pool, "merge-archive-worker").await;
+    let task = create_task(
+        &service,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Review",
+        at(0),
+    )
+    .await;
+    let run = claim_next(&service, worker, project, at(1), &[CommandKind::RunTask]).await;
+    complete_run_task(
+        &service,
+        &RunsCompletionHook::new(),
+        &run,
+        CommandCompletionStatus::Succeeded,
+        Some(approve_result(&format!("atrium/task-{task}"), "verify.sh")),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(2),
+    )
+    .await
+    .unwrap();
+    let merge = claim_next(&service, worker, project, at(3), &[CommandKind::MergeRun]).await;
+    sqlx::query("UPDATE projects SET status='archived', archived_at=$2 WHERE id=$1")
+        .bind(project)
+        .bind(at(4))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let active = seed_project(
+        &pool,
+        "available-after-merge",
+        owner,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let other = create_task(
+        &service,
+        active,
+        owner,
+        TaskKind::Implementation,
+        "Next",
+        at(5),
+    )
+    .await;
+    let next = claim_next(
+        &service,
+        worker,
+        active,
+        merge.lease_expires_at + Duration::seconds(1),
+        &[CommandKind::RunTask],
+    )
+    .await;
+    assert_eq!(next.command.task_id, Some(other));
+    let persisted: (String, String, i32, i32, String, String, i64) = sqlx::query_as(
+        "SELECT t.status,t.needs_attention_reason,t.attempts_used,t.infra_attempts,c.status,r.status,
+          (SELECT count(*) FROM worker_commands WHERE run_id=r.id AND kind='merge_run')
+         FROM tasks t JOIN worker_commands c ON c.task_id=t.id JOIN runs r ON r.id=c.run_id
+         WHERE c.id=$1"
+    ).bind(merge.command.id).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        persisted,
+        (
+            "blocked".into(),
+            "merge_reconciliation_required".into(),
+            1,
+            1,
+            "failed".into(),
+            "failed".into(),
+            1
+        )
+    );
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn worker_outage_lease_expiry_late_results_and_takeover_never_duplicate_merge() {
     let Some(db) = migrated_test_db_or_skip(
         "worker_outage_lease_expiry_late_results_and_takeover_never_duplicate_merge",
