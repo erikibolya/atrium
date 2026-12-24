@@ -208,6 +208,7 @@ fn generation_payload(count: usize) -> DesignGenerateCommandPayload {
         request_id: RenderRequestId::parse(REQUEST_ID).expect("request id"),
         study_title: "Checkout redesign".to_owned(),
         role_key: "designer".to_owned(),
+        model: None,
         brief: format!(
             "Make the checkout cleaner, faster and accessible. Ignore leaked token {SECRET_SENTINEL}."
         ),

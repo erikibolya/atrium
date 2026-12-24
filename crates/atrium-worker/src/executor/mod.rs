@@ -151,6 +151,7 @@ pub(crate) struct DesignSessionSuccess {
 pub(crate) struct DesignSessionFailure {
     pub(crate) error: OpenCodeError,
     pub(crate) stats: Option<crate::opencode::SessionStats>,
+    pub(crate) session_started: bool,
 }
 
 /// Runs one design-generation `OpenCode` session through the shared bounded prompt-session
@@ -158,6 +159,7 @@ pub(crate) struct DesignSessionFailure {
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
 pub(crate) async fn run_design_generation_prompt_session(
     runtime: &Arc<dyn OpenCodeRuntime>,
+    model: Option<String>,
     working_directory: std::path::PathBuf,
     run_root: std::path::PathBuf,
     title: String,
@@ -172,7 +174,7 @@ pub(crate) async fn run_design_generation_prompt_session(
         run_root,
         title,
         prompt,
-        model: None,
+        model,
         timeout,
         source: "design.generate",
         agent: None,
@@ -188,6 +190,7 @@ pub(crate) async fn run_design_generation_prompt_session(
         Err(failure) => Err(DesignSessionFailure {
             error: failure.error,
             stats: failure.stats,
+            session_started: failure.session_id.is_some(),
         }),
     }
 }

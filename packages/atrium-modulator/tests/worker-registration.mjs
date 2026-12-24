@@ -52,6 +52,7 @@ try {
     assert.match(caps.opencode.version, /^v?2\.5\.1$/);
     assert.deepEqual(caps.opencode.models.toSorted(), ["deepseek/deepseek-flash", "openai/gpt-6.3-astra#high"]);
     assert.ok(caps.labels.includes("verify-existing-v1"), "prepared commit verification");
+    assert.ok(caps.labels.includes("design-model-v1"), "pinned Designer model selection");
     assert.ok(caps.command_kinds.includes("design.generate"));
     assert.equal(caps.command_kinds.includes("design.render"), sandbox === "process");
     const html = caps.renderers.find((item) => item.name === "static-html");

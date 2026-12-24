@@ -81,6 +81,89 @@ fn studio_runtime(
 }
 
 #[tokio::test]
+async fn studio_designer_override_reaches_the_runtime_and_missing_model_stops_before_prompt() {
+    for available in [true, false] {
+        let Some(db) = migrated_test_db_or_skip("studio_designer_override").await else {
+            return;
+        };
+        let app = TestApp::new(&db);
+        let pool = db.pool();
+        let (owner, project, job) =
+            seed_design_generation_for_worker(pool, &app, "designer-model").await;
+        let model = "example/studio#high";
+        assert_eq!(sqlx::query("UPDATE roles SET model=$1 WHERE project_id=$2 AND key='designer' AND team_id IS NULL")
+            .bind(model).bind(project).execute(pool).await.unwrap().rows_affected(), 1);
+        let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
+        let server = LiveServer::spawn(app.router.clone()).await;
+        let fixture = WorkerFixture::new(project, &token);
+        let mut script =
+            concepts(1).with_available_models([if available { model } else { "example/other" }]);
+        script.model = Some(model.to_owned());
+        let fake = Arc::new(FakeRuntime::new(script));
+        let runtime = studio_runtime(&fixture, &server, &fake);
+        let stop = Cancellation::new();
+        let shutdown = stop.clone();
+        let worker = tokio::spawn(async move { runtime.run_with_shutdown(shutdown).await });
+        wait_for_worker_registration(pool, Duration::from_secs(10)).await;
+        SupervisorService::new(pool.clone())
+            .tick(OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let state: String =
+                    sqlx::query_scalar("SELECT state FROM design_generation_jobs WHERE id=$1")
+                        .bind(job)
+                        .fetch_one(pool)
+                        .await
+                        .unwrap();
+                if !matches!(state.as_str(), "queued" | "running") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.cancel(CommandCancelReason::Shutdown);
+        worker.await.unwrap().unwrap();
+        let pinned: Option<String> = sqlx::query_scalar(
+            "SELECT c.payload->>'model' FROM design_generation_jobs j JOIN worker_commands c ON c.id=j.command_id WHERE j.id=$1")
+            .bind(job).fetch_one(pool).await.unwrap();
+        assert_eq!(pinned.as_deref(), Some(model));
+        if available {
+            assert_eq!(fake.recorded().sessions[0].model.as_deref(), Some(model));
+            completed_job(pool, job).await;
+        } else {
+            assert!(fake.recorded().sessions.is_empty() && fake.recorded().prompts.is_empty());
+            SupervisorService::new(pool.clone())
+                .tick(OffsetDateTime::now_utc())
+                .await
+                .unwrap();
+            let persisted: (String, String, String, bool, i32, i32, i64, String) = sqlx::query_as(
+                "SELECT state, failure_class, failure_code, retryable, task_attempts, infrastructure_attempts,
+                 (SELECT count(*) FROM spend_ledger WHERE project_id=j.project_id),
+                 (SELECT status FROM budget_reservations WHERE design_generation_job_id=j.id)
+                 FROM design_generation_jobs j WHERE j.id=$1").bind(job).fetch_one(pool).await.unwrap();
+            assert_eq!(
+                persisted,
+                (
+                    "failed".into(),
+                    "configuration".into(),
+                    "model_unavailable".into(),
+                    false,
+                    0,
+                    0,
+                    0,
+                    "released".into()
+                )
+            );
+        }
+        db.cleanup().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn studio_worker_uploads_sanitized_relative_assets_and_preserves_three_previews_on_reload() {
     let Some(db) = migrated_test_db_or_skip("studio_worker_live").await else {
         return;

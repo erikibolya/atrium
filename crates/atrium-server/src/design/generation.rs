@@ -980,6 +980,7 @@ pub(crate) async fn create_generation_job_in_tx(
         request_id: atrium_contracts::ids::RenderRequestId::from_uuid(request_id),
         study_title: bound_text(&sanitize_design_text(study.title.trim(), 200), 200),
         role_key: atrium_core::roles::DESIGNER_ROLE_KEY.to_owned(),
+        model: None,
         brief,
         annotations,
         visual_evidence,
@@ -1123,9 +1124,36 @@ pub(crate) async fn cancel_active_generation_in_tx(
     Ok(Some(primary_job_id))
 }
 
-#[allow(clippy::too_many_lines)]
-fn build_generation_command_payload(payload: &DesignGenerateCommandPayload) -> ApiResult<Value> {
-    serde_json::to_value(payload).map_err(|_| ApiError::internal_error())
+// Studies are assigned to a role, without allocating an implementation desk.
+// Linked tasks retain their team override. A malformed override never falls
+// back to the runtime's default model or stops dispatch for other projects.
+async fn designer_model(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    task_id: Option<Uuid>,
+) -> Result<Option<atrium_contracts::model_defaults::EffectiveModel>, QueueError> {
+    let team_id = if let Some(task) = task_id {
+        let Some(team) = sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT team_id FROM tasks WHERE id=$1 AND project_id=$2 AND deleted_at IS NULL FOR SHARE",
+        ).bind(task).bind(project_id).fetch_optional(tx.as_mut()).await? else {
+            return Ok(None);
+        };
+        team
+    } else {
+        None
+    };
+    match crate::model_defaults::resolve_role_model_in(
+        tx.as_mut(),
+        project_id,
+        team_id,
+        Some(atrium_core::roles::DESIGNER_ROLE_KEY),
+    )
+    .await
+    {
+        Ok(model) => Ok(Some(model)),
+        Err(error) if error.code() == ErrorCode::Conflict => Ok(None),
+        Err(_) => Err(QueueError::Internal("designer model lookup")),
+    }
 }
 
 /// Deterministic supervisor trigger: dispatches queued generation jobs and retries retryable
@@ -1215,25 +1243,30 @@ pub(crate) async fn dispatch_pending_generation_jobs_in_tx(
             .await?;
             continue;
         }
-        if let Some(task_id) = job.task_id.or(study.task_id) {
-            let active_task: Option<String> = sqlx::query_scalar(
-                "SELECT status FROM tasks WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+        let task_id = job.task_id.or(study.task_id);
+        let Some(selection) = designer_model(tx, job.project_id, task_id).await? else {
+            fail_generation_job_in_tx(
+                tx,
+                &job,
+                "config_invalid",
+                Some("configuration"),
+                false,
+                "Check the linked task and Designer model before starting a new generation.",
+                false,
+                None,
+                now,
             )
-            .bind(task_id)
-            .bind(job.project_id)
-            .fetch_optional(tx.as_mut())
             .await?;
-            if active_task.is_none() {
-                continue;
-            }
-        }
+            continue;
+        };
         let was_retry = job.state == CoreJobState::Failed;
         let next_attempt = job.attempt.saturating_add(1);
         let command_id = Uuid::now_v7();
         let command_key = format!("design.generate:{}:attempt:{next_attempt}", job.id);
-        let payload_value = build_generation_command_payload(&job.payload)
+        let mut command_payload = job.payload.clone();
+        command_payload.model = selection.full_reference();
+        let payload_value = serde_json::to_value(&command_payload)
             .map_err(|_| QueueError::Internal("generation payload encoding"))?;
-        let task_id = job.task_id.or(study.task_id);
         // Reserve the design model-call budget atomically through the shared project/day (and
         // optional linked task) gate before any worker command exists. A waiting/blocked project
         // leaves the generation job queued without a command so a later supervisor tick can
@@ -1576,23 +1609,24 @@ pub(crate) async fn claim_design_generate_if_next(
         tx.rollback().await?;
         return Ok(None);
     }
-    let candidate_sql = concat!(
-        "SELECT c.id FROM worker_commands c ",
-        "WHERE c.status = 'queued' ",
-        "AND c.project_id = ANY($1) ",
-        "AND ($2::uuid[] IS NULL OR EXISTS (SELECT 1 FROM tasks t ",
-        "WHERE t.id=c.task_id AND t.project_id=c.project_id AND t.deleted_at IS NULL ",
-        "AND t.team_id=ANY($2))) ",
-        "AND c.kind = 'design.generate' ",
-        "AND EXISTS (SELECT 1 FROM projects p WHERE p.id = c.project_id AND p.status = 'active' AND p.deleted_at IS NULL) ",
-        "AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id = c.project_id ",
-        " AND (pl.state <> 'active' OR pl.only_task_id IS NOT NULL)) ",
-        "ORDER BY c.priority DESC, c.created_at ASC, c.id ASC ",
-        "FOR UPDATE OF c SKIP LOCKED LIMIT 1"
+    let candidate_sql = format!(
+        "SELECT c.id FROM worker_commands c JOIN workers w ON w.id=$3
+         WHERE c.status='queued' AND c.project_id=ANY($1)
+           AND ($2::uuid[] IS NULL OR EXISTS (SELECT 1 FROM tasks t
+                WHERE t.id=c.task_id AND t.project_id=c.project_id AND t.deleted_at IS NULL
+                AND t.team_id=ANY($2)))
+           AND c.kind='design.generate' AND {}
+           AND EXISTS (SELECT 1 FROM projects p WHERE p.id=c.project_id AND p.status='active' AND p.deleted_at IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id=c.project_id
+               AND (pl.state <> 'active' OR pl.only_task_id IS NOT NULL))
+         ORDER BY c.priority DESC, c.created_at ASC, c.id ASC
+         FOR UPDATE OF c SKIP LOCKED LIMIT 1",
+        super::availability::OFFERS_DESIGN_MODEL
     );
     let candidate = sqlx::query(sqlx::AssertSqlSafe(candidate_sql))
         .bind(allowed_project_ids)
         .bind(allowed_team_ids)
+        .bind(worker_id)
         .fetch_optional(tx.as_mut())
         .await?;
     let Some(candidate) = candidate else {
@@ -1703,11 +1737,17 @@ pub(crate) async fn claim_design_generate_if_next(
         return Ok(None);
     }
     let payload_value: Value = serde_json::from_str(&payload_text).unwrap_or(Value::Null);
-    let payload: DesignGenerateCommandPayload = serde_json::from_value(payload_value)
+    let mut payload: DesignGenerateCommandPayload = serde_json::from_value(payload_value)
         .map_err(|_| QueueError::CorruptRow("design.generate payload"))?;
+    // The generation plan is immutable. Its dispatched command carries the
+    // model snapshot separately so an old reservation cannot switch models.
+    let pin = payload.model.take();
+    let selection = designer_model(&mut tx, job.project_id, job.task_id).await?;
+    let changed = selection.is_none_or(|model| model.full_reference() != pin);
     if row.project_id != job.project_id
         || row.task_id != job.task_id
         || payload != job.payload
+        || changed
         || !source_is_current(&mut tx, &study, &job, now).await?
     {
         sqlx::query(
@@ -1720,10 +1760,14 @@ pub(crate) async fn claim_design_generate_if_next(
         fail_generation_job_in_tx(
             &mut tx,
             &job,
-            "capture_unavailable",
+            if changed { "config_invalid" } else { "capture_unavailable" },
             Some("configuration"),
             false,
-            "Screenshot context changed or expired. Start a new study with an available capture or text only.",
+            if changed {
+                "Designer model settings changed. Check the selection and start a new generation."
+            } else {
+                "Screenshot context changed or expired. Start a new study with an available capture or text only."
+            },
             false,
             None,
             now,
@@ -1732,6 +1776,7 @@ pub(crate) async fn claim_design_generate_if_next(
         tx.commit().await?;
         return Ok(None);
     }
+    payload.model = pin;
     let lease_id = Uuid::now_v7();
     let lease_token = generate_session_token()?;
     let lease_token_hash = hash_secret(&lease_token);
@@ -2579,6 +2624,14 @@ async fn settle_design_generation_completion_usage_in_tx(
     stored_result: &Value,
     now: OffsetDateTime,
 ) -> Result<(), QueueError> {
+    if stored_result["error"]["details"]["model_session_started"] == false
+        && stored_result["result"].is_null()
+        && crate::budgets::hook::no_session_evidence(stored_result)
+    {
+        // The failure path releases the reservation. A preflight rejection
+        // must not consume it or add an unknown model call to the ledger.
+        return Ok(());
+    }
     let (usage, cost_complete, tokens_complete) =
         design_generation_usage_from_stored_result(stored_result);
     let reservation_key = design_generation_reservation_key(job.id, command_id);

@@ -3353,6 +3353,83 @@ async fn register_generation_worker_token(
     (token, worker_id)
 }
 
+#[tokio::test]
+async fn designer_model_gate_skips_legacy_and_incompatible_workers_and_never_uses_stale_selection()
+{
+    let Some(db) = migrated_test_db_or_skip("studio_designer_gate").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, manager, _, _, _, _, project, _, _, _, member, _, _) =
+        p406::seed_design_project(&app).await;
+    let (token, worker) = register_generation_worker_token(&app, manager, project).await;
+    sqlx::query(
+        "UPDATE roles SET model='example/studio#high' WHERE project_id=$1 AND key='designer'",
+    )
+    .bind(project)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let response = create_study(
+        &app,
+        &member,
+        project,
+        "Pinned model",
+        Some("Generate three designs"),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let study = Uuid::parse_str(response.body["id"].as_str().unwrap()).unwrap();
+    tick(&app).await;
+    for enabled in [false, true] {
+        if enabled {
+            sqlx::query("UPDATE workers SET capability_tags=ARRAY['design-model-v1'], capabilities=jsonb_set(capabilities,'{opencode,models}', '[\"example/studio#low\"]') WHERE id=$1")
+                .bind(worker).execute(&app.pool).await.unwrap();
+        }
+        let (status, _, _) = claim_generation(&app, &token, worker).await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "incompatible designer setting"
+        );
+        let view = send_json(
+            &app,
+            Method::GET,
+            &study_child_url(project, study, "/generations"),
+            member.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            view.body["items"][0]["metadata"]["availability"]["generation"],
+            "designer_model_unavailable"
+        );
+        let queued: (String, i32) =
+            sqlx::query_as("SELECT state,attempt FROM design_generation_jobs WHERE project_id=$1")
+                .bind(project)
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, ("queued".into(), 0));
+    }
+    sqlx::query("UPDATE workers SET capabilities=jsonb_set(capabilities,'{opencode,models}', '[\"example/studio\"]') WHERE id=$1")
+        .bind(worker).execute(&app.pool).await.unwrap();
+    sqlx::query("UPDATE roles SET model=NULL WHERE project_id=$1 AND key='designer'")
+        .bind(project)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        claim_generation(&app, &token, worker).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let blocked: (String, String, bool, i32) = sqlx::query_as(
+        "SELECT state,failure_class,retryable,attempt FROM design_generation_jobs WHERE project_id=$1")
+        .bind(project).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(blocked, ("failed".into(), "configuration".into(), false, 0));
+    db.cleanup().await.unwrap();
+}
+
 async fn start_claimed_design_generation(
     app: &TestApp,
     session: &p207::Session,

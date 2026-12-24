@@ -1415,9 +1415,15 @@ pub fn map_generation_error_reason(code: &str) -> FailureReason {
         "opencode_cancelled" | "opencode_interrupted" | "cancelled" => {
             FailureReason::Infrastructure
         }
-        "opencode_config_invalid" | "config_invalid" | "validation_failed" => {
-            FailureReason::ConfigurationFailed
-        }
+        "opencode_config_invalid"
+        | "config_invalid"
+        | "validation_failed"
+        | "model_unavailable"
+        | "model_provider_substituted"
+        | "model_identity_substituted"
+        | "model_identity_missing"
+        | "model_identity_invalid"
+        | "capture_unavailable" => FailureReason::ConfigurationFailed,
         "opencode_failed" | "generation_invalid" | "generation_empty" | "generation_failed" => {
             FailureReason::OpencodeFailed
         }
@@ -1463,6 +1469,12 @@ pub fn classify_generation_failure(
             | "opencode_cancelled"
             | "opencode_interrupted"
             | "opencode_config_invalid"
+            | "model_unavailable"
+            | "model_provider_substituted"
+            | "model_identity_substituted"
+            | "model_identity_missing"
+            | "model_identity_invalid"
+            | "capture_unavailable"
             | "opencode_failed"
             | "timeout"
             | "lease_expired"
@@ -2325,6 +2337,24 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn designer_model_rejections_stop_without_retry_or_task_charge() {
+        for code in [
+            "model_unavailable",
+            "model_provider_substituted",
+            "model_identity_substituted",
+            "model_identity_missing",
+            "model_identity_invalid",
+            "capture_unavailable",
+        ] {
+            let failure = classify_generation_failure(code, Some("task"), false, 0, 3, 0, 3);
+            assert_eq!(failure.error_code, code);
+            assert_eq!(failure.class, FailureClass::Configuration);
+            assert!(!failure.retry_allowed);
+            assert!(!failure.consumes_task_attempt);
+        }
     }
 
     #[test]

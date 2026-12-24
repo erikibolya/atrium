@@ -240,7 +240,7 @@ pub async fn record_spend_after_run_completion(
 
 // A failure can carry diagnostics at the run, command and reviewer levels.
 // The copies may have been produced at different phases of the same run.
-fn no_session_evidence(envelope: &Value) -> bool {
+pub(crate) fn no_session_evidence(envelope: &Value) -> bool {
     envelope["status"] == "failed"
         && envelope["usage"].is_null()
         && envelope["result"]["agent"].is_null()

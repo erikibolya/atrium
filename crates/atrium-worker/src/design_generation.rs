@@ -269,18 +269,7 @@ fn attach_design_usage(
 }
 
 fn opencode_command_error(error: &OpenCodeError, redactor: &DiagnosticsRedactor) -> CommandError {
-    let classification = if matches!(
-        error,
-        OpenCodeError::Config { .. }
-            | OpenCodeError::ModelUnavailable { .. }
-            | OpenCodeError::ModelSubstitution { .. }
-            | OpenCodeError::ModelIdentitySubstitution { .. }
-            | OpenCodeError::ModelIdentityMissing { .. }
-    ) {
-        // Configuration errors are non-infrastructure but never consume task attempts; the
-        // server classifier maps `opencode_config_invalid` to the configuration class.
-        ProtocolFailureClass::Task
-    } else if error.is_infrastructure() {
+    let classification = if error.is_infrastructure() {
         ProtocolFailureClass::Infrastructure
     } else {
         ProtocolFailureClass::Task
@@ -865,15 +854,11 @@ impl DesignGenerationHandler {
         let runtime = match (self.provider)(&config, context.services.runner()) {
             Ok(runtime) => runtime,
             Err(error) => {
-                let message = format!("OpenCode runtime is unavailable: {}", error.message());
-                return failure_result(
-                    &context,
-                    error.code(),
-                    ProtocolFailureClass::Infrastructure,
-                    error.retryable(),
-                    &message,
-                    &redactor,
-                );
+                let mut problem = opencode_command_error(&error, &redactor);
+                problem
+                    .details
+                    .insert("model_session_started".into(), json!(false));
+                return CommandExecutionResult::failed(problem);
             }
         };
         let cancel = context.exec_cancel_token();
@@ -881,6 +866,7 @@ impl DesignGenerationHandler {
         let session_result: Result<DesignSessionSuccess, DesignSessionFailure> =
             run_design_generation_prompt_session(
                 &runtime,
+                payload.model.clone(),
                 prepared.path.clone(),
                 run_dir.clone(),
                 format!("design.generate:{}", payload.job_id),
@@ -897,7 +883,11 @@ impl DesignGenerationHandler {
                 if context.cancellation.is_cancelled() || failure.error.is_cancelled() {
                     return attach_design_usage(cancelled_result(&context, &redactor), stats);
                 }
-                let command_error = opencode_command_error(&failure.error, &redactor);
+                let mut command_error = opencode_command_error(&failure.error, &redactor);
+                command_error.details.insert(
+                    "model_session_started".into(),
+                    json!(failure.session_started),
+                );
                 context
                     .events
                     .emit_log(

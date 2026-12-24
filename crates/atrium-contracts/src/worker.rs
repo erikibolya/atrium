@@ -1307,6 +1307,9 @@ pub struct DesignGenerateCommandPayload {
     /// Canonical role key that owns design-study variant generation (`designer`).
     #[serde(default = "default_designer_role_key")]
     pub role_key: String,
+    /// Designer team/project override, resolved when a generation command is dispatched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Study brief text (untrusted data; redacted/capped server-side).
     pub brief: String,
     /// Capture/comment annotation notes (untrusted data).
@@ -1342,6 +1345,11 @@ impl Validate for DesignGenerateCommandPayload {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
         push_required_text(&mut issues, "/study_title", &self.study_title, 200);
+        if let Some(model) = self.model.as_deref()
+            && let Err(message) = crate::model_defaults::parse_model_reference(model)
+        {
+            issues.push(ValidationIssue::body("/model", "invalid_format", message));
+        }
         push_required_text(&mut issues, "/role_key", &self.role_key, 64);
         if !self.role_key.is_empty() && self.role_key != "designer" {
             issues.push(ValidationIssue::body(

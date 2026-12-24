@@ -279,6 +279,7 @@ export function GenerationPanel({
           <p role="status" className="text-xs text-secondary">
             {waitingFor === "loop_paused" ? t("studio.generation.paused")
               : waitingFor === "task_only" ? t("studio.generation.restricted")
+              : waitingFor === "designer_model_unavailable" ? t("studio.generation.missingModel")
               : latestJob.command_id ? t("studio.generation.claim") : t("studio.generation.dispatch")}
           </p>
         ) : null}

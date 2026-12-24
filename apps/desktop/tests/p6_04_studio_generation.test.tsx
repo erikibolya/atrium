@@ -281,6 +281,8 @@ describe("Studio automatic generation, live updates and human-approved handoff",
   it.each([
     ["loop_paused", "en", "The project loop is paused"],
     ["task_only", "cs", "Projekt teď zpracovává jen vybraný úkol"],
+    ["designer_model_unavailable", "en", "No connected worker offers the selected Designer model"],
+    ["designer_model_unavailable", "cs", "Vybraný model pro návrhy není dostupný"],
   ] as const)("shows why generation is waiting on %s and leaves the queue alone", async (generation, locale, text) => {
     const job = makeGenerationJob({ state: "queued", metadata: { availability: { generation } } });
     const api = createFakeStudioApi({
