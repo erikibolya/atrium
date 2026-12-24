@@ -256,15 +256,12 @@ async fn lock_and_authorize_lifecycle_project(
         return Err(ApiError::not_found());
     };
     let role = project_role_in_tx(tx.as_mut(), project_id, actor.account_id).await?;
-    let replay_actor = if allow_permanently_deleted_replay
+    let can_view = AccessPolicy::can_view_project(actor.global_role, role);
+    let replay_actor = allow_permanently_deleted_replay
         && project.permanently_deleted_at.is_some()
-        && !AccessPolicy::can_view_project(actor.global_role, role)
-    {
-        is_receipt_actor_or_admin(tx, project_id, actor).await?
-    } else {
-        false
-    };
-    if !AccessPolicy::can_view_project(actor.global_role, role) && !replay_actor {
+        && !can_view
+        && is_receipt_actor_or_admin(tx, project_id, actor).await?;
+    if !can_view && !replay_actor {
         return Err(ApiError::not_found());
     }
     if !AccessPolicy::can(actor.global_role, role, Capability::ProjectArchive) && !replay_actor {
