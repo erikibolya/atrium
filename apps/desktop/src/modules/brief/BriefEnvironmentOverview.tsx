@@ -16,6 +16,7 @@ import {
   Textarea,
 } from "@atrium/ui";
 
+import { useSectionDrafts } from "./BriefEnvironmentDrafts";
 import { buildSpecIndex, specCoverage } from "./spec";
 import {
   linesFromText,
@@ -37,8 +38,7 @@ export function BriefEnvironmentOverview({
   onOpenApp?: (appKey: string) => void;
 }) {
   const [wizard, setWizard] = React.useState<"new" | "adopt" | null>(null);
-  const [prompt, setPrompt] = React.useState("");
-  const [repoUrl, setRepoUrl] = React.useState("");
+  const { prompt, setPrompt, repoUrl, setRepoUrl } = useSectionDrafts();
 
   const overview = workspace.overview ?? {};
   const apps = Array.isArray(overview.apps) ? overview.apps : [];

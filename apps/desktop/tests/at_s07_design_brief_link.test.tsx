@@ -189,7 +189,12 @@ describe("AT-S07 Design study Brief link and return to original selection", () =
       method:"GET",path:`/api/v1/projects/${PROJECT_ID}/design/studies/${STUDIO_STUDY_ID}/brief-link`,
     }));
     if (outcome==="moved") {
-      expect(await screen.findByAltText("Renamed")).toBeVisible();
+      // The original replaces the keyed preview image, which has the same accessible name.
+      await waitFor(() => {
+        const image = screen.getByAltText("Renamed");
+        expect(image).toHaveAttribute("src", "data:image/png;base64,AA==");
+        expect(image).toBeVisible();
+      });
       expect(load).toHaveBeenCalledWith(PROJECT_ID,BRIEF_ID,STUDIO_VARIANT_A_ID,"content");
       await userEvent.setup().click(screen.getByRole("link",{name:"Open design study"}));
       expect(open).toHaveBeenCalledWith(expect.objectContaining({variantId:STUDIO_VARIANT_B_ID}));

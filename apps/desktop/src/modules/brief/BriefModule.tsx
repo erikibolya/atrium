@@ -36,6 +36,7 @@ import { BriefStudyAction } from "./BriefStudyAction";
 import { translateBrief, type BriefMessageKey } from "./catalog";
 import { BriefApiError } from "./api";
 import { BriefEnvironment } from "./BriefEnvironment";
+import { EnvironmentDrafts, useEnvironmentDrafts } from "./BriefEnvironmentDrafts";
 import { fetchContents, legacyItem, startDocument, type DocumentItem } from "./contents";
 import { parseJourney } from "./journeyImport";
 import { cloneWorkspace, workspaceHasContent } from "./workspace";
@@ -596,9 +597,22 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [newTitle, setNewTitle] = React.useState("");
   const [imported, setImported] = React.useState<ReturnType<typeof parseJourney>>();
+  const importInput = React.useRef<HTMLInputElement>(null);
   const [reading, setReading] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
   const [activeBrief, setActiveBrief] = React.useState<BriefDocumentView | null>(null);
+  const [editorPending, setEditorPending] = React.useState(false);
+  // Opening a document hides the creation form without discarding its inputs.
+  const creationPending = Boolean(newTitle || imported || reading || creating);
+  const pending = creationPending || editorPending;
+  const dirtyListener = React.useRef(onDirtyChange);
+  React.useLayoutEffect(() => {
+    dirtyListener.current = onDirtyChange;
+  }, [onDirtyChange]);
+  React.useLayoutEffect(() => {
+    dirtyListener.current?.(pending);
+  }, [pending]);
+  React.useLayoutEffect(() => () => dirtyListener.current?.(false), []);
 
   const projectId = project?.id;
   const loadBriefs = React.useCallback(async (cursor?: string, legacy = false) => {
@@ -701,6 +715,11 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
 
   if (activeBrief) {
     const isTargeted = Boolean(initialBriefId && activeBrief.id === initialBriefId);
+    const updateSummary = (brief: BriefDocumentView) => {
+      setBriefs(old => old.map(item => item.id !== brief.id || item.revision > brief.revision ? item :
+        item.legacy ? legacyItem(brief) : { ...item, title: brief.title, status: brief.status,
+          updated_at: brief.updated_at, revision: brief.revision }));
+    };
     return (
       <BriefEditor
         api={api}
@@ -710,15 +729,14 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
         discardRecoveryRef={discardRecoveryRef}
         isReference={activeBrief.is_reference ?? briefs.some(b => b.id === activeBrief.id && b.is_reference)}
         initialBrief={activeBrief}
-        onDirtyChange={onDirtyChange}
+        creationPending={creationPending}
+        onPendingChange={setEditorPending}
         t={t}
         onBack={() => {
           setActiveBrief(null);
           if (isTargeted) onClearTarget?.();
           if (activeBrief.archived_at) void loadBriefs();
-          else setBriefs(old => old.map(item => item.id !== activeBrief.id ? item :
-            item.legacy ? legacyItem(activeBrief) : {...item, title: activeBrief.title, status: activeBrief.status,
-              updated_at: activeBrief.updated_at, revision: activeBrief.revision}));
+          else updateSummary(activeBrief);
         }}
         focusNodeId={isTargeted ? initialNodeId : undefined}
         linkedRevision={isTargeted ? initialRevision : undefined}
@@ -729,7 +747,11 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
         onCreateDesignStudy={onCreateDesignStudy}
         openStudyOnCreate={openStudyOnCreate}
         onOpenDesignStudy={onOpenDesignStudy}
-        onSaved={(brief) => setActiveBrief(brief)}
+        onSaved={(brief) => {
+          // A review can finish after the user confirmed Back. Refresh the list without reopening it.
+          updateSummary(brief);
+          setActiveBrief(current => current?.id === brief.id && current.revision <= brief.revision ? brief : current);
+        }}
         onOpenTask={onOpenTask}
       />
     );
@@ -747,8 +769,8 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
         graph: { nodes: [], edges: [] },
         sketches: [],
       });
-      setNewTitle("");
-      setImported(undefined);
+      if (journey) setImported(undefined);
+      else setNewTitle("");
       initialEntry.current = false;
       setActiveBrief(created);
       await loadBriefs();
@@ -802,6 +824,7 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
   return (
     <div
       data-brief-workspace-view="list"
+      data-update-pending={creationPending}
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       <div className="flex h-10 shrink-0 items-center gap-2 border-b border-subtle bg-toolbar px-2.5">
@@ -832,6 +855,7 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
               <span>{t("brief.workspace.name")}</span>
               <Input
                 aria-label={t("brief.workspace.name")}
+                disabled={creating}
                 value={newTitle}
                 onChange={(event) => setNewTitle(event.target.value)}
                 onKeyDown={(event) => {
@@ -848,7 +872,7 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
             </Button>
             <label className="block space-y-2 border-t border-subtle pt-3 text-xs text-secondary">
               {t("brief.journey.import")}
-              <input className="block w-full text-[11px]" type="file" accept=".json" disabled={creating || reading}
+              <input ref={importInput} className="block w-full text-[11px]" type="file" accept=".json" disabled={creating || reading}
                 onChange={async event => {
                   const file = event.target.files?.[0];
                   setImported(undefined);
@@ -866,6 +890,12 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
               <p className="break-words text-xs">{imported.title} → {project.name}</p>
               <Button size="sm" disabled={creating} onClick={() => void createBrief(imported)}>
                 {t("brief.journey.create")}
+              </Button>
+              <Button size="sm" variant="secondary" disabled={creating} onClick={() => {
+                if (importInput.current) importInput.current.value = "";
+                setImported(undefined);
+              }}>
+                {t("brief.journey.clear")}
               </Button>
             </>}
           </PanelBody>
@@ -937,6 +967,7 @@ function BriefWorkspace({ api, project, locale, t, onBackToHub, onOpenTask, onDi
                       className="ml-auto"
                       size="sm"
                       aria-label={`${t("brief.workspace.open")}: ${brief.title}`}
+                      disabled={creating}
                       onClick={() => void openDocument(brief)}
                     >
                       {t("brief.workspace.open")}
@@ -962,7 +993,8 @@ interface EditorProps {
   accountId?: string;
   locale?: BriefLocale;
   isReference?: boolean;
-  onDirtyChange?: BriefModuleProps["onDirtyChange"];
+  creationPending: boolean;
+  onPendingChange: (pending: boolean) => void;
   api: BriefApi;
   project: BriefProjectContext;
   initialBrief: BriefDocumentView;
@@ -999,7 +1031,8 @@ function BriefEditorSession({
   api,
   project,
   initialBrief,
-  onDirtyChange,
+  creationPending,
+  onPendingChange,
   t,
   onBack,
   onSaved,
@@ -1044,14 +1077,6 @@ function BriefEditorSession({
   const [archived, setArchived] = React.useState(Boolean(initialBrief.archived_at));
   const [dirty, setDirty] = React.useState(false);
   const [confirmBack, setConfirmBack] = React.useState(false);
-  const dirtyListener = React.useRef(onDirtyChange);
-  React.useEffect(() => {
-    dirtyListener.current = onDirtyChange;
-  }, [onDirtyChange]);
-  React.useEffect(() => {
-    dirtyListener.current?.(dirty);
-  }, [dirty]);
-  React.useEffect(() => () => dirtyListener.current?.(false), []);
   const [saving, setSaving] = React.useState(false);
   const [conflict, setConflict] = React.useState(false);
   const [notice, setNotice] = React.useState<string | null>(null);
@@ -1091,10 +1116,11 @@ function BriefEditorSession({
   const recovery = useBriefRecovery(scope, revision, initialBrief, content, dirty, locale);
   const clearDraft = recovery.clear;
   React.useLayoutEffect(() => {
-    if (!discardRecoveryRef) return;
+    // Discarding an inline draft must leave an unopened recovery copy intact.
+    if (!discardRecoveryRef || !dirty) return;
     discardRecoveryRef.current = clearDraft;
     return () => { discardRecoveryRef.current = null; };
-  }, [discardRecoveryRef, clearDraft]);
+  }, [discardRecoveryRef, clearDraft, dirty]);
 
   const loadRevisions = React.useCallback(async (cursor?: string) => {
     setRevisionsLoading(true);
@@ -1638,6 +1664,7 @@ function BriefEditorSession({
   const [convertLoading, setConvertLoading] = React.useState(false);
   const [convertError, setConvertError] = React.useState<string | null>(null);
   const [drafts, setDrafts] = React.useState<ConversionDraftView[]>([]);
+  const [conversionEdited, setConversionEdited] = React.useState(false);
   const [committing, setCommitting] = React.useState(false);
   const [commitResult, setCommitResult] = React.useState<ConversionCommitResponse | null>(null);
   const [idempotencyKey, setIdempotencyKey] = React.useState("");
@@ -1647,6 +1674,8 @@ function BriefEditorSession({
     setConvertOpen(true);
     setConvertLoading(true);
     setConvertError(null);
+    setConversionEdited(false);
+    setDrafts([]);
     setCommitResult(null);
     setIdempotencyKey(`brief-${initialBrief.id}-${revision}-${uniqueId("conv", [])}`);
     try {
@@ -1688,8 +1717,17 @@ function BriefEditorSession({
   const [decisionFeedback, setDecisionFeedback] = React.useState("");
   const [reviewBusy, setReviewBusy] = React.useState(false);
   const [reviewError, setReviewError] = React.useState<string | null>(null);
-  // Review text survives view switches but isn't part of the saved document or its recovery copy.
+  // Navigation can discard inline drafts that Save and document recovery do not cover.
+  const environmentDrafts = useEnvironmentDrafts();
   const reviewPending = reviewBusy || Boolean(reviewNote || decisionFeedback);
+  const conversionPending = committing || (convertOpen && conversionEdited && !commitResult);
+  const editorPending = dirty || reviewPending || conversionPending || linkBusy ||
+    Boolean(linkTarget) || environmentDrafts.pending;
+  const updatePending = creationPending || editorPending;
+  React.useLayoutEffect(() => {
+    onPendingChange(editorPending);
+  }, [editorPending, onPendingChange]);
+  React.useLayoutEffect(() => () => onPendingChange(false), [onPendingChange]);
 
   const addLink = async () => {
     if (linksLocked) return;
@@ -1797,7 +1835,7 @@ function BriefEditorSession({
 
   const requestBack = () => {
     if (saving) return;
-    if (dirty) setConfirmBack(true);
+    if (editorPending) setConfirmBack(true);
     else onBack();
   };
   const discardDialog = (
@@ -1809,7 +1847,7 @@ function BriefEditorSession({
       confirmLabel={t("brief.editor.discard")}
       cancelLabel={t("brief.editor.keepEditing")}
       onConfirm={() => {
-        clearDraft();
+        if (dirty) clearDraft();
         onBack();
       }}
     />
@@ -1819,7 +1857,8 @@ function BriefEditorSession({
     setDirty(true);
     setView(workspaceHasContent(next.workspace) ? "environment" : "classic");
   }, onBack, t("brief.contents"));
-  if (prompt) return prompt;
+  const pendingMarker = updatePending && <span hidden data-update-pending="true" />;
+  if (prompt) return <>{pendingMarker}{prompt}</>;
   const editorMessage: EditorProps["t"] = (key, params) =>
     isReference && key === "brief.editor.locked" ? recovery.reference : t(key, params);
   const targetBanner = focusNodeId && (focusNodeMissing || linkedRevisionChanged) ? (
@@ -1835,12 +1874,12 @@ function BriefEditorSession({
       </Button>
     </div>
   ) : null;
-  if (recheck && resolved?.revision !== revision) return <p role="status">{t("brief.workspace.loadingBrief")}</p>;
-  if (frameMissing) return <>{discardDialog}{targetBanner}</>;
+  if (recheck && resolved?.revision !== revision) return <>{pendingMarker}<p role="status">{t("brief.workspace.loadingBrief")}</p></>;
+  if (frameMissing) return <>{pendingMarker}{discardDialog}{targetBanner}</>;
   if (view === "environment" && workspaceHasContent(content.workspace)) {
     return (
-      <>
-      {reviewPending && <span hidden data-update-pending="true" />}
+      <EnvironmentDrafts.Provider value={environmentDrafts}>
+      {pendingMarker}
       {discardDialog}
       {recovery.warning}
       {targetBanner}
@@ -1867,7 +1906,7 @@ function BriefEditorSession({
         onBack={requestBack}
         onSwitchToClassic={() => setView("classic")}
       />
-      </>
+      </EnvironmentDrafts.Provider>
     );
   }
 
@@ -1881,7 +1920,7 @@ function BriefEditorSession({
       data-brief-workspace-view="editor"
       data-brief-id={initialBrief.id}
       data-brief-status={status}
-      data-update-pending={reviewPending}
+      data-update-pending={updatePending}
       data-brief-screen={linkedScreen}
       data-brief-linked-study={linkedStudyId ?? undefined}
       data-brief-linked-variant={linkedVariantId ?? undefined}
@@ -2789,6 +2828,7 @@ function BriefEditorSession({
                   <span>{t("brief.links.kind")}</span>
                   <Select
                     aria-label={t("brief.links.kind")}
+                    disabled={linkBusy}
                     value={linkKind}
                     onChange={(event) => setLinkKind(event.target.value as BriefLinkKindView)}
                   >
@@ -2803,6 +2843,7 @@ function BriefEditorSession({
                   <span>{t("brief.links.targetId")}</span>
                   <Input
                     aria-label={t("brief.links.targetId")}
+                    disabled={linkBusy}
                     value={linkTarget}
                     onChange={(event) => setLinkTarget(event.target.value)}
                   />
@@ -2995,7 +3036,8 @@ function BriefEditorSession({
               </ul>
             </div>
           ) : (
-            <div className="max-h-96 space-y-2 overflow-auto">
+            <fieldset className="min-w-0 max-h-96 space-y-2 overflow-auto" disabled={committing}
+              onChange={() => setConversionEdited(true)}>
               {convertError ? (
                 <p role="alert" className="text-[11px] text-danger">
                   {convertError}
@@ -3164,7 +3206,7 @@ function BriefEditorSession({
               {convertError ? null : drafts.length === 0 && !convertLoading ? (
                 <p className="text-xs text-secondary">{t("brief.convert.error")}</p>
               ) : null}
-            </div>
+            </fieldset>
           )}
           <DialogFooter>
             {commitResult ? (
