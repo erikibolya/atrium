@@ -28,6 +28,8 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     host: "127.0.0.1",
+    // Cargo replaces locked binaries while the desktop and Chrome suite are running.
+    watch: { ignored: ["**/src-tauri/target/**"] },
   },
   build: {
     target: "esnext",

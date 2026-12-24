@@ -39,6 +39,10 @@ feature without an automated test; no bug fix without a regression test that fai
 - [Settings theme picker](tasks/theme-picker.md): `tests/e2e/settings-theme.spec.ts` in
   `apps/desktop` checks pointer hit targets and persisted selections in Chrome. Playwright
   uses a separate Vite cache so a developer can keep a desktop dev server running.
+  `dev-watch.test.ts` checks that the real Vite watcher sees frontend sources and skips
+  Cargo output that the Windows linker may have locked.
+- `p5_05_capture_ui.test.tsx` holds the initial storage read open, checks that the study
+  button is disabled, then restores a screenshot and verifies the request and Studio link.
 
 Desktop New Task and Design study access: `p1_04_db::role_matrix_and_project_isolation_across_endpoints`
 checks login and refreshed session roles for members, testers, viewers, managers and outsiders.

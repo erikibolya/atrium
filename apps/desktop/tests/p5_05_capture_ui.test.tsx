@@ -1007,7 +1007,10 @@ describe("P9 Capture → design study auto-generation and deep link", () => {
       initialDraftId: DRAFT_ID,
       createDesignStudy,
     });
-    await user.click(await screen.findByTestId("capture-create-study"));
+    await screen.findByTestId("capture-editor");
+    const action = screen.getByTestId("capture-create-study");
+    expect(action).toBeEnabled();
+    await user.click(action);
     await waitFor(() => expect(createDesignStudy).toHaveBeenCalledOnce());
     const project = document.getElementById("capture-project")!;
     await user.selectOptions(project, "");
@@ -1023,6 +1026,12 @@ describe("P9 Capture → design study auto-generation and deep link", () => {
     const user = userEvent.setup();
     const api = createFakeApi();
     const storage = createFakeStorage([uploadedDraft()]);
+    let restore!: () => void;
+    const loading = new Promise<void>((resolve) => { restore = resolve; });
+    vi.spyOn(storage, "list").mockImplementationOnce(async () => {
+      await loading;
+      return storage.snapshot();
+    });
     const onOpenDesignStudy = vi.fn();
     const createDesignStudy = vi.fn(async (request: CaptureCreateDesignStudyRequest) => ({
       project_id: request.project_id,
@@ -1045,7 +1054,14 @@ describe("P9 Capture → design study auto-generation and deep link", () => {
       onOpenDesignStudy,
     });
 
-    await user.click(await screen.findByTestId("capture-create-study"));
+    const action = await screen.findByTestId("capture-create-study");
+    expect(action).toBeDisabled();
+    await user.click(action);
+    expect(createDesignStudy).not.toHaveBeenCalled();
+    await act(async () => { restore(); await loading; });
+    expect(await screen.findByLabelText("Summary")).toHaveValue("Fix the overlapping checkout button");
+    expect(screen.getByTestId("capture-create-study")).toBeEnabled();
+    await user.click(screen.getByTestId("capture-create-study"));
     await waitFor(() => expect(createDesignStudy).toHaveBeenCalledTimes(1));
     const request = createDesignStudy.mock.calls[0]![0];
     expect(request).toMatchObject({
