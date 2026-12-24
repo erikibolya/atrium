@@ -5609,6 +5609,13 @@
             "$ref": "#/components/schemas/RenderLimits",
             "description": "Resource and output limits."
           },
+          "model": {
+            "description": "Designer team/project override, resolved when a generation command is dispatched.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "output_prefix": {
             "description": "Relative output prefix for uploaded artifacts.",
             "type": "string"
