@@ -2,6 +2,7 @@ import * as React from "react";
 import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui";
 import { Check, ChevronRight, Circle } from "lucide-react";
 import { cn } from "../lib/cn";
+import { useDialogContentLayer } from "./dialog";
 
 export const DropdownMenu = DropdownMenuPrimitive.Root;
 export const DropdownMenuTrigger = DropdownMenuPrimitive.Trigger;
@@ -14,6 +15,7 @@ export const DropdownMenuContent = React.forwardRef<
   React.ComponentRef<typeof DropdownMenuPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content>
 >(function DropdownMenuContent({ className, sideOffset = 4, ...props }, ref) {
+  const inDialog = useDialogContentLayer();
   return (
     <DropdownMenuPrimitive.Portal>
       <DropdownMenuPrimitive.Content
@@ -21,7 +23,10 @@ export const DropdownMenuContent = React.forwardRef<
         data-slot="dropdown-menu-content"
         sideOffset={sideOffset}
         className={cn(
-          "z-[var(--atrium-z-dropdown)] min-w-44 overflow-hidden rounded-md border border-default bg-overlay p-1 text-primary shadow-[var(--atrium-shadow-panel)] data-[state=closed]:animate-out data-[state=open]:animate-in data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",
+          inDialog
+            ? "z-[var(--atrium-z-modal)] pointer-events-auto"
+            : "z-[var(--atrium-z-dropdown)]",
+          "min-w-44 overflow-hidden rounded-md border border-default bg-overlay p-1 text-primary shadow-[var(--atrium-shadow-panel)] data-[state=closed]:animate-out data-[state=open]:animate-in data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",
           className,
         )}
         {...props}
@@ -166,11 +171,15 @@ export const DropdownMenuSubContent = React.forwardRef<
   React.ComponentRef<typeof DropdownMenuPrimitive.SubContent>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.SubContent>
 >(function DropdownMenuSubContent({ className, ...props }, ref) {
+  const inDialog = useDialogContentLayer();
   return (
     <DropdownMenuPrimitive.SubContent
       ref={ref}
       className={cn(
-        "z-[var(--atrium-z-dropdown)] min-w-44 overflow-hidden rounded-md border border-default bg-overlay p-1 text-primary shadow-[var(--atrium-shadow-panel)]",
+        inDialog
+          ? "z-[var(--atrium-z-modal)] pointer-events-auto"
+          : "z-[var(--atrium-z-dropdown)]",
+        "min-w-44 overflow-hidden rounded-md border border-default bg-overlay p-1 text-primary shadow-[var(--atrium-shadow-panel)]",
         className,
       )}
       {...props}

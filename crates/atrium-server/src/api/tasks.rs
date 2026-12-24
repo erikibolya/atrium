@@ -32,7 +32,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use serde_json::json;
-use sqlx::{Postgres, QueryBuilder};
+use sqlx::{Postgres, QueryBuilder, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -54,7 +54,7 @@ use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult};
 use crate::queue::dependencies::{hydrate_task_dependencies, remove_task_dependency_edges_in_tx};
-use crate::queue::rows::{RUN_COLUMNS, TASK_COLUMNS, map_run_row, map_task_row};
+use crate::queue::rows::{TASK_AUTHOR_JOIN, TASK_COLUMNS, map_run_row, map_task_row};
 use crate::queue::{
     CancelTaskRequest, CreateTaskInput, NewEvent, QueueActor, QueueService, QueueTaskRequest,
     TaskRecord, UpdateTaskInput, append_event_in_tx, create_task_with_dependencies_in_tx,
@@ -75,6 +75,10 @@ pub(crate) fn router() -> Router<AppState> {
             get(get_task).patch(update_task).delete(delete_task),
         )
         .route("/api/v1/tasks/{task_id}/queue", post(queue_task))
+        .route(
+            "/api/v1/tasks/{task_id}/verify-existing",
+            post(super::verify_existing::verify_existing),
+        )
         .route("/api/v1/tasks/{task_id}/cancel", post(cancel_task))
         .route("/api/v1/tasks/{task_id}/runs", get(list_task_runs))
 }
@@ -116,6 +120,8 @@ pub(crate) fn task_view(task: &TaskRecord) -> ApiResult<TaskView> {
             .map(atrium_contracts::ids::AutonomyProposalId::from_uuid),
         autonomy_scope: task.autonomy_scope.clone(),
         created_by: task.created_by.map(AccountId::from_uuid),
+        created_by_name: None,
+        pending_approver_id: task.pending_approver_id.map(AccountId::from_uuid),
         updated_by: task.updated_by.map(AccountId::from_uuid),
         revision: task.revision,
         created_at: timestamp_from_datetime(task.created_at)?,
@@ -345,9 +351,11 @@ async fn list_tasks(
     let mut builder = QueryBuilder::<Postgres>::new("SELECT ");
     builder.push(TASK_COLUMNS);
     builder
-        .push(" FROM tasks WHERE project_id = ")
+        .push(", created_by_name FROM tasks ")
+        .push(TASK_AUTHOR_JOIN)
+        .push(" WHERE project_id = ")
         .push_bind(project_id)
-        .push(" AND deleted_at IS NULL");
+        .push(" AND deleted_at IS NULL AND kind <> 'design_study'");
     if !query.status.is_empty() {
         let values: Vec<String> = query
             .status
@@ -368,6 +376,14 @@ async fn list_tasks(
         builder.push(" AND kind = ANY(").push_bind(values).push(")");
     }
     if let Some(parent_id) = query.parent_id {
+        if !principal.team_ids.is_empty()
+            && actor
+                .task_project(state.pool(), parent_id.as_uuid())
+                .await?
+                != project_id
+        {
+            return Err(ApiError::not_found());
+        }
         builder
             .push(" AND parent_id = ")
             .push_bind(parent_id.as_uuid());
@@ -378,13 +394,7 @@ async fn list_tasks(
         }
         builder.push(" AND team_id = ").push_bind(team_id.as_uuid());
     }
-    if !actor.principal.team_ids.is_empty() {
-        let allowed: Vec<Uuid> = actor
-            .principal
-            .team_ids
-            .iter()
-            .map(|team_id| team_id.as_uuid())
-            .collect();
+    if let Some(allowed) = actor.allowed_team_ids() {
         builder
             .push(" AND team_id = ANY(")
             .push_bind(allowed)
@@ -506,16 +516,21 @@ async fn list_tasks(
     hydrate_task_dependencies(&mut conn, &mut page_tasks)
         .await
         .map_err(map_queue_error)?;
+    actor.scope_task_views(&mut conn, &mut page_tasks).await?;
     let mut items = Vec::with_capacity(page_tasks.len());
     let mut last_cursor = None;
-    for task in page_tasks {
+    for (task, row) in page_tasks.into_iter().zip(&rows) {
         let key = match sort.field {
             TaskSortField::CreatedAt => datetime_micros(task.created_at)?,
             TaskSortField::UpdatedAt => datetime_micros(task.updated_at)?,
             TaskSortField::Priority => i64::from(task.priority),
         };
         last_cursor = Some(CursorPosition { key, id: task.id });
-        items.push(task_view(&task)?);
+        let mut view = task_view(&task)?;
+        view.created_by_name = row
+            .try_get("created_by_name")
+            .map_err(|error| database_error(&error))?;
+        items.push(view);
     }
     let next_cursor = if has_more {
         last_cursor
@@ -551,6 +566,21 @@ async fn create_task(
     .await?;
     let body: CreateTaskRequest = read_json_body(request).await?;
     validate_body(&body)?;
+    let team_id = body.team_id.map(atrium_contracts::ids::TeamId::as_uuid);
+    actor.require_team(team_id)?;
+    let dependencies: Vec<Uuid> = body
+        .depends_on_task_ids
+        .iter()
+        .map(|id| id.as_uuid())
+        .collect();
+    actor
+        .require_task_links(
+            &mut tx,
+            project_id,
+            body.parent_id.map(TaskId::as_uuid),
+            &dependencies,
+        )
+        .await?;
     if let Some(parent_id) = body.parent_id {
         let parent = load_task_in_tx(&mut tx, parent_id.as_uuid())
             .await
@@ -567,7 +597,7 @@ async fn create_task(
     let input = CreateTaskInput {
         project_id,
         parent_id: body.parent_id.map(TaskId::as_uuid),
-        team_id: body.team_id.map(atrium_contracts::ids::TeamId::as_uuid),
+        team_id,
         required_capabilities: body.required_capabilities,
         title: body.title,
         description: body.description,
@@ -581,11 +611,6 @@ async fn create_task(
         actor: actor.queue_actor(),
         now,
     };
-    let dependencies: Vec<Uuid> = body
-        .depends_on_task_ids
-        .iter()
-        .map(|id| id.as_uuid())
-        .collect();
     let task = create_task_with_dependencies_in_tx(&mut tx, &input, &dependencies)
         .await
         .map_err(map_queue_error)?;
@@ -600,7 +625,7 @@ async fn get_task(
 ) -> ApiResult<Response> {
     let actor = require_actor(&principal)?;
     let task_id = parse_path_uuid(&task_id)?;
-    let (task, _) = load_task_authorized(
+    let (mut task, _) = load_task_authorized(
         &state,
         &actor,
         task_id,
@@ -608,7 +633,17 @@ async fn get_task(
         &["task:read"],
     )
     .await?;
-    json_ok(&task_view(&task)?, Some(task.revision))
+    actor.scope_task_response(state.pool(), &mut task).await?;
+    let mut view = task_view(&task)?;
+    if let Some(author) = task.created_by {
+        view.created_by_name =
+            sqlx::query_scalar("SELECT display_name FROM accounts WHERE id = $1")
+                .bind(author)
+                .fetch_optional(state.pool())
+                .await
+                .map_err(|error| database_error(&error))?;
+    }
+    json_ok(&view, Some(task.revision))
 }
 
 async fn update_task(
@@ -665,9 +700,32 @@ async fn update_task(
         actor: actor.queue_actor(),
         now: state.auth().now(),
     };
-    let updated = update_task_with_dependencies_in_tx(&mut tx, &input, dependencies)
+    actor.require_team(input.team_id.or(task.team_id))?;
+    // Validate the links being replaced as well as their replacements. A
+    // filtered response must never let a client erase an unseen prerequisite.
+    if input.parent_id.is_some() || dependencies.is_some() {
+        let parent = input.parent_id.and(task.parent_id);
+        let old_dependencies = dependencies
+            .as_ref()
+            .map_or(&[][..], |_| task.depends_on_task_ids.as_slice());
+        actor
+            .require_task_links(&mut tx, task.project_id, parent, old_dependencies)
+            .await?;
+        actor
+            .require_task_links(
+                &mut tx,
+                task.project_id,
+                input.parent_id.flatten(),
+                dependencies.as_deref().unwrap_or_default(),
+            )
+            .await?;
+    }
+    let mut updated = update_task_with_dependencies_in_tx(&mut tx, &input, dependencies)
         .await
         .map_err(map_queue_error)?;
+    actor
+        .scope_task_views(&mut tx, std::slice::from_mut(&mut updated))
+        .await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     json_ok(&task_view(&updated)?, Some(updated.revision))
 }
@@ -702,6 +760,12 @@ async fn delete_task(
         &["task:write"],
     )
     .await?;
+    actor.require_delete_scope(&mut tx, &task).await?;
+    if task.kind == atrium_core::TaskKind::DesignStudy {
+        return Err(conflict_error(
+            "Legacy DesignStudio tasks are preserved and cannot be deleted.",
+        ));
+    }
     if matches!(
         task.status,
         atrium_core::TaskStatus::Running | atrium_core::TaskStatus::Review
@@ -830,6 +894,13 @@ async fn reconcile_ancestor_goals_after_delete(
         let Some(parent) = lock_task_in_tx(tx, id).await.map_err(map_queue_error)? else {
             break;
         };
+        if parent.status == atrium_core::TaskStatus::Blocked
+            && atrium_core::ReviewFeedbackPolicy::requires_guidance(
+                parent.needs_attention_reason.as_deref(),
+            )
+        {
+            break;
+        }
         let status_rows: Vec<String> = sqlx::query_scalar(
             "SELECT status FROM tasks WHERE parent_id = $1 AND deleted_at IS NULL \
              ORDER BY created_at ASC, id ASC",
@@ -914,17 +985,23 @@ async fn queue_task(
     check_expected_revision(body.expected_revision, if_match, task.revision)?;
     let now = state.auth().now();
     let service = QueueService::new(state.pool().clone());
-    let outcome = service
-        .queue_task(&QueueTaskRequest {
-            task_id,
-            expected_revision: body.expected_revision.or(if_match),
-            payload: Some(json!({})),
-            priority: None,
-            actor: actor.queue_actor(),
-            now,
-        })
+    let mut outcome = service
+        .queue_task_scoped(
+            &QueueTaskRequest {
+                task_id,
+                expected_revision: body.expected_revision.or(if_match),
+                payload: Some(json!({})),
+                priority: None,
+                actor: actor.queue_actor(),
+                now,
+            },
+            actor.allowed_team_ids().as_deref(),
+        )
         .await
         .map_err(map_queue_error)?;
+    actor
+        .scope_task_response(state.pool(), &mut outcome.task)
+        .await?;
     let response = TaskQueueResponse {
         task: task_view(&outcome.task)?,
     };
@@ -952,17 +1029,32 @@ async fn cancel_task(
     validate_body(&body)?;
     check_expected_revision(body.expected_revision, if_match, task.revision)?;
     let now = state.auth().now();
-    let service = QueueService::new(state.pool().clone());
-    let outcome = service
-        .cancel_task(&CancelTaskRequest {
+    let mut tx = state
+        .pool()
+        .begin()
+        .await
+        .map_err(|error| database_error(&error))?;
+    let locks = crate::queue::tx::lock_cancellation_in_tx(&mut tx, task_id)
+        .await
+        .map_err(map_queue_error)?;
+    actor.require_cancel_scope(&mut tx, &locks.task).await?;
+    let mut outcome = crate::queue::tx::cancel_locked_task_in_tx(
+        &mut tx,
+        &CancelTaskRequest {
             task_id,
             expected_revision: body.expected_revision.or(if_match),
             reason: body.reason,
             actor: actor.queue_actor(),
             now,
-        })
-        .await
-        .map_err(map_queue_error)?;
+        },
+        locks,
+    )
+    .await
+    .map_err(map_queue_error)?;
+    actor
+        .scope_task_views(&mut tx, std::slice::from_mut(&mut outcome.task))
+        .await?;
+    tx.commit().await.map_err(|error| database_error(&error))?;
     let response = TaskCancelResponse {
         task: task_view(&outcome.task)?,
     };
@@ -1004,9 +1096,8 @@ async fn list_task_runs(
         .map(|raw| decode_cursor(raw, &scope))
         .transpose()?;
 
-    let mut builder =
-        QueryBuilder::<Postgres>::new(format!("SELECT {RUN_COLUMNS} FROM runs WHERE task_id = "));
-    builder.push_bind(task_id);
+    let mut builder = actor.runs_query(task.project_id);
+    builder.push(" AND task_id = ").push_bind(task_id);
     if !query.status.is_empty() {
         let values: Vec<String> = query
             .status
@@ -1046,6 +1137,7 @@ async fn list_task_runs(
         });
         items.push(crate::api::runs::run_view(&run, task.project_id)?);
     }
+    actor.scope_run_views(state.pool(), &mut items).await?;
     let next_cursor = if has_more {
         last_cursor
             .map(|position| encode_cursor(&scope, position))

@@ -436,11 +436,12 @@ async fn check_project_active_work(
     }
 
     let command_rows = sqlx::query(
-        "SELECT id, status, lease_expires_at FROM worker_commands \
+        "SELECT id, status, command_lease_deadline(lease_expires_at, lease_renewed_at, $2) AS lease_expires_at FROM worker_commands \
          WHERE project_id = $1 AND status IN ('queued', 'claimed', 'running') \
          ORDER BY created_at ASC, id ASC FOR UPDATE",
     )
     .bind(project_id)
+    .bind(crate::queue::DEFAULT_LEASE_TTL)
     .fetch_all(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -555,11 +556,12 @@ async fn check_task_active_work(
     }
 
     let command_rows = sqlx::query(
-        "SELECT id, status, lease_expires_at FROM worker_commands \
+        "SELECT id, status, command_lease_deadline(lease_expires_at, lease_renewed_at, $2) AS lease_expires_at FROM worker_commands \
          WHERE task_id = $1 AND status IN ('queued', 'claimed', 'running') \
          ORDER BY created_at ASC, id ASC FOR UPDATE",
     )
     .bind(task.id)
+    .bind(crate::queue::DEFAULT_LEASE_TTL)
     .fetch_all(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -1530,7 +1532,9 @@ async fn worker_claim_delete_cleanup(
         .iter()
         .map(|project_id| project_id.as_uuid())
         .collect();
-    if allowed_projects.is_empty() {
+    // Cleanup inventories include deleted tasks and branches whose former
+    // team can no longer be established. Only a project worker may claim one.
+    if allowed_projects.is_empty() || !principal.team_ids.is_empty() {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
@@ -1543,9 +1547,11 @@ async fn worker_claim_delete_cleanup(
     sqlx::query(
         "UPDATE delete_cleanup_jobs SET status = 'queued', worker_id = NULL, lease_id = NULL, \
              lease_token_hash = NULL, lease_expires_at = NULL, updated_at = $1 \
-         WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1",
+          WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1
+            AND project_id=ANY($2)",
     )
     .bind(now)
+    .bind(&allowed_projects)
     .execute(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
@@ -1641,31 +1647,16 @@ async fn worker_submit_delete_cleanup_result(
         return Err(ApiError::not_found());
     };
     let current = map_cleanup_job_row(&row)?;
+    if !principal.team_ids.is_empty() || !principal.project_ids.contains(&current.project_id) {
+        return Err(ApiError::not_found());
+    }
     let stored_worker_id: Option<Uuid> = row
         .try_get("worker_id")
         .map_err(|_| ApiError::internal_error())?;
     let stored_lease_id: Option<Uuid> = row
         .try_get("lease_id")
         .map_err(|_| ApiError::internal_error())?;
-    if !matches!(
-        current.status,
-        DeleteCleanupJobStatus::Queued | DeleteCleanupJobStatus::Running
-    ) {
-        if stored_worker_id == Some(worker_id) && stored_lease_id == Some(body.lease_id.as_uuid()) {
-            tx.commit().await.map_err(|error| database_error(&error))?;
-            let response = WorkerDeleteCleanupResultResponse {
-                job_id: job_id.to_string(),
-                status: current.status,
-                replayed: true,
-                job: current,
-            };
-            return json_ok(&response, None);
-        }
-        return Err(conflict_error(
-            "Cleanup job is already terminal and was not claimed by this lease.",
-        ));
-    }
-    if current.status != DeleteCleanupJobStatus::Running
+    if current.status == DeleteCleanupJobStatus::Queued
         || stored_worker_id != Some(worker_id)
         || stored_lease_id != Some(body.lease_id.as_uuid())
     {
@@ -1686,16 +1677,6 @@ async fn worker_submit_delete_cleanup_result(
             "Cleanup job lease token is invalid.",
         ));
     }
-    let lease_expires_at: Option<OffsetDateTime> = row
-        .try_get("lease_expires_at")
-        .map_err(|_| ApiError::internal_error())?;
-    if lease_expires_at.is_none_or(|expires| expires <= now) {
-        return Err(ApiError::new(
-            ErrorCode::LeaseLost,
-            "Cleanup job lease has expired.",
-        ));
-    }
-
     let (status, status_db): (DeleteCleanupJobStatus, &str) = match body.status {
         DeleteCleanupResultStatus::Succeeded => (DeleteCleanupJobStatus::Succeeded, "succeeded"),
         DeleteCleanupResultStatus::Partial => (DeleteCleanupJobStatus::Partial, "partial"),
@@ -1710,10 +1691,39 @@ async fn worker_submit_delete_cleanup_result(
         "error_code": body.error_code,
         "error_message": body.error_message,
     });
+    // Keep only the token hash for authenticating a lost response. A terminal
+    // job never gets its lease back and cannot accept a different result.
+    if current.status != DeleteCleanupJobStatus::Running {
+        let stored: Option<Value> = row
+            .try_get("result")
+            .map_err(|_| ApiError::internal_error())?;
+        if current.status != status || stored.as_ref() != Some(&result_json) {
+            return Err(conflict_error(
+                "Cleanup result differs from the completed job.",
+            ));
+        }
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        let response = WorkerDeleteCleanupResultResponse {
+            job_id: job_id.to_string(),
+            status,
+            replayed: true,
+            job: current,
+        };
+        return json_ok(&response, None);
+    }
+    let lease_expires_at: Option<OffsetDateTime> = row
+        .try_get("lease_expires_at")
+        .map_err(|_| ApiError::internal_error())?;
+    if lease_expires_at.is_none_or(|expires| expires <= now) {
+        return Err(ApiError::new(
+            ErrorCode::LeaseLost,
+            "Cleanup job lease has expired.",
+        ));
+    }
     let update_sql = format!(
         "UPDATE delete_cleanup_jobs SET status = $2, result = $3, last_error_code = $4, \
              last_error_message = $5, finished_at = $6, updated_at = $6, \
-             lease_token_hash = NULL, lease_expires_at = NULL \
+             lease_expires_at = NULL \
          WHERE id = $1 AND status = 'running' RETURNING {CLEANUP_JOB_COLUMNS}"
     );
     let updated_row = sqlx::query(sqlx::AssertSqlSafe(update_sql))

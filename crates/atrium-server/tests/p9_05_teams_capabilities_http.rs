@@ -144,6 +144,7 @@ fn register_body(worker_key: &str, explicit_labels: &[&str]) -> Value {
             }],
             renderers: Vec::new(),
             opencode: OpencodeCapability {
+                models: None,
                 version: "0.15.2".to_owned(),
             },
             git: None,
@@ -487,6 +488,361 @@ async fn team_knowledge_board_metrics_and_role_capability_requirements_are_isola
         .filter_map(|doc| doc["title"].as_str())
         .collect();
     assert_eq!(listed, vec!["Cybersec rules"]);
+}
+
+#[tokio::test]
+async fn worker_claim_checks_team_again_after_waiting_for_a_task_move() {
+    let Some(db) = migrated_test_db_or_skip("p905-worker-move").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let pool = &app.pool;
+    let owner = seed_account(pool, "move@example.test", "owner").await;
+    let project = seed_project(pool, "worker-team-move", "Worker routing", owner).await;
+    let session = login(&app, "move@example.test").await;
+    let team: Uuid = sqlx::query_scalar("SELECT id FROM teams WHERE project_id=$1 AND is_default")
+        .bind(project)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let destination = create_team(&app, &session, project, "Destination").await;
+    sqlx::query(
+        "INSERT INTO agent_instances (id,project_id,team_id,role_key,name,status)
+         VALUES($1,$2,$3,'programmer','Destination programmer','active')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project)
+    .bind(destination)
+    .execute(pool)
+    .await
+    .unwrap();
+    let task = queue_task(
+        pool,
+        project,
+        owner,
+        Some(team),
+        "Assigned task",
+        "programmer",
+        &[],
+        1,
+    )
+    .await;
+    let token = create_agent_token_http(&app, &session, project, Some(team)).await;
+    let register = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/register",
+        worker_headers(&token),
+        Some(&register_body("worker-move", &[])),
+    )
+    .await;
+    assert_eq!(register.status, StatusCode::OK);
+    let worker = Uuid::parse_str(register.body["worker_id"].as_str().unwrap()).unwrap();
+    let mut moving = pool.begin().await.unwrap();
+    sqlx::query("UPDATE tasks SET team_id=$2,revision=revision+1 WHERE id=$1")
+        .bind(task)
+        .bind(destination)
+        .execute(moving.as_mut())
+        .await
+        .unwrap();
+    let ((status, _, _), ()) = tokio::join!(claim(&app, &token, worker), async {
+        support::db::wait_for_lock_wait(
+            pool,
+            "FROM tasks WHERE id",
+            Some(false),
+            "worker claim task lock",
+        )
+        .await;
+        moving.commit().await.unwrap();
+    });
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let persisted:(Uuid,String,i32,i64,String) = sqlx::query_as(
+        "SELECT t.team_id,t.status,t.attempts_used,(SELECT count(*) FROM runs WHERE task_id=t.id),c.status
+         FROM tasks t JOIN worker_commands c ON c.task_id=t.id WHERE t.id=$1")
+        .bind(task).fetch_one(pool).await.unwrap();
+    assert_eq!(
+        persisted,
+        (destination, "ready".into(), 0, 0, "queued".into())
+    );
+}
+
+#[tokio::test]
+async fn narrowed_worker_loses_task_lease_when_a_recorded_team_is_outside_its_grant() {
+    let Some(db) = migrated_test_db_or_skip("p905-worker-lease").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let pool = &app.pool;
+    let owner = seed_account(pool, "lease@example.test", "owner").await;
+    let project = seed_project(pool, "worker-narrow", "Worker renewal", owner).await;
+    let session = login(&app, "lease@example.test").await;
+    let team: Uuid = sqlx::query_scalar("SELECT id FROM teams WHERE project_id=$1 AND is_default")
+        .bind(project)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let other = create_team(&app, &session, project, "Other").await;
+    let task = queue_task(
+        pool,
+        project,
+        owner,
+        Some(team),
+        "Assigned task",
+        "programmer",
+        &[],
+        1,
+    )
+    .await;
+    let token = create_agent_token_http(&app, &session, project, None).await;
+    let register = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/register",
+        worker_headers(&token),
+        Some(&register_body("worker-narrow", &[])),
+    )
+    .await;
+    assert_eq!(register.status, StatusCode::OK);
+    let worker = Uuid::parse_str(register.body["worker_id"].as_str().unwrap()).unwrap();
+    let (status, response, _) = claim(&app, &token, worker).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmd = response.unwrap().command;
+    let heartbeat = || async {
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/worker/leases/{}/heartbeat", cmd.lease_id),
+            worker_headers(&token),
+            Some(&json!({"worker_id":worker,"lease_token":cmd.lease_token,"extend_ms":60000})),
+        )
+        .await
+        .status
+    };
+    sqlx::query("UPDATE runs SET reviewer_team_id=$2 WHERE task_id=$1")
+        .bind(task)
+        .bind(other)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(heartbeat().await, StatusCode::OK);
+    let restrict = async |id| {
+        sqlx::query(
+            "INSERT INTO agent_token_teams(token_id,team_id,created_at)
+            SELECT id,$2,now() FROM agent_tokens WHERE worker_id=$1",
+        )
+        .bind(worker)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    };
+    restrict(team).await;
+    let revision = || async {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM worker_commands WHERE id=$1")
+            .bind(cmd.command_id.as_uuid())
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let before = revision().await;
+    let report = || async {
+        let response = send_json(&app,Method::POST,"/api/v1/worker/heartbeat",worker_headers(&token),
+            Some(&json!({"worker_id":worker,"status":"busy","version":"0.1.0","build_commit":"abc1234",
+                "capabilities_digest":"sha256:fixture",
+                "load":{"used_slots":1,"capacity_slots":3},
+                "active_leases":[{"command_id":cmd.command_id,"lease_id":cmd.lease_id,"started_at":NOW,"progress":0.2}]}))).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        response.body["cancel_requested"].clone()
+    };
+    let event = || async {
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/worker/commands/{}/events", cmd.command_id),
+            worker_headers(&token),
+            Some(
+                &json!({"worker_id":worker,"lease_token":cmd.lease_token,"lease_id":cmd.lease_id,
+                "events":[{"worker_seq":1,"type":"run.started","occurred_at":NOW,"payload":{}}]}),
+            ),
+        )
+        .await
+        .status
+    };
+    assert_eq!(
+        (heartbeat().await, report().await, event().await),
+        (
+            StatusCode::NOT_FOUND,
+            json!([cmd.command_id]),
+            StatusCode::NOT_FOUND
+        )
+    );
+    let finish = || async {
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/worker/commands/{}/result", cmd.command_id),
+            worker_headers(&token),
+            Some(&json!({"worker_id":worker,"lease_token":cmd.lease_token,
+                "lease_id":cmd.lease_id,"started_at":NOW,"finished_at":NOW,"status":"cancelled",
+                "idempotency_key":"team-check-completion"})),
+        )
+        .await
+    };
+    assert_eq!(finish().await.status, StatusCode::NOT_FOUND);
+    assert_eq!(revision().await, before);
+    restrict(other).await;
+    assert_eq!(heartbeat().await, StatusCode::OK);
+    assert_eq!(report().await, json!([]));
+    assert_eq!(event().await, StatusCode::OK);
+    let accepted = finish().await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.text);
+    let status: String = sqlx::query_scalar("SELECT status FROM worker_commands WHERE id=$1")
+        .bind(cmd.command_id.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "cancelled");
+}
+
+#[tokio::test]
+async fn scoped_worker_does_not_inherit_review_text_from_a_previous_team() {
+    let Some(db) = migrated_test_db_or_skip("p905-worker-feedback").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let pool = &app.pool;
+    let owner = seed_account(pool, "scope-review@example.test", "owner").await;
+    let project = seed_project(pool, "worker-feedback", "Scoped feedback", owner).await;
+    let session = login(&app, "scope-review@example.test").await;
+    let team: Uuid = sqlx::query_scalar("SELECT id FROM teams WHERE project_id=$1 AND is_default")
+        .bind(project)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let other = create_team(&app, &session, project, "Other").await;
+    let task = queue_task(
+        pool,
+        project,
+        owner,
+        Some(team),
+        "Assigned task",
+        "programmer",
+        &[],
+        1,
+    )
+    .await;
+    let previous = Uuid::now_v7();
+    sqlx::query("INSERT INTO runs (id,task_id,attempt_number,status,agent_team_id,reviewer_team_id,created_at)
+        VALUES ($1,$2,1,'failed',$3,$4,$5)")
+        .bind(previous).bind(task).bind(team).bind(other).bind(now()-time::Duration::minutes(1)).execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO review_decisions(id,task_id,run_id,source,verdict,feedback,created_at)
+        VALUES($1,$2,$3,'system','reject','Private previous review',$4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(task)
+    .bind(previous)
+    .bind(now() - time::Duration::seconds(30))
+    .execute(pool)
+    .await
+    .unwrap();
+    let token = create_agent_token_http(&app, &session, project, Some(team)).await;
+    let register = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/register",
+        worker_headers(&token),
+        Some(&register_body("worker-feedback", &[])),
+    )
+    .await;
+    assert_eq!(register.status, StatusCode::OK);
+    let worker = Uuid::parse_str(register.body["worker_id"].as_str().unwrap()).unwrap();
+    let (status, response, body) = claim(&app, &token, worker).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.unwrap().command.task_id.unwrap().as_uuid(), task);
+    assert!(
+        !body["command"]["payload"]
+            .to_string()
+            .contains("Private previous review")
+    );
+    let original: String =
+        sqlx::query_scalar("SELECT feedback FROM review_decisions WHERE run_id=$1")
+            .bind(previous)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(original, "Private previous review");
+}
+
+#[tokio::test]
+async fn scoped_orchestrator_receives_only_visible_task_titles_and_role_overrides() {
+    let Some(db) = migrated_test_db_or_skip("p905-worker-evidence").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let pool = &app.pool;
+    let owner = seed_account(pool, "scope-aria@example.test", "owner").await;
+    let project = seed_project(pool, "worker-aria", "Orchestration", owner).await;
+    let session = login(&app, "scope-aria@example.test").await;
+    let team: Uuid = sqlx::query_scalar("SELECT id FROM teams WHERE project_id=$1 AND is_default")
+        .bind(project)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let other = create_team(&app, &session, project, "Other").await;
+    queue_task(
+        pool,
+        project,
+        owner,
+        Some(other),
+        "Private planning note",
+        "programmer",
+        &[],
+        0,
+    )
+    .await;
+    queue_task(
+        pool,
+        project,
+        owner,
+        Some(team),
+        "Visible planning note",
+        "programmer",
+        &[],
+        0,
+    )
+    .await;
+    let planning = queue_task(
+        pool,
+        project,
+        owner,
+        Some(team),
+        "Plan locally",
+        "orchestrator",
+        &[],
+        5,
+    )
+    .await;
+    let token = create_agent_token_http(&app, &session, project, Some(team)).await;
+    let register = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/register",
+        worker_headers(&token),
+        Some(&register_body("worker-aria", &[])),
+    )
+    .await;
+    assert_eq!(register.status, StatusCode::OK);
+    let worker = Uuid::parse_str(register.body["worker_id"].as_str().unwrap()).unwrap();
+    let (status, response, body) = claim(&app, &token, worker).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response.unwrap().command.task_id.unwrap().as_uuid(),
+        planning
+    );
+    let evidence = body["command"]["payload"].to_string();
+    assert!(evidence.contains("Visible planning note"));
+    assert!(!evidence.contains("Private planning note"));
 }
 
 #[tokio::test]

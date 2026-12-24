@@ -314,6 +314,195 @@
       ],
       "type": "object"
     },
+    "CaptureChatClaim": {
+      "additionalProperties": false,
+      "description": "A taskless worker queue claim.",
+      "properties": {
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Bound worker."
+        }
+      },
+      "required": [
+        "worker_id"
+      ],
+      "type": "object"
+    },
+    "CaptureChatCompletion": {
+      "additionalProperties": false,
+      "description": "Terminal fenced result.",
+      "properties": {
+        "command_id": {
+          "description": "Queue command.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "lease_id": {
+          "description": "Short-lived claim.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "lease_token": {
+          "description": "Secret proof bound to this command, worker and lease.",
+          "type": "string"
+        },
+        "reply": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CaptureChatReply"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "No reply on infrastructure or model error."
+        },
+        "unsupported_image": {
+          "description": "Provider rejected the attachment.",
+          "type": "boolean"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CaptureChatUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Missing counters remain unknown; preserve partial subtotals."
+        },
+        "worker_id": {
+          "$ref": "#/$defs/WorkerId",
+          "description": "Bound worker."
+        }
+      },
+      "required": [
+        "command_id",
+        "lease_id",
+        "lease_token",
+        "unsupported_image",
+        "worker_id"
+      ],
+      "type": "object"
+    },
+    "CaptureChatJob": {
+      "description": "Only data for one inference. Never log the payload or lease.",
+      "properties": {
+        "command_id": {
+          "description": "Queue command.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "context": {
+          "description": "Untrusted JSON snapshot."
+        },
+        "draft": {
+          "description": "Produce a draft.",
+          "type": "boolean"
+        },
+        "image": {
+          "description": "Verified inline image.",
+          "type": "string"
+        },
+        "lease_id": {
+          "description": "Short-lived claim.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "lease_token": {
+          "description": "Secret proof bound to this command, worker and lease.",
+          "type": "string"
+        },
+        "lease_ttl_ms": {
+          "description": "Non-renewable server lease, in milliseconds. The worker counts from the claim request.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "command_id",
+        "context",
+        "draft",
+        "image",
+        "lease_id",
+        "lease_token",
+        "lease_ttl_ms"
+      ],
+      "type": "object"
+    },
+    "CaptureChatReply": {
+      "additionalProperties": false,
+      "description": "Structured response in the author's language.",
+      "properties": {
+        "acceptance_criteria": {
+          "description": "Proposed acceptance criteria.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "answer": {
+          "description": "Assistant message.",
+          "type": "string"
+        },
+        "documentation": {
+          "description": "Proposed documentation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "answer"
+      ],
+      "type": "object"
+    },
+    "CaptureChatUsage": {
+      "description": "Observed usage for a single isolated session.",
+      "properties": {
+        "cost_complete": {
+          "default": false,
+          "description": "Cost subtotal covers all observed steps.",
+          "type": "boolean"
+        },
+        "cost_micros": {
+          "description": "USD millionths.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tokens_complete": {
+          "default": false,
+          "description": "Both token subtotals cover all observed steps.",
+          "type": "boolean"
+        },
+        "tokens_in": {
+          "description": "Input token count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tokens_out": {
+          "description": "Output token count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ClaimRequest": {
       "additionalProperties": false,
       "description": "`POST /api/v1/worker/claim` request body.",
@@ -611,6 +800,11 @@
           "type": "string"
         },
         {
+          "const": "design.generate",
+          "description": "Generate design variant candidates with `OpenCode` and isolated artifacts.",
+          "type": "string"
+        },
+        {
           "const": "worker.update",
           "description": "Install a signed worker/renderer update after draining.",
           "type": "string"
@@ -690,6 +884,10 @@
         {
           "$ref": "#/$defs/DesignRenderCommandPayload",
           "description": "Design/preview render (P1 kind)."
+        },
+        {
+          "$ref": "#/$defs/DesignGenerateCommandPayload",
+          "description": "Design AI variant generation."
         },
         {
           "$ref": "#/$defs/WorkerUpdateCommandPayload",
@@ -772,6 +970,10 @@
         {
           "$ref": "#/$defs/DesignRenderResult",
           "description": "Design render result."
+        },
+        {
+          "$ref": "#/$defs/DesignGenerateResult",
+          "description": "Design generation result."
         },
         {
           "$ref": "#/$defs/WorkerUpdateResult",
@@ -927,6 +1129,227 @@
       ],
       "type": "object"
     },
+    "DesignGenerateCommandPayload": {
+      "additionalProperties": false,
+      "description": "Payload for `kind = design.generate`.",
+      "properties": {
+        "annotations": {
+          "default": [],
+          "description": "Capture/comment annotation notes (untrusted data).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "brief": {
+          "description": "Study brief text (untrusted data; redacted/capped server-side).",
+          "type": "string"
+        },
+        "default_branch": {
+          "description": "Project default branch (never `main`/`master`).",
+          "type": "string"
+        },
+        "job_id": {
+          "$ref": "#/$defs/DesignGenerationJobId",
+          "description": "Generation job id (also anchors isolated worker branches/commits)."
+        },
+        "limits": {
+          "$ref": "#/$defs/RenderLimits",
+          "description": "Resource and output limits."
+        },
+        "output_prefix": {
+          "description": "Relative output prefix for uploaded artifacts.",
+          "type": "string"
+        },
+        "project_description": {
+          "description": "Project description/context when available.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repository_url": {
+          "description": "Project repository URL when configured (never credentials).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "$ref": "#/$defs/RenderRequestId",
+          "description": "Renderer request correlation id (manifest must echo this id)."
+        },
+        "role_key": {
+          "default": "designer",
+          "description": "Canonical role key that owns design-study variant generation (`designer`).",
+          "type": "string"
+        },
+        "round_id": {
+          "$ref": "#/$defs/DesignRoundId",
+          "description": "Round id."
+        },
+        "source_commit": {
+          "description": "Optional source commit requested.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_ref": {
+          "description": "Source ref requested (usually project default branch).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "study_id": {
+          "$ref": "#/$defs/DesignStudyId",
+          "description": "Study id."
+        },
+        "study_title": {
+          "description": "Study title.",
+          "type": "string"
+        },
+        "variants": {
+          "description": "Candidate variants to generate (2-3 deterministic plan entries).",
+          "items": {
+            "$ref": "#/$defs/RenderVariantRequest"
+          },
+          "type": "array"
+        },
+        "visual_evidence": {
+          "default": [],
+          "description": "Screenshot/visual evidence context references (untrusted metadata).",
+          "items": {
+            "$ref": "#/$defs/DesignGenerationVisualEvidence"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "brief",
+        "default_branch",
+        "job_id",
+        "limits",
+        "output_prefix",
+        "request_id",
+        "round_id",
+        "study_id",
+        "study_title",
+        "variants"
+      ],
+      "type": "object"
+    },
+    "DesignGenerateResult": {
+      "additionalProperties": false,
+      "description": "Result payload for `kind = design.generate`.",
+      "properties": {
+        "adapter_versions": {
+          "default": [],
+          "description": "Adapter/renderer versions used for preview normalization.",
+          "items": {
+            "$ref": "#/$defs/AdapterVersionInfo"
+          },
+          "type": "array"
+        },
+        "artifacts": {
+          "default": [],
+          "description": "Artifact references uploaded through the lease-bound artifact path.",
+          "items": {
+            "$ref": "#/$defs/WorkerArtifactRef"
+          },
+          "type": "array"
+        },
+        "generation_metadata": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Bounded generation metadata (`OpenCode` session id, token/cost stats, prompt context counts).",
+          "type": "object"
+        },
+        "isolated_commit": {
+          "description": "Worker-owned isolated commit containing generated candidate files.",
+          "type": "string"
+        },
+        "isolated_ref": {
+          "description": "Worker-owned isolated branch/ref containing generated candidate files.",
+          "type": "string"
+        },
+        "manifest": {
+          "$ref": "#/$defs/RenderManifest",
+          "description": "Normalized manifest with generated variants and sanitized artifacts."
+        },
+        "source_commit": {
+          "description": "Base/source commit the generation started from.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_ref": {
+          "description": "Source ref used for generation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "warnings": {
+          "default": [],
+          "description": "Non-fatal generation/sanitization warnings.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "isolated_commit",
+        "isolated_ref",
+        "manifest"
+      ],
+      "type": "object"
+    },
+    "DesignGenerationJobId": {
+      "description": "UUIDv7 string identifier (design generation job id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "DesignGenerationVisualEvidence": {
+      "description": "Visual screenshot/annotation context item passed to the generation worker.",
+      "properties": {
+        "artifact_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Screenshot/artifact metadata id when known."
+        },
+        "label": {
+          "description": "Short label (page title, annotation note summary or filename).",
+          "type": "string"
+        },
+        "mime": {
+          "description": "Sniffed MIME type when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "default": "",
+          "description": "Bounded context note.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
     "DesignRenderCommandPayload": {
       "additionalProperties": false,
       "description": "Payload for `kind = design.render`.",
@@ -1027,6 +1450,18 @@
         "manifest"
       ],
       "type": "object"
+    },
+    "DesignRoundId": {
+      "description": "UUIDv7 string identifier (design round id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "DesignStudyId": {
+      "description": "UUIDv7 string identifier (design study id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
     },
     "ErrorCode": {
       "description": "Stable machine error code. New codes may be added additively in v1; clients must fall back to the HTTP status for unknown codes.",
@@ -1737,6 +2172,10 @@
           "$ref": "#/$defs/ProjectRepoContext",
           "description": "Project repository context."
         },
+        "require_verified_base": {
+          "description": "Require the target to be the verified base before making a new merge.\nAn already completed merge can still be acknowledged after lease recovery.",
+          "type": "boolean"
+        },
         "run_attempt": {
           "default": 0,
           "description": "Run attempt number the merge belongs to.",
@@ -1840,6 +2279,16 @@
       "additionalProperties": false,
       "description": "`OpenCode` runtime capability.",
       "properties": {
+        "models": {
+          "description": "Optional list of model references the worker can run (`provider/id` or\n`provider/id#variant`). `None`/omitted means the worker did not report its model catalog\n(availability enforcement is skipped for backward compatibility); an explicit empty or\npartial list means only those models are offered.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "version": {
           "description": "Detected `OpenCode` version.",
           "type": "string"
@@ -2804,6 +3253,13 @@
           },
           "type": "array"
         },
+        "model": {
+          "description": "Actual model reported by the runtime for the reviewer session.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "session_id": {
           "description": "Reviewer session id when available.",
           "type": [
@@ -2864,6 +3320,52 @@
       "format": "uuid",
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
       "type": "string"
+    },
+    "RunTaskAgentConfig": {
+      "additionalProperties": false,
+      "description": "Resolved agent/role selection for one `run_task` phase.\n\nThe server resolves the active project agent and role configuration for implementation and\nthe independent reviewer separately. `model = None` means the worker default model must be\nused; `model_source` records which configuration level selected a configured model. The\nworker must never silently switch provider/model when a selected model is unavailable.",
+      "properties": {
+        "agent_id": {
+          "description": "Selected project agent instance id, when one was matched.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent_name": {
+          "description": "`OpenCode` agent name selected from role configuration.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "Effective configured model reference (`provider/id#variant`) or `None` for worker default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunTaskModelSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Configuration level that supplied `model` (or `worker_default` when absent)."
+        },
+        "role_key": {
+          "description": "Task/role key used to resolve this selection.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "RunTaskAttachment": {
       "additionalProperties": false,
@@ -3031,10 +3533,42 @@
       ],
       "type": "object"
     },
+    "RunTaskModelSource": {
+      "description": "Where an effective implementation/reviewer model was resolved from.",
+      "oneOf": [
+        {
+          "const": "escalation",
+          "description": "One approved implementation retry, independent of the desk's normal model.",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "Per-agent model override (`agent_instances.model`).",
+          "type": "string"
+        },
+        {
+          "const": "role",
+          "description": "Role-level model (`roles.model`).",
+          "type": "string"
+        },
+        {
+          "const": "worker_default",
+          "description": "Worker default model (`ATRIUM_WORKER_OPENCODE_MODEL`/`OpenCode` default).",
+          "type": "string"
+        }
+      ]
+    },
     "RunTaskPayload": {
       "additionalProperties": false,
       "description": "Payload for `kind = run_task`.",
       "properties": {
+        "agent_model": {
+          "description": "Effective full model reference for the task role (explicit role override or instance default).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "agent_prompt": {
           "$ref": "#/$defs/PromptPayload",
           "description": "Server-rendered agent prompt (redacted, byte-capped)."
@@ -3049,6 +3583,17 @@
         "feedback": {
           "$ref": "#/$defs/RunTaskFeedback",
           "description": "Feedback/failure context for this attempt."
+        },
+        "implementation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunTaskAgentConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Resolved implementation agent/role instructions/model selection."
         },
         "limits": {
           "$ref": "#/$defs/RunTaskLimits",
@@ -3065,8 +3610,19 @@
           "$ref": "#/$defs/RunTaskProject",
           "description": "Project settings/default branch/verify/review policy."
         },
+        "reviewer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunTaskAgentConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Resolved independent reviewer agent/role instructions/model selection."
+        },
         "reviewer_model": {
-          "description": "Independent reviewer role model. Absent means the worker default.",
+          "description": "Effective full model reference for the reviewer role (explicit role override or instance default).",
           "type": [
             "string",
             "null"
@@ -3079,6 +3635,13 @@
         "task": {
           "$ref": "#/$defs/RunTaskTask",
           "description": "Task fields and attempt metadata."
+        },
+        "verify_existing_sha": {
+          "description": "Verify this exact local task head without launching a builder. Older workers\nreject this field via `deny_unknown_fields` instead of executing a normal run.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "worktree": {
           "$ref": "#/$defs/WorktreeSpec",
@@ -3324,6 +3887,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "model": {
+          "description": "Optional approved model override for this attempt (escalated stronger model).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "priority": {
           "description": "Priority (higher values are claimed first).",
@@ -4396,6 +4966,15 @@
       "$ref": "#/$defs/ClaimResponse"
     },
     {
+      "$ref": "#/$defs/CaptureChatClaim"
+    },
+    {
+      "$ref": "#/$defs/CaptureChatJob"
+    },
+    {
+      "$ref": "#/$defs/CaptureChatCompletion"
+    },
+    {
       "$ref": "#/$defs/CommandEnvelope"
     },
     {
@@ -4443,6 +5022,7 @@
     "command",
     "git",
     "design.render",
+    "design.generate",
     "worker.update"
   ],
   "x-atrium-protocol-version": 1

@@ -31,7 +31,7 @@ use crate::api::http::{
 use crate::auth::Principal;
 use crate::authz::Capability;
 use crate::error::{ApiError, ApiResult};
-use crate::queue::ProjectLoopState;
+use crate::queue::{ProjectLoopState, ProjectLoopStopReason, ProjectLoopTransitionOptions};
 use crate::supervisor::SupervisorError;
 use crate::supervisor::set_project_loop_state_in_tx;
 
@@ -615,10 +615,13 @@ pub async fn apply_schedules_in_tx(
         let enabled: bool = row.try_get("enabled")?;
         let open_now: bool = row.try_get("open_now")?;
         let loop_row = sqlx::query(
-            "SELECT state, revision, paused_by_schedule FROM project_loops \
+            "SELECT state, revision, paused_by_schedule, \
+             only_task_id IS NOT NULL AND (deadline_at IS NULL OR deadline_at <= $2) AS scope_expired \
+             FROM project_loops \
              WHERE project_id = $1 FOR UPDATE",
         )
         .bind(project_id)
+        .bind(now)
         .fetch_optional(tx.as_mut())
         .await?;
         let Some(loop_row) = loop_row else {
@@ -629,6 +632,27 @@ pub async fn apply_schedules_in_tx(
         let revision = u64::try_from(revision_i64).unwrap_or(0);
         let paused_by_schedule: bool = loop_row.try_get("paused_by_schedule")?;
         let state = ProjectLoopState::parse(&state_raw).unwrap_or(ProjectLoopState::Active);
+        if loop_row.try_get::<bool, _>("scope_expired")?
+            && (state == ProjectLoopState::Active
+                || (state == ProjectLoopState::Paused && paused_by_schedule))
+        {
+            crate::supervisor::apply_project_loop_transition_in_tx(
+                tx,
+                project_id,
+                ProjectLoopState::Stopped,
+                Some(revision),
+                None,
+                now,
+                &ProjectLoopTransitionOptions {
+                    stop_reason: Some(ProjectLoopStopReason::Deadline),
+                    stop_detail: Some("The selected task's deadline was reached.".into()),
+                    ..ProjectLoopTransitionOptions::default()
+                },
+            )
+            .await?;
+            transitions = transitions.saturating_add(1);
+            continue;
+        }
         let should_pause = enabled && !open_now;
         if should_pause {
             if state == ProjectLoopState::Active {

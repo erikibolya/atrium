@@ -2,6 +2,7 @@ import * as React from "react";
 import {
   CircleAlert,
   Download,
+  ExternalLink,
   FileJson,
   Image as ImageIcon,
   Loader2,
@@ -46,6 +47,7 @@ import {
   type AnnotationEditorState,
   type CaptureAnnotationColor,
 } from "./annotation-state";
+import { CaptureDiscussion } from "./CaptureDiscussion";
 import { CaptureEditor } from "./CaptureEditor";
 import { CaptureSetup } from "./CaptureSetup";
 import { CaptureI18nProvider, useCaptureI18n } from "./i18n";
@@ -58,7 +60,17 @@ import {
   createVideoDraft,
 } from "./draft";
 import { createRecoveryWriter, recoveryKey, recoveryScope, writeRecovery } from "./recovery";
-import { CaptureApiError, captureErrorLabel, toCaptureApiError } from "./errors";
+import {
+  buildCaptureDesignStudyBrief,
+  captureDesignStudyDeepLink,
+  defaultCaptureDesignStudyTitle,
+} from "./design-study";
+import {
+  CaptureApiError,
+  captureErrorLabel,
+  designStudyErrorLabel,
+  toCaptureApiError,
+} from "./errors";
 import {
   buildOfflineBundle,
   importedDraftsFromBundle,
@@ -73,8 +85,12 @@ import {
 } from "./queue";
 import { clipboardImageFile, importScreenshotFile } from "./screenshot-import";
 import type {
+  ApprovedDraft,
   CaptureApi,
   CaptureCapabilities,
+  CaptureCreateDesignStudy,
+  CaptureDesignStudyResult,
+  CaptureDesignStudyTarget,
   CaptureDisplaySource,
   CaptureDraftStorage,
   CaptureLocale,
@@ -203,6 +219,13 @@ export interface CaptureModuleProps {
   /** Default true; tests can disable timer-driven retry scheduling. */
   autoFlush?: boolean;
   onOpenTask?: (task: { projectId: string; taskId: string }) => void;
+  /**
+   * Shell bridge to the Studio auto-start generation API (`POST .../design/studies`).
+   * Creates a decoupled design study, never a DesignStudy backing task.
+   */
+  createDesignStudy?: CaptureCreateDesignStudy;
+  /** Opens the Studio study detail deep link created from the capture receipt. */
+  onOpenDesignStudy?: (target: CaptureDesignStudyTarget) => void;
   downloadBundle?: (filename: string, json: string) => void;
   /** Reserved for P6-05 pairing/connection status; rendered in the header. */
   connectionSlot?: React.ReactNode;
@@ -237,6 +260,8 @@ function CaptureModuleInner({
   onDirtyChange,
   autoFlush = true,
   onOpenTask,
+  createDesignStudy,
+  onOpenDesignStudy,
   downloadBundle,
   connectionSlot,
   className,
@@ -455,14 +480,26 @@ function CaptureModuleInner({
   }, []);
 
   // One-step "Create task" / "Create design study" actions.
-  const [actionBusy, setActionBusy] = React.useState<"task" | "design_study" | null>(null);
+  const [actionBusy, setActionBusy] = React.useState<"task" | "design_study" | "chat" | null>(null);
   const [actionError, setActionError] = React.useState<unknown>(null);
-  const [actionResult, setActionResult] = React.useState<{
-    kind: "task" | "design_study";
-    receipt: CaptureTaskReceipt;
-    projectId: string;
-  } | null>(null);
-  const [actionKeys, setActionKeys] = React.useState<Record<string, string>>({});
+  const [actionResult, setActionResult] = React.useState<
+    | { kind: "task"; receipt: CaptureTaskReceipt; projectId: string }
+    | { kind: "design_study"; study: CaptureDesignStudyResult }
+    | null
+  >(null);
+  const activeDesignStudy = actionResult?.kind === "design_study" ? actionResult.study : null;
+  const [studyError, setStudyError] = React.useState(false);
+  const taskKeys = React.useRef(new Map<string, string>());
+  const studyAttempt = React.useRef<{ input: string; key: string } | null>(null);
+  const actionVersion = React.useRef(0);
+  React.useLayoutEffect(() => () => { ++actionVersion.current; }, []);
+  const invalidateAction = React.useCallback(() => {
+    ++actionVersion.current;
+    setActionBusy(null);
+    setActionError(null);
+    setActionResult(null);
+    setStudyError(false);
+  }, []);
 
   // Offline bundle dialog.
   const [bundleDialog, setBundleDialog] = React.useState<{
@@ -476,6 +513,12 @@ function CaptureModuleInner({
     ? queueSnapshot.drafts.find((draft) => draft.draft_id === workingDraft.draft_id) ?? null
     : null;
   const statusDraft = storedDraft ?? workingDraft;
+  const [chatId, setChatId] = React.useState<string | null>(null);
+  const [approval, setApproval] = React.useState<ApprovedDraft | null>(null);
+  const chatOpen = chatId && !dirty && statusDraft?.project_id === selectedProjectId && statusDraft?.receipt?.capture_id === chatId;
+  React.useEffect(() => {
+    if (!chatOpen) { setChatId(null); setApproval(null); }
+  }, [chatOpen]);
   const waiting = captureWaitingReason(runtime);
   const queuedCount = queueSnapshot.drafts.filter((draft) => draft.upload_state === "queued").length;
   const failedCount = queueSnapshot.drafts.filter((draft) => draft.upload_state === "failed").length;
@@ -484,9 +527,9 @@ function CaptureModuleInner({
     setNotice(null);
     setImportError(null);
     setSaveError(null);
-    setActionError(null);
-    setActionResult(null);
-    setActionKeys({});
+    invalidateAction();
+    taskKeys.current.clear();
+    studyAttempt.current = null;
   };
 
   const openDraftInEditor = React.useCallback(
@@ -510,8 +553,7 @@ function CaptureModuleInner({
         setNotice(null);
         setImportError(null);
         setSaveError(null);
-        setActionError(null);
-        setActionResult(null);
+        invalidateAction();
       }
     },
     [],
@@ -536,9 +578,9 @@ function CaptureModuleInner({
     setTool("select");
     setZoom(1);
     setSaveError(null);
-    setActionError(null);
-    setActionResult(null);
-    setActionKeys({});
+    invalidateAction();
+    taskKeys.current.clear();
+    studyAttempt.current = null;
     setNotice(null);
     setCaptureError(null);
     setImportError(null);
@@ -735,7 +777,7 @@ function CaptureModuleInner({
   };
 
   const persistCurrentDraft = React.useCallback(
-    async (surface: "save" | "action" = "save"): Promise<DesktopCaptureDraft | null> => {
+    async (surface: "save" | "action" = "save", version = actionVersion.current): Promise<DesktopCaptureDraft | null> => {
       if (!workingDraft) return null;
       const reportError = (error: unknown) => {
         const typed = toCaptureApiError(error);
@@ -769,6 +811,7 @@ function CaptureModuleInner({
           await queue.saveLocal(edited.draft);
           result = { draft: edited.draft, forked: false };
         }
+        if (version !== actionVersion.current) return null;
         if (queue.getSnapshot().storageError) {
           throw new CaptureApiError({ code: "storage_error", message: "Draft could not be saved." });
         }
@@ -784,7 +827,7 @@ function CaptureModuleInner({
         }
         return result.draft;
       } catch (error) {
-        reportError(error);
+        if (version === actionVersion.current) reportError(error);
         return null;
       }
     },
@@ -815,8 +858,9 @@ function CaptureModuleInner({
     }
   };
 
-  const handleCreateFromCapture = async (action: "task" | "design_study") => {
+  const handleCreateFromCapture = async (action: "task" | "design_study" | "chat") => {
     if (!workingDraft || actionBusy) return;
+    setStudyError(false);
     setActionError(null);
     setActionResult(null);
     setNotice(null);
@@ -844,17 +888,21 @@ function CaptureModuleInner({
       );
       return;
     }
+    const version = ++actionVersion.current;
+    const current = () => version === actionVersion.current;
     setActionBusy(action);
     try {
-      let draft = await persistCurrentDraft("action");
-      if (!draft) return;
+      let draft = await persistCurrentDraft("action", version);
+      if (!draft || !current()) return;
       if (draft.upload_state !== "uploaded" || !draft.receipt) {
         const queued = await queue.enqueue({
           ...draft,
           project_id: selectedProjectId,
           task_id: null,
         });
+        if (!current()) return;
         await queue.flush();
+        if (!current()) return;
         const latest =
           queue.getSnapshot().drafts.find((item) => item.draft_id === queued.draft_id) ??
           queued;
@@ -878,44 +926,70 @@ function CaptureModuleInner({
         }
       }
       const captureId = draft.receipt!.capture_id;
-      const scope = `${action}:${draft.draft_id}:${captureId}`;
-      const idempotencyKey =
-        actionKeys[scope] ?? `desktop-${action}:${newUuidV7(now().getTime())}`;
-      if (!actionKeys[scope]) {
-        setActionKeys((previous) => ({ ...previous, [scope]: idempotencyKey }));
+      if (action === "chat") { setChatId(captureId); return; }
+      if (action === "design_study") {
+        const startStudy = createDesignStudy ?? api.createDesignStudy;
+        if (!startStudy) throw new CaptureApiError({
+          code: "design_study_unavailable", message: "Studio unavailable.",
+        });
+        const title = defaultCaptureDesignStudyTitle(draft) || t("capture.actions.defaultStudyTitle");
+        try {
+          const request = {
+            kind: draft.kind,
+            project_id: selectedProjectId,
+            capture_id: captureId,
+            round_id: draft.receipt!.round_id,
+            title,
+            // The server resolves screenshot notes from the authorized receipt.
+            brief: buildCaptureDesignStudyBrief(draft.kind === "screenshot"
+              ? { ...draft, url: "", annotations: [] }
+              : draft),
+          };
+          const input = JSON.stringify([draft.draft_id, request]);
+          if (studyAttempt.current?.input !== input) {
+            studyAttempt.current = { input, key: `desktop-design_study:${newUuidV7(now().getTime())}` };
+          }
+          const study = await startStudy({ ...request, idempotency_key: studyAttempt.current.key });
+          if (!current()) return;
+          if (study.project_id !== selectedProjectId || !isUuidV7(study.study_id)) {
+            throw new CaptureApiError({ code: "invalid_response", message: "Invalid study." });
+          }
+          studyAttempt.current = null;
+          setActionResult({ kind: action, study: {
+            ...study,
+            deep_link: captureDesignStudyDeepLink(selectedProjectId, study.study_id),
+          } });
+          setNotice({ key: "capture.designStudy.created", tone: "success" });
+        } catch (error) {
+          if (current()) setStudyError(true);
+          throw error;
+        }
+        return;
       }
-      const title = deriveCaptureActionTitle(
-        draft,
-        action === "task"
-          ? t("capture.actions.defaultTaskTitle")
-          : t("capture.actions.defaultStudyTitle"),
-      );
-      const request =
-        action === "task"
-          ? {
-              title,
-              kind: "implementation" as const,
-              role_key: "orchestrator",
-              queue: true,
-            }
-          : { title, kind: "design_study" as const };
+      const taskScope = `${draft.draft_id}:${captureId}`;
+      const idempotencyKey = taskKeys.current.get(taskScope) ?? `desktop-task:${newUuidV7(now().getTime())}`;
+      taskKeys.current.set(taskScope, idempotencyKey);
       const result = await api.createTaskFromCapture({
         capture_id: captureId,
         idempotency_key: idempotencyKey,
-        request,
+        request: {
+          title: deriveCaptureActionTitle(draft, t("capture.actions.defaultTaskTitle")),
+          kind: "implementation",
+          role_key: "orchestrator",
+          ...(chatOpen && approval && captureId === chatId ? { approved_draft: approval } : {}),
+          queue: true,
+        },
       });
+      if (!current()) return;
       setActionResult({ kind: action, receipt: result, projectId: selectedProjectId });
       setNotice({
-        key:
-          action === "task"
-            ? "capture.actions.createTaskQueued"
-            : "capture.actions.createStudyDone",
+        key: result.held ? "capture.actions.createTaskHeld" : "capture.actions.createTaskQueued",
         tone: "success",
       });
     } catch (error) {
-      setActionError(toCaptureApiError(error));
+      if (current()) setActionError(toCaptureApiError(error));
     } finally {
-      setActionBusy(null);
+      if (current()) setActionBusy(null);
     }
   };
 
@@ -926,6 +1000,7 @@ function CaptureModuleInner({
       setActionResult(null);
       setActionError(null);
       if (!workingDraft || (nextState.annotations === editorState.annotations && nextSummary === summary)) return;
+      invalidateAction();
       const existing = queueSnapshot.drafts.find(
         (draft) => draft.draft_id === workingDraft.draft_id,
       );
@@ -952,7 +1027,7 @@ function CaptureModuleInner({
         void queue.cancel(existing.draft_id);
       }
     },
-    [editorState.annotations, queue, queueSnapshot.drafts, scope, summary, workingDraft],
+    [editorState.annotations, invalidateAction, queue, queueSnapshot.drafts, scope, summary, workingDraft],
   );
 
   const handleAnnotationNoteChange = (annotationId: string, note: string) => {
@@ -980,8 +1055,8 @@ function CaptureModuleInner({
 
   const handleProjectChange = (value: string) => {
     setSelectedProjectId(value === "" ? null : value);
-    setActionResult(null);
-    setActionError(null);
+    invalidateAction();
+    setNotice(null);
     if (workingDraft) {
       const existing = queueSnapshot.drafts.find(
         (draft) => draft.draft_id === workingDraft.draft_id,
@@ -1067,6 +1142,9 @@ function CaptureModuleInner({
   return (
     <div
       data-testid="capture-module"
+      data-update-pending={Boolean(dirty || (workingDraft && !storedDraft) || recording ||
+        captureBusy || videoBusy || actionBusy || importBusy || saveBusy || queueSnapshot.storageError ||
+        queueSnapshot.drafts.some(draft => draft.upload_state === "uploading"))}
       className={cn(
         "flex h-full min-h-0 min-w-0 flex-col bg-window text-primary",
         className,
@@ -1462,6 +1540,14 @@ function CaptureModuleInner({
               ) : null}
             </section>
 
+            {workingDraft?.kind === "screenshot" && api.conversation && (chatOpen && chatId && selectedProjectId ? (
+              <CaptureDiscussion key={chatId} api={api} project={selectedProjectId} capture={chatId}
+                projectName={runtime.projects.find(p => p.id === selectedProjectId)?.name ?? selectedProjectId}
+                image={workingDraft.media_data_url} onApprove={setApproval} onClose={() => setChatId(null)} />
+            ) : (
+              <Button size="xs" variant="secondary" disabled={actionBusy !== null || saveBusy}
+                onClick={() => void handleCreateFromCapture("chat")}>{t("chat.open")}</Button>
+            ))}
             <section aria-label={t("capture.actions.title")} className="space-y-1.5 border-t border-subtle pt-2">
               <div className="flex items-center justify-between gap-1">
                 <h2 className="text-xs font-semibold uppercase tracking-wide text-muted">
@@ -1507,8 +1593,9 @@ function CaptureModuleInner({
                 <Button
                   variant="secondary"
                   size="xs"
-                  disabled={!workingDraft || actionBusy !== null || saveBusy}
+                  disabled={!workingDraft || actionBusy !== null || saveBusy || !(createDesignStudy ?? api.createDesignStudy)}
                   onClick={() => void handleCreateFromCapture("design_study")}
+                  aria-describedby={workingDraft?.kind === "screenshot" ? "capture-study-context" : undefined}
                   data-testid="capture-create-study"
                 >
                   {actionBusy === "design_study" ? (
@@ -1521,6 +1608,11 @@ function CaptureModuleInner({
                     : t("capture.actions.createStudy")}
                 </Button>
               </div>
+              {workingDraft?.kind === "screenshot" && (
+                <p id="capture-study-context" className="text-xs text-muted">
+                  {t("capture.designStudy.textContext")}
+                </p>
+              )}
               {saveError ? (
                 <p role="alert" className="text-xs text-danger">
                   {captureErrorLabel(t, saveError)}
@@ -1528,7 +1620,7 @@ function CaptureModuleInner({
               ) : null}
               {actionError ? (
                 <p role="alert" data-testid="capture-action-error" className="text-xs text-danger">
-                  {captureErrorLabel(t, actionError)}
+                  {studyError ? designStudyErrorLabel(t, actionError) : captureErrorLabel(t, actionError)}
                 </p>
               ) : null}
               {statusError && statusDraft?.upload_state === "failed" ? (
@@ -1542,16 +1634,74 @@ function CaptureModuleInner({
               {statusDraft?.upload_state === "queued" && waiting === "auth" ? (
                 <p className="text-xs text-warning">{t("capture.status.authBanner")}</p>
               ) : null}
-              {actionResult ? (
+              {activeDesignStudy ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  data-testid="capture-design-study-result"
+                  data-study-id={activeDesignStudy.study_id}
+                  data-project-id={activeDesignStudy.project_id}
+                  className="space-y-1.5 rounded-sm border border-success-border bg-panel p-1.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant="success">
+                      {t("capture.designStudy.generating")}
+                    </Badge>
+                    <span
+                      className="truncate font-medium text-primary"
+                      data-design-study-title="true"
+                    >
+                      {activeDesignStudy.title}
+                    </span>
+                  </div>
+                  <p
+                    data-design-study-created="true"
+                    className="text-xs font-medium text-success"
+                  >
+                    {t("capture.designStudy.created")}
+                  </p>
+                  <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
+                    <dt className="text-muted">{t("capture.designStudy.studyId")}</dt>
+                    <dd
+                      className="truncate font-mono text-primary"
+                      data-testid="capture-design-study-id"
+                    >
+                      {activeDesignStudy.study_id}
+                    </dd>
+                  </dl>
+                  <p className="text-xs leading-relaxed text-secondary">
+                    {t("capture.designStudy.openHint")}
+                  </p>
+                  <Button asChild variant="primary" size="xs">
+                    <a
+                      href={activeDesignStudy.deep_link}
+                      data-testid="capture-open-design-study"
+                      data-deep-link={activeDesignStudy.deep_link}
+                      data-project-id={activeDesignStudy.project_id}
+                      data-study-id={activeDesignStudy.study_id}
+                      onClick={(event) => {
+                        if (!onOpenDesignStudy) return;
+                        event.preventDefault();
+                        onOpenDesignStudy({
+                          projectId: activeDesignStudy.project_id,
+                          studyId: activeDesignStudy.study_id,
+                        });
+                      }}
+                    >
+                      <ExternalLink className="size-3" aria-hidden="true" />
+                      {t("capture.designStudy.open")}
+                    </a>
+                  </Button>
+                </div>
+              ) : null}
+              {actionResult?.kind === "task" ? (
                 <div
                   role="status"
                   data-testid="capture-action-result"
                   className="space-y-1 rounded-sm border border-success-border bg-success-bg p-1.5 text-xs text-secondary"
                 >
                   <p className="font-medium text-primary">
-                    {actionResult.kind === "task"
-                      ? t("capture.receipt.createTaskDone")
-                      : t("capture.actions.createStudyDone")}
+                    {t("capture.receipt.createTaskDone")}
                   </p>
                   <p className="truncate font-mono text-primary">
                     {actionResult.receipt.task_id}

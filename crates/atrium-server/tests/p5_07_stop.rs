@@ -174,12 +174,14 @@ async fn stop_cancels_active_run_via_core_and_is_idempotent() {
         command_row.try_get::<String, _>("status").unwrap(),
         "cancelled"
     );
-    assert!(
-        command_row
-            .try_get::<Option<String>, _>("lease_token_hash")
-            .unwrap()
-            .is_none()
-    );
+    // STOP revokes execution. Only the original lease can settle late usage.
+    let retained = command_row
+        .try_get::<String, _>("lease_token_hash")
+        .unwrap();
+    assert!(atrium_server::auth::verify_hashed_secret(
+        &claimed.lease_token,
+        &retained
+    ));
     let run_row = sqlx::query("SELECT status FROM runs WHERE id = $1")
         .bind(run_id)
         .fetch_one(&app.pool)

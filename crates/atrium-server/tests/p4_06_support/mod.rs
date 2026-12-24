@@ -65,10 +65,16 @@ pub async fn create_study(
     title: &str,
     brief: Option<&str>,
 ) -> TestResponse {
-    let body = request_json(&CreateDesignStudyRequest {
-        title: title.to_owned(),
-        brief: brief.map(str::to_owned),
-    });
+    let body = brief.map_or_else(
+        || json!({"title": title}),
+        |brief| {
+            request_json(&CreateDesignStudyRequest {
+                source_capture: None,
+                title: title.to_owned(),
+                brief: brief.to_owned(),
+            })
+        },
+    );
     send_json(
         app,
         Method::POST,
@@ -302,13 +308,14 @@ pub async fn claim_design_render(app: &TestApp, token: &str, worker_id: Uuid) ->
 pub async fn worker_upload_artifact(
     app: &TestApp,
     token: &str,
-    command_id: &str,
-    lease_id: &str,
-    lease_token: &str,
+    command: &Value,
     filename: &str,
     kind: &str,
     data: &[u8],
 ) -> TestResponse {
+    let command_id = command["command_id"].as_str().expect("command id");
+    let lease_id = command["lease_id"].as_str().expect("lease id");
+    let lease_token = command["lease_token"].as_str().expect("lease token");
     let parts = vec![
         file_part(
             "file",

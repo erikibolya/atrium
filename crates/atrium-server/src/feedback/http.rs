@@ -207,11 +207,12 @@ async fn unblock_task(
     check_revision_inputs(body.expected_revision, if_match, task.revision)?;
     let expected_revision = body.expected_revision.or(if_match);
     let now = state.auth().now();
-    let outcome = FeedbackService::unblock_task_in_tx(
+    let outcome = FeedbackService::unblock_authenticated_in_tx(
         &mut tx,
         task_id,
         &body,
         actor.queue_actor(),
+        principal.kind == atrium_contracts::auth::PrincipalKind::Session,
         expected_revision,
         idempotency_key.as_deref(),
         now,

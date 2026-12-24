@@ -47,6 +47,19 @@ pub const OPENCODE_BIN_ENV: &str = "ATRIUM_WORKER_OPENCODE_BIN";
 pub const OPENCODE_CONFIG_DIR_ENV: &str = "ATRIUM_WORKER_OPENCODE_CONFIG_DIR";
 /// Environment variable holding accepted `OpenCode` version prefixes (comma-separated).
 pub const OPENCODE_ACCEPTED_VERSIONS_ENV: &str = "ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS";
+/// Environment variable holding the worker default `OpenCode` model reference (`provider/id#variant`).
+pub const OPENCODE_MODEL_ENV: &str = "ATRIUM_WORKER_OPENCODE_MODEL";
+/// Alias for the worker default `OpenCode` model reference.
+pub const DEFAULT_MODEL_ENV: &str = "ATRIUM_WORKER_DEFAULT_MODEL";
+/// Secondary alias for the worker default `OpenCode` model reference.
+pub const WORKER_MODEL_ENV: &str = "ATRIUM_WORKER_MODEL";
+/// Environment variable listing the model references this worker offers (comma or whitespace separated).
+///
+/// When unset the worker does not report a model catalog and server-side availability checks are
+/// skipped for backward compatibility; when set only listed models (`provider/id` or
+/// `provider/id#variant`) are advertised and tasks requiring other models pause instead of
+/// silently switching models.
+pub const OPENCODE_MODELS_ENV: &str = "ATRIUM_WORKER_OPENCODE_MODELS";
 /// Environment variable naming worker env variables passed as `OpenCode` process secrets.
 pub const OPENCODE_SECRET_ENV_ENV: &str = "ATRIUM_WORKER_OPENCODE_SECRET_ENV";
 /// Environment variable selecting the runtime (`opencode` or CI-only `fake`).
@@ -157,9 +170,12 @@ pub struct WorkerConfig {
     worktree_root: PathBuf,
     tmp_root: PathBuf,
     toolchain_path: Vec<PathBuf>,
+    pub(crate) modulator: Option<&'static str>,
     opencode_bin: PathBuf,
     opencode_config_dir: Option<PathBuf>,
     opencode_accepted_versions: Vec<String>,
+    opencode_default_model: Option<String>,
+    opencode_models: Option<Vec<String>>,
     opencode_secret_env: Vec<(String, SecretValue)>,
     runtime: WorkerRuntimeKind,
     hardware_profile: crate::capacity::HardwareProfile,
@@ -187,12 +203,15 @@ impl fmt::Debug for WorkerConfig {
             .field("worktree_root", &self.worktree_root)
             .field("tmp_root", &self.tmp_root)
             .field("toolchain_path", &self.toolchain_path)
+            .field("modulator", &self.modulator)
             .field("opencode_bin", &self.opencode_bin)
             .field("opencode_config_dir", &self.opencode_config_dir)
             .field(
                 "opencode_accepted_versions",
                 &self.opencode_accepted_versions,
             )
+            .field("opencode_default_model", &self.opencode_default_model)
+            .field("opencode_models", &self.opencode_models)
             .field(
                 "opencode_secret_env_keys",
                 &self
@@ -255,6 +274,12 @@ pub enum ConfigError {
     /// Accepted `OpenCode` versions setting is malformed.
     #[error("ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS is malformed")]
     InvalidOpencodeAcceptedVersions,
+    /// Worker default `OpenCode` model reference is malformed or credential-bearing.
+    #[error("ATRIUM_WORKER_OPENCODE_MODEL must be provider/id with optional #variant")]
+    InvalidOpencodeModel,
+    /// Advertised `OpenCode` model list setting is malformed.
+    #[error("ATRIUM_WORKER_OPENCODE_MODELS is malformed")]
+    InvalidOpencodeModels,
     /// `OpenCode` secret env allowlist contains an invalid/disallowed name or value.
     #[error("ATRIUM_WORKER_OPENCODE_SECRET_ENV is malformed or names a disallowed variable")]
     InvalidOpencodeSecretEnv,
@@ -401,6 +426,33 @@ fn parse_opencode_accepted_versions(raw: Option<String>) -> Result<Vec<String>, 
     Ok(versions)
 }
 
+fn parse_opencode_models(raw: Option<String>) -> Result<Option<Vec<String>>, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut models: Vec<String> = Vec::new();
+    for item in raw
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+    {
+        let canonical = crate::opencode::validate_and_normalize_model_ref(item)
+            .map_err(|_| ConfigError::InvalidOpencodeModels)?;
+        if canonical.chars().count() > 256
+            || atrium_contracts::model_defaults::parse_model_reference(&canonical).is_err()
+        {
+            return Err(ConfigError::InvalidOpencodeModels);
+        }
+        if !models.iter().any(|existing| existing == &canonical) {
+            models.push(canonical);
+        }
+    }
+    if models.is_empty() || models.len() > 256 {
+        return Err(ConfigError::InvalidOpencodeModels);
+    }
+    Ok(Some(models))
+}
+
 fn parse_opencode_secret_env<F>(
     lookup: &F,
     raw: Option<String>,
@@ -512,6 +564,7 @@ impl WorkerConfig {
     ///
     /// Returns a fixed, secret-free [`ConfigError`] when settings are missing/invalid or the token
     /// file fails permission/format checks.
+    #[allow(clippy::too_many_lines)]
     pub fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
@@ -579,6 +632,16 @@ impl WorkerConfig {
             &lookup,
             OPENCODE_ACCEPTED_VERSIONS_ENV,
         ))?;
+        let opencode_default_model = lookup_trimmed(&lookup, OPENCODE_MODEL_ENV)
+            .or_else(|| lookup_trimmed(&lookup, DEFAULT_MODEL_ENV))
+            .or_else(|| lookup_trimmed(&lookup, WORKER_MODEL_ENV));
+        let opencode_default_model = opencode_default_model
+            .map(|model| {
+                crate::opencode::validate_and_normalize_model_ref(&model)
+                    .map_err(|_| ConfigError::InvalidOpencodeModel)
+            })
+            .transpose()?;
+        let opencode_models = parse_opencode_models(lookup_trimmed(&lookup, OPENCODE_MODELS_ENV))?;
         let opencode_secret_env =
             parse_opencode_secret_env(&lookup, lookup_trimmed(&lookup, OPENCODE_SECRET_ENV_ENV))?;
         let runtime = match lookup_trimmed(&lookup, RUNTIME_ENV).as_deref() {
@@ -664,9 +727,15 @@ impl WorkerConfig {
             worktree_root,
             tmp_root,
             toolchain_path,
+            modulator: crate::opencode::modulator::parse(
+                lookup("ATRIUM_WORKER_MODULATOR").as_deref(),
+                lookup("ATRIUM_WORKER_MODULATOR_KILL").as_deref(),
+            ),
             opencode_bin,
             opencode_config_dir,
             opencode_accepted_versions,
+            opencode_default_model,
+            opencode_models,
             opencode_secret_env,
             runtime,
             hardware_profile,
@@ -769,6 +838,18 @@ impl WorkerConfig {
         &self.opencode_accepted_versions
     }
 
+    /// Optional worker default `OpenCode` model reference (`provider/id#variant`).
+    #[must_use]
+    pub fn opencode_default_model(&self) -> Option<&str> {
+        self.opencode_default_model.as_deref()
+    }
+
+    /// Advertised model references this worker offers, or `None` when not configured.
+    #[must_use]
+    pub fn opencode_models(&self) -> Option<&[String]> {
+        self.opencode_models.as_deref()
+    }
+
     /// Explicitly allowlisted provider/runtime secret env variables for `OpenCode` processes.
     ///
     /// Values are held in redacted [`SecretValue`] wrappers; only names appear in `Debug`.
@@ -847,18 +928,66 @@ impl WorkerConfig {
     /// Detects the `OpenCode` version string or returns `unknown` (never fabricates a version).
     #[must_use]
     pub fn detected_opencode_version(&self) -> String {
-        probe_version(
-            &self.opencode_bin.to_string_lossy(),
-            &["--version"],
-            &self.toolchain_path_string(),
-        )
-        .unwrap_or_else(|| "unknown".to_owned())
+        self.probe_opencode_version()
+            .unwrap_or_else(|| "unknown".to_owned())
+    }
+
+    fn probe_opencode_version(&self) -> Option<String> {
+        // Even `opencode --version` initializes its log directory. A container UID
+        // without a passwd entry otherwise attempts to write under /.local.
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).ok()?;
+        let home = self.tmp_root.join(format!(
+            "opencode-probe-{:032x}",
+            u128::from_ne_bytes(bytes)
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.recursive(false).create(&home).ok()?;
+        let probe = || {
+            let mut command = std::process::Command::new(&self.opencode_bin);
+            command
+                .env_clear()
+                .env("PATH", self.toolchain_path_string())
+                .current_dir(&home)
+                .env("HOME", &home)
+                .env("OPENCODE_DISABLE_AUTOUPDATE", "1");
+            for (name, dir) in [
+                ("XDG_CONFIG_HOME", "config"),
+                ("XDG_DATA_HOME", "data"),
+                ("XDG_CACHE_HOME", "cache"),
+                ("XDG_STATE_HOME", "state"),
+            ] {
+                let path = home.join(dir);
+                fs::create_dir(&path).ok()?;
+                command.env(name, path);
+            }
+            #[cfg(windows)]
+            if let Some(root) = std::env::var_os("SystemRoot")
+                && Path::new(&root).is_absolute()
+                && Path::new(&root).join("System32").is_dir()
+            {
+                command.env("SYSTEMROOT", root);
+            }
+            probe_version(&mut command)
+        };
+        let result = probe();
+        let _ = fs::remove_dir_all(&home);
+        result
     }
 
     /// Detects the git version when available in the allowlisted toolchain PATH.
     #[must_use]
     pub fn detected_git_version(&self) -> Option<String> {
-        probe_version("git", &["--version"], &self.toolchain_path_string())
+        probe_version(
+            std::process::Command::new("git")
+                .env_clear()
+                .env("PATH", self.toolchain_path_string()),
+        )
     }
 
     /// Creates the configured writable roots (data/repo/worktree/tmp) if missing.
@@ -950,11 +1079,9 @@ fn read_worker_key(path: &Path) -> Result<String, ConfigError> {
     Ok(key.to_owned())
 }
 
-fn probe_version(program: &str, args: &[&str], path_env: &str) -> Option<String> {
-    let output = std::process::Command::new(program)
-        .args(args)
-        .env_clear()
-        .env("PATH", path_env)
+fn probe_version(command: &mut std::process::Command) -> Option<String> {
+    let output = command
+        .arg("--version")
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;

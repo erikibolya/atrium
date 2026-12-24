@@ -126,6 +126,63 @@ pub(super) async fn changed_files(
         .collect())
 }
 
+/// Maximum size of the diff item in the review prompt.
+pub(super) const REVIEW_PATCH_BYTES: usize = 32_000;
+
+/// Keep nearby lines in small patches. If the patch overflows the review
+/// item, ask Git for the changed lines only before applying the final bound.
+/// A single unchanged row in a generated table can exceed the entire budget.
+pub(super) async fn diff_patch(
+    runner: &CommandRunner,
+    program: &str,
+    timeout: Duration,
+    worktree: &Path,
+    base: &str,
+    head: &str,
+    cancel: &CancelToken,
+) -> Result<String, GitFactError> {
+    let base = normalize_oid(base)?;
+    let head = normalize_oid(head)?;
+    let started = std::time::Instant::now();
+    let mut context = "--unified=2";
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(GitFactError::Failed("git diff timed out".to_owned()));
+        }
+        let spec = git_spec(
+            program,
+            worktree,
+            remaining,
+            &[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                context,
+                base.as_str(),
+                head.as_str(),
+            ],
+        );
+        let result = runner
+            .run(&spec, RunOptions::new().with_cancel(cancel.clone()))
+            .await
+            .map_err(|error| GitFactError::Failed(error.to_string()))?;
+        if result.cancelled || cancel.is_cancelled() {
+            return Err(GitFactError::Cancelled);
+        }
+        if !result.success() {
+            return Err(GitFactError::Failed(failure_text(&result)));
+        }
+        if context == "--unified=0"
+            || (!result.stdout.truncated && result.stdout.text.len() <= REVIEW_PATCH_BYTES)
+        {
+            return Ok(result.stdout.text);
+        }
+        context = "--unified=0";
+    }
+}
+
 /// Returns true when `ancestor` is an ancestor of (or equal to) `descendant`.
 pub(super) async fn is_ancestor(
     runner: &CommandRunner,

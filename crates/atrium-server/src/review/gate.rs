@@ -9,11 +9,11 @@
 
 use std::collections::BTreeSet;
 
+use crate::feedback::{FeedbackGateEvaluationInput, evaluate_feedback_gate};
 use atrium_core::{
     FailureReason, ReviewFeedbackHistory, ReviewFeedbackInput, ReviewFeedbackLimits,
     ReviewFeedbackPolicy, ReviewFeedbackSignature, ReviewFinding, ReviewFindingSeverity,
     ReviewResolution, ReviewVerdict, RunStatus, TaskStatus,
-    progressing_review_extension_max_attempts,
 };
 use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
@@ -99,8 +99,8 @@ pub(crate) struct RejectionGateOutcome {
 
 /// Loads rejection signature history for a task from persisted review decisions.
 ///
-/// For automatic rejections (reviewer agent/system), the history stops at the latest human
-/// decision (a human decision breaks the automatic feedback chain, per `atrium_core::review`).
+/// Only substantive human decisions end the automatic history. Synthetic resets
+/// separate the streak while retaining distinct counts for both sources.
 /// For human rejections, prior human rejection signatures are tracked newest-first so repeating
 /// the same human feedback blocks instead of looping.
 ///
@@ -113,13 +113,14 @@ pub(crate) async fn load_feedback_history_in_tx(
     source: ReviewDecisionSource,
 ) -> Result<ReviewFeedbackHistory, QueueError> {
     let rows = sqlx::query(
-        "SELECT source, verdict, feedback_signature FROM review_decisions \
+        "SELECT source, verdict, feedback_signature, policy_snapshot->>'action' AS action FROM review_decisions \
          WHERE task_id = $1 ORDER BY created_at DESC, id DESC",
     )
     .bind(task_id)
     .fetch_all(tx.as_mut())
     .await?;
-    let mut signatures = Vec::new();
+    let mut history = ReviewFeedbackHistory::default();
+    let mut before_reset = false;
     for row in rows {
         let source_raw: String = row.try_get("source")?;
         let verdict_raw: String = row.try_get("verdict")?;
@@ -127,29 +128,61 @@ pub(crate) async fn load_feedback_history_in_tx(
         let row_source = ReviewDecisionSource::parse(&source_raw)
             .ok_or(QueueError::CorruptRow("review decision source"))?;
         let signature = signature.filter(|value| !value.trim().is_empty());
+        if row_source == ReviewDecisionSource::Human
+            && verdict_raw == "request_changes"
+            && signature.is_none()
+            && row.try_get::<Option<String>, _>("action")?.as_deref() == Some("human_unblock")
+        {
+            before_reset = true;
+            continue;
+        }
         if source == ReviewDecisionSource::Human {
-            if row_source == ReviewDecisionSource::Human {
-                if verdict_raw == ReviewDecisionVerdict::Approve.as_str() {
-                    break;
-                }
-                if matches!(verdict_raw.as_str(), "reject" | "request_changes")
-                    && let Some(signature) = signature
-                {
-                    signatures.push(signature);
-                }
+            if row_source != ReviewDecisionSource::Human {
+                continue;
             }
-        } else {
-            if row_source == ReviewDecisionSource::Human {
+            if verdict_raw == ReviewDecisionVerdict::Approve.as_str() {
                 break;
             }
-            if matches!(verdict_raw.as_str(), "reject" | "request_changes")
-                && let Some(signature) = signature
-            {
-                signatures.push(signature);
+        } else if row_source == ReviewDecisionSource::Human {
+            break;
+        }
+        if matches!(verdict_raw.as_str(), "reject" | "request_changes")
+            && let Some(signature) = signature
+        {
+            if before_reset {
+                history.before_reset.push(signature);
+            } else {
+                history.signatures.push(signature);
             }
         }
     }
-    Ok(ReviewFeedbackHistory::new(signatures))
+    Ok(history)
+}
+
+/// Count committed recoveries under the task lock. Legacy audit entries already
+/// carry these fields. A grant and a streak reset in one request count only once.
+pub(crate) async fn prior_recovery_unblocks(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: Uuid,
+) -> Result<u32, QueueError> {
+    let rows = sqlx::query(
+        "SELECT metadata->>'previous_needs_attention_reason' AS reason, \
+         metadata->'granted_extra_attempts' > '0'::jsonb AS granted \
+         FROM audit_events WHERE target_type='task' AND target_id=$1 AND action='task.unblocked'",
+    )
+    .bind(task_id)
+    .fetch_all(tx.as_mut())
+    .await?;
+    let mut count = 0_u32;
+    for row in rows {
+        let reason: Option<String> = row.try_get("reason")?;
+        if ReviewFeedbackPolicy::is_review_block(reason.as_deref())
+            || row.try_get::<Option<bool>, _>("granted")?.unwrap_or(false)
+        {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
 }
 
 /// Counts distinct blocker-severity findings (independent blockers split/block the task).
@@ -216,18 +249,52 @@ pub(crate) async fn apply_rejection_gate_in_tx(
     let distinct_signatures = history.distinct_signature_count(signature.as_deref());
     let independent_blockers = count_independent_blockers(&context.findings);
 
-    let auto_extension_max_attempts = if context.failure_reason == FailureReason::ReviewRejected {
-        progressing_review_extension_max_attempts(
-            task.attempts_used,
-            task.max_attempts,
+    let prior_recovery_unblocks = prior_recovery_unblocks(tx, task.id).await?;
+    let requires_human_evidence = context.failure_reason == FailureReason::ReviewRejected
+        && (context.findings.iter().any(|finding| {
+            finding.severity.is_significant()
+                && ReviewFeedbackPolicy::requires_human_evidence(&finding.message)
+        }) || [
+            context.feedback.as_deref(),
+            context.signature.summary.as_deref(),
+            context.signature.feedback.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(ReviewFeedbackPolicy::requires_human_evidence));
+    let plan = evaluate_feedback_gate(&FeedbackGateEvaluationInput {
+        review: ReviewFeedbackInput {
+            signature: signature.clone(),
             same_signature_repeat,
             distinct_signatures,
             independent_blockers,
-            &context.limits,
-        )
-    } else {
-        None
-    };
+            requires_human_evidence,
+            prior_recovery_unblocks,
+            ..Default::default()
+        },
+        limits: context.limits,
+        budget: task.attempt_budget(),
+        failure_reason: context.failure_reason,
+        feedback: context
+            .failure_feedback
+            .clone()
+            .or_else(|| context.feedback.clone()),
+        auto_split_reviewer_config_failure: false,
+    });
+    let mut resolution = plan
+        .review_resolution
+        .ok_or(QueueError::Internal("unexpected rejection failure class"))?;
+    // Re-running a rejected immutable commit cannot address review feedback.
+    let adopted = crate::queue::tx::verified_existing_head(tx, run.id)
+        .await?
+        .is_some();
+    if adopted && resolution.is_retry() {
+        resolution.action = atrium_core::ReviewFeedbackAction::Block;
+        resolution.next_status = TaskStatus::Blocked;
+        resolution.reason = atrium_core::ReviewFeedbackReason::ExternalDependency;
+    }
+    let auto_extension_max_attempts = (!adopted && plan.budget.max_attempts > task.max_attempts)
+        .then_some(plan.budget.max_attempts);
     let auto_extended_attempts = auto_extension_max_attempts
         .map_or(0, |extended| extended.saturating_sub(task.max_attempts));
 
@@ -236,6 +303,16 @@ pub(crate) async fn apply_rejection_gate_in_tx(
         policy_snapshot = json!({});
     }
     if let Some(object) = policy_snapshot.as_object_mut() {
+        object.insert("action".into(), json!(resolution.action));
+        object.insert("reason".into(), json!(resolution.reason));
+        object.insert(
+            "prior_recovery_unblocks".into(),
+            json!(prior_recovery_unblocks),
+        );
+        object.insert(
+            "requires_human_evidence".into(),
+            json!(resolution.reason == atrium_core::ReviewFeedbackReason::ExternalDependency),
+        );
         object.insert(
             "limits".to_owned(),
             json!({
@@ -301,10 +378,6 @@ pub(crate) async fn apply_rejection_gate_in_tx(
     )
     .await?;
 
-    let classifier_feedback = context
-        .failure_feedback
-        .as_deref()
-        .or(context.feedback.as_deref());
     let mut current = task.clone();
     if let Some(extended) = auto_extension_max_attempts {
         current = update_task_auto_extension_in_tx(
@@ -317,20 +390,6 @@ pub(crate) async fn apply_rejection_gate_in_tx(
         )
         .await?;
     }
-    let budget_resolution = current
-        .attempt_budget()
-        .apply_failure(context.failure_reason, classifier_feedback);
-    let feedback_input = ReviewFeedbackInput {
-        signature: signature.clone(),
-        same_signature_repeat,
-        distinct_signatures,
-        independent_blockers,
-        agent_budget_exhausted: budget_resolution.is_blocked(),
-        budget_exhausted: false,
-        configuration_failure: false,
-    };
-    let resolution = ReviewFeedbackPolicy::evaluate(&feedback_input, &context.limits);
-
     let preserved_branch = run
         .branch_name
         .as_deref()
@@ -359,7 +418,7 @@ pub(crate) async fn apply_rejection_gate_in_tx(
     } else {
         resolution.reason.as_str().to_owned()
     };
-    let updated_task = transition_task_in_tx(
+    let mut updated_task = transition_task_in_tx(
         tx,
         &TaskTransitionInput {
             task_id: review_state.id,
@@ -367,7 +426,7 @@ pub(crate) async fn apply_rejection_gate_in_tx(
             expected_revision: Some(review_state.revision),
             to: resolution.next_status,
             reason: Some(transition_reason),
-            attempt_budget: Some(budget_resolution.budget),
+            attempt_budget: Some(plan.budget),
             actor: context.actor,
             now: context.now,
         },
@@ -394,7 +453,7 @@ pub(crate) async fn apply_rejection_gate_in_tx(
 
     let mut next_command_id = None;
     if updated_task.status == TaskStatus::Ready {
-        let enqueue = enqueue_run_task_in_tx(
+        match enqueue_run_task_in_tx(
             tx,
             &EnqueueRunTaskRequest {
                 task_id: updated_task.id,
@@ -405,8 +464,18 @@ pub(crate) async fn apply_rejection_gate_in_tx(
                 now: context.now,
             },
         )
-        .await?;
-        next_command_id = Some(enqueue.command.id);
+        .await
+        {
+            Ok(enqueue) => next_command_id = Some(enqueue.command.id),
+            Err(QueueError::BudgetUnavailable(_)) => {
+                // The shared budget gate already recorded the wait/block state in this
+                // transaction; leave the task Ready/Blocked without an unreserved command.
+                if let Some(refreshed) = lock_task_in_tx(tx, updated_task.id).await? {
+                    updated_task = refreshed;
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
 
     let event = NewEvent::new(

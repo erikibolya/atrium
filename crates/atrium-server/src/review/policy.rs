@@ -130,6 +130,25 @@ pub fn merge_target_permitted(branch: &str) -> bool {
 #[must_use]
 pub fn map_command_error_reason(error: &CommandError) -> FailureReason {
     let code = error.code.trim().to_ascii_lowercase();
+    // Check structured provider diagnostics before generic code parsing so legacy
+    // `opencode_failed` errors carrying `opencode_error_code=provider.auth` remain
+    // configuration failures instead of falling into task attribution.
+    let configuration_kind = crate::runs::failure::command_error_configuration_kind(error);
+    if configuration_kind.is_global() {
+        return if matches!(
+            code.as_str(),
+            "reviewer_config_failed"
+                | "reviewer_failure"
+                | "reviewer_unavailable"
+                | "reviewer_malformed"
+                | "reviewer_mutated"
+                | "reviewer_output_invalid"
+        ) {
+            FailureReason::ReviewerConfigFailed
+        } else {
+            FailureReason::ConfigurationFailed
+        };
+    }
     if let Some(reason) = crate::queue::parse_failure_reason(&code) {
         return reason;
     }
@@ -141,7 +160,9 @@ pub fn map_command_error_reason(error: &CommandError) -> FailureReason {
         "verify_command_missing"
         | "missing_verify_command"
         | "config_invalid"
-        | "configuration" => FailureReason::ConfigurationFailed,
+        | "opencode_config_invalid"
+        | "configuration"
+        | "provider_auth_required" => FailureReason::ConfigurationFailed,
         "reviewer_malformed"
         | "reviewer_mutated"
         | "reviewer_failure"
@@ -149,11 +170,12 @@ pub fn map_command_error_reason(error: &CommandError) -> FailureReason {
         | "reviewer_unavailable" => FailureReason::ReviewerConfigFailed,
         "dirty_worktree" | "worktree_left_dirty" => FailureReason::VerifyDirtyTree,
         "sandbox_start_failed" => FailureReason::SandboxUnavailable,
-        "oom" | "output_limit" | "infra" | "internal_error" => FailureReason::Infrastructure,
+        "oom" | "output_limit" | "infra" | "internal_error" | "cancelled" | "worker_shutdown"
+        | "command_cancelled" => FailureReason::Infrastructure,
         "tests_failed" | "build_failed" | "compile_failed" | "verify_error" => {
             FailureReason::VerifyFailed
         }
-        "agent_failed" => FailureReason::OpencodeFailed,
+        "agent_failed" | "opencode_failed" => FailureReason::OpencodeFailed,
         _ => FailureReason::Unexpected,
     }
 }

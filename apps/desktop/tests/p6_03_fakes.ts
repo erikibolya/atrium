@@ -1,6 +1,14 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type {
+  EnvironmentCandidateView,
+  EnvironmentDeploymentEventView,
+  EnvironmentDeploymentView,
+  EnvironmentView,
+  ProductionTargetView,
+  TaskDeploymentSummaryView,
+} from "../src/modules/hub/environments";
 import {
   HubApiError,
   type AccountPreferencesView,
@@ -23,6 +31,7 @@ import {
   type TemporaryAgentBoostPreviewView,
   type TemporaryAgentBoostStartInput,
   type TemporaryAgentBoostView,
+  type BudgetStatusView,
   type CommentView,
   type HubApi,
   type KnowledgeDocumentView,
@@ -30,12 +39,14 @@ import {
   type KnowledgeStatus,
   type KnowledgeVersionCompareView,
   type MembershipView,
+  type ModelAvailabilityPauseView,
   type NeedsAttentionResult,
   type PreferencesSnapshot,
   type ProjectMetricsView,
   type ProjectScheduleView,
   type ProjectView,
   type RemediationChatView,
+  type ReadyWaitView,
   type RoleDraftAssistantView,
   type RoleView,
   type RunDetailView,
@@ -148,6 +159,7 @@ export function makeTask(overrides: Partial<TaskView> = {}): TaskView {
     id: TASK_ID,
     project_id: PROJECT_ID,
     depends_on_task_ids: [],
+    team_id: TEAM_ID,
     title: "Add receipt PDF export",
     description: "Export a receipt as PDF with <script>alert(1)</script> markup kept as text.",
     kind: "implementation",
@@ -223,11 +235,36 @@ export function makeRun(overrides: Partial<RunView> = {}): RunView {
     verify_exit_code: 0,
     verify_output: "12 passing (0 failing)",
     usage: { input_tokens: 1200, output_tokens: 450, total_tokens: 1650, cost_micros: 125000 },
+    agent_model: "openai/gpt-5",
+    agent_model_source: "agent",
+    reviewer_model: "openai/gpt-6.3-astra#high",
+    reviewer_model_source: "global_default",
     started_at: "2026-12-15T12:00:00.000Z",
     finished_at: "2026-12-15T12:02:30.000Z",
     created_at: "2026-12-15T11:59:00.000Z",
     updated_at: "2026-12-15T12:02:30.000Z",
     revision: 3,
+    ...overrides,
+  };
+}
+
+export function makeModelAvailabilityPause(
+  overrides: Partial<ModelAvailabilityPauseView> = {},
+): ModelAvailabilityPauseView {
+  return {
+    id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fa1",
+    project_id: PROJECT_ID,
+    task_id: TASK_ID,
+    task_title: "Add receipt PDF export",
+    worker_name: "WSL Worker 1",
+    role_key: "programmer",
+    role_name: "Programmer",
+    required_model: "deepseek/deepseek-flash",
+    reviewer_model: "openai/gpt-6.3-astra#high",
+    reason: "agent_model_not_offered",
+    status: "active",
+    created_at: "2026-12-15T12:40:00.000Z",
+    updated_at: "2026-12-15T12:40:00.000Z",
     ...overrides,
   };
 }
@@ -284,6 +321,8 @@ export function makeRunDetail(overrides: Partial<RunDetailView> = {}): RunDetail
         reviewer_feedback: "Agent review looks good; human decision required.",
         feedback_signature: "sig-abc",
       },
+      agent_model: "anthropic/claude-implementation",
+      reviewer_model: "anthropic/claude-reviewer",
       usage: { input_tokens: 1200, output_tokens: 450, total_tokens: 1650, cost_micros: 125000 },
       artifacts: [
         {
@@ -432,6 +471,39 @@ export function makeBudgets(overrides: Partial<BudgetLimitsView> = {}): BudgetLi
   };
 }
 
+export function makeBudgetStatus(
+  overrides: Partial<BudgetStatusView> = {},
+): BudgetStatusView {
+  return {
+    project_id: PROJECT_ID,
+    decision: "allow",
+    reasons: [],
+    project_spent_micros: 0,
+    project_spent_tokens: 0,
+    project_limit_micros: 5_000_000,
+    project_limit_tokens: 100_000,
+    project_remaining_micros: 5_000_000,
+    project_remaining_tokens: 100_000,
+    daily_spent_micros: 0,
+    daily_spent_tokens: 0,
+    daily_limit_micros: 1_000_000,
+    daily_limit_tokens: 20_000,
+    daily_remaining_micros: 1_000_000,
+    daily_remaining_tokens: 20_000,
+    task_spent_micros: 0,
+    task_spent_tokens: 0,
+    reserved_micros: 0,
+    reserved_tokens: 0,
+    unknown_cost_entries: 0,
+    unknown_token_entries: 0,
+    waits: [],
+    bucket_date: "2026-12-14",
+    next_utc_day_rollover: "2026-12-15T00:00:00.000Z",
+    evaluated_at: "2026-12-14T09:00:00.000Z",
+    ...overrides,
+  };
+}
+
 export function makeBoost(overrides: Partial<BoostView> = {}): BoostView {
   return {
     id: BOOST_ID,
@@ -461,6 +533,29 @@ export function makeSchedule(overrides: Partial<ProjectScheduleView> = {}): Proj
     is_open_now: true,
     revision: 0,
     updated_at: "2026-12-14T09:00:00.000Z",
+    ...overrides,
+  };
+}
+
+export function makeReadyWait(overrides: Partial<ReadyWaitView> = {}): ReadyWaitView {
+  const longWaitingCount = overrides.long_waiting_count ?? 0;
+  return {
+    project_id: PROJECT_ID,
+    evaluated_at: "2026-12-15T12:35:56.789Z",
+    threshold_ms: 300_000,
+    state: "healthy",
+    alert: false,
+    total_ready_count: 0,
+    long_waiting_count: longWaitingCount,
+    primary_task_count: longWaitingCount,
+    primary_oldest_ready_at: overrides.oldest_ready_at,
+    primary_oldest_wait_ms: overrides.oldest_wait_ms,
+    task_ids: [],
+    summary: "Ready queue is healthy.",
+    explanation: "No Ready task has waited longer than the 5 min threshold.",
+    recommendation: "No action needed.",
+    cause_counts: {},
+    incidents: [],
     ...overrides,
   };
 }
@@ -966,10 +1061,13 @@ export interface FakeState {
   teams: TeamView[];
   roles: RoleView[];
   agents: AgentRosterView[];
+  modelAvailability: ModelAvailabilityPauseView[];
   budgets: BudgetLimitsView;
+  budgetStatus: BudgetStatusView;
   boosts: BoostView[];
   temporaryAgentBoosts: TemporaryAgentBoostView[];
   schedule: ProjectScheduleView;
+  readyWait: ReadyWaitView;
   autonomySchedules: AutonomyScheduleView[];
   autonomySessions: AutonomySessionView[];
   autonomyFeatures: AutonomyFeatureView[];
@@ -981,6 +1079,13 @@ export interface FakeState {
   remediationChats: RemediationChatView[];
   memberships: MembershipView[];
   artifacts: ArtifactView[];
+  environments: EnvironmentView[];
+  environmentDeployments: Record<string, EnvironmentDeploymentView[]>;
+  environmentEvents: Record<string, EnvironmentDeploymentEventView[]>;
+  environmentCandidates: EnvironmentCandidateView[];
+  productionTargets: Record<string, ProductionTargetView>;
+  taskDeployments: Record<string, TaskDeploymentSummaryView>;
+  providerDispatches: Record<string, number>;
 }
 
 export interface FakeHubApi extends HubApi {
@@ -1066,10 +1171,13 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     teams: options.state?.teams ?? [makeTeam()],
     roles: options.state?.roles ?? [makeRole()],
     agents: options.state?.agents ?? [makeAgent()],
+    modelAvailability: options.state?.modelAvailability ?? [],
     budgets: options.state?.budgets ?? makeBudgets(),
+    budgetStatus: options.state?.budgetStatus ?? makeBudgetStatus(),
     boosts: options.state?.boosts ?? [makeBoost()],
     temporaryAgentBoosts: options.state?.temporaryAgentBoosts ?? [],
     schedule: options.state?.schedule ?? makeSchedule(),
+    readyWait: options.state?.readyWait ?? makeReadyWait(),
     autonomySchedules: options.state?.autonomySchedules ?? [makeAutonomySchedule()],
     autonomySessions: options.state?.autonomySessions ?? [makeAutonomySession()],
     autonomyFeatures: options.state?.autonomyFeatures ?? [],
@@ -1080,6 +1188,20 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     auditRequests: options.state?.auditRequests ?? [],
     remediationChats: options.state?.remediationChats ?? [],
     artifacts: options.state?.artifacts ?? [],
+    environments: options.state?.environments ?? [],
+    environmentDeployments: options.state?.environmentDeployments ?? {},
+    environmentEvents: options.state?.environmentEvents ?? {},
+    environmentCandidates: options.state?.environmentCandidates ?? [],
+    productionTargets: options.state?.productionTargets ?? {},
+    taskDeployments: options.state?.taskDeployments ?? {},
+    providerDispatches:
+      options.state?.providerDispatches ??
+      Object.fromEntries(
+        Object.entries(options.state?.environmentDeployments ?? {}).map(([environmentId, list]) => [
+          environmentId,
+          list.filter((deployment) => deployment.status !== "queued").length,
+        ]),
+      ),
     memberships:
       options.state?.memberships ??
       [
@@ -1294,6 +1416,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         return true;
       });
       const counts = {
+        backlog: searched.filter((item) => item.tab === "backlog").length,
         queued: searched.filter((item) => item.tab === "queued").length,
         in_progress: searched.filter((item) => item.tab === "in_progress").length,
         failed: searched.filter((item) => item.tab === "failed").length,
@@ -1355,7 +1478,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
             kind: created.kind,
             priority: created.priority,
             status: created.status,
-            tab: "queued",
+            tab: "backlog",
             needs_attention: false,
             is_goal: false,
             child_count: 0,
@@ -1808,7 +1931,13 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     },
     async queueTask(taskId, expectedRevision) {
       calls.push({ method: "queueTask", args: [taskId, expectedRevision] });
-      state.task = { ...state.task, status: "ready", revision: state.task.revision + 1 };
+      const current = state.task.id === taskId ? state.task : await api.getTask(taskId);
+      state.task = { ...current, status: "ready", needs_attention_reason: undefined, pending_approver_id: undefined, revision: current.revision + 1 };
+      state.board.items = state.board.items.map(item => item.id === taskId
+        ? { ...item, status: "ready", tab: "queued", pending_approver_id: undefined, revision: state.task.revision }
+        : item);
+      state.projectTasks = state.projectTasks.map(task => task.id === taskId ? state.task : task);
+      state.board.revision += 1;
       return clone({ task: state.task });
     },
     async cancelTask(taskId, input) {
@@ -1901,11 +2030,21 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         task_status: taskStatus,
       });
     },
-    async cancelRun(runId, reason) {
-      calls.push({ method: "cancelRun", args: [runId, reason] });
+    async cancelRun(runId, reason, expectedRevision) {
+      calls.push({ method: "cancelRun", args: [runId, reason, expectedRevision] });
+      if (state.runDetail.run.id !== runId || state.runDetail.run.revision !== expectedRevision) {
+        throw new HubApiError(409, { code: "revision_conflict" });
+      }
+      state.runs = state.runs.map((run) => run.id === runId ? { ...run, status: "cancelled" } : run);
+      state.task = {
+        ...state.task, status: "blocked", needs_attention_reason: "run_stopped",
+        attempts_used: Math.max(0, state.task.attempts_used - 1), revision: state.task.revision + 1,
+      };
+      const { review } = state.runDetail.evidence;
       state.runDetail = {
         ...state.runDetail,
         run: { ...state.runDetail.run, status: "cancelled" },
+        evidence: { ...state.runDetail.evidence, review: review && { ...review, awaiting_human: false } },
       };
       return clone({ run: state.runDetail.run });
     },
@@ -2324,7 +2463,12 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       if (input.name !== undefined) role.name = input.name;
       if (input.description !== undefined) role.description = input.description ?? undefined;
       if (input.agent_name !== undefined) role.agent_name = input.agent_name;
-      if (input.model !== undefined) role.model = input.model ?? undefined;
+      if (input.model !== undefined) {
+        role.model = input.model ?? undefined;
+        role.effective_model = role.model ?? "deepseek/deepseek-flash";
+        role.effective_model_source = role.model ? "project_role" : "global_default";
+        role.effective_source = role.model ? "project_role" : "global_default";
+      }
       if (input.prompt !== undefined) role.prompt = input.prompt;
       if (input.permissions !== undefined) {
         role.permissions = input.permissions as Record<string, string>;
@@ -2343,6 +2487,14 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
           if (query?.status && agent.status !== query.status) return false;
           return true;
         }),
+      );
+    },
+    async listModelAvailability(projectId, includeResolved = false) {
+      calls.push({ method: "listModelAvailability", args: [projectId, includeResolved] });
+      return clone(
+        state.modelAvailability.filter(
+          (item) => includeResolved || item.status === "active",
+        ),
       );
     },
     async createAgent(projectId, input) {
@@ -2384,6 +2536,14 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         status: "active",
         desk_index: deskIndex,
         model: input.model,
+        effective_model:
+          input.model ?? role.effective_model ?? role.model ?? "openai/gpt-5",
+        effective_model_source: input.model
+          ? "agent"
+          : (role.effective_model_source ?? "global_default"),
+        effective_source: input.model
+          ? "agent"
+          : (role.effective_model_source ?? "global_default"),
         avatar: input.avatar,
         config: input.config ?? {},
         revision: 1,
@@ -2432,7 +2592,21 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
         agent.team_name = team.name;
       }
       if (input.status !== undefined) agent.status = input.status;
-      if (input.model !== undefined) agent.model = input.model ?? undefined;
+      if (input.model !== undefined) {
+        agent.model = input.model ?? undefined;
+        if (input.model) {
+          agent.effective_model = input.model;
+          agent.effective_model_source = "agent";
+          agent.effective_source = "agent";
+        } else {
+          const role = state.roles.find(
+            (item) => item.id === agent.role_id || item.key === agent.role_key,
+          );
+          agent.effective_model = role?.effective_model ?? role?.model ?? "deepseek/deepseek-flash";
+          agent.effective_model_source = role?.effective_model_source ?? "global_default";
+          agent.effective_source = role?.effective_model_source ?? "global_default";
+        }
+      }
       if (input.avatar !== undefined) agent.avatar = input.avatar ?? undefined;
       if (input.config !== undefined) agent.config = input.config;
       agent.updated_at = "2026-12-16T12:05:00.000Z";
@@ -2445,9 +2619,15 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       }
       state.agents = state.agents.filter((agent) => agent.id !== agentId);
     },
+    async getQuota() { return { windows: [], phases: [] }; },
+    async saveQuota() { throw new Error("Use a quota fixture for writes"); },
     async getBudgets(projectId) {
       calls.push({ method: "getBudgets", args: [projectId] });
       return clone(state.budgets);
+    },
+    async getBudgetStatus(projectId, taskId) {
+      calls.push({ method: "getBudgetStatus", args: [projectId, taskId] });
+      return clone(state.budgetStatus);
     },
     async putBudgets(projectId, input) {
       calls.push({ method: "putBudgets", args: [projectId, clone(input)] });
@@ -2684,6 +2864,15 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
     async getSchedule(projectId) {
       calls.push({ method: "getSchedule", args: [projectId] });
       return clone(state.schedule);
+    },
+    async getReadyWait(projectId) {
+      calls.push({ method: "getReadyWait", args: [projectId] });
+      if (typeof api.failNext.getReadyWait !== "undefined") {
+        const error = api.failNext.getReadyWait;
+        delete api.failNext.getReadyWait;
+        throw error;
+      }
+      return clone({ ...state.readyWait, project_id: projectId });
     },
     async putSchedule(projectId, input) {
       calls.push({ method: "putSchedule", args: [projectId, clone(input)] });
@@ -3296,6 +3485,408 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       };
       state.preferences = next;
       return { preferences: clone(next), etag: `W/"${next.revision}"` };
+    },
+    async listEnvironments(projectId) {
+      calls.push({ method: "listEnvironments", args: [projectId] });
+      return clone(state.environments.filter((environment) => environment.project_id === projectId));
+    },
+    async createEnvironment(projectId, input) {
+      calls.push({ method: "createEnvironment", args: [projectId, clone(input)] });
+      const nowIso = "2026-12-23T10:00:00.000Z";
+      const created: EnvironmentView = {
+        id: `0193b7a2-5c1e-7f30-9a44-${String(state.environments.length + 1).padStart(12, "0")}`,
+        project_id: projectId,
+        name: input.name,
+        slug: input.slug,
+        kind: input.kind,
+        order: input.order ?? 100,
+        url: input.url ?? null,
+        target_branch: input.target_branch ?? null,
+        target_tag: input.target_tag ?? null,
+        deploy_policy:
+          input.deploy_policy ?? (input.kind === "production" ? "approval" : "manual"),
+        provider_config: input.provider_config ?? {},
+        required_approvals: input.required_approvals ?? 1,
+        protected: input.protected ?? input.kind === "production",
+        current_deployment_id: null,
+        status: input.status ?? "active",
+        revision: 1,
+        created_at: nowIso,
+        updated_at: nowIso,
+        last_deployment: null,
+      };
+      state.environments.push(created);
+      return clone(created);
+    },
+    async updateEnvironment(projectId, environmentId, input) {
+      calls.push({ method: "updateEnvironment", args: [projectId, environmentId, clone(input)] });
+      const current = state.environments.find(
+        (environment) => environment.id === environmentId && environment.project_id === projectId,
+      );
+      if (!current) throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      if (input.expected_revision !== undefined && input.expected_revision !== current.revision) {
+        throw new HubApiError(409, {
+          code: "revision_conflict",
+          message: "Resource revision does not match.",
+          details: { revision: current.revision },
+        });
+      }
+      const next: EnvironmentView = {
+        ...current,
+        name: input.name ?? current.name,
+        kind: input.kind ?? current.kind,
+        order: input.order ?? current.order,
+        url: input.url === undefined ? current.url : input.url,
+        target_branch:
+          input.target_branch === undefined ? current.target_branch : input.target_branch,
+        target_tag: input.target_tag === undefined ? current.target_tag : input.target_tag,
+        deploy_policy: input.deploy_policy ?? current.deploy_policy,
+        provider_config: input.provider_config ?? current.provider_config,
+        required_approvals: input.required_approvals ?? current.required_approvals,
+        protected: input.protected ?? current.protected,
+        status: input.status ?? current.status,
+        revision: current.revision + 1,
+      };
+      state.environments = state.environments.map((environment) =>
+        environment.id === environmentId ? next : environment,
+      );
+      return clone(next);
+    },
+    async deleteEnvironment(projectId, environmentId, expectedRevision) {
+      calls.push({ method: "deleteEnvironment", args: [projectId, environmentId, expectedRevision] });
+      state.environments = state.environments.filter(
+        (environment) => !(environment.id === environmentId && environment.project_id === projectId),
+      );
+    },
+    async listEnvironmentDeployments(projectId, environmentId) {
+      calls.push({ method: "listEnvironmentDeployments", args: [projectId, environmentId] });
+      return clone(state.environmentDeployments[environmentId] ?? []);
+    },
+    async listEnvironmentEvents(projectId, environmentId) {
+      calls.push({ method: "listEnvironmentEvents", args: [projectId, environmentId] });
+      return clone(state.environmentEvents[environmentId] ?? []);
+    },
+    async triggerEnvironmentDeployment(projectId, environmentId, input) {
+      calls.push({
+        method: "triggerEnvironmentDeployment",
+        args: [projectId, environmentId, clone(input)],
+      });
+      const environment = state.environments.find((item) => item.id === environmentId);
+      if (!environment) throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      const deployment: EnvironmentDeploymentView = {
+        id: `0193b7a2-5c1e-7f30-9a44-${String(
+          (state.environmentDeployments[environmentId]?.length ?? 0) + 100,
+        ).padStart(12, "0")}`,
+        project_id: projectId,
+        environment_id: environmentId,
+        source_type: input.source_type,
+        source_ref: input.source_ref ?? null,
+        commit_sha: input.commit_sha,
+        version_tag: input.version_tag ?? null,
+        status: "building",
+        requested_by: state.session.account.id,
+        approved_by: null,
+        reason: input.reason ?? null,
+        external_run_url: null,
+        error: null,
+        idempotency_key: `fake:${environmentId}:${input.commit_sha}`,
+        snapshot: {},
+        candidate_id: input.candidate_id ?? null,
+        task_id: input.task_id ?? null,
+        rollback_of_deployment_id: null,
+        confirmed_commit_sha: null,
+        confirmed_version_tag: null,
+        provider_status: "building",
+        created_at: "2026-12-23T10:00:00.000Z",
+        updated_at: "2026-12-23T10:00:00.000Z",
+        started_at: "2026-12-23T10:00:00.000Z",
+        finished_at: null,
+      };
+      state.environmentDeployments[environmentId] = [
+        deployment,
+        ...(state.environmentDeployments[environmentId] ?? []),
+      ];
+      state.environments = state.environments.map((item) =>
+        item.id === environmentId ? { ...item, last_deployment: deployment } : item,
+      );
+      return clone(deployment);
+    },
+    async refreshEnvironmentDeployment(projectId, environmentId, deploymentId) {
+      calls.push({ method: "refreshEnvironmentDeployment", args: [projectId, environmentId, deploymentId] });
+      const list = state.environmentDeployments[environmentId] ?? [];
+      const target = list.find((item) => item.id === deploymentId);
+      if (!target) throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      const updated: EnvironmentDeploymentView = {
+        ...target,
+        status: "succeeded",
+        confirmed_commit_sha: target.commit_sha,
+        confirmed_version_tag: target.version_tag ?? null,
+        provider_status: "confirmed_success",
+        finished_at: "2026-12-23T10:05:00.000Z",
+        updated_at: "2026-12-23T10:05:00.000Z",
+      };
+      state.environmentDeployments[environmentId] = list.map((item) =>
+        item.id === deploymentId ? updated : item,
+      );
+      state.environments = state.environments.map((item) =>
+        item.id === environmentId
+          ? { ...item, current_deployment_id: updated.id, last_deployment: updated }
+          : item,
+      );
+      return clone(updated);
+    },
+    async cancelEnvironmentDeployment(projectId, environmentId, deploymentId, reason) {
+      calls.push({
+        method: "cancelEnvironmentDeployment",
+        args: [projectId, environmentId, deploymentId, reason],
+      });
+      const list = state.environmentDeployments[environmentId] ?? [];
+      const target = list.find((item) => item.id === deploymentId);
+      if (!target) throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      const updated: EnvironmentDeploymentView = {
+        ...target,
+        status: "cancelled",
+        error: reason ?? "Cancelled by user.",
+        updated_at: "2026-12-23T10:06:00.000Z",
+        finished_at: "2026-12-23T10:06:00.000Z",
+      };
+      state.environmentDeployments[environmentId] = list.map((item) =>
+        item.id === deploymentId ? updated : item,
+      );
+      return clone(updated);
+    },
+    async rollbackEnvironmentDeployment(projectId, environmentId, input) {
+      calls.push({
+        method: "rollbackEnvironmentDeployment",
+        args: [projectId, environmentId, clone(input)],
+      });
+      const environment = state.environments.find(
+        (item) => item.id === environmentId && item.project_id === projectId,
+      );
+      if (!environment) {
+        throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      }
+      if (
+        input.expected_revision !== undefined &&
+        input.expected_revision !== environment.revision
+      ) {
+        throw new HubApiError(409, {
+          code: "revision_conflict",
+          message: "Resource revision does not match.",
+          details: { revision: environment.revision },
+        });
+      }
+      const list = state.environmentDeployments[environmentId] ?? [];
+      const target = list.find((item) => item.id === input.target_deployment_id);
+      if (!target) throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      const deployment: EnvironmentDeploymentView = {
+        ...target,
+        id: `0193b7a2-5c1e-7f30-9a44-${String(list.length + 200).padStart(12, "0")}`,
+        status: "building",
+        reason: input.reason ?? null,
+        rollback_of_deployment_id: target.id,
+        confirmed_commit_sha: null,
+        confirmed_version_tag: null,
+        created_at: "2026-12-23T10:07:00.000Z",
+        updated_at: "2026-12-23T10:07:00.000Z",
+        finished_at: null,
+      };
+      state.environmentDeployments[environmentId] = [deployment, ...list];
+      return clone(deployment);
+    },
+    async listEnvironmentCandidates(projectId) {
+      calls.push({ method: "listEnvironmentCandidates", args: [projectId] });
+      return clone(state.environmentCandidates.filter((item) => item.project_id === projectId));
+    },
+    async createEnvironmentCandidate(projectId, input) {
+      calls.push({ method: "createEnvironmentCandidate", args: [projectId, clone(input)] });
+      const digest = "d".repeat(64);
+      const headCommit = "a".repeat(40);
+      const candidate: EnvironmentCandidateView = {
+        id: `0193b7a2-5c1e-7f30-9a44-${String(state.environmentCandidates.length + 300).padStart(12, "0")}`,
+        project_id: projectId,
+        environment_id: input.environment_id ?? null,
+        name: input.name,
+        status: "frozen",
+        digest,
+        manifest: {
+          name: input.name,
+          head_commit: headCommit,
+          tasks: input.task_ids.map((taskId) => ({ task_id: taskId, merge_commit: headCommit })),
+          test_summary: input.test_summary,
+          digest,
+        },
+        created_by: state.session.account.id,
+        created_at: "2026-12-23T10:00:00.000Z",
+        frozen_at: "2026-12-23T10:00:00.000Z",
+        promoted_deployment_id: null,
+      };
+      state.environmentCandidates = [candidate, ...state.environmentCandidates];
+      return clone(candidate);
+    },
+    async promoteEnvironmentCandidate(projectId, environmentId, candidateId, input = {}) {
+      calls.push({
+        method: "promoteEnvironmentCandidate",
+        args: [projectId, environmentId, candidateId, clone(input)],
+      });
+      const candidate = state.environmentCandidates.find((item) => item.id === candidateId);
+      if (!candidate) throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      const environment = state.environments.find(
+        (item) => item.id === environmentId && item.project_id === projectId,
+      );
+      if (!environment) {
+        throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      }
+      if (candidate.status === "superseded") {
+        throw new HubApiError(409, { code: "conflict", message: "Candidate is immutable." });
+      }
+      const existingList = state.environmentDeployments[environmentId] ?? [];
+      if (candidate.status === "promoted" && candidate.promoted_deployment_id) {
+        const existing = existingList.find(
+          (item) => item.id === candidate.promoted_deployment_id,
+        );
+        if (
+          existing &&
+          existing.status !== "failed" &&
+          existing.status !== "cancelled" &&
+          existing.status !== "rolled_back"
+        ) {
+          return clone(existing);
+        }
+      }
+      if (
+        input.expected_revision !== undefined &&
+        input.expected_revision !== environment.revision
+      ) {
+        throw new HubApiError(409, {
+          code: "revision_conflict",
+          message: "Resource revision does not match.",
+          details: { revision: environment.revision },
+        });
+      }
+      const previousPromotedId = candidate.promoted_deployment_id ?? null;
+      const deployment: EnvironmentDeploymentView = {
+        id: `0193b7a2-5c1e-7f30-9a44-${String(
+          (state.environmentDeployments[environmentId]?.length ?? 0) + 400,
+        ).padStart(12, "0")}`,
+        project_id: projectId,
+        environment_id: environmentId,
+        source_type: "candidate",
+        source_ref: `candidate:${candidateId}`,
+        commit_sha: candidate.manifest.head_commit,
+        version_tag: input.version_tag ?? null,
+        status: "building",
+        requested_by: state.session.account.id,
+        approved_by: null,
+        reason: input.reason ?? null,
+        external_run_url: null,
+        error: null,
+        idempotency_key:
+          previousPromotedId === null
+            ? `fake:candidate:${candidateId}:${input.version_tag ?? ""}`
+            : `fake:candidate:${candidateId}:${input.version_tag ?? ""}:fresh:${existingList.length + 1}`,
+        snapshot: {},
+        candidate_id: candidateId,
+        task_id: null,
+        rollback_of_deployment_id: null,
+        confirmed_commit_sha: null,
+        confirmed_version_tag: null,
+        provider_status: "building",
+        created_at: "2026-12-23T10:00:00.000Z",
+        updated_at: "2026-12-23T10:00:00.000Z",
+        started_at: "2026-12-23T10:00:00.000Z",
+        finished_at: null,
+      };
+      state.environmentDeployments[environmentId] = [deployment, ...existingList];
+      state.providerDispatches[environmentId] =
+        (state.providerDispatches[environmentId] ?? 0) + 1;
+      state.environmentCandidates = state.environmentCandidates.map((item) =>
+        item.id === candidateId
+          ? { ...item, status: "promoted", promoted_deployment_id: deployment.id }
+          : item,
+      );
+      return clone(deployment);
+    },
+    async getProductionTarget(projectId, environmentId) {
+      calls.push({ method: "getProductionTarget", args: [projectId, environmentId] });
+      const provided = state.productionTargets[environmentId];
+      if (provided) return clone(provided);
+      const all = Object.values(state.environmentDeployments).flat();
+      const succeeded = all
+        .filter((deployment) => deployment.status === "succeeded")
+        .sort((left, right) => right.updated_at.localeCompare(left.updated_at));
+      const environment = state.environments.find((item) => item.id === environmentId);
+      const current = environment?.current_deployment_id
+        ? all.find((deployment) => deployment.id === environment?.current_deployment_id) ?? null
+        : null;
+      return clone({
+        environment_id: environmentId,
+        project_id: projectId,
+        latest_stable_beta: succeeded[0] ?? null,
+        current_deployment: current,
+        previous_succeeded_deployment:
+          succeeded.find((deployment) => deployment.id !== current?.id) ?? null,
+        requires_approval: environment?.deploy_policy === "approval",
+      });
+    },
+    async deployProduction(projectId, environmentId, input) {
+      calls.push({ method: "deployProduction", args: [projectId, environmentId, clone(input)] });
+      const environment = state.environments.find(
+        (item) => item.id === environmentId && item.project_id === projectId,
+      );
+      if (!environment) {
+        throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      }
+      if (
+        input.expected_revision !== undefined &&
+        input.expected_revision !== environment.revision
+      ) {
+        throw new HubApiError(409, {
+          code: "revision_conflict",
+          message: "Resource revision does not match.",
+          details: { revision: environment.revision },
+        });
+      }
+      const all = Object.values(state.environmentDeployments).flat();
+      const beta = all.find((deployment) => deployment.id === input.beta_deployment_id);
+      if (!beta) throw new HubApiError(404, { code: "not_found", message: "Not found." });
+      const deployment: EnvironmentDeploymentView = {
+        ...beta,
+        id: `0193b7a2-5c1e-7f30-9a44-${String(
+          (state.environmentDeployments[environmentId]?.length ?? 0) + 500,
+        ).padStart(12, "0")}`,
+        project_id: projectId,
+        environment_id: environmentId,
+        source_ref: `beta:${beta.id}`,
+        status: "building",
+        approved_by: state.session.account.id,
+        reason: input.reason,
+        confirmed_commit_sha: null,
+        confirmed_version_tag: null,
+        created_at: "2026-12-23T10:00:00.000Z",
+        updated_at: "2026-12-23T10:00:00.000Z",
+        finished_at: null,
+      };
+      state.environmentDeployments[environmentId] = [
+        deployment,
+        ...(state.environmentDeployments[environmentId] ?? []),
+      ];
+      return clone(deployment);
+    },
+    async getTaskDeployments(taskId) {
+      calls.push({ method: "getTaskDeployments", args: [taskId] });
+      const provided = state.taskDeployments[taskId];
+      if (provided) return clone(provided);
+      return clone({
+        task_id: taskId,
+        project_id: PROJECT_ID,
+        task_status: state.task.status,
+        deployed: false,
+        deployments: [],
+        checkout_sync_needs_attention: false,
+        checkout_sync_message: null,
+        checkout_sync_status: null,
+      });
     },
   };
   return api;

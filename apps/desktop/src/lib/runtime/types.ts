@@ -69,18 +69,42 @@ export interface ApiErrorPayload {
   status?: number | null;
   retryable?: boolean;
   request_id?: string | null;
+  details?: { reason_code?: string; revision?: number };
+}
+
+export interface ProxyMultipartField {
+  name: string;
+  value: string;
+}
+
+export interface ProxyMultipartFile {
+  name: string;
+  filename: string;
+  content_type?: string | null;
+  data_base64: string;
+}
+
+export interface ProxyMultipart {
+  fields: ProxyMultipartField[];
+  files: ProxyMultipartFile[];
 }
 
 export interface ProxyRequest {
+  idempotency_key?: string;
+  if_match_revision?: number;
   method: string;
   path: string;
   body?: unknown;
+  multipart?: ProxyMultipart;
+  response_binary?: boolean;
 }
 
 export interface ApiResponse {
   status: number;
   body: string;
+  body_base64?: string | null;
   content_type?: string | null;
+  preview_state?: string | null;
   etag?: string | null;
   stream_seq?: number | null;
   request_id?: string | null;
@@ -202,12 +226,33 @@ export interface UpdaterStatus {
   status: string;
 }
 
+export interface DesktopUpdateCheck extends UpdaterStatus {
+  /** Opaque native handle. The WebView cannot choose the artifact or signing key. */
+  offer: { id: string; version: string; notes: string; size_bytes: number } | null;
+}
+
 export interface DeepLinkAction {
   window: WindowLabel;
   task_id?: string;
   run_id?: string;
   round_id?: string;
   project_id?: string;
+  /** Design study reference (Studio study detail deep link). */
+  study_id?: string;
+  /** Optional Brief document reference for Brief-originated design studies. */
+  brief_id?: string;
+  /** Pinned Brief revision selected by the study origin link. */
+  brief_revision?: number;
+  /** Brief graph node/step selected by the study origin link. */
+  node_id?: string;
+  /** Origin screen identifier (e.g. `brief_editor`). */
+  screen?: string;
+  /** Selected/approved design variant reference. */
+  variant_id?: string;
+  /** Persisted original Brief selection node ids (ordered, bounded). */
+  selected_node_ids?: string[];
+  /** Persisted original Brief sketch id when a sketch node was selected. */
+  selected_sketch_id?: string;
 }
 
 export type WindowControlAction = "minimize" | "maximize" | "close";
@@ -252,6 +297,9 @@ export interface NativeBridge {
     needsAttention: number,
   ): Promise<{ unread: number; needs_attention: number }>;
   updaterStatus(): Promise<UpdaterStatus>;
+  updaterCheck(): Promise<DesktopUpdateCheck>;
+  updaterInstall(offerId: string): Promise<void>;
+  updaterReady(requestId: string, ready: boolean): Promise<void>;
   onEvent<T>(event: string, handler: (payload: T) => void): Promise<() => void>;
 }
 
@@ -275,6 +323,8 @@ export const SETTINGS_EVENTS = {
   settingsChanged: "atrium://settings-changed",
   deepLink: "atrium://deep-link",
   checkUpdates: "atrium://check-updates",
+  prepareUpdate: "atrium://prepare-update",
+  finishUpdate: "atrium://finish-update",
 } as const;
 
 export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {

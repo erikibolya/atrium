@@ -41,7 +41,9 @@ export function VisualProofPanel({
 }: VisualProofPanelProps) {
   const { t } = useStudioI18n();
   const handoffTaskId = handoff?.handoff.implementation_task_id ?? handoff?.implementation_task.id;
-  const taskId = handoffTaskId ?? study.task_id;
+  // Only the human-approved implementation handoff task links visual proof; legacy DesignStudy
+  // backing task rows are not part of the board/task UI.
+  const taskId = handoffTaskId;
   const context: StudioVisualProofContext = {
     projectId,
     studyId: study.id,

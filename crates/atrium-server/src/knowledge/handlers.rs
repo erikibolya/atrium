@@ -434,7 +434,8 @@ async fn list_knowledge_inner(
             "include_archived",
         ],
     )?;
-    let extra = crate::knowledge::curation::parse_extra_filters(&params)?;
+    let mut extra = crate::knowledge::curation::parse_extra_filters(&params)?;
+    extra.allowed_team_ids = actor.allowed_team_ids();
     let limit = parse_query_u32(&params, "limit")?.unwrap_or(50);
     if !(1..=200).contains(&limit) {
         return Err(query_validation_failed(vec![ValidationIssue::query(
@@ -453,7 +454,7 @@ async fn list_knowledge_inner(
     {
         return Err(invalid_query_value(
             "role_key",
-            "Role key must be programmer, reviewer, orchestrator or qa.",
+            "Role key must be orchestrator, designer, programmer, reviewer or qa.",
         ));
     }
     let team_id = parse_query_uuid(&params, "team_id")?;
@@ -565,6 +566,7 @@ async fn propose_knowledge(
     .await?;
     let headers = request.headers().clone();
     let body: ProposeKnowledgeRequest = read_json_body(request).await?;
+    actor.require_team(body.team_id.map(atrium_contracts::TeamId::as_uuid))?;
     let canonical = canonical_body(&body)?;
     let route = format!("POST /api/v1/projects/{project_id}/knowledge/proposals");
     let idempotency = build_idempotency(&actor, &route, &headers, &canonical)?;
@@ -705,6 +707,13 @@ async fn get_knowledge(
         .get(project_id, document_id, actor.account_id, manager_view)
         .await
         .map_err(map_service_error)?;
+    if record.team_id.is_some()
+        || record.status != DocumentStatus::Active
+        || record.archived_at.is_some()
+        || record.disabled_at.is_some()
+    {
+        actor.require_team(record.team_id)?;
+    }
     let view = record.to_ext_view().map_err(map_service_error)?;
     let revision = view.base.revision;
     json_ok_with_etag(&view, Some(revision))
@@ -732,6 +741,7 @@ async fn get_knowledge_history(
         .history(project_id, document_id, actor.account_id, manager_view)
         .await
         .map_err(map_service_error)?;
+    actor.require_team(result.document.team_id)?;
     let version_views = result
         .versions
         .iter()
@@ -786,7 +796,7 @@ async fn get_active_slice(
     {
         return Err(invalid_query_value(
             "role_key",
-            "Role key must be programmer, reviewer, orchestrator or qa.",
+            "Role key must be orchestrator, designer, programmer, reviewer or qa.",
         ));
     }
     let team_id = parse_query_uuid(&params, "team_id")?;

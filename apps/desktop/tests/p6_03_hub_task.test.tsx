@@ -1,17 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { HubModule } from "../src/modules/hub";
+import { HubModule, catalogs } from "../src/modules/hub";
 import {
   HubApiError,
   type AccountPreferencesView,
   type PreferencesCache,
+  type RunEventView,
 } from "../src/modules/hub/types";
 import {
   createFakeHubApi,
   makeFeedback,
   makeProject,
   makeRunDetail,
+  makeRunEvents,
   makeSession,
   makeTask,
   PROJECT_ID,
@@ -44,6 +46,29 @@ async function openTask(
 }
 
 describe("Hub task detail, evidence and human review", () => {
+  it("shows the author, filters submissions and lets only the approver dispatch", async () => {
+    const user = userEvent.setup();
+    const task = makeTask({ status: "backlog", created_by_name: "Alex Example",
+      pending_approver_id: makeSession().account.id });
+    const api = createFakeHubApi({state: {task}});
+    Object.assign(api.state.board.items.find(item => item.tab === "queued")!, task, { tab: "backlog" });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("tab", {name: "Backlog: 1"}));
+    expect(await screen.findByText("Submitted by Alex Example")).toBeVisible();
+    expect(screen.getByText("Awaiting your approval")).toHaveClass("text-warning");
+    await user.click(screen.getByRole("tab", {name: /Approvals/}));
+    await user.click(await screen.findByRole("button", {name: /Add receipt PDF export/}));
+    const detail = await screen.findByRole("region", {name:"Overview"});
+    expect(within(detail).getByText("Submitted by Alex Example")).toBeVisible();
+    await user.click(within(detail).getByRole("button", {name:"Approve and queue"}));
+    await waitFor(() => expect(api.state.task.status).toBe("ready"));
+    expect(screen.queryByText("Awaiting your approval")).toBeNull();
+    cleanup();
+    const other = createFakeHubApi({state:{task:{...task,pending_approver_id:"another-account"}}});
+    const readonly = await openTask(other,user);
+    expect(within(readonly).getByText("Awaiting approval")).toBeVisible();
+    expect(within(readonly).queryByRole("button",{name:/Approve and queue|Queue task/})).toBeNull();
+  });
   it("renders task fields, feedback history, run evidence and records a human approval", async () => {
     const user = userEvent.setup();
     const api = createFakeHubApi();
@@ -79,6 +104,10 @@ describe("Hub task detail, evidence and human review", () => {
     expect(screen.getByText("src/receipt.ts")).toBeInTheDocument();
     expect(screen.getByText("Verify passed")).toHaveClass("bg-success-bg", "text-success");
     expect(screen.getByText("Exit code 0")).toBeInTheDocument();
+    const citations = detail.querySelector('[data-run-citations]')!;
+    expect(citations.querySelectorAll('li')).toHaveLength(2);
+    expect(citations.querySelector("ul")).toHaveTextContent("Agent prompt");
+    expect(citations.querySelector("ul")).toHaveTextContent("Reviewer prompt");
     // Agent stats and artifacts.
     expect(screen.getByText("1,200")).toBeInTheDocument();
     expect(screen.getByText("450")).toBeInTheDocument();
@@ -416,11 +445,11 @@ describe("Hub task detail, evidence and human review", () => {
     unmount();
   });
 
-  it("stops an active run with confirmation and shows run evidence failure states", async () => {
+  it("shows a stopped run as blocked until an explicit retry and retains its history", async () => {
     const user = userEvent.setup();
     const api = createFakeHubApi({
       state: {
-        task: makeTask({ status: "running" }),
+        task: makeTask({ status: "running", attempts_used: 1, revision: 5 }),
         runs: [
           {
             ...makeRunDetail().run,
@@ -439,11 +468,60 @@ describe("Hub task detail, evidence and human review", () => {
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Stop this run?")).toBeInTheDocument();
     expect(within(dialog).getByText("Requests cancellation of the active run.")).toBeInTheDocument();
+    expect(within(dialog).getByText("The task will be blocked until you queue it again.")).toBeVisible();
     await user.type(within(dialog).getByLabelText("Stop reason"), "Operator stopped it.");
     await user.click(within(dialog).getByRole("button", { name: "Stop run" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(await screen.findByText("Run cancellation requested")).toBeInTheDocument();
-    expect(api.calls.find((call) => call.method === "cancelRun")?.args[1]).toBe("Operator stopped it.");
+    expect(api.calls.find((call) => call.method === "cancelRun")?.args).toEqual([
+      makeRunDetail().run.id, "Operator stopped it.", 3,
+    ]);
+    expect(await screen.findByText(/Run stopped by an operator/)).toBeVisible();
+    expect(document.querySelector("[data-task-status]")).toHaveAttribute("data-task-status", "blocked");
+    expect(document.querySelector("[data-task-attention-next-step]")).toHaveTextContent(
+      "Check the last run before queuing the task again.",
+    );
+    expect(screen.queryByRole("button", { name: /Stop run|Approve|Unblock task/ })).toBeNull();
+    expect(api.state.task).toMatchObject({ status: "blocked", revision: 6, attempts_used: 0 });
+    expect(api.calls.some((call) => call.method === "queueTask")).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Queue task" }));
+    await waitFor(() => expect(document.querySelector("[data-task-status]")).toHaveAttribute("data-task-status", "ready"));
+    expect(api.calls.filter((call) => call.method === "queueTask").map(call => call.args)).toEqual([[TASK_ID, 6]]);
+    expect(api.state.task).toMatchObject({ status: "ready", revision: 7, attempts_used: 0 });
+    expect(api.state.runs[0]?.status).toBe("cancelled");
+    expect(document.querySelector("[data-task-attention-reason]")).toBeNull();
+    expect(catalogs.cs["review.stopConsequence2"]).toContain("znovu nezařadíte");
+  });
+
+  it("keeps the reason and shows a merge conflict inside the stop dialog", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi({ state: { task: makeTask({ status: "review", attempts_used: 1 }) } });
+    api.cancelRun = async () => {
+      throw new HubApiError(409, { code: "conflict", details: { reason_code: "merge_started" } });
+    };
+    await openTask(api, user);
+    await user.click(await screen.findByRole("button", { name: "Stop run" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.type(dialog.getByLabelText("Stop reason"), "Check first");
+    await user.click(dialog.getByRole("button", { name: "Stop run" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("The merge has started. Wait for the result.");
+    expect(dialog.getByLabelText("Stop reason")).toHaveValue("Check first");
+    expect(dialog.getByRole("button", { name: "Stop run" })).toBeDisabled();
+    expect(api.state.task).toMatchObject({ status: "review", attempts_used: 1 });
+    expect(api.calls.some((call) => call.method === "queueTask")).toBe(false);
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText("Run cancellation requested")).toBeNull();
+    api.cancelTask = async () => {
+      throw new HubApiError(409, { code: "conflict", details: { reason_code: "merge_started" } });
+    };
+    await user.click(screen.getByRole("button", { name: "Cancel task" }));
+    const taskDialog = within(await screen.findByRole("dialog"));
+    const confirm = taskDialog.getByRole("button", { name: "Cancel task" });
+    expect(confirm).toBeEnabled();
+    await user.click(confirm);
+    expect(await taskDialog.findByRole("alert")).toHaveTextContent("The merge has started. Wait for the result.");
+    expect(confirm).toBeDisabled();
+    expect(api.state.task).toMatchObject({ status: "review", attempts_used: 1 });
   });
 
   it("shows task dependencies with status and edits them in the task dialog", async () => {
@@ -544,4 +622,847 @@ describe("Hub task detail, evidence and human review", () => {
     expect(within(detail).queryByRole("button", { name: "Approve" })).toBeNull();
     expect(within(detail).queryByRole("button", { name: "Request changes" })).toBeNull();
   });
+  it("shows automatic takeover reason and next step for lease expiry in run evidence", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const failedRun = {
+      ...baseDetail.run,
+      status: "failed" as const,
+      failure_class: "infrastructure",
+      failure_reason: "lease_expired",
+    };
+    const recoveryEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eb1",
+      seq: 3,
+      type: "run.event",
+      payload: {
+        event_type: "run.infrastructure_failure",
+        failure_class: "infrastructure",
+        failure_reason: "lease_expired",
+        outcome: "auto_takeover",
+        task_status: "ready",
+        next_command_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ed1",
+      },
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({ status: "ready", infrastructure_attempts: 1 }),
+        runs: [failedRun],
+        runEvents: [...makeRunEvents(), recoveryEvent],
+        runDetail: makeRunDetail({
+          run: failedRun,
+          evidence: {
+            ...baseDetail.evidence,
+            failure: {
+              class: "infrastructure",
+              reason: "lease_expired",
+              message: "Worker lease expired during implementation.",
+            },
+          },
+        }),
+      },
+    });
+    await openTask(api, user);
+    const failure = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-run-failure="infrastructure"]',
+      ) as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(failure).toHaveAttribute("data-run-failure-reason", "lease_expired");
+    expect(failure).toHaveAttribute("data-run-recovery", "auto_takeover");
+    expect(failure).toHaveTextContent("Infrastructure failure");
+    expect(failure).toHaveTextContent("Reason:");
+    expect(failure).toHaveTextContent("lease_expired");
+    expect(failure).toHaveTextContent("Worker lease expired during implementation.");
+    expect(failure).toHaveTextContent("Recovery:");
+    expect(failure).toHaveTextContent("Automatic takeover");
+    const nextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(nextStep).toHaveTextContent("Next step:");
+    expect(nextStep).toHaveTextContent("connection was lost, not a task failure");
+    expect(nextStep).toHaveTextContent("requeued automatically without consuming an attempt");
+    expect(nextStep).toHaveTextContent("replacement command is queued");
+    expect(nextStep).toHaveTextContent("a worker will take over");
+    expect(nextStep).not.toHaveTextContent("owns the lease");
+  });
+
+  it("shows non-connectivity infrastructure guidance for a queued replacement", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const failedRun = {
+      ...baseDetail.run,
+      status: "failed" as const,
+      failure_class: "infrastructure",
+      failure_reason: "timeout",
+    };
+    const recoveryEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ebc",
+      seq: 3,
+      type: "run.event",
+      payload: {
+        event_type: "run.infrastructure_failure",
+        failure_class: "infrastructure",
+        failure_reason: "timeout",
+        outcome: "auto_takeover",
+        task_status: "ready",
+        next_command_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9edc",
+        next_step:
+          "The task was requeued automatically without consuming a task attempt; a worker will take over.",
+      },
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({ status: "ready", infrastructure_attempts: 1 }),
+        runs: [failedRun],
+        runEvents: [...makeRunEvents(), recoveryEvent],
+        runDetail: makeRunDetail({
+          run: failedRun,
+          evidence: {
+            ...baseDetail.evidence,
+            failure: {
+              class: "infrastructure",
+              reason: "timeout",
+              message: "Command exceeded its time limit.",
+            },
+          },
+        }),
+      },
+    });
+    await openTask(api, user);
+    const failure = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-run-recovery="auto_takeover"]',
+      ) as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(failure).toHaveTextContent("timeout");
+    const nextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(nextStep).toHaveTextContent("infrastructure failure");
+    expect(nextStep).toHaveTextContent("replacement command is queued");
+    expect(nextStep).toHaveTextContent("a worker will take over");
+    expect(nextStep).not.toHaveTextContent("connection");
+    expect(nextStep).not.toHaveTextContent("owns the lease");
+  });
+
+  it("shows non-connectivity guidance for a scheduled merge infrastructure retry", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const runningRun = {
+      ...baseDetail.run,
+      status: "running" as const,
+      finished_at: undefined,
+    };
+    const mergeRetryEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ebd",
+      seq: 3,
+      type: "run.event",
+      payload: {
+        event_type: "merge.retry_scheduled",
+        failure_class: "infrastructure",
+        failure_reason: "worktree_failed",
+        outcome: "merge_retry",
+        task_status: "review",
+        next_command_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9edd",
+        message: "Merge worktree operation failed.",
+      },
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({ status: "review", infrastructure_attempts: 1 }),
+        runs: [runningRun],
+        runEvents: [...makeRunEvents(), mergeRetryEvent],
+        runDetail: makeRunDetail({
+          run: runningRun,
+        }),
+      },
+    });
+    await openTask(api, user);
+    const failure = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-run-recovery="merge_retry"]',
+      ) as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(failure).toHaveTextContent("worktree_failed");
+    const nextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(nextStep).toHaveTextContent("merge infrastructure failure");
+    expect(nextStep).toHaveTextContent("stays in Review");
+    expect(nextStep).toHaveTextContent("one idempotent merge retry was scheduled");
+    expect(nextStep).toHaveTextContent("no second merge is started");
+    expect(nextStep).not.toHaveTextContent("connection");
+    expect(nextStep).not.toHaveTextContent("worker outage");
+  });
+
+  it("distinguishes a scheduled merge retry from automatic takeover", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const runningRun = {
+      ...baseDetail.run,
+      status: "running" as const,
+      finished_at: undefined,
+    };
+    const mergeRetryEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eb2",
+      seq: 3,
+      type: "run.event",
+      payload: {
+        event_type: "merge.lease_lost",
+        failure_class: "infrastructure",
+        failure_reason: "lease_expired",
+        outcome: "merge_retry",
+        task_status: "review",
+        next_command_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ed2",
+        summary: "Merge command lease lost (infrastructure); one merge retry was scheduled.",
+      },
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({ status: "review", infrastructure_attempts: 2 }),
+        runs: [runningRun],
+        runEvents: [...makeRunEvents(), mergeRetryEvent],
+        runDetail: makeRunDetail({
+          run: runningRun,
+        }),
+      },
+    });
+    await openTask(api, user);
+    const failure = await waitFor(() => {
+      const node = document.querySelector('[data-run-recovery="merge_retry"]') as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(failure).toHaveAttribute("data-run-failure", "infrastructure");
+    expect(failure).toHaveAttribute("data-run-failure-reason", "lease_expired");
+    expect(failure).toHaveTextContent("Merge command lease lost");
+    expect(failure).toHaveTextContent("Merge retry scheduled");
+    const nextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(nextStep).toHaveTextContent("stays in Review");
+    expect(nextStep).toHaveTextContent("one idempotent merge retry was scheduled");
+    expect(nextStep).toHaveTextContent("no second merge is started");
+    expect(nextStep).not.toHaveTextContent("requeued automatically");
+  });
+
+  it("shows budget blocking separately from automatic takeover and merge retry", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const failedRun = {
+      ...baseDetail.run,
+      status: "failed" as const,
+      failure_class: "infrastructure",
+      failure_reason: "lease_expired",
+    };
+    const blockedEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eb3",
+      seq: 3,
+      type: "run.event",
+      payload: {
+        event_type: "merge.failed",
+        failure_class: "infrastructure",
+        failure_reason: "lease_expired",
+        outcome: "budget_blocked",
+        infrastructure_budget_exhausted: true,
+        task_status: "blocked",
+        run_status: "failed",
+        message: "Merge command lease expired (infrastructure).",
+      },
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({
+          status: "blocked",
+          infrastructure_attempts: 1,
+          needs_attention_reason: "infrastructure_exhausted",
+        }),
+        feedback: makeFeedback({ task_status: "blocked" }),
+        runs: [failedRun],
+        runEvents: [...makeRunEvents(), blockedEvent],
+        runDetail: makeRunDetail({
+          run: failedRun,
+          evidence: {
+            ...baseDetail.evidence,
+            failure: {
+              class: "infrastructure",
+              reason: "lease_expired",
+              message: "Merge command lease expired (infrastructure).",
+            },
+          },
+        }),
+      },
+    });
+    await openTask(api, user);
+    const failure = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-run-recovery="budget_blocked"]',
+      ) as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(failure).toHaveTextContent("Blocked after infrastructure budget exhausted");
+    const nextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(nextStep).toHaveTextContent("infrastructure budget was exhausted");
+    expect(nextStep).toHaveTextContent("blocked for a human");
+    expect(nextStep).toHaveTextContent("no duplicate merge was scheduled");
+    expect(nextStep).toHaveTextContent("unblock the task");
+    // The task overview also shows the block reason and next human step.
+    expect(document.querySelector("[data-task-attention-reason]")).toHaveTextContent(
+      "infrastructure_exhausted",
+    );
+    expect(document.querySelector("[data-task-attention-next-step]")).toHaveTextContent(
+      "Check worker connectivity and infrastructure health, then unblock the task",
+    );
+  });
+
+  it("clears a stale merge recovery notice once the retried merge completes on the same run", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const completedRun = {
+      ...baseDetail.run,
+      status: "succeeded" as const,
+      finished_at: "2026-12-15T12:05:00.000Z",
+    };
+    const recoveryEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eb4",
+      seq: 3,
+      type: "run.event",
+      payload: {
+        event_type: "merge.lease_lost",
+        failure_class: "infrastructure",
+        failure_reason: "lease_expired",
+        outcome: "merge_retry",
+        task_status: "review",
+        next_command_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ed4",
+      },
+    };
+    const completedEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eb5",
+      seq: 4,
+      type: "run.event",
+      payload: {
+        event_type: "merge.completed",
+        merge_commit: "merge-final",
+        task_status: "done",
+        run_status: "succeeded",
+      },
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({ status: "done" }),
+        runs: [completedRun],
+        runEvents: [...makeRunEvents(), recoveryEvent, completedEvent],
+        runDetail: makeRunDetail({
+          run: completedRun,
+          evidence: {
+            ...baseDetail.evidence,
+            failure: undefined,
+            merge_commit: "merge-final",
+          },
+        }),
+      },
+    });
+    await openTask(api, user);
+    await waitFor(() =>
+      expect(document.querySelectorAll("[data-run-events] li").length).toBe(4),
+    );
+    expect(document.querySelector("[data-run-failure]")).toBeNull();
+    expect(screen.queryByText(/Merge retry scheduled/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Recovery:/)).not.toBeInTheDocument();
+  });
+
+  it("supersedes an earlier recovery notice with a later merge conflict failure", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const failedRun = {
+      ...baseDetail.run,
+      status: "failed" as const,
+      failure_class: "task_attributable",
+      failure_reason: "merge_conflict",
+    };
+    const recoveryEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eb6",
+      seq: 3,
+      type: "run.event",
+      payload: {
+        event_type: "merge.retry_scheduled",
+        failure_class: "infrastructure",
+        failure_reason: "timeout",
+        outcome: "merge_retry",
+        task_status: "review",
+        next_command_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ed6",
+      },
+    };
+    const conflictEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eb7",
+      seq: 4,
+      type: "run.event",
+      payload: {
+        event_type: "merge.conflict",
+        failure_reason: "merge_conflict",
+        failure_class: "task_attributable",
+        task_status: "blocked",
+        run_status: "failed",
+        target_unchanged: true,
+      },
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({
+          status: "blocked",
+          needs_attention_reason: "merge_conflict",
+        }),
+        runs: [failedRun],
+        runEvents: [...makeRunEvents(), recoveryEvent, conflictEvent],
+        runDetail: makeRunDetail({
+          run: failedRun,
+          evidence: {
+            ...baseDetail.evidence,
+            failure: {
+              class: "task_attributable",
+              reason: "merge_conflict",
+              message: "CONFLICT (content): Merge conflict in src/lib.rs",
+            },
+          },
+        }),
+      },
+    });
+    await openTask(api, user);
+    const failure = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-run-failure="task_attributable"]',
+      ) as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(failure).toHaveAttribute("data-run-failure-reason", "merge_conflict");
+    expect(failure).toHaveAttribute("data-run-recovery", "none");
+    expect(failure).toHaveTextContent("Task failure");
+    expect(failure).toHaveTextContent("CONFLICT (content): Merge conflict in src/lib.rs");
+    const nextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(nextStep).toHaveTextContent("Review the failure details and retry guidance");
+    expect(failure).not.toHaveTextContent("Merge retry scheduled");
+    expect(failure).not.toHaveTextContent("one idempotent merge retry was scheduled");
+    expect(document.querySelector("[data-task-attention-next-step]")).toHaveTextContent(
+      "Resolve the merge conflict",
+    );
+  });
+
+  it("keeps a run's takeover outcome independent of later task blocking", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const failedRun = {
+      ...baseDetail.run,
+      status: "failed" as const,
+      failure_class: "infrastructure",
+      failure_reason: "lease_expired",
+    };
+    // Event from a server that did not persist an explicit outcome yet: the recorded event
+    // payload says the task went Ready with a replacement command. The current task is blocked
+    // later (for example by a subsequent run exhausting the infrastructure budget).
+    const legacyRecoveryEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eb8",
+      seq: 3,
+      type: "run.event",
+      payload: {
+        event_type: "run.infrastructure_failure",
+        failure_class: "infrastructure",
+        failure_reason: "lease_expired",
+        next_command_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ed8",
+        task_status: "ready",
+        run_status: "failed",
+      },
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({
+          status: "blocked",
+          infrastructure_attempts: 3,
+          needs_attention_reason: "infrastructure_exhausted",
+        }),
+        feedback: makeFeedback({ task_status: "blocked" }),
+        runs: [failedRun],
+        runEvents: [...makeRunEvents(), legacyRecoveryEvent],
+        runDetail: makeRunDetail({
+          run: failedRun,
+          evidence: {
+            ...baseDetail.evidence,
+            failure: {
+              class: "infrastructure",
+              reason: "lease_expired",
+              message: "Worker lease expired during implementation.",
+            },
+          },
+        }),
+      },
+    });
+    await openTask(api, user);
+    const failure = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-run-recovery="auto_takeover"]',
+      ) as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(failure).toHaveTextContent("Automatic takeover");
+    const nextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(nextStep).toHaveTextContent("requeued automatically without consuming an attempt");
+    expect(nextStep).not.toHaveTextContent("infrastructure budget was exhausted");
+    // The task overview still surfaces the current block reason and human next step.
+    expect(document.querySelector("[data-task-attention-reason]")).toHaveTextContent(
+      "infrastructure_exhausted",
+    );
+  });
+
+  it("shows no_action guidance instead of automatic takeover when no replacement was scheduled", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const failedRun = {
+      ...baseDetail.run,
+      status: "failed" as const,
+      failure_class: "infrastructure",
+      failure_reason: "lease_expired",
+    };
+    const noActionEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eb9",
+      seq: 3,
+      type: "run.event",
+      payload: {
+        event_type: "run.infrastructure_failure",
+        failure_class: "infrastructure",
+        failure_reason: "lease_expired",
+        outcome: "no_action",
+        infrastructure_budget_exhausted: false,
+        task_status: "review",
+        run_status: "failed",
+        next_command_id: null,
+        summary: "Worker lease was lost (connection lost), not a task failure.",
+        next_step:
+          "No task attempt was consumed and no replacement command was enqueued because the task is no longer running. Review the task state and worker connectivity.",
+      },
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({ status: "review" }),
+        runs: [failedRun],
+        runEvents: [...makeRunEvents(), noActionEvent],
+        runDetail: makeRunDetail({
+          run: failedRun,
+          evidence: {
+            ...baseDetail.evidence,
+            failure: {
+              class: "infrastructure",
+              reason: "lease_expired",
+              message: "Worker lease expired during implementation.",
+            },
+          },
+        }),
+      },
+    });
+    await openTask(api, user);
+    const failure = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-run-recovery="no_action"]',
+      ) as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(failure).toHaveTextContent("No automatic action");
+    const nextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(nextStep).toHaveTextContent("No task attempt was consumed");
+    expect(nextStep).toHaveTextContent("claimed attempt was refunded");
+    expect(nextStep).toHaveTextContent("separate infrastructure budget");
+    expect(nextStep).toHaveTextContent("no replacement command was enqueued");
+    expect(nextStep).toHaveTextContent("no longer running");
+    expect(nextStep).toHaveTextContent("Review the task state");
+    expect(nextStep).toHaveTextContent("worker or infrastructure health");
+    expect(nextStep).not.toHaveTextContent("requeued automatically");
+    expect(nextStep).not.toHaveTextContent("unblock");
+  });
+
+  it("keeps EN and CS no_action guidance aligned with the persisted refunded attempt outcome", () => {
+    expect(catalogs.en["runs.failureNextStep.no_action"]).toContain(
+      "No task attempt was consumed (the claimed attempt was refunded)",
+    );
+    expect(catalogs.en["runs.failureNextStep.no_action"]).toContain(
+      "recorded on the separate infrastructure budget",
+    );
+    expect(catalogs.cs["runs.failureNextStep.no_action"]).toContain(
+      "Nebyl spotřebován žádný pokus úkolu (nárokovaný pokus byl vrácen)",
+    );
+    expect(catalogs.cs["runs.failureNextStep.no_action"]).toContain(
+      "zaznamenáno do samostatného infrastrukturního rozpočtu",
+    );
+  });
+
+  it("infers no_action for a legacy recovery event without a replacement command", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const failedRun = {
+      ...baseDetail.run,
+      status: "failed" as const,
+      failure_class: "infrastructure",
+      failure_reason: "lease_expired",
+    };
+    // Older persisted events may omit the explicit outcome and budget flag. Task status
+    // "review" alone must not be mistaken for a scheduled merge retry when no replacement
+    // command was enqueued.
+    const legacyNoActionEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9eba",
+      seq: 3,
+      type: "run.event",
+      payload: {
+        event_type: "run.infrastructure_failure",
+        failure_class: "infrastructure",
+        failure_reason: "lease_expired",
+        infrastructure_budget_exhausted: false,
+        task_status: "review",
+        run_status: "failed",
+        next_command_id: null,
+        summary: "Worker lease was lost (connection lost), not a task failure.",
+      },
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({ status: "review" }),
+        runs: [failedRun],
+        runEvents: [...makeRunEvents(), legacyNoActionEvent],
+        runDetail: makeRunDetail({
+          run: failedRun,
+          evidence: {
+            ...baseDetail.evidence,
+            failure: {
+              class: "infrastructure",
+              reason: "lease_expired",
+              message: "Worker lease expired during implementation.",
+            },
+          },
+        }),
+      },
+    });
+    await openTask(api, user);
+    const failure = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-run-recovery="no_action"]',
+      ) as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(failure).toHaveTextContent("No automatic action");
+    expect(failure).not.toHaveTextContent("Merge retry scheduled");
+    const nextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(nextStep).toHaveTextContent("No task attempt was consumed");
+    expect(nextStep).toHaveTextContent("claimed attempt was refunded");
+    expect(nextStep).toHaveTextContent("separate infrastructure budget");
+    expect(nextStep).toHaveTextContent("no replacement command was enqueued");
+    expect(nextStep).toHaveTextContent("no longer running");
+    expect(nextStep).not.toHaveTextContent("requeued automatically");
+    expect(nextStep).not.toHaveTextContent("unblock");
+  });
+
+  it("shows expired provider sign-in as a configuration failure with a reconnect action", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const failedRun = {
+      ...baseDetail.run,
+      status: "failed" as const,
+      failure_class: "configuration",
+      failure_reason: "configuration_failed",
+    };
+    const message =
+      "OpenCode agent failed: This ChatGPT sign-in has expired or was revoked. Connect again.";
+    const authEvent: RunEventView = {
+      ...makeRunEvents()[0]!,
+      id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ece",
+      seq: 3,
+      type: "run.event",
+      payload: {
+        event_type: "run.configuration_blocked",
+        failure_class: "configuration",
+        failure_reason: "configuration_failed",
+        attention_reason: "provider_auth_required",
+        provider_auth_required: true,
+        attempt_refunded: true,
+        next_step:
+          "The OpenAI/ChatGPT provider sign-in has expired or was revoked. Reconnect it in OpenCode (Connect again), then resume the project loop and unblock the task.",
+        message,
+      },
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({
+          status: "blocked",
+          attempts_used: 0,
+          infrastructure_attempts: 0,
+          same_signature_streak: 0,
+          needs_attention_reason: "provider_auth_required",
+        }),
+        feedback: makeFeedback({
+          task_status: "blocked",
+          attempts_used: 0,
+          infrastructure_attempts: 0,
+          same_signature_streak: 0,
+          needs_attention_reason: "provider_auth_required",
+          decisions: { items: [], has_more: false },
+        }),
+        runs: [failedRun],
+        runEvents: [...makeRunEvents(), authEvent],
+        runDetail: makeRunDetail({
+          run: failedRun,
+          evidence: {
+            ...baseDetail.evidence,
+            failure: {
+              class: "configuration",
+              reason: "configuration_failed",
+              message,
+            },
+          },
+        }),
+      },
+    });
+    await openTask(api, user);
+    expect(document.querySelector("[data-task-attention-reason]")).toHaveTextContent(
+      "provider_auth_required",
+    );
+    const taskNextStep = document.querySelector(
+      "[data-task-attention-next-step]",
+    ) as HTMLElement;
+    expect(taskNextStep).toHaveTextContent("Connect again");
+    expect(taskNextStep).toHaveTextContent("resume the project loop");
+    expect(taskNextStep).toHaveTextContent("No task attempt was consumed");
+    expect(taskNextStep).not.toHaveTextContent("Fix the project or task configuration");
+    const failure = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-run-failure="configuration"]',
+      ) as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(failure).toHaveTextContent("Configuration failure");
+    const runNextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(runNextStep).toHaveTextContent("Connect again");
+    expect(runNextStep).toHaveTextContent("No task attempt was consumed");
+    expect(catalogs.en["task.attentionNextStep.provider_auth_required"]).toContain("Connect again");
+    expect(catalogs.cs["task.attentionNextStep.provider_auth_required"]).toContain("Connect again");
+  });
+
+  it("uses the structured provider-auth diagnostic for Hub guidance without message text", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const failedRun = {
+      ...baseDetail.run,
+      status: "failed" as const,
+      failure_class: "configuration",
+      failure_reason: "configuration_failed",
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({ status: "blocked" }),
+        runs: [failedRun],
+        runEvents: makeRunEvents(),
+        runDetail: makeRunDetail({
+          run: failedRun,
+          evidence: {
+            ...baseDetail.evidence,
+            failure: {
+              class: "configuration",
+              reason: "configuration_failed",
+              message: "OpenCode agent failed: upstream request failed",
+              provider_auth_required: true,
+            },
+          },
+        }),
+      },
+    });
+    await openTask(api, user);
+    const failure = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-run-failure="configuration"]',
+      ) as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    const runNextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(runNextStep).toHaveTextContent("Connect again");
+    expect(runNextStep).toHaveTextContent("No task attempt was consumed");
+  });
+
+  it("ignores freeform expired sign-in text without structured provider-auth diagnostics", async () => {
+    const user = userEvent.setup();
+    const baseDetail = makeRunDetail();
+    const failedRun = {
+      ...baseDetail.run,
+      status: "failed" as const,
+      failure_class: "configuration",
+      failure_reason: "configuration_failed",
+    };
+    const api = createFakeHubApi({
+      state: {
+        task: makeTask({ status: "blocked", needs_attention_reason: "configuration_failed" }),
+        runs: [failedRun],
+        runEvents: makeRunEvents(),
+        runDetail: makeRunDetail({
+          run: failedRun,
+          evidence: {
+            ...baseDetail.evidence,
+            failure: {
+              class: "configuration",
+              reason: "configuration_failed",
+              message:
+                "OpenCode agent failed: This ChatGPT sign-in has expired or was revoked. Connect again.",
+              provider_auth_required: false,
+            },
+          },
+        }),
+      },
+    });
+    await openTask(api, user);
+    const failure = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-run-failure="configuration"]',
+      ) as HTMLElement | null;
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    const runNextStep = failure.querySelector(
+      '[data-run-failure-next-step="true"]',
+    ) as HTMLElement;
+    expect(runNextStep).toHaveTextContent("Fix the project or task configuration");
+    expect(runNextStep).not.toHaveTextContent("Connect again");
+  });
+
 });

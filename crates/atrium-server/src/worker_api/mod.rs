@@ -20,8 +20,9 @@
 //!   the installed [`crate::queue::CommandCompletionHook`], default no-op until P2-06 installs the
 //!   run/review hook via [`crate::AppState::with_worker_completion_hook`])
 
+mod conversation;
 mod handlers;
-mod http;
+pub(crate) mod http;
 mod payload;
 pub(crate) mod proof;
 
@@ -45,6 +46,14 @@ pub fn lease_ttl_ms() -> u64 {
 /// Returns the worker protocol router merged by [`crate::build_router`].
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/worker/capture-chat/claim",
+            post(conversation::claim),
+        )
+        .route(
+            "/api/v1/worker/capture-chat/result",
+            post(conversation::finish),
+        )
         .route("/api/v1/worker/register", post(handlers::register))
         .route("/api/v1/worker/heartbeat", post(handlers::heartbeat))
         .route("/api/v1/worker/claim", post(handlers::claim))

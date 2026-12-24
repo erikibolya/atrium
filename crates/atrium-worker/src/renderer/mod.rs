@@ -34,7 +34,7 @@ use atrium_contracts::worker::{
 use atrium_core::redaction::{RedactionConfig, bound_text};
 use atrium_core::renderer::{RendererErrorKind, VersionConstraint, validate_error_classification};
 use atrium_renderer::registry::{
-    RendererRegistry, STATIC_HTML_ADAPTER_NAME, find_adapter_executable,
+    RendererRegistry, adapter_executable_label, executable_exists, find_adapter_executable,
 };
 
 use atrium_renderer::sandbox::{probe_sandbox_capabilities, sandbox_config_from_lookup};
@@ -294,6 +294,27 @@ impl RendererDispatchHandler {
                 .insert("issue_count".to_owned(), json!(issues.len()));
             emit_failure_log(&context, "config_invalid").await;
             return CommandExecutionResult::failed(error);
+        }
+        // design.generate has its own static verifier. Only explicit design.render
+        // commands require a registered executable for the requested adapter.
+        if !self.registrations().iter().any(|adapter| {
+            adapter.name == payload.adapter
+                && adapter
+                    .protocol_versions
+                    .contains(&RENDERER_PROTOCOL_VERSION)
+        }) {
+            emit_failure_log(&context, "renderer_stale_build").await;
+            return CommandExecutionResult::failed(CommandError::new(
+                "renderer_stale_build",
+                ProtocolFailureClass::Infrastructure,
+                true,
+                format!(
+                    "design.render requires {} protocol v{RENDERER_PROTOCOL_VERSION}. \
+                     No compatible adapter is registered on this worker. \
+                     Check the renderer executable and worker registration before retrying.",
+                    adapter_wire_name(payload.adapter)
+                ),
+            ));
         }
         let source_commit = payload
             .source_commit
@@ -761,7 +782,7 @@ where
         .filter(|value| !value.is_empty())
     {
         let path = PathBuf::from(raw);
-        if path.is_file() {
+        if executable_exists(&path) {
             return Ok(Some(path));
         }
         return Err(format!(
@@ -775,7 +796,9 @@ where
         dirs.push(parent.to_path_buf());
     }
     dirs.extend(toolchain_paths.iter().cloned());
-    let program = find_adapter_executable(&dirs, STATIC_HTML_ADAPTER_NAME);
+    // The protocol uses "static-html"; the packaged binary has a prefix.
+    let program =
+        find_adapter_executable(&dirs, adapter_executable_label(RendererAdapter::StaticHtml));
     Ok(program)
 }
 

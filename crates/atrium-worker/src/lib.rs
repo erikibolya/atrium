@@ -10,6 +10,7 @@ pub mod capacity;
 pub mod cleanup;
 pub mod client;
 pub mod config;
+pub mod design_generation;
 pub mod exec;
 pub mod executor;
 mod net;

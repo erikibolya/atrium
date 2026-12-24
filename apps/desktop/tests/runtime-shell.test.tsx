@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { BUILT_IN_THEMES, getBuiltInTheme } from "@atrium/tokens";
 
+import { makeBrief } from "./p8_01_brief_fakes";
+import { makeStudy, makeRound, makeVariant, makeSecondVariant } from "./p6_04_fakes";
 import { App } from "../src/app/App";
 import { createFakeRuntime, createFakeSession } from "./helpers/fake-runtime";
 import type { ProxyRequest } from "../src/lib/runtime/types";
@@ -132,7 +134,11 @@ function apiForProjects(extra?: (request: ProxyRequest) => ReturnType<typeof ok>
     if (request.method === "GET" && url.pathname.startsWith("/api/v1/projects/") && url.pathname.endsWith("/board")) {
       return {
         status: 200,
-        body: JSON.stringify({ project_id: PROJECTS[0]!.id, revision: 1, as_of_seq: 0 }),
+        body: JSON.stringify({
+          project_id: url.pathname.split("/")[4], revision: 1, as_of_seq: 0,
+          counts: { backlog: 0, queued: 0, in_progress: 0, failed: 0, done: 0, cancelled: 0, total: 0 },
+          total_count: 0, items: [], has_more: false,
+        }),
         stream_seq: 0,
       };
     }
@@ -190,6 +196,8 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
 
     const shell = document.querySelector('[data-slot="app-shell"]') as HTMLElement;
     expect(shell).toHaveClass("bg-window", "text-primary", "relative");
+    // Both the title bar and the Hub project controls must be mounted.
+    expect(await screen.findByRole("heading", { name: "Checkout Revamp" })).toBeVisible();
     const banner = screen.getByRole("banner");
     // The packaged window uses native Windows decorations; the in-app toolbar must not add a
     // second drag region or duplicate minimize/maximize/close controls.
@@ -398,6 +406,7 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
       await screen.findByRole("button", { name: "Switch project (current: Billing Portal)" }),
     ).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Billing Portal" })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "Backlog: 0" })).toBeVisible();
     await waitFor(() => {
       expect(fake.calls.eventsOpen.some((request) =>
         request.path.includes(`/projects/${PROJECTS[1]!.id}/events`),
@@ -676,6 +685,375 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     await waitFor(() => {
       expect(within(briefModule).getAllByText(/Billing Portal/).length).toBeGreaterThan(0);
     });
+  });
+
+  it("protects a dismissed Studio draft during shell navigation and update preparation", async () => {
+    const user = userEvent.setup();
+    const { fake } = await renderAuthenticated({
+      session: shellSession({ role: "manager", scopes: ["project:read", "design:read", "design:write"] }),
+      apiHandler: apiForProjects(request => {
+        if (request.method === "GET" && request.path.split("?")[0]?.endsWith("/design/studies")) {
+          return ok({ items: [], has_more: false });
+        }
+      }),
+    }, { initialLabel: "studio" });
+    const toolbar = await screen.findByRole("toolbar", { name: "Design studies" });
+    await user.click(within(toolbar).getByRole("button", { name: "New study" }));
+    await user.type(await screen.findByLabelText("Study title"), "Draft checkout");
+    await user.keyboard("{Escape}");
+    const switcher = screen.getByLabelText("Switch project");
+    await user.selectOptions(switcher, PROJECTS[1]!.id);
+    const confirm = await screen.findByRole("dialog", { name: "Discard unsaved changes?" });
+    await user.click(within(confirm).getByRole("button", { name: "Keep editing" }));
+    expect(switcher).toHaveValue(PROJECTS[0]!.id);
+    expect(document.querySelector('[data-update-pending="true"]')).not.toBeNull();
+    await user.click(within(toolbar).getByRole("button", { name: "New study" }));
+    expect(await screen.findByLabelText("Study title")).toHaveValue("Draft checkout");
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    expect(document.querySelector('[data-update-pending="true"]')).toBeNull();
+    await user.selectOptions(switcher, PROJECTS[1]!.id);
+    await waitFor(() => expect(screen.getByLabelText("Switch project")).toHaveValue(PROJECTS[1]!.id));
+    expect(fake.calls.api.filter(r => r.method === "POST" && r.path.endsWith("/design/studies"))).toHaveLength(0);
+  });
+
+  it("keeps the active Brief step when a previous step finishes creating a study", async () => {
+    const user = userEvent.setup();
+    const project_id = PROJECTS[0]!.id;
+    const brief = makeBrief({ project_id, graph: { nodes: [], edges: [] }, workspace: {
+      steps: [{ id: "first", title: "First" }, { id: "payment", title: "Payment" }],
+    } });
+    const study = makeStudy({ project_id });
+    const base = `/api/v1/projects/${project_id}`;
+    const briefPath = `${base}/briefs/${brief.id}`;
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const fallback = apiForProjects();
+    const {fake} = await renderAuthenticated({
+      session: shellSession({ role: "manager", scopes: ["project:read", "design:read", "design:write"] }),
+      apiHandler: async request => {
+        const path = request.path.split("?")[0]!;
+        if (request.method === "POST" && path === `${briefPath}/design-studies`) {
+          await pending;
+          return ok({ study, brief_link: {
+            project_id, brief_id: brief.id, study_id: study.id, brief_revision: brief.revision,
+            node_id: "payment", screen: "steps", target_available: true, broken: false,
+          } });
+        }
+        if (path === briefPath) return ok(brief);
+        if (path.startsWith(`${briefPath}/`)) return ok({ items: [], has_more: false });
+        return fallback(request);
+      },
+    }, { initialLabel: "brief" });
+    await screen.findByRole("button", {name: /Switch project .*Checkout Revamp/});
+    fake.emit("atrium://deep-link", { window: "brief", project_id, brief_id: brief.id,
+      brief_revision: brief.revision, node_id: "payment", screen: "steps" });
+    await user.click(await screen.findByRole("button", { name: "Create design study" }));
+    await waitFor(() => expect(fake.calls.api.filter(r => r.method === "POST" && r.path.endsWith("/design-studies"))).toHaveLength(1));
+    await user.click(document.querySelector('[data-brief-step-id="first"]')!);
+    await act(async () => { finish(); await pending; });
+    expect(document.querySelector('[data-brief-step-editor="first"]')).toBeVisible();
+    expect(fake.calls.api.some(r => r.path.includes(`/design/studies/${study.id}`))).toBe(false);
+    expect(screen.getByRole("button", {name: "Create design study"})).toBeEnabled();
+  });
+
+  it("creates a study from Brief and returns through its persisted link without submitting a review or merge", async () => {
+    const user = userEvent.setup();
+    const project_id = PROJECTS[0]!.id;
+    const brief = makeBrief({project_id, graph: { nodes: [], edges: [] }, workspace: {
+      steps: [{id: "first", title: "First"}, {id: "payment", title: "Payment"}],
+    }});
+    const study = makeStudy({project_id});
+    const variant = makeSecondVariant();
+    const base = `/api/v1/projects/${project_id}`;
+    const briefPath = `${base}/briefs/${brief.id}`;
+    const studyPath = `${base}/design/studies/${study.id}`;
+    let saved: Record<string, unknown> | undefined;
+    const keys: (string | undefined)[] = [];
+    const {fake} = await renderAuthenticated({session: shellSession({role: "manager", scopes: ["project:read", "design:read", "design:write"]}), apiHandler: apiForProjects(request => {
+      const path = request.path.split("?")[0]!;
+      if (request.method === "POST" && path === `${briefPath}/design-studies`) {
+        keys.push(request.idempotency_key);
+        if (keys.length === 1) return { ...ok({ error: { code: "offline", message: "Offline" } }), status: 503 };
+        const body = typeof request.body === "string" ? JSON.parse(request.body) : request.body;
+        saved = {...body, project_id, brief_id: brief.id, study_id: study.id, variant_id: variant.id,
+          target_state: "available", target_available: true, broken: false, node_title: "Payment"};
+        return ok({ study, brief_link: saved });
+      }
+      if (request.method !== "GET") return;
+      if (path === briefPath) return ok(brief);
+      if (path === studyPath) return ok(study);
+      if (path === `${studyPath}/brief-link`) return ok(saved);
+      if (path === `${studyPath}/rounds`) return ok({items: [makeRound()], has_more: false});
+      if (path === `${studyPath}/variants`) return ok({items: [makeVariant(), variant], has_more: false});
+      if (path === `${studyPath}/decision-handoff`) return;
+      if (path.startsWith(`${studyPath}/`) || path.startsWith(`${briefPath}/`)) return ok({items: [], has_more: false});
+    })}, {initialLabel: "brief"});
+    await screen.findByRole("button", {name: /Switch project .*Checkout Revamp/});
+    fake.emit("atrium://deep-link", {window: "brief", project_id, brief_id: brief.id,
+      brief_revision: brief.revision, node_id: "payment", screen: "steps"});
+    await user.click(await screen.findByRole("button", {name: "Create design study"}));
+    await waitFor(() => expect(keys).toEqual([expect.any(String)]));
+    await user.click(await screen.findByRole("button", {name: "Create design study"}));
+    const back = await screen.findByRole("link", {name: "Back to Brief step: Payment"});
+    expect(keys).toEqual([keys[0], keys[0]]);
+    expect(saved).toMatchObject({brief_revision: brief.revision, node_id: "payment", screen: "steps",
+      state: {selected_node_ids: ["payment"], selected_sketch_id: null}});
+    expect(back.getAttribute("href")).toContain(`variant_id=${variant.id}`);
+    await user.click(back);
+    const open = await screen.findByRole("link", {name: "Open design study"});
+    expect(open.closest('[data-brief-step-editor="payment"]')).toBeVisible();
+    await user.click(open);
+    await screen.findByRole("link", {name: "Back to Brief step: Payment"});
+    expect(document.querySelector(`[data-variant-id="${variant.id}"]`)).toHaveAttribute("data-variant-selected", "true");
+    expect(fake.calls.api.filter(r => r.method !== "GET" && r.path.startsWith(base))).toEqual([
+      expect.objectContaining({method: "POST", path: `${briefPath}/design-studies`, idempotency_key: keys[0]}),
+      expect.objectContaining({method: "POST", path: `${briefPath}/design-studies`, idempotency_key: keys[0]}),
+    ]);
+  });
+
+  it("drops a Brief URL for an unavailable project before loading project resources", async () => {
+    const foreign = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f99";
+    const briefId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f98";
+    const previousUrl = window.location.href;
+    window.history.replaceState({}, "", `?window=brief&project_id=${foreign}&brief_id=${briefId}&node_id=task`);
+    try {
+      const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() }, { initialLabel: "brief" });
+      await screen.findByRole("button", {name: "Switch project (current: Checkout Revamp)"});
+      expect(await screen.findByRole("heading", {name: "Project contents"})).toBeVisible();
+      expect(fake.calls.api.filter(r => r.path.includes(foreign) || r.path.includes(briefId))).toEqual([]);
+    } finally {
+      window.history.replaceState({}, "", previousUrl);
+    }
+  });
+
+  it("opens a Brief URL for the second available project and clears the target on project switch", async () => {
+    const user = userEvent.setup();
+    const secondProjectId = PROJECTS[1]!.id;
+    const briefId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e99";
+    const brief = {
+      id: briefId,
+      project_id: secondProjectId,
+      title: "Billing brief",
+      description: "Billing flow",
+      schema_version: 1,
+      revision: 1,
+      status: "draft",
+      graph: {
+        nodes: [
+          {
+            id: "task",
+            kind: "task",
+            title: "Billing task",
+            text: "Do billing work",
+            x: 0.4,
+            y: 0.5,
+            acceptance_criteria: [],
+            dependencies: [],
+          },
+        ],
+        edges: [],
+      },
+      sketches: [],
+      created_at: "2026-12-15T10:00:00.000Z",
+      updated_at: "2026-12-15T10:05:00.000Z",
+    };
+    const originalUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    window.history.replaceState(
+      {},
+      "",
+      `/?window=brief&project_id=${secondProjectId}&brief_id=${briefId}&brief_revision=1&node_id=task&screen=brief_editor&selected_node_ids=task,missing&selected_sketch_id=bad%20id`,
+    );
+    try {
+      const { fake } = await renderAuthenticated(
+        {
+          apiHandler: apiForProjects((request) => {
+            const url = new URL(request.path, "http://localhost");
+            if (request.method === "GET" && /^\/api\/v1\/projects\/[^/]+\/briefs$/.test(url.pathname)) {
+              const projectId = url.pathname.split("/")[4];
+              return ok({
+                items: projectId === secondProjectId ? [brief] : [],
+                next_cursor: null,
+                has_more: false,
+              });
+            }
+            if (
+              request.method === "GET" &&
+              url.pathname === `/api/v1/projects/${secondProjectId}/briefs/${briefId}`
+            ) {
+              return ok(brief);
+            }
+            if (
+              request.method === "GET" &&
+              /^\/api\/v1\/projects\/[^/]+\/briefs\/[^/]+\/(revisions|links|reviews)$/.test(
+                url.pathname,
+              )
+            ) {
+              return ok({ items: [], next_cursor: null, has_more: false });
+            }
+            return undefined;
+          }),
+        },
+        { initialLabel: "brief" },
+      );
+
+      expect(
+        await screen.findByRole("button", {
+          name: "Switch project (current: Billing Portal)",
+        }),
+      ).toBeInTheDocument();
+      const canvas = await screen.findByLabelText("Brief graph canvas");
+      await waitFor(() =>
+        expect(canvas.querySelector('[data-node-id="task"]')).toHaveAttribute(
+          "data-selected",
+          "true",
+        ),
+      );
+      expect(
+        fake.calls.api.some(
+          (request) =>
+            request.path === `/api/v1/projects/${secondProjectId}/briefs/${briefId}`,
+        ),
+      ).toBe(true);
+      expect(
+        fake.calls.api.some(
+          (request) =>
+            request.path ===
+            `/api/v1/projects/${PROJECTS[0]!.id}/briefs/${briefId}`,
+        ),
+      ).toBe(false);
+
+      await user.click(
+        screen.getByRole("button", { name: "Switch project (current: Billing Portal)" }),
+      );
+      await user.click(await screen.findByRole("menuitemradio", { name: "Checkout Revamp" }));
+      expect(await screen.findByRole("heading", { name: "Project contents" })).toBeInTheDocument();
+      expect(screen.queryByLabelText("Brief graph canvas")).toBeNull();
+      expect(screen.queryByText("The linked Brief is no longer available.")).toBeNull();
+    } finally {
+      window.history.replaceState({}, "", originalUrl);
+    }
+  });
+
+  it("reopens the exact persisted Brief selection through the native deep-link event path", async () => {
+    const secondProjectId = PROJECTS[1]!.id;
+    const briefId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e98";
+    const studyId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e97";
+    const variantId = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e96";
+    const brief = {
+      id: briefId,
+      project_id: secondProjectId,
+      title: "Billing brief",
+      description: "Billing flow",
+      schema_version: 1,
+      revision: 1,
+      status: "draft",
+      graph: {
+        nodes: [
+          {
+            id: "task",
+            kind: "task",
+            title: "Billing task",
+            text: "Do billing work",
+            x: 0.4,
+            y: 0.5,
+            acceptance_criteria: [],
+            dependencies: [],
+          },
+          {
+            id: "sk",
+            kind: "sketch",
+            title: "Billing sketch",
+            text: "",
+            x: 0.6,
+            y: 0.4,
+            acceptance_criteria: [],
+            dependencies: [],
+            sketch_id: "sketch-1",
+          },
+          {
+            id: "goal",
+            kind: "goal",
+            title: "Billing goal",
+            text: "Goal",
+            x: 0.2,
+            y: 0.2,
+            acceptance_criteria: [],
+            dependencies: [],
+          },
+        ],
+        edges: [],
+      },
+      sketches: [
+        {
+          id: "sketch-1",
+          title: "Billing screen",
+          canvas_width: 640,
+          canvas_height: 480,
+          shapes: [],
+        },
+      ],
+      created_at: "2026-12-15T10:00:00.000Z",
+      updated_at: "2026-12-15T10:05:00.000Z",
+    };
+    const { fake } = await renderAuthenticated(
+      {
+        apiHandler: apiForProjects((request) => {
+          const url = new URL(request.path, "http://localhost");
+          if (request.method === "GET" && /^\/api\/v1\/projects\/[^/]+\/briefs$/.test(url.pathname)) {
+            const projectId = url.pathname.split("/")[4];
+            return ok({
+              items: projectId === secondProjectId ? [brief] : [],
+              next_cursor: null,
+              has_more: false,
+            });
+          }
+          if (
+            request.method === "GET" &&
+            url.pathname === `/api/v1/projects/${secondProjectId}/briefs/${briefId}`
+          ) {
+            return ok(brief);
+          }
+          if (
+            request.method === "GET" &&
+            /^\/api\/v1\/projects\/[^/]+\/briefs\/[^/]+\/(revisions|links|reviews)$/.test(
+              url.pathname,
+            )
+          ) {
+            return ok({ items: [], next_cursor: null, has_more: false });
+          }
+          return undefined;
+        }),
+      },
+      { initialLabel: "brief" },
+    );
+    await screen.findByRole("button", { name: "Switch project (current: Checkout Revamp)" });
+    fake.emit("atrium://deep-link", {
+      window: "brief",
+      project_id: secondProjectId,
+      brief_id: briefId,
+      brief_revision: 1,
+      node_id: "task",
+      screen: "brief_editor",
+      study_id: studyId,
+      variant_id: variantId,
+      selected_node_ids: ["task", "sk"],
+      selected_sketch_id: "sketch-1",
+    });
+    expect(
+      await screen.findByRole("button", { name: "Switch project (current: Billing Portal)" }),
+    ).toBeInTheDocument();
+    const canvas = await screen.findByLabelText("Brief graph canvas");
+    await waitFor(() => {
+      expect(canvas.querySelector('[data-node-id="task"]')).toHaveAttribute("data-selected", "true");
+      expect(canvas.querySelector('[data-node-id="sk"]')).toHaveAttribute("data-selected", "true");
+      expect(canvas.querySelector('[data-node-id="goal"]')).toHaveAttribute("data-selected", "false");
+    });
+    expect(screen.getByText("2 selected")).toBeInTheDocument();
+    const editor = document.querySelector('[data-brief-workspace-view="editor"]');
+    expect(editor).toHaveAttribute("data-brief-screen", "brief_editor");
+    expect(editor).toHaveAttribute("data-brief-linked-study", studyId);
+    expect(editor).toHaveAttribute("data-brief-linked-variant", variantId);
+    expect(fake.calls.windowOpen).toEqual([]);
   });
 
   it("switches modules in the current window from the activity rail without opening windows", async () => {
@@ -1056,10 +1434,87 @@ describe("Runtime desktop shell (auth-gated Tauri shell)", () => {
     fake.emit("atrium://deep-link", { window: "javascript:alert(1)", task_id: "../../etc" });
     fake.emit("atrium://check-updates", null);
     expect(fake.calls.windowOpen.length).toBe(beforeMalicious);
-    await waitFor(() => {
-      expect(statusText()).toContain("Check for updates");
+    const updates = await screen.findByRole("dialog", { name: "Check for updates" });
+    expect(await within(updates).findByText(/This build has no signed update channel/)).toBeVisible();
+    expect(within(updates).queryByRole("button", { name: /install/i })).toBeNull();
+    expect(updates).not.toHaveTextContent("P6-07");
+  });
+
+  it("checks from Settings, shows signed notes as text and installs only the confirmed offer", async () => {
+    const user = userEvent.setup();
+    const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() });
+    const checked = {
+      configured: true, current_version: "0.1.3", channel: "dev", status: "update_available",
+      offer: { id: "pinned-by-rust", version: "0.1.4", notes: "New previews <b>safe</b>", size_bytes: 5555555 },
+    };
+    const check = vi.fn(async () => checked);
+    const install = vi.fn(async () => { throw { code: "update_hash_mismatch", message: "private details" }; });
+    fake.bridge.updaterCheck = check;
+    fake.bridge.updaterInstall = install;
+    const profiles = structuredClone(fake.state.profiles);
+    await user.click(screen.getByRole("button", { name: "Account: Erik Bolya" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    expect(check).not.toHaveBeenCalled();
+    await user.click(within(settings).getByRole("button", { name: "Check for updates" }));
+    const dialog = await screen.findByRole("dialog", { name: "Check for updates" });
+    expect(await within(dialog).findByText("New previews <b>safe</b>")).toBeVisible();
+    expect(dialog).toHaveTextContent("0.1.3");
+    expect(dialog).toHaveTextContent("0.1.4");
+    expect(dialog).toHaveTextContent("Development");
+    expect(dialog.querySelector("b")).toBeNull();
+    expect(install).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    expect(install).not.toHaveBeenCalled();
+    await user.click(within(settings).getByRole("button", { name: "Check for updates" }));
+    const installButton = await screen.findByRole("button", { name: "Install and restart" });
+    expect(installButton).toBeDisabled();
+    await user.click(screen.getByRole("checkbox", { name: /saved my work/i }));
+    await user.click(installButton);
+    expect(install).toHaveBeenCalledExactlyOnceWith("pinned-by-rust");
+    const error = await screen.findByRole("alert");
+    expect(error).toHaveTextContent("update_hash_mismatch");
+    expect(error).not.toHaveTextContent("private details");
+    expect(screen.queryByRole("button", { name: "Install and restart" })).toBeNull();
+    expect(fake.state.profiles).toEqual(profiles);
+    expect(fake.calls.logouts).toHaveLength(0);
+    expect(fake.calls.externalOpen).toHaveLength(0);
+  });
+
+  it("checks updates once from the Czech tray even when signed out and ignores a closed check", async () => {
+    const user = userEvent.setup();
+    const fake = createFakeRuntime({ initialAuth: "signed_out", settings: { locale: "cs" } });
+    const current = {
+      configured: true, current_version: "0.1.3", channel: "stable", status: "updater_current", offer: null,
+    };
+    let finish!: (value: typeof current) => void;
+    const check = vi.fn(async () => current).mockImplementationOnce(
+      () => new Promise<typeof current>((resolve) => { finish = resolve; }),
+    );
+    fake.bridge.updaterCheck = check;
+    render(<App runtime={fake.runtime} initialSettings={fake.state.settings} initialLabel="hub" locale="cs" />);
+    act(() => {
+      fake.emit("atrium://check-updates", null);
+      fake.emit("atrium://check-updates", null);
     });
-    expect(statusText()).toContain("updater_not_configured");
+    const dialog = await screen.findByRole("dialog", { name: "Zkontrolovat aktualizace" });
+    expect(within(dialog).getByText("Hledám aktualizace…")).toBeVisible();
+    expect(check).toHaveBeenCalledTimes(1);
+    await user.keyboard("{Escape}");
+    await act(async () => finish(current));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => fake.emit("atrium://check-updates", null));
+    expect(await screen.findByText("Používáte nejnovější verzi.")).toBeVisible();
+    expect(check).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not start a second tray check in another WebView", async () => {
+    const { fake } = await renderAuthenticated({ apiHandler: apiForProjects() }, { initialLabel: "brief" });
+    const check = vi.fn();
+    fake.bridge.updaterCheck = check;
+    act(() => fake.emit("atrium://check-updates", null));
+    expect(check).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "Check for updates" })).toBeNull();
   });
 
   it("switches profiles from the account menu and shows profile switching", async () => {

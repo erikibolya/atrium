@@ -25,8 +25,8 @@ use atrium_core::design::{
 };
 use serde_json::{Map, Value, json};
 use sqlx::types::Json;
-use sqlx::{Postgres, Row, Transaction};
-use time::{Duration, OffsetDateTime};
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -42,7 +42,7 @@ use crate::queue::rows::{EVENT_COLUMNS, map_event_row};
 use crate::queue::{
     AppendWorkerEventsRequest, CommandCompletionStatus, CommandStatus, CompleteCommandRequest,
     CompletionOutcome, DEFAULT_LEASE_TTL, EventBatchAck, LeaseRenewal, MAX_EVENT_BATCH_SIZE,
-    MAX_LEASE_EXTEND, NewEvent, QueueActor, append_event_in_tx,
+    NewEvent, QueueActor, QueueConfig, append_event_in_tx,
     record_audit_in_tx as record_queue_audit_in_tx,
 };
 
@@ -50,7 +50,7 @@ use crate::queue::{
 pub(crate) struct ClaimedDesignRender {
     pub command_id: Uuid,
     pub project_id: Uuid,
-    pub task_id: Uuid,
+    pub task_id: Option<Uuid>,
     pub idempotency_key: String,
     pub attempt: u32,
     pub lease_id: Uuid,
@@ -64,7 +64,7 @@ pub(crate) struct ClaimedDesignRender {
 struct CommandLeaseRow {
     id: Uuid,
     project_id: Uuid,
-    task_id: Uuid,
+    task_id: Option<Uuid>,
     status: String,
     worker_id: Option<Uuid>,
     lease_id: Option<Uuid>,
@@ -85,11 +85,13 @@ async fn lock_command_row(
     command_id: Uuid,
 ) -> Result<Option<(CommandLeaseRow, String, String)>, QueueError> {
     let row = sqlx::query(
-        "SELECT id, project_id, task_id, kind, status, worker_id, lease_id, lease_expires_at, \
+        "SELECT id, project_id, task_id, kind, status, worker_id, lease_id, \
+         command_lease_deadline(lease_expires_at, lease_renewed_at, $2) AS lease_expires_at, \
          lease_token_hash, attempt, result, finished_at, idempotency_key, payload \
          FROM worker_commands WHERE id = $1 FOR UPDATE",
     )
     .bind(command_id)
+    .bind(DEFAULT_LEASE_TTL)
     .fetch_optional(tx.as_mut())
     .await?;
     let Some(row) = row else {
@@ -200,7 +202,7 @@ pub(crate) async fn claim_design_render_if_next(
     }
     let mut tx = state.pool().begin().await?;
     let worker_row = sqlx::query(
-        "SELECT id, capacity_slots, capacity_override, revoked_at FROM workers \
+        "SELECT id, capacity_slots, capacity_override, revoked_at, stale_build, capabilities FROM workers \
          WHERE id = $1 FOR UPDATE",
     )
     .bind(worker_id)
@@ -213,6 +215,11 @@ pub(crate) async fn claim_design_render_if_next(
     if revoked_at.is_some() {
         return Err(QueueError::WorkerRevoked);
     }
+    if worker_row.try_get::<bool, _>("stale_build")? {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let capabilities: Value = worker_row.try_get("capabilities")?;
     let capacity_slots: i32 = worker_row.try_get("capacity_slots")?;
     let capacity_override: Option<i32> = worker_row.try_get("capacity_override")?;
     let capacity_limit = crate::queue::effective_capacity_limit(
@@ -225,10 +232,12 @@ pub(crate) async fn claim_design_render_if_next(
     }
     let active_leases: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM worker_commands \
-         WHERE worker_id = $1 AND status IN ('claimed', 'running') AND lease_expires_at > $2",
+         WHERE worker_id = $1 AND status IN ('claimed', 'running') \
+           AND command_lease_deadline(lease_expires_at, lease_renewed_at, $3) > $2",
     )
     .bind(worker_id)
     .bind(now)
+    .bind(DEFAULT_LEASE_TTL)
     .fetch_one(tx.as_mut())
     .await?;
     if active_leases >= i64::from(capacity_limit) {
@@ -240,14 +249,23 @@ pub(crate) async fn claim_design_render_if_next(
         "WHERE c.status = 'queued' ",
         "AND c.project_id = ANY($1) ",
         "AND c.kind = ANY($2) ",
+        // Filter before LIMIT so an incompatible adapter cannot block another job.
+        "AND (c.kind <> 'design.render' OR ($3::jsonb->'renderers') @> ",
+        "jsonb_build_array(jsonb_build_object('name',c.payload->>'adapter',",
+        "'protocol_versions',jsonb_build_array($4::bigint)))) ",
         "AND EXISTS (SELECT 1 FROM projects p WHERE p.id = c.project_id AND p.status = 'active') ",
-        "AND COALESCE((SELECT pl.state FROM project_loops pl WHERE pl.project_id = c.project_id), 'active') = 'active' ",
+        "AND NOT EXISTS (SELECT 1 FROM project_loops pl WHERE pl.project_id = c.project_id ",
+        " AND (pl.state <> 'active' OR pl.only_task_id IS NOT NULL)) ",
         "ORDER BY c.priority DESC, c.created_at ASC, c.id ASC ",
         "FOR UPDATE OF c SKIP LOCKED LIMIT 1"
     );
     let candidate = sqlx::query(sqlx::AssertSqlSafe(candidate_sql))
         .bind(allowed_project_ids)
         .bind(kind_whitelist)
+        .bind(capabilities)
+        .bind(i64::from(
+            atrium_contracts::renderer::RENDERER_PROTOCOL_VERSION,
+        ))
         .fetch_optional(tx.as_mut())
         .await?;
     let Some(candidate) = candidate else {
@@ -263,7 +281,10 @@ pub(crate) async fn claim_design_render_if_next(
     let (row, kind, payload_text) = lock_command_row(&mut tx, command_id)
         .await?
         .ok_or_else(|| QueueError::Internal("command reload"))?;
-    if kind != "design.render" || row.status != "queued" {
+    if kind != "design.render"
+        || row.status != "queued"
+        || !crate::queue::tx::loop_permits_claim_in_tx(&mut tx, row.project_id, None, now).await?
+    {
         tx.rollback().await?;
         return Ok(None);
     }
@@ -355,7 +376,7 @@ pub(crate) async fn claim_design_render_if_next(
         }),
         now,
     )
-    .with_links(Some(row.task_id), None, Some(worker_id))
+    .with_links(row.task_id, None, Some(worker_id))
     .with_resource("design_render_job", job.id.to_string(), None);
     append_event_in_tx(&mut tx, &event).await?;
     tx.commit().await?;
@@ -376,18 +397,20 @@ pub(crate) async fn claim_design_render_if_next(
 /// Recovers expired `design.render` leases as infrastructure failures (no task attempt consumed).
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn recover_expired_design_render_jobs(
-    state: &AppState,
+    pool: &PgPool,
     now: OffsetDateTime,
 ) -> Result<(), QueueError> {
     loop {
-        let mut tx = state.pool().begin().await?;
+        let mut tx = pool.begin().await?;
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM worker_commands \
              WHERE kind = 'design.render' AND status IN ('claimed', 'running') \
-               AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1 \
-             ORDER BY lease_expires_at ASC, id ASC LIMIT 25 FOR UPDATE SKIP LOCKED",
+               AND command_lease_deadline(lease_expires_at, lease_renewed_at, $2) <= $1 \
+             ORDER BY command_lease_deadline(lease_expires_at, lease_renewed_at, $2), id \
+             LIMIT 25 FOR UPDATE SKIP LOCKED",
         )
         .bind(now)
+        .bind(DEFAULT_LEASE_TTL)
         .fetch_all(tx.as_mut())
         .await?;
         if ids.is_empty() {
@@ -514,7 +537,7 @@ pub(crate) async fn recover_expired_design_render_jobs(
                     }),
                     now,
                 )
-                .with_links(Some(study.task_id), None, None)
+                .with_links(study.task_id, None, None)
                 .with_resource("design_render_job", job.id.to_string(), None);
                 append_event_in_tx(&mut tx, &event).await?;
                 record_queue_audit_in_tx(
@@ -555,19 +578,7 @@ pub(crate) async fn renew_design_render_lease(
     if lease_token.trim().is_empty() {
         return Err(QueueError::LeaseLost);
     }
-    let max_ms = u64::try_from(MAX_LEASE_EXTEND.whole_milliseconds().max(1)).unwrap_or(u64::MAX);
-    let extend_ms = extend_ms.unwrap_or_else(|| {
-        u64::try_from(DEFAULT_LEASE_TTL.whole_milliseconds().max(1)).unwrap_or(1)
-    });
-    if extend_ms == 0 || extend_ms > max_ms {
-        return Err(QueueError::Validation(
-            "Lease extension is outside the allowed range.",
-        ));
-    }
-    let extend = Duration::milliseconds(
-        i64::try_from(extend_ms)
-            .map_err(|_| QueueError::Validation("Lease extension is too large."))?,
-    );
+    let expires_at = QueueConfig::default().renewed_lease_expiry(now, extend_ms)?;
     let mut tx = state.pool().begin().await?;
     let Some((row, kind, _payload)) = lock_command_row(&mut tx, command_id).await? else {
         return Err(QueueError::LeaseLost);
@@ -575,11 +586,6 @@ pub(crate) async fn renew_design_render_lease(
     if kind != "design.render" || !lease_is_valid(&row, worker_id, lease_id, lease_token, now) {
         return Err(QueueError::LeaseLost);
     }
-    let current_expiry = row.lease_expires_at.ok_or(QueueError::LeaseLost)?;
-    let expires_at = current_expiry
-        .max(now)
-        .checked_add(extend)
-        .ok_or(QueueError::Validation("Lease extension is out of range."))?;
     let result = sqlx::query(
         "UPDATE worker_commands SET lease_expires_at = $1, updated_at = $2 \
          WHERE id = $3 AND kind = 'design.render' AND status IN ('claimed', 'running') \
@@ -700,7 +706,7 @@ pub(crate) async fn append_design_render_events(
             payload,
             occurred_at,
         )
-        .with_links(Some(row.task_id), None, Some(request.worker_id))
+        .with_links(row.task_id, None, Some(request.worker_id))
         .with_worker_command(row.id, worker_seq)
         .with_resource(resource.0, resource.1, None)
         .with_dedupe_key(format!("worker_event:{}:{worker_seq}", row.id));
@@ -767,7 +773,7 @@ fn render_request_for_job(job: &crate::design::model::RenderJobRecord) -> Render
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-async fn fail_job_in_tx(
+pub(super) async fn fail_job_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     job: &crate::design::model::RenderJobRecord,
     study: &crate::design::model::StudyRecord,
@@ -788,12 +794,12 @@ async fn fail_job_in_tx(
         0,
         MAX_RENDER_TASK_ATTEMPTS,
     );
-    let infra_attempts = if first.class.is_infrastructure() {
+    let infra_attempts = if !cancelled && first.class.is_infrastructure() {
         job.infrastructure_attempts.saturating_add(1)
     } else {
         job.infrastructure_attempts
     };
-    let task_attempts = if first.class.is_infrastructure() {
+    let task_attempts = if cancelled || first.class.is_infrastructure() {
         job.task_attempts
     } else {
         job.task_attempts.saturating_add(1)
@@ -891,7 +897,7 @@ async fn fail_job_in_tx(
         event_payload,
         now,
     )
-    .with_links(Some(job.task_id), None, actor_worker)
+    .with_links(job.task_id, None, actor_worker)
     .with_resource("design_render_job", job.id.to_string(), None);
     append_event_in_tx(tx, &event).await?;
     record_queue_audit_in_tx(
@@ -1427,7 +1433,7 @@ pub(crate) async fn complete_design_render_command(
                 payload,
                 now,
             )
-            .with_links(Some(job.task_id), None, Some(request.worker_id))
+            .with_links(job.task_id, None, Some(request.worker_id))
             .with_resource("design_variant", variant_id.to_string(), Some(1));
             append_event_in_tx(&mut tx, &event).await?;
         }
@@ -1450,7 +1456,7 @@ pub(crate) async fn complete_design_render_command(
             }),
             now,
         )
-        .with_links(Some(job.task_id), None, Some(request.worker_id))
+        .with_links(job.task_id, None, Some(request.worker_id))
         .with_resource("design_render_job", job.id.to_string(), None);
         append_event_in_tx(&mut tx, &round_event).await?;
         record_queue_audit_in_tx(

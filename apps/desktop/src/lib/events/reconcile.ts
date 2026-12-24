@@ -9,7 +9,7 @@
 
 import type { QueryClient } from "@tanstack/react-query";
 
-import type { EventEnvelope } from "./types";
+import { KNOWN_EVENT_TYPES, type EventEnvelope } from "./types";
 
 export const queryKeys = {
   projects: ["projects"] as const,
@@ -20,6 +20,7 @@ export const queryKeys = {
   taskChildren: (taskId: string) => ["task-children", taskId] as const,
   taskRuns: (taskId: string) => ["task-runs", taskId] as const,
   projectRuns: (projectId: string) => ["project-runs", projectId] as const,
+  roster: (projectId: string) => ["roster", projectId] as const,
   run: (runId: string) => ["run", runId] as const,
   runEvidence: (runId: string) => ["run-evidence", runId] as const,
   runEvents: (runId: string) => ["run-events", runId] as const,
@@ -27,8 +28,17 @@ export const queryKeys = {
   needsAttention: (projectId?: string) =>
     projectId ? (["needs-attention", projectId] as const) : (["needs-attention"] as const),
   design: (projectId: string) => ["design", projectId] as const,
+  designActivity: (projectId: string) => ["design-activity", projectId] as const,
   knowledge: (projectId: string) => ["knowledge", projectId] as const,
   metrics: (projectId: string) => ["metrics", projectId] as const,
+  budgetStatus: (projectId: string, taskId?: string | null) =>
+    ["hub", "budget-status", projectId, taskId ?? null] as const,
+  budgetStatusProject: (projectId: string) =>
+    ["hub", "budget-status", projectId] as const,
+  environments: (projectId: string) => ["environments", projectId] as const,
+  taskDeployments: (taskId: string) => ["task-deployments", taskId] as const,
+  taskDeploymentsAll: ["task-deployments"] as const,
+  readyWait: (projectId: string) => ["ready-wait", projectId] as const,
 };
 
 export interface ReconcileOptions {
@@ -69,7 +79,78 @@ export class RealtimeQueryBridge {
     }
 
     const projectId = event.project_id ?? null;
+    const payloadProjectId =
+      typeof event.payload.project_id === "string" ? event.payload.project_id : null;
+    const readyWaitProjectId = projectId ?? payloadProjectId;
     const resource = event.resource;
+    // Ready-wait diagnostics depend on task/run/budget/review/schedule/worker state, and most of
+    // that state changes emit no ready-incident event. Refresh the diagnostics for any
+    // project-scoped event; incident events are handled once in their dedicated case below.
+    if (
+      readyWaitProjectId &&
+      KNOWN_EVENT_TYPES.has(event.type) &&
+      event.type !== "supervisor.ready_incident_opened" &&
+      event.type !== "supervisor.ready_incident_resolved"
+    ) {
+      this.invalidate(queryKeys.readyWait(readyWaitProjectId));
+    }
+    // AT-S16: environment/deployment/candidate events reconcile the Environment Management
+    // queries and task deployment summaries (SSE live updates).
+    if (event.type.startsWith("environment.") || event.type.startsWith("checkout.sync_")) {
+      if (projectId) {
+        this.invalidate(queryKeys.environments(projectId));
+        this.invalidate(queryKeys.needsAttention(projectId));
+        this.invalidate(queryKeys.needsAttention());
+      }
+      // Server payloads carry `task_id` for direct task deployments/checkout sync and `task_ids`
+      // for candidate/rollback deployments. Always invalidate the task-deployment summary prefix
+      // as well so summaries reconcile from actual server events even when a deployment touches
+      // multiple tasks or linked snapshots.
+      const taskIds = new Set<string>();
+      if (typeof event.payload.task_id === "string" && event.payload.task_id.length > 0) {
+        taskIds.add(event.payload.task_id);
+      }
+      if (Array.isArray(event.payload.task_ids)) {
+        for (const taskId of event.payload.task_ids) {
+          if (typeof taskId === "string" && taskId.length > 0) taskIds.add(taskId);
+        }
+      }
+      for (const taskId of taskIds) {
+        this.invalidate(queryKeys.taskDeployments(taskId));
+        this.invalidate(queryKeys.task(taskId));
+      }
+      this.invalidate(queryKeys.taskDeploymentsAll);
+      if (event.type === "checkout.sync_completed" || event.type === "checkout.sync_failed") {
+        if (projectId) {
+          this.invalidate(queryKeys.board(projectId));
+        }
+      }
+      return;
+    }
+    // Design lifecycle/generation/render events all reconcile the design caches and the
+    // authoritative activity rail projection; new additive `design.*` event types stay covered.
+    if (event.type.startsWith("design.")) {
+      if (projectId) {
+        this.invalidate(queryKeys.design(projectId));
+        this.invalidate(queryKeys.designActivity(projectId));
+      }
+      if (event.type === "design.handoff_created") {
+        if (projectId) {
+          this.invalidate(queryKeys.board(projectId));
+          this.invalidate(queryKeys.needsAttention(projectId));
+          this.invalidate(queryKeys.needsAttention());
+        }
+        const implementationTaskId =
+          typeof event.payload.implementation_task_id === "string"
+            ? event.payload.implementation_task_id
+            : null;
+        if (implementationTaskId) {
+          this.invalidate(queryKeys.task(implementationTaskId));
+          this.invalidate(queryKeys.taskChildren(implementationTaskId));
+        }
+      }
+      return;
+    }
     switch (event.type) {
       case "task.deleted": {
         const taskId =
@@ -121,6 +202,8 @@ export class RealtimeQueryBridge {
         if (projectId) {
           this.invalidate(queryKeys.board(projectId));
           this.invalidate(queryKeys.projectRuns(projectId));
+          if (event.type !== "run.event") this.invalidate(queryKeys.roster(projectId));
+          this.invalidate(queryKeys.needsAttention(projectId));
         }
         break;
       }
@@ -146,17 +229,12 @@ export class RealtimeQueryBridge {
         if (projectId) {
           this.invalidate(queryKeys.board(projectId));
           this.invalidate(queryKeys.design(projectId));
+          this.invalidate(queryKeys.designActivity(projectId));
           this.invalidate(queryKeys.needsAttention(projectId));
         }
         if (resource && (resource.kind === "task" || resource.kind === "round")) {
           this.invalidate(queryKeys.task(resource.id));
         }
-        break;
-      }
-      case "design.study_created":
-      case "design.variant_ready":
-      case "design.decision_recorded": {
-        if (projectId) this.invalidate(queryKeys.design(projectId));
         break;
       }
       case "knowledge.proposed":
@@ -179,6 +257,14 @@ export class RealtimeQueryBridge {
         if (projectId) {
           this.invalidate(queryKeys.metrics(projectId));
           this.invalidate(queryKeys.board(projectId));
+          this.invalidate(queryKeys.budgetStatusProject(projectId));
+        }
+        break;
+      }
+      case "supervisor.ready_incident_opened":
+      case "supervisor.ready_incident_resolved": {
+        if (readyWaitProjectId) {
+          this.invalidate(queryKeys.readyWait(readyWaitProjectId));
         }
         break;
       }
@@ -221,12 +307,17 @@ export class RealtimeQueryBridge {
       "task-children",
       "task-runs",
       "project-runs",
+      "roster",
       "run",
       "run-evidence",
       "run-events",
       "design",
+      "design-activity",
       "knowledge",
       "metrics",
+      "environments",
+      "task-deployments",
+      "ready-wait",
       "needs-attention",
     ]);
     this.queryClient.removeQueries({

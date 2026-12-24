@@ -313,6 +313,21 @@ pub enum KnownEventType {
     /// Design study created.
     #[serde(rename = "design.study_created")]
     DesignStudyCreated,
+    /// Design generation job requested/queued.
+    #[serde(rename = "design.generation_requested")]
+    DesignGenerationRequested,
+    /// Design generation job claimed/started on a worker.
+    #[serde(rename = "design.generation_started")]
+    DesignGenerationStarted,
+    /// Design generation job completed and variants are ready.
+    #[serde(rename = "design.generation_completed")]
+    DesignGenerationCompleted,
+    /// Design generation job failed.
+    #[serde(rename = "design.generation_failed")]
+    DesignGenerationFailed,
+    /// Design generation job cancelled.
+    #[serde(rename = "design.generation_cancelled")]
+    DesignGenerationCancelled,
     /// Design variant rendered and ready.
     #[serde(rename = "design.variant_ready")]
     DesignVariantReady,
@@ -406,6 +421,12 @@ pub enum KnownEventType {
     /// Deploy-wide drain resumed.
     #[serde(rename = "supervisor.deploy_drain_resumed")]
     SupervisorDeployDrainResumed,
+    /// Long-waiting Ready work opened a supervisor incident.
+    #[serde(rename = "supervisor.ready_incident_opened")]
+    SupervisorReadyIncidentOpened,
+    /// Long-waiting Ready work incident resolved automatically.
+    #[serde(rename = "supervisor.ready_incident_resolved")]
+    SupervisorReadyIncidentResolved,
     /// Worker update requested.
     #[serde(rename = "worker.update_requested")]
     WorkerUpdateRequested,
@@ -439,6 +460,21 @@ pub enum KnownEventType {
     /// Checkout sync retry scheduled.
     #[serde(rename = "checkout.sync_retry_scheduled")]
     CheckoutSyncRetryScheduled,
+    /// Environment created.
+    #[serde(rename = "environment.created")]
+    EnvironmentCreated,
+    /// Environment updated.
+    #[serde(rename = "environment.updated")]
+    EnvironmentUpdated,
+    /// Environment deleted.
+    #[serde(rename = "environment.deleted")]
+    EnvironmentDeleted,
+    /// Environment deployment status changed or provider-confirmed.
+    #[serde(rename = "environment.deployment_status_changed")]
+    EnvironmentDeploymentStatusChanged,
+    /// Environment beta candidate manifest frozen.
+    #[serde(rename = "environment.candidate_created")]
+    EnvironmentCandidateCreated,
 }
 
 impl KnownEventType {
@@ -473,6 +509,11 @@ impl KnownEventType {
         Self::CaptureUpdated,
         Self::RoundCreated,
         Self::DesignStudyCreated,
+        Self::DesignGenerationRequested,
+        Self::DesignGenerationStarted,
+        Self::DesignGenerationCompleted,
+        Self::DesignGenerationFailed,
+        Self::DesignGenerationCancelled,
         Self::DesignVariantReady,
         Self::DesignDecisionRecorded,
         Self::KnowledgeProposed,
@@ -504,6 +545,8 @@ impl KnownEventType {
         Self::SupervisorDeployDrainDrained,
         Self::SupervisorDeployDrainTimedOut,
         Self::SupervisorDeployDrainResumed,
+        Self::SupervisorReadyIncidentOpened,
+        Self::SupervisorReadyIncidentResolved,
         Self::WorkerUpdateRequested,
         Self::WorkerUpdateVerified,
         Self::WorkerUpdateDraining,
@@ -515,6 +558,11 @@ impl KnownEventType {
         Self::CheckoutSyncSkipped,
         Self::CheckoutSyncFailed,
         Self::CheckoutSyncRetryScheduled,
+        Self::EnvironmentCreated,
+        Self::EnvironmentUpdated,
+        Self::EnvironmentDeleted,
+        Self::EnvironmentDeploymentStatusChanged,
+        Self::EnvironmentCandidateCreated,
     ];
 
     /// Returns the stable dotted lowercase wire name.
@@ -550,6 +598,11 @@ impl KnownEventType {
             Self::CaptureUpdated => "capture.updated",
             Self::RoundCreated => "round.created",
             Self::DesignStudyCreated => "design.study_created",
+            Self::DesignGenerationRequested => "design.generation_requested",
+            Self::DesignGenerationStarted => "design.generation_started",
+            Self::DesignGenerationCompleted => "design.generation_completed",
+            Self::DesignGenerationFailed => "design.generation_failed",
+            Self::DesignGenerationCancelled => "design.generation_cancelled",
             Self::DesignVariantReady => "design.variant_ready",
             Self::DesignDecisionRecorded => "design.decision_recorded",
             Self::KnowledgeProposed => "knowledge.proposed",
@@ -581,6 +634,8 @@ impl KnownEventType {
             Self::SupervisorDeployDrainDrained => "supervisor.deploy_drain_drained",
             Self::SupervisorDeployDrainTimedOut => "supervisor.deploy_drain_timed_out",
             Self::SupervisorDeployDrainResumed => "supervisor.deploy_drain_resumed",
+            Self::SupervisorReadyIncidentOpened => "supervisor.ready_incident_opened",
+            Self::SupervisorReadyIncidentResolved => "supervisor.ready_incident_resolved",
             Self::WorkerUpdateRequested => "worker.update_requested",
             Self::WorkerUpdateVerified => "worker.update_verified",
             Self::WorkerUpdateDraining => "worker.update_draining",
@@ -592,6 +647,11 @@ impl KnownEventType {
             Self::CheckoutSyncSkipped => "checkout.sync_skipped",
             Self::CheckoutSyncFailed => "checkout.sync_failed",
             Self::CheckoutSyncRetryScheduled => "checkout.sync_retry_scheduled",
+            Self::EnvironmentCreated => "environment.created",
+            Self::EnvironmentUpdated => "environment.updated",
+            Self::EnvironmentDeleted => "environment.deleted",
+            Self::EnvironmentDeploymentStatusChanged => "environment.deployment_status_changed",
+            Self::EnvironmentCandidateCreated => "environment.candidate_created",
         }
     }
 
@@ -1091,6 +1151,12 @@ pub struct ArtifactCreatedPayload {
 pub struct LoopUpdatedPayload {
     /// New loop state.
     pub state: crate::ops::ProjectLoopState,
+    /// Machine-readable reason for an automatic configuration/auth pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    /// Bounded human-readable explanation/next step for an automatic pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_detail: Option<String>,
     /// Account that changed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<AccountId>,
@@ -1465,6 +1531,31 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         payload_schema: "DesignStudyEventPayload",
     },
     EventCatalogEntry {
+        event_type: KnownEventType::DesignGenerationRequested,
+        version: 1,
+        payload_schema: "DesignGenerationJobEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::DesignGenerationStarted,
+        version: 1,
+        payload_schema: "DesignGenerationJobEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::DesignGenerationCompleted,
+        version: 1,
+        payload_schema: "DesignGenerationJobEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::DesignGenerationFailed,
+        version: 1,
+        payload_schema: "DesignGenerationJobEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::DesignGenerationCancelled,
+        version: 1,
+        payload_schema: "DesignGenerationJobEventPayload",
+    },
+    EventCatalogEntry {
         event_type: KnownEventType::DesignVariantReady,
         version: 1,
         payload_schema: "DesignVariantReadyPayload",
@@ -1620,6 +1711,16 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         payload_schema: "OpsEventPayload",
     },
     EventCatalogEntry {
+        event_type: KnownEventType::SupervisorReadyIncidentOpened,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::SupervisorReadyIncidentResolved,
+        version: 1,
+        payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
         event_type: KnownEventType::WorkerUpdateRequested,
         version: 1,
         payload_schema: "OpsEventPayload",
@@ -1673,6 +1774,31 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
         event_type: KnownEventType::CheckoutSyncRetryScheduled,
         version: 1,
         payload_schema: "OpsEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::EnvironmentCreated,
+        version: 1,
+        payload_schema: "EnvironmentEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::EnvironmentUpdated,
+        version: 1,
+        payload_schema: "EnvironmentEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::EnvironmentDeleted,
+        version: 1,
+        payload_schema: "EnvironmentEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::EnvironmentDeploymentStatusChanged,
+        version: 1,
+        payload_schema: "EnvironmentDeploymentEventPayload",
+    },
+    EventCatalogEntry {
+        event_type: KnownEventType::EnvironmentCandidateCreated,
+        version: 1,
+        payload_schema: "EnvironmentCandidateEventPayload",
     },
 ];
 

@@ -94,6 +94,7 @@ fn approve_result(branch: &str) -> RunTaskResult {
             summary: Some("Approved".to_owned()),
             failure: None,
             session_id: Some("rev_p206".to_owned()),
+            model: None,
         }),
         failure: None,
         dirty_tree: false,
@@ -651,7 +652,7 @@ async fn human_review_auth_reject_feedback_retry_and_same_signature_block() {
     )
     .await;
     let second_claim = claim_task(&service, worker, project, claim_time).await;
-    assert_eq!(second_claim.command.task_id, task_id);
+    assert_eq!(second_claim.command.task_id, Some(task_id));
     let second_run_id = second_claim.run.as_ref().expect("run").id;
     complete_run_task(
         &app,
@@ -772,6 +773,183 @@ async fn human_review_auth_reject_feedback_retry_and_same_signature_block() {
         "ready"
     );
     db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn stop_during_review_preserves_evidence_and_cancels_only_an_unclaimed_merge() {
+    let Some(db) = migrated_test_db_or_skip("stop-review").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let owner = seed_account(&app.pool, "stop-review@example.test", "owner").await;
+    let project = seed_project(&app.pool, "stop-review", owner).await;
+    configure_project(&app.pool, project, "human_approval", "verify.sh").await;
+    let session = login(&app, "stop-review@example.test").await;
+    for (approve, claim_merge) in [(false, false), (true, false), (true, true)] {
+        let (task, run, claimed) = prepare_awaiting_review_run(
+            &app,
+            project,
+            owner,
+            TaskKind::Implementation,
+            "Stop in review",
+        )
+        .await;
+        if approve {
+            let result = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/runs/{run}/review"),
+                session.mutation_headers(),
+                Some(&json!({"decision":"approve"})),
+            )
+            .await;
+            assert_eq!(result.status, StatusCode::OK, "{}", result.text);
+        }
+        let merge_expiry = if claim_merge {
+            let merge = claim_task(
+                &QueueService::new(app.pool.clone()),
+                claimed.command.worker_id.unwrap(),
+                project,
+                OffsetDateTime::now_utc(),
+            )
+            .await;
+            assert_eq!(merge.command.kind, CommandKind::MergeRun);
+            Some(merge.lease_expires_at)
+        } else {
+            None
+        };
+        let original: (Option<String>, i64, i64, Option<i64>) = sqlx::query_as(
+            "SELECT r.head_commit,(SELECT count(*) FROM review_decisions WHERE run_id=$1),
+                    (SELECT count(*) FROM spend_ledger WHERE run_id=$1),
+                    (SELECT sum(cost_micros)::bigint FROM spend_ledger WHERE run_id=$1)
+             FROM runs r WHERE r.id=$1",
+        )
+        .bind(run)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        assert!(original.0.is_some());
+        assert_eq!(original.1, if approve { 2 } else { 1 });
+        assert_eq!((original.2, original.3), (1, Some(1000)));
+        let cancelled = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/runs/{run}/cancel"),
+            session.mutation_headers(),
+            Some(&json!({})),
+        )
+        .await;
+        if claim_merge {
+            cancelled.assert_error(StatusCode::CONFLICT, "conflict");
+            let cancel_task = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/tasks/{task}/cancel"),
+                session.mutation_headers(),
+                Some(&json!({})),
+            )
+            .await;
+            cancel_task.assert_error(StatusCode::CONFLICT, "conflict");
+            assert_eq!(
+                cancel_task.body["error"]["details"]["reason_code"],
+                "merge_started"
+            );
+        } else {
+            assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text);
+        }
+        let row: (String, Option<String>, i32, String, Option<String>) = sqlx::query_as(
+            "SELECT t.status,t.needs_attention_reason,t.attempts_used,r.status,
+                (SELECT status FROM worker_commands WHERE run_id=r.id AND kind='merge_run')
+             FROM tasks t JOIN runs r ON r.task_id=t.id WHERE r.id=$1 AND t.id=$2",
+        )
+        .bind(run)
+        .bind(task)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        if let Some(expiry) = merge_expiry {
+            assert_eq!(
+                row,
+                (
+                    "review".into(),
+                    None,
+                    1,
+                    "running".into(),
+                    Some("running".into())
+                )
+            );
+            // After losing the lease the worktree may already contain the merge.
+            // A queued retry must reconcile it before an operator can assume it stopped.
+            let report = QueueService::new(app.pool.clone())
+                .recover_expired(expiry + Duration::seconds(1))
+                .await
+                .unwrap();
+            let retry = report.recovered_commands[0].new_command_id.unwrap();
+            let response = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/runs/{run}/cancel"),
+                session.mutation_headers(),
+                Some(&json!({})),
+            )
+            .await;
+            response.assert_error(StatusCode::CONFLICT, "conflict");
+            assert_eq!(
+                response.body["error"]["details"]["reason_code"],
+                "merge_started"
+            );
+            let cancel_task = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/tasks/{task}/cancel"),
+                session.mutation_headers(),
+                Some(&json!({})),
+            )
+            .await;
+            cancel_task.assert_error(StatusCode::CONFLICT, "conflict");
+            let cancel_command = QueueService::new(app.pool.clone())
+                .cancel_command(&atrium_server::queue::CancelCommandRequest {
+                    command_id: retry,
+                    reason: None,
+                    actor: QueueActor::User(owner),
+                    now: expiry + Duration::seconds(2),
+                })
+                .await;
+            assert!(matches!(
+                cancel_command,
+                Err(atrium_server::queue::QueueError::MergeStarted)
+            ));
+            let retry_status: String =
+                sqlx::query_scalar("SELECT status FROM worker_commands WHERE id=$1")
+                    .bind(retry)
+                    .fetch_one(&app.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(retry_status, "queued");
+        } else {
+            assert_eq!(
+                row,
+                (
+                    "blocked".into(),
+                    Some("run_stopped".into()),
+                    0,
+                    "cancelled".into(),
+                    approve.then(|| "cancelled".into())
+                )
+            );
+        }
+        let saved: (Option<String>, i64, i64, Option<i64>) = sqlx::query_as(
+            "SELECT r.head_commit,(SELECT count(*) FROM review_decisions WHERE run_id=$1),
+                    (SELECT count(*) FROM spend_ledger WHERE run_id=$1),
+                    (SELECT sum(cost_micros)::bigint FROM spend_ledger WHERE run_id=$1)
+             FROM runs r WHERE r.id=$1",
+        )
+        .bind(run)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        assert_eq!(saved, original);
+    }
 }
 
 #[tokio::test]

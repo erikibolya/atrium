@@ -184,6 +184,8 @@ fn action_responses_roundtrip_without_secret_fields() {
                 running: 3,
                 blocked: 0,
             },
+            pause_reason: Some("provider_auth_required".to_owned()),
+            pause_detail: Some("Reconnect the expired provider sign-in.".to_owned()),
             revision: 2,
             updated_by: Some(
                 atrium_contracts::ids::AccountId::parse("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02")

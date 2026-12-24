@@ -138,6 +138,16 @@ Mitigations:
 - Workers/agents see only projects in their allowlist and only command payloads for their
   assigned runs; worker endpoints reject PAT/session and validate `worker_id` binding. No client
   or worker accesses Postgres directly. Postgres is not exposed beyond loopback/private network.
+- A team-restricted token needs the current task team and every recorded, non-null agent
+  and reviewer team for a run. Scope totals and pages before pagination; omit inaccessible
+  parent/dependency links, escalation triggers and prior feedback. Validate original links
+  as well as requested changes under database locks. Idempotent requests still require access.
+- Only explicitly team-aware operations accept team-restricted PATs. Checkout synchronization
+  and permanent deletion cleanup require project-wide worker access, including on replay.
+  Keep the completion token hash to authenticate a repeated cleanup result. A repeated result
+  must match the original outcome and cannot renew the lease.
+- An empty team grant list means project-wide access. Refuse team deletion while a live
+  grant, run assignment or knowledge document still refers to the team.
 - Optional defense-in-depth: Postgres row-level security can be added later, but application
   enforcement remains mandatory and tested against real Postgres.
 

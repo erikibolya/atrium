@@ -9,9 +9,12 @@ import {
   PREVIEW_SANDBOX,
   sanitizePreviewUrl,
 } from "./preview";
-import type { DesignVariantState } from "./types";
+import type { DesignVariantState, PreviewLoader } from "./types";
+import { LOCAL_PREVIEW_CSP } from "./protected-preview";
 
 export interface PreviewFrameProps {
+  loadPreview?: PreviewLoader;
+  artifacts?: unknown;
   /** `preview` renders the sanitized P4-07 HTML preview iframe; `screenshot` renders the image. */
   mode?: "preview" | "screenshot";
   /** Preview or screenshot URL from the P4-07 preview endpoint (never raw stored HTML). */
@@ -40,6 +43,8 @@ type LoadStatus = "loading" | "loaded" | "error";
  * a blank or fabricated variant is never rendered.
  */
 export function PreviewFrame({
+  loadPreview,
+  artifacts,
   mode = "preview",
   src,
   variantName,
@@ -60,8 +65,15 @@ export function PreviewFrame({
   const artifactPresent = mode === "preview" ? hasPreviewArtifact : hasScreenshotArtifact;
   const [status, setStatus] = React.useState<LoadStatus>("loading");
   const [attempt, setAttempt] = React.useState(0);
-  const frameRef = React.useRef<HTMLIFrameElement | null>(null);
-  const imageRef = React.useRef<HTMLImageElement | null>(null);
+  const [objectUrl, setObjectUrl] = React.useState<string>();
+  const csp = loadPreview ? LOCAL_PREVIEW_CSP : PREVIEW_CSP;
+  // The iframe error event does not reliably reach React's delegated listeners.
+  const observeFrame = React.useCallback((node: HTMLIFrameElement | null) => {
+    if (!node) return;
+    const failed = () => setStatus("error");
+    node.addEventListener("error", failed);
+    return () => node.removeEventListener("error", failed);
+  }, []);
 
   React.useEffect(() => {
     setStatus("loading");
@@ -69,17 +81,22 @@ export function PreviewFrame({
   }, [safeSrc, mode]);
 
   React.useEffect(() => {
-    const node = mode === "screenshot" ? imageRef.current : frameRef.current;
-    if (!node) return undefined;
-    const handleLoad = () => setStatus("loaded");
-    const handleError = () => setStatus("error");
-    node.addEventListener("load", handleLoad);
-    node.addEventListener("error", handleError);
+    setObjectUrl(undefined);
+    if (!loadPreview || !safeSrc || !artifactPresent || variantState === "pending") return;
+    let active = true;
+    let url: string | undefined;
+    void loadPreview(safeSrc, mode, artifacts).then((blob) => {
+      if (!active) return;
+      url = URL.createObjectURL(blob);
+      setObjectUrl(url);
+    }).catch(() => {
+      if (active) setStatus("error");
+    });
     return () => {
-      node.removeEventListener("load", handleLoad);
-      node.removeEventListener("error", handleError);
+      active = false;
+      if (url) URL.revokeObjectURL(url);
     };
-  }, [safeSrc, mode, attempt]);
+  }, [safeSrc, mode, attempt, loadPreview, artifactPresent, variantState, artifacts]);
 
   if (variantState === "pending") {
     return (
@@ -155,6 +172,7 @@ export function PreviewFrame({
             variant="secondary"
             size="xs"
             onClick={() => {
+              setObjectUrl(undefined);
               setStatus("loading");
               setAttempt((value) => value + 1);
             }}
@@ -191,19 +209,19 @@ export function PreviewFrame({
       ? t("studio.preview.screenshotTitle", { name: variantName })
       : t("studio.preview.frameTitle", { name: variantName });
 
+  const mediaSrc = loadPreview ? objectUrl : safeSrc;
   return (
     <div
       data-preview-state={status === "loaded" ? "loaded" : "loading"}
       data-preview-media={mode}
       className={cn("relative h-full min-h-40 w-full overflow-hidden bg-canvas", className)}
     >
-      {mode === "screenshot" ? (
+      {!mediaSrc ? null : mode === "screenshot" ? (
         <img
           key={attempt}
-          ref={(node) => {
-            imageRef.current = node;
-          }}
-          src={safeSrc}
+          onLoad={() => setStatus("loaded")}
+          onError={() => setStatus("error")}
+          src={mediaSrc}
           alt={frameTitle}
           loading={loading}
           draggable={false}
@@ -213,17 +231,16 @@ export function PreviewFrame({
       ) : (
         <iframe
           key={attempt}
-          ref={(node) => {
-            frameRef.current = node;
-            if (node) node.setAttribute("csp", PREVIEW_CSP);
-          }}
-          src={safeSrc}
+          ref={observeFrame}
+          onLoad={() => setStatus("loaded")}
+          {...{ csp }}
+          src={mediaSrc}
           title={frameTitle}
           sandbox={PREVIEW_SANDBOX}
           referrerPolicy={PREVIEW_REFERRER_POLICY}
           loading={loading}
           data-preview-frame="true"
-          data-preview-csp={PREVIEW_CSP}
+          data-preview-csp={csp}
           data-preview-sandbox="strict"
           className="h-full w-full border-0 bg-canvas"
         />

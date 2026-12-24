@@ -29,6 +29,7 @@ export const MSG = {
   apiSubmitCapture: "atrium.api.submitCapture",
   apiProcessQueue: "atrium.api.processQueue",
   apiListTasks: "atrium.api.listTasks",
+  apiConversation: "atrium.api.conversation",
   apiCreateTaskFromCapture: "atrium.api.createTaskFromCapture",
   apiAttachCapture: "atrium.api.attachCapture",
   /** P5-04 recording/video/trace control messages (explicit user click only) */

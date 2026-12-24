@@ -818,7 +818,10 @@ async fn task_queue_trigger_cancel_and_project_loop_claim_gating() {
         .await
         .expect("claim")
         .expect("command claimed");
-    assert_eq!(claimed.command.task_id, Uuid::parse_str(&task_id).unwrap());
+    assert_eq!(
+        claimed.command.task_id,
+        Some(Uuid::parse_str(&task_id).unwrap())
+    );
     let running_queue = send_json(
         &app,
         Method::POST,

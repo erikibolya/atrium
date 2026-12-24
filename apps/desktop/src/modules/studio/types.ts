@@ -64,19 +64,23 @@ export interface StudioProjectView {
 export type DesignStudyStatus =
   | "draft"
   | "brief_ready"
+  | "generating"
   | "rendering"
   | "awaiting_decision"
   | "approved"
-  | "rejected";
+  | "rejected"
+  | "failed";
 
 export type DesignStudyState =
   | "draft"
   | "brief_approved"
+  | "generating"
   | "rendering"
   | "variants_ready"
   | "revision_requested"
   | "approved"
   | "rejected"
+  | "generation_failed"
   | "archived";
 
 export type DesignRoundState =
@@ -99,6 +103,13 @@ export type DesignDecisionKind =
   | "request_revision";
 
 export type DesignRenderJobState = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+
+export type DesignGenerationJobState =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
 
 export type RendererAdapter = "static-html" | "playwright-web" | "blazor-static";
 
@@ -193,10 +204,121 @@ export interface DesignStudyDetailView {
   brief_approved_by?: string;
   brief_approved_at?: string;
   active_round_id?: string;
+  /** Latest design generation job id. */
+  generation_job_id?: string;
+  /** Latest design generation job state. */
+  generation_state?: DesignGenerationJobState;
+  /** Latest generation failure class. */
+  generation_failure_class?: StudioFailureClass;
+  /** Latest generation failure code. */
+  generation_failure_code?: string;
+  /** Latest generation redacted failure message. */
+  generation_failure_message?: string;
+  /** True when the latest generation failure may be retried. */
+  generation_retryable?: boolean;
   created_by: string;
   revision: number;
   created_at: string;
   updated_at: string;
+}
+
+export type DesignBriefLinkTargetState =
+  | "available"
+  | "revision_changed"
+  | "node_removed"
+  | "target_missing";
+
+/** Persisted/resolved origin link from a Design study back to an exact Brief step. */
+export interface DesignStudyBriefLinkView {
+  study_id: string;
+  project_id: string;
+  brief_id: string;
+  brief_revision: number;
+  node_id: string;
+  screen: string;
+  state: Metadata;
+  variant_id?: string;
+  current_brief_revision?: number;
+  brief_title?: string;
+  node_title?: string;
+  revision_changed: boolean;
+  node_present_at_revision: boolean;
+  node_present_current: boolean;
+  broken: boolean;
+  target_available: boolean;
+  target_state: DesignBriefLinkTargetState;
+}
+
+/** `POST .../briefs/{brief_id}/design-studies` body. */
+export interface CreateBriefDesignStudyRequest {
+  brief_revision: number;
+  node_id: string;
+  screen?: string;
+  state?: Metadata;
+  title?: string;
+  brief?: string;
+}
+
+export interface CreateBriefDesignStudyResponse {
+  study: DesignStudyDetailView;
+  brief_link: DesignStudyBriefLinkView;
+}
+
+/** Navigation target used to return from a study to its Brief step (or project fallback). */
+export interface StudioBriefNavigationTarget {
+  projectId: string;
+  briefId?: string;
+  revision?: number;
+  nodeId?: string;
+  screen?: string;
+  studyId?: string;
+  variantId?: string;
+  /** Persisted original Brief selection state restored on return. */
+  state?: Metadata;
+}
+
+export interface DesignStudyActivityView {
+  study_id: string;
+  title: string;
+  status: DesignStudyStatus;
+  /** Includes decoupled lifecycle states `generating`/`generation_failed`. */
+  state: DesignStudyState | "generating" | "generation_failed";
+  revision: number;
+  updated_at: string;
+  active_round_id?: string;
+  latest_job_id?: string;
+  latest_job_state?: DesignRenderJobState;
+  failure_code?: string;
+  failure_class?: string;
+  retryable: boolean;
+  generating: boolean;
+  rendering: boolean;
+  awaiting_decision: boolean;
+  failed: boolean;
+  variant_count: number;
+  new_variants_ready: number;
+  pending_variants: number;
+  approved_variants: number;
+  rejected_variants: number;
+}
+
+export interface DesignStudioActivityCounts {
+  total: number;
+  brief_ready: number;
+  generating: number;
+  rendering: number;
+  awaiting_decision: number;
+  approved: number;
+  rejected: number;
+  failed: number;
+  new_variants_ready: number;
+}
+
+export interface DesignStudioActivityView {
+  project_id: string;
+  generated_at: string;
+  counts: DesignStudioActivityCounts;
+  studies: DesignStudyActivityView[];
 }
 
 export interface DesignRoundView {
@@ -313,6 +435,57 @@ export interface RequestDesignRenderResponse {
   replayed: boolean;
 }
 
+/** Design generation job view (`/design/studies/{study_id}/generations...`). */
+export interface DesignGenerationJobView {
+  id: string;
+  project_id: string;
+  study_id: string;
+  round_id: string;
+  task_id?: string;
+  command_id?: string;
+  idempotency_key: string;
+  plan_hash: string;
+  request_id: string;
+  source_ref?: string;
+  source_commit?: string;
+  isolated_ref?: string;
+  isolated_commit?: string;
+  variants: RenderVariantRequest[];
+  limits?: RenderLimits;
+  output_prefix?: string;
+  state: DesignGenerationJobState;
+  attempt: number;
+  infrastructure_attempts: number;
+  task_attempts: number;
+  failure_class?: StudioFailureClass;
+  failure_code?: string;
+  failure_message?: string;
+  retryable: boolean;
+  result_manifest?: RenderManifest;
+  warnings: string[];
+  adapter_versions: Metadata[];
+  artifact_refs: Metadata[];
+  metadata: Metadata;
+  created_by: string;
+  created_at: string;
+  started_at?: string;
+  finished_at?: string;
+  updated_at: string;
+}
+
+/** `POST .../design/studies/{study_id}/generations` body (2-3 candidate variants). */
+export interface RequestDesignGenerationRequest {
+  variant_count?: 2 | 3;
+  expected_revision?: number;
+}
+
+/** Design generation request/retry/cancel response. */
+export interface DesignGenerationResponse {
+  job: DesignGenerationJobView;
+  study: DesignStudyDetailView;
+  replayed: boolean;
+}
+
 export interface DesignHandoffReferenceView {
   role: string;
   artifact_id: string;
@@ -367,9 +540,15 @@ export interface CreateDesignHandoffResponse {
   replayed: boolean;
 }
 
+/**
+ * `POST /api/v1/projects/{project_id}/design/studies` body. Creation auto-approves the brief
+ * and queues deterministic automatic generation (2-3 candidate variants); no DesignStudy task
+ * row is created and no manual Approve brief click is required.
+ */
 export interface CreateDesignStudyRequest {
+  source_capture?: { capture_id: string; round_id: string };
   title: string;
-  brief?: string;
+  brief: string;
 }
 
 export interface UpdateDesignBriefRequest {
@@ -500,9 +679,12 @@ export interface StudioTransportResponse {
   headers?: Record<string, string>;
 }
 
-export type StudioTransport = (
-  request: StudioTransportRequest,
-) => Promise<StudioTransportResponse>;
+export type PreviewLoader = (path: string, mode: "preview" | "screenshot", artifacts?: unknown) => Promise<Blob>;
+
+export interface StudioTransport {
+  (request: StudioTransportRequest): Promise<StudioTransportResponse>;
+  loadPreview?: PreviewLoader;
+}
 
 export interface StudioStudySnapshot {
   study: DesignStudyDetailView;
@@ -591,6 +773,8 @@ export interface StudioListStudiesQuery {
 export interface StudioApi {
   getSession(): Promise<StudioSessionView>;
   listProjects(): Promise<StudioProjectView[]>;
+  /** Authoritative Design Studio activity rail projection for one project. */
+  getActivity(projectId: string): Promise<DesignStudioActivityView>;
   listStudies(
     projectId: string,
     query?: StudioListStudiesQuery,
@@ -600,6 +784,18 @@ export interface StudioApi {
     input: CreateDesignStudyRequest,
     idempotencyKey?: string,
   ): Promise<StudioStudySnapshot>;
+  /** Creates a study from an exact Brief revision node and persists the origin link. */
+  createStudyFromBrief?(
+    projectId: string,
+    briefId: string,
+    input: CreateBriefDesignStudyRequest,
+    idempotencyKey?: string,
+  ): Promise<CreateBriefDesignStudyResponse>;
+  /** Resolves the persisted Brief origin link for a study (null when none/404). */
+  getBriefLink?(
+    projectId: string,
+    studyId: string,
+  ): Promise<DesignStudyBriefLinkView | null>;
   getStudy(projectId: string, studyId: string): Promise<StudioStudySnapshot>;
   updateBrief(
     projectId: string,
@@ -628,6 +824,30 @@ export interface StudioApi {
   ): Promise<DesignDecisionResponse>;
   listRenderJobs(projectId: string, studyId: string): Promise<DesignRenderJobView[]>;
   getRenderJob(projectId: string, studyId: string, jobId: string): Promise<DesignRenderJobView>;
+  /** Lists automatic/explicit AI generation jobs for a study (newest first). */
+  listGenerationJobs(projectId: string, studyId: string): Promise<DesignGenerationJobView[]>;
+  /** Fetches one generation job snapshot. */
+  getGenerationJob(
+    projectId: string,
+    studyId: string,
+    jobId: string,
+  ): Promise<DesignGenerationJobView>;
+  /** Requests deterministic AI generation (2-3 candidate variants) for a study. */
+  requestGeneration(
+    projectId: string,
+    studyId: string,
+    input: RequestDesignGenerationRequest,
+    expectedRevision: number,
+    idempotencyKey?: string,
+  ): Promise<DesignGenerationResponse>;
+  /** Retries a retryable failed generation job. */
+  retryGeneration(
+    projectId: string,
+    studyId: string,
+    jobId: string,
+    expectedRevision: number,
+    idempotencyKey?: string,
+  ): Promise<DesignGenerationResponse>;
   requestRender(
     projectId: string,
     studyId: string,
@@ -658,6 +878,7 @@ export interface StudioApi {
     idempotencyKey?: string,
   ): Promise<CreateDesignHandoffResponse>;
   /** P4-07 sanitized preview URL for the variant (never raw artifact HTML). */
+  loadPreview?: PreviewLoader;
   variantPreviewUrl(ctx: StudioPreviewContext): string | null;
   /** P4-07 sanitized screenshot URL for the variant. */
   variantScreenshotUrl(ctx: StudioPreviewContext): string | null;
@@ -694,6 +915,8 @@ export interface StudioApi {
 /** Injected shell runtime context (navigation, session/projects, theme-agnostic). */
 export interface StudioRuntimeContext {
   onSelectProject?: (projectId: string) => void;
+  /** The shell asks before discarding an unfinished study during navigation. */
+  onDraftDirtyChange?: (dirty: boolean) => void;
   /** Preloaded session; when omitted the module loads `/api/v1/auth/session` via the API. */
   session?: StudioSessionView | null;
   /** Preloaded visible projects; when omitted the module loads `/api/v1/projects`. */
@@ -701,6 +924,8 @@ export interface StudioRuntimeContext {
   locale?: StudioLocale;
   /** Open a task in Hub (task detail / implementation handoff link). */
   openTask?: (taskId: string, projectId?: string) => void;
+  /** Return to the exact originating Brief step or safe project content fallback. */
+  openBrief?: (target: StudioBriefNavigationTarget) => void;
   /** Navigate shell/window module (e.g. `hub` or `design`). */
   openModule?: (
     module: "hub" | "design",
@@ -708,7 +933,26 @@ export interface StudioRuntimeContext {
   ) => void;
   /** Open an http/https URL in the system browser after scheme validation. */
   openExternal?: (url: string) => void;
+  /**
+   * Optional live event subscription bridged from the shell SSE/reconciliation client.
+   * Design events matching the open study refresh authoritative snapshots silently.
+   */
+  subscribeEvents?: (listener: (event: StudioRealtimeEvent) => void) => () => void;
   connectionSlot?: React.ReactNode;
+}
+
+/** Minimal realtime event shape consumed by Studio (mirrors the project/account event envelope). */
+export interface StudioRealtimeEvent {
+  id?: string;
+  type: string;
+  project_id?: string | null;
+  occurred_at?: string;
+  resource?: {
+    kind: string;
+    id: string;
+    revision?: number;
+  };
+  payload?: Record<string, unknown>;
 }
 
 /** Injectable theme wrapper for the Studio subtree. */

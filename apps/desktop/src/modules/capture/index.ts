@@ -138,6 +138,8 @@ export {
   captureErrorKey,
   captureErrorLabel,
   captureErrorParams,
+  designStudyErrorKey,
+  designStudyErrorLabel,
   isRetryableCaptureError,
 } from "./errors";
 
@@ -151,6 +153,13 @@ export {
   createUnavailableCaptureProvider,
   createTauriCaptureProvider,
 } from "./provider";
+
+export {
+  MAX_DESIGN_STUDY_TITLE_LENGTH,
+  defaultCaptureDesignStudyTitle,
+  buildCaptureDesignStudyBrief,
+  captureDesignStudyDeepLink,
+} from "./design-study";
 
 export { createTauriCaptureModuleDefaults } from "./tauri-native";
 export type {

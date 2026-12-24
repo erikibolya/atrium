@@ -45,6 +45,14 @@ import {
 
 import { createApiClient, type BoardSnapshot } from "../../lib/api/client";
 import { toAtriumApiError } from "../../lib/api/errors";
+import { createModelDefaultsApi } from "../../lib/models/model-defaults";
+import {
+  createWatchedCaptureStorage,
+  deriveActivityBadges,
+  formatActivityBadgeLabel,
+  normalizeDesignActivity,
+  type ActivityTranslate,
+} from "../../lib/activity";
 import { useAuth } from "../../lib/auth/AuthContext";
 import { normalizeDeepLinkAction } from "../../lib/auth/validation";
 import { createBridgeSseTransport } from "../../lib/events/transport";
@@ -69,8 +77,23 @@ import type {
 } from "../../lib/runtime/types";
 import { SETTINGS_EVENTS } from "../../lib/runtime/types";
 import { useSettings } from "../../lib/settings/SettingsContext";
-import { BriefModule, createBriefApi, createProxyBriefTransport } from "../../modules/brief";
-import { CaptureModule, type CaptureProjectOption, type CaptureRuntimeContext } from "../../modules/capture";
+import {
+  BriefModule,
+  createBriefApi,
+  createProxyBriefTransport,
+  parseBriefRouteParams,
+  type BriefDesignStudyRequest,
+  type BriefDesignStudyResult,
+  type BriefNavigationTarget,
+} from "../../modules/brief";
+import {
+  CaptureModule,
+  type CaptureCreateDesignStudyRequest,
+  type CaptureDesignStudyResult,
+  type CaptureProjectOption,
+  type CaptureRuntimeContext,
+  type DesktopCaptureDraft,
+} from "../../modules/capture";
 import {
   PairingConnection,
   createDesktopPairingClient,
@@ -90,9 +113,15 @@ import {
   StudioModule,
   createStudioApi,
   parseStudioRouteParams,
+  type StudioBriefNavigationTarget,
   type StudioProjectView,
+  type StudioRealtimeEvent,
   type StudioSessionView,
 } from "../../modules/studio";
+import {
+  designStudyDeepLink,
+  normalizeBriefSelectionState,
+} from "../../lib/deep-links";
 import { MODULES, moduleForLabel, moduleForWindowLabel } from "../modules";
 import type { ModuleId } from "../mock-data";
 import type { WindowLabel } from "../window";
@@ -109,6 +138,7 @@ import { NotificationBell, NotificationCenter } from "./notification-center";
 import { ProjectSwitcher } from "./project-switcher";
 import { RuntimeHub } from "./runtime-hub";
 import { SettingsDialog } from "./settings-dialog";
+import { useDesktopUpdates } from "./desktop-updates";
 
 const systemNow = () => new Date();
 const defaultPreferences: NotificationPreferences = {
@@ -329,6 +359,10 @@ export function RuntimeShell({
     [runtime.native],
   );
   const hubApi = React.useMemo(() => createHubApi(createHubBridgeTransport(apiClient)), [apiClient]);
+  const modelDefaultsApi = React.useMemo(
+    () => createModelDefaultsApi(apiClient),
+    [apiClient],
+  );
   const studioApi = React.useMemo(
     () => createStudioApi(createStudioBridgeTransport(apiClient)),
     [apiClient],
@@ -341,14 +375,59 @@ export function RuntimeShell({
     () => createDesktopPairingClient(apiClient),
     [apiClient],
   );
-  const captureDefaults = React.useMemo(
+  const captureBaseDefaults = React.useMemo(
     () => createCaptureDefaultsForRuntime(runtime, () => activeProfileRef.current),
     [runtime],
   );
+  const watchedCaptureStorage = React.useMemo(
+    () => createWatchedCaptureStorage(captureBaseDefaults.storage),
+    [captureBaseDefaults.storage],
+  );
+  const captureDefaults = React.useMemo(
+    () => ({ ...captureBaseDefaults, storage: watchedCaptureStorage.storage }),
+    [captureBaseDefaults, watchedCaptureStorage],
+  );
   const studioRouteParams = React.useMemo(
-    () => parseStudioRouteParams(typeof window !== "undefined" ? window.location.search : ""),
+    () => parseStudioRouteParams(windowLabel === "studio" && typeof window !== "undefined" ? window.location.search : ""),
+    [windowLabel],
+  );
+  const briefRouteParams = React.useMemo(
+    () => parseBriefRouteParams(windowLabel === "brief" && typeof window !== "undefined" ? window.location.search : ""),
+    [windowLabel],
+  );
+  const [studioTarget, setStudioTarget] = React.useState(studioRouteParams);
+  const [briefTarget, setBriefTarget] = React.useState<BriefNavigationTarget>(briefRouteParams);
+  const [linkGeneration, reopenLink] = React.useReducer((value: number) => value + 1, 0);
+  const designEventListenersRef = React.useRef(
+    new Set<(event: StudioRealtimeEvent) => void>(),
+  );
+  const subscribeDesignEvents = React.useCallback(
+    (listener: (event: StudioRealtimeEvent) => void) => {
+      designEventListenersRef.current.add(listener);
+      return () => {
+        designEventListenersRef.current.delete(listener);
+      };
+    },
     [],
   );
+  const dispatchDesignEvent = React.useCallback((event: EventEnvelope) => {
+    if (!event.type.startsWith("design.")) return;
+    const studioEvent: StudioRealtimeEvent = {
+      id: event.id,
+      type: event.type,
+      project_id: event.project_id,
+      occurred_at: event.occurred_at,
+      ...(event.resource ? { resource: event.resource } : {}),
+      payload: event.payload,
+    };
+    for (const listener of [...designEventListenersRef.current]) {
+      try {
+        listener(studioEvent);
+      } catch {
+        // A listener failure must never break realtime reconciliation.
+      }
+    }
+  }, []);
 
   const notificationsStore = React.useMemo(
     () => new NotificationsStore(createHttpNotificationsAdapter(apiClient), now),
@@ -415,6 +494,19 @@ export function RuntimeShell({
   const [selectedProjectId, setSelectedProjectId] = React.useState<string | null>(null);
   const selectedProjectRef = React.useRef<string | null>(selectedProjectId);
   selectedProjectRef.current = selectedProjectId;
+  const selectProject = React.useCallback((projectId: string | null) => {
+    const changed = selectedProjectRef.current !== projectId;
+    const initial = selectedProjectRef.current === null;
+    setSelectedProjectId(projectId);
+    if (changed) {
+      setBriefTarget(previous => {
+        if (!Object.keys(previous).length || previous.projectId === projectId) return previous;
+        // A missing project must not open another project's primary document automatically.
+        return initial && projectId ? { projectId } : {};
+      });
+      setStudioTarget((previous) => (!Object.keys(previous).length || previous.projectId === projectId ? previous : {}));
+    }
+  }, []);
   const notificationsFetchedProjectRef = React.useRef<string | null>(null);
   const profile = auth.profile ?? undefined;
   const profileId = profile?.id;
@@ -459,6 +551,51 @@ export function RuntimeShell({
   });
   const activeRuns = activeRunsQuery.data?.items ?? [];
   const leadActiveRun = activeRuns[0];
+  const designActivityQuery = useQuery({
+    queryKey: queryKeys.designActivity(selectedProjectId ?? "none"),
+    queryFn: async () => {
+      if (!selectedProjectId) return null;
+      const activity = await studioApi.getActivity(selectedProjectId);
+      return normalizeDesignActivity(activity, selectedProjectId);
+    },
+    enabled: Boolean(profileId && selectedProjectId),
+  });
+  const designActivity =
+    selectedProjectId &&
+    !designActivityQuery.isError &&
+    designActivityQuery.data?.project_id === selectedProjectId
+      ? designActivityQuery.data
+      : null;
+
+  const [captureDrafts, setCaptureDrafts] = React.useState<DesktopCaptureDraft[]>([]);
+  const captureRefreshSeq = React.useRef(0);
+  React.useEffect(() => {
+    if (!profileId) {
+      setCaptureDrafts([]);
+      return undefined;
+    }
+    let disposed = false;
+    const refresh = async () => {
+      const seq = ++captureRefreshSeq.current;
+      try {
+        const drafts = await watchedCaptureStorage.storage.list();
+        if (!disposed && seq === captureRefreshSeq.current) setCaptureDrafts(drafts);
+      } catch {
+        if (!disposed && seq === captureRefreshSeq.current) setCaptureDrafts([]);
+      }
+    };
+    setCaptureDrafts([]);
+    void refresh();
+    const unsubscribe = watchedCaptureStorage.subscribe(() => {
+      void refresh();
+    });
+    if (typeof window !== "undefined") window.addEventListener("focus", refresh);
+    return () => {
+      disposed = true;
+      unsubscribe();
+      if (typeof window !== "undefined") window.removeEventListener("focus", refresh);
+    };
+  }, [profileId, watchedCaptureStorage]);
 
   React.useEffect(() => {
     if (!selectedProjectId) {
@@ -484,10 +621,12 @@ export function RuntimeShell({
   ]);
   const [hubTaskId, setHubTaskId] = React.useState<string | null>(null);
   const dirtyRef = React.useRef(false);
+  const { setDraftDirty, isRestarting } = useDesktopUpdates();
   const discardRecoveryRef = React.useRef<(() => void) | null>(null);
   const onDirtyChange = React.useCallback((dirty: boolean) => {
     dirtyRef.current = dirty;
-  }, []);
+    setDraftDirty(dirty);
+  }, [setDraftDirty]);
   const [pendingNavigation, setPendingNavigation] = React.useState<(() => void) | null>(null);
   // Capture owns a local draft independent of the shell project. Remount only on discard.
   const [captureGeneration, resetCapture] = React.useReducer((value: number) => value + 1, 0);
@@ -499,9 +638,10 @@ export function RuntimeShell({
     }
   }, []);
   React.useLayoutEffect(() => {
-    dirtyRef.current = false;
+    onDirtyChange(false);
     setPendingNavigation(null);
-  }, [activeModule]);
+    return () => setDraftDirty(false);
+  }, [activeModule, onDirtyChange, setDraftDirty]);
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [projectSettingsOpen, setProjectSettingsOpen] = React.useState(false);
@@ -512,8 +652,12 @@ export function RuntimeShell({
   // Shared project list (active + archived) with HubModule/RuntimeHub.
   const projectsQuery = useHubProjects(hubApi);
   const projects = projectsQuery.data ?? [];
+  const projectsRef = React.useRef(projectsQuery.data);
+  projectsRef.current = projectsQuery.data;
+  const pendingLink = React.useRef<(() => void) | null>(null);
   const defaultProject = projects.find(project => project.status !== "archived") ?? projects[0];
-  const studioRouteProjectId = studioRouteParams.projectId ?? defaultProject?.id;
+  const studioStudyId = selectedProjectId === (studioTarget.projectId ?? defaultProject?.id)
+    ? studioTarget.studyId : undefined;
   const selectedProject =
     projects.find((project) => project.id === selectedProjectId) ?? null;
   const briefProject = React.useMemo(
@@ -538,26 +682,32 @@ export function RuntimeShell({
 
   React.useEffect(() => {
     if (projectsQuery.isPending) return;
+    if (pendingLink.current && projectsQuery.data) {
+      const open = pendingLink.current;
+      pendingLink.current = null;
+      open();
+      return;
+    }
     if (selectedProjectId && projects.some((project) => project.id === selectedProjectId)) {
       return;
     }
     if (projects.length === 0) {
       if (selectedProjectId !== null) {
-        setSelectedProjectId(null);
+        selectProject(null);
         setHubTaskId(null);
       }
       return;
     }
     const next =
-      (!selectedProjectId && windowLabel === "studio"
-        ? projects.find(project => project.id === studioRouteParams.projectId)
+      (!selectedProjectId
+        ? projects.find(project => project.id === (briefTarget.projectId ?? studioTarget.projectId))
         : undefined) ??
       defaultProject;
     if (next && next.id !== selectedProjectId) {
-      setSelectedProjectId(next.id);
+      selectProject(next.id);
       setHubTaskId(null);
     }
-  }, [projects, projectsQuery.isPending, selectedProjectId, studioRouteParams, windowLabel, defaultProject]);
+  }, [projects, projectsQuery.data, projectsQuery.isPending, selectedProjectId, briefTarget.projectId, studioTarget.projectId, defaultProject, selectProject]);
 
   React.useEffect(() => {
     document.title = activeModule === "hub" ? "Atrium" : moduleForLabel(activeModule).productName;
@@ -651,6 +801,7 @@ export function RuntimeShell({
           void delivery.handleRealtimeEvent(event);
         } else {
           queryBridge.apply(event);
+          dispatchDesignEvent(event);
         }
       },
       onStateChange: setAccountConnection,
@@ -663,7 +814,16 @@ export function RuntimeShell({
       if (accountClientRef.current === client) accountClientRef.current = null;
       setAccountConnection("idle");
     };
-  }, [apiClient, delivery, notificationsStore, profileId, queryBridge, queryClient, runtime.native]);
+  }, [
+    apiClient,
+    delivery,
+    dispatchDesignEvent,
+    notificationsStore,
+    profileId,
+    queryBridge,
+    queryClient,
+    runtime.native,
+  ]);
 
   // Project stream when a project is selected; snapshot is the board snapshot with stream seq.
   React.useEffect(() => {
@@ -694,9 +854,16 @@ export function RuntimeShell({
         apply: (snapshot) => {
           queryClient.setQueryData(queryKeys.board(projectId), snapshot);
           void queryClient.invalidateQueries({ queryKey: queryKeys.board(projectId) });
+          // Reconcile project-scoped rail projections after initial open, reconnect, resync or
+          // stream reset so badges recover from authoritative REST snapshots (no stale counts).
+          void queryClient.invalidateQueries({ queryKey: queryKeys.needsAttention(projectId) });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.designActivity(projectId) });
         },
       },
-      onEvent: (event) => queryBridge.apply(event),
+      onEvent: (event) => {
+        queryBridge.apply(event);
+        dispatchDesignEvent(event);
+      },
       onStateChange: setProjectConnection,
       onRevoked: (error) => markRevokedRef.current(error.code),
     });
@@ -707,7 +874,15 @@ export function RuntimeShell({
       if (projectClientRef.current === client) projectClientRef.current = null;
       setProjectConnection("idle");
     };
-  }, [apiClient, profileId, queryBridge, queryClient, runtime.native, selectedProjectId]);
+  }, [
+    apiClient,
+    dispatchDesignEvent,
+    profileId,
+    queryBridge,
+    queryClient,
+    runtime.native,
+    selectedProjectId,
+  ]);
 
   // Cleanup hook for logout/revocation/profile switch (called via AuthProvider onAuthCleared).
   React.useEffect(() => {
@@ -725,7 +900,7 @@ export function RuntimeShell({
     };
   }, [cleanupRef, delivery, notificationsStore, queryBridge, runtime.native, traySyncer]);
 
-  // Deep-link and update-check events from the Rust shell.
+  // Deep links require an authenticated workspace. Updates also work before sign-in.
   React.useEffect(() => {
     let disposed = false;
     const unsubscribers: Array<() => void> = [];
@@ -739,6 +914,8 @@ export function RuntimeShell({
         .catch(() => undefined);
     };
     register<DeepLinkAction>(SETTINGS_EVENTS.deepLink, (payload) => {
+      // The OS may have queued the event before native preparation froze new windows.
+      if (isRestarting()) return;
       const action = normalizeDeepLinkAction(payload);
       if (!action) return;
       if (action.window !== windowLabel) {
@@ -747,40 +924,54 @@ export function RuntimeShell({
       }
       const target = moduleForWindowLabel(action.window).id;
       const open = () => {
+        if (isRestarting()) return;
+        if (action.project_id && (action.window === "brief" || action.window === "studio")) {
+          if (!projectsRef.current) {
+            pendingLink.current = open;
+            return;
+          }
+          if (!projectsRef.current.some(project => project.id === action.project_id)) {
+            if (!selectedProjectRef.current) selectProject(projectsRef.current.find(p => p.status === "active")?.id ?? projectsRef.current[0]?.id ?? null);
+            return;
+          }
+        }
+        if (action.window === "brief" || action.window === "studio") reopenLink();
         setActiveModule(target);
-        if (action.project_id) setSelectedProjectId(action.project_id);
+        if (action.project_id) selectProject(action.project_id);
+        if (action.window === "studio") {
+          setStudioTarget({
+            projectId: action.project_id ?? selectedProjectRef.current ?? undefined,
+            studyId: action.study_id ?? undefined,
+            variantId: action.variant_id ?? undefined,
+          });
+        }
+        if (action.window === "brief") {
+          setBriefTarget({
+            projectId: action.project_id ?? selectedProjectRef.current ?? undefined,
+            briefId: action.brief_id, revision: action.brief_revision,
+            nodeId: action.node_id, screen: action.screen,
+            studyId: action.study_id, variantId: action.variant_id,
+            state: normalizeBriefSelectionState(action),
+          });
+        }
         setHubTaskId(action.task_id ?? null);
         toastRef.current({
           title: translate(localeRef.current, "shell.deepLink.opened"),
-          description: action.task_id ?? action.run_id ?? action.round_id ?? action.project_id,
+          description: action.study_id ?? action.task_id ?? action.run_id ?? action.round_id ?? action.project_id,
           variant: "info",
         });
       };
-      if (target !== activeModule || (action.project_id && action.project_id !== selectedProjectRef.current)) {
+      if (target === "brief" || target !== activeModule || (action.project_id && action.project_id !== selectedProjectRef.current)) {
         navigate(open);
       } else {
         open();
       }
     });
-    register(SETTINGS_EVENTS.checkUpdates, () => {
-      void runtime.native
-        .updaterStatus()
-        .catch(() => null)
-        .then((status) => {
-          toastRef.current({
-            title: translate(localeRef.current, "shell.toast.checkUpdates"),
-            description: translate(localeRef.current, "shell.toast.checkUpdatesBody", {
-              status: status?.status ?? "unavailable",
-            }),
-            variant: "info",
-          });
-        });
-    });
     return () => {
       disposed = true;
       for (const unsubscribe of unsubscribers) unsubscribe();
     };
-  }, [runtime.native, windowLabel, activeModule, navigate]);
+  }, [runtime.native, windowLabel, activeModule, navigate, selectProject, isRestarting]);
 
   const openOps = async () => {
     try {
@@ -819,7 +1010,7 @@ export function RuntimeShell({
 
   const openHubTask = (projectId: string | undefined, taskId: string | undefined) => {
     navigate(() => {
-      if (projectId) setSelectedProjectId(projectId);
+      if (projectId) selectProject(projectId);
       setHubTaskId(taskId ?? null);
       setActiveModule("hub");
     });
@@ -829,7 +1020,7 @@ export function RuntimeShell({
     if (projectId === selectedProjectId) return;
     navigate(() => {
       setHubTaskId(null);
-      setSelectedProjectId(projectId);
+      selectProject(projectId);
       const project = projects.find((item) => item.id === projectId);
       if (project) {
         toast({
@@ -849,7 +1040,7 @@ export function RuntimeShell({
     void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
     navigate(() => {
       setHubTaskId(null);
-      setSelectedProjectId(created.id);
+      selectProject(created.id);
     });
     setCreateProjectOpen(false);
     toast({
@@ -867,11 +1058,121 @@ export function RuntimeShell({
     openHubTask(task.projectId, task.taskId);
   };
 
+  const handleOpenStudioStudy = React.useCallback(
+    (target: { projectId: string; studyId: string }) => {
+      navigate(() => {
+        selectProject(target.projectId);
+        setHubTaskId(null);
+        setStudioTarget(target);
+        setActiveModule("design");
+      });
+    },
+    [navigate, selectProject],
+  );
+
+  const handleOpenBriefFromStudio = (target: StudioBriefNavigationTarget) => {
+    if (target.projectId !== selectedProjectId) return;
+    navigate(() => {
+      setHubTaskId(null);
+      setBriefTarget({ ...target, state: normalizeBriefSelectionState(target.state) });
+      setActiveModule("brief");
+    });
+  };
+
+  const handleOpenDesignStudyFromBrief = React.useCallback((target: BriefNavigationTarget) => {
+    if (!target.studyId || !target.projectId || target.projectId !== selectedProjectRef.current) return;
+    navigate(() => {
+      setHubTaskId(null);
+      setBriefTarget(target);
+      setStudioTarget({projectId: target.projectId, studyId: target.studyId, variantId: target.variantId});
+      setActiveModule("design");
+    });
+  }, [navigate]);
+
+  const handleCreateDesignStudyFromBrief = React.useCallback(
+    async (request: BriefDesignStudyRequest): Promise<BriefDesignStudyResult> => {
+      if (typeof studioApi.createStudyFromBrief !== "function") {
+        throw new Error("Creating a design study from Brief is unavailable in this build.");
+      }
+      const result = await studioApi.createStudyFromBrief(request.projectId, request.briefId, {
+        brief_revision: request.briefRevision,
+        node_id: request.nodeId,
+        screen: request.screen,
+        state: { ...request.state },
+        ...(request.title ? { title: request.title } : {}),
+        ...(request.brief ? { brief: request.brief } : {}),
+      }, request.idempotencyKey);
+      const link = result.brief_link;
+      const variantId = link.variant_id;
+      const deepLink = designStudyDeepLink({
+        projectId: request.projectId,
+        studyId: result.study.id,
+        ...(variantId ? { variantId } : {}),
+      });
+      if (link.project_id !== request.projectId || link.study_id !== result.study.id ||
+          result.study.project_id !== request.projectId || link.brief_id !== request.briefId ||
+          link.brief_revision !== request.briefRevision || link.node_id !== request.nodeId || link.screen !== request.screen) {
+        throw new Error("Invalid Brief link");
+      }
+      const selection = normalizeBriefSelectionState(link.state) ?? request.state;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.designActivity(request.projectId) });
+      return {
+        studyId: result.study.id,
+        title: result.study.title,
+        state: result.study.state,
+        revision: result.study.revision,
+        briefId: link.brief_id,
+        briefRevision: link.brief_revision,
+        nodeId: link.node_id,
+        screen: link.screen,
+        ...(variantId ? { variantId } : {}),
+        selection,
+        deepLink,
+      };
+    },
+    [queryClient, studioApi],
+  );
+
+  const handleCreateDesignStudyFromCapture = React.useCallback(
+    async (request: CaptureCreateDesignStudyRequest): Promise<CaptureDesignStudyResult> => {
+      // Auto-start generation API: server auto-approves the brief and queues 2-3 variants.
+      if (request.kind === "screenshot" && !request.round_id) {
+        throw new Error("Missing screenshot round.");
+      }
+      const snapshot = await studioApi.createStudy(
+        request.project_id,
+        {
+          title: request.title, brief: request.brief,
+          source_capture: request.kind === "screenshot" && request.round_id
+            ? { capture_id: request.capture_id, round_id: request.round_id }
+            : undefined,
+        },
+        request.idempotency_key,
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.designActivity(request.project_id) });
+      return {
+        project_id: snapshot.study.project_id,
+        study_id: snapshot.study.id,
+        title: snapshot.study.title,
+        state: snapshot.study.state,
+        status: snapshot.study.status,
+        revision: snapshot.revision,
+        generation_started:
+          snapshot.study.state === "generating" || Boolean(snapshot.study.generation_job_id),
+        deep_link: designStudyDeepLink({
+          projectId: request.project_id,
+          studyId: snapshot.study.id,
+        }),
+      };
+    },
+    [studioApi, queryClient],
+  );
+
   const handleHubOpenModule: NonNullable<HubModuleProps["onOpenModule"]> = (
     module,
     context,
   ) => {
-    if (context?.projectId) setSelectedProjectId(context.projectId);
+    if (context?.projectId) selectProject(context.projectId);
     if (context?.taskId) setHubTaskId(context.taskId);
     if (module === "hub") {
       setActiveModule("hub");
@@ -918,14 +1219,39 @@ export function RuntimeShell({
     void delivery.openNotification(item);
   };
 
+  const activityProjection = React.useMemo(
+    () =>
+      deriveActivityBadges({
+        projectId: selectedProjectId,
+        hubNeedsAttention: attentionCount,
+        designActivity,
+        captureDrafts,
+      }),
+    [selectedProjectId, attentionCount, designActivity, captureDrafts],
+  );
+  const translateActivity: ActivityTranslate = React.useCallback(
+    (key, params) => t(key, params),
+    [t],
+  );
   const railItems = MODULES.map((module) => {
     const Icon = module.icon;
     const label = t(`shell.modules.${module.id}`);
+    const projectionBadge = activityProjection.badges[module.id];
+    const activityBadge = projectionBadge
+      ? {
+          label: formatActivityBadgeLabel(projectionBadge, translateActivity, formatNumber),
+          tone: projectionBadge.tone,
+          count: projectionBadge.count,
+          dot: projectionBadge.dot,
+          status: projectionBadge.status,
+        }
+      : undefined;
     return {
       id: module.id,
       label,
       icon: <Icon aria-hidden="true" />,
       shortcut: module.shortcut,
+      ...(activityBadge ? { activityBadge } : {}),
       ...(module.windowLabel
         ? { detachLabel: t("shell.rail.detach", { module: label }) }
         : {}),
@@ -961,15 +1287,18 @@ export function RuntimeShell({
   };
   const studioRuntime = {
     onSelectProject: handleShellSelectProject,
+    onDraftDirtyChange: onDirtyChange,
     session: studioSession,
     projects: studioProjects,
     locale,
     openTask: handleStudioOpenTask,
+    openBrief: handleOpenBriefFromStudio,
     openModule: (module: "hub" | "design", context?: { projectId?: string; taskId?: string }) =>
       handleHubOpenModule(module, context),
     openExternal: (url: string) => {
       void runtime.native.externalOpen(url).catch(() => undefined);
     },
+    subscribeEvents: subscribeDesignEvents,
     connectionSlot: moduleConnectionSlot,
   };
   const errorBoundaryLabels = {
@@ -1207,7 +1536,7 @@ export function RuntimeShell({
             selectedProjectId={selectedProjectId}
             onSelectProject={(projectId) => {
               setHubTaskId(null);
-              setSelectedProjectId(projectId);
+              selectProject(projectId);
             }}
             initialTaskId={hubTaskId}
             locale={locale}
@@ -1219,17 +1548,23 @@ export function RuntimeShell({
         {activeModule === "design" ? (
           <ModuleErrorBoundary key="design" title="Atrium Design" {...errorBoundaryLabels}>
             <StudioModule
+              key={`studio:${linkGeneration}:${selectedProjectId ?? "none"}:${
+                studioStudyId ?? "list"
+              }:${studioTarget.variantId ?? "none"}`}
               api={studioApi}
-              onOpenBrief={projectId => navigate(() => {
-                setSelectedProjectId(projectId);
-                setActiveModule("brief");
-              })}
+              onOpenBrief={projectId => handleOpenBriefFromStudio({ projectId })}
               locale={locale}
               initialProjectId={selectedProjectId ?? undefined}
-              initialStudyId={selectedProjectId === studioRouteProjectId ? studioRouteParams.studyId : undefined}
+              initialStudyId={studioStudyId}
+              initialVariantId={studioStudyId ? studioTarget.variantId : undefined}
               runtime={studioRuntime}
               onHandoffCreated={() => {
                 void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+                if (selectedProjectId) {
+                  void queryClient.invalidateQueries({
+                    queryKey: queryKeys.board(selectedProjectId),
+                  });
+                }
               }}
               className="min-h-0 flex-1"
             />
@@ -1249,6 +1584,8 @@ export function RuntimeShell({
               locale={locale}
               now={runtime.now}
               onOpenTask={handleCaptureOpenTask}
+              createDesignStudy={handleCreateDesignStudyFromCapture}
+              onOpenDesignStudy={handleOpenStudioStudy}
               connectionSlot={
                 <PairingConnection
                   locale={locale}
@@ -1267,6 +1604,23 @@ export function RuntimeShell({
         {activeModule === "brief" ? (
           <ModuleErrorBoundary key="brief" title="Atrium Brief" {...errorBoundaryLabels}>
             <BriefModule
+              key={linkGeneration}
+              initialBriefId={briefTarget.briefId}
+              initialRevision={briefTarget.revision}
+              initialNodeId={briefTarget.nodeId}
+              initialScreen={briefTarget.screen}
+              initialStudyId={briefTarget.studyId}
+              initialVariantId={briefTarget.variantId}
+              initialSelection={briefTarget.state}
+              onClearTarget={() =>
+                setBriefTarget((previous) =>
+                  previous.projectId ? { projectId: previous.projectId } : {},
+                )
+              }
+              onCreateDesignStudy={handleCreateDesignStudyFromBrief}
+              openStudyOnCreate
+              onOpenDesignStudy={handleOpenDesignStudyFromBrief}
+              showContents={briefTarget.projectId === selectedProjectId && !briefTarget.briefId}
               discardRecoveryRef={discardRecoveryRef}
               accountId={recoveryOwner}
               canManageDocuments={shellPermissions.canManageSettings && selectedProject?.status === "active"}
@@ -1414,6 +1768,7 @@ export function RuntimeShell({
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
         permissionState={permissionState}
+        modelDefaultsApi={modelDefaultsApi}
       />
 
       <CreateProjectDialog

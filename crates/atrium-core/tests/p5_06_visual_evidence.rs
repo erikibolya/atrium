@@ -364,6 +364,8 @@ fn prompt_context_conversion_is_compatible_with_renderer_caps_and_delimiters() {
     let input = AgentPromptInput {
         project_name: "Atrium".to_owned(),
         role_key: Some("programmer".to_owned()),
+        role_instructions: None,
+        agent_instructions: None,
         default_branch: "dev".to_owned(),
         verify_command: Some("cargo test".to_owned()),
         task_title: "Fix checkout footer".to_owned(),

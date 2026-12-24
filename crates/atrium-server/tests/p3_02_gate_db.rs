@@ -106,6 +106,7 @@ fn approve_result(branch: &str, verify_command: &str) -> RunTaskResult {
             summary: Some("Approved".to_owned()),
             failure: None,
             session_id: Some("rev_p302".to_owned()),
+            model: None,
         }),
         failure: None,
         dirty_tree: false,
@@ -130,6 +131,7 @@ fn reviewer_reject_result(
         summary: Some("Changes requested".to_owned()),
         failure: None,
         session_id: Some("rev_p302".to_owned()),
+        model: None,
     });
     result
 }
@@ -149,6 +151,7 @@ fn reviewer_failure_result(branch: &str, verify_command: &str, message: &str) ->
             details: serde_json::Map::new(),
         }),
         session_id: None,
+        model: None,
     });
     result
 }
@@ -410,6 +413,7 @@ async fn claim_run_task_via_http(
             renderers: Vec::new(),
             opencode: atrium_contracts::worker::OpencodeCapability {
                 version: "0.15.2".to_owned(),
+                models: None,
             },
             git: None,
             shell: None,
@@ -599,7 +603,7 @@ fn feedback_gate_pure_matrix_covers_progress_block_infra_and_config_policy() {
 
     let distinct = evaluate_feedback_gate(&FeedbackGateEvaluationInput {
         review: ReviewFeedbackInput {
-            distinct_signatures: 5,
+            distinct_signatures: 13,
             ..input.review.clone()
         },
         ..input.clone()
@@ -628,8 +632,8 @@ fn feedback_gate_pure_matrix_covers_progress_block_infra_and_config_policy() {
     assert_eq!(auto_extended.budget.max_attempts, 5);
 
     let capped_budget = AttemptBudget {
-        agent_attempts: 10,
-        max_attempts: 10,
+        agent_attempts: 24,
+        max_attempts: 24,
         ..budget
     };
     let agent_budget = evaluate_feedback_gate(&FeedbackGateEvaluationInput {
@@ -839,6 +843,590 @@ fn base_input_for_limit_test() -> FeedbackGateEvaluationInput {
         feedback: None,
         auto_split_reviewer_config_failure: false,
     }
+}
+
+#[tokio::test]
+async fn recovery_external_rejections_require_guided_session_before_approval() {
+    let Some(db) = migrated_test_db_or_skip("recovery_external").await else {
+        return;
+    };
+    // Both the HTTP unblock and the queue must use the same time base for the new reservation.
+    let clock = std::sync::Arc::new(atrium_server::auth::ManualClock::new(at(0)));
+    let app = TestApp::with_clock(&db, 4096, clock.clone());
+    let pool = &app.pool;
+    let email = "recovery@example.test";
+    let owner = seed_account(pool, email, "owner").await;
+    let project = seed_project(pool, "external", owner).await;
+    configure_project(pool, project, "verify.sh").await;
+    let worker = seed_worker(pool, "external-worker").await;
+    let session = p2_07_support::login(&app, email).await;
+    let pat =
+        p2_07_support::create_pat(pool, owner, &[project], &["task:review"], false, "helper").await;
+    let service = QueueService::new(pool.clone());
+    let hook = atrium_server::runs::RunsCompletionHook::new();
+    let (id, _) = create_queued_task(
+        &service,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Historical evidence",
+        at(0),
+    )
+    .await;
+    set_task_limits(pool, id, 3, 5).await;
+    let branch = format!("atrium/task-{id}");
+    for (index, message) in [
+        "Deployment-owner evidence is required for this historical digest.",
+        "[requires_human_evidence] Supply the signed build record.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let t = 10 * i64::try_from(index).unwrap();
+        let claim = claim_next(&service, worker, project, at(t + 1)).await;
+        let findings = vec![WireFinding {
+            file: "docs/history.md".into(),
+            line: None,
+            severity: WireSeverity::Blocker,
+            message: (*message).into(),
+        }];
+        complete_run_task(
+            &service,
+            &hook,
+            &claim,
+            CommandCompletionStatus::Succeeded,
+            Some(reviewer_reject_result(
+                &branch,
+                "verify.sh",
+                findings,
+                "Update the provenance note.",
+            )),
+            None,
+            at(t + 2),
+        )
+        .await
+        .unwrap();
+        let blocked = service.get_task(id).await.unwrap().unwrap();
+        assert_eq!(
+            blocked.needs_attention_reason.as_deref(),
+            Some("external_dependency")
+        );
+        assert_eq!(blocked.status, TaskStatus::Blocked);
+        assert_eq!(blocked.attempts_used, u32::try_from(index).unwrap() + 1);
+        assert_eq!(blocked.max_attempts, 3);
+        let snapshot: serde_json::Value = sqlx::query_scalar(
+            "SELECT policy_snapshot FROM review_decisions \
+             WHERE run_id=$1 AND verdict='reject' AND source='reviewer_agent'",
+        )
+        .bind(claim.run.unwrap().id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(snapshot["reason"], "external_dependency");
+        assert_eq!(snapshot["action"], "block");
+        assert_eq!(snapshot["requires_human_evidence"], true);
+        assert_eq!(snapshot["limits"]["max_distinct_attempts"], 12);
+        assert_eq!(snapshot["auto_extended_attempts"], 0);
+        let url = format!("/api/v1/tasks/{id}/unblock");
+        clock.set(at(t + 3));
+        let guided = json!({
+            "expected_revision":blocked.revision,
+            "reason":"Guidance: Owner supplied record in docs/build.txt"
+        });
+        for (headers, body) in [
+            (bearer_headers(&pat), guided.clone()),
+            (
+                session.mutation_headers(),
+                json!({"reason":"Guidance: Missing revision"}),
+            ),
+            (
+                session.mutation_headers(),
+                json!({"expected_revision":blocked.revision,"reason":"Guidance:   "}),
+            ),
+            (
+                session.mutation_headers(),
+                json!({"reset_signature_streak":true,"grant_extra_attempts":10,"reason":"Automatic retry","expected_revision":blocked.revision}),
+            ),
+        ] {
+            let denied = send_json(&app, Method::POST, &url, headers, Some(&body)).await;
+            assert_eq!(denied.status, StatusCode::CONFLICT, "{}", denied.text);
+        }
+        let queue = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/tasks/{id}/queue"),
+            session.mutation_headers(),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(queue.status, StatusCode::CONFLICT, "{}", queue.text);
+        assert_eq!(service.get_task(id).await.unwrap().unwrap(), blocked);
+        assert_eq!(queued_command_count(pool, id).await, 0);
+        assert!(
+            service
+                .claim_next(&ClaimContext {
+                    worker_id: worker,
+                    allowed_project_ids: vec![project],
+                    supported_kinds: vec![CommandKind::RunTask],
+                    available_slots: 1,
+                    now: at(t + 3)
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let allowed = send_json(
+            &app,
+            Method::POST,
+            &url,
+            session.mutation_headers(),
+            Some(&guided),
+        )
+        .await;
+        assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.text);
+        let ready = service.get_task(id).await.unwrap().unwrap();
+        assert_eq!(ready.status, TaskStatus::Ready);
+        assert_eq!(
+            ready.retry_guidance.as_deref(),
+            Some("Owner supplied record in docs/build.txt")
+        );
+        let prompt = load_next_prompt_context(pool, id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            prompt
+                .rendered_prompt
+                .text
+                .contains("Owner supplied record in docs/build.txt")
+        );
+        assert_eq!(queued_command_count(pool, id).await, 1);
+    }
+    let claim = claim_next(&service, worker, project, at(21)).await;
+    complete_run_task(
+        &service,
+        &hook,
+        &claim,
+        CommandCompletionStatus::Succeeded,
+        Some(approve_result(&branch, "verify.sh")),
+        None,
+        at(22),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        service.get_task(id).await.unwrap().unwrap().status,
+        TaskStatus::Review
+    );
+    let run = claim.run.unwrap().id;
+    clock.set(at(23));
+    let approved = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/runs/{run}/review"),
+        session.mutation_headers(),
+        Some(&json!({"decision":"approve"})),
+    )
+    .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
+    let approvals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM review_decisions WHERE run_id=$1 AND verdict='approve' AND source='human'",
+    ).bind(run).fetch_one(pool).await.unwrap();
+    assert_eq!(approvals, 1);
+    db.cleanup().await.unwrap();
+}
+
+#[test]
+fn recovery_planner_does_not_extend_external_rejections() {
+    let mut input = base_input_for_limit_test();
+    input.budget.max_attempts = 1;
+    input.feedback = Some("Deployment-owner evidence is required. Add a test too.".into());
+    let result = evaluate_feedback_gate(&input);
+    assert_eq!(
+        result.needs_attention_reason.as_deref(),
+        Some("external_dependency")
+    );
+    assert_eq!(result.budget, input.budget);
+    assert_eq!(result.action, ReviewFeedbackAction::Block);
+    input.feedback = Some("Update the installation test".into());
+    input.review.requires_human_evidence = true;
+    assert_eq!(
+        evaluate_feedback_gate(&input).block_reason,
+        Some(atrium_core::BlockReason::ExternalDependency)
+    );
+    input.failure_reason = FailureReason::VerifyFailed;
+    assert_eq!(
+        evaluate_feedback_gate(&input).reason,
+        Some(ReviewFeedbackReason::AgentBudget)
+    );
+}
+
+#[tokio::test]
+async fn recovery_last_attempt_external_block_preserves_grant_requirement() {
+    let Some(db) = migrated_test_db_or_skip("recovery_last_attempt").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let pool = &app.pool;
+    let pg: String = sqlx::query_scalar("SHOW server_version")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    eprintln!("Review recovery integration: PostgreSQL {pg}");
+    let email = "last-attempt@example.test";
+    let owner = seed_account(pool, email, "owner").await;
+    let project = seed_project(pool, "last-attempt", owner).await;
+    configure_project(pool, project, "verify.sh").await;
+    let worker = seed_worker(pool, "last-worker").await;
+    let service = QueueService::new(pool.clone());
+    let hook = atrium_server::runs::RunsCompletionHook::new();
+    let (id, _) = create_queued_task(
+        &service,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "One attempt",
+        at(0),
+    )
+    .await;
+    set_task_limits(pool, id, 1, 5).await;
+    let claim = claim_next(&service, worker, project, at(1)).await;
+    let rejection = reviewer_reject_result(
+        &format!("atrium/task-{id}"),
+        "verify.sh",
+        vec![],
+        "Requires deployment-owner evidence for the historical image digest.",
+    );
+    complete_run_task(
+        &service,
+        &hook,
+        &claim,
+        CommandCompletionStatus::Succeeded,
+        Some(rejection),
+        None,
+        at(2),
+    )
+    .await
+    .unwrap();
+    let task = service.get_task(id).await.unwrap().unwrap();
+    assert_eq!(
+        task.needs_attention_reason.as_deref(),
+        Some("external_dependency")
+    );
+    assert_eq!((task.attempts_used, task.max_attempts), (1, 1));
+    let session = p2_07_support::login(&app, email).await;
+    let url = format!("/api/v1/tasks/{id}/unblock");
+    let mut body = json!({"expected_revision":task.revision,"reason":"Guidance: See signed digest in release record."});
+    let missing = send_json(
+        &app,
+        Method::POST,
+        &url,
+        session.mutation_headers(),
+        Some(&body),
+    )
+    .await;
+    missing.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    assert_eq!(service.get_task(id).await.unwrap().unwrap(), task);
+    assert_eq!(queued_command_count(pool, id).await, 0);
+    body["grant_extra_attempts"] = 1.into();
+    let released = send_json(
+        &app,
+        Method::POST,
+        &url,
+        session.mutation_headers(),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(released.status, StatusCode::OK, "{}", released.text);
+    let ready = service.get_task(id).await.unwrap().unwrap();
+    assert_eq!((ready.attempts_used, ready.max_attempts), (1, 2));
+    assert_eq!(ready.status, TaskStatus::Ready);
+    assert_eq!(queued_command_count(pool, id).await, 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_budget_only_grants_stop_after_two_even_without_resets() {
+    let Some(db) = migrated_test_db_or_skip("recovery_budget").await else {
+        return;
+    };
+    let pool = db.pool();
+    let owner = seed_account(pool, "budget@example.test", "owner").await;
+    let project = seed_project(pool, "budget-only", owner).await;
+    configure_project(pool, project, "verify.sh").await;
+    let worker = seed_worker(pool, "budget-worker").await;
+    let service = QueueService::new(pool.clone());
+    let hook =
+        atrium_server::runs::RunsCompletionHook::new().with_review_limits(ReviewFeedbackLimits {
+            max_distinct_attempts: 0,
+            ..ReviewFeedbackLimits::DEFAULT
+        });
+    let (id, _) = create_queued_task(
+        &service,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Budget only",
+        at(0),
+    )
+    .await;
+    set_task_limits(pool, id, 24, 5).await;
+    let branch = format!("atrium/task-{id}");
+    for n in 1..=26 {
+        let claim = claim_next(&service, worker, project, at(10 * n)).await;
+        complete_run_task(
+            &service,
+            &hook,
+            &claim,
+            CommandCompletionStatus::Succeeded,
+            Some(reviewer_reject_result(
+                &branch,
+                "verify.sh",
+                vec![],
+                &format!("Add test {n}"),
+            )),
+            None,
+            at(10 * n + 1),
+        )
+        .await
+        .unwrap();
+        let task = service.get_task(id).await.unwrap().unwrap();
+        if n < 24 {
+            assert_eq!(task.status, TaskStatus::Ready);
+            continue;
+        }
+        assert_eq!(task.status, TaskStatus::Blocked);
+        assert_eq!(queued_command_count(pool, id).await, 0);
+        let request = UnblockRequest {
+            grant_extra_attempts: 1,
+            ..Default::default()
+        };
+        let feedback = FeedbackService::new(pool.clone());
+        if n < 26 {
+            assert_eq!(task.needs_attention_reason.as_deref(), Some("agent_budget"));
+            let key = format!("grant-{n}");
+            for replay in [false, true] {
+                let result = feedback
+                    .unblock_task(
+                        id,
+                        &request,
+                        QueueActor::User(owner),
+                        None,
+                        Some(&key),
+                        at(10 * n + 2),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.replayed, replay);
+            }
+        } else {
+            assert_eq!(
+                task.needs_attention_reason.as_deref(),
+                Some("scope_budget_escalation")
+            );
+            assert!(matches!(
+                feedback
+                    .unblock_task(id, &request, QueueActor::System, None, None, at(10 * n + 2))
+                    .await,
+                Err(FeedbackError::Conflict(_))
+            ));
+            assert_eq!(service.get_task(id).await.unwrap().unwrap(), task);
+        }
+    }
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_distinct_across_resets_escalates_and_offers_explicit_split() {
+    let Some(db) = migrated_test_db_or_skip("recovery_distinct").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 4096);
+    let pool = &app.pool;
+    let email = "scope@example.test";
+    let owner = seed_account(pool, email, "owner").await;
+    let project = seed_project(pool, "scope", owner).await;
+    configure_project(pool, project, "verify.sh").await;
+    let worker = seed_worker(pool, "scope-worker").await;
+    let session = p2_07_support::login(&app, email).await;
+    let service = QueueService::new(pool.clone());
+    let hook =
+        atrium_server::runs::RunsCompletionHook::new().with_review_limits(ReviewFeedbackLimits {
+            max_distinct_attempts: 1,
+            ..ReviewFeedbackLimits::DEFAULT
+        });
+    let (id, _) = create_queued_task(
+        &service,
+        project,
+        owner,
+        TaskKind::Implementation,
+        "Large task",
+        at(0),
+    )
+    .await;
+    set_task_limits(pool, id, 2, 5).await;
+    let branch = format!("atrium/task-{id}");
+    for n in 1..=4 {
+        let claim = claim_next(&service, worker, project, at(10 * n)).await;
+        let findings = vec![WireFinding {
+            file: "lib.rs".into(),
+            line: Some(1),
+            severity: WireSeverity::Major,
+            message: format!("Fix remaining issue {n}"),
+        }];
+        complete_run_task(
+            &service,
+            &hook,
+            &claim,
+            CommandCompletionStatus::Succeeded,
+            Some(reviewer_reject_result(
+                &branch,
+                "verify.sh",
+                findings,
+                "Fix issue",
+            )),
+            None,
+            at(10 * n + 1),
+        )
+        .await
+        .unwrap();
+        let task = service.get_task(id).await.unwrap().unwrap();
+        let snapshot: serde_json::Value = sqlx::query_scalar(
+            "SELECT policy_snapshot FROM review_decisions WHERE run_id=$1 AND verdict='reject'",
+        )
+        .bind(claim.run.unwrap().id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(snapshot["distinct_signatures"], n);
+        assert_eq!(snapshot["same_signature_repeat"], 1);
+        if n == 1 {
+            assert_eq!(task.status, TaskStatus::Ready);
+            continue;
+        }
+        assert_eq!(task.status, TaskStatus::Blocked);
+        assert_eq!(queued_command_count(pool, id).await, 0);
+        if n < 4 {
+            assert_eq!(
+                task.needs_attention_reason.as_deref(),
+                Some("distinct_signature_limit")
+            );
+            FeedbackService::new(pool.clone())
+                .unblock_task(
+                    id,
+                    &UnblockRequest {
+                        reset_signature_streak: true,
+                        grant_extra_attempts: 1,
+                        ..Default::default()
+                    },
+                    QueueActor::User(owner),
+                    None,
+                    None,
+                    at(10 * n + 2),
+                )
+                .await
+                .unwrap();
+            let context = load_next_prompt_context(pool, id, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                context
+                    .previous_feedback
+                    .unwrap()
+                    .contains(&format!("issue {n}"))
+            );
+        } else {
+            assert_eq!(
+                task.needs_attention_reason.as_deref(),
+                Some("scope_budget_escalation")
+            );
+            assert_eq!(snapshot["action"], "split");
+            assert_eq!(snapshot["prior_recovery_unblocks"], 2);
+            assert_eq!(task.max_attempts, 4);
+            let denied = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/tasks/{id}/unblock"),
+                session.mutation_headers(),
+                Some(&json!({"reset_signature_streak":true,"grant_extra_attempts":10})),
+            )
+            .await;
+            assert_eq!(denied.status, StatusCode::CONFLICT, "{}", denied.text);
+            assert!(denied.text.contains("split"));
+            assert_eq!(service.get_task(id).await.unwrap().unwrap(), task);
+            let resets: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM review_decisions WHERE task_id=$1 \
+                 AND policy_snapshot->>'action'='human_unblock'",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(resets, 2);
+            let findings: serde_json::Value = sqlx::query_scalar(
+                "SELECT findings FROM review_decisions WHERE task_id=$1 \
+                 AND verdict='reject' ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            let split = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/tasks/{id}/split"),
+                session.mutation_headers(),
+                Some(&json!({"findings":findings})),
+            )
+            .await;
+            assert_eq!(split.status, StatusCode::OK, "{}", split.text);
+            let children: Vec<(String, String)> =
+                sqlx::query_as("SELECT status,title FROM tasks WHERE parent_id=$1")
+                    .bind(id)
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(children.len(), 1);
+            assert_eq!(children[0].0, "backlog");
+            assert!(children[0].1.contains("issue 4"));
+            assert_eq!(queued_command_count(pool, id).await, 0);
+            let child: Uuid = sqlx::query_scalar("SELECT id FROM tasks WHERE parent_id=$1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            let cancelled = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/tasks/{child}/cancel"),
+                session.mutation_headers(),
+                Some(&json!({})),
+            )
+            .await;
+            assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text);
+            let parent = service.get_task(id).await.unwrap().unwrap();
+            assert_eq!(parent.status, TaskStatus::Blocked);
+            let guided = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/tasks/{id}/unblock"),
+                session.mutation_headers(),
+                Some(&json!({
+                    "expected_revision":parent.revision,
+                    "grant_extra_attempts":1,
+                    "reason":"Guidance: Implement only remaining issue 4."
+                })),
+            )
+            .await;
+            assert_eq!(guided.status, StatusCode::OK, "{}", guided.text);
+            assert_eq!(
+                service.get_task(id).await.unwrap().unwrap().status,
+                TaskStatus::Ready
+            );
+        }
+    }
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]
@@ -1888,6 +2476,12 @@ async fn feedback_gate_wrapper_delegates_to_existing_gate_and_failure_helpers() 
         at(6),
     )
     .await;
+    // Keep an earlier task-attributable failure so a double refund is visible.
+    sqlx::query("UPDATE tasks SET attempts_used=1 WHERE id=$1")
+        .bind(config_task)
+        .execute(&pool)
+        .await
+        .unwrap();
     let config_claim = claim_next(&service, worker_config, config_project, at(7)).await;
     mark_command_completed(&pool, &config_claim, at(7)).await;
     let config_outcome = gate_service
@@ -1922,7 +2516,14 @@ async fn feedback_gate_wrapper_delegates_to_existing_gate_and_failure_helpers() 
     assert_eq!(config_outcome.action, ReviewFeedbackAction::Block);
     assert_eq!(config_outcome.next_status, TaskStatus::Blocked);
     assert!(!config_outcome.agent_attempt_consumed);
-    assert_eq!(config_outcome.attempts_used, 0);
+    assert_eq!(config_outcome.attempts_used, 1);
+    let after: (i32, i32) =
+        sqlx::query_as("SELECT attempts_used, infra_attempts FROM tasks WHERE id=$1")
+            .bind(config_task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after, (1, 0));
     assert_eq!(
         config_outcome.needs_attention_reason.as_deref(),
         Some("reviewer_config_failed")
@@ -2066,7 +2667,7 @@ async fn reviewer_config_failure_blocks_by_default_and_opt_in_split_redacts_and_
     assert_eq!(queued.task.status, TaskStatus::Ready);
     assert_eq!(queued.command.kind, CommandKind::RunTask);
     let child_claim = claim_next(&service, worker, project, at(6)).await;
-    assert_eq!(child_claim.command.task_id, child.id);
+    assert_eq!(child_claim.command.task_id, Some(child.id));
     complete_run_task(
         &service,
         &hook,

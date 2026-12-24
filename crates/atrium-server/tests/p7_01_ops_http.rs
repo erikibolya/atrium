@@ -363,7 +363,7 @@ async fn fixture(db: &TestDatabase) -> Fixture {
          idempotency_key, payload, priority, worker_id, lease_id, lease_token_hash, \
          lease_expires_at, attempt, claimed_at, started_at, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, 'run_task', 'running', 'p701:leased:run', '{}'::jsonb, 0, $5, $6, \
-                 $7, $8, 1, $9, $9, $9, $9)",
+                 $7, $8, 1, $9, $9, $9, $10)",
     )
     .bind(Uuid::now_v7())
     .bind(project1)
@@ -374,6 +374,7 @@ async fn fixture(db: &TestDatabase) -> Fixture {
     .bind("e".repeat(64))
     .bind(dt("2026-12-15T12:40:00.000Z"))
     .bind(dt("2026-12-15T12:25:00.000Z"))
+    .bind(dt("2026-12-15T12:34:00.000Z")) // last renewal, nine minutes after claim
     .execute(pool)
     .await
     .expect("insert running lease command");
@@ -902,7 +903,7 @@ async fn ops_read_api_auth_matrix_snapshots_logs_storage_and_no_mutation() {
     assert_eq!(leased["stuck"], false);
     assert_eq!(leased["awaiting_review"], false);
     assert!(leased["lease_id"].is_string());
-    assert_eq!(leased["lease_expires_at"], "2026-12-15T12:40:00.000Z");
+    assert_eq!(leased["lease_expires_at"], "2026-12-15T12:36:00.000Z");
     assert_eq!(leased["lease_age_ms"], 600_000);
     assert_eq!(leased["lease_expired"], false);
     assert_eq!(leased["worker_id"], fx.worker_online.to_string());

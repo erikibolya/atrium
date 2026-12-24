@@ -17,7 +17,7 @@ use atrium_worker::executor::AtriumExecutor;
 use atrium_worker::opencode::{FakeRuntime, FakeScript, OpenCodeRuntime};
 use atrium_worker::runtime::{Cancellation, CommandCancelReason, CommandExecutionResult};
 use atrium_worker::worktree::{
-    MergeToDefaultRequest, PrepareRequest, WorktreeError, task_branch_name,
+    CleanupRequest, MergeToDefaultRequest, PrepareRequest, WorktreeError, task_branch_name,
 };
 use serde_json::{Value, json};
 
@@ -157,9 +157,19 @@ async fn merge_success_advances_dev_and_cleans_worktree_and_branch() {
 
 #[tokio::test]
 async fn merge_replay_after_cleanup_recognizes_the_integrated_head() {
+    check_merge_replay(false).await;
+}
+
+#[tokio::test]
+async fn verified_merge_replay_recognizes_the_same_merged_commit_without_reapplying_it() {
+    check_merge_replay(true).await;
+}
+
+async fn check_merge_replay(require_verified_base: bool) {
     let setup = prepare_task_branch(TestEnv::new("merge-replay"));
     let services = setup.env.services();
-    let payload = merge_run_payload(Some(&setup.task_head), Some(&setup.base), "dev");
+    let mut payload = merge_run_payload(Some(&setup.task_head), Some(&setup.base), "dev");
+    payload.require_verified_base = require_verified_base;
     let task_branch = task_branch_name(TASK_ID).expect("branch");
     let mut dev_head = None;
     for status in ["merged", "already_merged"] {
@@ -183,6 +193,34 @@ async fn merge_replay_after_cleanup_recognizes_the_integrated_head() {
         assert_eq!(result.target_head.as_ref(), Some(&head));
         assert_eq!(result.merge_commit.as_ref(), Some(&head));
         assert_eq!(&head, dev_head.get_or_insert_with(|| head.clone()));
+    }
+}
+
+#[tokio::test]
+async fn verified_merge_requires_a_full_distinct_base_and_refuses_new_work_on_dev() {
+    let setup = prepare_task_branch(TestEnv::new("verified-merge"));
+    let services = setup.env.services();
+    let other = setup
+        .env
+        .commit_file(&setup.repo, "other.txt", "another task\n", "new base");
+    for base in [
+        None,
+        Some("bad"),
+        Some(setup.task_head.as_str()),
+        Some(setup.base.as_str()),
+    ] {
+        let mut payload = merge_run_payload(Some(&setup.task_head), base, "dev");
+        payload.require_verified_base = true;
+        let (context, mut receiver) = context_for(
+            &services,
+            CommandPayload::MergeRun(payload),
+            Cancellation::new(),
+        );
+        let (execution, _) = run_context(merge_executor(), context, &mut receiver).await;
+        assert_eq!(execution.status, CommandResultStatus::Failed);
+        assert_eq!(setup.env.head_of(&setup.repo, "dev"), other);
+        assert_eq!(setup.env.head_of(&setup.worktree, "HEAD"), setup.task_head);
+        assert!(setup.env.status_porcelain(&setup.repo).is_empty());
     }
 }
 
@@ -510,6 +548,203 @@ async fn already_merged_merge_is_idempotent_and_still_cleans_up() {
     assert!(!setup.worktree.exists());
     let task_branch = task_branch_name(TASK_ID).expect("branch");
     assert!(!setup.env.branch_exists(&setup.repo, &task_branch));
+}
+
+#[tokio::test]
+async fn merge_retry_after_completed_merge_cleanup_deleted_branch_is_idempotent() {
+    let setup = prepare_task_branch(TestEnv::new("merge-deleted-branch-retry"));
+    let services = setup.env.services();
+    let payload = merge_run_payload(Some(&setup.task_head), Some(&setup.base), "dev");
+    // First attempt merges, cleans up and deletes the task branch; its result is then lost.
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::MergeRun(payload.clone()),
+        Cancellation::new(),
+    );
+    let (first_execution, _first_events) =
+        run_context(merge_executor(), context, &mut receiver).await;
+    assert_eq!(first_execution.status, CommandResultStatus::Succeeded);
+    let first_result = expect_merge_result(&first_execution);
+    assert!(first_result.merged);
+    assert_eq!(first_result.post_merge_status.as_deref(), Some("merged"));
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    assert!(
+        !setup.env.branch_exists(&setup.repo, &task_branch),
+        "cleanup after a completed merge deletes the task branch"
+    );
+    let dev_after_first = setup.env.head_of(&setup.repo, "dev");
+    let rev_count_before_retry = setup
+        .env
+        .fixture_git_ok(&setup.repo, &["rev-list", "--count", "dev"]);
+    let merge_count_before_retry = setup
+        .env
+        .fixture_git_ok(&setup.repo, &["rev-list", "--merges", "--count", "dev"]);
+
+    // A replacement worker re-runs the same merge command after the branch is gone.
+    let (retry_context, mut retry_receiver) = context_for(
+        &services,
+        CommandPayload::MergeRun(payload),
+        Cancellation::new(),
+    );
+    let (retry_execution, retry_events) =
+        run_context(merge_executor(), retry_context, &mut retry_receiver).await;
+    assert_eq!(retry_execution.status, CommandResultStatus::Succeeded);
+    let retry_result = expect_merge_result(&retry_execution);
+    assert!(retry_result.merged);
+    assert_eq!(
+        retry_result.post_merge_status.as_deref(),
+        Some("already_merged")
+    );
+    assert_eq!(
+        retry_result.merge_commit.as_deref(),
+        Some(dev_after_first.as_str())
+    );
+    assert_eq!(
+        retry_result.target_head.as_deref(),
+        Some(dev_after_first.as_str())
+    );
+    // Recovery must not create another Git merge commit or restore the deleted branch.
+    assert_eq!(setup.env.head_of(&setup.repo, "dev"), dev_after_first);
+    assert_eq!(
+        setup
+            .env
+            .fixture_git_ok(&setup.repo, &["rev-list", "--count", "dev"]),
+        rev_count_before_retry
+    );
+    assert_eq!(
+        setup
+            .env
+            .fixture_git_ok(&setup.repo, &["rev-list", "--merges", "--count", "dev"]),
+        merge_count_before_retry
+    );
+    assert!(!setup.env.branch_exists(&setup.repo, &task_branch));
+    assert!(!setup.worktree.exists());
+    assert!(has_signal(&retry_events, "cleanup"));
+    assert!(has_signal(&retry_events, "run.finished"));
+}
+
+#[tokio::test]
+async fn merge_retry_after_target_advanced_keeps_original_merge_commit_and_never_merges_twice() {
+    let setup = prepare_task_branch(TestEnv::new("merge-retry-advanced-target"));
+    let services = setup.env.services();
+    let payload = merge_run_payload(Some(&setup.task_head), Some(&setup.base), "dev");
+    // First attempt merges, cleans up and deletes the task branch; its result is then lost.
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::MergeRun(payload.clone()),
+        Cancellation::new(),
+    );
+    let (first_execution, _first_events) =
+        run_context(merge_executor(), context, &mut receiver).await;
+    assert_eq!(first_execution.status, CommandResultStatus::Succeeded);
+    let first_result = expect_merge_result(&first_execution);
+    assert!(first_result.merged);
+    assert_eq!(first_result.post_merge_status.as_deref(), Some("merged"));
+    let original_merge_commit = first_result
+        .merge_commit
+        .clone()
+        .expect("original merge commit");
+    assert_eq!(
+        first_result.target_head.as_deref(),
+        Some(original_merge_commit.as_str())
+    );
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    assert!(!setup.env.branch_exists(&setup.repo, &task_branch));
+
+    // An unrelated commit advances dev after the lost merge result.
+    let newer_target_head = setup.env.commit_file(
+        &setup.repo,
+        "unrelated.txt",
+        "later work\n",
+        "unrelated dev commit",
+    );
+    assert_ne!(newer_target_head, original_merge_commit);
+    let merge_count_before_retry = setup
+        .env
+        .fixture_git_ok(&setup.repo, &["rev-list", "--merges", "--count", "dev"]);
+
+    // A replacement worker retries the merge after the lease expired.
+    let (retry_context, mut retry_receiver) = context_for(
+        &services,
+        CommandPayload::MergeRun(payload),
+        Cancellation::new(),
+    );
+    let (retry_execution, retry_events) =
+        run_context(merge_executor(), retry_context, &mut retry_receiver).await;
+    assert_eq!(retry_execution.status, CommandResultStatus::Succeeded);
+    let retry_result = expect_merge_result(&retry_execution);
+    assert!(retry_result.merged);
+    assert_eq!(
+        retry_result.post_merge_status.as_deref(),
+        Some("already_merged")
+    );
+    assert_eq!(
+        retry_result.merge_commit.as_deref(),
+        Some(original_merge_commit.as_str()),
+        "retry must report the original merge SHA, not the newer target head"
+    );
+    assert_eq!(
+        retry_result.target_head.as_deref(),
+        Some(newer_target_head.as_str()),
+        "retry must report the unchanged newer target head"
+    );
+    assert_eq!(setup.env.head_of(&setup.repo, "dev"), newer_target_head);
+    assert_eq!(
+        setup
+            .env
+            .fixture_git_ok(&setup.repo, &["rev-list", "--merges", "--count", "dev"]),
+        merge_count_before_retry
+    );
+    assert!(!setup.env.branch_exists(&setup.repo, &task_branch));
+    assert!(!setup.worktree.exists());
+    assert!(has_signal(&retry_events, "merge.finished"));
+    assert!(has_signal(&retry_events, "cleanup"));
+    assert!(has_signal(&retry_events, "run.finished"));
+}
+
+#[tokio::test]
+async fn merge_fails_when_task_branch_is_missing_and_never_merged() {
+    let setup = prepare_task_branch(TestEnv::new("merge-missing-unmerged"));
+    let task_branch = task_branch_name(TASK_ID).expect("branch");
+    let cleanup = setup
+        .env
+        .worktree_service()
+        .cleanup(&CleanupRequest::new(PROJECT_ID, TASK_ID))
+        .expect("cleanup worktree");
+    assert_eq!(cleanup.removed_worktrees, vec![setup.worktree.clone()]);
+    assert!(
+        cleanup.branch_present,
+        "unmerged branch must be preserved by safe cleanup"
+    );
+    setup
+        .env
+        .fixture_git_ok(&setup.repo, &["branch", "-D", &task_branch]);
+    assert!(!setup.env.branch_exists(&setup.repo, &task_branch));
+    let dev_before = setup.env.head_of(&setup.repo, "dev");
+    let services = setup.env.services();
+    let payload = merge_run_payload(Some(&setup.task_head), Some(&setup.base), "dev");
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::MergeRun(payload),
+        Cancellation::new(),
+    );
+    let (execution, events) = run_context(merge_executor(), context, &mut receiver).await;
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let error = execution.error.as_ref().expect("missing branch error");
+    assert_eq!(error.code, "task_branch_missing");
+    let result = expect_merge_result(&execution);
+    assert!(!result.merged);
+    assert!(result.merge_commit.is_none());
+    assert_eq!(
+        result.failure_reason.as_deref(),
+        Some("task_branch_missing")
+    );
+    assert_eq!(
+        result.post_merge_status.as_deref(),
+        Some("target_unchanged")
+    );
+    assert_eq!(setup.env.head_of(&setup.repo, "dev"), dev_before);
+    assert!(has_signal(&events, "failure"));
 }
 
 #[tokio::test]

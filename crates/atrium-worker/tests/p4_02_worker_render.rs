@@ -393,6 +393,7 @@ fn context_for(
         events,
         cancellation,
         services: Arc::clone(&fixture.services),
+        phase_budget_gate: None,
     };
     (context, rx)
 }
@@ -763,6 +764,12 @@ async fn worker_design_render_maps_task_and_infrastructure_errors_without_upload
     assert_eq!(result.status, CommandResultStatus::Failed);
     let error = result.error.unwrap();
     assert_eq!(error.code, "renderer_stale_build");
+    assert!(
+        error.message.contains("playwright-web"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("design.render"));
     assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
     assert_eq!(uploader.attempts.load(Ordering::SeqCst), 0);
 }
@@ -989,7 +996,7 @@ async fn worker_design_render_bounds_events_delegates_and_reports_runtime_capabi
     )
     .expect("runtime");
     let initial_digest = runtime.capabilities_digest().to_owned();
-    let runtime = runtime
+    let mut runtime = runtime
         .with_command_kinds(vec![
             atrium_contracts::worker::CommandKind::RunTask,
             atrium_contracts::worker::CommandKind::MergeRun,
@@ -1015,6 +1022,23 @@ async fn worker_design_render_bounds_events_delegates_and_reports_runtime_capabi
     assert_eq!(runtime.capabilities().sandboxes, vec![SandboxMode::Process]);
     assert_ne!(runtime.capabilities_digest(), initial_digest);
     assert!(runtime.capabilities_digest().starts_with("sha256:"));
+    use atrium_contracts::worker::CommandKind;
+    for renderers in [
+        vec![],
+        vec![atrium_contracts::renderer::RendererRegistration {
+            name: RendererAdapter::StaticHtml,
+            adapter_version: "0.1.0".to_owned(),
+            protocol_versions: vec![99],
+        }],
+    ] {
+        runtime = runtime
+            .with_command_kinds(vec![CommandKind::DesignGenerate, CommandKind::DesignRender])
+            .with_renderers(renderers);
+        assert_eq!(
+            runtime.capabilities().command_kinds,
+            [CommandKind::DesignGenerate]
+        );
+    }
     let _ = RenderRequestId::parse("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e20").unwrap();
     let _ = RUN_ID;
     let _ = TASK_ID;

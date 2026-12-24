@@ -243,7 +243,8 @@ describe("P10 Brief functional catalog", () => {
       writable: true,
       value: function scrollTo(options: ScrollToOptions | number) {
         const top = typeof options === "number" ? options : options?.top;
-        if (typeof top === "number") {
+        // Browsers do not emit scroll for a no-op scrollTo (including mount at 0).
+        if (typeof top === "number" && this.scrollTop !== top) {
           this.scrollTop = top;
           this.dispatchEvent(new Event("scroll"));
         }
@@ -259,7 +260,9 @@ describe("P10 Brief functional catalog", () => {
   });
 
   it("renders the hierarchy with indentation, counts, coverage, icons and expand/collapse", () => {
+    const errors = vi.spyOn(console, "error");
     renderCatalog();
+    expect(errors.mock.calls.flat().join(" ")).not.toContain("flushSync was called");
 
     expect(screen.getByRole("tree")).toBeInTheDocument();
     expect(rowIds()).toEqual([

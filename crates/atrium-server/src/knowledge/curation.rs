@@ -1428,6 +1428,7 @@ pub(crate) fn parse_extra_filters(
         }
     };
     Ok(ListKnowledgeExtra {
+        allowed_team_ids: None,
         query,
         pinned,
         review_after,

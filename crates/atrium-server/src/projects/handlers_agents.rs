@@ -7,6 +7,9 @@
 
 use atrium_contracts::common::Metadata;
 use atrium_contracts::ids::{AgentInstanceId, ProjectId, RoleId};
+use atrium_contracts::model_defaults::{
+    format_model_reference, parse_model_reference, validate_variant_value,
+};
 use atrium_contracts::projects::AgentStatus;
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::ValidationIssue;
@@ -61,12 +64,33 @@ pub struct AgentExtView {
     pub name: String,
     /// Enabled/disabled status.
     pub status: AgentStatus,
+    /// True for the seeded singleton system-managed Orchestrator agent.
+    pub system_managed: bool,
+    /// True when role/status/delete mutations are rejected as immutable.
+    pub immutable: bool,
     /// Project-wide desk index when assigned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desk_index: Option<i32>,
     /// Optional per-agent model override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Effective full model reference (`provider/id` or `provider/id#variant`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_model: Option<String>,
+    /// Effective base model reference without any `#variant` suffix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_model_name: Option<String>,
+    /// Effective model variant when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_model_variant: Option<String>,
+    /// Effective model variant when configured (alias of `effective_model_variant`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_variant: Option<String>,
+    /// Source layer that supplied the effective model (`agent`, `team_role`, `project_role`,
+    /// `global_default` or `worker_default`).
+    pub effective_model_source: String,
+    /// Source layer alias of `effective_model_source`.
+    pub effective_source: String,
     /// Optional avatar token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
@@ -79,6 +103,9 @@ pub struct AgentExtView {
     /// Status of the current active run, when busy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_run_status: Option<String>,
+    /// Model sent with the active run, independent of later role configuration edits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
     /// Open configuration JSON.
     pub config: Metadata,
     /// Placeholder revision (1, contract-compatible with P1 baseline).
@@ -119,9 +146,12 @@ pub struct CreateAgentBody {
     /// Optional desk index (defaults to next free desk).
     #[serde(default)]
     pub desk_index: Option<i32>,
-    /// Optional model override.
+    /// Optional model override (`provider/id` or `provider/id#variant`).
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional model variant separate from the model reference.
+    #[serde(default)]
+    pub variant: Option<String>,
     /// Optional avatar token.
     #[serde(default)]
     pub avatar: Option<String>,
@@ -155,6 +185,9 @@ pub struct UpdateAgentBody {
     /// New model override; explicit `null` clears it.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub model: Option<Option<String>>,
+    /// New model variant; explicit `null` clears it, omitted keeps it.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub variant: Option<Option<String>>,
     /// New avatar token; explicit `null` clears it.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub avatar: Option<Option<String>>,
@@ -188,9 +221,33 @@ fn parse_agent_status_query(raw: &str) -> Option<AgentStatus> {
     }
 }
 
+async fn project_default_team_id(
+    connection: &mut PgConnection,
+    project_id: Uuid,
+) -> ApiResult<Option<Uuid>> {
+    sqlx::query_scalar("SELECT id FROM teams WHERE project_id = $1 AND is_default LIMIT 1")
+        .bind(project_id)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(|error| database_error(&error))
+}
+
+async fn effective_team_id_for_role_lookup(
+    connection: &mut PgConnection,
+    project_id: Uuid,
+    requested_team_id: Option<Uuid>,
+    current_team_id: Option<Uuid>,
+) -> ApiResult<Option<Uuid>> {
+    if let Some(team_id) = requested_team_id.or(current_team_id) {
+        return Ok(Some(team_id));
+    }
+    project_default_team_id(connection, project_id).await
+}
+
 async fn resolve_agent_role(
     connection: &mut PgConnection,
     project_id: Uuid,
+    team_id: Option<Uuid>,
     role_id: Option<Uuid>,
     role_key: Option<&str>,
 ) -> ApiResult<RoleRow> {
@@ -224,7 +281,9 @@ async fn resolve_agent_role(
             Ok(role)
         }
         (None, Some(key)) => {
-            let Some(role) = store::fetch_role_by_key(connection, project_id, key).await? else {
+            let Some(role) =
+                store::fetch_role_by_key_for_team(connection, project_id, key, team_id).await?
+            else {
                 return Err(body_validation_failed(vec![ValidationIssue::body(
                     "/role_key",
                     "not_found",
@@ -257,16 +316,9 @@ async fn resolve_agent_team(
         }
         (Some(requested), _) => requested,
         (None, Some(role_team)) => role_team,
-        (None, None) => {
-            let id: Option<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM teams WHERE project_id = $1 AND is_default LIMIT 1",
-            )
-            .bind(project_id)
-            .fetch_optional(&mut *connection)
-            .await
-            .map_err(|error| database_error(&error))?;
-            id.ok_or_else(ApiError::internal_error)?
-        }
+        (None, None) => project_default_team_id(connection, project_id)
+            .await?
+            .ok_or_else(ApiError::internal_error)?,
     };
     let row = sqlx::query("SELECT archived_at FROM teams WHERE project_id = $1 AND id = $2")
         .bind(project_id)
@@ -290,7 +342,11 @@ async fn resolve_agent_team(
     Ok(team_id)
 }
 
-async fn agent_ext_view(conn: &mut PgConnection, agent: &AgentRow) -> ApiResult<AgentExtView> {
+async fn agent_ext_view(
+    conn: &mut PgConnection,
+    agent: &AgentRow,
+    teams: Option<&[Uuid]>,
+) -> ApiResult<AgentExtView> {
     let base = agent.to_view()?;
     let team_name: Option<String> = match agent.team_id {
         Some(team_id) => sqlx::query_scalar("SELECT name FROM teams WHERE id = $1")
@@ -301,15 +357,20 @@ async fn agent_ext_view(conn: &mut PgConnection, agent: &AgentRow) -> ApiResult<
         None => None,
     };
     let active_run = sqlx::query(
-        "SELECT id, task_id, status FROM runs \
+        "SELECT id, task_id, status, dispatched_model FROM runs \
          WHERE agent_id = $1 AND status IN ('starting', 'running', 'waiting_for_approval') \
+           AND ($2::uuid[] IS NULL OR (task_id IN (SELECT id FROM tasks \
+               WHERE project_id=$3 AND team_id=ANY($2) AND deleted_at IS NULL) \
+               AND array_remove(ARRAY[agent_team_id,reviewer_team_id],NULL) <@ $2)) \
          ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(agent.id)
+    .bind(teams)
+    .bind(agent.project_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(|error| database_error(&error))?;
-    let (active_run_id, active_task_id, active_run_status) = match active_run {
+    let (active_run_id, active_task_id, active_run_status, active_model) = match active_run {
         Some(row) => (
             Some(
                 row.try_get::<Uuid, _>("id")
@@ -323,9 +384,21 @@ async fn agent_ext_view(conn: &mut PgConnection, agent: &AgentRow) -> ApiResult<
                 row.try_get::<String, _>("status")
                     .map_err(|error| database_error(&error))?,
             ),
+            row.try_get::<Option<String>, _>("dispatched_model")
+                .map_err(|error| database_error(&error))?,
         ),
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
+    let selection = crate::model_defaults::resolve_agent_model_in(
+        conn,
+        agent.project_id,
+        agent.team_id,
+        agent.effective_role_key(),
+        agent.model.as_deref(),
+    )
+    .await?;
+    let effective_model = selection.full_reference();
+    let effective_model_source = selection.source.as_str().to_owned();
     Ok(AgentExtView {
         id: base.id,
         project_id: base.project_id,
@@ -335,12 +408,21 @@ async fn agent_ext_view(conn: &mut PgConnection, agent: &AgentRow) -> ApiResult<
         team_name,
         name: base.name,
         status: base.status,
+        system_managed: base.system_managed,
+        immutable: base.immutable,
         desk_index: agent.desk_index,
         model: agent.model.clone(),
+        effective_model,
+        effective_model_name: selection.model.clone(),
+        effective_model_variant: selection.variant.clone(),
+        effective_variant: selection.variant,
+        effective_model_source: effective_model_source.clone(),
+        effective_source: effective_model_source,
         avatar: agent.avatar.clone(),
         active_run_id,
         active_task_id,
         active_run_status,
+        active_model,
         config: base.config,
         revision: base.revision,
         created_at: base.created_at,
@@ -351,6 +433,7 @@ async fn agent_ext_view(conn: &mut PgConnection, agent: &AgentRow) -> ApiResult<
 fn validate_agent_display(
     name: Option<&str>,
     model: Option<Option<&str>>,
+    variant: Option<Option<&str>>,
     avatar: Option<Option<&str>>,
     issues: &mut Vec<ValidationIssue>,
 ) {
@@ -370,14 +453,40 @@ fn validate_agent_display(
             ));
         }
     }
-    if let Some(Some(model)) = model
-        && model.chars().count() > 200
-    {
-        issues.push(ValidationIssue::body(
-            "/model",
-            "too_long",
-            "Must be at most 200 characters.",
-        ));
+    if let Some(Some(model)) = model {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            issues.push(ValidationIssue::body(
+                "/model",
+                "required",
+                "Must not be blank; use null to clear it.",
+            ));
+        } else if trimmed.chars().count() > 200 {
+            issues.push(ValidationIssue::body(
+                "/model",
+                "too_long",
+                "Must be at most 200 characters.",
+            ));
+        } else {
+            let normalized = crate::projects::normalize_model_reference(Some(trimmed))
+                .unwrap_or_else(|| trimmed.to_owned());
+            if let Err(message) = parse_model_reference(&normalized) {
+                issues.push(ValidationIssue::body("/model", "invalid_format", message));
+            }
+        }
+    }
+    if let Some(Some(variant)) = variant {
+        if variant.trim().is_empty() {
+            issues.push(ValidationIssue::body(
+                "/variant",
+                "required",
+                "Variant must not be empty; use null to clear it.",
+            ));
+        } else {
+            let mut variant_issues = Vec::new();
+            validate_variant_value("/variant", variant, &mut variant_issues);
+            issues.extend(variant_issues);
+        }
     }
     if let Some(Some(avatar)) = avatar
         && (avatar.trim().is_empty() || avatar.chars().count() > 64)
@@ -419,6 +528,10 @@ async fn list_agents(
     };
     let cursor_raw = single_query_value(&params, "cursor")?.map(str::to_owned);
     let team_id = crate::api::http::parse_query_uuid(&params, "team_id")?;
+    if team_id.is_some() && !principal.allows_team(team_id) {
+        return Err(ApiError::not_found());
+    }
+    let teams = principal.allowed_team_ids();
     let role_key = single_query_value(&params, "role_key")?.map(str::to_owned);
     let status = single_query_value(&params, "status")?
         .map(|raw| {
@@ -439,15 +552,25 @@ async fn list_agents(
         .transpose()?;
 
     let mut builder = QueryBuilder::<Postgres>::new(format!(
-        "SELECT {} FROM agent_instances a WHERE a.project_id = ",
+        "SELECT {} FROM agent_instances a \
+         LEFT JOIN roles r ON r.id = a.role_id AND r.project_id = a.project_id \
+         WHERE a.project_id = ",
         store::AGENT_COLUMNS
     ));
     builder.push_bind(project_id);
+    if let Some(grants) = &teams {
+        builder
+            .push(" AND a.team_id = ANY(")
+            .push_bind(grants.clone())
+            .push(")");
+    }
     if let Some(team_id) = team_id {
         builder.push(" AND a.team_id = ").push_bind(team_id);
     }
     if let Some(role_key) = role_key.as_deref() {
-        builder.push(" AND a.role_key = ").push_bind(role_key);
+        builder
+            .push(" AND COALESCE(a.role_key, r.key) = ")
+            .push_bind(role_key);
     }
     if let Some(status) = status {
         builder
@@ -481,7 +604,7 @@ async fn list_agents(
             created_at: agent.created_at,
             id: agent.id,
         });
-        items.push(agent_ext_view(&mut connection, &agent).await?);
+        items.push(agent_ext_view(&mut connection, &agent, teams.as_deref()).await?);
     }
     let next_cursor = if has_more {
         last_position
@@ -518,6 +641,7 @@ async fn create_agent(
     validate_agent_display(
         Some(&body.name),
         body.model.as_deref().map(Some),
+        body.variant.as_deref().map(Some),
         body.avatar.as_deref().map(Some),
         &mut issues,
     );
@@ -540,13 +664,21 @@ async fn create_agent(
     if !issues.is_empty() {
         return Err(body_validation_failed(issues));
     }
+    let role_lookup_team =
+        effective_team_id_for_role_lookup(tx.as_mut(), project_id, body.team_id, None).await?;
     let role = resolve_agent_role(
         tx.as_mut(),
         project_id,
+        role_lookup_team,
         body.role_id,
         body.role_key.as_deref(),
     )
     .await?;
+    if role.key == atrium_core::roles::ORCHESTRATOR_ROLE_KEY {
+        return Err(conflict_error(
+            "The system-managed Orchestrator is a singleton and cannot be hired or created.",
+        ));
+    }
     let team_id = resolve_agent_team(tx.as_mut(), project_id, &role, body.team_id).await?;
     teams::ensure_agent_capacity_in_tx(&mut tx, project_id, None).await?;
     let desk_index = match body.desk_index {
@@ -557,12 +689,39 @@ async fn create_agent(
         None => teams::next_free_desk_in_tx(&mut tx, project_id).await?,
     };
     let config = body.config.clone().unwrap_or_default();
-    let model = body
+    let model = match body
         .model
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_owned);
+    {
+        Some(value) => {
+            let normalized = crate::projects::normalize_model_reference(Some(value))
+                .unwrap_or_else(|| value.to_owned());
+            let parsed = parse_model_reference(&normalized).map_err(|message| {
+                body_validation_failed(vec![ValidationIssue::body(
+                    "/model",
+                    "invalid_format",
+                    message,
+                )])
+            })?;
+            let variant = body
+                .variant
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_owned)
+                .or(parsed.variant);
+            Some(format_model_reference(&parsed.model, variant.as_deref()))
+        }
+        None => None,
+    };
+    if body.variant.is_some() && model.is_none() {
+        return Err(body_validation_failed(vec![ValidationIssue::body(
+            "/variant",
+            "required",
+            "Provide model when setting variant.",
+        )]));
+    }
     let avatar = body
         .avatar
         .as_deref()
@@ -610,7 +769,7 @@ async fn create_agent(
         .acquire()
         .await
         .map_err(|error| database_error(&error))?;
-    let view = agent_ext_view(&mut conn, &agent).await?;
+    let view = agent_ext_view(&mut conn, &agent, principal.allowed_team_ids().as_deref()).await?;
     json_ok(&view, Some(BASELINE_REVISION))
 }
 
@@ -638,6 +797,7 @@ async fn update_agent(
     validate_agent_display(
         body.name.as_deref(),
         body.model.as_ref().map(|value| value.as_deref()),
+        body.variant.as_ref().map(|value| value.as_deref()),
         body.avatar.as_ref().map(|value| value.as_deref()),
         &mut issues,
     );
@@ -648,6 +808,7 @@ async fn update_agent(
         || body.desk_index.is_some()
         || body.status.is_some()
         || body.model.is_some()
+        || body.variant.is_some()
         || body.avatar.is_some()
         || body.config.is_some();
     if !has_mutation {
@@ -663,6 +824,12 @@ async fn update_agent(
     let Some(agent) = store::fetch_agent(tx.as_mut(), project_id, agent_id).await? else {
         return Err(ApiError::not_found());
     };
+    let immutable_orchestrator = agent.is_immutable_orchestrator();
+    if immutable_orchestrator && body.status == Some(AgentStatus::Disabled) {
+        return Err(conflict_error(
+            "The system-managed Orchestrator cannot be disabled or archived.",
+        ));
+    }
     let mut changed_fields = Vec::new();
     let mut name = agent.name.clone();
     if let Some(value) = body.name.clone() {
@@ -673,33 +840,65 @@ async fn update_agent(
     let mut role_key = agent.role_key.clone();
     let mut resolved_role: Option<RoleRow> = None;
     if body.role_id.is_some() || body.role_key.is_some() {
+        let role_lookup_team =
+            effective_team_id_for_role_lookup(tx.as_mut(), project_id, body.team_id, agent.team_id)
+                .await?;
         let role = resolve_agent_role(
             tx.as_mut(),
             project_id,
+            role_lookup_team,
             body.role_id,
             body.role_key.as_deref(),
         )
         .await?;
-        role_id = Some(role.id);
-        role_key = Some(role.key.clone());
-        resolved_role = Some(role);
-        changed_fields.push("role");
+        let explicit_role_change = body
+            .role_id
+            .is_some_and(|requested_id| Some(requested_id) != agent.role_id)
+            || body
+                .role_key
+                .as_deref()
+                .is_some_and(|requested_key| agent.effective_role_key() != Some(requested_key));
+        let team_changed = body
+            .team_id
+            .is_some_and(|requested_team| Some(requested_team) != agent.team_id);
+        let role_changed = explicit_role_change || (team_changed && agent.role_id != Some(role.id));
+        if role_changed {
+            if immutable_orchestrator {
+                return Err(conflict_error(
+                    "The system-managed Orchestrator role is immutable.",
+                ));
+            }
+            if role.key == atrium_core::roles::ORCHESTRATOR_ROLE_KEY {
+                return Err(conflict_error(
+                    "The system-managed Orchestrator is a singleton and cannot be hired or reassigned.",
+                ));
+            }
+            role_id = Some(role.id);
+            role_key = Some(role.key.clone());
+            resolved_role = Some(role);
+            changed_fields.push("role");
+        }
+        // Re-sending the current role (as existing clients do while editing other fields) is a
+        // no-op: it must not be treated as a role change and must preserve the stored row shape.
     }
     let mut team_id = agent.team_id;
     if body.team_id.is_some() || resolved_role.is_some() {
         let current_role = if let Some(role) = resolved_role.as_ref() {
             role.clone()
-        } else {
-            let Some(role_id) = role_id else {
-                return Err(body_validation_failed(vec![ValidationIssue::body(
-                    "/role_id",
-                    "required",
-                    "Agent has no role.",
-                )]));
-            };
+        } else if let Some(role_id) = role_id {
             store::fetch_role(tx.as_mut(), project_id, role_id)
                 .await?
                 .ok_or_else(ApiError::not_found)?
+        } else if let Some(key) = agent.effective_role_key() {
+            store::fetch_role_by_key(tx.as_mut(), project_id, key)
+                .await?
+                .ok_or_else(ApiError::not_found)?
+        } else {
+            return Err(body_validation_failed(vec![ValidationIssue::body(
+                "/role_id",
+                "required",
+                "Agent has no role.",
+            )]));
         };
         let requested = body.team_id.or(team_id);
         let resolved =
@@ -708,18 +907,6 @@ async fn update_agent(
             team_id = Some(resolved);
             changed_fields.push("team_id");
         }
-    } else if let Some(requested) = body.team_id {
-        let resolved = match role_key.as_deref() {
-            Some(key) => {
-                let role = store::fetch_role_by_key(tx.as_mut(), project_id, key)
-                    .await?
-                    .ok_or_else(ApiError::not_found)?;
-                resolve_agent_team(tx.as_mut(), project_id, &role, Some(requested)).await?
-            }
-            None => requested,
-        };
-        team_id = Some(resolved);
-        changed_fields.push("team_id");
     }
     let mut status = agent.status;
     if let Some(value) = body.status
@@ -742,7 +929,7 @@ async fn update_agent(
         config = value;
         changed_fields.push("config");
     }
-    let has_model = body.model.is_some();
+    let has_model = body.model.is_some() || body.variant.is_some();
     let has_avatar = body.avatar.is_some();
     if has_model {
         changed_fields.push("model");
@@ -750,13 +937,38 @@ async fn update_agent(
     if has_avatar {
         changed_fields.push("avatar");
     }
-    let model = match body.model {
-        Some(value) => value
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned),
-        None => agent.model.clone(),
+    let model = {
+        let mut next = match body.model {
+            Some(value) => value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            None => agent.model.clone(),
+        };
+        if let Some(value) = next.as_deref() {
+            let normalized = crate::projects::normalize_model_reference(Some(value))
+                .unwrap_or_else(|| value.to_owned());
+            let parsed = parse_model_reference(&normalized).map_err(|message| {
+                body_validation_failed(vec![ValidationIssue::body(
+                    "/model",
+                    "invalid_format",
+                    message,
+                )])
+            })?;
+            let variant = match &body.variant {
+                Some(inner) => inner.clone(),
+                None => parsed.variant,
+            };
+            next = Some(format_model_reference(&parsed.model, variant.as_deref()));
+        } else if let Some(Some(_)) = &body.variant {
+            return Err(body_validation_failed(vec![ValidationIssue::body(
+                "/model",
+                "required",
+                "Provide model when setting or clearing a variant.",
+            )]));
+        }
+        next
     };
     let avatar = match body.avatar {
         Some(value) => value
@@ -812,7 +1024,7 @@ async fn update_agent(
         .acquire()
         .await
         .map_err(|error| database_error(&error))?;
-    let view = agent_ext_view(&mut conn, &updated).await?;
+    let view = agent_ext_view(&mut conn, &updated, principal.allowed_team_ids().as_deref()).await?;
     json_ok(&view, Some(BASELINE_REVISION))
 }
 
@@ -834,6 +1046,11 @@ async fn delete_agent(
     let Some(agent) = store::fetch_agent(tx.as_mut(), project_id, agent_id).await? else {
         return Err(ApiError::not_found());
     };
+    if agent.is_immutable_orchestrator() {
+        return Err(conflict_error(
+            "The system-managed Orchestrator cannot be deleted or archived.",
+        ));
+    }
     sqlx::query("DELETE FROM agent_instances WHERE project_id = $1 AND id = $2")
         .bind(project_id)
         .bind(agent_id)

@@ -135,6 +135,8 @@ describe("Hub roster panel and merged header", () => {
 
     // Teams are collapsible groups.
     const developmentToggle = within(roster).getByRole("button", { name: "Development" });
+    expect(within(roster).getByText("Agents 2 · active 2 · tasks 2 · roles 1 · boosts 0")).toBeInTheDocument();
+    expect(within(roster).getByRole("list", { name: "Design agents" })).toContainElement(scribeRow);
     expect(developmentToggle).toHaveAttribute("aria-expanded", "true");
     await user.click(developmentToggle);
     expect(developmentToggle).toHaveAttribute("aria-expanded", "false");
@@ -220,7 +222,7 @@ describe("Hub roster panel and merged header", () => {
     const board = await screen.findByRole("region", { name: "Board" });
     expect(within(board).getByRole("tab", { name: /^Queued/ })).toBeInTheDocument();
     expect(within(board).getByRole("tab", { name: /^In progress/ })).toBeInTheDocument();
-    expect(within(board).getByRole("tab", { name: /^Failed/ })).toBeInTheDocument();
+    expect(within(board).getByRole("tab", { name: /^Blocked/ })).toBeInTheDocument();
     expect(within(board).getByRole("tab", { name: /^Done/ })).toBeInTheDocument();
     expect(within(board).getByLabelText("Search tasks")).toBeInTheDocument();
     expect(within(board).getByLabelText("Priority")).toBeInTheDocument();
@@ -312,19 +314,14 @@ describe("Hub roster panel and merged header", () => {
     expect(within(builderRow).getByText("Active")).toBeInTheDocument();
     expect(peerRow).toHaveAttribute("data-agent-state", "busy");
     expect(within(peerRow).getByText("Current run: Running")).toBeInTheDocument();
-    const roleGroup = roster.querySelector(
-      '[data-roster-role-group="programmer"]',
-    ) as HTMLElement;
-    expect(roleGroup).not.toBeNull();
-    expect(roleGroup.querySelector('[data-roster-role-runs="1"]')).not.toBeNull();
-    expect(roleGroup.querySelector("[data-roster-legacy-fallback]")).toBeNull();
+    expect(roster.querySelector('[data-roster-role-runs="1"]')).toHaveTextContent("Programmer");
+    expect(roster.querySelector("[data-roster-legacy-fallback]")).toBeNull();
     expect(
       api.calls.some((call) => call.method === "getTask" && call.args[0] === TASK_ID),
     ).toBe(true);
   });
 
-  it("groups agents by canonical role order with collapsible uppercase role headers", async () => {
-    const user = userEvent.setup({ delay: null });
+  it("renders a flat team list in canonical role order with readable names", async () => {
     const roles = [
       makeRole({ id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fa1", key: "qa", name: "QA" }),
       makeRole({ id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9fa2", key: "reviewer", name: "Reviewer" }),
@@ -360,11 +357,12 @@ describe("Hub roster panel and merged header", () => {
     });
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
     const roster = await screen.findByRole("complementary", { name: "Team roster" });
-    await waitFor(() =>
-      expect(roster.querySelector('[data-roster-role-group="programmer"]')).not.toBeNull(),
-    );
-    const order = Array.from(roster.querySelectorAll("[data-roster-role-group]")).map((group) =>
-      group.getAttribute("data-roster-role-group"),
+    const list = await within(roster).findByRole("list", { name: "Development agents" });
+    expect(list.children).toHaveLength(6);
+    expect(roster.querySelector("[data-roster-role-group]")).toBeNull();
+    expect(within(list).queryByRole("button")).toBeNull();
+    const order = Array.from(list.children).map((row) =>
+      row.querySelector("[data-agent-role]")?.getAttribute("data-agent-role"),
     );
     expect(order).toEqual([
       "orchestrator",
@@ -374,18 +372,33 @@ describe("Hub roster panel and merged header", () => {
       "qa",
       "cybersec",
     ]);
-    const programmerGroup = roster.querySelector(
-      '[data-roster-role-group="programmer"]',
-    ) as HTMLElement;
-    const roleToggle = within(programmerGroup).getByRole("button", { name: "Programmer" });
-    expect(roleToggle).toHaveAttribute("aria-expanded", "true");
-    expect(roleToggle.querySelector("span.uppercase")).not.toBeNull();
-    expect(within(programmerGroup).getByText("Builder")).toBeInTheDocument();
-    await user.click(roleToggle);
-    expect(roleToggle).toHaveAttribute("aria-expanded", "false");
-    expect(within(programmerGroup).queryByText("Builder")).not.toBeInTheDocument();
-    await user.click(roleToggle);
-    expect(within(programmerGroup).getByText("Builder")).toBeInTheDocument();
+    expect(within(list).getByText("Builder")).toHaveClass("font-semibold", "[overflow-wrap:anywhere]");
+    expect(within(list).getByText("System-managed")).toBeInTheDocument();
+  });
+
+  it("shows the running model, agent override, role default or explicit unset on each row", async () => {
+    const api = createFakeHubApi({
+      state: {
+        teams: [makeTeam()],
+        roles: [makeRole({ model: "Role model" })],
+        agents: [
+          makeAgent({ active_model: "Running model", model: "Configured model" }),
+          makeAgent({ id: "override", name: "Dana", model: "Agent model" }),
+          makeAgent({ id: "inherit", name: "Vera", model: "  ", role_key: undefined }),
+          makeAgent({ id: "unset", name: "Quinn", model: undefined, role_id: undefined, role_key: undefined }),
+        ],
+        runs: [makeRun({ status: "running", agent_id: AGENT_ID })],
+      },
+    });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    const list = await screen.findByRole("list", { name: "Development agents" });
+    for (const [name, model] of [
+      ["Builder", "Running model"], ["Dana", "Agent model"],
+      ["Vera", "Role model"], ["Quinn", "Model not set"],
+    ] as const) {
+      expect(within(list).getByText(name).closest("li")).toHaveTextContent(model);
+    }
+    expect(list).not.toHaveTextContent("Configured model");
   });
 
   it("shows legacy unassigned runs as a role-level fallback without marking peers busy", async () => {
@@ -415,10 +428,7 @@ describe("Hub roster panel and merged header", () => {
     expect(legacy).not.toBeNull();
     expect(legacy).toHaveAttribute("data-roster-legacy-fallback", "1");
     expect(legacy).toHaveTextContent("Unassigned role run: 1");
-    const roleGroup = roster.querySelector(
-      '[data-roster-role-group="programmer"]',
-    ) as HTMLElement;
-    expect(roleGroup.querySelector('[data-roster-role-runs="1"]')).not.toBeNull();
+    expect(roster.querySelector('[data-roster-role-runs="1"]')).toHaveTextContent("Programmer");
   });
 
   it("keeps roles and active runs in the final roster state when enrichment resolves first", async () => {
@@ -492,6 +502,8 @@ describe("Hub roster panel and merged header", () => {
 
   it("localizes the merged header and roster in Czech", async () => {
     const api = rosterFixtureApi();
+    api.state.agents = [makeAgent({ model: undefined })];
+    api.state.roles = [makeRole({ model: undefined })];
     api.state.preferences = makePreferences({ locale: "cs" });
     render(
       <HubModule
@@ -501,6 +513,7 @@ describe("Hub roster panel and merged header", () => {
     );
     expect(await screen.findByRole("tab", { name: "Tabule" })).toBeInTheDocument();
     const roster = await screen.findByRole("complementary", { name: "Soupiska týmu" });
+    expect(await within(roster).findByText("Model nenastaven")).toBeInTheDocument();
     expect(await screen.findByText("Živé aktualizace")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Otevřít v" })).toBeInTheDocument();
     expect(within(roster).getByRole("button", { name: "Nový tým" })).toBeInTheDocument();

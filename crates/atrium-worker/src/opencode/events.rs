@@ -50,8 +50,14 @@ pub struct OpenCodeEvent {
     pub tool_name: Option<String>,
     /// Tool status (`running`, `completed`, `error`, `waiting`, ...).
     pub tool_status: Option<String>,
+    /// Transport/event id from an explicit SSE `id:` field or the JSON envelope `id` when
+    /// present (used for replay deduplication of completed steps that omit message/part
+    /// identities).
+    pub event_id: Option<String>,
     /// Message id when present.
     pub message_id: Option<String>,
+    /// Part id for message-part events when present (for example a `step-finish` part).
+    pub part_id: Option<String>,
     /// Input tokens when this event reported usage.
     pub input_tokens: Option<u64>,
     /// Output tokens when this event reported usage.
@@ -92,10 +98,32 @@ pub(crate) struct MappedEvent {
 /// Returns `None` for events that are malformed JSON, belong to a different session or carry
 /// no usable event type. Unknown JSON event types still produce a bounded [`OpenCodeEventKind::Unknown`]
 /// event so progress is observable without failing the run.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn map_event(
     sse_event_type: Option<&str>,
     data: &str,
+    expected_session: Option<&str>,
+    redactor: &Redactor,
+    max_text_bytes: usize,
+) -> Option<MappedEvent> {
+    map_event_with_transport_id(
+        sse_event_type,
+        data,
+        None,
+        expected_session,
+        redactor,
+        max_text_bytes,
+    )
+}
+
+/// Maps one SSE event with an optional explicit transport `id:` field. Inherited SSE last-event
+/// ids are deliberately not passed here: they are position markers, not per-event identities, and
+/// must never collapse distinct billed steps.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn map_event_with_transport_id(
+    sse_event_type: Option<&str>,
+    data: &str,
+    transport_event_id: Option<&str>,
     expected_session: Option<&str>,
     redactor: &Redactor,
     max_text_bytes: usize,
@@ -114,6 +142,22 @@ pub(crate) fn map_event(
         return None;
     }
     let (event_type, mut truncated) = bound(redactor, raw_type, 160);
+    // A JSON event envelope `id` is the semantic event identity and wins over the SSE transport
+    // id: replaying the same JSON event under different explicit SSE `id:` values must still
+    // deduplicate. The explicit transport id is only a fallback when the JSON payload carries no
+    // event id at all.
+    let event_id = read_string(root_object, &["id", "eventID", "eventId"])
+        .or_else(|| {
+            transport_event_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .map(|value| {
+            let (value, was_truncated) = bound(redactor, &value, 256);
+            truncated |= was_truncated;
+            value
+        });
 
     let properties = root_object
         .get("properties")
@@ -152,7 +196,9 @@ pub(crate) fn map_event(
         text: None,
         tool_name: None,
         tool_status: None,
+        event_id,
         message_id: None,
+        part_id: None,
         input_tokens: None,
         output_tokens: None,
         cost_micros: None,
@@ -316,13 +362,31 @@ pub(crate) fn map_event(
             }
         }
         "session.step.ended" | "session.usage.updated" => {
-            if let Some((input, output, cost)) =
-                read_usage(properties).or_else(|| properties_object.and_then(read_usage_map))
-            {
+            let message_id = properties_object.and_then(|object| {
+                read_string(object, &["assistantMessageID", "messageID", "messageId"])
+            });
+            assign_message_id(&mut event, message_id, redactor, &mut truncated);
+            let info = properties_object.and_then(|object| object.get("info"));
+            let part = properties_object
+                .and_then(|object| object.get("part"))
+                .or_else(|| root_object.get("part"));
+            let message = properties_object
+                .and_then(|object| object.get("message"))
+                .or_else(|| root_object.get("message"));
+            if let Some((input, output, cost)) = read_usage_across(
+                [Some(properties), info, part, message]
+                    .into_iter()
+                    .flatten(),
+            ) {
                 event.kind = OpenCodeEventKind::Usage;
                 event.input_tokens = input;
                 event.output_tokens = output;
                 event.cost_micros = cost;
+            } else if raw_type == "session.step.ended" {
+                // A completed-step event without any usage fields is still an observed billed
+                // step whose counters are unreported. Keep it as a Usage observation with all
+                // counters missing so completeness flags stay false instead of dropping the step.
+                event.kind = OpenCodeEventKind::Usage;
             }
         }
         "session.error" | "error" => {
@@ -343,6 +407,10 @@ pub(crate) fn map_event(
                         .and_then(|object| read_string(object, &["messageID", "messageId"]))
                 });
                 assign_message_id(&mut event, message_id, redactor, &mut truncated);
+                let part_id = read_string(part, &["id", "partID", "partId"]).or_else(|| {
+                    properties_object.and_then(|object| read_string(object, &["partID", "partId"]))
+                });
+                assign_part_id(&mut event, part_id, redactor, &mut truncated);
                 match part.get("type").and_then(Value::as_str).unwrap_or("") {
                     "text" => {
                         event.kind = OpenCodeEventKind::Text;
@@ -386,13 +454,19 @@ pub(crate) fn map_event(
                         assign_text(&mut event, output, redactor, max_text_bytes, &mut truncated);
                     }
                     "step-finish" => {
-                        if let Some((input, output, cost)) = read_usage_map(part) {
-                            event.kind = OpenCodeEventKind::Usage;
+                        // Even a completed-step part with no usage fields is an observed billed
+                        // step; map it as Usage with missing counters so completeness stays false
+                        // instead of treating it as an unrelated unknown event.
+                        event.kind = OpenCodeEventKind::Usage;
+                        let info = properties_object
+                            .and_then(|object| object.get("info"))
+                            .and_then(Value::as_object);
+                        let usage_maps =
+                            [Some(part), properties_object, info].into_iter().flatten();
+                        if let Some((input, output, cost)) = read_usage_maps(usage_maps) {
                             event.input_tokens = input;
                             event.output_tokens = output;
                             event.cost_micros = cost;
-                        } else {
-                            event.kind = OpenCodeEventKind::Unknown;
                         }
                     }
                     _ => {
@@ -422,7 +496,19 @@ pub(crate) fn map_event(
             let info = properties_object
                 .and_then(|object| object.get("info").or_else(|| object.get("message")))
                 .unwrap_or(properties);
-            if let Some((input, output, cost)) = read_usage(properties).or_else(|| read_usage(info))
+            let message_id = info
+                .as_object()
+                .and_then(|object| read_string(object, &["id", "messageID", "messageId"]))
+                .or_else(|| {
+                    properties_object
+                        .and_then(|object| read_string(object, &["messageID", "messageId"]))
+                });
+            assign_message_id(&mut event, message_id, redactor, &mut truncated);
+            let part = properties_object
+                .and_then(|object| object.get("part"))
+                .or_else(|| root_object.get("part"));
+            if let Some((input, output, cost)) =
+                read_usage_across([Some(properties), Some(info), part].into_iter().flatten())
             {
                 event.kind = OpenCodeEventKind::Usage;
                 event.input_tokens = input;
@@ -452,8 +538,26 @@ pub(crate) fn map_event(
             let info = properties_object
                 .and_then(|object| object.get("info"))
                 .unwrap_or(properties);
-            if let Some((input, output, cost)) = read_usage(properties).or_else(|| read_usage(info))
-            {
+            let message_id = properties_object
+                .and_then(|object| {
+                    read_string(object, &["assistantMessageID", "messageID", "messageId"])
+                })
+                .or_else(|| {
+                    info.as_object()
+                        .and_then(|object| read_string(object, &["id", "messageID", "messageId"]))
+                });
+            assign_message_id(&mut event, message_id, redactor, &mut truncated);
+            let part = properties_object
+                .and_then(|object| object.get("part"))
+                .or_else(|| root_object.get("part"));
+            let message = properties_object
+                .and_then(|object| object.get("message"))
+                .or_else(|| root_object.get("message"));
+            if let Some((input, output, cost)) = read_usage_across(
+                [Some(properties), Some(info), part, message]
+                    .into_iter()
+                    .flatten(),
+            ) {
                 event.kind = OpenCodeEventKind::Usage;
                 event.input_tokens = input;
                 event.output_tokens = output;
@@ -465,8 +569,87 @@ pub(crate) fn map_event(
         }
     }
 
+    // Root/session-level usage events can carry semantic identities in nested `part`, `message`
+    // or `info` objects instead of at the top of `properties`. Fill any identity not already
+    // extracted by the event-type arm so replay deduplication keys on part/message identity before
+    // falling back to transport/event ids.
+    if matches!(event.kind, OpenCodeEventKind::Usage)
+        || matches!(
+            raw_type,
+            "message.part.updated"
+                | "message.updated"
+                | "session.step.ended"
+                | "session.usage.updated"
+                | "usage"
+                | "session.usage"
+                | "message.usage"
+        )
+    {
+        if event.part_id.is_none() {
+            let part_id = nested_part_object(properties_object, root_object)
+                .and_then(|part| read_string(part, &["id", "partID", "partId"]))
+                .or_else(|| {
+                    properties_object.and_then(|object| read_string(object, &["partID", "partId"]))
+                })
+                .or_else(|| read_string(root_object, &["partID", "partId"]));
+            assign_part_id(&mut event, part_id, redactor, &mut truncated);
+        }
+        if event.message_id.is_none() {
+            let from_part = nested_part_object(properties_object, root_object).and_then(|part| {
+                read_string(part, &["messageID", "messageId", "assistantMessageID"])
+            });
+            let from_nested_message = nested_message_objects(properties_object, root_object)
+                .into_iter()
+                .find_map(|object| {
+                    read_string(
+                        object,
+                        &["id", "messageID", "messageId", "assistantMessageID"],
+                    )
+                });
+            let direct = properties_object
+                .and_then(|object| {
+                    read_string(object, &["assistantMessageID", "messageID", "messageId"])
+                })
+                .or_else(|| {
+                    read_string(
+                        root_object,
+                        &["assistantMessageID", "messageID", "messageId"],
+                    )
+                });
+            let message_id = from_part.or(from_nested_message).or(direct);
+            assign_message_id(&mut event, message_id, redactor, &mut truncated);
+        }
+    }
+
     event.truncated = truncated;
     Some(MappedEvent { event, terminal })
+}
+
+fn nested_part_object<'a>(
+    properties_object: Option<&'a serde_json::Map<String, Value>>,
+    root_object: &'a serde_json::Map<String, Value>,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    properties_object
+        .and_then(|object| object.get("part").or_else(|| object.get("delta")))
+        .and_then(Value::as_object)
+        .or_else(|| root_object.get("part").and_then(Value::as_object))
+}
+
+fn nested_message_objects<'a>(
+    properties_object: Option<&'a serde_json::Map<String, Value>>,
+    root_object: &'a serde_json::Map<String, Value>,
+) -> Vec<&'a serde_json::Map<String, Value>> {
+    let mut objects = Vec::new();
+    for source in [properties_object, Some(root_object)].into_iter().flatten() {
+        for key in ["message", "info"] {
+            if let Some(object) = source.get(key).and_then(Value::as_object)
+                && !objects.contains(&object)
+            {
+                objects.push(object);
+            }
+        }
+    }
+    objects
 }
 
 fn assign_text(
@@ -495,6 +678,19 @@ fn assign_message_id(
         let (value, was_truncated) = bound(redactor, &value, 256);
         *truncated |= was_truncated;
         event.message_id = Some(value);
+    }
+}
+
+fn assign_part_id(
+    event: &mut OpenCodeEvent,
+    value: Option<String>,
+    redactor: &Redactor,
+    truncated: &mut bool,
+) {
+    if let Some(value) = value {
+        let (value, was_truncated) = bound(redactor, &value, 256);
+        *truncated |= was_truncated;
+        event.part_id = Some(value);
     }
 }
 
@@ -611,25 +807,76 @@ fn error_details(
     (code, message)
 }
 
-fn read_usage(value: &Value) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
-    read_usage_map(value.as_object()?)
+/// Known counters merged field-by-field from one or more event objects.
+///
+/// Event payloads can carry counters split across `properties`, nested `info` and (for part
+/// updates) `part` objects. Each counter independently picks the first reported value instead of
+/// discarding the whole object when only one counter is present.
+#[derive(Default)]
+struct UsageCounters {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cost_micros: Option<u64>,
 }
 
-fn read_usage_map(
-    object: &serde_json::Map<String, Value>,
-) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
-    let cost = object.get("cost").and_then(cost_to_micros);
-    let tokens = object.get("tokens").and_then(Value::as_object);
-    let input = tokens
-        .and_then(|tokens| tokens.get("input").and_then(Value::as_u64))
-        .or_else(|| object.get("input_tokens").and_then(Value::as_u64));
-    let output = tokens
-        .and_then(|tokens| tokens.get("output").and_then(Value::as_u64))
-        .or_else(|| object.get("output_tokens").and_then(Value::as_u64));
-    if cost.is_none() && input.is_none() && output.is_none() {
-        return None;
+impl UsageCounters {
+    fn merge_map(&mut self, object: &serde_json::Map<String, Value>) {
+        self.merge_fields(object);
+        // Some streamed usage envelopes nest token/cost fields under `usage` (for example
+        // `session.step.ended` data carrying `usage.tokens`). Fill any counters still missing
+        // from that nested object so the same split root-session shape works on both the stream
+        // and final-statistics accounting paths.
+        if let Some(usage) = object.get("usage").and_then(Value::as_object) {
+            self.merge_fields(usage);
+        }
     }
-    Some((input, output, cost))
+
+    fn merge_fields(&mut self, object: &serde_json::Map<String, Value>) {
+        if self.cost_micros.is_none() {
+            self.cost_micros = object
+                .get("cost_micros")
+                .and_then(cost_micros_to_micros)
+                .or_else(|| object.get("cost").and_then(cost_to_micros));
+        }
+        let tokens = object.get("tokens").and_then(Value::as_object);
+        if self.input_tokens.is_none() {
+            self.input_tokens = tokens
+                .and_then(|tokens| tokens.get("input").and_then(Value::as_u64))
+                .or_else(|| object.get("input_tokens").and_then(Value::as_u64));
+        }
+        if self.output_tokens.is_none() {
+            self.output_tokens = tokens
+                .and_then(|tokens| tokens.get("output").and_then(Value::as_u64))
+                .or_else(|| object.get("output_tokens").and_then(Value::as_u64));
+        }
+    }
+
+    fn into_usage(self) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
+        (self.cost_micros.is_some() || self.input_tokens.is_some() || self.output_tokens.is_some())
+            .then_some((self.input_tokens, self.output_tokens, self.cost_micros))
+    }
+}
+
+fn read_usage_across<'a>(
+    values: impl IntoIterator<Item = &'a Value>,
+) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
+    let mut counters = UsageCounters::default();
+    for value in values {
+        if let Some(object) = value.as_object() {
+            counters.merge_map(object);
+        }
+    }
+    counters.into_usage()
+}
+
+fn read_usage_maps<'a>(
+    objects: impl IntoIterator<Item = &'a serde_json::Map<String, Value>>,
+) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
+    let mut counters = UsageCounters::default();
+    for object in objects {
+        counters.merge_map(object);
+    }
+    counters.into_usage()
 }
 
 #[allow(
@@ -647,6 +894,29 @@ pub(crate) fn cost_to_micros(value: &Value) -> Option<u64> {
     }
     let micros = (number * 1_000_000.0).round();
     if micros < 0.0 || micros > 9_007_199_254_740_991.0 {
+        return None;
+    }
+    Some(micros as u64)
+}
+
+/// Parses a cost already expressed directly in micro-units (`cost_micros` streamed events).
+/// A missing/null/malformed/negative value stays `None` so unknown pricing is never fabricated
+/// as zero, while an explicit numeric zero remains a known zero.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub(crate) fn cost_micros_to_micros(value: &Value) -> Option<u64> {
+    if let Some(integer) = value.as_u64() {
+        return Some(integer);
+    }
+    let number = value.as_f64()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let micros = number.round();
+    if !(0.0..=9_007_199_254_740_991.0).contains(&micros) {
         return None;
     }
     Some(micros as u64)
@@ -686,9 +956,296 @@ mod tests {
         let usage = r#"{"type":"message.updated","properties":{"sessionID":"ses_1","info":{"id":"m1","tokens":{"input":10,"output":5},"cost":0.25}}}"#;
         let mapped = map_event(None, usage, Some("ses_1"), &redactor, 2048).expect("usage");
         assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.message_id.as_deref(), Some("m1"));
         assert_eq!(mapped.event.input_tokens, Some(10));
         assert_eq!(mapped.event.output_tokens, Some(5));
         assert_eq!(mapped.event.cost_micros, Some(250_000));
+
+        let step_finish = r#"{"type":"message.part.updated","properties":{"part":{"id":"p2","sessionID":"ses_1","messageID":"m2","type":"step-finish","tokens":{"input":7,"output":3},"cost":0}}}"#;
+        let mapped = map_event(None, step_finish, Some("ses_1"), &redactor, 2048)
+            .expect("step-finish usage");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(
+            mapped.event.message_id.as_deref(),
+            Some("m2"),
+            "step-finish events must keep their message identity for per-step accounting"
+        );
+        assert_eq!(
+            mapped.event.part_id.as_deref(),
+            Some("p2"),
+            "step-finish events must keep their part identity for replay deduplication"
+        );
+        assert_eq!(mapped.event.input_tokens, Some(7));
+        assert_eq!(mapped.event.output_tokens, Some(3));
+        assert_eq!(
+            mapped.event.cost_micros,
+            Some(0),
+            "explicit zero cost stays zero"
+        );
+    }
+
+    #[test]
+    fn maps_explicit_micro_unit_cost_fields_in_streamed_usage_events() {
+        let redactor = redactor();
+        for (label, payload, expected_cost) in [
+            (
+                "message.updated",
+                r#"{"type":"message.updated","properties":{"sessionID":"ses_1","info":{"id":"m_micros","tokens":{"input":140,"output":20},"cost_micros":30}}}"#,
+                Some(30),
+            ),
+            (
+                "step-finish",
+                r#"{"type":"message.part.updated","properties":{"part":{"id":"p_micros","sessionID":"ses_1","messageID":"m_micros","type":"step-finish","tokens":{"input":140,"output":20},"cost_micros":30}}}"#,
+                Some(30),
+            ),
+            (
+                "session.step.ended",
+                r#"{"type":"session.step.ended","data":{"sessionID":"ses_1","assistantMessageID":"m_micros","tokens":{"input":140,"output":20},"cost_micros":30}}"#,
+                Some(30),
+            ),
+            (
+                "session.usage.updated zero",
+                r#"{"type":"session.usage.updated","data":{"sessionID":"ses_1","tokens":{"input":0,"output":0},"cost_micros":0}}"#,
+                Some(0),
+            ),
+            (
+                "malformed cost_micros stays unknown",
+                r#"{"type":"message.updated","properties":{"sessionID":"ses_1","info":{"id":"m_bad","tokens":{"input":10,"output":5},"cost_micros":"30"}}}"#,
+                None,
+            ),
+        ] {
+            let mapped = map_event(None, payload, Some("ses_1"), &redactor, 2048)
+                .unwrap_or_else(|| panic!("{label}: expected mapped usage event"));
+            assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage, "{label}");
+            assert_eq!(mapped.event.cost_micros, expected_cost, "{label}");
+        }
+    }
+
+    #[test]
+    fn maps_unreported_completed_steps_as_usage_observations_without_counters() {
+        let redactor = redactor();
+        let step_finish = r#"{"type":"message.part.updated","properties":{"part":{"id":"p3","sessionID":"ses_1","messageID":"m3","type":"step-finish"}}}"#;
+        let mapped = map_event(None, step_finish, Some("ses_1"), &redactor, 2048)
+            .expect("unreported step-finish");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.message_id.as_deref(), Some("m3"));
+        assert_eq!(mapped.event.input_tokens, None);
+        assert_eq!(mapped.event.output_tokens, None);
+        assert_eq!(mapped.event.cost_micros, None);
+
+        let step_ended = r#"{"type":"session.step.ended","data":{"sessionID":"ses_1","assistantMessageID":"msg_3"}}"#;
+        let mapped = map_event(None, step_ended, Some("ses_1"), &redactor, 2048)
+            .expect("unreported session.step.ended");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.message_id.as_deref(), Some("msg_3"));
+        assert_eq!(mapped.event.input_tokens, None);
+        assert_eq!(mapped.event.output_tokens, None);
+        assert_eq!(mapped.event.cost_micros, None);
+    }
+
+    #[test]
+    fn maps_completed_steps_without_identity_as_usage_observations() {
+        let redactor = redactor();
+        let step_finish = r#"{"type":"message.part.updated","properties":{"part":{"id":"p4","sessionID":"ses_1","type":"step-finish","tokens":{"input":100,"output":20},"cost":0.00003}}}"#;
+        let mapped = map_event(None, step_finish, Some("ses_1"), &redactor, 2048)
+            .expect("unidentified step-finish");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.message_id, None);
+        assert_eq!(
+            mapped.event.part_id.as_deref(),
+            Some("p4"),
+            "unidentified completed parts must keep their part id"
+        );
+        assert_eq!(mapped.event.input_tokens, Some(100));
+        assert_eq!(mapped.event.output_tokens, Some(20));
+        assert_eq!(mapped.event.cost_micros, Some(30));
+
+        let step_ended = r#"{"type":"session.step.ended","data":{"sessionID":"ses_1"}}"#;
+        let mapped = map_event(None, step_ended, Some("ses_1"), &redactor, 2048)
+            .expect("unidentified unreported session.step.ended");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.message_id, None);
+        assert_eq!(mapped.event.input_tokens, None);
+        assert_eq!(mapped.event.output_tokens, None);
+        assert_eq!(mapped.event.cost_micros, None);
+
+        // Root event id is retained on completed steps that omit message and part ids so
+        // replayed deliveries can be deduplicated while distinct events still sum.
+        let root_step = r#"{"id":"evt_root_1","type":"message.part.updated","properties":{"part":{"sessionID":"ses_1","type":"step-finish","tokens":{"input":70,"output":10},"cost_micros":15}}}"#;
+        let mapped = map_event(None, root_step, Some("ses_1"), &redactor, 2048)
+            .expect("root-event identified step-finish");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.message_id, None);
+        assert_eq!(mapped.event.part_id, None);
+        assert_eq!(mapped.event.event_id.as_deref(), Some("evt_root_1"));
+        assert_eq!(mapped.event.input_tokens, Some(70));
+        assert_eq!(mapped.event.output_tokens, Some(10));
+        assert_eq!(mapped.event.cost_micros, Some(15));
+
+        let root_step_ended = r#"{"id":"evt_root_2","type":"session.step.ended","data":{"sessionID":"ses_1","tokens":{"input":40},"cost_micros":30}}"#;
+        let mapped = map_event(None, root_step_ended, Some("ses_1"), &redactor, 2048)
+            .expect("root-event identified session.step.ended");
+        assert_eq!(mapped.event.event_id.as_deref(), Some("evt_root_2"));
+        assert_eq!(mapped.event.input_tokens, Some(40));
+        assert_eq!(mapped.event.output_tokens, None);
+        assert_eq!(mapped.event.cost_micros, Some(30));
+
+        // The JSON event id stays authoritative when the same event is replayed under a
+        // different explicit SSE transport id, so replays deduplicate instead of double counting.
+        let mapped = map_event_with_transport_id(
+            None,
+            r#"{"id":"evt_root_1","type":"message.part.updated","properties":{"part":{"sessionID":"ses_1","type":"step-finish","tokens":{"input":70,"output":10},"cost_micros":15}}}"#,
+            Some("transport_replay_b"),
+            Some("ses_1"),
+            &redactor,
+            2048,
+        )
+        .expect("replayed root-event under a distinct transport id");
+        assert_eq!(mapped.event.event_id.as_deref(), Some("evt_root_1"));
+        let mut replay_usage = crate::opencode::runtime::StreamUsage::default();
+        let first = map_event(None, root_step, Some("ses_1"), &redactor, 2048)
+            .expect("first root-event delivery");
+        replay_usage.observe(&first.event);
+        replay_usage.observe(&mapped.event);
+        assert_eq!(replay_usage.input_tokens, Some(70));
+        assert_eq!(replay_usage.output_tokens, Some(10));
+        assert_eq!(replay_usage.cost_micros, Some(15));
+
+        // Explicit transport id identifies an event when the JSON envelope has no root id.
+        let mapped = map_event_with_transport_id(
+            None,
+            r#"{"type":"session.step.ended","data":{"sessionID":"ses_1","tokens":{"input":55},"cost_micros":25}}"#,
+            Some("transport_evt_9"),
+            Some("ses_1"),
+            &redactor,
+            2048,
+        )
+        .expect("transport-identified step");
+        assert_eq!(mapped.event.event_id.as_deref(), Some("transport_evt_9"));
+        assert_eq!(mapped.event.input_tokens, Some(55));
+        assert_eq!(mapped.event.cost_micros, Some(25));
+
+        // Root/session-level events can carry nested part/message identity objects.
+        let mapped = map_event(
+            None,
+            r#"{"type":"session.step.ended","data":{"sessionID":"ses_1","part":{"id":"prt_root_nested","messageID":"msg_root_nested"},"tokens":{"input":60,"output":8},"cost_micros":12}}"#,
+            Some("ses_1"),
+            &redactor,
+            2048,
+        )
+        .expect("nested root-session step");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.part_id.as_deref(), Some("prt_root_nested"));
+        assert_eq!(mapped.event.message_id.as_deref(), Some("msg_root_nested"));
+        assert_eq!(mapped.event.input_tokens, Some(60));
+        assert_eq!(mapped.event.output_tokens, Some(8));
+        assert_eq!(mapped.event.cost_micros, Some(12));
+
+        let mapped = map_event(
+            None,
+            r#"{"type":"session.step.ended","properties":{"sessionID":"ses_1","message":{"id":"msg_root_only"},"tokens":{"input":9},"cost_micros":4}}"#,
+            Some("ses_1"),
+            &redactor,
+            2048,
+        )
+        .expect("nested root-session message");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.part_id, None);
+        assert_eq!(mapped.event.message_id.as_deref(), Some("msg_root_only"));
+        assert_eq!(mapped.event.input_tokens, Some(9));
+        assert_eq!(mapped.event.cost_micros, Some(4));
+    }
+
+    #[test]
+    fn maps_nested_root_session_part_with_split_counters() {
+        let redactor = redactor();
+        // Nested root-session part identity can also carry counters split between the nested
+        // `part` object (input) and the outer `data` object (output and cost).
+        let mapped = map_event(
+            None,
+            r#"{"type":"session.step.ended","data":{"sessionID":"ses_1","part":{"id":"prt_root_split","messageID":"msg_root_split","tokens":{"input":140}},"tokens":{"output":20},"cost_micros":30}}"#,
+            Some("ses_1"),
+            &redactor,
+            2048,
+        )
+        .expect("nested root-session split step");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.part_id.as_deref(), Some("prt_root_split"));
+        assert_eq!(mapped.event.message_id.as_deref(), Some("msg_root_split"));
+        assert_eq!(mapped.event.input_tokens, Some(140));
+        assert_eq!(mapped.event.output_tokens, Some(20));
+        assert_eq!(mapped.event.cost_micros, Some(30));
+    }
+
+    #[test]
+    fn maps_nested_usage_object_and_stripped_message_update_alias() {
+        let redactor = redactor();
+        // Root-session stream envelope may nest counters under `usage` just like final stats.
+        let mapped = map_event(
+            None,
+            r#"{"type":"session.step.ended","data":{"sessionID":"ses_1","part":{"id":"prt_usage_nested","messageID":"msg_usage_nested"},"usage":{"tokens":{"input":140,"output":20},"cost_micros":30}}}"#,
+            Some("ses_1"),
+            &redactor,
+            2048,
+        )
+        .expect("nested usage object");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.part_id.as_deref(), Some("prt_usage_nested"));
+        assert_eq!(mapped.event.input_tokens, Some(140));
+        assert_eq!(mapped.event.output_tokens, Some(20));
+        assert_eq!(mapped.event.cost_micros, Some(30));
+
+        // A legacy `message.updated` replay with its `info.id` removed keeps usage counters but
+        // no message identity; its JSON event id is how the worker links it to the identity
+        // delivery.
+        let mapped = map_event(
+            None,
+            r#"{"id":"evt_legacy_alias","type":"message.updated","properties":{"sessionID":"ses_1","info":{"cost_micros":15}}}"#,
+            Some("ses_1"),
+            &redactor,
+            2048,
+        )
+        .expect("stripped legacy message update");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.event_type, "message.updated");
+        assert_eq!(mapped.event.event_id.as_deref(), Some("evt_legacy_alias"));
+        assert_eq!(mapped.event.message_id, None);
+        assert_eq!(mapped.event.cost_micros, Some(15));
+        assert_eq!(mapped.event.input_tokens, None);
+    }
+
+    #[test]
+    fn merges_usage_counters_split_across_properties_info_and_part() {
+        let redactor = redactor();
+        // Input tokens live on `properties`, output tokens and cost on nested `info`.
+        let split_properties_info = r#"{"type":"message.updated","properties":{"sessionID":"ses_1","tokens":{"input":140},"info":{"id":"m_split","tokens":{"output":20},"cost_micros":30}}}"#;
+        let mapped = map_event(None, split_properties_info, Some("ses_1"), &redactor, 2048)
+            .expect("split properties/info message update");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.message_id.as_deref(), Some("m_split"));
+        assert_eq!(mapped.event.input_tokens, Some(140));
+        assert_eq!(mapped.event.output_tokens, Some(20));
+        assert_eq!(mapped.event.cost_micros, Some(30));
+
+        // Reverse split: cost on `properties`, both token counters on nested `info`.
+        let split_info_properties = r#"{"type":"message.updated","properties":{"sessionID":"ses_1","cost":0.00003,"info":{"id":"m_reverse","tokens":{"input":140,"output":20}}}}"#;
+        let mapped = map_event(None, split_info_properties, Some("ses_1"), &redactor, 2048)
+            .expect("split info/properties message update");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.input_tokens, Some(140));
+        assert_eq!(mapped.event.output_tokens, Some(20));
+        assert_eq!(mapped.event.cost_micros, Some(30));
+
+        // Completed-step part: input on part, output/cost on the outer `properties` object.
+        let split_part_properties = r#"{"type":"message.part.updated","properties":{"sessionID":"ses_1","tokens":{"output":20},"cost_micros":30,"part":{"id":"prt_split","messageID":"m_part","sessionID":"ses_1","type":"step-finish","tokens":{"input":140}}}}"#;
+        let mapped = map_event(None, split_part_properties, Some("ses_1"), &redactor, 2048)
+            .expect("split part/properties step-finish");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.part_id.as_deref(), Some("prt_split"));
+        assert_eq!(mapped.event.message_id.as_deref(), Some("m_part"));
+        assert_eq!(mapped.event.input_tokens, Some(140));
+        assert_eq!(mapped.event.output_tokens, Some(20));
+        assert_eq!(mapped.event.cost_micros, Some(30));
     }
 
     #[test]
@@ -718,6 +1275,18 @@ mod tests {
         assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
         assert_eq!(mapped.event.input_tokens, Some(253));
         assert_eq!(mapped.event.output_tokens, Some(12));
+        assert_eq!(
+            mapped.event.message_id, None,
+            "session usage snapshots without a message id stay session-scoped"
+        );
+
+        let step = r#"{"type":"session.step.ended","data":{"sessionID":"ses_1","assistantMessageID":"msg_2","cost":0.5,"tokens":{"input":11,"output":4}}}"#;
+        let mapped = map_event(None, step, Some("ses_1"), &redactor, 2048).expect("v2 step usage");
+        assert_eq!(mapped.event.kind, OpenCodeEventKind::Usage);
+        assert_eq!(mapped.event.message_id.as_deref(), Some("msg_2"));
+        assert_eq!(mapped.event.input_tokens, Some(11));
+        assert_eq!(mapped.event.output_tokens, Some(4));
+        assert_eq!(mapped.event.cost_micros, Some(500_000));
 
         let succeeded = r#"{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}"#;
         let mapped = map_event(None, succeeded, Some("ses_1"), &redactor, 2048)

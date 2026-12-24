@@ -6,8 +6,9 @@
 //! `POST /api/session/{id}/prompt`, `GET /api/session/{id}/message`,
 //! `GET /api/session/{id}`, `POST /api/session/{id}/interrupt` and the SSE `GET /event` stream.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use atrium_contracts::worker::{WorkerOpenCodeLive, WorkerOpenCodeLiveSession};
@@ -16,24 +17,55 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::exec::{CancelToken, CommandRunner};
 
-use super::config::{EventMode, OpenCodeConfig, ResolvedConfig, parse_model_ref};
+use super::config::{
+    EventMode, OpenCodeConfig, ResolvedConfig, is_credential_model_validation_error,
+    normalize_reported_model, parse_model_ref, validate_model_ref,
+};
 use super::error::{OpenCodeError, OpenCodeResult};
-use super::events::{OpenCodeEvent, TerminalSignal, map_event};
+use super::events::{OpenCodeEvent, TerminalSignal, map_event_with_transport_id};
 use super::http::{self, HttpError, HttpRequest, HttpTimeouts};
 use super::process::{ProcessSlot, spawn_managed_process};
 use super::redact::Redactor;
 use super::runtime::{
     BoxFuture, CompletionSignal, CreateSessionRequest, EventCallback, OpenCodeRuntime,
     PromptRunRequest, PromptRunResult, RuntimeHealth, RuntimeScope, SessionError, SessionInfo,
-    SessionOutcome, SessionStats, StreamOptions, StreamOutcome, TranscriptSummary, UsageInfo,
-    run_agent_prompt,
+    SessionOutcome, SessionStats, StreamOptions, StreamOutcome, StreamUsage, TranscriptSummary,
+    UsageInfo, run_agent_prompt,
 };
 use super::sse::{SseItem, SseParser};
 
+mod agents;
+#[path = "capture.rs"]
+mod capture;
+
 const JSON_ACCEPT: &str = "application/json";
 const SSE_ACCEPT: &str = "text/event-stream";
-const MAX_TRANSCRIPT_MESSAGES: usize = 200;
+const MAX_TRANSCRIPT_MESSAGES: usize = 100;
 const MAX_SESSION_ID_BYTES: usize = 512;
+
+/// An outer execution deadline can drop a stream while a network read is pending.
+/// Publish what was already billed synchronously on all exits, including future drop.
+struct StreamAccounting<'a> {
+    session_id: &'a str,
+    saved: &'a Mutex<HashMap<String, UsageInfo>>,
+    polled: Option<UsageInfo>,
+    streamed: StreamUsage,
+}
+
+impl Drop for StreamAccounting<'_> {
+    fn drop(&mut self) {
+        let usage = self.polled.take().or_else(|| {
+            self.streamed
+                .has_observed_usage()
+                .then(|| self.streamed.usage_info())
+        });
+        if let Some(usage) = usage
+            && let Ok(mut saved) = self.saved.lock()
+        {
+            saved.insert(self.session_id.to_owned(), usage);
+        }
+    }
+}
 
 /// Real `OpenCode` HTTP+SSE adapter.
 pub struct OpenCodeClient {
@@ -41,6 +73,7 @@ pub struct OpenCodeClient {
     redactor: Redactor,
     runner: Option<CommandRunner>,
     process_slot: Arc<ProcessSlot>,
+    observed_stream_usage: Mutex<HashMap<String, UsageInfo>>,
 }
 
 impl std::fmt::Debug for OpenCodeClient {
@@ -69,6 +102,7 @@ impl OpenCodeClient {
             redactor,
             runner: None,
             process_slot: Arc::new(ProcessSlot::default()),
+            observed_stream_usage: Mutex::new(HashMap::new()),
         })
     }
 
@@ -85,6 +119,7 @@ impl OpenCodeClient {
             redactor,
             runner: Some(runner),
             process_slot: Arc::new(ProcessSlot::default()),
+            observed_stream_usage: Mutex::new(HashMap::new()),
         })
     }
 
@@ -319,6 +354,37 @@ impl OpenCodeClient {
             .to_str()
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| OpenCodeError::config("working directory must be valid UTF-8"))?;
+        let agent = request
+            .agent
+            .as_deref()
+            .or(self.resolved.config.agent.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let model = request
+            .model
+            .as_deref()
+            .or(self.resolved.config.model.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let model_ref = model
+            .map(|model| {
+                validate_model_ref(model).map_err(|error| {
+                    let safe_model = if is_credential_model_validation_error(error.message()) {
+                        "[REDACTED]".to_owned()
+                    } else {
+                        self.redactor.bounded(model, 200)
+                    };
+                    OpenCodeError::model_unavailable(
+                        safe_model.clone(),
+                        format!(
+                            "model reference '{safe_model}' is invalid ({}); expected provider/id with optional #variant. The run was stopped before prompting; no fallback provider/model was attempted.",
+                            error.message()
+                        ),
+                    )
+                })?;
+                parse_model_ref(model)
+            })
+            .transpose()?;
         let timeout = self.resolved.config.request_timeout;
         let payload = json!({
             "location": { "directory": directory },
@@ -362,18 +428,6 @@ impl OpenCodeClient {
             title: Some(title),
         };
 
-        let agent = request
-            .agent
-            .as_deref()
-            .or(self.resolved.config.agent.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let model = request
-            .model
-            .as_deref()
-            .or(self.resolved.config.model.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
         if let Some(agent) = agent {
             let path = format!("/api/session/{}/agent", encode_path_segment(&id));
             if let Err(error) = self
@@ -390,14 +444,7 @@ impl OpenCodeClient {
                 return Err(error);
             }
         }
-        if let Some(model) = model {
-            let model_ref = match parse_model_ref(model) {
-                Ok(model_ref) => model_ref,
-                Err(error) => {
-                    self.abort_best_effort(&id).await;
-                    return Err(error);
-                }
-            };
+        if let (Some(model), Some(model_ref)) = (model, model_ref) {
             let mut model_payload = Map::new();
             model_payload.insert("id".to_owned(), Value::String(model_ref.id));
             model_payload.insert(
@@ -419,7 +466,23 @@ impl OpenCodeClient {
                 .await
             {
                 self.abort_best_effort(&id).await;
-                return Err(error);
+                let safe_model = self.redactor.bounded(model, 200);
+                return Err(match error {
+                    OpenCodeError::HttpStatus {
+                        status: status @ (400 | 404 | 409 | 422),
+                        message,
+                        ..
+                    } => {
+                        let diagnostic = self.redactor.bounded(&message, self.max_diag());
+                        OpenCodeError::model_unavailable(
+                            safe_model.clone(),
+                            format!(
+                                "model '{safe_model}' was rejected by OpenCode (HTTP {status}: {diagnostic}). The run was stopped before prompting; no fallback provider/model was attempted."
+                            ),
+                        )
+                    }
+                    other => other,
+                });
             }
         }
         Ok(session)
@@ -495,7 +558,7 @@ impl OpenCodeClient {
     ///
     /// # Errors
     ///
-    /// Returns typed transport/protocol errors; malformed message entries are tolerated.
+    /// Returns typed transport/protocol errors for an unconfirmed or mixed session.
     pub async fn fetch_transcript(
         &self,
         session_id: &str,
@@ -503,7 +566,7 @@ impl OpenCodeClient {
     ) -> OpenCodeResult<TranscriptSummary> {
         let session_id = validate_session_id(session_id)?;
         let path = format!(
-            "/api/session/{}/message?order=asc&limit=100",
+            "/api/session/{}/message?order=desc&limit={MAX_TRANSCRIPT_MESSAGES}",
             encode_path_segment(&session_id)
         );
         let value = self
@@ -520,38 +583,57 @@ impl OpenCodeClient {
                 "response did not contain a data array",
             ));
         };
-        let mut summary: Option<String> = None;
-        let mut outcome: Option<SessionOutcome> = None;
-        let mut error: Option<SessionError> = None;
-        let mut message_count = 0usize;
-        for item in data.iter().take(MAX_TRANSCRIPT_MESSAGES) {
-            let Some(object) = item.as_object() else {
-                continue;
-            };
-            message_count += 1;
-            let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
-            match kind {
-                "assistant" => {
-                    let text = extract_assistant_text(object);
-                    if !text.trim().is_empty() {
-                        summary = Some(self.redactor.bounded(&text, self.max_diag()));
+        if value
+            .get("sessionID")
+            .is_some_and(|id| id.as_str() != Some(&session_id))
+        {
+            return Err(OpenCodeError::protocol(
+                "get messages",
+                "session id mismatch",
+            ));
+        }
+        // The v2 API returns the newest messages first for order=desc. Only an idle
+        // marker at the head can confirm this turn. Never search an older page or skip
+        // past an empty final assistant message to recover a plausible earlier verdict.
+        let mut messages = data.iter().take(MAX_TRANSCRIPT_MESSAGES);
+        let terminal = messages
+            .next()
+            .filter(|item| item["type"] == "idle")
+            .ok_or_else(|| {
+                OpenCodeError::protocol("get messages", "latest turn has no terminal idle message")
+            })?;
+        let outcome = parse_outcome(terminal["outcome"].as_str().unwrap_or_default())?;
+        let error = parse_message_error(terminal.get("error"), &self.redactor, self.max_diag());
+        let mut summary = String::new();
+        for item in messages {
+            match item["type"].as_str() {
+                Some("assistant") => {
+                    if outcome == SessionOutcome::Succeeded
+                        && item
+                            .get("finish")
+                            .is_some_and(|finish| !finish.is_null() && finish != "stop")
+                    {
+                        return Err(OpenCodeError::protocol(
+                            "get messages",
+                            "incomplete final answer",
+                        ));
                     }
+                    let assistant = item.as_object().ok_or_else(|| {
+                        OpenCodeError::protocol("get messages", "invalid assistant message")
+                    })?;
+                    let text = extract_assistant_text(assistant);
+                    summary = self.redactor.bounded(&text, self.max_diag());
+                    break;
                 }
-                "idle" => {
-                    if let Some(outcome_text) = object.get("outcome").and_then(Value::as_str) {
-                        outcome = Some(parse_outcome(outcome_text)?);
-                    }
-                    error =
-                        parse_message_error(object.get("error"), &self.redactor, self.max_diag());
-                }
-                _ => {}
+                Some("model-switched" | "agent-switched" | "location-switched") => {}
+                _ => break,
             }
         }
         Ok(TranscriptSummary {
-            summary: summary.unwrap_or_default(),
-            outcome,
+            summary,
+            outcome: Some(outcome),
             error,
-            message_count,
+            message_count: data.len().min(MAX_TRANSCRIPT_MESSAGES),
         })
     }
 
@@ -627,15 +709,32 @@ impl OpenCodeClient {
     ) -> OpenCodeResult<StreamOutcome> {
         let session_id = validate_session_id(session_id)?;
         let started = Instant::now();
+        if let Ok(mut observed) = self.observed_stream_usage.lock() {
+            observed.remove(&session_id);
+        }
         let overall = options
             .timeout
             .unwrap_or(self.resolved.config.prompt_timeout);
         let deadline = TokioInstant::now()
             .checked_add(overall)
             .unwrap_or_else(TokioInstant::now);
+        let mut accounting = StreamAccounting {
+            session_id: &session_id,
+            saved: &self.observed_stream_usage,
+            polled: None,
+            streamed: StreamUsage::default(),
+        };
         if self.resolved.config.event_mode == EventMode::Poll {
             return self
-                .poll_until_complete(&session_id, started, deadline, overall, cancel, on_event)
+                .poll_until_complete(
+                    &session_id,
+                    started,
+                    deadline,
+                    overall,
+                    cancel,
+                    on_event,
+                    &mut accounting.polled,
+                )
                 .await;
         }
         self.stream_sse_until_complete(
@@ -646,6 +745,7 @@ impl OpenCodeClient {
             options,
             cancel,
             on_event,
+            &mut accounting.streamed,
         )
         .await
     }
@@ -660,6 +760,7 @@ impl OpenCodeClient {
         options: &StreamOptions,
         cancel: &CancelToken,
         on_event: &mut (dyn FnMut(&OpenCodeEvent) + Send),
+        observed_usage: &mut StreamUsage,
     ) -> OpenCodeResult<StreamOutcome> {
         let idle_timeout = options
             .idle_timeout
@@ -807,9 +908,15 @@ impl OpenCodeClient {
                         SseItem::Event(event) => {
                             let explicit_type =
                                 event.explicit_event.then_some(event.event.as_str());
-                            let mapped = map_event(
+                            // Only an explicit `id:` identifies this transport event; inherited
+                            // SSE last-event ids on later events without their own `id:` line must
+                            // not collapse distinct billed steps.
+                            let transport_event_id =
+                                event.id_explicit.then_some(event.id.as_deref()).flatten();
+                            let mapped = map_event_with_transport_id(
                                 explicit_type,
                                 &event.data,
+                                transport_event_id,
                                 Some(session_id),
                                 &self.redactor,
                                 self.resolved.config.max_event_text_bytes,
@@ -820,6 +927,9 @@ impl OpenCodeClient {
                             };
                             events_seen = events_seen.saturating_add(1);
                             let terminal = mapped.terminal;
+                            // Account for usage from every mapped event even after the callback
+                            // event cap is reached, so missing/failed final stats never lose it.
+                            observed_usage.observe(&mapped.event);
                             if events_emitted
                                 < u64::try_from(self.resolved.config.max_events).unwrap_or(u64::MAX)
                             {
@@ -845,6 +955,7 @@ impl OpenCodeClient {
                                     events_emitted,
                                     skipped_events,
                                     events_truncated,
+                                    usage: observed_usage.usage_info(),
                                     duration_ms: elapsed_ms(started),
                                 });
                             }
@@ -855,6 +966,7 @@ impl OpenCodeClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn poll_until_complete(
         &self,
         session_id: &str,
@@ -863,6 +975,7 @@ impl OpenCodeClient {
         overall: Duration,
         cancel: &CancelToken,
         on_event: &mut (dyn FnMut(&OpenCodeEvent) + Send),
+        polled_usage: &mut Option<UsageInfo>,
     ) -> OpenCodeResult<StreamOutcome> {
         let path = format!("/api/session/{}", encode_path_segment(session_id));
         loop {
@@ -882,6 +995,7 @@ impl OpenCodeClient {
                 )
                 .await?;
             if let Some(data) = data_object(&value) {
+                observe_polled_usage(polled_usage, &parse_usage_info(data));
                 let status = read_session_status(data);
                 let outcome = data.get("outcome").and_then(Value::as_str);
                 if outcome.is_some()
@@ -896,7 +1010,9 @@ impl OpenCodeClient {
                         text: None,
                         tool_name: None,
                         tool_status: status,
+                        event_id: None,
                         message_id: None,
+                        part_id: None,
                         input_tokens: None,
                         output_tokens: None,
                         cost_micros: None,
@@ -910,6 +1026,7 @@ impl OpenCodeClient {
                         events_emitted: 1,
                         skipped_events: 0,
                         events_truncated: false,
+                        usage: polled_usage.clone().unwrap_or_default(),
                         duration_ms: elapsed_ms(started),
                     });
                 }
@@ -925,6 +1042,7 @@ impl OpenCodeClient {
                         events_emitted: 0,
                         skipped_events: 0,
                         events_truncated: false,
+                        usage: polled_usage.clone().unwrap_or_default(),
                         duration_ms: elapsed_ms(started),
                     });
                 }
@@ -969,72 +1087,81 @@ impl OpenCodeClient {
     ///
     /// Returns a typed configuration/offline/timeout/version error.
     pub async fn start_runtime(&self, scope: RuntimeScope) -> OpenCodeResult<RuntimeHealth> {
-        let process_config = self.resolved.config.process.clone();
-        if let Some(process) = process_config {
-            let runner = self.runner.as_ref().ok_or_else(|| {
-                OpenCodeError::config(
-                    "process launch is configured but no P2-04 CommandRunner was supplied",
-                )
-            })?;
-            let mut guard = self.process_slot.mutex().lock().await;
-            if let Some(existing) = guard.take() {
-                existing.stop().await;
+        let config = &self.resolved.config;
+        let Some(process) = &config.process else {
+            return self.health().await;
+        };
+        let runner = self.runner.as_ref().ok_or_else(|| {
+            OpenCodeError::config(
+                "process launch is configured but no P2-04 CommandRunner was supplied",
+            )
+        })?;
+        let root = scope.run_root.as_deref().ok_or_else(|| {
+            OpenCodeError::config("process launch requires a run-scoped root directory")
+        })?;
+        let mut guard = self.process_slot.mutex().lock().await;
+        if let Some(existing) = guard.take() {
+            existing.stop().await;
+        }
+        let startup_deadline = TokioInstant::now()
+            .checked_add(process.startup_timeout)
+            .unwrap_or_else(TokioInstant::now);
+        let mut plugin = if let Some(activation) = &config.modulator {
+            tokio::time::timeout_at(startup_deadline, activation.prepare(runner, config, root))
+                .await
+                .map_err(|_| OpenCodeError::timeout("startup", process.startup_timeout))?
+        } else {
+            None
+        };
+        loop {
+            if TokioInstant::now() >= startup_deadline {
+                return Err(OpenCodeError::timeout("startup", process.startup_timeout));
             }
-            if scope.run_root.is_none() {
-                return Err(OpenCodeError::config(
-                    "process launch requires a run-scoped root directory",
-                ));
-            }
-            let managed = spawn_managed_process(runner, &self.resolved.config, &process, &scope)?;
+            let managed = spawn_managed_process(runner, config, process, &scope, plugin.take())?;
+            let installed = managed.modulator_location.is_some();
+            let mut startup = managed.starting();
             *guard = Some(managed);
             drop(guard);
-            // Give an immediate spawn/executable failure a chance to surface before probing health.
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            let startup_deadline = TokioInstant::now()
-                .checked_add(process.startup_timeout)
-                .unwrap_or_else(TokioInstant::now);
-            loop {
-                let exited = {
-                    let mut guard = self.process_slot.mutex().lock().await;
-                    if guard
-                        .as_ref()
-                        .is_some_and(super::process::ManagedProcess::has_exited)
-                    {
-                        guard.take()
-                    } else {
-                        None
-                    }
-                };
-                if let Some(managed) = exited {
-                    let diagnostic = managed.early_exit_diagnostic().await;
-                    return Err(OpenCodeError::offline(
-                        "start runtime",
-                        self.redactor.bounded(&diagnostic, self.max_diag()),
-                    ));
-                }
-                match self.health().await {
-                    Ok(health) => return Ok(health),
-                    Err(error) if startup_health_error_is_retryable(&error) => {
-                        if TokioInstant::now() >= startup_deadline {
-                            let _ = self.stop_runtime().await;
-                            return Err(OpenCodeError::timeout("startup", process.startup_timeout));
+            let probe = async {
+                loop {
+                    match self.health().await {
+                        Err(error) if startup_health_error_is_retryable(&error) => {
+                            tokio::time::sleep(process.startup_poll_interval).await;
                         }
-                        let remaining =
-                            startup_deadline.saturating_duration_since(TokioInstant::now());
-                        let wait = process.startup_poll_interval.min(remaining);
-                        if wait.is_zero() {
-                            return Err(OpenCodeError::timeout("startup", process.startup_timeout));
-                        }
-                        tokio::time::sleep(wait).await;
-                    }
-                    Err(error) => {
-                        let _ = self.stop_runtime().await;
-                        return Err(error);
+                        result => return result,
                     }
                 }
+            };
+            // Neither a stalled health request nor retry backoff may conceal a dead process
+            // or grant an additional health_timeout after the startup deadline.
+            let result = tokio::select! {
+                biased;
+                diagnostic = startup.exited() => Err(OpenCodeError::offline(
+                    "start runtime", self.redactor.bounded(&diagnostic, self.max_diag()),
+                )),
+                () = tokio::time::sleep_until(startup_deadline) =>
+                    Err(OpenCodeError::timeout("startup", process.startup_timeout)),
+                health = probe => health,
+            };
+            guard = self.process_slot.mutex().lock().await;
+            if !guard.as_ref().is_some_and(|managed| managed.owns(&startup)) {
+                return Err(OpenCodeError::cancelled("superseded startup"));
+            }
+            // Only the owner may retry without the plugin. Keep the same process slot
+            // and deadline, and never retry a session or change its requested model.
+            let retry_plain = installed
+                && !result
+                    .as_ref()
+                    .is_ok_and(|h| h.version == super::modulator::PIN);
+            if result.is_ok() && !retry_plain {
+                startup.ready();
+            } else if let Some(managed) = guard.take() {
+                managed.stop().await;
+            }
+            if !retry_plain {
+                return result;
             }
         }
-        self.health().await
     }
 
     /// Stops a managed `OpenCode` process (cancels its process group via P2-04) and clears it.
@@ -1056,8 +1183,90 @@ impl OpenCodeClient {
 }
 
 impl OpenCodeRuntime for OpenCodeClient {
+    fn resolve_role_agent<'a>(
+        &'a self,
+        request: &'a CreateSessionRequest,
+        role: &'a str,
+        read_only: bool,
+        cancel: &'a CancelToken,
+    ) -> BoxFuture<'a, OpenCodeResult<Option<String>>> {
+        Box::pin(self.location_agent(request, role, read_only, cancel))
+    }
+
+    fn probe_active(&self) -> BoxFuture<'_, Option<WorkerOpenCodeLive>> {
+        Box::pin(async move { Some(self.probe_live().await) })
+    }
+
+    fn go_meters<'a>(
+        &'a self,
+        directory: &'a std::path::Path,
+    ) -> BoxFuture<'a, Option<Vec<atrium_contracts::quota::Reading>>> {
+        Box::pin(async move {
+            let path = format!(
+                "/api/experimental/usage/limits?location%5Bdirectory%5D={}",
+                encode_path_segment(directory.to_str()?)
+            );
+            let response = self
+                .get_json_value(
+                    "usage limits",
+                    &path,
+                    Duration::from_secs(1),
+                    &CancelToken::new(),
+                )
+                .await
+                .ok()?;
+            super::quota::parse(&response)
+        })
+    }
+
+    fn modulator_rpc<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            self.resolved.config.modulator.as_ref()?;
+            self.resolved.auth_header.as_ref()?;
+            let location = self
+                .process_slot
+                .mutex()
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|p| p.modulator_location.clone())?;
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("location[directory]", &location)
+                .finish();
+            self.post_json(
+                "modulator",
+                &format!("/api/rpc/atrium-modulator/decisions?{query}"),
+                &json!({"input":{"sessionID":id}}),
+                Duration::from_millis(300),
+                &CancelToken::new(),
+            )
+            .await
+            .ok()
+            .flatten()
+        })
+    }
+
     fn start(&self, scope: RuntimeScope) -> BoxFuture<'_, OpenCodeResult<RuntimeHealth>> {
         Box::pin(async move { self.start_runtime(scope).await })
+    }
+
+    fn check_model_available<'a>(&'a self, model: &'a str) -> BoxFuture<'a, OpenCodeResult<()>> {
+        Box::pin(async move {
+            validate_model_ref(model).map_err(|error| {
+                let safe_model = if is_credential_model_validation_error(error.message()) {
+                    "[REDACTED]".to_owned()
+                } else {
+                    self.redactor.bounded(model, 200)
+                };
+                OpenCodeError::model_unavailable(
+                    safe_model.clone(),
+                    format!(
+                        "model reference '{safe_model}' is invalid ({}); expected provider/id with optional #variant. The run was stopped before prompting; no fallback provider/model was attempted.",
+                        error.message()
+                    ),
+                )
+            })
+        })
     }
 
     fn create_session(
@@ -1116,10 +1325,84 @@ impl OpenCodeRuntime for OpenCodeClient {
     fn stop(&self) -> BoxFuture<'_, OpenCodeResult<()>> {
         self.runtime_process_stop()
     }
+
+    fn take_stream_usage(&self, session_id: &str) -> Option<UsageInfo> {
+        self.observed_stream_usage
+            .lock()
+            .ok()
+            .and_then(|mut observed| observed.remove(session_id))
+    }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn merge_polled_counter(
+    slot: &mut Option<u64>,
+    complete: &mut bool,
+    value: Option<u64>,
+    observed_complete: bool,
+) {
+    if let Some(value) = value {
+        *slot = Some(slot.map_or(value, |previous| previous.max(value)));
+        *complete = observed_complete;
+    } else {
+        *complete = false;
+    }
+}
+
+/// Retains usage observed on session poll responses even when final stats are missing/failed.
+/// Each poll response is a cumulative session snapshot; known counters keep the largest observed
+/// value while a poll that omits a counter clears that counter's completeness flag without
+/// discarding the known subtotal.
+fn observe_polled_usage(accumulated: &mut Option<UsageInfo>, observed: &UsageInfo) {
+    let has_usage = observed.input_tokens.is_some()
+        || observed.output_tokens.is_some()
+        || observed.reasoning_tokens.is_some()
+        || observed.cache_read_tokens.is_some()
+        || observed.cache_write_tokens.is_some()
+        || observed.cost_micros.is_some();
+    if !has_usage {
+        return;
+    }
+    let acc = accumulated.get_or_insert_with(UsageInfo::default);
+    merge_polled_counter(
+        &mut acc.input_tokens,
+        &mut acc.input_complete,
+        observed.input_tokens,
+        observed.input_complete,
+    );
+    merge_polled_counter(
+        &mut acc.output_tokens,
+        &mut acc.output_complete,
+        observed.output_tokens,
+        observed.output_complete,
+    );
+    merge_polled_counter(
+        &mut acc.cost_micros,
+        &mut acc.cost_complete,
+        observed.cost_micros,
+        observed.cost_complete,
+    );
+    if let Some(value) = observed.reasoning_tokens {
+        acc.reasoning_tokens = Some(
+            acc.reasoning_tokens
+                .map_or(value, |previous| previous.max(value)),
+        );
+    }
+    if let Some(value) = observed.cache_read_tokens {
+        acc.cache_read_tokens = Some(
+            acc.cache_read_tokens
+                .map_or(value, |previous| previous.max(value)),
+        );
+    }
+    if let Some(value) = observed.cache_write_tokens {
+        acc.cache_write_tokens = Some(
+            acc.cache_write_tokens
+                .map_or(value, |previous| previous.max(value)),
+        );
+    }
 }
 
 fn data_object(value: &Value) -> Option<&Map<String, Value>> {
@@ -1131,6 +1414,7 @@ fn data_object(value: &Value) -> Option<&Map<String, Value>> {
             || object.contains_key("outcome")
             || object.contains_key("tokens")
             || object.contains_key("cost")
+            || object.contains_key("cost_micros")
     })
 }
 
@@ -1328,38 +1612,58 @@ fn parse_message_error(
     Some(SessionError { code, message })
 }
 
+fn non_null_value<'a>(
+    first: &'a Map<String, Value>,
+    second: &'a Map<String, Value>,
+    key: &str,
+) -> Option<&'a Value> {
+    first
+        .get(key)
+        .filter(|value| !value.is_null())
+        .or_else(|| second.get(key).filter(|value| !value.is_null()))
+}
+
 fn parse_usage_info(data: &Map<String, Value>) -> UsageInfo {
     let usage = data.get("usage").and_then(Value::as_object).unwrap_or(data);
-    let tokens = usage
-        .get("tokens")
-        .or_else(|| data.get("tokens"))
-        .and_then(Value::as_object);
-    let cache = tokens
+    // Stats counters can be split across nested `usage.tokens` and top-level `tokens` objects.
+    // Resolve each counter independently across both token maps (nested first) instead of
+    // discarding a whole top-level token object when the nested one only reports one side.
+    let nested_tokens = usage.get("tokens").and_then(Value::as_object);
+    let top_tokens = data.get("tokens").and_then(Value::as_object);
+    let token_counter = |key: &str| {
+        nested_tokens
+            .and_then(|tokens| tokens.get(key))
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                top_tokens
+                    .and_then(|tokens| tokens.get(key))
+                    .and_then(Value::as_u64)
+            })
+    };
+    let cache = nested_tokens
         .and_then(|tokens| tokens.get("cache"))
-        .and_then(Value::as_object);
-    let input_tokens = tokens
-        .and_then(|tokens| tokens.get("input"))
-        .and_then(Value::as_u64)
-        .or_else(|| usage.get("input_tokens").and_then(Value::as_u64))
-        .or_else(|| data.get("input_tokens").and_then(Value::as_u64));
-    let output_tokens = tokens
-        .and_then(|tokens| tokens.get("output"))
-        .and_then(Value::as_u64)
-        .or_else(|| usage.get("output_tokens").and_then(Value::as_u64))
-        .or_else(|| data.get("output_tokens").and_then(Value::as_u64));
-    let reasoning_tokens = tokens
-        .and_then(|tokens| tokens.get("reasoning"))
-        .and_then(Value::as_u64);
+        .and_then(Value::as_object)
+        .or_else(|| {
+            top_tokens
+                .and_then(|tokens| tokens.get("cache"))
+                .and_then(Value::as_object)
+        });
+    let input_tokens = token_counter("input")
+        .or_else(|| non_null_value(usage, data, "input_tokens").and_then(Value::as_u64));
+    let output_tokens = token_counter("output")
+        .or_else(|| non_null_value(usage, data, "output_tokens").and_then(Value::as_u64));
+    let reasoning_tokens = token_counter("reasoning");
     let cache_read_tokens = cache
         .and_then(|cache| cache.get("read"))
         .and_then(Value::as_u64);
     let cache_write_tokens = cache
         .and_then(|cache| cache.get("write"))
         .and_then(Value::as_u64);
-    let cost_micros = usage
-        .get("cost")
-        .or_else(|| data.get("cost"))
-        .and_then(super::events::cost_to_micros);
+    // A missing/null/malformed cost stays `None` (unknown) instead of becoming zero. Some
+    // providers report cost directly in micro-units; only an explicit numeric zero is known zero.
+    let cost_micros = non_null_value(usage, data, "cost_micros")
+        .and_then(super::events::cost_micros_to_micros)
+        .or_else(|| non_null_value(usage, data, "cost").and_then(super::events::cost_to_micros));
     UsageInfo {
         input_tokens,
         output_tokens,
@@ -1367,37 +1671,54 @@ fn parse_usage_info(data: &Map<String, Value>) -> UsageInfo {
         cache_read_tokens,
         cache_write_tokens,
         cost_micros,
+        input_complete: input_tokens.is_some(),
+        output_complete: output_tokens.is_some(),
+        cost_complete: cost_micros.is_some(),
     }
 }
 
 fn parse_model(data: &Map<String, Value>, redactor: &Redactor, max_bytes: usize) -> Option<String> {
-    if let Some(model) = data.get("model") {
-        if let Some(text) = model.as_str() {
-            return Some(redactor.bounded(text, max_bytes));
+    let top_provider = data
+        .get("providerID")
+        .or_else(|| data.get("providerId"))
+        .or_else(|| data.get("provider_id"))
+        .or_else(|| data.get("provider"))
+        .and_then(Value::as_str);
+    let top_id = data
+        .get("modelID")
+        .or_else(|| data.get("modelId"))
+        .or_else(|| data.get("model_id"))
+        .and_then(Value::as_str);
+    let top_variant = data.get("variant").and_then(Value::as_str);
+
+    let normalized = match data.get("model") {
+        Some(Value::String(text)) => {
+            normalize_reported_model(top_provider, Some(text), top_variant)
         }
-        if let Some(object) = model.as_object() {
-            let id = object.get("id").and_then(Value::as_str);
+        Some(Value::Object(object)) => {
             let provider = object
                 .get("providerID")
                 .or_else(|| object.get("providerId"))
+                .or_else(|| object.get("provider_id"))
                 .or_else(|| object.get("provider"))
-                .and_then(Value::as_str);
-            let combined = match (provider, id) {
-                (Some(provider), Some(id)) if !provider.is_empty() && !id.is_empty() => {
-                    format!("{provider}/{id}")
-                }
-                (_, Some(id)) if !id.is_empty() => id.to_owned(),
-                _ => return None,
-            };
-            return Some(redactor.bounded(&combined, max_bytes));
+                .and_then(Value::as_str)
+                .or(top_provider);
+            let id = object
+                .get("id")
+                .or_else(|| object.get("modelID"))
+                .or_else(|| object.get("modelId"))
+                .or_else(|| object.get("model_id"))
+                .and_then(Value::as_str)
+                .or(top_id);
+            let variant = object
+                .get("variant")
+                .and_then(Value::as_str)
+                .or(top_variant);
+            normalize_reported_model(provider, id, variant)
         }
-    }
-    data.get("modelID")
-        .or_else(|| data.get("modelId"))
-        .or_else(|| data.get("model_id"))
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(|value| redactor.bounded(value, max_bytes))
+        _ => normalize_reported_model(top_provider, top_id, top_variant),
+    }?;
+    Some(redactor.bounded(&normalized, max_bytes))
 }
 
 fn parse_duration_ms(data: &Map<String, Value>) -> Option<u64> {

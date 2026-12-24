@@ -22,9 +22,12 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use std::sync::Arc;
+
 use crate::api::http::timestamp_from_datetime;
 use crate::audit::redact_log_message;
 use crate::auth::{generate_session_token, hash_secret, verify_hashed_secret};
+use crate::environments::EnvironmentProviderRegistry;
 use crate::queue::tx::{NewEvent, append_event_in_tx, record_audit_in_tx};
 use crate::queue::{
     CommandCompletionStatus, CommandKind, CompletionContext, QueueActor, QueueError,
@@ -497,22 +500,41 @@ pub struct CompleteCheckoutSyncOutcome {
 pub struct CheckoutSyncService {
     pool: PgPool,
     config: CheckoutSyncConfig,
+    environment_providers: Arc<EnvironmentProviderRegistry>,
 }
 
 impl CheckoutSyncService {
-    /// Creates a service with default config.
+    /// Creates a service with default config and operational environment provider registry.
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
             config: CheckoutSyncConfig::default(),
+            environment_providers: Arc::new(EnvironmentProviderRegistry::default()),
         }
     }
 
-    /// Creates a service with explicit config.
+    /// Creates a service with explicit config and operational environment provider registry.
     #[must_use]
     pub fn with_config(pool: PgPool, config: CheckoutSyncConfig) -> Self {
-        Self { pool, config }
+        Self {
+            pool,
+            config,
+            environment_providers: Arc::new(EnvironmentProviderRegistry::default()),
+        }
+    }
+
+    /// Creates a service with an explicit environment provider registry (server state/tests).
+    #[must_use]
+    pub fn with_environment_providers(
+        pool: PgPool,
+        environment_providers: EnvironmentProviderRegistry,
+    ) -> Self {
+        Self {
+            pool,
+            config: CheckoutSyncConfig::default(),
+            environment_providers: Arc::new(environment_providers),
+        }
     }
 
     /// Returns the underlying pool.
@@ -722,15 +744,26 @@ impl CheckoutSyncService {
     /// # Errors
     ///
     /// Returns [`UpdateError`] for validation, lease loss, conflicts or persistence failures.
-    #[allow(clippy::too_many_lines)]
     pub async fn complete(
         &self,
         input: &CompleteCheckoutSyncInput,
+    ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
+        self.complete_scoped(input, None).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn complete_scoped(
+        &self,
+        input: &CompleteCheckoutSyncInput,
+        projects: Option<&[ProjectId]>,
     ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
         let mut tx = self.pool.begin().await?;
         let job = load_job_in_tx(&mut tx, input.job_id)
             .await?
             .ok_or(UpdateError::NotFound)?;
+        if projects.is_some_and(|ids| !ids.contains(&ProjectId::from_uuid(job.project_id))) {
+            return Err(UpdateError::NotFound);
+        }
         let lease_matches = job.worker_id == Some(input.worker_id)
             && job.lease_id == Some(input.lease_id)
             && job
@@ -848,6 +881,52 @@ impl CheckoutSyncService {
                     }),
                 )
                 .await?;
+                // AT-S16: a confirmed checkout sync of the exact reviewed merge commit on the
+                // default branch idempotently triggers alpha auto-deployments. Failures here
+                // never undo the confirmed sync; they are logged and remain visible through the
+                // environment deployment/provider state.
+                if updated
+                    .merge_commit
+                    .as_deref()
+                    .is_some_and(|commit| commit.eq_ignore_ascii_case(&remote_head))
+                {
+                    sqlx::query("SAVEPOINT atrium_alpha_auto_deploy")
+                        .execute(tx.as_mut())
+                        .await?;
+                    match crate::environments::service::auto_deploy_alpha_after_checkout_sync_in_tx(
+                        &mut tx,
+                        &self.pool,
+                        self.environment_providers.as_ref(),
+                        updated.project_id,
+                        updated.task_id,
+                        updated.run_id,
+                        &remote_head,
+                        &updated.target_branch,
+                        updated.remote_ref.as_deref().unwrap_or_default(),
+                        input.now,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            sqlx::query("RELEASE SAVEPOINT atrium_alpha_auto_deploy")
+                                .execute(tx.as_mut())
+                                .await?;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %redact_log_message(&error.to_string()),
+                                job_id = %updated.id,
+                                "alpha auto deployment after checkout sync failed"
+                            );
+                            sqlx::query("ROLLBACK TO SAVEPOINT atrium_alpha_auto_deploy")
+                                .execute(tx.as_mut())
+                                .await?;
+                            sqlx::query("RELEASE SAVEPOINT atrium_alpha_auto_deploy")
+                                .execute(tx.as_mut())
+                                .await?;
+                        }
+                    }
+                }
                 tx.commit().await?;
                 Ok(CompleteCheckoutSyncOutcome {
                     job: updated.to_view()?,
@@ -1044,6 +1123,7 @@ impl CheckoutSyncService {
                         "attempt": updated.attempt,
                         "max_attempts": updated.max_attempts,
                         "status": updated.status.as_str(),
+                        "needs_attention": updated.status == CheckoutSyncStatus::NeedsAttention,
                         "error_code": error_code,
                         "failure_class": classification.as_str(),
                         "remote_unchanged": true,
@@ -1070,21 +1150,35 @@ impl CheckoutSyncService {
         request: &WorkerCheckoutSyncResultRequest,
         now: OffsetDateTime,
     ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
+        self.complete_scoped_request(job_id, request, now, None)
+            .await
+    }
+
+    pub(super) async fn complete_scoped_request(
+        &self,
+        job_id: Uuid,
+        request: &WorkerCheckoutSyncResultRequest,
+        now: OffsetDateTime,
+        projects: Option<&[ProjectId]>,
+    ) -> Result<CompleteCheckoutSyncOutcome, UpdateError> {
         request.validate().map_err(UpdateError::Validation)?;
-        self.complete(&CompleteCheckoutSyncInput {
-            job_id,
-            worker_id: request.worker_id.as_uuid(),
-            lease_id: request.lease_id.as_uuid(),
-            lease_token: request.lease_token.clone(),
-            status: request.status,
-            remote_ref: request.remote_ref.clone(),
-            remote_head: request.remote_head.clone(),
-            error_code: request.error_code.clone(),
-            error_message: request.error_message.clone(),
-            classification: request.classification,
-            retryable: request.retryable,
-            now,
-        })
+        self.complete_scoped(
+            &CompleteCheckoutSyncInput {
+                job_id,
+                worker_id: request.worker_id.as_uuid(),
+                lease_id: request.lease_id.as_uuid(),
+                lease_token: request.lease_token.clone(),
+                status: request.status,
+                remote_ref: request.remote_ref.clone(),
+                remote_head: request.remote_head.clone(),
+                error_code: request.error_code.clone(),
+                error_message: request.error_message.clone(),
+                classification: request.classification,
+                retryable: request.retryable,
+                now,
+            },
+            projects,
+        )
         .await
     }
 
@@ -1192,6 +1286,7 @@ impl CheckoutSyncService {
                         "attempt": updated.attempt,
                         "max_attempts": updated.max_attempts,
                         "status": updated.status.as_str(),
+                        "needs_attention": updated.status == CheckoutSyncStatus::NeedsAttention,
                         "error_code": error_code,
                         "failure_class": classification.as_str(),
                         "remote_unchanged": true,

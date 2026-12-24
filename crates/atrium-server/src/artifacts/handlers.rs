@@ -570,6 +570,7 @@ async fn upload_project_artifact(
             .get("run_id")
             .map(|raw| body_uuid(raw, "/run_id"))
             .transpose()?;
+        check_artifact_team(state.pool(), &principal, task_id).await?;
         let retention_until = parse_retention_field(parsed.fields.get("retention_until"))?;
         let input = IngestInput {
             project_id,
@@ -652,18 +653,22 @@ async fn upload_worker_artifact(
             })?;
         let command_id = body_uuid(command_raw, "/command_id")?;
         let lease_id = body_uuid(lease_raw, "/lease_id")?;
-        let command_project: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM worker_commands WHERE id = $1")
+        let command_project: Option<(Uuid, String)> =
+            sqlx::query_as("SELECT project_id, kind FROM worker_commands WHERE id = $1")
                 .bind(command_id)
                 .fetch_optional(state.pool())
                 .await
                 .map_err(|error| database_error(&error))?;
-        let Some(command_project) = command_project else {
+        let Some((command_project, kind)) = command_project else {
             return Err(ApiError::new(
                 ErrorCode::LeaseLost,
                 "Lease is no longer active.",
             ));
         };
+        // The only write a private discussion lease authorizes is its fenced result.
+        if kind == "capture.chat" {
+            return Err(ApiError::not_found());
+        }
         known_project = Some(command_project);
         if !principal
             .project_ids
@@ -672,6 +677,7 @@ async fn upload_worker_artifact(
         {
             return Err(ApiError::not_found());
         }
+        crate::worker_api::http::check_command_teams(state.pool(), &principal, command_id).await?;
         let filename = validate_filename(parsed.filename.as_deref()).map_err(filename_issue)?;
         let kind = parse_kind_from_fields(&parsed.fields)?;
         let input = WorkerIngestInput {
@@ -731,6 +737,7 @@ async fn download_worker_attachment(
     {
         return Err(ApiError::not_found());
     }
+    check_artifact_team(state.pool(), &principal, record.task_id).await?;
     let now = state.auth().now();
     if record.is_deleted() || record.is_retention_expired(now) {
         return Err(ApiError::not_found());
@@ -760,6 +767,27 @@ async fn download_worker_attachment(
     Ok(response)
 }
 
+async fn check_artifact_team(
+    pool: &PgPool,
+    principal: &Principal,
+    task_id: Option<Uuid>,
+) -> ApiResult<()> {
+    if principal.team_ids.is_empty() {
+        return Ok(());
+    }
+    let team: Option<Uuid> =
+        sqlx::query_scalar("SELECT team_id FROM tasks WHERE id=$1 AND deleted_at IS NULL")
+            .bind(task_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| database_error(&error))?
+            .flatten();
+    if !principal.allows_team(team) {
+        return Err(ApiError::not_found());
+    }
+    Ok(())
+}
+
 async fn load_artifact_record(
     pool: &PgPool,
     artifact_id: Uuid,
@@ -771,6 +799,48 @@ async fn load_artifact_record(
         .await
         .map_err(|error| database_error(&error))?;
     row.as_ref().map(map_artifact_row).transpose()
+}
+
+/// Preview routes also accept Design credentials. For Brief content enforce
+/// the same pair of policies as the original and preview download routes.
+pub(crate) async fn authorize_brief_blobs(
+    state: &AppState,
+    actor: &Actor<'_>,
+    project_id: Uuid,
+    ids: &[Uuid],
+) -> ApiResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM artifacts WHERE project_id=$1 AND id=ANY($2) AND {})",
+        super::service::BRIEF_BLOB
+    );
+    let protected: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(ids)
+        .fetch_one(state.pool())
+        .await
+        .map_err(|error| database_error(&error))?;
+    if protected {
+        authorize_project(
+            state,
+            actor,
+            project_id,
+            Capability::TaskRead,
+            crate::brief::READ_SCOPES,
+        )
+        .await?;
+        authorize_project(
+            state,
+            actor,
+            project_id,
+            Capability::ArtifactRead,
+            &["artifact:read"],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn list_project_artifacts(
@@ -814,6 +884,7 @@ async fn list_project_artifacts(
     let cursor = single_query_value(&params, "cursor")?.map(str::to_owned);
     let run_id = parse_query_uuid(&params, "run_id")?;
     let task_id = parse_query_uuid(&params, "task_id")?;
+    check_artifact_team(state.pool(), &principal, task_id).await?;
     let kind = match single_query_value(&params, "kind")? {
         None => None,
         Some(raw) => Some(validate_kind(raw).map_err(|_| {
@@ -830,11 +901,32 @@ async fn list_project_artifacts(
             ));
         }
     };
+    let include_brief_images = match authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::TaskRead,
+        crate::brief::READ_SCOPES,
+    )
+    .await
+    {
+        Ok(_) => true,
+        Err(e)
+            if matches!(
+                e.code(),
+                ErrorCode::Forbidden | ErrorCode::InsufficientScope
+            ) =>
+        {
+            false
+        }
+        Err(e) => return Err(e),
+    };
     let filter = ArtifactListFilter {
         run_id,
         task_id,
         kind,
         include_deleted,
+        include_brief_images,
     };
     let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
     let page = service
@@ -858,6 +950,7 @@ async fn get_artifact_metadata(
     let Some(record) = load_artifact_record(state.pool(), artifact_id).await? else {
         return Err(ApiError::not_found());
     };
+    check_artifact_team(state.pool(), &principal, record.task_id).await?;
     if record.is_purged() {
         return Err(ApiError::not_found());
     }
@@ -869,6 +962,7 @@ async fn get_artifact_metadata(
         &["artifact:read"],
     )
     .await?;
+    authorize_brief_blobs(&state, &actor, record.project_id, &[artifact_id]).await?;
     let view = record.metadata_view()?;
     json_ok(&view, Some(view.revision))
 }
@@ -883,6 +977,7 @@ async fn download_artifact(
     let Some(record) = load_artifact_record(state.pool(), artifact_id).await? else {
         return Err(ApiError::not_found());
     };
+    check_artifact_team(state.pool(), &principal, record.task_id).await?;
     let now = state.auth().now();
     if record.is_deleted() || record.is_retention_expired(now) {
         return Err(ApiError::not_found());
@@ -895,6 +990,7 @@ async fn download_artifact(
         &["artifact:read"],
     )
     .await?;
+    authorize_brief_blobs(&state, &actor, record.project_id, &[artifact_id]).await?;
     let store = state.artifact_store();
     store
         .verify_blob(&record.storage_key, &record.sha256, Some(record.size_bytes))
@@ -970,6 +1066,7 @@ async fn delete_artifact(
     let Some(record) = load_artifact_record(state.pool(), artifact_id).await? else {
         return Err(ApiError::not_found());
     };
+    check_artifact_team(state.pool(), &principal, record.task_id).await?;
     if record.is_purged() {
         return Err(ApiError::not_found());
     }
@@ -1004,6 +1101,7 @@ async fn restore_artifact(
     let Some(record) = load_artifact_record(state.pool(), artifact_id).await? else {
         return Err(ApiError::not_found());
     };
+    check_artifact_team(state.pool(), &principal, record.task_id).await?;
     authorize_project(
         &state,
         &actor,
@@ -1036,6 +1134,7 @@ async fn set_artifact_retention(
     let Some(record) = load_artifact_record(state.pool(), artifact_id).await? else {
         return Err(ApiError::not_found());
     };
+    check_artifact_team(state.pool(), &principal, record.task_id).await?;
     authorize_project(
         &state,
         &actor,

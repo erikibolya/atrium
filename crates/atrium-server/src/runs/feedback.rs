@@ -73,6 +73,17 @@ pub async fn load_task_feedback_for_run(
     task_id: Uuid,
     current_run_id: Option<Uuid>,
 ) -> Result<Option<TaskFeedbackContext>, QueueError> {
+    load_scoped_feedback(pool, task_id, current_run_id, None).await
+}
+
+/// Never replay an earlier, obsolete decision when the latest decision is
+/// outside the worker's grant. Preserve the task's retry counters either way.
+pub(crate) async fn load_scoped_feedback(
+    pool: &PgPool,
+    task_id: Uuid,
+    current_run_id: Option<Uuid>,
+    teams: Option<&[Uuid]>,
+) -> Result<Option<TaskFeedbackContext>, QueueError> {
     let task_row = sqlx::query(
         "SELECT last_feedback_signature, same_signature_streak, needs_attention_reason \
          FROM tasks WHERE id = $1",
@@ -89,10 +100,16 @@ pub async fn load_task_feedback_for_run(
     let needs_attention_reason: Option<String> = task_row.try_get("needs_attention_reason")?;
 
     let decision_row = sqlx::query(
-        "SELECT feedback, feedback_signature, findings FROM review_decisions \
-         WHERE task_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
+        "SELECT feedback, feedback_signature, findings FROM (
+            SELECT run_id,feedback,feedback_signature,findings FROM review_decisions
+            WHERE task_id = $1 AND policy_snapshot->>'action' IS DISTINCT FROM 'human_unblock'
+            ORDER BY created_at DESC, id DESC LIMIT 1
+         ) d WHERE $2::uuid[] IS NULL OR EXISTS(
+            SELECT 1 FROM runs r WHERE r.id=d.run_id AND r.task_id=$1
+              AND array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $2)",
     )
     .bind(task_id)
+    .bind(teams)
     .fetch_optional(pool)
     .await?;
     let mut previous_feedback = None;
@@ -108,13 +125,15 @@ pub async fn load_task_feedback_for_run(
         decision_signature.or_else(|| task_signature.filter(|value| !value.trim().is_empty()));
 
     let previous_failure_raw: Option<String> = sqlx::query_scalar(
-        "SELECT failure_reason FROM runs \
-         WHERE task_id = $1 AND failure_reason IS NOT NULL \
-           AND ($2::uuid IS NULL OR id <> $2) \
-         ORDER BY attempt_number DESC, id DESC LIMIT 1",
+        "SELECT failure_reason FROM (
+            SELECT failure_reason,agent_team_id,reviewer_team_id FROM runs
+            WHERE task_id = $1 AND failure_reason IS NOT NULL AND ($2::uuid IS NULL OR id <> $2)
+            ORDER BY attempt_number DESC, id DESC LIMIT 1
+         ) r WHERE $3::uuid[] IS NULL OR array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $3",
     )
     .bind(task_id)
     .bind(current_run_id)
+    .bind(teams)
     .fetch_optional(pool)
     .await?;
     let failure_reason = previous_failure_raw

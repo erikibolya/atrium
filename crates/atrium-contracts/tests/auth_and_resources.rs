@@ -364,6 +364,7 @@ fn project_and_settings_dtos() {
 #[test]
 fn membership_role_and_agent_dtos() {
     let membership = MembershipView {
+        task_approver_id: None,
         project_id: id(PROJECT_ID),
         account_id: id(ACCOUNT_ID),
         role: ProjectRole::Manager,
@@ -374,11 +375,13 @@ fn membership_role_and_agent_dtos() {
     };
     assert_roundtrip(&membership);
     let add = AddMembershipRequest {
+        require_task_approval: true,
         account_id: id(ACCOUNT2_ID),
         role: ProjectRole::Member,
     };
     assert_roundtrip(&add);
     let update = UpdateMembershipRequest {
+        require_task_approval: None,
         role: ProjectRole::Viewer,
     };
     assert_roundtrip(&update);
@@ -429,6 +432,8 @@ fn membership_role_and_agent_dtos() {
         role_key: Some("programmer".to_owned()),
         name: "Builder".to_owned(),
         status: AgentStatus::Active,
+        system_managed: false,
+        immutable: false,
         config: Map::new(),
         revision: 1,
         created_at: ts(CREATED_AT),
@@ -680,6 +685,8 @@ fn task_dtos_and_goal_summary() {
         autonomy_proposal_id: None,
         autonomy_scope: None,
         created_by: Some(id(ACCOUNT_ID)),
+        created_by_name: None,
+        pending_approver_id: None,
         updated_by: Some(id(ACCOUNT_ID)),
         revision: 4,
         created_at: ts(CREATED_AT),
@@ -888,6 +895,8 @@ impl TaskFixture for TaskView {
             autonomy_proposal_id: None,
             autonomy_scope: None,
             created_by: None,
+            created_by_name: None,
+            pending_approver_id: None,
             updated_by: None,
             revision: 1,
             created_at: ts(CREATED_AT),
@@ -899,6 +908,14 @@ impl TaskFixture for TaskView {
 #[test]
 fn run_review_artifact_loop_audit_health_dtos() {
     let run = RunView {
+        agent_model: Some("deepseek/deepseek-flash".to_owned()),
+        agent_model_source: Some("global_default".to_owned()),
+        agent_team_id: Some(TEAM_ID.to_owned()),
+        reviewer_model: Some("openai/gpt-6.3-astra#high".to_owned()),
+        reviewer_model_source: Some("global_default".to_owned()),
+        reviewer_agent_id: Some(AGENT_INSTANCE_ID.to_owned()),
+        reviewer_team_id: Some(TEAM_ID.to_owned()),
+
         id: id(RUN_ID),
         task_id: id(TASK_ID),
         project_id: id(PROJECT_ID),
@@ -921,6 +938,14 @@ fn run_review_artifact_loop_audit_health_dtos() {
             input_tokens: 100,
             output_tokens: 50,
             cost_micros: 1200,
+        }),
+        escalation: Some(RunEscalationView {
+            reason: "new_hypothesis_after_substantive_failure".to_owned(),
+            failure_reason: Some(FailureReason::VerifyFailed),
+            hypothesis: "verify: parser test".to_owned(),
+            model: "anthropic/claude-opus-4".to_owned(),
+            estimated_cost_micros: 500_000,
+            trigger_run_id: Some(id(RUN_ID)),
         }),
         started_at: Some(ts(CREATED_AT)),
         finished_at: None,
@@ -994,11 +1019,14 @@ fn run_review_artifact_loop_audit_health_dtos() {
             duration_ms: Some(1234),
         }),
         review: Some(summary),
+        agent_model: Some("fixture/agent-model".to_owned()),
+        reviewer_model: Some("fixture/reviewer-model".to_owned()),
         usage: run.usage,
         failure: Some(FailureSummaryView {
             class: FailureClass::TaskAttributable,
             reason: FailureReason::VerifyFailed,
             message: Some("verify failed".to_owned()),
+            provider_auth_required: false,
         }),
         artifacts: Vec::new(),
     };
@@ -1071,6 +1099,7 @@ fn run_review_artifact_loop_audit_health_dtos() {
 
     let loop_view = ProjectLoopView {
         project_id: id(PROJECT_ID),
+        only_task_id: Some(id(TASK_ID)),
         state: ProjectLoopState::Active,
         counts: LoopCounts {
             queued: 1,
@@ -1078,6 +1107,8 @@ fn run_review_artifact_loop_audit_health_dtos() {
             running: 1,
             blocked: 0,
         },
+        pause_reason: None,
+        pause_detail: None,
         updated_by: Some(id(ACCOUNT_ID)),
         updated_at: ts(UPDATED_AT),
         revision: 1,
@@ -1089,6 +1120,9 @@ fn run_review_artifact_loop_audit_health_dtos() {
     };
     assert_roundtrip(&loop_view);
     let stopped_loop_view = ProjectLoopView {
+        only_task_id: None,
+        pause_detail: None,
+        pause_reason: None,
         project_id: id(PROJECT_ID),
         state: ProjectLoopState::Stopped,
         counts: loop_view.counts,
@@ -1103,6 +1137,13 @@ fn run_review_artifact_loop_audit_health_dtos() {
     };
     assert_roundtrip(&stopped_loop_view);
     assert_roundtrip(&LoopActionRequest {
+        only_task_id: Some(id(TASK_ID)),
+        verify_existing: Some(atrium_contracts::tasks::VerifyExistingRequest {
+            expected_revision: 3,
+            commit_sha: "b".repeat(64),
+            evidence_ref: "ticket:17".to_owned(),
+        }),
+        resume_all_tasks: false,
         expected_revision: Some(1),
         deadline_at: Some(ts("2026-12-15T20:00:00.000Z")),
     });
@@ -1123,6 +1164,8 @@ fn run_review_artifact_loop_audit_health_dtos() {
         "deadline": "2026-12-15T20:00:00.000Z"
     }))
     .expect("deadline alias");
+    assert!(parsed_action.verify_existing.is_none());
+    assert!(serde_json::from_value::<LoopActionRequest>(json!({"verify_existing":null})).is_err());
     assert_eq!(
         parsed_action.deadline_at,
         Some(ts("2026-12-15T20:00:00.000Z"))
@@ -1224,10 +1267,53 @@ fn design_study_stub_dtos() {
     };
     assert_roundtrip(&decision);
     let create = CreateDesignStudyRequest {
+        source_capture: None,
         title: "New study".to_owned(),
-        brief: None,
+        brief: "Brief".to_owned(),
     };
+    let source_id = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e30";
+    for source in [
+        json!({"capture_id": source_id}),
+        json!({"round_id": source_id}),
+        json!({"capture_id": source_id, "round_id": source_id, "artifact_id": source_id}),
+    ] {
+        assert!(
+            serde_json::from_value::<CreateDesignStudyRequest>(json!({
+                "title": "Screenshot study", "brief": "Improve layout", "source_capture": source
+            }))
+            .is_err()
+        );
+    }
     assert!(create.validate().is_ok());
+    assert!(
+        CreateDesignStudyRequest {
+            source_capture: None,
+            title: "New study".to_owned(),
+            brief: String::new(),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<CreateDesignStudyRequest>(json!({"title": "x"})).is_err(),
+        "brief is required and non-null"
+    );
+    assert!(
+        serde_json::from_value::<CreateDesignStudyRequest>(json!({"title": "x", "brief": null}))
+            .is_err(),
+        "brief must not be null"
+    );
+    let schema =
+        serde_json::to_value(schemars::schema_for!(CreateDesignStudyRequest)).expect("schema");
+    assert_eq!(schema["properties"]["brief"]["type"], "string");
+    let mut required: Vec<&str> = schema["required"]
+        .as_array()
+        .expect("required")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    required.sort_unstable();
+    assert_eq!(required, vec!["brief", "title"]);
     assert_roundtrip(&create);
     assert!(
         serde_json::from_value::<CreateDesignStudyRequest>(json!({"title": "x", "extra": true}))

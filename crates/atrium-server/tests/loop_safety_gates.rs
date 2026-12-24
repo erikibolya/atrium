@@ -13,7 +13,7 @@ use atrium_server::budgets::{
     BudgetActor, BudgetLimitService, NewSpendEntry, ReplaceBudgetLimitsInput,
     append_spend_entry_in_tx,
 };
-use atrium_server::queue::{ClaimContext, CommandKind, QueueService};
+use atrium_server::queue::{ClaimContext, CommandKind, QueueActor, QueueService, QueueTaskRequest};
 use atrium_server::supervisor::{PlanDecision, SupervisorService};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 use serde_json::{Value, json};
@@ -212,6 +212,468 @@ async fn loop_safety_gates_migration_is_idempotent_and_preserves_rows() {
 }
 
 #[tokio::test]
+async fn scoped_resume_preserves_other_commands_across_ticks_pauses_and_restarts() {
+    let Some(db) = migrated_test_db_or_skip("scoped_resume").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let owner = seed_account(&app.pool, "scope-owner@example.test", "owner").await;
+    let project = seed_project(&app.pool, "limited", "Selected repair", owner).await;
+    let foreign = seed_project(&app.pool, "foreign", "Other project", owner).await;
+    let session = login(&app, "scope-owner@example.test").await;
+    let base = format!("/api/v1/projects/{project}/loop");
+    let held = seed_task(&app.pool, project, "Already queued", "ready", 0, 0, 3, 5).await;
+    let selected = seed_task(&app.pool, project, "Only repair", "ready", 0, 0, 3, 5).await;
+    let other = seed_task(&app.pool, project, "Do not schedule", "ready", 0, 0, 3, 5).await;
+    let outside = seed_task(&app.pool, foreign, "Foreign", "ready", 0, 0, 3, 5).await;
+    let worker = p7_03_support::seed_worker(&app.pool, "scope-worker").await;
+    let queue = QueueService::new(app.pool.clone());
+    let existing = queue
+        .queue_task(&QueueTaskRequest {
+            task_id: held,
+            expected_revision: None,
+            payload: None,
+            priority: Some(999_999),
+            actor: QueueActor::User(owner),
+            now: now(),
+        })
+        .await
+        .unwrap();
+    let pause = send_json(
+        &app,
+        Method::POST,
+        &format!("{base}/pause"),
+        session.mutation_headers(),
+        Some(&json!({"expected_revision":1})),
+    )
+    .await;
+    assert_eq!(pause.status, StatusCode::OK, "{}", pause.text);
+    let start = send_json(
+        &app,
+        Method::POST,
+        &format!("{base}/resume"),
+        session.mutation_headers(),
+        Some(&json!({
+            "expected_revision":2, "only_task_id":selected,
+            "deadline_at":"2026-12-16T13:00:00.000Z"
+        })),
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text);
+    assert_eq!(start.body["only_task_id"], json!(selected));
+    let service = SupervisorService::new(app.pool.clone());
+    service.tick(now()).await.unwrap();
+    let commands: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT task_id FROM worker_commands WHERE project_id=$1 AND status='queued'",
+    )
+    .bind(project)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert!(!commands.contains(&other));
+    assert!(commands.contains(&held));
+    assert!(
+        commands.contains(&selected),
+        "held work must not occupy the only scheduling slot"
+    );
+    let pause = send_json(
+        &app,
+        Method::POST,
+        &format!("{base}/pause"),
+        session.mutation_headers(),
+        Some(&json!({"expected_revision":3})),
+    )
+    .await;
+    assert_eq!(pause.status, StatusCode::OK);
+    for rejected in [
+        json!({"expected_revision":4, "only_task_id":outside, "deadline_at":"2026-12-16T13:00:00.000Z"}),
+        json!({"expected_revision":4, "only_task_id":other, "resume_all_tasks":true}),
+        json!({"expected_revision":3, "resume_all_tasks":true}),
+        json!({"only_task_id":other}),
+        json!({"resume_all_tasks":true}),
+        json!({"deadline_at":"2026-12-16T14:00:00.000Z"}),
+        json!({"expected_revision":4, "deadline_at":"2026-12-16T14:00:00.000Z"}),
+    ] {
+        let response = send_json(
+            &app,
+            Method::POST,
+            &format!("{base}/resume"),
+            session.mutation_headers(),
+            Some(&rejected),
+        )
+        .await;
+        assert!(response.status.is_client_error(), "{}", response.text);
+    }
+    let resumed = send_json(
+        &app,
+        Method::POST,
+        &format!("{base}/resume"),
+        session.mutation_headers(),
+        Some(&json!({"expected_revision":4})),
+    )
+    .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.text);
+    assert_eq!(resumed.body["only_task_id"], json!(selected));
+    let fresh = QueueService::new(app.pool.clone());
+    let mut overdue = claim_context(worker, project);
+    overdue.now = dt("2026-12-16T13:00:01.000Z");
+    assert!(fresh.claim_next(&overdue).await.unwrap().is_none());
+    let claimed = fresh
+        .claim_next(&claim_context(worker, project))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.command.task_id, Some(selected));
+    let held_state: (String, i32) =
+        sqlx::query_as("SELECT status,attempt FROM worker_commands WHERE id=$1")
+            .bind(existing.command.id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(held_state, ("queued".to_owned(), 0));
+    let audit: Value = sqlx::query_scalar(
+        "SELECT metadata FROM audit_events WHERE project_id=$1 AND action='loop.updated' ORDER BY seq DESC LIMIT 1",
+    ).bind(project).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(audit["only_task_id"], json!(selected));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_autonomy_cannot_restart_a_restricted_loop() {
+    let Some(db) = migrated_test_db_or_skip("restricted_schedule").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let owner = seed_account(&app.pool, "scope-schedule@example.test", "owner").await;
+    let project = seed_project(&app.pool, "scope-schedule", "Scheduled work", owner).await;
+    let session = login(&app, "scope-schedule@example.test").await;
+    let selected = seed_task(&app.pool, project, "Scoped", "ready", 0, 0, 3, 5).await;
+    let base = format!("/api/v1/projects/{project}");
+    for (action, body) in [
+        ("loop/pause", json!({"expected_revision":1})),
+        (
+            "loop/resume",
+            json!({"expected_revision":2, "only_task_id":selected,
+            "deadline_at":"2026-12-16T13:00:00.000Z"}),
+        ),
+        ("loop/pause", json!({"expected_revision":3})),
+        (
+            "autonomy/schedules",
+            json!({
+                "name":"Normal schedule", "cadence":"once", "timezone":"UTC",
+                "starts_at":"2026-12-16T12:15:00.000Z", "duration_minutes":30,
+                "budget_cap_micros":1_000_000, "max_proposals":2, "enabled":true
+            }),
+        ),
+    ] {
+        let response = send_json(
+            &app,
+            Method::POST,
+            &format!("{base}/{action}"),
+            session.mutation_headers(),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{action}: {}",
+            response.text
+        );
+    }
+    atrium_server::autonomy::tick(&app.pool, dt("2026-12-16T12:15:00.000Z"))
+        .await
+        .unwrap();
+    let scheduled: (String, String, String, Uuid, i64) = sqlx::query_as(
+        "SELECT s.state, s.stop_reason, pl.state, pl.only_task_id, pl.revision \
+         FROM autonomy_sessions s JOIN project_loops pl ON pl.project_id=s.project_id WHERE s.project_id=$1",
+    ).bind(project).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(
+        scheduled,
+        (
+            "skipped".to_owned(),
+            "supervisor_busy".to_owned(),
+            "paused".to_owned(),
+            selected,
+            4
+        )
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn restricted_deadline_does_not_move_when_working_hours_reopen() {
+    let Some(db) = migrated_test_db_or_skip("restricted_hours").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let owner = seed_account(&app.pool, "scope-hours@example.test", "owner").await;
+    let project = seed_project(&app.pool, "scope-hours", "Scheduled window", owner).await;
+    let session = login(&app, "scope-hours@example.test").await;
+    let selected = seed_task(&app.pool, project, "Scoped", "ready", 0, 0, 3, 5).await;
+    let base = format!("/api/v1/projects/{project}");
+    for (method, action, body) in [
+        (Method::POST, "loop/pause", json!({"expected_revision":1})),
+        (
+            Method::POST,
+            "loop/resume",
+            json!({"expected_revision":2,"only_task_id":selected,
+            "deadline_at":"2026-12-16T13:00:00.000Z"}),
+        ),
+        (
+            Method::PUT,
+            "schedule",
+            json!({
+                "enabled":true, "timezone":"UTC",
+                "windows":[{"days":[3],"start":"14:00","end":"17:00"}]
+            }),
+        ),
+    ] {
+        let response = send_json(
+            &app,
+            method,
+            &format!("{base}/{action}"),
+            session.mutation_headers(),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{action}: {}",
+            response.text
+        );
+    }
+    let supervisor = SupervisorService::new(app.pool.clone());
+    supervisor.tick(now()).await.unwrap();
+    assert_eq!(read_loop(&app.pool, project).await.0, "paused");
+    let reopened = dt("2026-12-16T14:01:00.000Z");
+    supervisor.tick(reopened).await.unwrap();
+    supervisor.tick(reopened).await.unwrap();
+    let (state, _, reason, _, _, _, _, deadline, _) = read_loop(&app.pool, project).await;
+    assert_eq!(state, "stopped");
+    assert_eq!(reason.as_deref(), Some("deadline"));
+    assert_eq!(deadline, Some(dt("2026-12-16T13:00:00.000Z")));
+    let scope: (Uuid, bool, i64) = sqlx::query_as(
+        "SELECT only_task_id, paused_by_schedule,
+           (SELECT count(*) FROM worker_commands WHERE project_id=$1)
+           FROM project_loops WHERE project_id=$1",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(scope, (selected, false, 0));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_session_observes_a_concurrent_operator_selection_after_waiting() {
+    let Some(db) = migrated_test_db_or_skip("restricted_schedule_race").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let owner = seed_account(&app.pool, "scope-race@example.test", "owner").await;
+    let project = seed_project(&app.pool, "scope-race", "Schedule race", owner).await;
+    let session = login(&app, "scope-race@example.test").await;
+    let selected = seed_task(&app.pool, project, "Scoped", "ready", 0, 0, 3, 5).await;
+    let base = format!("/api/v1/projects/{project}");
+    for (action, body) in [
+        ("loop/pause", json!({"expected_revision":1})),
+        (
+            "autonomy/schedules",
+            json!({
+                "name":"Normal schedule", "cadence":"once", "timezone":"UTC",
+                "starts_at":"2026-12-16T12:15:00.000Z", "duration_minutes":30,
+                "budget_cap_micros":1_000_000, "max_proposals":2, "enabled":true
+            }),
+        ),
+    ] {
+        let response = send_json(
+            &app,
+            Method::POST,
+            &format!("{base}/{action}"),
+            session.mutation_headers(),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{action}: {}",
+            response.text
+        );
+    }
+    let mut operator = app.pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE project_loops SET state='active', only_task_id=$2, revision=revision+1,
+         deadline_at=$3 WHERE project_id=$1 AND state='paused'",
+    )
+    .bind(project)
+    .bind(selected)
+    .bind(dt("2026-12-16T13:00:00.000Z"))
+    .execute(operator.as_mut())
+    .await
+    .unwrap();
+    let pool = app.pool.clone();
+    let tick = tokio::spawn(async move {
+        atrium_server::autonomy::tick(&pool, dt("2026-12-16T12:15:00.000Z")).await
+    });
+    support::db::wait_for_lock_wait(&app.pool, "project_loops", None, "operator selection").await;
+    operator.commit().await.unwrap();
+    tick.await.unwrap().unwrap();
+    let persisted: (String, Option<String>, Option<Uuid>, Uuid) = sqlx::query_as(
+        "SELECT s.state, s.stop_reason, pl.active_autonomy_session_id, pl.only_task_id
+           FROM autonomy_sessions s JOIN project_loops pl ON pl.project_id=s.project_id
+           WHERE s.project_id=$1",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        persisted,
+        (
+            "skipped".into(),
+            Some("supervisor_busy".into()),
+            None,
+            selected
+        )
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn claim_releases_the_command_while_the_supervisor_owns_the_loop_lock() {
+    let Some(db) = migrated_test_db_or_skip("restricted_claim_lock").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let owner = seed_account(&app.pool, "claim-lock@example.test", "owner").await;
+    let project = seed_project(&app.pool, "claim-lock", "Claim lock", owner).await;
+    let task = seed_task(&app.pool, project, "Ready", "ready", 0, 0, 3, 5).await;
+    let worker = p7_03_support::seed_worker(&app.pool, "claim-lock-worker").await;
+    let queue = QueueService::new(app.pool.clone());
+    let command = queue
+        .queue_task(&QueueTaskRequest {
+            task_id: task,
+            expected_revision: None,
+            payload: None,
+            priority: None,
+            actor: QueueActor::User(owner),
+            now: now(),
+        })
+        .await
+        .unwrap()
+        .command
+        .id;
+    let mut planner = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT project_id FROM project_loops WHERE project_id=$1 FOR UPDATE")
+        .bind(project)
+        .fetch_one(planner.as_mut())
+        .await
+        .unwrap();
+    let context = claim_context(worker, project);
+    let claimed = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        queue.claim_next(&context),
+    )
+    .await
+    .expect("claim must not wait on the loop while holding the command")
+    .unwrap();
+    assert!(claimed.is_none());
+    let untouched: (String, i32) =
+        sqlx::query_as("SELECT status, attempt FROM worker_commands WHERE id=$1 FOR UPDATE NOWAIT")
+            .bind(command)
+            .fetch_one(planner.as_mut())
+            .await
+            .unwrap();
+    assert_eq!(untouched, ("queued".into(), 0));
+    planner.commit().await.unwrap();
+    assert_eq!(
+        queue
+            .claim_next(&context)
+            .await
+            .unwrap()
+            .unwrap()
+            .command
+            .id,
+        command
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn deleted_selection_pauses_instead_of_widening_until_explicit_project_resume() {
+    let Some(db) = migrated_test_db_or_skip("deleted_selection").await else {
+        return;
+    };
+    let app = TestApp::new(&db, now());
+    let owner = seed_account(&app.pool, "scope-delete@example.test", "owner").await;
+    let project = seed_project(&app.pool, "scope-delete", "Delete selected task", owner).await;
+    let session = login(&app, "scope-delete@example.test").await;
+    let base = format!("/api/v1/projects/{project}/loop");
+    let selected = seed_task(&app.pool, project, "Selected", "ready", 0, 0, 3, 5).await;
+    let held = seed_task(&app.pool, project, "Held", "ready", 0, 0, 3, 5).await;
+    let worker = p7_03_support::seed_worker(&app.pool, "deleted-scope-worker").await;
+    let pause = send_json(
+        &app,
+        Method::POST,
+        &format!("{base}/pause"),
+        session.mutation_headers(),
+        Some(&json!({"expected_revision":1})),
+    )
+    .await;
+    assert_eq!(pause.status, StatusCode::OK);
+    let start = send_json(
+        &app,
+        Method::POST,
+        &format!("{base}/resume"),
+        session.mutation_headers(),
+        Some(&json!({
+            "expected_revision":2,"only_task_id":selected,"deadline_at":"2026-12-16T13:00:00.000Z"
+        })),
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text);
+    sqlx::query("DELETE FROM tasks WHERE id=$1")
+        .bind(selected)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let service = SupervisorService::new(app.pool.clone());
+    service.tick(now()).await.unwrap();
+    let current = read_loop(&app.pool, project).await;
+    assert_eq!((current.0.as_str(), current.1), ("paused", 4));
+    let queue = QueueService::new(app.pool.clone());
+    assert!(
+        queue
+            .claim_next(&claim_context(worker, project))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let all = send_json(
+        &app,
+        Method::POST,
+        &format!("{base}/resume"),
+        session.mutation_headers(),
+        Some(&json!({"expected_revision":4,"resume_all_tasks":true})),
+    )
+    .await;
+    assert_eq!(all.status, StatusCode::OK, "{}", all.text);
+    assert!(all.body.get("only_task_id").is_none());
+    service.tick(now()).await.unwrap();
+    let claimed = queue
+        .claim_next(&claim_context(worker, project))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.command.task_id, Some(held));
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn manual_stop_persists_reason_detail_blocks_claims_and_resume_clears_it() {
     let Some(db) = migrated_test_db_or_skip(
         "manual_stop_persists_reason_detail_blocks_claims_and_resume_clears_it",
@@ -230,8 +692,19 @@ async fn manual_stop_persists_reason_detail_blocks_claims_and_resume_clears_it()
 
     let task = seed_task(&app.pool, project, "Stopped loop task", "ready", 0, 0, 3, 5).await;
     let worker = p7_03_support::seed_worker(&app.pool, "lsg-stop-worker").await;
-    p7_03_support::seed_command(&app.pool, project, task, None, None, "queued", None, None).await;
     let queue = QueueService::new(app.pool.clone());
+    // Include the real run reservation so resuming the loop is sufficient to claim.
+    let queued = queue
+        .queue_task(&QueueTaskRequest {
+            task_id: task,
+            expected_revision: None,
+            payload: None,
+            priority: None,
+            actor: QueueActor::User(owner),
+            now: now(),
+        })
+        .await
+        .expect("admit task before stopping");
 
     // Same permission class as pause: member denied.
     let denied = send_json(
@@ -382,14 +855,12 @@ async fn manual_stop_persists_reason_detail_blocks_claims_and_resume_clears_it()
     assert!(stopped_by.is_none());
     assert!(deadline_at.is_some());
     assert_eq!(started_at, Some(now()));
-    assert!(
-        queue
-            .claim_next(&claim_context(worker, project))
-            .await
-            .expect("claim after resume")
-            .is_some(),
-        "resumed loop allows claims"
-    );
+    let claimed = queue
+        .claim_next(&claim_context(worker, project))
+        .await
+        .expect("claim after resume")
+        .expect("resumed loop allows claims");
+    assert_eq!(claimed.command.id, queued.command.id);
 
     // Empty stop body defaults to stopped_by_human; /loop/start clears it like resume.
     let default_stop = send_json(
@@ -607,8 +1078,20 @@ async fn repeated_failure_gate_counts_only_task_attributable_failures_and_resets
     let project_fail = seed_project(&app.pool, "lsg-fail-a", "Fail Project", owner).await;
     let project_infra = seed_project(&app.pool, "lsg-fail-b", "Infra Project", owner).await;
     let project_success = seed_project(&app.pool, "lsg-fail-c", "Success Project", owner).await;
+    let project_review = seed_project(&app.pool, "lsg-fail-d", "Review Project", owner).await;
     let task_fail = seed_task(&app.pool, project_fail, "Failing task", "ready", 0, 0, 5, 5).await;
     let task_infra = seed_task(&app.pool, project_infra, "Infra task", "ready", 0, 0, 5, 5).await;
+    let task_review = seed_task(
+        &app.pool,
+        project_review,
+        "Review iteration task",
+        "ready",
+        0,
+        0,
+        5,
+        5,
+    )
+    .await;
     let task_success = seed_task(
         &app.pool,
         project_success,
@@ -687,6 +1170,23 @@ async fn repeated_failure_gate_counts_only_task_attributable_failures_and_resets
         Some(base - time::Duration::minutes(6)),
     )
     .await;
+    // Project D: three consecutive review rejections are routine autonomous iterations, not a
+    // loop-safety failure; they must not stop the project loop.
+    for (attempt, offset) in [(1, 6), (2, 5), (3, 4)] {
+        let at = base - time::Duration::minutes(offset);
+        insert_run(
+            &app.pool,
+            task_review,
+            attempt,
+            "failed",
+            Some("review_rejection"),
+            Some("review_rejected"),
+            Some("Reviewer rejected the run: add a regression test."),
+            at,
+            Some(at + time::Duration::seconds(5)),
+        )
+        .await;
+    }
     // Project C: two failures followed by a newer success (the latest streak is broken).
     for (attempt, offset) in [(1, 4), (2, 3)] {
         let at = base - time::Duration::minutes(offset);
@@ -747,6 +1247,13 @@ async fn repeated_failure_gate_counts_only_task_attributable_failures_and_resets
         read_loop(&app.pool, project_success).await;
     assert_eq!(success_state, "active");
     assert!(success_reason.is_none());
+    let (review_state, _, review_reason, _, _, _, _, _, _) =
+        read_loop(&app.pool, project_review).await;
+    assert_eq!(
+        review_state, "active",
+        "review rejections must not stop the autonomous project loop"
+    );
+    assert!(review_reason.is_none());
     let fail_events: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM events WHERE project_id = $1 AND type = 'loop.updated' \
          AND payload->>'stop_reason' = 'repeated_failure'",
@@ -858,7 +1365,8 @@ async fn budget_hard_stop_persists_and_only_clears_after_raise_and_resume() {
         &mut tx,
         &NewSpendEntry {
             project_id: project,
-            task_id: task,
+            task_id: Some(task),
+            design_generation_job_id: None,
             run_id: None,
             attempt: None,
             source: "test_adjustment".to_owned(),

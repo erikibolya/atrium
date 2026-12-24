@@ -142,6 +142,51 @@ async fn enforce_agent_token(
     Ok(PolicyDecision::default())
 }
 
+/// Only handlers with a team-aware projection or mutation may serve these
+/// credentials. In particular a scoped owner token must not inherit authority
+/// over project settings, loop control, membership, token issuance or raw SSE.
+fn supports_team_pat(method: &Method, path: &str) -> bool {
+    let Some(relative) = path.strip_prefix("/api/v1/") else {
+        return false;
+    };
+    let parts: Vec<_> = relative.split('/').collect();
+    match *method {
+        Method::GET | Method::HEAD => matches!(
+            parts.as_slice(),
+            ["auth", "me" | "session"]
+                | ["projects"]
+                | ["projects" | "tasks" | "runs", _]
+                | [
+                    "projects",
+                    _,
+                    "tasks"
+                        | "runs"
+                        | "board"
+                        | "metrics"
+                        | "model-availability"
+                        | "quota"
+                        | "teams"
+                        | "roles"
+                        | "agents"
+                        | "knowledge"
+                ]
+                | ["projects", _, "teams" | "knowledge", _]
+                | ["projects", _, "knowledge", _, "history"]
+                | ["tasks", _, "children" | "runs"]
+                | ["runs", _, "events" | "evidence"]
+        ),
+        Method::POST => matches!(
+            parts.as_slice(),
+            ["projects", _, "tasks" | "quota" | "knowledge"]
+                | ["projects", _, "knowledge", "proposals"]
+                | ["tasks", _, "verify-existing" | "queue" | "cancel"]
+                | ["runs", _, "cancel" | "review"]
+        ),
+        Method::PATCH | Method::DELETE => matches!(parts.as_slice(), ["tasks", _]),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn enforce_pat(
     state: &AppState,
@@ -167,6 +212,18 @@ async fn enforce_pat(
         // would block read tools. The MCP handler enforces bearer-PAT-only auth, tool scopes,
         // read-only write rejection and project allowlists per tool call.
         return Ok(PolicyDecision::default());
+    }
+    if !principal.team_ids.is_empty() && !supports_team_pat(method, path) {
+        audit_authorization_denied(
+            state,
+            principal,
+            method,
+            path,
+            "team_scope_required",
+            context,
+        )
+        .await;
+        return Err(ApiError::not_found());
     }
 
     // Compatibility shim for pre-P1-05 fake/legacy PAT principals that carry no token metadata
@@ -524,6 +581,37 @@ fn project_route_requirement(method: &Method, segments: &[&str]) -> (Capability,
                 (Capability::DesignWrite, "design:write")
             }
         }
+        "environments" => {
+            if read {
+                (Capability::EnvironmentRead, "environment:read")
+            } else if last == "production-deployments"
+                || segments.get(1).copied() == Some("production-deployments")
+            {
+                (Capability::EnvironmentApprove, "environment:approve")
+            } else if last == "deployments"
+                || last == "cancel"
+                || last == "refresh"
+                || last == "rollback"
+                || last == "promote"
+                || last == "candidates"
+                || last == "production-target"
+            {
+                if last == "production-target" {
+                    (Capability::EnvironmentRead, "environment:read")
+                } else {
+                    (Capability::EnvironmentDeploy, "environment:deploy")
+                }
+            } else {
+                (Capability::EnvironmentManage, "environment:manage")
+            }
+        }
+        "environment-candidates" => {
+            if read {
+                (Capability::EnvironmentRead, "environment:read")
+            } else {
+                (Capability::EnvironmentDeploy, "environment:deploy")
+            }
+        }
         "knowledge" => {
             if read {
                 (Capability::KnowledgeRead, "knowledge:read")
@@ -585,7 +673,13 @@ fn worker_required_scopes(method: &Method, path: &str) -> Option<&'static [&'sta
     if path == "/api/v1/worker/heartbeat" {
         return Some(&["worker:heartbeat"]);
     }
-    if path == "/api/v1/worker/claim" || path == "/api/v1/worker/commands/claim" {
+    if path == "/api/v1/worker/capture-chat/result" {
+        return Some(&["worker:result"]);
+    }
+    if path == "/api/v1/worker/capture-chat/claim"
+        || path == "/api/v1/worker/claim"
+        || path == "/api/v1/worker/commands/claim"
+    {
         return Some(&["worker:claim"]);
     }
     if path.starts_with("/api/v1/worker/leases/")
@@ -594,7 +688,7 @@ fn worker_required_scopes(method: &Method, path: &str) -> Option<&'static [&'sta
         return Some(&["worker:lease"]);
     }
     if path.starts_with("/api/v1/worker/commands/")
-        && (path.ends_with("/events") || path.ends_with("/event"))
+        && (path.ends_with("/events") || path.ends_with("/event") || path.ends_with("/quota"))
     {
         return Some(&["worker:events", "worker:event"]);
     }
@@ -883,6 +977,29 @@ mod tests {
         assert_eq!(
             project_route_requirement(&Method::POST, &["briefs", "id", "convert", "commit"]),
             (Capability::TaskWrite, "task:write")
+        );
+        assert_eq!(
+            project_route_requirement(&Method::GET, &["environments"]),
+            (Capability::EnvironmentRead, "environment:read")
+        );
+        assert_eq!(
+            project_route_requirement(&Method::POST, &["environments", "id", "deployments"]),
+            (Capability::EnvironmentDeploy, "environment:deploy")
+        );
+        assert_eq!(
+            project_route_requirement(
+                &Method::POST,
+                &["environments", "id", "production-deployments"]
+            ),
+            (Capability::EnvironmentApprove, "environment:approve")
+        );
+        assert_eq!(
+            project_route_requirement(&Method::PATCH, &["environments", "id"]),
+            (Capability::EnvironmentManage, "environment:manage")
+        );
+        assert_eq!(
+            project_route_requirement(&Method::POST, &["environment-candidates"]),
+            (Capability::EnvironmentDeploy, "environment:deploy")
         );
     }
 

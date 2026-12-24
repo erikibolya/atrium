@@ -126,6 +126,34 @@ pub(crate) async fn execute_tool(
     )
     .await?;
     let actor = require_mcp_actor(principal)?;
+    // New tools must opt in after all their projections and mutations support
+    // scoped credentials. Names have already been canonicalized by the transport.
+    if !principal.team_ids.is_empty()
+        && !matches!(
+            tool,
+            TOOL_PROJECT_LIST
+                | TOOL_PROJECT_GET
+                | TOOL_TASK_LIST
+                | TOOL_TASK_GET
+                | TOOL_TASK_CREATE
+                | TOOL_TASK_STATUS_GET
+                | TOOL_TASK_TRANSITIONS_LIST
+                | TOOL_BOARD_GET
+                | TOOL_QUEUE_GET
+                | TOOL_AGENT_GET
+                | TOOL_AGENT_LIST
+                | TOOL_RUN_LIST
+                | TOOL_RUN_GET
+                | TOOL_RUN_EVENTS_LIST
+                | TOOL_RUN_EVIDENCE_GET
+                | TOOL_KNOWLEDGE_GET
+                | TOOL_KNOWLEDGE_LIST
+                | TOOL_KNOWLEDGE_SEARCH
+                | TOOL_KNOWLEDGE_PROPOSE
+        )
+    {
+        return Err(McpError::Http(ApiError::not_found()));
+    }
     let args = Value::Object(arguments);
     let outcome = match tool {
         TOOL_PROJECT_LIST => {
@@ -742,6 +770,8 @@ fn task_view(task: &TaskRecord) -> Result<TaskView, McpError> {
             .map(atrium_contracts::ids::AutonomyProposalId::from_uuid),
         autonomy_scope: task.autonomy_scope.clone(),
         created_by: task.created_by.map(AccountId::from_uuid),
+        created_by_name: None,
+        pending_approver_id: task.pending_approver_id.map(AccountId::from_uuid),
         updated_by: task.updated_by.map(AccountId::from_uuid),
         revision: task.revision,
         created_at: timestamp_from_datetime(task.created_at)?,
@@ -869,7 +899,10 @@ async fn task_list(
     builder
         .push(" FROM tasks WHERE project_id = ")
         .push_bind(project_id)
-        .push(" AND deleted_at IS NULL");
+        .push(" AND deleted_at IS NULL AND kind <> 'design_study'");
+    if let Some(teams) = actor.allowed_team_ids() {
+        builder.push(" AND team_id=ANY(").push_bind(teams).push(")");
+    }
     if !input.status.is_empty() {
         let values: Vec<String> = input
             .status
@@ -890,6 +923,14 @@ async fn task_list(
         builder.push(" AND kind = ANY(").push_bind(values).push(")");
     }
     if let Some(parent_id) = input.parent_id {
+        if !actor.principal.team_ids.is_empty()
+            && actor
+                .task_project(state.pool(), parent_id.as_uuid())
+                .await?
+                != project_id
+        {
+            return Err(McpError::Http(ApiError::not_found()));
+        }
         builder
             .push(" AND parent_id = ")
             .push_bind(parent_id.as_uuid());
@@ -1009,6 +1050,7 @@ async fn task_list(
     hydrate_task_dependencies(&mut conn, &mut page_tasks)
         .await
         .map_err(map_queue_error)?;
+    actor.scope_task_views(&mut conn, &mut page_tasks).await?;
     drop(conn);
     let mut items = Vec::with_capacity(page_tasks.len());
     let mut last_cursor = None;
@@ -1051,6 +1093,7 @@ async fn task_get(
         .map_err(|error| database_error(&error))?
         .ok_or_else(|| McpError::Http(ApiError::not_found()))?;
     let mut task = map_task_row(&task_row).map_err(map_queue_error)?;
+    actor.require_team(task.team_id)?;
     {
         let mut conn = state
             .pool()
@@ -1060,6 +1103,9 @@ async fn task_get(
         hydrate_task_dependencies(&mut conn, std::slice::from_mut(&mut task))
             .await
             .map_err(map_queue_error)?;
+        actor
+            .scope_task_views(&mut conn, std::slice::from_mut(&mut task))
+            .await?;
     }
     authorize_project_mcp(
         state,
@@ -1072,14 +1118,17 @@ async fn task_get(
     )
     .await?;
     let limit = input.children_limit.unwrap_or(DEFAULT_LIMIT);
+    let teams = actor.allowed_team_ids();
     let child_sql = format!(
         "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND parent_id = $2 \
-         AND deleted_at IS NULL ORDER BY created_at ASC, id ASC LIMIT $3"
+         AND deleted_at IS NULL AND kind <> 'design_study' \
+         AND ($4::uuid[] IS NULL OR team_id=ANY($4)) ORDER BY created_at ASC, id ASC LIMIT $3"
     );
     let child_rows = sqlx::query(sqlx::AssertSqlSafe(child_sql))
         .bind(task.project_id)
         .bind(task.id)
         .bind(i64::from(limit) + 1)
+        .bind(teams.as_deref())
         .fetch_all(state.pool())
         .await
         .map_err(|error| database_error(&error))?;
@@ -1099,6 +1148,9 @@ async fn task_get(
         hydrate_task_dependencies(&mut conn, &mut child_records)
             .await
             .map_err(map_queue_error)?;
+        actor
+            .scope_task_views(&mut conn, &mut child_records)
+            .await?;
     }
     let mut children = Vec::with_capacity(child_records.len());
     for child in child_records {
@@ -1106,10 +1158,13 @@ async fn task_get(
     }
     let status_rows: Vec<String> = sqlx::query_scalar(
         "SELECT status FROM tasks WHERE project_id = $1 AND parent_id = $2 \
-         AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
+         AND deleted_at IS NULL AND kind <> 'design_study' \
+         AND ($3::uuid[] IS NULL OR team_id=ANY($3)) \
+         ORDER BY created_at ASC, id ASC",
     )
     .bind(task.project_id)
     .bind(task.id)
+    .bind(teams.as_deref())
     .fetch_all(state.pool())
     .await
     .map_err(|error| database_error(&error))?;
@@ -1142,11 +1197,13 @@ async fn task_get(
     let parent = if let Some(parent_id) = task.parent_id {
         let parent_sql = format!(
             "SELECT {TASK_COLUMNS} FROM tasks \
-             WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL"
+             WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL \
+               AND ($3::uuid[] IS NULL OR team_id=ANY($3))"
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(parent_sql))
             .bind(parent_id)
             .bind(task.project_id)
+            .bind(teams.as_deref())
             .fetch_optional(state.pool())
             .await
             .map_err(|error| database_error(&error))?;
@@ -1161,6 +1218,9 @@ async fn task_get(
                 hydrate_task_dependencies(&mut conn, std::slice::from_mut(&mut record))
                     .await
                     .map_err(map_queue_error)?;
+                actor
+                    .scope_task_views(&mut conn, std::slice::from_mut(&mut record))
+                    .await?;
                 Some(task_view(&record)?)
             }
             None => None,
@@ -1230,6 +1290,14 @@ fn run_view(run: &crate::queue::RunRecord, project_id: Uuid) -> Result<RunView, 
         verify_exit_code: run.verify_exit_code,
         verify_output: run.verify_output.clone(),
         usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),
+        escalation: crate::runs::run_escalation_view(run),
+        agent_model: run.agent_model.clone(),
+        agent_model_source: run.agent_model_source.clone(),
+        agent_team_id: run.agent_team_id.map(|value| value.to_string()),
+        reviewer_model: run.reviewer_model.clone(),
+        reviewer_model_source: run.reviewer_model_source.clone(),
+        reviewer_agent_id: run.reviewer_agent_id.map(|value| value.to_string()),
+        reviewer_team_id: run.reviewer_team_id.map(|value| value.to_string()),
         started_at: run.started_at.map(timestamp_from_datetime).transpose()?,
         finished_at: run.finished_at.map(timestamp_from_datetime).transpose()?,
         created_at: timestamp_from_datetime(run.created_at)?,
@@ -1246,16 +1314,14 @@ async fn run_list(
     input: RunListInput,
 ) -> Result<ToolOutcome, McpError> {
     validate_input(&input)?;
-    let project_id = if let Some(project_id) = input.project_id {
+    let project_id = if let Some(task_id) = input.task_id {
+        let project = actor.task_project(state.pool(), task_id.as_uuid()).await?;
+        if input.project_id.is_some_and(|id| id.as_uuid() != project) {
+            return Err(McpError::Http(ApiError::not_found()));
+        }
+        project
+    } else if let Some(project_id) = input.project_id {
         project_id.as_uuid()
-    } else if let Some(task_id) = input.task_id {
-        let task_project: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
-                .bind(task_id.as_uuid())
-                .fetch_optional(state.pool())
-                .await
-                .map_err(|error| database_error(&error))?;
-        task_project.ok_or_else(|| McpError::Http(ApiError::not_found()))?
     } else {
         return Err(McpError::validation(vec![ValidationIssue::body(
             "/project_id",
@@ -1273,17 +1339,6 @@ async fn run_list(
         &["run:read"],
     )
     .await?;
-    if let Some(task_id) = input.task_id {
-        let task_project: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
-                .bind(task_id.as_uuid())
-                .fetch_optional(state.pool())
-                .await
-                .map_err(|error| database_error(&error))?;
-        if task_project != Some(project_id) {
-            return Err(McpError::Http(ApiError::not_found()));
-        }
-    }
     let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
     let statuses: BTreeSet<&str> = input.status.iter().map(|status| status.as_str()).collect();
     let statuses = statuses.into_iter().collect::<Vec<_>>().join(",");
@@ -1298,11 +1353,7 @@ async fn run_list(
         .map(|raw| decode_cursor(raw, &scope).map_err(|_| McpError::invalid_cursor()))
         .transpose()?;
 
-    let mut builder = QueryBuilder::<Postgres>::new(format!(
-        "SELECT {RUN_COLUMNS} FROM runs WHERE task_id IN \
-         (SELECT id FROM tasks WHERE deleted_at IS NULL AND project_id = "
-    ));
-    builder.push_bind(project_id).push(")");
+    let mut builder = actor.runs_query(project_id);
     if let Some(task_id) = input.task_id {
         builder.push(" AND task_id = ").push_bind(task_id.as_uuid());
     }
@@ -1346,6 +1397,7 @@ async fn run_list(
         });
         items.push(run_view(&run, project_id)?);
     }
+    actor.scope_run_views(state.pool(), &mut items).await?;
     let next_cursor = if has_more {
         last_cursor
             .map(|position| encode_cursor(&scope, position))
@@ -1359,9 +1411,17 @@ async fn run_list(
     ))?))
 }
 
-fn extract_latest_result_fields(
-    result: &Value,
-) -> (Vec<String>, Option<String>, bool, Option<u64>) {
+#[derive(Default)]
+struct LatestResultFields {
+    changed_files: Vec<String>,
+    diff_stat: Option<String>,
+    timed_out: bool,
+    duration_ms: Option<u64>,
+    agent_model: Option<String>,
+    reviewer_model: Option<String>,
+}
+
+fn extract_latest_result_fields(result: &Value) -> LatestResultFields {
     let inner = result.get("result").unwrap_or(result);
     let changed_files = inner
         .get("changed_files")
@@ -1384,7 +1444,24 @@ fn extract_latest_result_fields(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let duration_ms = inner.get("duration_ms").and_then(Value::as_u64);
-    (changed_files, diff_stat, timed_out, duration_ms)
+    let agent_model = inner
+        .get("agent")
+        .and_then(|agent| agent.get("model"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let reviewer_model = inner
+        .get("reviewer")
+        .and_then(|reviewer| reviewer.get("model"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    LatestResultFields {
+        changed_files,
+        diff_stat,
+        timed_out,
+        duration_ms,
+        agent_model,
+        reviewer_model,
+    }
 }
 
 fn review_source_view(source: crate::queue::ReviewDecisionSource) -> WireReviewDecisionSource {
@@ -1460,6 +1537,7 @@ async fn run_evidence_get(
         .map_err(|error| database_error(&error))?
         .ok_or_else(|| McpError::Http(ApiError::not_found()))?;
     let task = map_task_row(&task_row).map_err(map_queue_error)?;
+    actor.require_run_teams(&task, &run)?;
     authorize_project_mcp(
         state,
         actor,
@@ -1473,17 +1551,35 @@ async fn run_evidence_get(
 
     let latest_result_row: Option<Value> = sqlx::query_scalar(
         "SELECT result FROM worker_commands \
-         WHERE run_id = $1 AND result IS NOT NULL \
+         WHERE run_id = $1 AND kind = 'run_task' AND result IS NOT NULL \
          ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(run.id)
     .fetch_optional(state.pool())
     .await
     .map_err(|error| database_error(&error))?;
-    let (mut changed_files, diff_stat, timed_out, duration_ms) = latest_result_row.as_ref().map_or(
-        (Vec::new(), None, false, None),
-        extract_latest_result_fields,
-    );
+    let LatestResultFields {
+        mut changed_files,
+        diff_stat,
+        timed_out,
+        duration_ms,
+        agent_model,
+        reviewer_model,
+    } = latest_result_row
+        .as_ref()
+        .map_or_else(LatestResultFields::default, extract_latest_result_fields);
+    let failure_message = latest_result_row
+        .as_ref()
+        .and_then(crate::runs::failure::stored_result_failure_message);
+    let provider_auth_required = crate::runs::failure::run_provider_auth_required_for_evidence(
+        state.pool(),
+        run.id,
+        latest_result_row.as_ref(),
+    )
+    .await
+    .map_err(map_queue_error)?;
+    let agent_model = agent_model.map(|text| redact_bound(&text, 256));
+    let reviewer_model = reviewer_model.map(|text| redact_bound(&text, 256));
     for file in &mut changed_files {
         *file = redact_bound(file, 512);
     }
@@ -1555,7 +1651,8 @@ async fn run_evidence_get(
         (Some(class), Some(reason)) => Some(FailureSummaryView {
             class: WireFailureClass::from(class),
             reason: WireFailureReason::from(reason),
-            message: None,
+            message: failure_message,
+            provider_auth_required,
         }),
         _ => None,
     };
@@ -1590,6 +1687,8 @@ async fn run_evidence_get(
         prompt: None,
         verify,
         review,
+        agent_model,
+        reviewer_model,
         usage: usage_view(run.tokens_in, run.tokens_out, run.cost_usd),
         failure,
         artifacts,
@@ -1656,18 +1755,24 @@ async fn knowledge_list(
         .transpose()?;
     let service = KnowledgeService::new(state.pool().clone());
     let page = service
-        .list(&ListKnowledgeFilter {
-            project_id,
-            account_id: actor.account_id,
-            manager_view: false,
-            statuses: vec![DocumentStatus::Active],
-            scope: input.scope.map(Into::into),
-            role_key: input.role_key.clone(),
-            team_id: None,
-            stable_key: input.stable_key.clone(),
-            limit,
-            cursor,
-        })
+        .list_with_extra(
+            &ListKnowledgeFilter {
+                project_id,
+                account_id: actor.account_id,
+                manager_view: false,
+                statuses: vec![DocumentStatus::Active],
+                scope: input.scope.map(Into::into),
+                role_key: input.role_key.clone(),
+                team_id: None,
+                stable_key: input.stable_key.clone(),
+                limit,
+                cursor,
+            },
+            &crate::knowledge::ListKnowledgeExtra {
+                allowed_team_ids: actor.allowed_team_ids(),
+                ..Default::default()
+            },
+        )
         .await
         .map_err(map_knowledge_error)?;
     let mut items = Vec::with_capacity(page.items.len());
@@ -1710,6 +1815,8 @@ async fn knowledge_propose(
     .await?;
     validate_input(&input)?;
     let request = input.to_request();
+    let team_id = request.team_id.map(atrium_contracts::ids::TeamId::as_uuid);
+    actor.require_team(team_id)?;
     if let Err(issues) = request.validate_core() {
         return Err(McpError::validation(issues));
     }
@@ -1732,7 +1839,7 @@ async fn knowledge_propose(
     };
     let service = KnowledgeService::new(state.pool().clone());
     let outcome = service
-        .propose(
+        .propose_with_team(
             &ProposalContext {
                 project_id,
                 account_id: actor.account_id,
@@ -1745,6 +1852,7 @@ async fn knowledge_propose(
                 request_meta: request_meta(context),
             },
             &request.to_core_draft(),
+            team_id,
         )
         .await
         .map_err(map_knowledge_error)?;
@@ -1800,6 +1908,21 @@ async fn task_create(
         return Err(error);
     }
     validate_input(&input)?;
+    let team_id = input.team_id.map(atrium_contracts::ids::TeamId::as_uuid);
+    actor.require_team(team_id)?;
+    let dependencies: Vec<Uuid> = input
+        .depends_on_task_ids
+        .iter()
+        .map(|id| id.as_uuid())
+        .collect();
+    actor
+        .require_task_links(
+            &mut tx,
+            project_id,
+            input.parent_id.map(TaskId::as_uuid),
+            &dependencies,
+        )
+        .await?;
     if let Some(parent_id) = input.parent_id {
         let parent = load_task_in_tx(&mut tx, parent_id.as_uuid())
             .await
@@ -1834,27 +1957,26 @@ async fn task_create(
                     .and_then(Value::as_str)
                     .and_then(|raw| Uuid::parse_str(raw).ok())
                     .ok_or_else(|| McpError::Http(ApiError::internal_error()))?;
-                let task = load_task_in_tx(&mut tx, task_id)
+                let mut task = load_task_in_tx(&mut tx, task_id)
                     .await
                     .map_err(map_queue_error)?
-                    .ok_or_else(|| McpError::Http(ApiError::internal_error()))?;
+                    .filter(|task| task.project_id == project_id)
+                    .ok_or_else(|| McpError::Http(ApiError::not_found()))?;
+                actor
+                    .scope_task_views(&mut tx, std::slice::from_mut(&mut task))
+                    .await?;
                 tx.commit().await.map_err(|error| database_error(&error))?;
                 return Ok(ToolOutcome::replayed(to_json(&task_view(&task)?)?));
             }
             ClaimOutcome::Proceed => {}
         }
     }
-    let dependencies: Vec<Uuid> = input
-        .depends_on_task_ids
-        .iter()
-        .map(|id| id.as_uuid())
-        .collect();
     let task = create_task_with_dependencies_in_tx(
         &mut tx,
         &CreateTaskInput {
             project_id,
             parent_id: input.parent_id.map(TaskId::as_uuid),
-            team_id: None,
+            team_id,
             required_capabilities: Vec::new(),
             title: input.title.clone(),
             description: input.description.clone(),
@@ -2304,12 +2426,25 @@ async fn board_get(
         ..atrium_contracts::board::BoardQuery::default()
     };
     let now = timestamp_from_datetime(state.auth().now())?;
-    let snapshot =
-        crate::board::service::load_board_snapshot(state.pool(), project_id, &query, now)
-            .await
-            .map_err(McpError::Http)?;
+    let snapshot = crate::board::service::load_scoped_board(
+        state.pool(),
+        project_id,
+        &query,
+        now,
+        actor.allowed_team_ids().as_deref(),
+    )
+    .await
+    .map_err(McpError::Http)?;
     Ok(ToolOutcome::applied(to_json(&snapshot)?))
 }
+
+// Counts and the first page must agree on which commands may be disclosed.
+// $1 is the project, $2 is the optional team allowlist.
+const QUEUE_COMMAND_SCOPE: &str = "project_id = $1 AND ($2::uuid[] IS NULL OR EXISTS(
+    SELECT 1 FROM tasks t LEFT JOIN runs r ON r.id=worker_commands.run_id AND r.task_id=t.id
+    WHERE t.id=worker_commands.task_id AND t.project_id=$1 AND t.deleted_at IS NULL
+      AND t.team_id=ANY($2) AND (worker_commands.run_id IS NULL OR (r.id IS NOT NULL
+      AND array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id], NULL) <@ $2))))";
 
 async fn queue_get(
     state: &AppState,
@@ -2330,6 +2465,7 @@ async fn queue_get(
     )
     .await?;
     let limit = i64::from(input.limit.unwrap_or(DEFAULT_LIMIT));
+    let teams = actor.allowed_team_ids();
     let counts = sqlx::query(
         "SELECT \
             COUNT(*) FILTER (WHERE status = 'ready')::bigint AS ready, \
@@ -2337,62 +2473,56 @@ async fn queue_get(
             COUNT(*) FILTER (WHERE status = 'blocked')::bigint AS blocked, \
             COUNT(*) FILTER (WHERE status = 'review')::bigint AS review, \
             COUNT(*) FILTER (WHERE status = 'done')::bigint AS done \
-         FROM tasks WHERE project_id = $1 AND deleted_at IS NULL",
+         FROM tasks WHERE project_id = $1 AND deleted_at IS NULL AND kind <> 'design_study' \
+           AND ($2::uuid[] IS NULL OR team_id=ANY($2))",
     )
     .bind(project_id)
+    .bind(teams.as_deref())
     .fetch_one(state.pool())
     .await
     .map_err(|error| database_error(&error))?;
-    let command_counts = sqlx::query(
+    let command_counts = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT \
             COUNT(*) FILTER (WHERE status = 'queued')::bigint AS queued, \
             COUNT(*) FILTER (WHERE status IN ('claimed','running'))::bigint AS active \
-         FROM worker_commands WHERE project_id = $1",
-    )
+         FROM worker_commands WHERE {QUEUE_COMMAND_SCOPE}",
+    )))
     .bind(project_id)
+    .bind(teams.as_deref())
     .fetch_one(state.pool())
     .await
     .map_err(|error| database_error(&error))?;
-    let queued_rows = sqlx::query(
+    let queued_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id, task_id, kind, priority, created_at FROM worker_commands \
-         WHERE project_id = $1 AND status = 'queued' \
-         ORDER BY priority DESC, created_at ASC, id ASC LIMIT $2",
-    )
+         WHERE {QUEUE_COMMAND_SCOPE} AND task_id IS NOT NULL AND status = 'queued' \
+         ORDER BY priority DESC, created_at ASC, id ASC LIMIT $3",
+    )))
     .bind(project_id)
+    .bind(teams.as_deref())
     .bind(limit)
     .fetch_all(state.pool())
     .await
     .map_err(|error| database_error(&error))?;
-    let mut queued = Vec::with_capacity(queued_rows.len());
-    for row in &queued_rows {
-        queued.push(json!({
-            "id": row.try_get::<Uuid, _>("id").map_err(|error| row_error(&error, "queue row"))?,
-            "task_id": row.try_get::<Uuid, _>("task_id").map_err(|error| row_error(&error, "queue row"))?,
-            "kind": row.try_get::<String, _>("kind").map_err(|error| row_error(&error, "queue row"))?,
-            "priority": row.try_get::<i32, _>("priority").map_err(|error| row_error(&error, "queue row"))?,
-            "created_at": timestamp_from_datetime(row.try_get::<OffsetDateTime, _>("created_at").map_err(|error| row_error(&error, "queue row"))?)?,
-        }));
-    }
+    let queued = queued_rows
+        .iter()
+        .map(queued_command_view)
+        .collect::<Result<Vec<_>, _>>()?;
     let ready_rows = sqlx::query(
         "SELECT id, title, priority, role_key, created_at FROM tasks \
-         WHERE project_id = $1 AND deleted_at IS NULL AND status = 'ready' \
+         WHERE project_id = $1 AND deleted_at IS NULL AND kind <> 'design_study' AND status = 'ready' \
+         AND ($3::uuid[] IS NULL OR team_id=ANY($3)) \
          ORDER BY priority DESC, created_at ASC, id ASC LIMIT $2",
     )
     .bind(project_id)
     .bind(limit)
+    .bind(teams.as_deref())
     .fetch_all(state.pool())
     .await
     .map_err(|error| database_error(&error))?;
-    let mut ready = Vec::with_capacity(ready_rows.len());
-    for row in &ready_rows {
-        ready.push(json!({
-            "id": row.try_get::<Uuid, _>("id").map_err(|error| row_error(&error, "queue row"))?,
-            "title": row.try_get::<String, _>("title").map_err(|error| row_error(&error, "queue row"))?,
-            "priority": row.try_get::<i32, _>("priority").map_err(|error| row_error(&error, "queue row"))?,
-            "role_key": row.try_get::<Option<String>, _>("role_key").map_err(|error| row_error(&error, "queue row"))?,
-            "created_at": timestamp_from_datetime(row.try_get::<OffsetDateTime, _>("created_at").map_err(|error| row_error(&error, "queue row"))?)?,
-        }));
-    }
+    let ready = ready_rows
+        .iter()
+        .map(ready_task_view)
+        .collect::<Result<Vec<_>, _>>()?;
     let loop_state: Option<String> =
         sqlx::query_scalar("SELECT state FROM project_loops WHERE project_id = $1")
             .bind(project_id)
@@ -2414,6 +2544,28 @@ async fn queue_get(
         "queued_commands": queued,
         "ready_tasks": ready,
     })))
+}
+
+fn queued_command_view(row: &PgRow) -> Result<Value, McpError> {
+    let decode = |e| row_error(&e, "queue row");
+    Ok(json!({
+        "id": row.try_get::<Uuid, _>("id").map_err(decode)?,
+        "task_id": row.try_get::<Uuid, _>("task_id").map_err(decode)?,
+        "kind": row.try_get::<String, _>("kind").map_err(decode)?,
+        "priority": row.try_get::<i32, _>("priority").map_err(decode)?,
+        "created_at": timestamp_from_datetime(row.try_get("created_at").map_err(decode)?)?,
+    }))
+}
+
+fn ready_task_view(row: &PgRow) -> Result<Value, McpError> {
+    let decode = |e| row_error(&e, "queue row");
+    Ok(json!({
+        "id": row.try_get::<Uuid, _>("id").map_err(decode)?,
+        "title": row.try_get::<String, _>("title").map_err(decode)?,
+        "priority": row.try_get::<i32, _>("priority").map_err(decode)?,
+        "role_key": row.try_get::<Option<String>, _>("role_key").map_err(decode)?,
+        "created_at": timestamp_from_datetime(row.try_get("created_at").map_err(decode)?)?,
+    }))
 }
 
 fn row_count(row: &PgRow, name: &str) -> Result<u64, McpError> {
@@ -2450,7 +2602,11 @@ async fn run_get(
         &["run:read"],
     )
     .await?;
-    let view = run_view(&run, task.project_id)?;
+    actor.require_run_teams(&task, &run)?;
+    let mut view = run_view(&run, task.project_id)?;
+    actor
+        .scope_run_views(state.pool(), std::slice::from_mut(&mut view))
+        .await?;
     Ok(ToolOutcome::applied(to_json(&view)?))
 }
 
@@ -2482,6 +2638,7 @@ async fn run_events_list(
         &["run:read"],
     )
     .await?;
+    actor.require_run_teams(&task, &run)?;
     let limit = i64::from(input.limit.unwrap_or(DEFAULT_LIMIT));
     let rows = sqlx::query(
         "SELECT seq, type, payload, actor_type, actor_id, occurred_at \
@@ -2513,20 +2670,32 @@ async fn run_events_list(
     })))
 }
 
-const AGENT_ROSTER_SELECT: &str = "SELECT a.id, a.project_id, a.role_id, a.role_key, a.team_id, \
+const AGENT_ROSTER_SELECT: &str = "SELECT a.id, a.project_id, a.role_id, \
+     COALESCE(a.role_key, r.key) AS role_key, a.team_id, a.system_managed, \
      t.name AS team_name, a.name, a.status, a.desk_index, a.model, a.avatar, a.config, \
      a.created_at, a.updated_at \
-     FROM agent_instances a LEFT JOIN teams t ON t.id = a.team_id";
+     FROM agent_instances a LEFT JOIN teams t ON t.id = a.team_id AND t.project_id = a.project_id \
+     LEFT JOIN roles r ON r.id = a.role_id AND r.project_id = a.project_id";
 
 fn agent_roster_json(row: &PgRow) -> Result<Value, McpError> {
     let config: Json<Value> = row
         .try_get("config")
         .map_err(|error| row_error(&error, "agent config"))?;
+    let system_managed: bool = row
+        .try_get("system_managed")
+        .map_err(|error| row_error(&error, "agent row"))?;
+    let role_key: Option<String> = row
+        .try_get("role_key")
+        .map_err(|error| row_error(&error, "agent row"))?;
+    let immutable =
+        system_managed && role_key.as_deref() == Some(atrium_core::roles::ORCHESTRATOR_ROLE_KEY);
     Ok(json!({
         "id": row.try_get::<Uuid, _>("id").map_err(|error| row_error(&error, "agent row"))?,
         "project_id": row.try_get::<Uuid, _>("project_id").map_err(|error| row_error(&error, "agent row"))?,
         "role_id": row.try_get::<Option<Uuid>, _>("role_id").map_err(|error| row_error(&error, "agent row"))?,
-        "role_key": row.try_get::<Option<String>, _>("role_key").map_err(|error| row_error(&error, "agent row"))?,
+        "role_key": role_key,
+        "system_managed": system_managed,
+        "immutable": immutable,
         "team_id": row.try_get::<Option<Uuid>, _>("team_id").map_err(|error| row_error(&error, "agent row"))?,
         "team_name": row.try_get::<Option<String>, _>("team_name").map_err(|error| row_error(&error, "agent row"))?,
         "name": row.try_get::<String, _>("name").map_err(|error| row_error(&error, "agent row"))?,
@@ -2566,6 +2735,12 @@ async fn agent_get(
         .await
         .map_err(|error| database_error(&error))?
         .ok_or_else(|| McpError::Http(ApiError::not_found()))?;
+    let team_id = row
+        .try_get("team_id")
+        .map_err(|error| row_error(&error, "agent team"))?;
+    if !actor.allows_team(team_id) {
+        return Err(McpError::Http(ApiError::not_found()));
+    }
     Ok(ToolOutcome::applied(agent_roster_json(&row)?))
 }
 
@@ -2590,8 +2765,9 @@ async fn agent_list(
     let limit = i64::from(input.limit.unwrap_or(DEFAULT_LIMIT));
     let sql = format!(
         "{AGENT_ROSTER_SELECT} WHERE a.project_id = $1 \
-           AND ($2::text IS NULL OR a.role_key = $2) \
+           AND ($2::text IS NULL OR COALESCE(a.role_key, r.key) = $2) \
            AND ($3::text IS NULL OR a.status = $3) \
+           AND ($5::uuid[] IS NULL OR a.team_id = ANY($5)) \
          ORDER BY a.desk_index NULLS LAST, a.created_at ASC, a.id ASC LIMIT $4"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -2599,6 +2775,7 @@ async fn agent_list(
         .bind(input.role_key.as_deref())
         .bind(input.status.as_deref())
         .bind(limit)
+        .bind(actor.allowed_team_ids())
         .fetch_all(state.pool())
         .await
         .map_err(|error| database_error(&error))?;
@@ -2706,6 +2883,10 @@ async fn metrics_get(
         &["project:read", "run:read"],
     )
     .await?;
+    // This tool currently reports whole-project aggregates only.
+    if !actor.allows_team(None) {
+        return Err(McpError::Http(ApiError::not_found()));
+    }
     let now = state.auth().now();
     let to = timestamp_from_datetime(now)?;
     let (from, bucket) = if let Some(days) = input.window_days {
@@ -2765,6 +2946,7 @@ async fn knowledge_get(
     if record.status != DocumentStatus::Active
         || record.archived_at.is_some()
         || record.disabled_at.is_some()
+        || (record.team_id.is_some() && !actor.allows_team(record.team_id))
     {
         return Err(McpError::Http(ApiError::not_found()));
     }
@@ -2806,6 +2988,7 @@ async fn knowledge_search(
                 cursor: None,
             },
             &crate::knowledge::ListKnowledgeExtra {
+                allowed_team_ids: actor.allowed_team_ids(),
                 query: input.query.clone(),
                 pinned: None,
                 review_after: None,
@@ -2833,13 +3016,7 @@ async fn task_transitions_list(
         .project_id
         .map(atrium_contracts::ids::ProjectId::as_uuid);
     if let Some(task_id) = input.task_id {
-        let task_project: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
-                .bind(task_id.as_uuid())
-                .fetch_optional(state.pool())
-                .await
-                .map_err(|error| database_error(&error))?;
-        let task_project = task_project.ok_or_else(|| McpError::Http(ApiError::not_found()))?;
+        let task_project = actor.task_project(state.pool(), task_id.as_uuid()).await?;
         if let Some(project_id) = project_id
             && project_id != task_project
         {
@@ -2866,17 +3043,26 @@ async fn task_transitions_list(
     .await?;
     let limit = i64::from(input.limit.unwrap_or(DEFAULT_LIMIT));
     let rows = sqlx::query(
-        "SELECT seq, type, task_id, run_id, payload, actor_type, actor_id, occurred_at \
+        "SELECT seq, type, task_id, run_id, \
+             CASE WHEN $4::uuid[] IS NULL THEN payload ELSE jsonb_strip_nulls(jsonb_build_object( \
+               'from_status',payload->>'from_status','to_status',payload->>'to_status','status',payload->>'status' \
+             )) END AS payload, actor_type, actor_id, occurred_at \
          FROM events \
          WHERE project_id = $1 \
            AND type IN ('task.created','task.updated','task.status_changed','task.retried', \
                         'task.delegated','task.reassigned','review.pending') \
            AND ($2::uuid IS NULL OR task_id = $2) \
+           AND ($4 IS NULL OR EXISTS(SELECT 1 FROM tasks t \
+               LEFT JOIN runs r ON r.id=events.run_id AND r.task_id=t.id \
+               WHERE t.id=events.task_id AND t.project_id=$1 AND t.deleted_at IS NULL \
+               AND t.team_id=ANY($4) AND (events.run_id IS NULL OR (r.id IS NOT NULL \
+                 AND array_remove(ARRAY[r.agent_team_id,r.reviewer_team_id],NULL) <@ $4)))) \
          ORDER BY seq DESC LIMIT $3",
     )
     .bind(project_id)
     .bind(input.task_id.map(atrium_contracts::ids::TaskId::as_uuid))
     .bind(limit)
+    .bind(actor.allowed_team_ids())
     .fetch_all(state.pool())
     .await
     .map_err(|error| database_error(&error))?;
@@ -3305,6 +3491,7 @@ async fn task_status_get(
         &["task:read"],
     )
     .await?;
+    actor.require_team(task.team_id)?;
     Ok(ToolOutcome::applied(json!({
         "task_id": TaskId::from_uuid(task.id),
         "project_id": ProjectId::from_uuid(task.project_id),

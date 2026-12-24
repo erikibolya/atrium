@@ -132,14 +132,23 @@ pub enum ClientError {
 impl ClientError {
     /// True for transient transport/rate-limit/5xx failures safe to retry.
     #[must_use]
-    pub const fn is_retryable(&self) -> bool {
+    pub fn is_retryable(&self) -> bool {
         match self {
             Self::Transport { .. } | Self::RateLimited { .. } => true,
             Self::Api {
                 status,
+                code,
                 retry_after_ms,
                 ..
-            } => *status >= 500 || retry_after_ms.is_some(),
+            } => {
+                *status >= 500
+                    || *status == 408
+                    || (*status != 404 && retry_after_ms.is_some())
+                    // A proxy with no backend during a server deploy returns a bare 404 without
+                    // the API error envelope (`code == "unknown"`). Retrying idempotent worker
+                    // calls avoids dropping results/events during the short restart gap.
+                    || (*status == 404 && code == "unknown")
+            }
             _ => false,
         }
     }
@@ -420,7 +429,28 @@ impl WorkerClient {
         lease_id: LeaseId,
         request: &LeaseExtendRequest,
     ) -> Result<LeaseExtendResponse, ClientError> {
-        let path = lease_heartbeat_path(&lease_id.to_string());
+        self.renew_lease_for_phase(lease_id, request, None).await
+    }
+
+    /// Renews one lease while naming the model phase being authorized (`agent`/`reviewer`).
+    ///
+    /// The server requires an active reservation that covers the named phase so an insufficient
+    /// agent-only reservation cannot authorize a reviewer model call.
+    ///
+    /// # Errors
+    ///
+    /// Returns typed [`ClientError`] including [`ClientError::LeaseLost`] on stale leases.
+    pub async fn renew_lease_for_phase(
+        &self,
+        lease_id: LeaseId,
+        request: &LeaseExtendRequest,
+        phase: Option<&str>,
+    ) -> Result<LeaseExtendResponse, ClientError> {
+        let mut path = lease_heartbeat_path(&lease_id.to_string());
+        if let Some(phase) = phase {
+            path.push_str("?phase=");
+            path.push_str(phase);
+        }
         post_json(self, "lease_heartbeat", &path, request).await
     }
 
@@ -435,7 +465,33 @@ impl WorkerClient {
         request: &WorkerEventBatchRequest,
     ) -> Result<WorkerEventBatchResponse, ClientError> {
         let path = command_events_path(&command_id.to_string());
-        post_json(self, "command_events", &path, request).await
+        let ack: WorkerEventBatchResponse =
+            post_json(self, "command_events", &path, request).await?;
+        if request
+            .events
+            .last()
+            .is_some_and(|last| ack.accepted_up_to < last.worker_seq)
+        {
+            return Err(ClientError::Transport {
+                operation: "command_events",
+                message: "incomplete event acknowledgement".to_owned(),
+            });
+        }
+        Ok(ack)
+    }
+
+    pub(crate) async fn report_quota(
+        &self,
+        command_id: CommandId,
+        report: &atrium_contracts::quota::Report,
+    ) -> Result<(), ClientError> {
+        post_json(
+            self,
+            "quota",
+            &format!("/api/v1/worker/commands/{command_id}/quota"),
+            report,
+        )
+        .await
     }
 
     /// Submits one idempotent command result.
@@ -501,6 +557,31 @@ impl WorkerClient {
         }
         let path = update_job_state_path(job_id);
         post_json(self, "update_job_state", &path, report).await
+    }
+
+    pub(crate) async fn claim_chat(
+        &self,
+        worker_id: WorkerId,
+    ) -> Result<Option<atrium_contracts::capture_chat::Job>, ClientError> {
+        post_json(
+            self,
+            "capture_chat_claim",
+            "/api/v1/worker/capture-chat/claim",
+            &atrium_contracts::capture_chat::Claim { worker_id },
+        )
+        .await
+    }
+    pub(crate) async fn finish_chat(
+        &self,
+        body: &atrium_contracts::capture_chat::Completion,
+    ) -> Result<bool, ClientError> {
+        post_json(
+            self,
+            "capture_chat_result",
+            "/api/v1/worker/capture-chat/result",
+            body,
+        )
+        .await
     }
 
     /// Claims the next eligible checkout sync job for this worker's allowed projects
@@ -1040,6 +1121,31 @@ mod tests {
         let ipv6 = ServerEndpoint::parse("https://[::1]:8443").expect("ipv6");
         assert_eq!(ipv6.transport(), ("::1", 8443, true));
         assert_eq!(ipv6.host_header(), "[::1]:8443");
+    }
+
+    #[test]
+    fn proxy_gap_404_is_retryable_but_api_not_found_is_not() {
+        let proxy_gap = ClientError::Api {
+            status: 404,
+            code: "unknown".to_owned(),
+            message: "server returned an error".to_owned(),
+            retry_after_ms: None,
+        };
+        assert!(proxy_gap.is_retryable());
+        let api_missing = ClientError::Api {
+            status: 404,
+            code: "not_found".to_owned(),
+            message: "Resource not found.".to_owned(),
+            retry_after_ms: None,
+        };
+        assert!(!api_missing.is_retryable());
+        let server_error = ClientError::Api {
+            status: 503,
+            code: "dependency_unavailable".to_owned(),
+            message: "unavailable".to_owned(),
+            retry_after_ms: None,
+        };
+        assert!(server_error.is_retryable());
     }
 }
 

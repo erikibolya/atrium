@@ -261,6 +261,17 @@ pub(super) async fn execute(
     if context.cancellation.is_cancelled() {
         return cancelled_result(context);
     }
+    // The ordinary queue may merge concurrent independent changes. Prepared
+    // commits have only been verified against one exact base. The worktree
+    // service checks the target under its locks, after recognizing a replay.
+    let expected_target = if payload.require_verified_base {
+        payload
+            .expected_base_commit
+            .as_deref()
+            .expect("validated verified base")
+    } else {
+        &target_before.commit
+    };
     events
         .signal(
             "info",
@@ -269,7 +280,7 @@ pub(super) async fn execute(
                 "task_branch": redactor.text(&task_branch, 200),
                 "target_branch": redactor.text(&target_branch, 200),
                 "expected_head": expected_head,
-                "expected_target_head": target_before.commit,
+                "expected_target_head": expected_target,
             }),
         )
         .await;
@@ -278,7 +289,7 @@ pub(super) async fn execute(
         payload.run_attempt
     );
     let request = MergeToDefaultRequest::new(&project_id, &task_id, &expected_head, &target_branch)
-        .with_expected_target_head(&target_before.commit)
+        .with_expected_target_head(expected_target)
         .with_commit_message(commit_message);
 
     // The merge operation itself is synchronous and conflict-aborting. Cancellation is checked
@@ -683,6 +694,9 @@ fn merge_worktree_failure(
         }
         WorktreeError::WorktreeDirty { .. } => {
             ("worktree_dirty", FailureReason::WorktreeFailed, false)
+        }
+        WorktreeError::TaskBranchMissing { .. } => {
+            ("task_branch_missing", FailureReason::WorktreeFailed, false)
         }
         _ => ("worktree_failed", FailureReason::WorktreeFailed, false),
     };

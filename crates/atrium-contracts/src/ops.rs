@@ -149,10 +149,19 @@ pub struct LoopCounts {
 pub struct ProjectLoopView {
     /// Owning project.
     pub project_id: ProjectId,
+    /// Persistent task restriction, when visible to this credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_task_id: Option<TaskId>,
     /// Persisted loop state.
     pub state: ProjectLoopState,
     /// Queue/task counts from the same snapshot query.
     pub counts: LoopCounts,
+    /// Machine-readable reason for an automatic configuration/auth pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    /// Bounded human-readable explanation/next step for an automatic pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_detail: Option<String>,
     /// Account that last changed the state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<AccountId>,
@@ -178,15 +187,36 @@ pub struct ProjectLoopView {
 }
 
 /// `POST /api/v1/projects/{project_id}/loop/pause|resume|drain|start` request body.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LoopActionRequest {
+    /// Limit a paused or stopped loop to one ready implementation and its merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_task_id: Option<TaskId>,
+    /// On a versioned single-task resume, verify this exact commit without a builder.
+    /// Omit the field for normal dispatch. An explicit null is rejected.
+    #[serde(
+        default,
+        deserialize_with = "present_verification",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "crate::tasks::VerifyExistingRequest")]
+    pub verify_existing: Option<crate::tasks::VerifyExistingRequest>,
+    /// Explicitly clear a prior task restriction when resuming the project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_all_tasks: bool,
     /// Expected current revision (alternative to `If-Match`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<u64>,
     /// Optional deadline applied by resume/start (`deadline` accepted as an alias).
     #[serde(default, alias = "deadline", skip_serializing_if = "Option::is_none")]
     pub deadline_at: Option<Timestamp>,
+}
+
+fn present_verification<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::tasks::VerifyExistingRequest>, D::Error> {
+    crate::tasks::VerifyExistingRequest::deserialize(deserializer).map(Some)
 }
 
 /// `POST /api/v1/projects/{project_id}/loop/stop` request body.

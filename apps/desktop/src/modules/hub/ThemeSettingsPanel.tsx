@@ -133,6 +133,7 @@ export function ThemeSettingsPanel({ api }: ThemeSettingsPanelProps) {
   );
   const [notice, setNotice] = React.useState<Notice | null>(null);
   const [draft, setDraft] = React.useState<Draft | null>(null);
+  const [savedDraft, setSavedDraft] = React.useState<Draft | null>(null);
   const [editingOriginalId, setEditingOriginalId] = React.useState<string | null>(null);
   const [jsonText, setJsonText] = React.useState("");
   const [jsonError, setJsonError] = React.useState<string | null>(null);
@@ -218,6 +219,7 @@ export function ThemeSettingsPanel({ api }: ThemeSettingsPanelProps) {
       description: undefined,
     };
     setDraft(draftTheme);
+    setSavedDraft(null);
     setEditingOriginalId(null);
     setJsonText(JSON.stringify(draftTheme, null, 2));
     setJsonError(null);
@@ -229,6 +231,7 @@ export function ThemeSettingsPanel({ api }: ThemeSettingsPanelProps) {
     const next = docToDraft(doc);
     if (!next) return;
     setDraft(next);
+    setSavedDraft(next);
     setEditingOriginalId(doc.id);
     setJsonText(JSON.stringify(next, null, 2));
     setJsonError(null);
@@ -319,7 +322,10 @@ export function ThemeSettingsPanel({ api }: ThemeSettingsPanelProps) {
     setEditingOriginalId(document.id);
     setJsonText(JSON.stringify(draft, null, 2));
     void updatePreferences({ custom_themes: nextThemes }).then((ok) => {
-      if (ok) setNotice({ key: "theme.editor.saved" });
+      if (ok) {
+        setSavedDraft(draft);
+        setNotice({ key: "theme.editor.saved" });
+      }
     });
   };
 
@@ -343,9 +349,17 @@ export function ThemeSettingsPanel({ api }: ThemeSettingsPanelProps) {
       ? error.issues.map((issue) => `${issue.path ?? ""}: ${issue.message ?? issue.code ?? ""}`)
       : [];
 
+  const preferencesChanged = locale !== preferences.locale || density !== preferences.density ||
+    accent !== (preferences.accent_override ?? "") ||
+    inspectorWidth !== String(preferences.layout.inspector_width ?? "") ||
+    inspectorPercent !== String(preferences.layout.inspector_percent ?? "");
+  const themeChanged = Boolean(draft && (JSON.stringify(draft) !== JSON.stringify(savedDraft) ||
+    jsonText !== JSON.stringify(draft, null, 2)));
+
   return (
     <section
       data-hub-view="theme"
+      data-update-pending={syncing || preferencesChanged || themeChanged}
       aria-label={t("theme.title")}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas"
     >

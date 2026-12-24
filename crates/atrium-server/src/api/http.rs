@@ -42,6 +42,20 @@ pub fn database_error(error: &sqlx::Error) -> ApiError {
     internal_error("P2 API database operation failed", error)
 }
 
+/// A NOWAIT lock conflict is safe to retry after reloading the resource.
+pub(super) fn lock_error(error: &sqlx::Error) -> ApiError {
+    if error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .as_deref()
+        == Some("55P03")
+    {
+        conflict_error("Loop, task or command is being updated. Refresh before retrying.")
+    } else {
+        database_error(error)
+    }
+}
+
 /// Maps an audit error to a redacted internal error.
 pub fn audit_error(error: &crate::audit::AuditError) -> ApiError {
     internal_error("P2 API audit write failed", error)

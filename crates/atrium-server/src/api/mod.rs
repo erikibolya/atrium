@@ -13,6 +13,8 @@ mod loops;
 pub mod recovery;
 mod runs;
 pub(crate) mod tasks;
+pub(crate) mod team_scope;
+mod verify_existing;
 
 use axum::Router;
 

@@ -629,6 +629,7 @@ async fn upload_proof_round(
             )
         })?;
     let now = state.auth().now();
+    super::http::check_command_teams(state.pool(), &principal, command_id).await?;
     let worker_ctx = validate_worker_proof_upload_context(
         state.pool(),
         worker_uuid,

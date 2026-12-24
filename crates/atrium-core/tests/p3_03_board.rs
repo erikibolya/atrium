@@ -132,7 +132,8 @@ fn leaf_status_mapping_and_cancelled_filter() {
         } else {
             let card = &projection.cards[0];
             let expected_tab = match status {
-                TaskStatus::Backlog | TaskStatus::Ready => BoardTab::Queued,
+                TaskStatus::Backlog => BoardTab::Backlog,
+                TaskStatus::Ready => BoardTab::Queued,
                 TaskStatus::Running | TaskStatus::Review => BoardTab::InProgress,
                 TaskStatus::Blocked => BoardTab::Failed,
                 TaskStatus::Done => BoardTab::Done,
@@ -200,8 +201,12 @@ fn goal_truth_table_matches_core_rule_and_active_child_override() {
                 BoardTab::InProgress
             } else if derived == TaskStatus::Done {
                 BoardTab::Done
-            } else {
+            } else if [first, second].contains(&TaskStatus::Ready) {
                 BoardTab::Queued
+            } else if [first, second].contains(&TaskStatus::Blocked) {
+                BoardTab::Failed
+            } else {
+                BoardTab::Backlog
             };
             assert_eq!(
                 card.tab, expected_tab,
@@ -364,7 +369,8 @@ fn filters_tab_status_kind_priority_and_counts_invariant() {
     let query = BoardQuery::default();
     let all = render(&tasks, &query);
     assert_eq!(all.cards.len(), 8);
-    assert_eq!(all.tab_counts.queued, 3);
+    assert_eq!(all.tab_counts.backlog, 1);
+    assert_eq!(all.tab_counts.queued, 2);
     assert_eq!(all.tab_counts.in_progress, 3);
     assert_eq!(all.tab_counts.failed, 1);
     assert_eq!(all.tab_counts.done, 1);
@@ -497,7 +503,8 @@ fn search_is_trimmed_case_insensitive_literal_and_surfaces_parents() {
     let ids: Vec<TaskId> = projection.cards.iter().map(|card| card.id).collect();
     assert_eq!(ids, vec![tid(20), tid(10), tid(2), tid(1)]);
     assert_eq!(projection.total_count, 4);
-    assert_eq!(projection.tab_counts.queued, 3);
+    assert_eq!(projection.tab_counts.backlog, 1);
+    assert_eq!(projection.tab_counts.queued, 2);
     assert_eq!(projection.tab_counts.in_progress, 1);
     assert_eq!(projection.tab_counts.failed, 0);
 
@@ -723,7 +730,7 @@ fn orphan_self_parent_cycle_and_deep_chain_fallbacks_are_deterministic() {
     let child_ids: Vec<TaskId> = cycle_root.children.iter().map(|child| child.id).collect();
     assert_eq!(child_ids, vec![tid(21), tid(22), tid(23)]);
     assert_eq!(projection.cards[1].tab, BoardTab::Queued);
-    assert_eq!(projection.cards[2].tab, BoardTab::Queued);
+    assert_eq!(projection.cards[2].tab, BoardTab::Backlog);
     assert_eq!(projection.total_count, 3);
 
     let mut reversed = tasks.clone();

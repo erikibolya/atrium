@@ -138,8 +138,6 @@ pub async fn render_one_variant_with_token(
     .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.text);
     let study_id = Uuid::parse_str(created.body["id"].as_str().expect("study id")).expect("uuid");
-    let approved = p406::approve_brief(app, session, project, study_id, None).await;
-    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
     let request = p406::render_request(
         vec![p406::sample_variant("desktop", "Desktop 1440", 1440, 900)],
         "dev",
@@ -160,15 +158,10 @@ pub async fn render_one_variant_with_token(
     let worker_id = p406::register_design_worker(app, &token).await;
     let command = p406::claim_design_render(app, &token, worker_id).await;
     assert_eq!(command["kind"], "design.render");
-    let command_id = command["command_id"].as_str().expect("command id");
-    let lease_id = command["lease_id"].as_str().expect("lease id");
-    let lease_token = command["lease_token"].as_str().expect("lease token");
     let preview_upload = p406::worker_upload_artifact(
         app,
         &token,
-        command_id,
-        lease_id,
-        lease_token,
+        &command,
         "desktop.html",
         "preview_html",
         preview_html,
@@ -179,9 +172,7 @@ pub async fn render_one_variant_with_token(
     let screenshot_upload = p406::worker_upload_artifact(
         app,
         &token,
-        command_id,
-        lease_id,
-        lease_token,
+        &command,
         "desktop.png",
         "screenshot",
         &screenshot_png,
@@ -337,15 +328,10 @@ pub async fn complete_rebuild_with_preview(
     command: &Value,
     preview_html: &[u8],
 ) -> TestResponse {
-    let command_id = command["command_id"].as_str().expect("command id");
-    let lease_id = command["lease_id"].as_str().expect("lease id");
-    let lease_token = command["lease_token"].as_str().expect("lease token");
     let preview_upload = p406::worker_upload_artifact(
         app,
         token,
-        command_id,
-        lease_id,
-        lease_token,
+        command,
         "desktop-rebuilt.html",
         "preview_html",
         preview_html,
@@ -356,9 +342,7 @@ pub async fn complete_rebuild_with_preview(
     let screenshot_upload = p406::worker_upload_artifact(
         app,
         token,
-        command_id,
-        lease_id,
-        lease_token,
+        command,
         "desktop-rebuilt.png",
         "screenshot",
         &screenshot,

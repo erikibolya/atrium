@@ -149,8 +149,12 @@ fn board_query_defaults_strict_unknown_fields_and_validation() {
 
 #[test]
 fn board_tabs_align_with_core_and_counts_consistency() {
-    assert_eq!(BoardTab::DEFAULT_TABS.len(), 4);
-    assert_eq!(BoardTab::ALL.len(), 5);
+    assert_eq!(BoardTab::DEFAULT_TABS.len(), 5);
+    assert_eq!(
+        &BoardTab::DEFAULT_TABS[..2],
+        &[BoardTab::Backlog, BoardTab::Queued]
+    );
+    assert_eq!(BoardTab::ALL.len(), 6);
     for tab in BoardTab::ALL {
         let core: atrium_core::board::BoardTab = tab.into();
         assert_eq!(core.as_str(), tab.as_str());
@@ -158,14 +162,16 @@ fn board_tabs_align_with_core_and_counts_consistency() {
         assert_eq!(BoardTab::from(core).is_default(), core.is_default());
     }
     let counts = BoardTabCounts {
+        backlog: 6,
         queued: 1,
         in_progress: 2,
         failed: 3,
         done: 4,
         cancelled: 5,
-        total: 15,
+        total: 21,
     };
     assert!(counts.is_consistent());
+    assert_eq!(counts.count(BoardTab::Backlog), 6);
     assert_eq!(counts.count(BoardTab::InProgress), 2);
     let inconsistent = BoardTabCounts {
         total: 14,

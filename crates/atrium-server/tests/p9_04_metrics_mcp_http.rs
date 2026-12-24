@@ -84,8 +84,9 @@ async fn metrics_extended_role_breakdown_capacity_utilization_and_hiring_project
     .execute(&app.pool)
     .await
     .expect("insert running run");
-    // Replace the default roster with one active programmer agent; no reviewer agent.
-    sqlx::query("DELETE FROM agent_instances WHERE project_id = $1")
+    // Replace the default non-orchestrator roster with one active programmer agent; the
+    // singleton system-managed Orchestrator stays and cannot be deleted.
+    sqlx::query("DELETE FROM agent_instances WHERE project_id = $1 AND NOT system_managed")
         .bind(project)
         .execute(&app.pool)
         .await
@@ -175,7 +176,17 @@ async fn metrics_extended_role_breakdown_capacity_utilization_and_hiring_project
     )
     .await;
     assert_eq!(all_roles.status, StatusCode::OK, "{}", all_roles.text);
-    assert_eq!(all_roles.body["role_metrics"].as_array().unwrap().len(), 2);
+    assert_eq!(all_roles.body["role_metrics"].as_array().unwrap().len(), 3);
+    let orchestrator_row = all_roles.body["role_metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["role_key"] == "orchestrator")
+        .expect("orchestrator metrics row");
+    assert_eq!(
+        orchestrator_row["hiring_projection"]["recommendation"],
+        "no_hire"
+    );
     assert!(all_roles.body.get("role_filter").is_none());
 
     let with_window = send(
@@ -214,6 +225,171 @@ fn mcp_call(name: &str, arguments: Value) -> Value {
         "method": "tools/call",
         "params": {"name": name, "arguments": arguments}
     })
+}
+
+#[tokio::test]
+async fn metrics_and_roster_observe_team_grants_and_cannot_fall_back_to_project_totals() {
+    let Some(db) = migrated_test_db_or_skip("metrics_team_grant").await else {
+        return;
+    };
+    let now = dt("2026-07-15T10:00:00.000Z");
+    let app = TestApp::new(&db, now);
+    let pool = &app.pool;
+    let owner = seed_account(pool, "metrics-team@example.test", "owner").await;
+    let project = seed_project(pool, "metrics-grant", "Metrics grants", owner).await;
+    let (aria, source): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT id, team_id FROM agent_instances WHERE project_id=$1 AND system_managed",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let target = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO teams (id, project_id, name, slug) VALUES ($1,$2,'Isolated','isolated')",
+    )
+    .bind(target)
+    .bind(project)
+    .execute(pool)
+    .await
+    .unwrap();
+    let local_agent = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO agent_instances (id,project_id,team_id,role_key,name,status)
+         VALUES ($1,$2,$3,'qa','Isolated QA','active')",
+    )
+    .bind(local_agent)
+    .bind(project)
+    .bind(target)
+    .execute(pool)
+    .await
+    .unwrap();
+    let task = wait_ready_task(&app, project, "Original task", "programmer").await;
+    sqlx::query("UPDATE tasks SET team_id=$2 WHERE id=$1")
+        .bind(task)
+        .bind(source)
+        .execute(pool)
+        .await
+        .unwrap();
+    let run = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO runs (id,task_id,attempt_number,status,failure_class,failure_reason,created_at)
+         VALUES ($1,$2,1,'failed','task_attributable','verify_failed',$3)"
+    ).bind(run).bind(task).bind(now - time::Duration::minutes(2)).execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO review_decisions (id,run_id,task_id,source,verdict,created_at)
+         VALUES ($1,$2,$3,'system','reject',$4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(run)
+    .bind(task)
+    .bind(now - time::Duration::minutes(1))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO worker_commands(id,project_id,task_id,kind,idempotency_key)
+         VALUES ($1,$2,$3,'run_task','metrics-retry')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(project)
+    .bind(task)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (pat, id) = create_pat(
+        pool,
+        owner,
+        &[project],
+        &["project:read", "run:read"],
+        true,
+        "Only isolated",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO personal_access_token_teams(token_id,team_id,created_at) VALUES($1,$2,$3)",
+    )
+    .bind(id)
+    .bind(target)
+    .bind(now)
+    .execute(pool)
+    .await
+    .unwrap();
+    let uri = format!("/api/v1/projects/{project}/metrics");
+    let session = login(&app, "metrics-team@example.test").await;
+    for (team, headers, count) in [
+        (source, session.read_headers(), 1),
+        (target, bearer_headers(&pat), 0),
+    ] {
+        let response = send(
+            &app,
+            Method::GET,
+            &format!("{uri}?team_id={team}"),
+            headers,
+            None,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        let data = &response.body;
+        assert_eq!(data["tasks"]["total_tasks"], count);
+        assert_eq!(data["runs"]["total_runs"], count);
+        assert_eq!(data["runs"]["by_status"]["failed"], count);
+        assert_eq!(data["reviews"]["total_decisions"], count);
+        assert_eq!(data["failures"]["classified_failures"], count);
+        assert_eq!(data["loop_summary"]["queued_commands"], count);
+        if team == target {
+            let roles = data["role_metrics"].as_array().unwrap();
+            assert_eq!(roles.len(), 1, "{roles:?}");
+            assert_eq!(roles[0]["role_key"], "qa");
+            assert_eq!(roles[0]["capacity"]["active_agents"], 1);
+        }
+    }
+    for path in [uri.clone(), format!("{uri}?team_id={source}")] {
+        let response = send(&app, Method::GET, &path, bearer_headers(&pat), None).await;
+        response.assert_error(StatusCode::NOT_FOUND, "not_found");
+    }
+    let roster = call_mcp(
+        &app,
+        &pat,
+        "atrium_list_agents",
+        json!({"project_id":project}),
+    )
+    .await;
+    assert_eq!(roster["isError"], false, "{roster}");
+    let items = roster["structuredContent"]["data"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], local_agent.to_string());
+    let detail = call_mcp(
+        &app,
+        &pat,
+        "atrium_agent_get",
+        json!({"project_id":project, "agent_id":local_agent}),
+    )
+    .await;
+    assert_eq!(detail["structuredContent"]["data"], items[0]);
+    for (name, args) in [
+        (
+            "atrium_agent_get",
+            json!({"project_id":project,"agent_id":aria}),
+        ),
+        ("atrium_get_metrics", json!({"project_id":project})),
+    ] {
+        let denied = send_json(
+            &app,
+            Method::POST,
+            "/mcp",
+            bearer_headers(&pat),
+            Some(&mcp_call(name, args)),
+        )
+        .await;
+        assert!(
+            denied.status == StatusCode::NOT_FOUND || denied.body["result"]["isError"] == true,
+            "{name}"
+        );
+        assert!(!denied.text.contains("Aria") && !denied.text.contains("programmer"));
+    }
 }
 
 async fn call_mcp(app: &TestApp, token: &str, name: &str, arguments: Value) -> Value {
@@ -259,7 +435,7 @@ async fn mcp_new_read_tools_and_legacy_aliases_work_with_pat_scopes() {
     .execute(&app.pool)
     .await
     .expect("insert run");
-    sqlx::query("DELETE FROM agent_instances WHERE project_id = $1")
+    sqlx::query("DELETE FROM agent_instances WHERE project_id = $1 AND NOT system_managed")
         .bind(project)
         .execute(&app.pool)
         .await
@@ -387,10 +563,26 @@ async fn mcp_new_read_tools_and_legacy_aliases_work_with_pat_scopes() {
     )
     .await;
     assert_eq!(agents["isError"], false, "{agents}");
-    assert_eq!(
-        agents["structuredContent"]["data"]["items"][0]["name"],
-        "Builder MCP"
-    );
+    let agent_items = agents["structuredContent"]["data"]["items"]
+        .as_array()
+        .expect("agents");
+    assert!(agent_items.iter().any(|item| item["name"] == "Builder MCP"
+        && item["system_managed"] == false
+        && item["immutable"] == false));
+    assert!(agent_items.iter().any(|item| item["name"] == "Aria"
+        && item["system_managed"] == true
+        && item["immutable"] == true));
+    for agent in agent_items {
+        let detail = call_mcp(
+            &app,
+            &token,
+            "atrium_agent_get",
+            json!({"project_id": project, "agent_id":agent["id"]}),
+        )
+        .await;
+        assert_eq!(detail["isError"], false, "{detail}");
+        assert_eq!(&detail["structuredContent"]["data"], agent);
+    }
 
     let loop_view = call_mcp(
         &app,

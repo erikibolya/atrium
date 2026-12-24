@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HubModule } from "../src/modules/hub";
 import type { AccountPreferencesView, BoardSnapshotView, PreferencesCache } from "../src/modules/hub/types";
 import {
   createFakeHubApi,
   loadBoardFixture,
+  makePreferences,
   makeProject,
   makeSession,
   makeTask,
@@ -26,6 +27,81 @@ function memoryCache(initial?: AccountPreferencesView): PreferencesCache {
 }
 
 describe("Hub module board projection (contract board_snapshot fixture)", () => {
+  it.each([
+    ["en", "New task", "Save to backlog", "Queued", "Search tasks", "Queue task", "Back to board"],
+    ["cs", "Nový úkol", "Uložit bez spuštění", "Fronta", "Hledat úkoly", "Zařadit úkol", "Zpět na tabuli"],
+  ] as const)("saves a backlog task across reload and queues only on request (%s)",
+    async (locale, create, save, queued, search, queue, back) => {
+      const user = userEvent.setup();
+      const api = createFakeHubApi({ state: { preferences: makePreferences({ locale }) } });
+      const mount = () => render(<HubModule api={api} preferencesCache={memoryCache()} />);
+      const first = mount();
+      const title = "Unscheduled idea";
+      await user.click(await screen.findByRole("button", { name: create }));
+      await user.type(await screen.findByTestId("hub-new-task-message"), `${title}{Enter}Pending details`);
+      await user.click(screen.getByRole("button", { name: save }));
+      expect(await screen.findByText(title)).toBeVisible();
+      const backlog = screen.getByRole("tab", { name: "Backlog: 1" });
+      expect(backlog).toHaveAttribute("aria-selected", "true");
+      const tabs = Array.from(document.querySelectorAll("[data-board-tab]"));
+      expect(tabs.slice(0, 2).map((tab) => tab.getAttribute("data-board-tab"))).toEqual(["backlog", "queued"]);
+      expect(api.calls.filter((c) => c.method === "queueTask" || c.method === "createIntake")).toHaveLength(0);
+      first.unmount();
+      mount();
+      await user.click(await screen.findByRole("tab", { name: `${queued}: 1` }));
+      expect(await screen.findByText("Add receipt PDF export")).toBeVisible();
+      expect(screen.queryByText(title)).toBeNull();
+      await user.click(screen.getByRole("tab", { name: "Backlog: 1" }));
+      expect(await screen.findByText(title)).toBeVisible();
+      const input = screen.getByLabelText(search);
+      await user.type(input, "unrelated");
+      await screen.findByRole("tab", { name: "Backlog: 0" });
+      expect(screen.queryByText(title)).toBeNull();
+      await user.clear(input);
+      await user.click(await screen.findByRole("button", { name: new RegExp(title) }));
+      await user.click(await screen.findByRole("button", { name: queue }));
+      await waitFor(() => expect(api.state.board.items.find((item) => item.title === title)?.status).toBe("ready"));
+      await user.click(screen.getByRole("button", { name: back }));
+      await user.click(await screen.findByRole("tab", { name: `${queued}: 2` }));
+      expect(await screen.findByText(title)).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Backlog: 0" })).toHaveAttribute("data-tab-count", "0");
+      expect(api.calls.filter((c) => c.method === "queueTask")).toHaveLength(1);
+    });
+
+  it.each([
+    ["en", /^Blocked: 1$/, /^Needs attention/],
+    ["cs", /^Blokované: 1$/, /^Vyžaduje pozornost/],
+  ] as const)("shows blocked work separately from automatic retries and approvals (%s)", async (locale, label, attention) => {
+    const user = userEvent.setup();
+    const board = loadBoardFixture();
+    const card = board.items.find((item) => item.tab === "queued")!;
+    board.items = [
+      { ...card, status: "ready", title: "Retry after verification", needs_attention: false },
+      { ...card, id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f45", title: "Missing input",
+        tab: "failed", status: "blocked", needs_attention: true, needs_attention_reason: "blocked" },
+      { ...card, id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f46", title: "Waiting for approval",
+        tab: "in_progress", status: "review", needs_attention: true, needs_attention_reason: "awaiting_human_review" },
+    ];
+    const api = createFakeHubApi({ state: { board, preferences: makePreferences({ locale, revision: 1 }) } });
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    expect(await screen.findByText("Retry after verification")).toBeVisible();
+    const tab = await screen.findByRole("tab", { name: label });
+    expect(within(tab).getByText(locale === "cs" ? "Blokované" : "Blocked")).toBeVisible();
+    expect(tab).toHaveAttribute("data-tab-count", "1");
+    expect(tab).toHaveAttribute("data-board-tab", "failed");
+    await user.click(tab);
+    expect(await screen.findByText("Missing input")).toBeVisible();
+    expect(tab).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByText("Retry after verification")).not.toBeInTheDocument();
+    expect(screen.queryByText("Waiting for approval")).not.toBeInTheDocument();
+    expect(document.querySelectorAll("[data-board-card]")).toHaveLength(1);
+    const inbox = screen.getByRole("tab", { name: attention });
+    expect(inbox).toHaveAttribute("data-tab-count", "2");
+    await user.click(inbox);
+    expect(await screen.findByText("Waiting for approval")).toBeVisible();
+    expect(screen.getByText("Missing input")).toBeVisible();
+  });
+
   it("renders tab counts from the server snapshot equal to top-level cards and nests goal children", async () => {
     const user = userEvent.setup();
     const api = createFakeHubApi();
@@ -96,11 +172,11 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
       "true",
     );
 
-    // Failed tab has zero cards and the empty state; done tab shows its single card.
-    await user.click(screen.getByRole("tab", { name: /^Failed/ }));
+    // Blocked tab has zero cards and the empty state; done tab shows its single card.
+    await user.click(screen.getByRole("tab", { name: /^Blocked/ }));
     await waitFor(() => expect(screen.getByText("No tasks in this tab.")).toBeInTheDocument());
     expect(document.querySelectorAll("[data-board-card]")).toHaveLength(0);
-    expect(screen.getByRole("tab", { name: /^Failed/ })).toHaveAttribute("data-tab-count", "0");
+    expect(screen.getByRole("tab", { name: /^Blocked/ })).toHaveAttribute("data-tab-count", "0");
     await user.click(screen.getByRole("tab", { name: /^Done/ }));
     await waitFor(() => expect(screen.getByText("Initial checkout audit")).toBeInTheDocument());
     expect(document.querySelectorAll("[data-board-card]")).toHaveLength(1);
@@ -151,6 +227,86 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     expect(document.querySelectorAll("[data-board-card]")).toHaveLength(0);
   });
 
+  it("ignores an old backlog page when a search has replaced its snapshot", async () => {
+    const user = userEvent.setup();
+    const api = createFakeHubApi();
+    const base = api.getBoard.bind(api);
+    const item = api.state.board.items.find(row => row.status === "ready")!;
+    const saved = { ...item, title: "Backlog item", status: "backlog" as const, tab: "backlog" as const };
+    api.state.board.items = [saved];
+    let complete!: (page: BoardSnapshotView) => void;
+    const page = new Promise<BoardSnapshotView>(resolve => { complete = resolve; });
+    api.getBoard = async (project, query) => {
+      if (query.cursor) return page;
+      const current = await base(project, query);
+      if (query.q) return current;
+      return {
+        ...current,
+        counts: { ...current.counts, backlog: 2, total: 2 },
+        total_count: 2,
+        has_more: query.tab === "backlog",
+        next_cursor: query.tab === "backlog" ? "more-saved" : undefined,
+      };
+    };
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("tab", { name: "Backlog: 2" }));
+    await user.click(await screen.findByRole("button", { name: "Load more" }));
+    await user.type(screen.getByLabelText("Search tasks"), "other");
+    await screen.findByRole("tab", { name: "Backlog: 0" });
+    await act(async () => {
+      complete({
+        ...api.state.board, has_more: false, items: [{ ...saved, title: "Stale page" }],
+      });
+      await page;
+    });
+    expect(screen.queryByText("Stale page")).toBeNull();
+    expect(screen.getByText("No matching tasks.")).toBeVisible();
+    expect(screen.getByText("0 of 0 shown")).toBeVisible();
+  });
+
+  it("keeps the board usable when the shell has only cached snapshot metadata", async () => {
+    const api = createFakeHubApi();
+    const user = userEvent.setup();
+    api.getBoard = async project => ({ project_id: project, revision: 1, as_of_seq: 0 } as BoardSnapshotView);
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    expect(await screen.findByText("0 of 0 shown")).toBeVisible();
+    expect(screen.queryByRole("tab", { name: /^Backlog/ })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "New task" }));
+    await user.type(await screen.findByTestId("hub-new-task-message"), "Saved through the old view");
+    await user.click(screen.getByRole("button", { name: "Save to backlog" }));
+    await waitFor(() => expect(screen.queryByTestId("hub-new-task-message")).toBeNull());
+    expect(screen.getByRole("tab", { name: "Queued: 0" })).toHaveAttribute("aria-selected", "true");
+    expect(api.state.board.items.find(row => row.title === "Saved through the old view")?.status).toBe("backlog");
+  });
+
+  it("waits for the server to advertise separate counts before offering Backlog", async () => {
+    const api = createFakeHubApi();
+    const fixture = loadBoardFixture();
+    const saved = fixture.items.find(item => item.tab === "queued")!;
+    let resolveBoard!: (page: BoardSnapshotView) => void;
+    const pending = new Promise<BoardSnapshotView>(resolve => { resolveBoard = resolve; });
+    const requests: string[] = [];
+    api.getBoard = async (_id, query) => {
+      requests.push(query.tab ?? "");
+      return pending;
+    };
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await screen.findByRole("region", { name: "Board" });
+    expect(screen.queryByRole("tab", { name: /^Backlog/ })).toBeNull();
+    await act(async () => {
+      resolveBoard({
+        ...fixture,
+        counts: { queued: 1, in_progress: 0, failed: 0, done: 0, cancelled: 0, total: 1 },
+        total_count: 1, has_more: false, items: [{ ...saved, status: "backlog", title: "Waiting for admission" }],
+      });
+      await pending;
+    });
+    expect(await screen.findByText("Waiting for admission")).toBeVisible();
+    expect(screen.getByText(/^Open a task to queue it/)).toBeVisible();
+    expect(screen.queryByRole("tab", { name: /^Backlog/ })).toBeNull();
+    expect(requests).toEqual(["queued"]);
+  });
+
   it("loads cursor pages and appends cards while keeping server counts", async () => {
     const user = userEvent.setup();
     const fixture = loadBoardFixture();
@@ -181,6 +337,8 @@ describe("Hub module board projection (contract board_snapshot fixture)", () => 
     };
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
     await screen.findByText("Add receipt PDF export");
+    // This fixture has the old combined counts. Do not send unsupported tab requests.
+    expect(screen.queryByRole("tab", { name: /^Backlog/ })).toBeNull();
     expect(screen.getByRole("tab", { name: /^Queued/ })).toHaveAttribute("data-tab-count", "2");
     expect(screen.getByText("1 of 2 shown")).toBeInTheDocument();
     expect(document.querySelectorAll("[data-board-card]")).toHaveLength(1);

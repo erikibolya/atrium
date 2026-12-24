@@ -13,7 +13,7 @@ import { createAnnotationForDraft } from "../src/lib/annotation-bridge.ts";
 import { CONFIG_STORAGE_KEY, loadConfig } from "../src/lib/config.ts";
 import { loadDraftStore } from "../src/lib/drafts.ts";
 import { MSG } from "../src/lib/messages.ts";
-import { loadQueueStore, loadReceiptStore } from "../src/lib/offline.ts";
+import { appendReceipt, loadQueueStore, loadReceiptStore } from "../src/lib/offline.ts";
 import { createRouter } from "../src/lib/router.ts";
 import { createMemoryStorage, type StorageAreaLike } from "../src/lib/storage.ts";
 import {
@@ -80,11 +80,18 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
     },
   };
 
-  const doc = new FakeDocument();
+  let doc = new FakeDocument();
   const html = readFileSync(path.join(extensionRoot, "src/sidepanel/sidepanel.html"), "utf8");
   parseHtmlIntoDocument(html, doc);
 
   let fetchMode: "normal" | "offline" = "normal";
+  let chatOffline = true;
+  const turns: object[] = [];
+  let chatReads = 0;
+  const secondCapture = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e32";
+  const fallbackTask = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e33";
+  const fallbackBodies: unknown[] = [];
+  let secondChatAttempts = 0;
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (url.endsWith("/health/live")) return jsonResponse({ status: "ok", server_time: BASE_TIME });
@@ -122,10 +129,31 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
         201,
       );
     }
+    if (url.endsWith(`/api/v1/projects/${IDS.project}/captures/${IDS.capture}/conversation`)) {
+      assert.equal(String((init?.headers as Record<string, string>).Authorization), `Bearer ${VALID_PAT}`);
+      if (chatOffline) throw new TypeError("offline");
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        assert.ok(body.request_id);
+        assert.equal(body.question, "What changed?");
+        turns.push({ question: body.question, draft: true, turn_id: IDS.round, answer: "Review this <img> change", status: "completed", documentation: "Original", acceptance_criteria: "Test" });
+      } else chatReads++;
+      return jsonResponse({ project_id: IDS.project, capture_id: IDS.capture, turns });
+    }
+    if (url.endsWith(`/api/v1/projects/${IDS.project}/captures/${secondCapture}/conversation`)) {
+      secondChatAttempts++;
+      throw new TypeError("AI offline");
+    }
+    if (url.endsWith(`/api/v1/captures/${secondCapture}/task`) && init?.method === "POST") {
+      const body = JSON.parse(String(init.body));
+      fallbackBodies.push(body);
+      return jsonResponse({ task: { id: fallbackTask, title: body.title }, round: { id: IDS.round }, link: { kind: "created_task" } }, 201);
+    }
     if (url.endsWith(`/api/v1/captures/${IDS.capture}/task`)) {
       assert.equal(init?.method, "POST");
       const body = JSON.parse(String(init?.body)) as { title: string };
       assert.equal(body.title, "Fix overlap task");
+      assert.deepEqual(body, { title: "Fix overlap task", approved_draft: { turn_id: IDS.round, documentation: "Reviewed", acceptance_criteria: "Check size" } });
       return jsonResponse(
         {
           task: { id: IDS.task, title: body.title },
@@ -251,15 +279,9 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   const draftStatus = byId("draft-status");
   const receiptCard = byId("receipt-card");
   const receiptLine = byId("receipt-line");
-  const receiptTaskTitle = byId("receipt-task-title");
   const receiptCreateTask = byId("receipt-create-task");
-  const receiptStatus = byId("receipt-status");
   const queueSummary = byId("queue-summary");
   const retryQueueButton = byId("retry-queue");
-  const languageSelect = byId("language-select");
-  const themeSelect = byId("theme-select");
-  const clearDraftsButton = byId("clear-drafts");
-  const settingsStatus = byId("settings-status");
   const disconnectButton = byId("disconnect-button");
 
   await waitFor(() => connectionPill.textContent === "Offline", "initial offline render");
@@ -368,6 +390,8 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
     if (!taskLinked) await new Promise((resolve) => setTimeout(resolve, 5));
   }
   assert.equal(taskLinked, true);
+  change(taskSelect, "");
+  await flush();
   change(projectSelect, IDS.project);
   await flush();
 
@@ -403,57 +427,124 @@ test("side panel component flow: connect, capture, annotate, offline queue/retry
   assert.match(receiptLine.textContent, new RegExp(IDS.round));
   assert.equal((await loadDraftStore(storage)).drafts.length, 0);
   assert.equal((await loadQueueStore(storage)).items.length, 0);
-  // The receipt lets the user create a task from the uploaded capture.
-  assert.equal(receiptTaskTitle.value, "Checkout");
-  receiptTaskTitle.value = "Fix overlap task";
-  receiptCreateTask.click();
-  await waitFor(() => receiptStatus.textContent.includes("Task created"), "task created from capture");
-  await waitFor(() => receiptLine.textContent.includes("Fix overlap task"), "receipt task link");
+  byId("chat-open").click();
+  await waitFor(() => byId("chat-status").textContent.includes("AI unavailable"), "AI failure");
+  assert.equal(receiptCreateTask.disabled, false);
+  chatOffline = false;
+  turns.push({ question: "Cancelled earlier", draft: false, turn_id: IDS.capture, status: "cancelled" });
+  byId("chat-retry").click();
+  await waitFor(() => !byId("chat-draft").disabled, "history loaded");
+  assert.equal(byId("chat-status").textContent, "Question cancelled.");
+  assert.equal(byId("chat-retry").hidden, true);
+  byId("chat-question").value = "What changed?";
+  byId("chat-draft").click();
+  await waitFor(() => byId("chat-documentation").value === "Original", "draft rendered");
+  // Tear down the side panel, including its storage listener. The service worker
+  // and its saved upload receipt survive. Re-import the entry point in a new DOM.
+  byId("chat-documentation").value = "Unsaved local draft";
+  byId("chat-approve").checked = true;
+  const previousPanel = doc;
+  changeListeners.length = 0;
+  doc = new FakeDocument();
+  parseHtmlIntoDocument(html, doc);
+  globalObject.document = doc;
+  await import(new URL("../src/sidepanel/sidepanel.ts?reopened", import.meta.url).href);
+  await waitFor(() => byId("receipt-card").dataset.captureId === IDS.capture, "receipt restored on panel initialization");
+  assert.notEqual(byId("chat-panel"), previousPanel.getElementById("chat-panel"));
+  assert.equal(byId("chat-log").textContent, "");
+  assert.equal(byId("chat-approve").checked, false);
+  byId("chat-open").click();
+  await waitFor(() => byId("chat-log").textContent.includes("Review this <img> change"), "reopened history");
+  assert.equal(byId("chat-documentation").value, "Original");
+  assert.equal(byId("chat-approve").checked, false);
+  // Replace the active receipt while there is an approved, edited draft.
+  const first = (await loadReceiptStore(storage)).receipts[0]!;
+  byId("chat-approve").checked = true;
+  byId("chat-question").value = "Unsent private context";
+  assert.equal(byId("receipt-task-title").value, "Checkout");
+  byId("receipt-task-title").value = "Private title";
+  await appendReceipt({ ...first, draft_id: IDS.draft2, capture_id: secondCapture, page_title: "Other screenshot" }, storage);
+  await waitFor(() => byId("receipt-card").dataset.captureId === secondCapture, "new capture selected");
+  assert.equal(byId("receipt-task-title").value, "Other screenshot");
+  assert.equal(byId("chat-panel").hidden, true);
+  assert.equal(byId("chat-log").textContent, "");
+  assert.equal(byId("chat-question").value, "");
+  assert.equal(byId("chat-documentation").value, "");
+  assert.equal(byId("chat-criteria").value, "");
+  assert.equal(byId("chat-approve").checked, false);
+  byId("chat-open").click();
+  await waitFor(() => byId("chat-status").textContent.includes("AI unavailable"), "second chat offline");
+  byId("receipt-task-title").value = "Without AI";
+  byId("receipt-create-task").click();
+  await waitFor(() => byId("receipt-status").textContent.includes("Task created"), "fallback task created");
+  assert.equal(secondChatAttempts, 1);
+  assert.deepEqual(fallbackBodies, [{ title: "Without AI" }]);
+  const saved = (await loadReceiptStore(storage)).receipts;
+  assert.equal(saved[0]?.capture_id, secondCapture);
+  assert.equal(saved[0]?.task_id, fallbackTask);
+  assert.ok(!saved[1]?.task_id);
+  await appendReceipt(first, storage);
+  await waitFor(() => byId("receipt-card").dataset.captureId === IDS.capture, "first receipt selected");
+  byId("chat-open").click();
+  await waitFor(() => byId("chat-documentation").value === "Original", "first draft restored");
+  assert.equal(byId("chat-approve").checked, false);
+  assert.equal(chatReads, 3);
+  assert.equal(byId("receipt-status").textContent, "");
+
+  assert.equal(byId("chat-log").children.length, 0);
+  byId("chat-documentation").value = "Reviewed";
+  byId("chat-criteria").value = "Check size";
+  byId("chat-approve").checked = true;
+  assert.equal(byId("receipt-task-title").value, "Checkout");
+  byId("receipt-task-title").value = "Fix overlap task";
+  byId("receipt-create-task").click();
+  await waitFor(() => byId("receipt-status").textContent.includes("Task created"), "task created from capture");
+  await waitFor(() => byId("receipt-line").textContent.includes("Fix overlap task"), "receipt task link");
   const receipts = await loadReceiptStore(storage);
-  assert.equal(receipts.receipts.length, 1);
+  assert.equal(receipts.receipts.length, 2);
   assert.equal(receipts.receipts[0]!.task_id, IDS.task);
-  assert.match(queueSummary.textContent, /queue is empty/i);
+  assert.match(byId("queue-summary").textContent, /queue is empty/i);
 
   // ---------------------------------------------------------------- language + theme settings
-  change(languageSelect, "cs");
+  change(byId("language-select"), "cs");
+  await waitFor(() => byId("chat-open").textContent === "Probrat s AI", "Czech chat");
   assert.equal(doc.documentElement.lang, "cs");
   assert.equal(localValues.get("atrium:lang"), "cs");
-  assert.equal(connectionPill.textContent, "Připojeno");
+  assert.equal(byId("connection-pill").textContent, "Připojeno");
   assert.equal(byId("connection-heading").textContent, "Připojení");
   assert.equal(byId("destination-heading").textContent, "Cíl");
   assert.equal(byId("status-bar-text").textContent, "Žádné místní koncepty");
-  change(themeSelect, "atrium-light");
+  change(byId("theme-select"), "atrium-light");
   assert.equal(doc.documentElement.dataset.atriumTheme, "atrium-light");
   assert.equal(doc.documentElement.style.getPropertyValue("colorScheme") || doc.documentElement.style.colorScheme, "light");
   assert.equal(localValues.get("atrium:theme"), "atrium-light");
 
   // ---------------------------------------------------------------- clear drafts confirmation (CS)
-  captureButton.click();
-  await waitFor(() => draftCard.hidden === false, "second draft captured");
-  clearDraftsButton.click();
-  assert.equal(clearDraftsButton.textContent, "Potvrdit vymazání konceptů");
-  assert.equal(clearDraftsButton.classList.contains("is-armed"), true);
+  byId("capture-button").click();
+  await waitFor(() => byId("draft-card").hidden === false, "second draft captured");
+  byId("clear-drafts").click();
+  assert.equal(byId("clear-drafts").textContent, "Potvrdit vymazání konceptů");
+  assert.equal(byId("clear-drafts").classList.contains("is-armed"), true);
   assert.equal((await loadDraftStore(storage)).drafts.length, 1);
-  clearDraftsButton.click();
+  byId("clear-drafts").click();
   let cleared = false;
   for (let i = 0; i < 60 && !cleared; i += 1) {
     cleared = (await loadDraftStore(storage)).drafts.length === 0;
     if (!cleared) await new Promise((resolve) => setTimeout(resolve, 5));
   }
   assert.equal(cleared, true);
-  assert.equal(settingsStatus.textContent, "Místní koncepty vymazány.");
+  assert.equal(byId("settings-status").textContent, "Místní koncepty vymazány.");
 
   // ---------------------------------------------------------------- disconnect clears token
-  disconnectButton.click();
-  await waitFor(() => connectionPill.textContent === "Offline", "disconnected pill");
-  assert.equal(profileSummary.hidden, true);
+  byId("disconnect-button").click();
+  await waitFor(() => byId("connection-pill").textContent === "Offline", "disconnected pill");
+  assert.equal(byId("profile-summary").hidden, true);
   const afterDisconnect = await loadConfig(storage);
   assert.equal(afterDisconnect.token, "");
   assert.equal(afterDisconnect.connected, false);
   const storedJson = JSON.stringify(await baseStorage.get(null));
   assert.equal(storedJson.includes(VALID_PAT), false);
   assert.equal(JSON.stringify(await storage.get(CONFIG_STORAGE_KEY)).includes(VALID_PAT), false);
-  assert.equal(settingsStatus.textContent.length > 0, true);
-  assert.equal(receiptCard.hidden, false);
-  void receiptTaskTitle;
+  assert.equal(byId("settings-status").textContent.length > 0, true);
+  assert.equal(byId("receipt-card").hidden, false);
 });

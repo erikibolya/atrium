@@ -37,6 +37,12 @@ pub enum QueueError {
     /// Domain state conflict (invalid transition, closed task, duplicate active state, ...).
     #[error("{0}")]
     Conflict(&'static str),
+    /// A worker may already have moved the Git target. Its result must be reconciled.
+    #[error("A worker has already started the merge. Wait for the merge result.")]
+    MergeStarted,
+    /// The budget gate did not allow admission (project/daily wait or task block).
+    #[error("{0}")]
+    BudgetUnavailable(&'static str),
     /// Idempotency key or dedupe key was reused with a different payload.
     #[error("{0}")]
     IdempotencyConflict(&'static str),
@@ -90,7 +96,11 @@ impl From<QueueError> for ApiError {
                 "Resource revision does not match.",
             )
             .with_details(json!({ "revision": current })),
-            QueueError::Conflict(message) => ApiError::new(ErrorCode::Conflict, message),
+            QueueError::MergeStarted => ApiError::new(ErrorCode::Conflict, error.to_string())
+                .with_details(json!({ "reason_code": "merge_started" })),
+            QueueError::Conflict(message) | QueueError::BudgetUnavailable(message) => {
+                ApiError::new(ErrorCode::Conflict, message)
+            }
             QueueError::IdempotencyConflict(message) => {
                 ApiError::new(ErrorCode::IdempotencyConflict, message)
             }

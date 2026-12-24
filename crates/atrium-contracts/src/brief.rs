@@ -34,6 +34,12 @@ pub const MAX_BRIEF_TITLE_CHARS: usize = core_brief::MAX_TITLE_CHARS;
 pub const MAX_BRIEF_DESCRIPTION_CHARS: usize = core_brief::MAX_DESCRIPTION_CHARS;
 /// Maximum serialized workspace JSON bytes.
 pub const MAX_BRIEF_WORKSPACE_BYTES: usize = core_brief::MAX_WORKSPACE_BYTES;
+/// Maximum reference images per brief.
+pub const MAX_BRIEF_IMAGES: usize = core_brief::MAX_BRIEF_IMAGES;
+/// Maximum active regions per reference image.
+pub const MAX_IMAGE_REGIONS: usize = core_brief::MAX_IMAGE_REGIONS;
+/// Maximum reference image title characters.
+pub const MAX_IMAGE_TITLE_CHARS: usize = core_brief::MAX_IMAGE_TITLE_CHARS;
 
 /// Additive brief realtime event names (open event type strings).
 pub mod brief_events {
@@ -57,6 +63,10 @@ pub mod brief_events {
     pub const BRIEF_REVISION_RESTORED: &str = "brief.revision_restored";
     /// Brief link added/removed.
     pub const BRIEF_LINK_CHANGED: &str = "brief.link_changed";
+    /// Reference image imported into a brief.
+    pub const BRIEF_IMAGE_IMPORTED: &str = "brief.image_imported";
+    /// Reference image metadata/regions updated.
+    pub const BRIEF_IMAGE_UPDATED: &str = "brief.image_updated";
 }
 
 /// Wire brief lifecycle status.
@@ -707,6 +717,223 @@ pub struct ClassifyBriefRequest {
     pub is_reference: bool,
     /// Required optimistic concurrency check.
     pub expected_revision: u64,
+}
+
+/// Active region view on a reference image with normalized and original-pixel geometry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BriefImageRegionView {
+    /// Server-assigned region id.
+    pub id: String,
+    /// Plain label.
+    pub label: String,
+    /// Plain note.
+    pub note: String,
+    /// Whether the region is active/highlighted.
+    pub active: bool,
+    /// Optional plain HTML selector for comparison with an HTML rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_selector: Option<String>,
+    /// Normalized x in `[0,1]`.
+    pub x: f64,
+    /// Normalized y in `[0,1]`.
+    pub y: f64,
+    /// Normalized width in `(0,1]`.
+    pub width: f64,
+    /// Normalized height in `(0,1]`.
+    pub height: f64,
+    /// Left offset in original image pixels.
+    pub pixel_x: u32,
+    /// Top offset in original image pixels.
+    pub pixel_y: u32,
+    /// Width in original image pixels.
+    pub pixel_width: u32,
+    /// Height in original image pixels.
+    pub pixel_height: u32,
+}
+
+/// Input region accepted when creating/updating reference image regions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BriefImageRegionInput {
+    /// Plain label.
+    #[serde(default)]
+    pub label: String,
+    /// Plain note.
+    #[serde(default)]
+    pub note: String,
+    /// Whether the region is active/highlighted (defaults to true).
+    #[serde(default = "default_region_active")]
+    pub active: bool,
+    /// Optional plain HTML selector for comparison with an HTML rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_selector: Option<String>,
+    /// Normalized x in `[0,1]`.
+    pub x: f64,
+    /// Normalized y in `[0,1]`.
+    pub y: f64,
+    /// Normalized width in `(0,1]`.
+    pub width: f64,
+    /// Normalized height in `(0,1]`.
+    pub height: f64,
+}
+
+const fn default_region_active() -> bool {
+    true
+}
+
+impl From<BriefImageRegionInput> for core_brief::BriefImageRegion {
+    fn from(value: BriefImageRegionInput) -> Self {
+        Self {
+            label: value.label,
+            note: value.note,
+            active: value.active,
+            html_selector: value.html_selector,
+            x: value.x,
+            y: value.y,
+            width: value.width,
+            height: value.height,
+        }
+    }
+}
+
+impl BriefImageRegionView {
+    /// Builds a wire region view mapped onto the image's original pixel dimensions.
+    #[must_use]
+    pub fn from_core(
+        id: String,
+        value: &core_brief::BriefImageRegion,
+        image_width: u32,
+        image_height: u32,
+    ) -> Self {
+        let rect = value.pixel_rect(image_width, image_height);
+        Self {
+            id,
+            label: value.label.clone(),
+            note: value.note.clone(),
+            active: value.active,
+            html_selector: value.html_selector.clone(),
+            x: value.x,
+            y: value.y,
+            width: value.width,
+            height: value.height,
+            pixel_x: rect.x,
+            pixel_y: rect.y,
+            pixel_width: rect.width,
+            pixel_height: rect.height,
+        }
+    }
+}
+
+/// Reference image metadata view (never carries binary bytes, storage keys or tokens).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BriefImageView {
+    /// Image attachment id.
+    pub id: String,
+    /// Owning brief.
+    pub brief_id: String,
+    /// Owning project.
+    pub project_id: ProjectId,
+    /// Artifact metadata id holding the private original.
+    pub artifact_id: String,
+    /// Original artifact content hash (`sha256:<hex>`).
+    pub sha256: String,
+    /// Safe display filename.
+    pub filename: String,
+    /// Original MIME type.
+    pub mime: String,
+    /// Original byte size.
+    pub size_bytes: u64,
+    /// Original image width in pixels.
+    pub width: u32,
+    /// Original image height in pixels.
+    pub height: u32,
+    /// Optional display title.
+    pub title: String,
+    /// True when the original artifact is active and its blob verifies.
+    pub available: bool,
+    /// Typed unavailable reason when `available` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    /// True when a preview artifact is active and its blob verifies.
+    pub preview_available: bool,
+    /// Access-checked content URL for on-demand loading of only the selected image.
+    pub content_url: String,
+    /// Access-checked preview URL kept for degraded/fallback display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    /// Active regions mapped to original image pixels.
+    #[serde(default)]
+    pub regions: Vec<BriefImageRegionView>,
+    /// Optimistic revision of image metadata/regions.
+    pub revision: u64,
+    /// Importing account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<AccountId>,
+    /// Import timestamp.
+    pub created_at: Timestamp,
+    /// Last metadata/region update timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Import response for a brief reference image.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BriefImageImportResponse {
+    /// Persisted image metadata view.
+    pub image: BriefImageView,
+    /// True when the same synthesized/content hash was already attached (no duplicate rows).
+    pub deduplicated: bool,
+}
+
+/// `PATCH /api/v1/projects/{project_id}/briefs/{brief_id}/images/{image_id}` request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateBriefImageRequest {
+    /// New optional display title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Replacement active region list (when present, replaces all regions atomically).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regions: Option<Vec<BriefImageRegionInput>>,
+    /// Expected current image revision (alternative to `If-Match`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+impl Validate for UpdateBriefImageRequest {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if self.title.is_none() && self.regions.is_none() {
+            issues.push(ValidationIssue::body(
+                "",
+                "required",
+                "At least one mutable field must be provided.",
+            ));
+        }
+        if let Some(title) = self.title.as_deref() {
+            for error in core_brief::validate_image_title(title) {
+                issues.push(ValidationIssue::body(
+                    error.path(),
+                    error.code(),
+                    error.message(),
+                ));
+            }
+        }
+        if let Some(regions) = &self.regions {
+            let core_regions: Vec<core_brief::BriefImageRegion> = regions
+                .iter()
+                .cloned()
+                .map(core_brief::BriefImageRegion::from)
+                .collect();
+            for error in core_brief::validate_image_regions(&core_regions) {
+                issues.push(ValidationIssue::body(
+                    error.path(),
+                    error.code(),
+                    error.message(),
+                ));
+            }
+        }
+        issues
+    }
 }
 
 /// Brief document read model.

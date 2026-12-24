@@ -15,8 +15,10 @@
 //! Authorization is delegated to [`crate::authz::AccessPolicy`] only; handlers never contain
 //! ad-hoc role matrices. Project creation is allowed for every active authenticated account and
 //! adds the creator as a `manager`; the seeded system role definitions are `orchestrator`,
-//! `programmer`, `reviewer` and `qa` (`is_system = true`), and new projects receive the
-//! default Development team roster (Aria orchestrator, two programmers, reviewer, QA).
+//! `designer`, `programmer`, `reviewer` and `qa` (`is_system = true`), and new projects receive
+//! the default Development team roster (Aria orchestrator, Milo programmer, Nova designer, Vera
+//! reviewer, Quinn QA). Aria is the singleton system-managed Orchestrator and cannot be created
+//! again, disabled, deleted or role-changed.
 //!
 //! Project list visibility: global `owner`/`admin` see all projects; global `member` accounts see
 //! only projects with their membership row. Lists default to active projects and include
@@ -49,10 +51,44 @@ mod handlers_roles;
 pub(crate) mod http;
 pub mod roster;
 mod store;
+pub(crate) use store::{parse_project_role, parse_project_status};
 
 use axum::Router;
 
 use crate::AppState;
+
+/// Normalizes an optional configured model reference to canonical `provider/id#variant` form.
+///
+/// Only whitespace around the reference and its components is normalized; invalid references are
+/// preserved (trimmed) so the worker fails closed with an explicit unavailable-model explanation
+/// instead of silently falling back to another provider/model.
+pub(crate) fn normalize_model_reference(value: Option<&str>) -> Option<String> {
+    let trimmed = value.map(str::trim).filter(|value| !value.is_empty())?;
+    let (reference, variant) = match trimmed.split_once('#') {
+        Some((reference, variant)) => {
+            let variant = variant.trim();
+            if variant.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+            (reference.trim(), Some(variant))
+        }
+        None => (trimmed, None),
+    };
+    let Some((provider, id)) = reference.split_once('/') else {
+        return Some(trimmed.to_owned());
+    };
+    let provider = provider.trim();
+    let id = id.trim();
+    if provider.is_empty() || id.is_empty() {
+        return Some(trimmed.to_owned());
+    }
+    let mut normalized = format!("{provider}/{id}");
+    if let Some(variant) = variant {
+        normalized.push('#');
+        normalized.push_str(variant);
+    }
+    Some(normalized)
+}
 
 /// Returns the projects/memberships/roles/agents router merged by `build_router`.
 pub fn router() -> Router<AppState> {

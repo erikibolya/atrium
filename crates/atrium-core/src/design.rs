@@ -43,6 +43,14 @@ pub const MAX_ACTIVE_RENDER_JOBS_PER_STUDY: u32 = 1;
 pub const MAX_RENDER_INFRA_ATTEMPTS: u32 = 3;
 /// Maximum task-attributable render attempts before requiring human remediation.
 pub const MAX_RENDER_TASK_ATTEMPTS: u32 = 2;
+/// Minimum candidate variants produced by one deterministic design generation job.
+pub const MIN_GENERATION_VARIANTS: usize = 2;
+/// Maximum candidate variants produced by one deterministic design generation job.
+pub const MAX_GENERATION_VARIANTS: usize = 3;
+/// Maximum infrastructure generation attempts before requiring human remediation.
+pub const MAX_GENERATION_INFRA_ATTEMPTS: u32 = 3;
+/// Maximum task-attributable generation attempts before requiring human remediation.
+pub const MAX_GENERATION_TASK_ATTEMPTS: u32 = 2;
 
 /// Kind of principal attempting a human-only Design Studio action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -147,8 +155,10 @@ impl DesignDecisionActor {
 pub enum DesignStudyState {
     /// Brief is editable and awaiting human approval.
     Draft,
-    /// Brief approved; ready to request a render.
+    /// Brief approved; ready to request a render/generation.
     BriefApproved,
+    /// Automatic AI generation is queued/running.
+    Generating,
     /// Render job requested/running.
     Rendering,
     /// Variants are ready for a human decision.
@@ -159,6 +169,8 @@ pub enum DesignStudyState {
     Approved,
     /// A human rejected the study/variants; revision may be requested.
     Rejected,
+    /// Automatic AI generation failed; failure is visible for retry/editing.
+    GenerationFailed,
     /// Study archived/closed; read-only.
     Archived,
 }
@@ -170,11 +182,13 @@ impl DesignStudyState {
         match self {
             Self::Draft => "draft",
             Self::BriefApproved => "brief_approved",
+            Self::Generating => "generating",
             Self::Rendering => "rendering",
             Self::VariantsReady => "variants_ready",
             Self::RevisionRequested => "revision_requested",
             Self::Approved => "approved",
             Self::Rejected => "rejected",
+            Self::GenerationFailed => "generation_failed",
             Self::Archived => "archived",
         }
     }
@@ -185,11 +199,13 @@ impl DesignStudyState {
         match value {
             "draft" => Some(Self::Draft),
             "brief_approved" => Some(Self::BriefApproved),
+            "generating" => Some(Self::Generating),
             "rendering" => Some(Self::Rendering),
             "variants_ready" => Some(Self::VariantsReady),
             "revision_requested" => Some(Self::RevisionRequested),
             "approved" => Some(Self::Approved),
             "rejected" => Some(Self::Rejected),
+            "generation_failed" => Some(Self::GenerationFailed),
             "archived" => Some(Self::Archived),
             _ => None,
         }
@@ -200,11 +216,12 @@ impl DesignStudyState {
     pub const fn legacy_status(self) -> &'static str {
         match self {
             Self::Draft => "draft",
-            Self::BriefApproved | Self::RevisionRequested => "brief_ready",
+            Self::BriefApproved | Self::Generating | Self::RevisionRequested => "brief_ready",
             Self::Rendering => "rendering",
             Self::VariantsReady => "awaiting_decision",
             Self::Approved => "approved",
             Self::Rejected | Self::Archived => "rejected",
+            Self::GenerationFailed => "failed",
         }
     }
 }
@@ -368,6 +385,55 @@ pub enum DesignRenderJobState {
 }
 
 impl DesignRenderJobState {
+    /// Stable `snake_case` label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses a persisted/wire job state.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// True for terminal states.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Design generation job state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignGenerationJobState {
+    /// Waiting for supervisor dispatch / worker claim.
+    Queued,
+    /// Claimed/running on a worker.
+    Running,
+    /// Generated variants persisted.
+    Succeeded,
+    /// Failed with typed failure classification.
+    Failed,
+    /// Cancelled/superseded before completion.
+    Cancelled,
+}
+
+impl DesignGenerationJobState {
     /// Stable `snake_case` label.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -650,7 +716,9 @@ pub const fn can_edit_brief(state: DesignStudyState) -> bool {
         state,
         DesignStudyState::Draft
             | DesignStudyState::BriefApproved
+            | DesignStudyState::Generating
             | DesignStudyState::RevisionRequested
+            | DesignStudyState::GenerationFailed
     )
 }
 
@@ -674,9 +742,14 @@ pub const fn study_transition_allowed(from: DesignStudyState, to: DesignStudySta
     matches!(
         (from, to),
         (DesignStudyState::Draft, DesignStudyState::BriefApproved)
+            | (DesignStudyState::Draft, DesignStudyState::Generating)
             | (DesignStudyState::Draft, DesignStudyState::RevisionRequested)
             | (DesignStudyState::Draft, DesignStudyState::Rejected)
             | (DesignStudyState::Draft, DesignStudyState::Archived)
+            | (
+                DesignStudyState::BriefApproved,
+                DesignStudyState::Generating
+            )
             | (DesignStudyState::BriefApproved, DesignStudyState::Rendering)
             | (
                 DesignStudyState::BriefApproved,
@@ -684,9 +757,49 @@ pub const fn study_transition_allowed(from: DesignStudyState, to: DesignStudySta
             )
             | (DesignStudyState::BriefApproved, DesignStudyState::Rejected)
             | (DesignStudyState::BriefApproved, DesignStudyState::Archived)
+            | (DesignStudyState::Generating, DesignStudyState::Draft)
+            | (
+                DesignStudyState::Generating,
+                DesignStudyState::BriefApproved
+            )
+            | (DesignStudyState::Generating, DesignStudyState::Rendering)
+            | (
+                DesignStudyState::Generating,
+                DesignStudyState::VariantsReady
+            )
+            | (
+                DesignStudyState::Generating,
+                DesignStudyState::RevisionRequested
+            )
+            | (
+                DesignStudyState::Generating,
+                DesignStudyState::GenerationFailed
+            )
+            | (DesignStudyState::Generating, DesignStudyState::Archived)
+            | (DesignStudyState::GenerationFailed, DesignStudyState::Draft)
+            | (
+                DesignStudyState::GenerationFailed,
+                DesignStudyState::BriefApproved
+            )
+            | (
+                DesignStudyState::GenerationFailed,
+                DesignStudyState::Generating
+            )
+            | (
+                DesignStudyState::GenerationFailed,
+                DesignStudyState::RevisionRequested
+            )
+            | (
+                DesignStudyState::GenerationFailed,
+                DesignStudyState::Archived
+            )
             | (DesignStudyState::Rendering, DesignStudyState::BriefApproved)
             | (DesignStudyState::Rendering, DesignStudyState::VariantsReady)
             | (DesignStudyState::Rendering, DesignStudyState::Archived)
+            | (
+                DesignStudyState::VariantsReady,
+                DesignStudyState::Generating
+            )
             | (DesignStudyState::VariantsReady, DesignStudyState::Approved)
             | (DesignStudyState::VariantsReady, DesignStudyState::Rejected)
             | (
@@ -873,7 +986,9 @@ pub fn can_request_render(
 ) -> Result<(), DesignRuleError> {
     if !matches!(
         state,
-        DesignStudyState::BriefApproved | DesignStudyState::RevisionRequested
+        DesignStudyState::BriefApproved
+            | DesignStudyState::Generating
+            | DesignStudyState::RevisionRequested
     ) {
         return Err(DesignRuleError::BriefNotApproved);
     }
@@ -937,7 +1052,10 @@ pub fn evaluate_decision(
 ) -> Result<DecisionOutcome, DesignRuleError> {
     match action {
         DesignDecisionAction::ApproveBrief => {
-            if study_state != DesignStudyState::Draft {
+            if !matches!(
+                study_state,
+                DesignStudyState::Draft | DesignStudyState::Generating
+            ) {
                 return Err(DesignRuleError::InvalidStudyTransition);
             }
             Ok(DecisionOutcome {
@@ -990,8 +1108,10 @@ pub fn evaluate_decision(
                     creates_next_round: false,
                 }),
                 DesignStudyState::BriefApproved
+                | DesignStudyState::Generating
                 | DesignStudyState::VariantsReady
-                | DesignStudyState::Rejected => {
+                | DesignStudyState::Rejected
+                | DesignStudyState::GenerationFailed => {
                     if variant_state.is_some_and(|state| state != DesignVariantState::Ready) {
                         return Err(DesignRuleError::VariantNotReady);
                     }
@@ -1204,6 +1324,243 @@ pub fn can_retry_render_job(
     }
 }
 
+/// Pure design generation job transition table (mirrors render job lifecycle).
+#[must_use]
+#[allow(clippy::unnested_or_patterns)]
+pub const fn generation_job_transition_allowed(
+    from: DesignGenerationJobState,
+    to: DesignGenerationJobState,
+) -> bool {
+    matches!(
+        (from, to),
+        (
+            DesignGenerationJobState::Queued,
+            DesignGenerationJobState::Running
+        ) | (
+            DesignGenerationJobState::Queued,
+            DesignGenerationJobState::Failed
+        ) | (
+            DesignGenerationJobState::Queued,
+            DesignGenerationJobState::Cancelled
+        ) | (
+            DesignGenerationJobState::Running,
+            DesignGenerationJobState::Succeeded
+        ) | (
+            DesignGenerationJobState::Running,
+            DesignGenerationJobState::Failed
+        ) | (
+            DesignGenerationJobState::Running,
+            DesignGenerationJobState::Cancelled
+        ) | (
+            DesignGenerationJobState::Failed,
+            DesignGenerationJobState::Queued
+        ) | (
+            DesignGenerationJobState::Failed,
+            DesignGenerationJobState::Cancelled
+        )
+    )
+}
+
+/// Applies a design generation job state transition.
+///
+/// # Errors
+///
+/// Returns [`DesignRuleError::InvalidRenderJobTransition`] for an invalid transition.
+pub fn transition_generation_job(
+    from: DesignGenerationJobState,
+    to: DesignGenerationJobState,
+) -> Result<DesignGenerationJobState, DesignRuleError> {
+    if generation_job_transition_allowed(from, to) {
+        Ok(to)
+    } else {
+        Err(DesignRuleError::InvalidRenderJobTransition)
+    }
+}
+
+/// Validates a generation failure using the shared core failure rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationFailureReview {
+    /// Normalized error code (unknown codes become `protocol_error`).
+    pub error_code: String,
+    /// Shared failure reason mapped for this code.
+    pub reason: FailureReason,
+    /// Shared failure class (`infrastructure`, `task_attributable`, `configuration`, ...).
+    pub class: FailureClass,
+    /// Advisory retryability reported by worker.
+    pub retryable: bool,
+    /// True when the job may be retried within its classification budget.
+    pub retry_allowed: bool,
+    /// True only for non-infrastructure failures (generation jobs never consume task attempts
+    /// for infrastructure-shaped failures).
+    pub consumes_task_attempt: bool,
+    /// Next job state after this failure.
+    pub next_state: DesignGenerationJobState,
+}
+
+/// Maps a generation/OpenCode error code onto the shared [`FailureReason`].
+#[must_use]
+pub fn map_generation_error_reason(code: &str) -> FailureReason {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "worker_offline" => FailureReason::WorkerOffline,
+        "timeout" | "opencode_timeout" | "lease_expired" | "lease_lost" => FailureReason::Timeout,
+        "worktree_failed" | "worktree_locked" | "worktree_dirty" | "worktree_conflict" => {
+            FailureReason::WorktreeFailed
+        }
+        "sandbox_unavailable"
+        | "sandbox_start_failed"
+        | "sandbox_limit_exceeded"
+        | "oom"
+        | "output_limit" => FailureReason::SandboxUnavailable,
+        "artifact_io_failed" | "hash_mismatch" | "io_failed" => FailureReason::ArtifactIoFailed,
+        "opencode_cancelled" | "opencode_interrupted" | "cancelled" => {
+            FailureReason::Infrastructure
+        }
+        "opencode_config_invalid" | "config_invalid" | "validation_failed" => {
+            FailureReason::ConfigurationFailed
+        }
+        "opencode_failed" | "generation_invalid" | "generation_empty" | "generation_failed" => {
+            FailureReason::OpencodeFailed
+        }
+        "renderer_crash" | "renderer_stale_build" | "protocol_error" | "manifest_invalid" => {
+            FailureReason::RendererEnvironmentFailed
+        }
+        _ => FailureReason::OpencodeOffline,
+    }
+}
+
+/// Returns the expected classification for a generation error code.
+#[must_use]
+pub fn generation_error_expected_classification(code: &str) -> FailureClass {
+    RunFailureClassifier::classify(map_generation_error_reason(code), None)
+}
+
+/// Validates and classifies a design generation failure, then applies bounded retry policy.
+///
+/// Unknown codes or a worker-proposed classification that contradicts the contract mapping are
+/// normalized to `protocol_error` (infrastructure). Infrastructure failures never consume task
+/// attempts. `infra_attempts_after` / `task_attempts_after` are counters after counting this
+/// failure.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn classify_generation_failure(
+    raw_code: &str,
+    proposed_classification: Option<&str>,
+    retryable: bool,
+    infra_attempts_after: u32,
+    max_infra_attempts: u32,
+    task_attempts_after: u32,
+    max_task_attempts: u32,
+) -> GenerationFailureReview {
+    let normalized = raw_code.trim().to_ascii_lowercase();
+    let known = matches!(
+        normalized.as_str(),
+        "worker_offline"
+            | "opencode_offline"
+            | "opencode_http_status"
+            | "opencode_protocol_error"
+            | "opencode_version_mismatch"
+            | "opencode_timeout"
+            | "opencode_cancelled"
+            | "opencode_interrupted"
+            | "opencode_config_invalid"
+            | "opencode_failed"
+            | "timeout"
+            | "lease_expired"
+            | "lease_lost"
+            | "worktree_failed"
+            | "worktree_locked"
+            | "worktree_dirty"
+            | "worktree_conflict"
+            | "sandbox_unavailable"
+            | "sandbox_start_failed"
+            | "sandbox_limit_exceeded"
+            | "oom"
+            | "output_limit"
+            | "artifact_io_failed"
+            | "hash_mismatch"
+            | "io_failed"
+            | "cancelled"
+            | "config_invalid"
+            | "validation_failed"
+            | "generation_invalid"
+            | "generation_empty"
+            | "generation_failed"
+            | "renderer_crash"
+            | "renderer_stale_build"
+            | "protocol_error"
+            | "manifest_invalid"
+    );
+    let mut code = if known {
+        normalized
+    } else {
+        "protocol_error".to_owned()
+    };
+    let expected = generation_error_expected_classification(&code);
+    if let Some(proposed) = proposed_classification {
+        let proposed_lower = proposed.trim().to_ascii_lowercase();
+        let proposed_infrastructure = match proposed_lower.as_str() {
+            "infrastructure" => Some(true),
+            "task" | "task_attributable" | "configuration" => Some(false),
+            _ => None,
+        };
+        if proposed_infrastructure != Some(expected.is_infrastructure()) {
+            "protocol_error".clone_into(&mut code);
+        }
+    }
+    let reason = map_generation_error_reason(&code);
+    let class = RunFailureClassifier::classify(reason, None);
+    let retry_allowed = match class {
+        FailureClass::Infrastructure => infra_attempts_after < max_infra_attempts.max(1),
+        FailureClass::TaskAttributable => task_attempts_after < max_task_attempts.max(1),
+        FailureClass::Configuration | FailureClass::ReviewRejection => false,
+    };
+    let next_state = if retry_allowed {
+        DesignGenerationJobState::Queued
+    } else {
+        DesignGenerationJobState::Failed
+    };
+    GenerationFailureReview {
+        error_code: code,
+        reason,
+        class,
+        retryable,
+        retry_allowed,
+        consumes_task_attempt: class.consumes_agent_attempt(),
+        next_state,
+    }
+}
+
+/// Checks whether an existing failed generation job may be retried by a human.
+///
+/// # Errors
+///
+/// Returns [`DesignRuleError::RenderNotRetryable`] for wrong state, non-retryable failure or
+/// exhausted attempt budgets.
+#[allow(clippy::too_many_arguments)]
+pub fn can_retry_generation_job(
+    state: DesignGenerationJobState,
+    failure_class: Option<FailureClass>,
+    retryable: bool,
+    infra_attempts: u32,
+    max_infra_attempts: u32,
+    task_attempts: u32,
+    max_task_attempts: u32,
+) -> Result<(), DesignRuleError> {
+    if state != DesignGenerationJobState::Failed || !retryable {
+        return Err(DesignRuleError::RenderNotRetryable);
+    }
+    let allowed = match failure_class {
+        Some(FailureClass::Infrastructure) => infra_attempts < max_infra_attempts.max(1),
+        Some(FailureClass::TaskAttributable) => task_attempts < max_task_attempts.max(1),
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(DesignRuleError::RenderNotRetryable)
+    }
+}
+
 /// One artifact reference selected for an implementation handoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffReferenceInput {
@@ -1364,6 +1721,137 @@ pub const fn design_task_never_automerge(kind: TaskKind) -> bool {
     !kind.automerge_permitted()
 }
 
+/// Maximum characters of the persisted origin screen identifier on a Brief-originated study.
+pub const MAX_BRIEF_LINK_SCREEN_CHARS: usize = 64;
+/// Maximum serialized bytes of the persisted Brief selection state.
+pub const MAX_BRIEF_LINK_STATE_BYTES: usize = 8_192;
+/// Default origin screen name used by Brief authoring clients.
+pub const DEFAULT_BRIEF_LINK_SCREEN: &str = "brief_editor";
+
+/// Resolution state of a Design study's link to a Brief document/revision/node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefLinkTargetState {
+    /// Brief is available at the pinned revision and the linked node still exists.
+    Available,
+    /// Brief advanced to a newer revision; the linked node still exists in the head revision.
+    RevisionChanged,
+    /// The linked node was removed from the current Brief head revision.
+    NodeRemoved,
+    /// The Brief target is archived, deleted or not visible in the study project.
+    TargetMissing,
+}
+
+impl BriefLinkTargetState {
+    /// Stable `snake_case` label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::RevisionChanged => "revision_changed",
+            Self::NodeRemoved => "node_removed",
+            Self::TargetMissing => "target_missing",
+        }
+    }
+
+    /// Parses a persisted/wire label.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "available" => Some(Self::Available),
+            "revision_changed" => Some(Self::RevisionChanged),
+            "node_removed" => Some(Self::NodeRemoved),
+            "target_missing" => Some(Self::TargetMissing),
+            _ => None,
+        }
+    }
+
+    /// True when the target cannot be opened and the UI must offer a safe project fallback.
+    #[must_use]
+    pub const fn is_broken(self) -> bool {
+        matches!(self, Self::NodeRemoved | Self::TargetMissing)
+    }
+}
+
+/// Facts used to resolve a persisted Design study -> Brief link.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BriefLinkResolutionInput {
+    /// True when the Brief head row exists in the study project.
+    pub head_exists: bool,
+    /// True when the Brief head row is soft-archived.
+    pub head_archived: bool,
+    /// Current Brief head revision when the head exists.
+    pub head_revision: Option<u64>,
+    /// Revision pinned when the study was created.
+    pub pinned_revision: u64,
+    /// True when the linked node exists in the pinned immutable revision snapshot.
+    pub pinned_node_exists: bool,
+    /// True when the linked node exists in the current Brief head revision.
+    pub current_node_exists: bool,
+}
+
+/// Deterministic link resolution result (pure; no I/O).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BriefLinkResolution {
+    /// Target state used by clients to choose navigation vs safe fallback.
+    pub target_state: BriefLinkTargetState,
+    /// True when the Brief head revision differs from the pinned revision.
+    pub revision_changed: bool,
+    /// True when the linked node exists in the pinned revision snapshot.
+    pub node_present_at_revision: bool,
+    /// True when the linked node exists in the current Brief head revision.
+    pub node_present_current: bool,
+    /// True when navigation should fall back to project content.
+    pub broken: bool,
+    /// True when the target can be opened (available or revision changed with node present).
+    pub target_available: bool,
+}
+
+/// Resolves a Brief link deterministically, including revision change and removed target cases.
+#[must_use]
+pub fn resolve_brief_link(input: BriefLinkResolutionInput) -> BriefLinkResolution {
+    let revision_changed = input.head_exists
+        && !input.head_archived
+        && input
+            .head_revision
+            .is_some_and(|revision| revision != input.pinned_revision);
+    let head_available = input.head_exists && !input.head_archived;
+    let node_present_at_revision = input.pinned_node_exists;
+    let node_present_current = head_available && input.current_node_exists;
+    let target_state = if !head_available || !input.pinned_node_exists {
+        BriefLinkTargetState::TargetMissing
+    } else if !node_present_current {
+        BriefLinkTargetState::NodeRemoved
+    } else if revision_changed {
+        BriefLinkTargetState::RevisionChanged
+    } else {
+        BriefLinkTargetState::Available
+    };
+    let broken = target_state.is_broken();
+    BriefLinkResolution {
+        target_state,
+        revision_changed,
+        node_present_at_revision,
+        node_present_current,
+        broken,
+        target_available: !broken,
+    }
+}
+
+/// Returns true when a persisted origin screen identifier is safe and bounded.
+#[must_use]
+pub fn is_valid_brief_link_screen(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed == value
+        && trimmed.chars().count() <= MAX_BRIEF_LINK_SCREEN_CHARS
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1426,7 +1914,10 @@ mod tests {
         );
         assert!(can_edit_brief(DesignStudyState::Draft));
         assert!(can_edit_brief(DesignStudyState::BriefApproved));
+        assert!(can_edit_brief(DesignStudyState::Generating));
+        assert!(can_edit_brief(DesignStudyState::GenerationFailed));
         assert!(can_edit_brief(DesignStudyState::RevisionRequested));
+        assert!(can_edit_brief(DesignStudyState::Generating));
         assert!(!can_edit_brief(DesignStudyState::Rendering));
         assert!(!can_edit_brief(DesignStudyState::Approved));
         assert_eq!(
@@ -1441,16 +1932,18 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unnested_or_patterns)]
+    #[allow(clippy::unnested_or_patterns, clippy::too_many_lines)]
     fn study_transition_matrix_enforces_human_flow() {
         let states = [
             DesignStudyState::Draft,
             DesignStudyState::BriefApproved,
+            DesignStudyState::Generating,
             DesignStudyState::Rendering,
             DesignStudyState::VariantsReady,
             DesignStudyState::RevisionRequested,
             DesignStudyState::Approved,
             DesignStudyState::Rejected,
+            DesignStudyState::GenerationFailed,
             DesignStudyState::Archived,
         ];
         for state in states {
@@ -1458,9 +1951,14 @@ mod tests {
                 let expected = matches!(
                     (state, target),
                     (DesignStudyState::Draft, DesignStudyState::BriefApproved)
+                        | (DesignStudyState::Draft, DesignStudyState::Generating)
                         | (DesignStudyState::Draft, DesignStudyState::RevisionRequested)
                         | (DesignStudyState::Draft, DesignStudyState::Rejected)
                         | (DesignStudyState::Draft, DesignStudyState::Archived)
+                        | (
+                            DesignStudyState::BriefApproved,
+                            DesignStudyState::Generating
+                        )
                         | (DesignStudyState::BriefApproved, DesignStudyState::Rendering)
                         | (
                             DesignStudyState::BriefApproved,
@@ -1468,9 +1966,49 @@ mod tests {
                         )
                         | (DesignStudyState::BriefApproved, DesignStudyState::Rejected)
                         | (DesignStudyState::BriefApproved, DesignStudyState::Archived)
+                        | (DesignStudyState::Generating, DesignStudyState::Draft)
+                        | (
+                            DesignStudyState::Generating,
+                            DesignStudyState::BriefApproved
+                        )
+                        | (DesignStudyState::Generating, DesignStudyState::Rendering)
+                        | (
+                            DesignStudyState::Generating,
+                            DesignStudyState::VariantsReady
+                        )
+                        | (
+                            DesignStudyState::Generating,
+                            DesignStudyState::RevisionRequested
+                        )
+                        | (
+                            DesignStudyState::Generating,
+                            DesignStudyState::GenerationFailed
+                        )
+                        | (DesignStudyState::Generating, DesignStudyState::Archived)
+                        | (DesignStudyState::GenerationFailed, DesignStudyState::Draft)
+                        | (
+                            DesignStudyState::GenerationFailed,
+                            DesignStudyState::BriefApproved
+                        )
+                        | (
+                            DesignStudyState::GenerationFailed,
+                            DesignStudyState::Generating
+                        )
+                        | (
+                            DesignStudyState::GenerationFailed,
+                            DesignStudyState::RevisionRequested
+                        )
+                        | (
+                            DesignStudyState::GenerationFailed,
+                            DesignStudyState::Archived
+                        )
                         | (DesignStudyState::Rendering, DesignStudyState::BriefApproved)
                         | (DesignStudyState::Rendering, DesignStudyState::VariantsReady)
                         | (DesignStudyState::Rendering, DesignStudyState::Archived)
+                        | (
+                            DesignStudyState::VariantsReady,
+                            DesignStudyState::Generating
+                        )
                         | (DesignStudyState::VariantsReady, DesignStudyState::Approved)
                         | (DesignStudyState::VariantsReady, DesignStudyState::Rejected)
                         | (
@@ -1790,6 +2328,106 @@ mod tests {
     }
 
     #[test]
+    fn generation_failure_classification_matches_shared_rules() {
+        let offline = classify_generation_failure(
+            "opencode_offline",
+            Some("infrastructure"),
+            true,
+            1,
+            MAX_GENERATION_INFRA_ATTEMPTS,
+            0,
+            MAX_GENERATION_TASK_ATTEMPTS,
+        );
+        assert_eq!(offline.class, FailureClass::Infrastructure);
+        assert!(offline.retry_allowed);
+        assert_eq!(offline.next_state, DesignGenerationJobState::Queued);
+        assert!(!offline.consumes_task_attempt);
+
+        let timeout = classify_generation_failure(
+            "opencode_timeout",
+            Some("task"),
+            true,
+            1,
+            MAX_GENERATION_INFRA_ATTEMPTS,
+            0,
+            MAX_GENERATION_TASK_ATTEMPTS,
+        );
+        assert_eq!(timeout.error_code, "protocol_error");
+        assert_eq!(timeout.class, FailureClass::Infrastructure);
+
+        let worktree = classify_generation_failure(
+            "worktree_failed",
+            None,
+            true,
+            1,
+            MAX_GENERATION_INFRA_ATTEMPTS,
+            0,
+            MAX_GENERATION_TASK_ATTEMPTS,
+        );
+        assert_eq!(worktree.class, FailureClass::Infrastructure);
+        assert!(worktree.retry_allowed);
+
+        let agent = classify_generation_failure(
+            "opencode_failed",
+            Some("task"),
+            true,
+            0,
+            MAX_GENERATION_INFRA_ATTEMPTS,
+            1,
+            MAX_GENERATION_TASK_ATTEMPTS,
+        );
+        assert_eq!(agent.class, FailureClass::TaskAttributable);
+        assert!(agent.retry_allowed);
+        assert!(agent.consumes_task_attempt);
+
+        let config = classify_generation_failure(
+            "opencode_config_invalid",
+            Some("task"),
+            false,
+            0,
+            MAX_GENERATION_INFRA_ATTEMPTS,
+            1,
+            MAX_GENERATION_TASK_ATTEMPTS,
+        );
+        assert_eq!(config.class, FailureClass::Configuration);
+        assert!(!config.retry_allowed);
+        assert_eq!(config.next_state, DesignGenerationJobState::Failed);
+
+        let exhausted = classify_generation_failure(
+            "opencode_offline",
+            Some("infrastructure"),
+            true,
+            MAX_GENERATION_INFRA_ATTEMPTS,
+            MAX_GENERATION_INFRA_ATTEMPTS,
+            0,
+            MAX_GENERATION_TASK_ATTEMPTS,
+        );
+        assert!(!exhausted.retry_allowed);
+        assert_eq!(exhausted.next_state, DesignGenerationJobState::Failed);
+
+        assert!(generation_job_transition_allowed(
+            DesignGenerationJobState::Queued,
+            DesignGenerationJobState::Running
+        ));
+        assert!(!generation_job_transition_allowed(
+            DesignGenerationJobState::Succeeded,
+            DesignGenerationJobState::Running
+        ));
+        assert!(
+            can_retry_generation_job(
+                DesignGenerationJobState::Failed,
+                Some(FailureClass::Infrastructure),
+                true,
+                1,
+                MAX_GENERATION_INFRA_ATTEMPTS,
+                0,
+                MAX_GENERATION_TASK_ATTEMPTS
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn handoff_plan_requires_approval_and_never_enqueues_merge() {
         let input = ImplementationHandoffInput {
             study_title: "Checkout".to_owned(),
@@ -1842,5 +2480,81 @@ mod tests {
         assert!(!TaskKind::DesignStudy.automerge_permitted());
         assert!(design_task_never_automerge(TaskKind::DesignStudy));
         assert!(design_task_never_automerge(TaskKind::Audit));
+    }
+
+    #[test]
+    fn brief_link_resolution_handles_revision_removal_and_missing_target() {
+        let available = resolve_brief_link(BriefLinkResolutionInput {
+            head_exists: true,
+            head_archived: false,
+            head_revision: Some(2),
+            pinned_revision: 2,
+            pinned_node_exists: true,
+            current_node_exists: true,
+        });
+        assert_eq!(available.target_state, BriefLinkTargetState::Available);
+        assert!(!available.revision_changed);
+        assert!(available.target_available);
+        assert!(!available.broken);
+
+        let changed = resolve_brief_link(BriefLinkResolutionInput {
+            head_exists: true,
+            head_archived: false,
+            head_revision: Some(3),
+            pinned_revision: 2,
+            pinned_node_exists: true,
+            current_node_exists: true,
+        });
+        assert_eq!(changed.target_state, BriefLinkTargetState::RevisionChanged);
+        assert!(changed.revision_changed);
+        assert!(changed.node_present_at_revision);
+        assert!(changed.node_present_current);
+        assert!(changed.target_available);
+        assert!(!changed.broken);
+
+        let removed = resolve_brief_link(BriefLinkResolutionInput {
+            head_exists: true,
+            head_archived: false,
+            head_revision: Some(3),
+            pinned_revision: 2,
+            pinned_node_exists: true,
+            current_node_exists: false,
+        });
+        assert_eq!(removed.target_state, BriefLinkTargetState::NodeRemoved);
+        assert!(removed.revision_changed);
+        assert!(removed.node_present_at_revision);
+        assert!(!removed.node_present_current);
+        assert!(removed.broken);
+        assert!(!removed.target_available);
+
+        let archived = resolve_brief_link(BriefLinkResolutionInput {
+            head_exists: true,
+            head_archived: true,
+            head_revision: Some(2),
+            pinned_revision: 2,
+            pinned_node_exists: true,
+            current_node_exists: true,
+        });
+        assert_eq!(archived.target_state, BriefLinkTargetState::TargetMissing);
+        assert!(archived.broken);
+        assert!(!archived.target_available);
+
+        let missing = resolve_brief_link(BriefLinkResolutionInput {
+            head_exists: false,
+            head_archived: false,
+            head_revision: None,
+            pinned_revision: 2,
+            pinned_node_exists: false,
+            current_node_exists: false,
+        });
+        assert_eq!(missing.target_state, BriefLinkTargetState::TargetMissing);
+        assert!(!missing.revision_changed);
+        assert!(missing.broken);
+
+        assert!(is_valid_brief_link_screen("brief_editor"));
+        assert!(is_valid_brief_link_screen("brief:canvas"));
+        assert!(!is_valid_brief_link_screen(""));
+        assert!(!is_valid_brief_link_screen("brief editor"));
+        assert!(!is_valid_brief_link_screen(&"x".repeat(65)));
     }
 }

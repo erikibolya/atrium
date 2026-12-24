@@ -23,7 +23,9 @@ pub mod budgets;
 pub mod config;
 pub mod db;
 pub mod design;
+pub mod environments;
 pub mod error;
+pub mod escalation;
 pub mod events_api;
 pub mod feedback;
 pub mod health;
@@ -32,6 +34,7 @@ pub mod knowledge;
 pub mod lifecycle;
 pub mod mcp;
 pub mod metrics;
+pub mod model_defaults;
 pub mod observability;
 pub mod ops_actions;
 pub mod ops_admin;
@@ -42,6 +45,7 @@ pub mod preferences;
 pub mod preview;
 pub mod projects;
 pub mod queue;
+mod quota;
 pub mod remediation_chat;
 pub mod review;
 pub mod runs;
@@ -75,6 +79,7 @@ pub struct AppState {
     artifacts: Arc<artifacts::ArtifactStore>,
     sse_config: events_api::SseConfig,
     worker_completion_hook: Arc<dyn queue::CommandCompletionHook>,
+    environment_providers: Arc<environments::EnvironmentProviderRegistry>,
 }
 
 impl AppState {
@@ -114,6 +119,7 @@ impl AppState {
             worker_completion_hook: Arc::new(
                 orchestrator_completion::OrchestratorCompletionHook::new(),
             ),
+            environment_providers: Arc::new(environments::EnvironmentProviderRegistry::default()),
         }
     }
 
@@ -167,6 +173,22 @@ impl AppState {
         self.worker_completion_hook.as_ref()
     }
 
+    /// Returns the isolated deployment provider registry used for environment deployments.
+    #[must_use]
+    pub fn environment_providers(&self) -> &environments::EnvironmentProviderRegistry {
+        self.environment_providers.as_ref()
+    }
+
+    /// Replaces the deployment provider registry (tests use deterministic fake/Gitea fixtures).
+    #[must_use]
+    pub fn with_environment_providers(
+        mut self,
+        providers: environments::EnvironmentProviderRegistry,
+    ) -> Self {
+        self.environment_providers = Arc::new(providers);
+        self
+    }
+
     /// Installs the P2-06 run/review completion hook (tests may inject a stub hook).
     #[must_use]
     pub fn with_worker_completion_hook(
@@ -199,6 +221,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(projects::router())
         .merge(teams::router())
         .merge(schedule::router())
+        .merge(supervisor::router())
         .merge(autonomy::router())
         .merge(tokens::router())
         .merge(api::router())
@@ -209,6 +232,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(brief::router())
         .merge(brief_links::router())
         .merge(budgets::router())
+        .merge(quota::router())
         .merge(temporary_boosts::router())
         .merge(feedback::router())
         .merge(lifecycle::router())
@@ -217,10 +241,12 @@ pub fn build_router(state: AppState) -> Router {
         .merge(remediation_chat::router())
         .merge(metrics::router())
         .merge(updates::router())
+        .merge(environments::router())
         .merge(mcp::router())
         .merge(design::router())
         .merge(visual::router())
         .merge(preferences::router())
+        .merge(model_defaults::router())
         .merge(preview::router())
         .merge(visual_proof::router())
         .merge(ops_api::router())

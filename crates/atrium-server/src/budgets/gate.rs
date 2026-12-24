@@ -73,6 +73,18 @@ pub struct GateRequest {
     pub now: OffsetDateTime,
     /// Optional caller-supplied cost/token reservation estimate.
     pub reservation: SpendAmount,
+    /// Whether the reservation cost is known (false preserves unknown vs zero price).
+    pub reservation_cost_known: bool,
+    /// Whether the reservation token estimate is known.
+    pub reservation_tokens_known: bool,
+    /// Reservation phase (`run`, `agent`, `reviewer`, `design`).
+    pub reservation_phase: &'static str,
+    /// Optional run associated with the reservation at acquisition time.
+    pub reservation_run_id: Option<Uuid>,
+    /// Optional design generation job associated with a task-independent reservation.
+    pub reservation_design_generation_job_id: Option<Uuid>,
+    /// Task-independent screenshot discussion command.
+    pub capture_command_id: Option<Uuid>,
     /// Optional idempotency key for the reservation record.
     pub reservation_key: Option<String>,
     /// Reservation lifetime before automatic release.
@@ -92,6 +104,12 @@ impl GateRequest {
             task_id: None,
             now,
             reservation: SpendAmount::ZERO,
+            reservation_cost_known: true,
+            reservation_tokens_known: true,
+            reservation_phase: "run",
+            reservation_run_id: None,
+            reservation_design_generation_job_id: None,
+            capture_command_id: None,
             reservation_key: None,
             reservation_ttl: DEFAULT_RESERVATION_TTL,
             unknown_policy: UnknownCostPolicy::default(),
@@ -115,6 +133,61 @@ impl GateRequest {
     ) -> Self {
         self.reservation = reservation;
         self.reservation_key = reservation_key;
+        self
+    }
+
+    /// Attaches a model-call estimate (including review) and preserves known vs unknown price.
+    #[must_use]
+    pub fn with_call_estimate(
+        mut self,
+        estimate: &atrium_core::budget::ModelCallEstimate,
+        reservation_key: Option<String>,
+    ) -> Self {
+        self.reservation = estimate.reservation_amount();
+        self.reservation_cost_known = estimate.cost_known();
+        self.reservation_tokens_known = estimate.tokens_known;
+        self.reservation_phase = estimate.phase.as_str();
+        self.reservation_key = reservation_key;
+        self
+    }
+
+    /// Attaches a whole-run estimate (agent plus optional reviewer) and preserves known/unknown.
+    #[must_use]
+    pub fn with_run_estimate(
+        mut self,
+        estimate: &atrium_core::budget::RunBudgetEstimate,
+        reservation_run_id: Option<Uuid>,
+        reservation_key: Option<String>,
+    ) -> Self {
+        self.reservation = estimate.reservation_amount();
+        self.reservation_cost_known = estimate.cost_known;
+        self.reservation_tokens_known = estimate.tokens_known;
+        self.reservation_phase = "run";
+        self.reservation_run_id = reservation_run_id;
+        self.reservation_key = reservation_key;
+        self
+    }
+
+    /// Attaches a design generation job owning a task-independent reservation.
+    #[must_use]
+    pub fn with_design_generation_job(mut self, design_generation_job_id: Uuid) -> Self {
+        self.reservation_design_generation_job_id = Some(design_generation_job_id);
+        self
+    }
+
+    /// Overrides reservation metadata (known flags, phase, run id).
+    #[must_use]
+    pub fn with_reservation_metadata(
+        mut self,
+        cost_known: bool,
+        tokens_known: bool,
+        phase: &'static str,
+        run_id: Option<Uuid>,
+    ) -> Self {
+        self.reservation_cost_known = cost_known;
+        self.reservation_tokens_known = tokens_known;
+        self.reservation_phase = phase;
+        self.reservation_run_id = run_id;
         self
     }
 
@@ -309,11 +382,36 @@ fn unix_millis_of(value: OffsetDateTime) -> i64 {
     i64::try_from(value.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
 }
 
+/// Locks the project row to serialize budget admissions with usage settlement.
+///
+/// Admissions hold this row lock while reading spend and active reservations, so every
+/// settlement path that records spend and consumes a reservation must take the same lock before
+/// touching either table. Without it, an admission could observe pre-settlement spend and a
+/// post-settlement consumed reservation in one transaction and over-admit capacity. Unlike
+/// [`lock_project_active`], archived projects remain settleable so late actual usage is never
+/// dropped.
+pub(crate) async fn lock_project_budget_serialization_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+) -> Result<(), BudgetError> {
+    let row = sqlx::query("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(project_id)
+        .fetch_optional(tx.as_mut())
+        .await?;
+    if row.is_none() {
+        return Err(BudgetError::NotFound("project"));
+    }
+    Ok(())
+}
+
 async fn lock_project_active(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
 ) -> Result<(), BudgetError> {
-    let row = sqlx::query("SELECT status FROM projects WHERE id = $1 FOR UPDATE")
+    // Serialize budget admissions/expiry sweeps without blocking foreign-key KEY SHARE locks from
+    // concurrent audit/event inserts on the same project row (FOR UPDATE would deadlock when a
+    // design claim holds a reservation and then inserts its claim audit row).
+    let row = sqlx::query("SELECT status FROM projects WHERE id = $1 FOR NO KEY UPDATE")
         .bind(project_id)
         .fetch_optional(tx.as_mut())
         .await?;
@@ -327,32 +425,56 @@ async fn lock_project_active(
     Ok(())
 }
 
+/// Predicate (over alias `r`) matching reservations that may be released: active rows plus
+/// provisionally consumed generic-delivery rows whose link is still ambiguous because another
+/// unclaimed same-phase reservation for the same run (or unbound task scope) could own the
+/// generic spend row. Confirmed consumed rows stay completed.
+const RELEASABLE_RESERVATION_PREDICATE: &str = "(r.status = 'active' OR (r.status = 'consumed' \
+    AND r.spend_link_provisional = true \
+    AND EXISTS ( \
+        SELECT 1 FROM budget_reservations other \
+        JOIN spend_ledger s ON s.id = r.spend_entry_id \
+        WHERE other.project_id = r.project_id \
+          AND (other.run_id = r.run_id \
+               OR (r.task_id IS NOT NULL AND other.task_id = r.task_id \
+                   AND other.run_id IS NULL \
+                   AND other.reservation_key NOT LIKE 'run-estimate:%')) \
+          AND other.reservation_key <> r.reservation_key \
+          AND other.status IN ('active', 'consumed', 'released') \
+          AND other.spend_entry_id IS NULL \
+          AND other.phase <> 'design' \
+          AND ((s.source = 'reviewer_usage' AND other.phase IN ('reviewer', 'run')) \
+               OR (s.source = 'run_usage' AND other.phase IN ('agent', 'run')) \
+               OR (s.source NOT IN ('reviewer_usage', 'run_usage') \
+                   AND other.phase = r.phase)))))";
+
 async fn release_expired_reservations_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<(), BudgetError> {
-    sqlx::query(
-        "UPDATE budget_reservations \
+    let sql = format!(
+        "UPDATE budget_reservations AS r \
          SET status = 'released', released_reason = 'expired', released_at = $2, updated_at = $2 \
-         WHERE project_id = $1 AND status = 'active' \
-           AND expires_at IS NOT NULL AND expires_at <= $2",
-    )
-    .bind(project_id)
-    .bind(now)
-    .execute(tx.as_mut())
-    .await?;
+         WHERE r.project_id = $1 AND {RELEASABLE_RESERVATION_PREDICATE} \
+           AND r.expires_at IS NOT NULL AND r.expires_at <= $2"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(now)
+        .execute(tx.as_mut())
+        .await?;
     Ok(())
 }
 
-struct GateComputation {
-    spend: BudgetSpendSnapshot,
-    evaluation: BudgetGateEvaluation,
-    boost_summary: BoostWindowSummary,
+pub(crate) struct GateComputation {
+    pub(crate) spend: BudgetSpendSnapshot,
+    pub(crate) evaluation: BudgetGateEvaluation,
+    pub(crate) boost_summary: BoostWindowSummary,
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn compute_gate_in_tx(
+pub(crate) async fn compute_gate_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     task_id: Option<Uuid>,
@@ -684,6 +806,23 @@ pub async fn gate_and_reserve_in_tx(
     )
     .await?;
 
+    if let Some(command) = request.capture_command_id {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM worker_commands c JOIN capture_turns t ON t.command_id=c.id
+             WHERE c.id=$1 AND c.project_id=$2 AND c.kind='capture.chat')",
+        ).bind(command).bind(request.project_id).fetch_one(tx.as_mut()).await?;
+        if !valid
+            || request.task_id.is_some()
+            || request.reservation_design_generation_job_id.is_some()
+            || request.reservation_run_id.is_some()
+            || request.reservation_phase != "capture"
+            || request.reservation_key.as_deref() != Some(format!("capture:{command}").as_str())
+        {
+            return Err(BudgetError::Validation("Invalid capture reservation."));
+        }
+    } else if request.reservation_phase == "capture" {
+        return Err(BudgetError::Validation("Missing capture command."));
+    }
     let mut reused_reservation_id: Option<Uuid> = None;
     let mut candidate = request.reservation;
     if let Some(key) = request.reservation_key.as_deref() {
@@ -694,7 +833,8 @@ pub async fn gate_and_reserve_in_tx(
             ));
         }
         let existing = sqlx::query(
-            "SELECT id, status, task_id FROM budget_reservations \
+            "SELECT id, status, task_id, run_id, design_generation_job_id, phase, cost_micros, \
+                    tokens, cost_known, tokens_known FROM budget_reservations \
              WHERE project_id = $1 AND reservation_key = $2 FOR UPDATE",
         )
         .bind(request.project_id)
@@ -704,17 +844,46 @@ pub async fn gate_and_reserve_in_tx(
         if let Some(row) = existing {
             let id: Uuid = row.try_get("id")?;
             let status: String = row.try_get("status")?;
-            let existing_task: Uuid = row.try_get("task_id")?;
+            let existing_task: Option<Uuid> = row.try_get("task_id")?;
+            let existing_run: Option<Uuid> = row.try_get("run_id")?;
+            let existing_design_job: Option<Uuid> = row.try_get("design_generation_job_id")?;
+            let existing_phase: String = row.try_get("phase")?;
+            let existing_cost: i64 = row.try_get("cost_micros")?;
+            let existing_tokens: i64 = row.try_get("tokens")?;
+            let existing_cost_known: bool = row.try_get("cost_known")?;
+            let existing_tokens_known: bool = row.try_get("tokens_known")?;
             if status != "active" {
                 return Err(BudgetError::Conflict(
                     "Reservation key was already used for a released reservation.",
                 ));
             }
-            if let Some(task_id) = request.task_id
-                && task_id != existing_task
-            {
+            if existing_task != request.task_id {
                 return Err(BudgetError::Conflict(
                     "Reservation key belongs to a different task.",
+                ));
+            }
+            if existing_run != request.reservation_run_id {
+                return Err(BudgetError::Conflict(
+                    "Reservation key belongs to a different run.",
+                ));
+            }
+            if existing_design_job != request.reservation_design_generation_job_id {
+                return Err(BudgetError::Conflict(
+                    "Reservation key belongs to a different design generation job.",
+                ));
+            }
+            let expected_cost = i64::try_from(candidate.cost_micros)
+                .map_err(|_| BudgetError::Validation("Reservation cost is out of range."))?;
+            let expected_tokens = i64::try_from(candidate.total_tokens())
+                .map_err(|_| BudgetError::Validation("Reservation tokens are out of range."))?;
+            if existing_phase != request.reservation_phase
+                || existing_cost != expected_cost
+                || existing_tokens != expected_tokens
+                || existing_cost_known != request.reservation_cost_known
+                || existing_tokens_known != request.reservation_tokens_known
+            {
+                return Err(BudgetError::IdempotencyConflict(
+                    "Reservation key was reused with a conflicting payload.",
                 ));
             }
             reused_reservation_id = Some(id);
@@ -723,15 +892,30 @@ pub async fn gate_and_reserve_in_tx(
     }
     let needs_new_reservation = reused_reservation_id.is_none()
         && (request.reservation_key.is_some() || !candidate.is_zero());
-    if needs_new_reservation && request.task_id.is_none() {
+    if needs_new_reservation && request.task_id.is_none() && request.reservation_key.is_none() {
         return Err(BudgetError::Validation(
-            "Budget reservations require a task id.",
+            "Task-independent budget reservations require an idempotency key.",
+        ));
+    }
+    if needs_new_reservation
+        && request.task_id.is_none()
+        && request.reservation_design_generation_job_id.is_none()
+        && request.capture_command_id.is_none()
+    {
+        return Err(BudgetError::Validation(
+            "Task-independent budget reservations require a design or capture job.",
         ));
     }
     if request.reservation_ttl.is_negative() {
         return Err(BudgetError::Validation(
             "Reservation TTL must not be negative.",
         ));
+    }
+    if !matches!(
+        request.reservation_phase,
+        "run" | "agent" | "reviewer" | "design" | "capture"
+    ) {
+        return Err(BudgetError::Validation("Unknown reservation phase."));
     }
 
     let computation = compute_gate_in_tx(
@@ -747,15 +931,11 @@ pub async fn gate_and_reserve_in_tx(
 
     let mut reservation_id = reused_reservation_id;
     if computation.evaluation.is_allowed() && needs_new_reservation {
-        let Some(task_id) = request.task_id else {
-            return Err(BudgetError::Validation(
-                "Budget reservations require a task id.",
-            ));
+        let key = match (request.reservation_key.as_deref(), request.task_id) {
+            (Some(value), _) => value.trim().to_owned(),
+            (None, Some(task_id)) => format!("gate:{task_id}:{}", Uuid::now_v7()),
+            (None, None) => format!("gate:project:{}:{}", request.project_id, Uuid::now_v7()),
         };
-        let key = request.reservation_key.as_deref().map_or_else(
-            || format!("gate:{task_id}:{}", Uuid::now_v7()),
-            |value| value.trim().to_owned(),
-        );
         let cost_micros = i64::try_from(candidate.cost_micros)
             .map_err(|_| BudgetError::Validation("Reservation cost is out of range."))?;
         let tokens = i64::try_from(candidate.total_tokens())
@@ -770,18 +950,25 @@ pub async fn gate_and_reserve_in_tx(
         let id = Uuid::now_v7();
         let insert = sqlx::query(
             "INSERT INTO budget_reservations \
-                (id, project_id, task_id, reservation_key, cost_micros, tokens, status, \
-                 expires_at, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $8)",
+                (id, project_id, task_id, design_generation_job_id, run_id, reservation_key, \
+                 phase, cost_micros, tokens, cost_known, tokens_known, status, expires_at, \
+                 created_at, updated_at, capture_command_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', $12, $13, $13, $14)",
         )
         .bind(id)
         .bind(request.project_id)
-        .bind(task_id)
+        .bind(request.task_id)
+        .bind(request.reservation_design_generation_job_id)
+        .bind(request.reservation_run_id)
         .bind(&key)
+        .bind(request.reservation_phase)
         .bind(cost_micros)
         .bind(tokens)
+        .bind(request.reservation_cost_known)
+        .bind(request.reservation_tokens_known)
         .bind(expires_at)
         .bind(request.now)
+        .bind(request.capture_command_id)
         .execute(tx.as_mut())
         .await;
         match insert {
@@ -848,17 +1035,146 @@ pub async fn release_reservation_in_tx(
             "Unknown reservation release reason.",
         ));
     }
-    let result = sqlx::query(
-        "UPDATE budget_reservations \
+    let sql = format!(
+        "UPDATE budget_reservations AS r \
          SET status = 'released', released_reason = $2, released_at = $3, updated_at = $3 \
-         WHERE reservation_key = $1 AND status = 'active'",
-    )
-    .bind(key)
-    .bind(reason)
-    .bind(now)
-    .execute(tx.as_mut())
-    .await?;
+         WHERE r.reservation_key = $1 AND {RELEASABLE_RESERVATION_PREDICATE}"
+    );
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(key)
+        .bind(reason)
+        .bind(now)
+        .execute(tx.as_mut())
+        .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Releases all active reservations for a task with a valid release reason (idempotent).
+///
+/// Returns the number of rows transitioned from `active` to `released`.
+///
+/// # Errors
+///
+/// Returns validation or database errors.
+pub async fn release_reservations_for_task_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: Uuid,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Result<u64, BudgetError> {
+    if !matches!(reason, "released" | "cancelled" | "completed" | "expired") {
+        return Err(BudgetError::Validation(
+            "Unknown reservation release reason.",
+        ));
+    }
+    let sql = format!(
+        "UPDATE budget_reservations AS r \
+         SET status = 'released', released_reason = $2, released_at = $3, updated_at = $3 \
+         WHERE r.task_id = $1 AND {RELEASABLE_RESERVATION_PREDICATE}"
+    );
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(task_id)
+        .bind(reason)
+        .bind(now)
+        .execute(tx.as_mut())
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// Releases all active reservations for a run with a valid release reason (idempotent).
+///
+/// # Errors
+///
+/// Returns validation or database errors.
+pub async fn release_reservations_for_run_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    run_id: Uuid,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Result<u64, BudgetError> {
+    if !matches!(reason, "released" | "cancelled" | "completed" | "expired") {
+        return Err(BudgetError::Validation(
+            "Unknown reservation release reason.",
+        ));
+    }
+    let sql = format!(
+        "UPDATE budget_reservations AS r \
+         SET status = 'released', released_reason = $2, released_at = $3, updated_at = $3 \
+         WHERE r.run_id = $1 AND {RELEASABLE_RESERVATION_PREDICATE}"
+    );
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(run_id)
+        .bind(reason)
+        .bind(now)
+        .execute(tx.as_mut())
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// Releases only the reservations owned by a run or its unclaimed `run_task` command.
+/// Claim binds the admission estimate to the run. Until then, only the unbound run
+/// estimate belongs to this command. A linked design job, a separate model call or
+/// a later attempt can share the task id and must keep its own reservation.
+/// Whole-task cancellation uses [`release_reservations_for_task_in_tx`] instead.
+///
+/// # Errors
+///
+/// Returns validation or database errors.
+pub async fn release_reservations_for_scope_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: Option<Uuid>,
+    run_id: Option<Uuid>,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Result<u64, BudgetError> {
+    if !matches!(reason, "released" | "cancelled" | "completed" | "expired") {
+        return Err(BudgetError::Validation(
+            "Unknown reservation release reason.",
+        ));
+    }
+    let sql = format!(
+        "UPDATE budget_reservations AS r \
+         SET status = 'released', released_reason = $1, released_at = $2, updated_at = $2 \
+         WHERE {RELEASABLE_RESERVATION_PREDICATE} \
+           AND r.design_generation_job_id IS NULL \
+           AND (r.run_id = $3 \
+                OR ($3::uuid IS NULL AND r.run_id IS NULL AND r.task_id = $4 \
+                    AND r.phase = 'run' AND r.reservation_key LIKE 'run-estimate:%'))"
+    );
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(reason)
+        .bind(now)
+        .bind(run_id)
+        .bind(task_id)
+        .execute(tx.as_mut())
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// Releases expired reservations for one project without requiring a gate evaluation.
+///
+/// # Errors
+///
+/// Returns database errors.
+pub async fn release_expired_reservations(
+    pool: &PgPool,
+    project_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<u64, BudgetError> {
+    let mut tx = pool.begin().await?;
+    let sql = format!(
+        "UPDATE budget_reservations AS r \
+         SET status = 'released', released_reason = 'expired', released_at = $2, updated_at = $2 \
+         WHERE r.project_id = $1 AND {RELEASABLE_RESERVATION_PREDICATE} \
+           AND r.expires_at IS NOT NULL AND r.expires_at <= $2"
+    );
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(now)
+        .execute(tx.as_mut())
+        .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected())
 }
 
 /// Re-evaluates open waits for a project after a budget/spend/boost change, clearing those that
@@ -873,17 +1189,7 @@ pub async fn reconcile_waits_in_tx(
     now: OffsetDateTime,
     actor: &BudgetActor,
 ) -> Result<usize, BudgetError> {
-    let status_row = sqlx::query("SELECT status FROM projects WHERE id = $1 FOR UPDATE")
-        .bind(project_id)
-        .fetch_optional(tx.as_mut())
-        .await?;
-    let Some(status_row) = status_row else {
-        return Err(BudgetError::NotFound("project"));
-    };
-    let status: String = status_row.try_get("status")?;
-    if status != "active" {
-        return Err(BudgetError::Conflict("Project is archived and read-only."));
-    }
+    lock_project_active(tx, project_id).await?;
     release_expired_reservations_in_tx(tx, project_id, now).await?;
     sweep_expired_boosts_in_tx(tx, Some(project_id), now, &BudgetActor::system()).await?;
     let wait_rows = sqlx::query(
@@ -896,12 +1202,34 @@ pub async fn reconcile_waits_in_tx(
     let mut cleared = 0usize;
     for row in &wait_rows {
         let task_id: Uuid = row.try_get("task_id")?;
+        // Re-evaluate the wait with the same whole-run estimate used by admission. A partial
+        // budget increase that still cannot cover the pending run must keep the wait (and its
+        // Hub reason) open instead of clearing it based only on already-recorded spend. If the
+        // task already holds an active reservation, `compute_gate_in_tx` already counts it.
+        let has_active_reservation: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM budget_reservations \
+             WHERE project_id = $1 AND task_id = $2 AND status = 'active' \
+               AND (expires_at IS NULL OR expires_at > $3) \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(task_id)
+        .bind(now)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        let candidate = if has_active_reservation.is_some() {
+            SpendAmount::ZERO
+        } else {
+            crate::budgets::ai::estimate_run_in_tx(tx, project_id, task_id)
+                .await?
+                .reservation_amount()
+        };
         let computation = compute_gate_in_tx(
             tx,
             project_id,
             Some(task_id),
             now,
-            SpendAmount::ZERO,
+            candidate,
             UnknownCostPolicy::default(),
         )
         .await?;

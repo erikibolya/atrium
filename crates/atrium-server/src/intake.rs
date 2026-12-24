@@ -281,6 +281,10 @@ async fn create_intake(
     )
     .await
     .map_err(ApiError::from)?;
+    let held = crate::queue::tx::pending_approver(&mut tx, task.id)
+        .await
+        .map_err(ApiError::from)?
+        .is_some();
     tx.commit().await.map_err(|error| database_error(&error))?;
 
     let service = ArtifactService::new(state.pool().clone(), state.artifact_store().clone());
@@ -313,6 +317,13 @@ async fn create_intake(
         artifacts.push(view.artifact);
     }
 
+    if held {
+        let response = GoalIntakeResponse {
+            task: task_view(&task)?,
+            artifacts,
+        };
+        return json_response(StatusCode::CREATED, &response, Some(task.revision));
+    }
     let queue_service = QueueService::new(state.pool().clone());
     let queued = queue_service
         .queue_task(&QueueTaskRequest {

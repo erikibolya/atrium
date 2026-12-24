@@ -36,8 +36,10 @@ pub fn capture_list_sources(
 #[tauri::command]
 pub fn capture_snapshot(
     state: State<'_, CaptureState>,
+    desktop: State<'_, BackendState>,
     request: SnapshotRequest,
 ) -> CaptureResult<CaptureSnapshotView> {
+    let _work = desktop.updates.begin_work()?;
     state.capture_snapshot(&request)
 }
 
@@ -52,13 +54,19 @@ pub fn capture_thumbnail(
 #[tauri::command]
 pub fn capture_video_start(
     state: State<'_, CaptureState>,
+    desktop: State<'_, BackendState>,
     request: VideoStartRequest,
 ) -> CaptureResult<VideoStatusView> {
+    let _work = desktop.updates.begin_work()?;
     state.video_start(&request)
 }
 
 #[tauri::command]
-pub fn capture_video_stop(state: State<'_, CaptureState>) -> CaptureResult<CaptureVideoResultView> {
+pub fn capture_video_stop(
+    state: State<'_, CaptureState>,
+    desktop: State<'_, BackendState>,
+) -> CaptureResult<CaptureVideoResultView> {
+    let _work = desktop.updates.begin_work()?;
     state.video_stop()
 }
 
@@ -88,8 +96,10 @@ pub fn capture_hotkey_unregister(state: State<'_, CaptureState>) -> CaptureResul
 #[tauri::command]
 pub fn capture_draft_save(
     state: State<'_, CaptureState>,
+    desktop: State<'_, BackendState>,
     draft: Value,
 ) -> CaptureResult<DraftSummaryView> {
+    let _work = desktop.updates.begin_work()?;
     state.save_draft(draft)
 }
 
@@ -107,7 +117,12 @@ pub fn capture_draft_list(state: State<'_, CaptureState>) -> CaptureResult<Vec<D
 }
 
 #[tauri::command]
-pub fn capture_draft_delete(state: State<'_, CaptureState>, draft_id: String) -> CaptureResult<()> {
+pub fn capture_draft_delete(
+    state: State<'_, CaptureState>,
+    desktop: State<'_, BackendState>,
+    draft_id: String,
+) -> CaptureResult<()> {
+    let _work = desktop.updates.begin_work()?;
     state.delete_draft(&draft_id)
 }
 
@@ -118,7 +133,29 @@ pub async fn capture_upload(
     profile_id: Option<String>,
     request: UploadRequest,
 ) -> CaptureResult<Value> {
+    let _work = state.updates.begin_work()?;
     upload::perform_upload(Some(&app), &state, profile_id.as_deref(), request).await
+}
+
+#[tauri::command]
+pub async fn capture_conversation(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    profile_id: Option<String>,
+    project_id: String,
+    capture_id: String,
+    request: Option<Value>,
+) -> CaptureResult<Value> {
+    let _work = state.updates.begin_work()?;
+    upload::conversation(
+        Some(&app),
+        &state,
+        profile_id.as_deref(),
+        &project_id,
+        &capture_id,
+        request.as_ref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -130,6 +167,7 @@ pub async fn capture_intake_create_task(
     idempotency_key: String,
     request: Value,
 ) -> CaptureResult<Value> {
+    let _work = state.updates.begin_work()?;
     upload::perform_create_task(
         Some(&app),
         &state,
@@ -150,6 +188,7 @@ pub async fn capture_intake_attach(
     idempotency_key: String,
     request: Value,
 ) -> CaptureResult<Value> {
+    let _work = state.updates.begin_work()?;
     upload::perform_attach_capture(
         Some(&app),
         &state,

@@ -701,6 +701,28 @@ export function createRouter(deps: RouterDeps): Router {
     }
   }
 
+  async function conversationReceipt(raw: Record<string, unknown>, config: ConnectionConfig) {
+    const scope = uploadScope(config.server_url, config.profile?.account_id ?? null);
+    const store = await loadReceiptStore(deps.storage);
+    const receipt = store.receipts.find(item => item.capture_id === raw.captureId && item.project_id === raw.projectId && item.server_origin === scope.server_origin);
+    if (!receipt || config.project_id !== receipt.project_id || raw.accountId !== config.profile?.account_id) throw new RouterError("not_found", "Receipt unavailable.", { status: 404 });
+    return receipt;
+  }
+
+  async function handleConversation(raw: Record<string, unknown>): Promise<MessageResponse> {
+    const config = await requireConnectedConfig();
+    const receipt = await conversationReceipt(raw, config);
+    const request = raw.request;
+    let body;
+    if (request !== undefined) {
+      if (!isRecord(request) || typeof request.question !== "string" || typeof request.request_id !== "string" || typeof request.draft !== "boolean" ||
+          request.question !== redactSecrets(request.question, [config.token])) throw new RouterError("validation_failed", "Check question.", { status: 422 });
+      body = { request_id: request.request_id, question: request.question, draft: request.draft };
+    }
+    const view = await apiFor(config).conversation(receipt.project_id, receipt.capture_id, body);
+    return okResponse({ view });
+  }
+
   async function handleApiCreateTaskFromCapture(raw: Record<string, unknown>): Promise<MessageResponse> {
     const config = await requireConnectedConfig();
     if (typeof raw.captureId !== "string" || !isUuidV7(raw.captureId.trim())) {
@@ -716,7 +738,19 @@ export function createRouter(deps: RouterDeps): Router {
         ? redactSecrets(raw.description).slice(0, 8000)
         : undefined;
     const api = apiFor(config);
+    const value = raw.approvedDraft;
+    let approved;
+    if (value !== undefined) {
+      await conversationReceipt(raw, config);
+      if (!isRecord(value) || typeof value.turn_id !== "string" || !isUuidV7(value.turn_id) ||
+          typeof value.documentation !== "string" || typeof value.acceptance_criteria !== "string" ||
+          [value.documentation, value.acceptance_criteria].some(text => !text.trim() || text !== redactSecrets(text, [config.token]))) {
+        throw new RouterError("validation_failed", "Check documentation.", { status: 422 });
+      }
+      approved = { turn_id: value.turn_id, documentation: value.documentation, acceptance_criteria: value.acceptance_criteria };
+    }
     const result = await api.createTaskFromCapture(captureId, {
+      ...(approved ? { approved_draft: approved } : {}),
       title,
       ...(description ? { description } : {}),
     });
@@ -1455,6 +1489,8 @@ export function createRouter(deps: RouterDeps): Router {
         return handleApiProcessQueue(raw);
       case MSG.apiListTasks:
         return handleApiListTasks(raw);
+      case MSG.apiConversation:
+        return handleConversation(raw);
       case MSG.apiCreateTaskFromCapture:
         return handleApiCreateTaskFromCapture(raw);
       case MSG.apiAttachCapture:

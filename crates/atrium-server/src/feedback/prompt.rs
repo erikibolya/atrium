@@ -108,6 +108,8 @@ pub async fn load_next_prompt_context(
     let input = AgentPromptInput {
         project_name,
         role_key,
+        role_instructions: None,
+        agent_instructions: None,
         default_branch,
         verify_command: verify_command.filter(|value| !value.trim().is_empty()),
         task_title: title,

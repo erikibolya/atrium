@@ -40,12 +40,100 @@ fn is_lower_hex(value: &str) -> bool {
 fn sample_input() -> ReviewFeedbackInput {
     ReviewFeedbackInput {
         signature: Some("abc123".to_owned()),
+        requires_human_evidence: false,
+        prior_recovery_unblocks: 0,
         same_signature_repeat: 1,
         distinct_signatures: 1,
         independent_blockers: 0,
         agent_budget_exhausted: false,
         budget_exhausted: false,
         configuration_failure: false,
+    }
+}
+
+#[test]
+fn recovery_priority_and_streak_boundary() {
+    let history = ReviewFeedbackHistory {
+        signatures: vec![],
+        before_reset: vec!["a".into(), "b".into(), "a".into()],
+    };
+    assert_eq!(history.same_signature_repeat("a"), 1);
+    assert_eq!(history.distinct_signature_count(Some("a")), 2);
+    assert_eq!(
+        history
+            .with_signature("a")
+            .distinct_signature_count(Some("c")),
+        3
+    );
+    let evaluate = |input: &ReviewFeedbackInput| {
+        ReviewFeedbackPolicy::evaluate(input, &ReviewFeedbackLimits::DEFAULT)
+    };
+    let mut input = ReviewFeedbackInput {
+        requires_human_evidence: true,
+        ..sample_input()
+    };
+    assert_eq!(
+        evaluate(&input).reason,
+        ReviewFeedbackReason::ExternalDependency
+    );
+    input.distinct_signatures = 13;
+    input.prior_recovery_unblocks = 2;
+    input.agent_budget_exhausted = true;
+    input.independent_blockers = 2;
+    input.budget_exhausted = true;
+    assert!(evaluate(&input).is_block());
+    assert_eq!(
+        evaluate(&input).reason,
+        ReviewFeedbackReason::ExternalDependency
+    );
+    input.requires_human_evidence = false;
+    assert_eq!(
+        evaluate(&input).reason,
+        ReviewFeedbackReason::BudgetExhausted
+    );
+    input.budget_exhausted = false;
+    assert!(evaluate(&input).is_split());
+    assert_eq!(
+        evaluate(&input).reason,
+        ReviewFeedbackReason::ScopeBudgetEscalation
+    );
+    let progress = ReviewFeedbackInput {
+        prior_recovery_unblocks: 2,
+        ..sample_input()
+    };
+    assert!(evaluate(&progress).is_retry());
+}
+
+#[test]
+fn recovery_external_signal_is_conservative_and_wins_mixed_feedback() {
+    for (text, external) in [
+        ("Add regression tests for deployment-owner evidence.", false),
+        ("No deployment-owner evidence is required.", false),
+        ("Deployment-owner evidence is not required.", false),
+        (
+            "Document the historical image digest and build commit.",
+            false,
+        ),
+        (
+            "Requires deployment-owner evidence for the historical image.",
+            true,
+        ),
+        (
+            "Fix the parser. Deployment-owner evidence is required.",
+            true,
+        ),
+        (
+            "Only the deployment owner can provide the historical build commit.",
+            true,
+        ),
+    ] {
+        let input = ReviewFeedbackInput {
+            requires_human_evidence: ReviewFeedbackPolicy::requires_human_evidence(text),
+            ..sample_input()
+        };
+        let result = ReviewFeedbackPolicy::evaluate(&input, &ReviewFeedbackLimits::DEFAULT);
+        assert_eq!(result.is_block(), external, "{text}");
+        assert_eq!(result.is_retry(), !external, "{text}");
     }
 }
 
@@ -334,7 +422,7 @@ fn new_signature_under_limits_returns_task_to_ready_with_feedback() {
 
     let mut exhausted_at_limit = sample_input();
     exhausted_at_limit.same_signature_repeat = 1;
-    exhausted_at_limit.distinct_signatures = 4;
+    exhausted_at_limit.distinct_signatures = 12;
     let resolution =
         ReviewFeedbackPolicy::evaluate(&exhausted_at_limit, &ReviewFeedbackLimits::DEFAULT);
     assert!(resolution.is_retry());
@@ -374,7 +462,7 @@ fn repeated_signature_beyond_limit_splits_and_blocks_original_task() {
 #[test]
 fn distinct_signature_cap_splits_oversized_feedback_churn() {
     let mut input = sample_input();
-    input.distinct_signatures = 5;
+    input.distinct_signatures = 13;
     let resolution = ReviewFeedbackPolicy::evaluate(&input, &ReviewFeedbackLimits::DEFAULT);
     assert_eq!(resolution.action, ReviewFeedbackAction::Split);
     assert_eq!(
@@ -497,6 +585,8 @@ fn policy_enforces_invariants_across_input_matrix() {
                 for flags in 0..=7_u8 {
                     let input = ReviewFeedbackInput {
                         signature: Some("sig".to_owned()),
+                        requires_human_evidence: false,
+                        prior_recovery_unblocks: 0,
                         same_signature_repeat: repeat,
                         distinct_signatures: distinct,
                         independent_blockers: blockers,
@@ -517,7 +607,7 @@ fn policy_enforces_invariants_across_input_matrix() {
                             assert!(!input.agent_budget_exhausted);
                             assert!(blockers < 2);
                             assert!(normalized_repeat <= 1);
-                            assert!(normalized_distinct <= 4);
+                            assert!(normalized_distinct <= 12);
                         }
                         ReviewFeedbackAction::Split => {
                             assert_eq!(result.next_status, TaskStatus::Blocked);
@@ -560,13 +650,13 @@ fn progressing_review_extension_is_bounded_and_skips_stalled_or_exhausted_limits
         atrium_core::progressing_review_extension_max_attempts(4, 4, 1, 2, 0, &limits),
         Some(6)
     );
-    // Cap at 10, including partial final step.
+    // Cap at 24, including partial final step.
     assert_eq!(
-        atrium_core::progressing_review_extension_max_attempts(9, 9, 1, 1, 0, &limits),
-        Some(10)
+        atrium_core::progressing_review_extension_max_attempts(23, 23, 1, 1, 0, &limits),
+        Some(24)
     );
     assert_eq!(
-        atrium_core::progressing_review_extension_max_attempts(10, 10, 1, 1, 0, &limits),
+        atrium_core::progressing_review_extension_max_attempts(24, 24, 1, 1, 0, &limits),
         None
     );
     // Only exhausted budgets extend.
@@ -584,7 +674,7 @@ fn progressing_review_extension_is_bounded_and_skips_stalled_or_exhausted_limits
         None
     );
     assert_eq!(
-        atrium_core::progressing_review_extension_max_attempts(3, 3, 1, 5, 0, &limits),
+        atrium_core::progressing_review_extension_max_attempts(3, 3, 1, 13, 0, &limits),
         None
     );
     let zero_repeat_limit = ReviewFeedbackLimits {
@@ -608,6 +698,8 @@ fn review_types_round_trip_through_serde() {
     let input = ReviewFeedbackInput {
         signature: Some(signature.clone()),
         same_signature_repeat: 2,
+        requires_human_evidence: false,
+        prior_recovery_unblocks: 0,
         distinct_signatures: 1,
         independent_blockers: 1,
         agent_budget_exhausted: false,

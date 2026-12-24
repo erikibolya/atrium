@@ -42,6 +42,16 @@ pub(crate) fn bound_identifier(input: &str, max_chars: usize) -> String {
     bound_text(input.trim(), max_chars)
 }
 
+/// Returns a bounded runtime-reported model identity only when it is a valid credential-safe
+/// model reference. Malformed or credential-bearing reported models are dropped so they can never
+/// enter persisted run evidence or run detail (including for failed sessions).
+#[must_use]
+pub(crate) fn runtime_model_evidence(input: Option<&str>) -> Option<String> {
+    let value = atrium_contracts::model_defaults::valid_model_reference(input?)?;
+    let bounded = redact_bounded(value, 256);
+    (!bounded.is_empty()).then_some(bounded)
+}
+
 fn trim_redact_bounded(input: &str, max_chars: usize) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -129,6 +139,7 @@ fn reviewer_json(reviewer: &ReviewerOutcome) -> Value {
         "feedback": reviewer.feedback.as_deref().map(|text| redact_bounded(text, 8_000)),
         "summary": reviewer.summary.as_deref().map(|text| redact_bounded(text, 2_000)),
         "session_id": reviewer.session_id.as_deref().map(|text| redact_bounded(text, 512)),
+        "model": runtime_model_evidence(reviewer.model.as_deref()),
         "failure": reviewer.failure.as_ref().map(error_json),
     })
 }
@@ -150,7 +161,7 @@ fn agent_json(result: &RunTaskResult) -> Option<Value> {
     result.agent.as_ref().map(|agent| {
         json!({
             "session_id": agent.session_id.as_deref().map(|text| redact_bounded(text, 512)),
-            "model": agent.model.as_deref().map(|text| redact_bounded(text, 256)),
+            "model": runtime_model_evidence(agent.model.as_deref()),
             "duration_ms": agent.duration_ms,
             "usage": usage_json(&agent.usage),
             "stats": bounded_json(&Value::Object(agent.stats.clone()), 4_000),

@@ -52,9 +52,9 @@
       "type": "object"
     },
     "AgentInstanceId": {
-      "description": "UUIDv7 string identifier (agent instance id)",
+      "description": "UUIDv4 or UUIDv7 string identifier (agent instance id)",
       "format": "uuid",
-      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
       "type": "string"
     },
     "ArtifactCreatedPayload": {
@@ -612,10 +612,13 @@
       "description": "Payload for [`EVENT_BUDGET_SPEND_RECORDED`].",
       "properties": {
         "attempt": {
-          "description": "Run attempt number.",
+          "description": "Run/command attempt number when applicable.",
           "format": "uint32",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "bucket_date": {
           "$ref": "#/$defs/SpendBucketDate",
@@ -636,12 +639,26 @@
           "description": "Owning project."
         },
         "run_id": {
-          "$ref": "#/$defs/RunId",
-          "description": "Owning run."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Owning run when the spend belongs to a run."
         },
         "task_id": {
-          "$ref": "#/$defs/TaskId",
-          "description": "Owning task."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Owning task when the spend belongs to a task."
         },
         "tokens_in": {
           "description": "Input tokens.",
@@ -661,13 +678,10 @@
         }
       },
       "required": [
-        "attempt",
         "bucket_date",
         "cost_known",
         "cost_micros",
         "project_id",
-        "run_id",
-        "task_id",
         "tokens_in",
         "tokens_known",
         "tokens_out"
@@ -764,6 +778,31 @@
         "task_id"
       ],
       "type": "object"
+    },
+    "CandidateStatus": {
+      "description": "Wire candidate status.",
+      "oneOf": [
+        {
+          "const": "draft",
+          "description": "Draft.",
+          "type": "string"
+        },
+        {
+          "const": "frozen",
+          "description": "Validated immutable snapshot.",
+          "type": "string"
+        },
+        {
+          "const": "promoted",
+          "description": "Promoted to a beta deployment.",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "Superseded.",
+          "type": "string"
+        }
+      ]
     },
     "CaptureEventPayload": {
       "description": "Capture created/updated payload.",
@@ -873,6 +912,76 @@
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
       "type": "string"
     },
+    "DeploymentSourceType": {
+      "description": "Wire deployment source type.",
+      "oneOf": [
+        {
+          "const": "branch",
+          "description": "Branch head.",
+          "type": "string"
+        },
+        {
+          "const": "tag",
+          "description": "Release tag.",
+          "type": "string"
+        },
+        {
+          "const": "commit",
+          "description": "Exact commit.",
+          "type": "string"
+        },
+        {
+          "const": "task",
+          "description": "Task merge commit.",
+          "type": "string"
+        },
+        {
+          "const": "candidate",
+          "description": "Immutable candidate manifest.",
+          "type": "string"
+        }
+      ]
+    },
+    "DeploymentStatus": {
+      "description": "Wire deployment status.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Accepted, awaiting provider dispatch.",
+          "type": "string"
+        },
+        {
+          "const": "building",
+          "description": "Provider build/CI running.",
+          "type": "string"
+        },
+        {
+          "const": "deploying",
+          "description": "Provider rollout in progress.",
+          "type": "string"
+        },
+        {
+          "const": "succeeded",
+          "description": "Provider/CI confirmed exact commit/tag and success.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Terminal failure.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Cancelled before completion.",
+          "type": "string"
+        },
+        {
+          "const": "rolled_back",
+          "description": "Superseded by a rollback.",
+          "type": "string"
+        }
+      ]
+    },
     "DesignDecisionEventPayload": {
       "description": "Design decision recorded payload (human-only decisions).",
       "properties": {
@@ -949,6 +1058,120 @@
         }
       ]
     },
+    "DesignGenerationJobEventPayload": {
+      "description": "Design generation job requested/started/completed/failed/cancelled event payload.",
+      "properties": {
+        "command_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Worker command id when enqueued."
+        },
+        "failure_class": {
+          "description": "Failure class label when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure_code": {
+          "description": "Typed failure code when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure_message": {
+          "description": "Bounded redacted failure message when failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job_id": {
+          "$ref": "#/$defs/DesignGenerationJobId",
+          "description": "Generation job id."
+        },
+        "retryable": {
+          "default": false,
+          "description": "Whether a human may retry the failed job.",
+          "type": "boolean"
+        },
+        "round_id": {
+          "$ref": "#/$defs/DesignRoundId",
+          "description": "Round id."
+        },
+        "state": {
+          "$ref": "#/$defs/DesignGenerationJobState",
+          "description": "Job state."
+        },
+        "study_id": {
+          "$ref": "#/$defs/DesignStudyId",
+          "description": "Study id."
+        },
+        "variant_count": {
+          "default": 0,
+          "description": "Number of candidate variants in the plan/result.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "job_id",
+        "round_id",
+        "state",
+        "study_id"
+      ],
+      "type": "object"
+    },
+    "DesignGenerationJobId": {
+      "description": "UUIDv7 string identifier (design generation job id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "DesignGenerationJobState": {
+      "description": "Design generation job state.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Queued for supervisor dispatch / worker claim.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Running on a worker.",
+          "type": "string"
+        },
+        {
+          "const": "succeeded",
+          "description": "Succeeded with generated variants persisted.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Failed with typed failure classification.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Cancelled.",
+          "type": "string"
+        }
+      ]
+    },
+    "DesignRoundId": {
+      "description": "UUIDv7 string identifier (design round id)",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
     "DesignStudyEventPayload": {
       "description": "Design study created payload.",
       "properties": {
@@ -998,6 +1221,11 @@
           "type": "string"
         },
         {
+          "const": "generating",
+          "description": "Automatic AI generation is queued or running.",
+          "type": "string"
+        },
+        {
           "const": "rendering",
           "description": "Variants are being rendered.",
           "type": "string"
@@ -1015,6 +1243,11 @@
         {
           "const": "rejected",
           "description": "A human rejected the study.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Automatic AI generation failed; visible to humans for retry/editing.",
           "type": "string"
         }
       ]
@@ -1047,6 +1280,214 @@
         "variant_id"
       ],
       "type": "object"
+    },
+    "EnvironmentCandidateEventPayload": {
+      "description": "Event payload for frozen beta candidate manifests.",
+      "properties": {
+        "candidate_id": {
+          "$ref": "#/$defs/EnvironmentCandidateId",
+          "description": "Candidate id."
+        },
+        "digest": {
+          "description": "Immutable manifest digest.",
+          "type": "string"
+        },
+        "environment_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvironmentId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Scoped environment when present."
+        },
+        "status": {
+          "$ref": "#/$defs/CandidateStatus",
+          "description": "Candidate status."
+        },
+        "task_ids": {
+          "description": "Selected task ids.",
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "candidate_id",
+        "digest",
+        "status",
+        "task_ids"
+      ],
+      "type": "object"
+    },
+    "EnvironmentCandidateId": {
+      "description": "UUIDv7 identifier (environment candidate).",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "EnvironmentDeploymentEventPayload": {
+      "description": "Event payload for deployment status transitions and provider confirmations.",
+      "properties": {
+        "commit_sha": {
+          "description": "Exact commit sha.",
+          "type": "string"
+        },
+        "deployment_id": {
+          "$ref": "#/$defs/EnvironmentDeploymentId",
+          "description": "Deployment id."
+        },
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Environment id."
+        },
+        "environment_kind": {
+          "$ref": "#/$defs/EnvironmentKind",
+          "description": "Environment kind."
+        },
+        "error_code": {
+          "description": "Redacted error when failed/cancelled.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "external_run_url": {
+          "description": "External CI/build URL.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeploymentStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Previous status."
+        },
+        "needs_attention": {
+          "default": false,
+          "description": "True when this transition needs human attention.",
+          "type": "boolean"
+        },
+        "source_type": {
+          "$ref": "#/$defs/DeploymentSourceType",
+          "description": "Source type."
+        },
+        "to_status": {
+          "$ref": "#/$defs/DeploymentStatus",
+          "description": "New status."
+        },
+        "version_tag": {
+          "description": "Version/tag label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "commit_sha",
+        "deployment_id",
+        "environment_id",
+        "environment_kind",
+        "source_type",
+        "to_status"
+      ],
+      "type": "object"
+    },
+    "EnvironmentDeploymentId": {
+      "description": "UUIDv7 identifier (environment deployment).",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "EnvironmentEventPayload": {
+      "description": "Event payload for environment lifecycle events.",
+      "properties": {
+        "changed_fields": {
+          "default": [],
+          "description": "Changed fields.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Environment id."
+        },
+        "kind": {
+          "$ref": "#/$defs/EnvironmentKind",
+          "description": "Environment kind."
+        },
+        "slug": {
+          "description": "Environment slug.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/EnvironmentStatus",
+          "description": "Environment status."
+        }
+      },
+      "required": [
+        "environment_id",
+        "kind",
+        "slug",
+        "status"
+      ],
+      "type": "object"
+    },
+    "EnvironmentId": {
+      "description": "UUIDv7 identifier (environment).",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "type": "string"
+    },
+    "EnvironmentKind": {
+      "description": "Wire environment lane/kind.",
+      "oneOf": [
+        {
+          "const": "alpha",
+          "description": "Automatic alpha lane.",
+          "type": "string"
+        },
+        {
+          "const": "beta",
+          "description": "Selective manual beta lane.",
+          "type": "string"
+        },
+        {
+          "const": "production",
+          "description": "Manual-only production lane.",
+          "type": "string"
+        },
+        {
+          "const": "custom",
+          "description": "Project-defined custom environment.",
+          "type": "string"
+        }
+      ]
+    },
+    "EnvironmentStatus": {
+      "description": "Wire environment status.",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Active and deployable.",
+          "type": "string"
+        },
+        {
+          "const": "disabled",
+          "description": "Disabled/read-only.",
+          "type": "string"
+        }
+      ]
     },
     "EventEnvelope": {
       "description": "Versioned realtime event envelope.\n\n`P` is the typed payload struct for the event type; use `serde_json::Value` when consuming\nunknown/future event types (`EventEnvelope<serde_json::Value>`). Consumers ignore unknown\nfields and unknown event types.",
@@ -1187,6 +1628,11 @@
         "capture.updated",
         "round.created",
         "design.study_created",
+        "design.generation_requested",
+        "design.generation_started",
+        "design.generation_completed",
+        "design.generation_failed",
+        "design.generation_cancelled",
         "design.variant_ready",
         "design.decision_recorded",
         "knowledge.proposed",
@@ -1218,6 +1664,8 @@
         "supervisor.deploy_drain_drained",
         "supervisor.deploy_drain_timed_out",
         "supervisor.deploy_drain_resumed",
+        "supervisor.ready_incident_opened",
+        "supervisor.ready_incident_resolved",
         "worker.update_requested",
         "worker.update_verified",
         "worker.update_draining",
@@ -1228,7 +1676,12 @@
         "checkout.sync_completed",
         "checkout.sync_skipped",
         "checkout.sync_failed",
-        "checkout.sync_retry_scheduled"
+        "checkout.sync_retry_scheduled",
+        "environment.created",
+        "environment.updated",
+        "environment.deleted",
+        "environment.deployment_status_changed",
+        "environment.candidate_created"
       ],
       "maxLength": 128,
       "minLength": 1,
@@ -1264,6 +1717,11 @@
         "capture.updated",
         "round.created",
         "design.study_created",
+        "design.generation_requested",
+        "design.generation_started",
+        "design.generation_completed",
+        "design.generation_failed",
+        "design.generation_cancelled",
         "design.variant_ready",
         "design.decision_recorded",
         "knowledge.proposed",
@@ -1295,6 +1753,8 @@
         "supervisor.deploy_drain_drained",
         "supervisor.deploy_drain_timed_out",
         "supervisor.deploy_drain_resumed",
+        "supervisor.ready_incident_opened",
+        "supervisor.ready_incident_resolved",
         "worker.update_requested",
         "worker.update_verified",
         "worker.update_draining",
@@ -1305,7 +1765,12 @@
         "checkout.sync_completed",
         "checkout.sync_skipped",
         "checkout.sync_failed",
-        "checkout.sync_retry_scheduled"
+        "checkout.sync_retry_scheduled",
+        "environment.created",
+        "environment.updated",
+        "environment.deleted",
+        "environment.deployment_status_changed",
+        "environment.candidate_created"
       ]
     },
     "FailureClass": {
@@ -1558,6 +2023,20 @@
             }
           ],
           "description": "Optional wall-clock loop deadline."
+        },
+        "pause_detail": {
+          "description": "Bounded human-readable explanation/next step for an automatic pause.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pause_reason": {
+          "description": "Machine-readable reason for an automatic configuration/auth pause.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "state": {
           "$ref": "#/$defs/ProjectLoopState",
@@ -2949,6 +3428,36 @@
       "version": 1
     },
     {
+      "payload_ref": "#/$defs/DesignGenerationJobEventPayload",
+      "payload_schema": "DesignGenerationJobEventPayload",
+      "type": "design.generation_requested",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignGenerationJobEventPayload",
+      "payload_schema": "DesignGenerationJobEventPayload",
+      "type": "design.generation_started",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignGenerationJobEventPayload",
+      "payload_schema": "DesignGenerationJobEventPayload",
+      "type": "design.generation_completed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignGenerationJobEventPayload",
+      "payload_schema": "DesignGenerationJobEventPayload",
+      "type": "design.generation_failed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/DesignGenerationJobEventPayload",
+      "payload_schema": "DesignGenerationJobEventPayload",
+      "type": "design.generation_cancelled",
+      "version": 1
+    },
+    {
       "payload_ref": "#/$defs/DesignVariantReadyPayload",
       "payload_schema": "DesignVariantReadyPayload",
       "type": "design.variant_ready",
@@ -3137,6 +3646,18 @@
     {
       "payload_ref": "#/$defs/OpsEventPayload",
       "payload_schema": "OpsEventPayload",
+      "type": "supervisor.ready_incident_opened",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
+      "type": "supervisor.ready_incident_resolved",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/OpsEventPayload",
+      "payload_schema": "OpsEventPayload",
       "type": "worker.update_requested",
       "version": 1
     },
@@ -3198,6 +3719,36 @@
       "payload_ref": "#/$defs/OpsEventPayload",
       "payload_schema": "OpsEventPayload",
       "type": "checkout.sync_retry_scheduled",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/EnvironmentEventPayload",
+      "payload_schema": "EnvironmentEventPayload",
+      "type": "environment.created",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/EnvironmentEventPayload",
+      "payload_schema": "EnvironmentEventPayload",
+      "type": "environment.updated",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/EnvironmentEventPayload",
+      "payload_schema": "EnvironmentEventPayload",
+      "type": "environment.deleted",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/EnvironmentDeploymentEventPayload",
+      "payload_schema": "EnvironmentDeploymentEventPayload",
+      "type": "environment.deployment_status_changed",
+      "version": 1
+    },
+    {
+      "payload_ref": "#/$defs/EnvironmentCandidateEventPayload",
+      "payload_schema": "EnvironmentCandidateEventPayload",
+      "type": "environment.candidate_created",
       "version": 1
     }
   ]

@@ -66,14 +66,9 @@ async fn temporary_boost_modes_caps_snapshots_reaper_and_stop_all_persist() {
     let project = seed_project(&app.pool, "p911-boost", "P911 Boost", owner).await;
     let other_project = seed_project(&app.pool, "p911-other", "P911 Other", owner).await;
     let session = login(&app, "p911-owner@example.test").await;
-    // Default roster triggers seed permanent agents; disable them so this test controls the
-    // permanent-lane baseline deterministically.
-    sqlx::query("UPDATE agent_instances SET status = 'disabled' WHERE project_id IN ($1, $2)")
-        .bind(project)
-        .bind(other_project)
-        .execute(&app.pool)
-        .await
-        .expect("disable default roster");
+    // Use the isolated fixture cleanup; the managed orchestrator cannot be disabled.
+    support::db::clear_bootstrap_roster(&app.pool, project).await;
+    support::db::clear_bootstrap_roster(&app.pool, other_project).await;
     insert_agent(&app, project, "Permanent Programmer").await;
     insert_agent(&app, other_project, "Other Programmer").await;
     let _programmer_task =
@@ -363,11 +358,7 @@ async fn auto_boost_periodic_reconcile_expands_only_to_demand_within_ceiling() {
     let owner = seed_account(&app.pool, "p911-auto-owner@example.test", "owner").await;
     let project = seed_project(&app.pool, "p911-auto", "P911 Auto", owner).await;
     let session = login(&app, "p911-auto-owner@example.test").await;
-    sqlx::query("UPDATE agent_instances SET status = 'disabled' WHERE project_id = $1")
-        .bind(project)
-        .execute(&app.pool)
-        .await
-        .expect("disable default roster");
+    support::db::clear_bootstrap_roster(&app.pool, project).await;
     let _programmer = insert_task(&app, project, "Programmer work", "ready", "programmer").await;
 
     let started = send_json(

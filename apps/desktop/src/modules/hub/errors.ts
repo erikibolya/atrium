@@ -45,6 +45,7 @@ export function localizedError(i18n: HubI18n, error: unknown): string {
     if (error.code === "forbidden") return t("common.error.forbidden");
     if (error.code === "revision_conflict") return t("common.error.conflict");
     if (error.code === "conflict") {
+      if (error.details?.reason_code === "merge_started") return t("common.error.mergeStarted");
       const message = error.message ?? "";
       if (/desk/i.test(message)) return t("common.error.deskConflict");
       if (/capacity/i.test(message)) return t("common.error.capacity");

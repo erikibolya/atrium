@@ -114,7 +114,7 @@ export function BriefEnvironmentCatalog({
   onChange,
   selectedNodeId: sharedSelectedNodeId,
   onSelectNode,
-  appFilterRequest,
+  appFilterRequest, designAction,
 }: WorkspaceSectionProps) {
   const index = React.useMemo(
     () => buildSpecIndex(workspace),
@@ -819,6 +819,7 @@ export function BriefEnvironmentCatalog({
                       ? workspaceStateLabel(t, selectedNode.status) || selectedNode.status
                       : "—"}
                   </Badge>
+                  {designAction?.(selectedNode.id, "catalog")}
                   {selectedNode.route ? (
                     <code
                       className="truncate font-mono text-[11px] text-secondary"

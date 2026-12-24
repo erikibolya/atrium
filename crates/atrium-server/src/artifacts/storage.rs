@@ -434,6 +434,20 @@ pub struct StoredBlob {
     pub size_bytes: u64,
 }
 
+/// Result of a metadata-only stored blob probe (never reads content bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredBlobProbe {
+    /// Blob path is absent.
+    Missing,
+    /// Blob is present with the reported file size.
+    Present {
+        /// File byte size from filesystem metadata.
+        size_bytes: u64,
+    },
+    /// Blob path pointed at a symlink or escaped the canonical root.
+    Unsafe,
+}
+
 /// Result of checking a stored blob file for backup verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoredBlobCheck {
@@ -1042,6 +1056,47 @@ impl ArtifactStore {
         }
         blobs.sort_by(|left, right| left.storage_key.cmp(&right.storage_key));
         Ok(blobs)
+    }
+
+    /// Probes a stored blob using filesystem metadata only without reading or hashing its bytes.
+    ///
+    /// List endpoints use this to avoid full blob reads for unselected items.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactStoreError`] for malformed keys or unexpected IO errors.
+    pub fn probe_stored_blob(
+        &self,
+        storage_key: &str,
+    ) -> Result<StoredBlobProbe, ArtifactStoreError> {
+        validate_storage_key(storage_key)?;
+        let root = match fs::canonicalize(&self.config.root) {
+            Ok(root) => root,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(StoredBlobProbe::Missing);
+            }
+            Err(error) => return Err(ArtifactStoreError::Io(error)),
+        };
+        let relative: PathBuf = storage_key.split('/').collect();
+        let path = root.join(relative);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(StoredBlobProbe::Missing);
+            }
+            Err(error) => return Err(ArtifactStoreError::Io(error)),
+        };
+        if is_link_like(&metadata) || !metadata.is_file() {
+            return Ok(StoredBlobProbe::Unsafe);
+        }
+        match fs::canonicalize(&path) {
+            Ok(canonical) if canonical.starts_with(&root) => Ok(StoredBlobProbe::Present {
+                size_bytes: metadata.len(),
+            }),
+            Ok(_) => Ok(StoredBlobProbe::Unsafe),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(StoredBlobProbe::Missing),
+            Err(error) => Err(ArtifactStoreError::Io(error)),
+        }
     }
 
     /// Checks a stored blob for backup verification without following symlinks.

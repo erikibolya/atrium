@@ -297,7 +297,8 @@ fn assert_snapshot_envelope(response: &TestResponse) {
         );
     }
     let counts = &response.body["counts"];
-    let sum = counts["queued"].as_u64().unwrap()
+    let sum = counts["backlog"].as_u64().unwrap()
+        + counts["queued"].as_u64().unwrap()
         + counts["in_progress"].as_u64().unwrap()
         + counts["failed"].as_u64().unwrap()
         + counts["done"].as_u64().unwrap()
@@ -709,6 +710,105 @@ async fn board_http_auth_matrix_pat_agent_isolation_and_archived_read() {
 }
 
 #[tokio::test]
+async fn backlog_stays_out_of_the_active_queue_until_explicitly_admitted() {
+    use atrium_server::queue::{ClaimContext, CommandKind, QueueService};
+    use atrium_server::supervisor::SupervisorService;
+    let Some(db) = migrated_test_db_or_skip("board_backlog").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024);
+    let owner = seed_account(&app.pool, "backlog-owner@example.test", "owner").await;
+    let viewer = seed_account(&app.pool, "backlog-viewer@example.test", "member").await;
+    let project = seed_project(&app.pool, "board-backlog", owner).await;
+    add_membership(&app.pool, project, viewer, "viewer", owner).await;
+    let user = login(&app, "backlog-owner@example.test").await;
+    let reader = login(&app, "backlog-viewer@example.test").await;
+    let task = create_task_via(&app, &user.mutation_headers(), project,
+        json!({"title":"Unscheduled idea","description":"Pending details","role_key":"programmer","priority":8})).await;
+    assert_eq!(task["status"], "backlog");
+    let task_id = id(&task);
+    let worker_id = p2_07_support::seed_worker(&app.pool, "backlog-worker").await;
+    let queue = QueueService::new(app.pool.clone());
+    let claim = async || {
+        queue
+            .claim_next(&ClaimContext {
+                worker_id,
+                allowed_project_ids: vec![project],
+                available_slots: 1,
+                supported_kinds: vec![CommandKind::RunTask],
+                now: OffsetDateTime::now_utc(),
+            })
+            .await
+            .unwrap()
+    };
+    let supervisor = SupervisorService::new(app.pool.clone());
+    for _ in 0..2 {
+        supervisor.tick(OffsetDateTime::now_utc()).await.unwrap();
+        assert!(claim().await.is_none());
+    }
+    let state: (String, String, i32, i64, i64) = sqlx::query_as(
+        "SELECT pl.state,t.status,t.attempts_used,
+           (SELECT count(*) FROM worker_commands WHERE task_id=t.id),
+           (SELECT count(*) FROM budget_reservations WHERE task_id=t.id)
+         FROM tasks t JOIN project_loops pl ON pl.project_id=t.project_id WHERE t.id=$1",
+    )
+    .bind(task_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, ("active".into(), "backlog".into(), 0, 0, 0));
+    let board = async |tab: &str, suffix: &str| {
+        let response = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/projects/{project}/board?tab={tab}{suffix}"),
+            reader.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        assert_count_matches_items(&response, tab);
+        response.body
+    };
+    for _ in 0..2 {
+        let saved = board("backlog", "&q=idea&priority=8").await;
+        assert_eq!(saved["items"][0]["id"], json!(task_id));
+        assert_eq!(saved["counts"]["queued"], 0);
+        assert_eq!(board("queued", "").await["items"], json!([]));
+    }
+    assert_eq!(
+        board("backlog", "&priority=7").await["counts"]["backlog"],
+        0
+    );
+    let submit = async |session: &Session| {
+        send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/tasks/{task_id}/queue"),
+            session.mutation_headers(),
+            Some(&json!({"expected_revision":task["revision"]})),
+        )
+        .await
+    };
+    assert_eq!(submit(&reader).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(board("backlog", "").await["counts"]["backlog"], 1);
+    let submitted = submit(&user).await;
+    assert_eq!(submitted.status, StatusCode::OK, "{}", submitted.text);
+    let queued = board("queued", "").await;
+    assert_eq!(queued["counts"]["backlog"], 0);
+    assert_eq!(queued["counts"]["queued"], 1);
+    assert_eq!(queued["items"][0]["id"], json!(task_id));
+    assert_eq!(queued["items"][0]["status"], "ready");
+    assert_eq!(board("backlog", "").await["items"], json!([]));
+    assert_eq!(claim().await.unwrap().command.task_id, Some(task_id));
+    assert_eq!(
+        board("in_progress", "").await["items"][0]["status"],
+        "running"
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn board_http_projection_invariants_pagination_errors_and_children() {
     let Some(db) =
         migrated_test_db_or_skip("board_http_projection_invariants_pagination_errors_and_children")
@@ -744,7 +844,8 @@ async fn board_http_projection_invariants_pagination_errors_and_children() {
     assert_eq!(default.status, StatusCode::OK, "{}", default.text);
     assert_snapshot_envelope(&default);
     assert_eq!(default.body["total_count"], 5);
-    assert_eq!(default.body["counts"]["queued"], 2);
+    assert_eq!(default.body["counts"]["backlog"], 1);
+    assert_eq!(default.body["counts"]["queued"], 1);
     assert_eq!(default.body["counts"]["in_progress"], 1);
     assert_eq!(default.body["counts"]["failed"], 1);
     assert_eq!(default.body["counts"]["done"], 1);
@@ -799,7 +900,14 @@ async fn board_http_projection_invariants_pagination_errors_and_children() {
             base.body["items"].as_array().unwrap().len() as u64,
             base.body["total_count"].as_u64().unwrap()
         );
-        for tab in ["queued", "in_progress", "failed", "done", "cancelled"] {
+        for tab in [
+            "backlog",
+            "queued",
+            "in_progress",
+            "failed",
+            "done",
+            "cancelled",
+        ] {
             let uri = if query.is_empty() {
                 format!("tab={tab}")
             } else {
@@ -981,7 +1089,8 @@ async fn board_http_projection_invariants_pagination_errors_and_children() {
         Some(seq_after.to_string().as_str())
     );
     assert_eq!(after.body["total_count"], 6);
-    assert_eq!(after.body["counts"]["queued"], 3);
+    assert_eq!(after.body["counts"]["backlog"], 2);
+    assert_eq!(after.body["counts"]["queued"], 1);
     assert!(
         after.body["items"]
             .as_array()

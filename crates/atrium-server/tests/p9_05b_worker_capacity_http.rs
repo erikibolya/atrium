@@ -71,6 +71,7 @@ fn worker_capabilities() -> WorkerCapabilities {
         }],
         renderers: Vec::new(),
         opencode: OpencodeCapability {
+            models: None,
             version: "0.15.2".to_owned(),
         },
         git: None,
@@ -544,17 +545,8 @@ async fn register_heartbeat_overrides_metrics_detail_and_claim_enforcement() {
     let app = TestApp::new(&db, now());
     let owner = seed_account(&app.pool, "p905b-hb-owner@example.test", "owner").await;
     let project = seed_project(&app.pool, "p905b-hb-proj", "P905b Heartbeat", owner).await;
-    // The default roster seeds two programmers; add a third so the capacity-3 claim below is
-    // bounded by the worker override under test rather than by agent capacity.
-    sqlx::query(
-        "INSERT INTO agent_instances (id, project_id, role_key, name, status) \
-         VALUES ($1, $2, 'programmer', 'Extra Programmer', 'active')",
-    )
-    .bind(Uuid::now_v7())
-    .bind(project)
-    .execute(&app.pool)
-    .await
-    .expect("insert extra programmer");
+    // Keep an eligible agent available for each reported worker slot.
+    support::provision_programmers(&app.pool, project, 3).await;
     let owner_session = login(&app, "p905b-hb-owner@example.test").await;
     let (token, _) =
         create_agent_token(&app.pool, owner, &[project], ALL_WORKER_SCOPES, None).await;

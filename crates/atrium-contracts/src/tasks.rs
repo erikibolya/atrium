@@ -194,6 +194,12 @@ pub struct TaskView {
     /// Creating account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<AccountId>,
+    /// Creator's current display name, omitted for system tasks or when unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_name: Option<String>,
+    /// Account designated to approve this submission before queueing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approver_id: Option<AccountId>,
     /// Last updating account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<AccountId>,
@@ -539,6 +545,54 @@ pub struct TaskQueueRequest {
 pub struct TaskQueueResponse {
     /// Updated task after `Backlog -> Ready`.
     pub task: TaskView,
+}
+
+/// `POST /api/v1/tasks/{task_id}/verify-existing`, also accepted on a single-task resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyExistingRequest {
+    /// Task revision, independent of the loop revision.
+    pub expected_revision: u64,
+    /// Exact nonzero, lowercase 40- or 64-digit Git object ID on the local task branch.
+    #[schemars(regex(pattern = r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"))]
+    pub commit_sha: String,
+    /// Operator's ticket reference. This is never fetched or treated as a verdict.
+    #[schemars(regex(pattern = r"^ticket:[1-9][0-9]{0,17}$"))]
+    pub evidence_ref: String,
+}
+
+impl Validate for VerifyExistingRequest {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if !crate::worker::is_full_commit_sha(&self.commit_sha) {
+            issues.push(ValidationIssue::body(
+                "/commit_sha",
+                "invalid_format",
+                "Supply the full lowercase Git commit SHA.",
+            ));
+        }
+        if !self.evidence_ref.strip_prefix("ticket:").is_some_and(|id| {
+            (1..=18).contains(&id.len())
+                && !id.starts_with('0')
+                && id.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            issues.push(ValidationIssue::body(
+                "/evidence_ref",
+                "invalid_format",
+                "Supply ticket:<positive number> (at most 18 digits).",
+            ));
+        }
+        issues
+    }
+}
+
+/// Queued verification. A successful response is not a review or completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerifyExistingResponse {
+    /// Single unclaimed command carrying the pinned SHA.
+    pub command_id: crate::ids::CommandId,
+    /// An identical verification request was already queued.
+    pub replayed: bool,
 }
 
 /// `POST /api/v1/tasks/{task_id}/cancel` request body.

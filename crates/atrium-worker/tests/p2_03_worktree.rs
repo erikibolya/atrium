@@ -429,6 +429,55 @@ fn assert_infra(error: &WorktreeError) {
 }
 
 #[test]
+fn nested_project_files_survive_checkout_status_and_commit_in_a_long_run_path() {
+    let env = TestEnv::new("long");
+    let project = "01900000-0001-7000-8000-000000000001";
+    let task = "01900000-0002-7000-8000-000000000002";
+    let run = "01900000-0003-7000-8000-000000000003";
+    let repo = env.init_repo(project, "dev");
+    let relative = format!("{}view.txt", "nested-project-folder/".repeat(7));
+    let file = repo.join(&relative);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "original\n").unwrap();
+    // Prepare the base independently of the worker and any machine-wide Git settings.
+    env.fixture_git_ok(&repo, &["-c", "core.longpaths=true", "add", &relative]);
+    env.fixture_git_ok(
+        &repo,
+        &[
+            "-c",
+            "core.longpaths=true",
+            "commit",
+            "-m",
+            "Nested fixture",
+        ],
+    );
+    let config = fs::read(repo.join(".git/config")).unwrap();
+    let service = env.service();
+    let checkout = service
+        .prepare(&PrepareRequest::new(project, task, run))
+        .expect("prepare nested project");
+    let nested = checkout.path.join(&relative);
+    assert!(cli_path(&nested).len() > 260);
+    assert_eq!(fs::read_to_string(&nested).unwrap(), "original\n");
+    assert!(!service.is_dirty(&checkout.path).unwrap());
+    fs::write(&nested, "changed\n").unwrap();
+    assert!(service.is_dirty(&checkout.path).unwrap());
+    let commit = service
+        .commit_all(&checkout.path, "Change nested file")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        env.fixture_git_ok(
+            &repo,
+            &["cat-file", "blob", &format!("{commit}:{relative}")]
+        ),
+        "changed\n"
+    );
+    assert!(!service.is_dirty(&checkout.path).unwrap());
+    assert_eq!(fs::read(repo.join(".git/config")).unwrap(), config);
+}
+
+#[test]
 fn fresh_prepare_resolves_base_and_creates_unique_run_worktree() {
     let env = TestEnv::new("fresh");
     let repo = env.init_repo("project-1", "dev");
@@ -1443,6 +1492,76 @@ fn merge_to_default_success_advances_dev_with_no_ff_merge_commit_and_can_cleanup
     assert!(cleanup.removed_branch);
     assert!(!cleanup.branch_present);
     assert!(!env.branch_exists(&repo, "atrium/task-T-merge"));
+}
+
+#[test]
+fn merge_to_default_recovery_accepts_deleted_merged_branch_but_rejects_missing_unmerged_branch() {
+    let env = TestEnv::new("merge-deleted-branch");
+    let repo = env.init_repo("project-1", "dev");
+    let service = env.service();
+    let base = env.head_of(&repo, "dev");
+    let handle = service
+        .prepare(&PrepareRequest::new("project-1", "T-merged", "run-1"))
+        .expect("prepare");
+    fs::write(handle.path.join("feature.txt"), "merged work\n").expect("write feature");
+    let task_head = service
+        .commit_all(&handle.path, "task: merged work")
+        .expect("commit")
+        .expect("task head");
+    let request = MergeToDefaultRequest::new("project-1", "T-merged", &task_head, "dev")
+        .with_expected_target_head(&base);
+    let first = service.merge_to_default(&request).expect("initial merge");
+    assert!(!first.already_merged);
+    let cleanup = service
+        .cleanup(&CleanupRequest::new("project-1", "T-merged").with_delete_branch(true))
+        .expect("cleanup merged branch");
+    assert!(cleanup.removed_branch);
+    assert!(!env.branch_exists(&repo, "atrium/task-T-merged"));
+
+    // A retry after cleanup deleted the merged task branch must be an idempotent no-op
+    // because the expected task head is already reachable from dev.
+    let retry = service
+        .merge_to_default(&request)
+        .expect("retry after cleanup deleted merged branch");
+    assert!(retry.already_merged);
+    assert_eq!(retry.task_head, task_head);
+    assert_eq!(retry.target_head, first.target_head);
+    assert_eq!(retry.merge_commit, first.target_head);
+    assert_eq!(env.head_of(&repo, "dev"), first.target_head);
+    assert!(
+        !env.worktree_list(&repo).contains("atrium/task-T-merged"),
+        "retry must not create a worktree for the deleted branch"
+    );
+
+    // A missing branch whose expected head was never merged must still fail loudly.
+    let unmerged = service
+        .prepare(&PrepareRequest::new("project-1", "T-unmerged", "run-1"))
+        .expect("prepare unmerged");
+    fs::write(unmerged.path.join("unmerged.txt"), "not merged\n").expect("write unmerged");
+    let unmerged_head = service
+        .commit_all(&unmerged.path, "task: unmerged work")
+        .expect("commit unmerged")
+        .expect("unmerged head");
+    let unmerged_cleanup = service
+        .cleanup(&CleanupRequest::new("project-1", "T-unmerged").with_delete_branch(true))
+        .expect("cleanup unmerged worktree");
+    assert!(
+        !unmerged_cleanup.removed_branch,
+        "unmerged branch is preserved"
+    );
+    env.fixture_git_ok(&repo, &["branch", "-D", "atrium/task-T-unmerged"]);
+    assert!(!env.branch_exists(&repo, "atrium/task-T-unmerged"));
+    let error = service
+        .merge_to_default(&MergeToDefaultRequest::new(
+            "project-1",
+            "T-unmerged",
+            &unmerged_head,
+            "dev",
+        ))
+        .expect_err("missing unmerged branch must fail");
+    assert!(matches!(error, WorktreeError::TaskBranchMissing { .. }));
+    assert_infra(&error);
+    assert_eq!(env.head_of(&repo, "dev"), first.target_head);
 }
 
 #[test]

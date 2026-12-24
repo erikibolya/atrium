@@ -530,7 +530,7 @@ export function createFakeRuntime(options: FakeRuntimeOptions = {}): FakeRuntime
       const parsed = new URL(raw);
       const window = (parsed.searchParams.get("window") ?? "hub") as WindowLabel;
       const action: DeepLinkAction = { window };
-      for (const key of ["task_id", "run_id", "round_id", "project_id"] as const) {
+      for (const key of ["task_id", "run_id", "round_id", "project_id", "study_id"] as const) {
         const value = parsed.searchParams.get(key);
         if (value) action[key] = value;
       }
@@ -558,6 +558,13 @@ export function createFakeRuntime(options: FakeRuntimeOptions = {}): FakeRuntime
         status: "updater_not_configured",
       };
     },
+    async updaterCheck() {
+      return { ...(await bridge.updaterStatus()), offer: null };
+    },
+    async updaterInstall() {
+      throw { code: "update_unconfigured", message: "No test release configured." };
+    },
+    async updaterReady() {},
     async onEvent<T>(event: string, handler: (payload: T) => void) {
       const handlers = eventHandlers.get(event) ?? new Set();
       const wrapped = (payload: unknown) => handler(payload as T);

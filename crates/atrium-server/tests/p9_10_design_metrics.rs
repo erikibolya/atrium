@@ -110,4 +110,23 @@ async fn design_studio_metrics_count_human_workflow_and_prove_project_isolation(
         .expect("other project metrics");
     assert_eq!(other_view.design.studies_total, 1);
     assert_eq!(other_view.design.decisions_total, 0);
+
+    let team: uuid::Uuid = sqlx::query_scalar("SELECT id FROM teams WHERE project_id=$1 LIMIT 1")
+        .bind(project)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let filtered = service
+        .load_project_metrics(
+            project,
+            &MetricsQuery {
+                team_id: Some(team.into()),
+                ..query
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.design.studies_total, 0);
+    assert_eq!(filtered.design.decisions_total, 0);
 }

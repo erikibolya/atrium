@@ -254,6 +254,39 @@ impl GitClient<'_> {
         Ok(ids)
     }
 
+    /// Finds the oldest merge commit reachable from `target_head` that merged `task_head`.
+    ///
+    /// A task branch is merged with `--no-ff`, so the introducing commit is a merge commit with
+    /// `task_head` as a parent. Returns `None` when no such merge commit exists in the range
+    /// (for example when `task_head` is not reachable from `target_head` or target advanced by
+    /// fast-forward).
+    pub(crate) fn merge_commit_introducing(
+        &self,
+        repo: &Path,
+        task_head: &str,
+        target_head: &str,
+    ) -> Result<Option<String>, WorktreeError> {
+        let range = format!("{task_head}..{target_head}");
+        let output = self.run_checked(
+            repo,
+            &["rev-list", "--merges", "--parents", "--reverse", &range],
+            false,
+            "rev-list merge commit",
+        )?;
+        for line in output.lines() {
+            let mut fields = line.split_whitespace();
+            let Some(commit) = fields.next() else {
+                continue;
+            };
+            let parents: Vec<&str> = fields.collect();
+            if parents.len() >= 2 && parents.contains(&task_head) {
+                validate_commit_oid(commit)?;
+                return Ok(Some(commit.to_ascii_lowercase()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Stages all changes (including untracked files) in a worktree.
     pub(crate) fn stage_all(&self, worktree: &Path) -> Result<(), WorktreeError> {
         let _ = self.run_checked(worktree, &["add", "-A"], false, "add -A")?;

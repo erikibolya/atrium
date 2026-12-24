@@ -10,6 +10,15 @@ export {
   studioVisualProofSnippet,
   studioPreviewConfigSnippet,
 } from "./handoff";
+export {
+  briefProjectDeepLink,
+  briefStepDeepLink,
+  briefStepRouteQuery,
+  designStudyDeepLink,
+  designStudyRouteQuery,
+  hubTaskDeepLink,
+} from "../../lib/deep-links";
+export type { BriefStepTarget, DesignStudyTarget } from "../../lib/deep-links";
 export { createStudioApi, createFetchTransport } from "./api";
 export type { StudioApiOptions, StudioPreviewOptions, StudioFetchTransportOptions } from "./api";
 export {
@@ -31,24 +40,35 @@ export {
   type CreateDesignDecisionRequest,
   type CreateDesignHandoffRequest,
   type CreateDesignHandoffResponse,
+  type CreateBriefDesignStudyRequest,
+  type CreateBriefDesignStudyResponse,
   type CreateDesignStudyRequest,
   type CursorPage,
+  type DesignBriefLinkTargetState,
+  type DesignStudyBriefLinkView,
   type DesignCommentView,
   type DesignDecisionDetailView,
   type DesignDecisionKind,
   type DesignDecisionResponse,
+  type DesignGenerationJobState,
+  type DesignGenerationJobView,
+  type DesignGenerationResponse,
   type DesignHandoffReferenceView,
   type DesignHandoffView,
   type DesignRenderJobState,
   type DesignRenderJobView,
   type DesignRoundState,
   type DesignRoundView,
+  type DesignStudioActivityCounts,
+  type DesignStudioActivityView,
+  type DesignStudyActivityView,
   type DesignStudyDetailView,
   type DesignStudyState,
   type DesignStudyStatus,
   type DesignVariantDetailView,
   type DesignVariantState,
   type DesignVariantStatus,
+  type RequestDesignGenerationRequest,
   type RenderLimits,
   type RenderManifest,
   type RenderVariantManifest,
@@ -58,6 +78,7 @@ export {
   type RequestDesignRenderResponse,
   type StudioApi,
   type StudioApiErrorShape,
+  type StudioBriefNavigationTarget,
   type StudioListStudiesQuery,
   type StudioLocale,
   type StudioPreviewContext,
@@ -65,6 +86,7 @@ export {
   type StudioPreviewDescriptorArtifact,
   type StudioPreviewRebuildSummary,
   type StudioProjectView,
+  type StudioRealtimeEvent,
   type StudioRebuildResponse,
   type StudioRuntimeContext,
   type StudioSessionView,
@@ -111,6 +133,8 @@ export { CommentsPanel } from "./CommentsPanel";
 export type { CommentsPanelProps } from "./CommentsPanel";
 export { DecisionPanel } from "./DecisionPanel";
 export type { DecisionPanelProps } from "./DecisionPanel";
+export { GenerationPanel, effectiveGenerationState } from "./GenerationPanel";
+export type { GenerationPanelProps } from "./GenerationPanel";
 export { RenderPanel } from "./RenderPanel";
 export type { RenderPanelProps } from "./RenderPanel";
 export { VisualProofPanel } from "./VisualProofPanel";

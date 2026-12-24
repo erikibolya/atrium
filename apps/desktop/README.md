@@ -22,6 +22,7 @@ session cookies or CSRF secrets.**
   configured profile origin (`security::resolve_api_url` rejects traversal, encoded traversal,
   absolute URLs, other hosts, worker/admin routes), loads the credential from the OS keyring,
   attaches `Authorization: Bearer` (PAT) or `Cookie` + `X-CSRF-Token` on unsafe methods (session),
+  forwards an optional validated `idempotency_key` as `Idempotency-Key` for Studio retries,
   and returns the upstream status/body/selected headers as typed data. Tokens never appear in
   URLs, logs or error payloads; redirects are disabled; responses are bounded (16 MiB).
 - `events_open(request, channel)` / `events_close` open the authenticated SSE request in Rust
@@ -128,6 +129,49 @@ session cookies or CSRF secrets.**
 - Keyboard/reduced motion/focus: Ctrl/Cmd+K command palette, Ctrl/Cmd+1..4 modules/windows,
   visible focus rings via shared UI primitives, shared `prefers-reduced-motion` CSS.
 
+## Hub → Environments / Správa prostředí (AT-S16)
+
+`EnvironmentsPanel` in `src/modules/hub/EnvironmentsPanel.tsx` adds the project-scoped
+environment management tab: environment list with URL/kind/status/policy/current commit and last
+deployment, add/edit/delete forms (manager+), exact-commit deploy dialog with idempotent
+deployment trigger, deployment timeline, provider refresh/cancel, beta candidate picker for done
+tasks (explaining the immutable snapshot impact, requiring passing tests/conflict resolution),
+production panel showing the latest stable beta snapshot with a manager/owner-only
+"Deploy to production" confirmation (reason + explicit checkbox), and rollback to a previous
+succeeded deployment. Task detail shows the server task deployment projection, including honest
+not-deployed/needs-attention states for checkout-sync failures. Environment/deployment SSE events
+invalidate the `["environments", projectId]` and `["task-deployments", taskId]` query caches.
+All strings live in the Hub EN/CS catalogs and all styling uses `@atrium/ui` + semantic tokens.
+
+## Settings → AI Models (AT-S11)
+
+`SettingsDialog` includes the **AI Models / AI modely** tab over the AT-S09 instance defaults
+(`GET|PUT /api/v1/settings/model-defaults`). `src/lib/models/model-defaults.ts` wraps the shared
+authenticated proxy client and mirrors the contract with strict response validation; it also
+exposes curated provider/model/variant suggestions, custom-value inputs, syntax validation and
+the server permission matrix (global owner/admin with a session or non-read-only `ops:admin` PAT).
+Each role row edits provider, model and optional variant with accessible labels. Saving first
+opens the shared `ConfirmDialog` explaining that inheriting projects adopt the new defaults while
+explicit project role/agent exceptions remain unchanged; only confirmation sends the
+`expected_revision` `PUT`. Save failures retain the draft in a localized `role="alert"`;
+`revision_conflict` offers **Load latest** to refetch and replace the draft. The Settings dialog is
+bounded to the viewport (`max-h-[85vh]`) and scrolls so all role rows and the Save action stay
+keyboard-reachable; opening/reopening the tab always reloads authoritative values from the API.
+Choosing a custom provider requires an explicit provider id, so a nested model id is never
+silently reinterpreted as a different provider.
+
+## Agent model source and unavailability (AT-S12)
+
+The Hub compact roster and **Roles & Agents** project settings show each agent's effective model,
+optional variant and inheritance source (`Agent`, `Team`, `Project`, `Global role`, `Worker`) from
+the AT-S10 API fields. The roster separately shows the model snapshotted on the current run
+(`current run` vs `effective model` for next work). Active model-availability pauses are rendered
+in both surfaces as localized EN/CS warnings naming the role and worker (no attempt consumed);
+**Refresh roster** and the settings **Refresh** action reload active pauses from
+`GET /api/v1/projects/{project_id}/model-availability`. A failed refresh keeps the last confirmed
+pauses visible; a successful response after recovery clears resolved warnings. Shared display helpers live in
+`src/modules/hub/model-display.tsx`.
+
 ## Commands (project-local Node 24.24.0)
 
 There is no root npm workspace yet (P5-03 owns it), so install/build per package in this order:
@@ -190,12 +234,14 @@ apps/desktop/
         runtime-hub.tsx          # server project snapshot (P6-03 replaces/extends Hub)
         runtime-placeholder.tsx  # localized Design/Capture/Brief/Ops placeholders
         notification-center.tsx  # bell + center UI
-        settings-dialog.tsx      # general / notifications / profiles tabs
+        settings-dialog.tsx      # general / account / notifications / profiles / AI models tabs
+        ai-models-settings.tsx   # instance role model defaults settings tab (AT-S11)
     lib/
       api/{client,errors}.ts     # typed REST client over Rust proxy, error envelope parsing
       auth/{AuthContext,LoginScreen,validation}.tsx
       events/{parser,backoff,transport,client,reconcile,types}.ts
       i18n/{catalogs.ts,index.tsx}
+      models/model-defaults.ts   # instance model-defaults wire API + validation/permissions
       notifications/{types,adapter,store,quiet,delivery,tray}.ts
       runtime/{types,tauri}.ts   # wire contracts + Tauri IPC bridge (injectable for tests)
       settings/SettingsContext.tsx

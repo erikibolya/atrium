@@ -19,16 +19,23 @@ pub(crate) const TASK_COLUMNS: &str = concat!(
     "acceptance_criteria, retry_guidance, attempts_used, max_attempts, infra_attempts, ",
     "max_infra_attempts, last_feedback_signature, same_signature_streak, ",
     "needs_attention_reason, branch_name, autonomy_session_id, autonomy_proposal_id, ",
-    "autonomy_scope, queue_epoch, revision, created_by, updated_by, ",
+    "autonomy_scope, queue_epoch, revision, created_by, pending_approver_id, updated_by, ",
     "created_at, updated_at"
 );
+
+/// Keep task columns unambiguous and retain system-created tasks in read views.
+pub(crate) const TASK_AUTHOR_JOIN: &str = "LEFT JOIN (SELECT id AS author_id, display_name AS created_by_name FROM accounts) author \
+     ON author.author_id = tasks.created_by";
 
 pub(crate) const RUN_COLUMNS: &str = concat!(
     "id, task_id, attempt_number, worker_id, agent_id, temporary_agent_id, status, ",
     "failure_class, failure_reason, ",
     "branch_name, base_branch, base_commit, head_commit, merge_commit, verify_command, ",
     "verify_exit_code, verify_output, tokens_in, tokens_out, ",
-    "cost_usd::double precision AS cost_usd, started_at, finished_at, revision, ",
+    "cost_usd::double precision AS cost_usd, escalation_reason, escalation_failure_reason, ",
+    "escalation_hypothesis, escalation_model, escalation_estimated_cost_micros, ",
+    "escalation_trigger_run_id, agent_model, agent_model_source, agent_team_id, reviewer_model, ",
+    "reviewer_model_source, reviewer_agent_id, reviewer_team_id, started_at, finished_at, revision, ",
     "created_at, updated_at"
 );
 
@@ -45,8 +52,8 @@ pub(crate) const EVENT_COLUMNS: &str = concat!(
 );
 
 pub(crate) const LOOP_COLUMNS: &str = concat!(
-    "project_id, state, revision, updated_by, updated_at, stop_reason, stop_detail, ",
-    "stopped_at, stopped_by, deadline_at, started_at"
+    "project_id, state, pause_reason, pause_detail, consecutive_configuration_failures, revision, updated_by, updated_at, stop_reason, stop_detail, ",
+    "stopped_at, stopped_by, deadline_at, started_at, only_task_id"
 );
 
 pub(crate) const WORKER_COLUMNS: &str = concat!(
@@ -135,6 +142,7 @@ pub(crate) fn map_task_row(row: &PgRow) -> Result<TaskRecord, QueueError> {
         queue_epoch: row.try_get("queue_epoch")?,
         revision: parse_revision(row.try_get("revision")?, "task revision")?,
         created_by: row.try_get("created_by")?,
+        pending_approver_id: row.try_get("pending_approver_id")?,
         updated_by: row.try_get("updated_by")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
@@ -165,6 +173,26 @@ pub(crate) fn map_run_row(row: &PgRow) -> Result<RunRecord, QueueError> {
         tokens_in: row.try_get("tokens_in")?,
         tokens_out: row.try_get("tokens_out")?,
         cost_usd: row.try_get("cost_usd")?,
+        escalation_reason: row.try_get("escalation_reason")?,
+        escalation_failure_reason: parse_failure_reason_column(
+            row.try_get("escalation_failure_reason")?,
+        )?,
+        escalation_hypothesis: row.try_get("escalation_hypothesis")?,
+        escalation_model: row.try_get("escalation_model")?,
+        escalation_estimated_cost_micros: row
+            .try_get::<Option<i64>, _>("escalation_estimated_cost_micros")?
+            .map(|value| {
+                u64::try_from(value).map_err(|_| QueueError::CorruptRow("run escalation cost"))
+            })
+            .transpose()?,
+        escalation_trigger_run_id: row.try_get("escalation_trigger_run_id")?,
+        agent_model: row.try_get("agent_model")?,
+        agent_model_source: row.try_get("agent_model_source")?,
+        agent_team_id: row.try_get("agent_team_id")?,
+        reviewer_model: row.try_get("reviewer_model")?,
+        reviewer_model_source: row.try_get("reviewer_model_source")?,
+        reviewer_agent_id: row.try_get("reviewer_agent_id")?,
+        reviewer_team_id: row.try_get("reviewer_team_id")?,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
         revision: parse_revision(row.try_get("revision")?, "run revision")?,
@@ -245,7 +273,14 @@ pub(crate) fn map_loop_row(row: &PgRow) -> Result<ProjectLoopRecord, QueueError>
         .transpose()?;
     Ok(ProjectLoopRecord {
         project_id: row.try_get("project_id")?,
+        only_task_id: row.try_get("only_task_id")?,
         state: ProjectLoopState::parse(&state).ok_or(QueueError::CorruptRow(message()))?,
+        pause_reason: row.try_get("pause_reason")?,
+        pause_detail: row.try_get("pause_detail")?,
+        consecutive_configuration_failures: parse_count(
+            row.try_get("consecutive_configuration_failures")?,
+            "loop configuration failures",
+        )?,
         revision: parse_revision(row.try_get("revision")?, "loop revision")?,
         updated_by: row.try_get("updated_by")?,
         updated_at: row.try_get("updated_at")?,

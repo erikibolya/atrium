@@ -12,6 +12,8 @@ pub const DEFAULT_WAKE_FALLBACK_MS: u64 = 5_000;
 pub const DEFAULT_DEPLOY_DRAIN_TIMEOUT_MS: u32 = 60_000;
 /// Default worker offline threshold used for capacity snapshots (5 minutes).
 pub const DEFAULT_WORKER_OFFLINE_AFTER_MS: u64 = 300_000;
+/// Default Ready long-wait incident threshold (5 minutes).
+pub const DEFAULT_READY_WAIT_THRESHOLD_MS: u64 = 300_000;
 /// Maximum deploy drain timeout accepted from configuration (24 hours).
 pub const MAX_DEPLOY_DRAIN_TIMEOUT_MS: u32 = 86_400_000;
 /// Default repeated-failure safety gate threshold (parity with the legacy supervisor default).
@@ -37,6 +39,8 @@ pub struct SupervisorConfig {
     /// Number of consecutive task-attributable terminal run failures that stops a project loop.
     /// Zero disables the repeated-failure gate.
     pub max_consecutive_failures: u32,
+    /// Ready work must wait longer than this threshold before an incident may open.
+    pub ready_wait_threshold: Duration,
 }
 
 impl Default for SupervisorConfig {
@@ -49,6 +53,7 @@ impl Default for SupervisorConfig {
             base_project_capacity: None,
             worker_offline_after: Duration::from_millis(DEFAULT_WORKER_OFFLINE_AFTER_MS),
             max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
+            ready_wait_threshold: Duration::from_millis(DEFAULT_READY_WAIT_THRESHOLD_MS),
         }
     }
 }
@@ -67,7 +72,14 @@ impl SupervisorConfig {
             base_project_capacity: config.supervisor_base_project_slots(),
             worker_offline_after: Duration::from_millis(config.worker_offline_after_ms()),
             max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
+            ready_wait_threshold: Duration::from_millis(config.supervisor_ready_wait_ms()),
         }
+    }
+
+    /// Returns the Ready long-wait threshold in integer milliseconds.
+    #[must_use]
+    pub fn ready_wait_threshold_ms(&self) -> u64 {
+        u64::try_from(self.ready_wait_threshold.as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Returns the deploy drain timeout in integer milliseconds.

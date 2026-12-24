@@ -5,17 +5,18 @@
 //! projection, and paired with the latest project stream event sequence from the same snapshot.
 //! Counts, cards, expansion and pagination therefore all describe one consistent state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
+use crate::api::team_scope::latest_project_seq_in_tx;
 use atrium_contracts::board::{
     BoardCardView, BoardChildPageView, BoardChildView, BoardQuery, BoardSnapshotView, BoardTab,
     BoardTabCounts,
 };
 use atrium_contracts::common::DEFAULT_PAGE_LIMIT;
-use atrium_contracts::ids::TaskId;
+use atrium_contracts::ids::{AccountId, TaskId};
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::Validate;
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::api::access::map_queue_error;
@@ -25,7 +26,35 @@ use crate::api::http::{
 };
 use crate::error::ApiResult;
 use crate::queue::TaskRecord;
-use crate::queue::rows::{TASK_COLUMNS, map_task_row};
+use crate::queue::rows::{TASK_AUTHOR_JOIN, TASK_COLUMNS, map_task_row};
+
+// Keep account data outside the pure board projection, keyed by the original task id.
+struct Submission {
+    created_by_name: Option<String>,
+    pending_approver_id: Option<AccountId>,
+}
+
+fn board_records<T>(
+    rows: &[sqlx::postgres::PgRow],
+    project: fn(TaskRecord) -> ApiResult<T>,
+) -> ApiResult<(Vec<T>, HashMap<Uuid, Submission>)> {
+    let mut tasks = Vec::with_capacity(rows.len());
+    let mut submissions = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let record = map_task_row(row).map_err(map_queue_error)?;
+        submissions.insert(
+            record.id,
+            Submission {
+                created_by_name: row
+                    .try_get("created_by_name")
+                    .map_err(|error| database_error(&error))?,
+                pending_approver_id: record.pending_approver_id.map(AccountId::from_uuid),
+            },
+        );
+        tasks.push(project(record)?);
+    }
+    Ok((tasks, submissions))
+}
 
 /// Loads a board snapshot in its own repeatable-read read-only transaction.
 ///
@@ -43,9 +72,19 @@ pub async fn load_board_snapshot(
     query: &BoardQuery,
     server_time: Timestamp,
 ) -> ApiResult<BoardSnapshotView> {
+    load_scoped_board(pool, project_id, query, server_time, None).await
+}
+
+pub(crate) async fn load_scoped_board(
+    pool: &sqlx::PgPool,
+    project_id: Uuid,
+    query: &BoardQuery,
+    server_time: Timestamp,
+    teams: Option<&[Uuid]>,
+) -> ApiResult<BoardSnapshotView> {
     let mut tx = pool.begin().await.map_err(|error| database_error(&error))?;
     set_repeatable_read_read_only(&mut tx).await?;
-    let snapshot = load_board_snapshot_in_tx(&mut tx, project_id, query, server_time).await?;
+    let snapshot = scoped_board_in_tx(&mut tx, project_id, query, server_time, teams).await?;
     tx.commit().await.map_err(|error| database_error(&error))?;
     Ok(snapshot)
 }
@@ -62,6 +101,16 @@ pub async fn load_board_snapshot_in_tx(
     query: &BoardQuery,
     server_time: Timestamp,
 ) -> ApiResult<BoardSnapshotView> {
+    scoped_board_in_tx(tx, project_id, query, server_time, None).await
+}
+
+pub(super) async fn scoped_board_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    query: &BoardQuery,
+    server_time: Timestamp,
+    teams: Option<&[Uuid]>,
+) -> ApiResult<BoardSnapshotView> {
     query.validate().map_err(query_validation_failed)?;
     let scope = board_scope(project_id, query);
     let cursor = query
@@ -71,32 +120,22 @@ pub async fn load_board_snapshot_in_tx(
         .transpose()?;
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
 
-    let sql = if query.team_id.is_some() {
-        format!(
-            "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
-             AND team_id = $2 ORDER BY id ASC"
-        )
-    } else {
-        format!(
-            "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
-             ORDER BY id ASC"
-        )
-    };
-    let mut sql_query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(project_id);
-    if let Some(team_id) = query.team_id {
-        sql_query = sql_query.bind(team_id.as_uuid());
-    }
-    let rows = sql_query
+    let sql = format!(
+        "SELECT {TASK_COLUMNS}, created_by_name FROM tasks {TASK_AUTHOR_JOIN} \
+         WHERE project_id = $1 AND deleted_at IS NULL AND kind <> 'design_study' \
+           AND ($2::uuid IS NULL OR team_id=$2) \
+           AND ($3::uuid[] IS NULL OR team_id=ANY($3)) ORDER BY id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(query.team_id.map(atrium_contracts::ids::TeamId::as_uuid))
+        .bind(teams)
         .fetch_all(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
-    let mut tasks = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let record = map_task_row(row).map_err(map_queue_error)?;
-        tasks.push(board_task_from_record(record)?);
-    }
+    let (tasks, submissions) = board_records(&rows, board_task_from_record)?;
 
-    let as_of_seq = latest_project_seq_in_tx(tx.as_mut(), project_id).await?;
+    let as_of_seq = latest_project_seq_in_tx(tx.as_mut(), project_id, teams).await?;
     let core_query = core_query(query);
     let meta = atrium_core::board::BoardSnapshotMeta {
         project_id: atrium_core::ProjectId::from(project_id),
@@ -111,7 +150,7 @@ pub async fn load_board_snapshot_in_tx(
     let items = page
         .items
         .into_iter()
-        .map(board_card_view)
+        .map(|card| board_card_view(card, &submissions))
         .collect::<ApiResult<Vec<_>>>()?;
     let next_cursor = page
         .next_cursor
@@ -152,38 +191,49 @@ pub async fn load_task_children_in_tx(
     cursor: Option<&str>,
     server_time: Timestamp,
 ) -> ApiResult<BoardChildPageView> {
+    scoped_children_in_tx(tx, project_id, task_id, limit, cursor, server_time, None).await
+}
+
+pub(super) async fn scoped_children_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    task_id: Uuid,
+    limit: u32,
+    cursor: Option<&str>,
+    server_time: Timestamp,
+    teams: Option<&[Uuid]>,
+) -> ApiResult<BoardChildPageView> {
     let scope = children_scope(project_id, task_id);
     let cursor = cursor
         .map(|raw| decode_cursor(raw, &scope).map(cursor_from_position))
         .transpose()?;
 
     let sql = format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND parent_id = $2 \
-         AND deleted_at IS NULL ORDER BY id ASC"
+        "SELECT {TASK_COLUMNS}, created_by_name FROM tasks {TASK_AUTHOR_JOIN} \
+         WHERE project_id = $1 AND parent_id = $2 \
+         AND ($3::uuid[] IS NULL OR team_id=ANY($3)) \
+         AND deleted_at IS NULL AND kind <> 'design_study' ORDER BY id ASC"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
         .bind(task_id)
+        .bind(teams)
         .fetch_all(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
-    let mut children = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let record = map_task_row(row).map_err(map_queue_error)?;
-        children.push(board_child_from_record(record)?);
-    }
+    let (mut children, submissions) = board_records(&rows, board_child_from_record)?;
     children.sort_by(|left, right| {
         left.created_at_ms
             .cmp(&right.created_at_ms)
             .then_with(|| left.id.cmp(&right.id))
     });
     let total_count = u32::try_from(children.len()).unwrap_or(u32::MAX);
-    let as_of_seq = latest_project_seq_in_tx(tx.as_mut(), project_id).await?;
+    let as_of_seq = latest_project_seq_in_tx(tx.as_mut(), project_id, teams).await?;
     let page = atrium_core::board::paginate_children(children, cursor, limit);
     let items = page
         .items
         .into_iter()
-        .map(board_child_view)
+        .map(|child| board_child_view(child, &submissions))
         .collect::<ApiResult<Vec<_>>>()?;
     let next_cursor = page
         .next_cursor
@@ -225,6 +275,7 @@ pub async fn set_repeatable_read_read_only(tx: &mut Transaction<'_, Postgres>) -
 
 fn tab_counts_view(counts: atrium_core::board::BoardTabCounts) -> BoardTabCounts {
     BoardTabCounts {
+        backlog: counts.backlog,
         queued: counts.queued,
         in_progress: counts.in_progress,
         failed: counts.failed,
@@ -287,23 +338,6 @@ fn cursor_from_position(position: CursorPosition) -> atrium_core::board::BoardCu
     }
 }
 
-async fn latest_project_seq_in_tx(
-    connection: &mut PgConnection,
-    project_id: Uuid,
-) -> ApiResult<u64> {
-    let max_seq: Option<i64> =
-        sqlx::query_scalar("SELECT MAX(seq) FROM events WHERE project_id = $1")
-            .bind(project_id)
-            .fetch_one(connection)
-            .await
-            .map_err(|error| database_error(&error))?;
-    match max_seq {
-        Some(seq) => u64::try_from(seq)
-            .map_err(|_| internal_error("project event seq is out of range", &seq)),
-        None => Ok(0),
-    }
-}
-
 fn board_task_from_record(record: TaskRecord) -> ApiResult<atrium_core::board::BoardTask> {
     let created_at = timestamp_from_datetime(record.created_at)?;
     let updated_at = timestamp_from_datetime(record.updated_at)?;
@@ -348,15 +382,21 @@ fn timestamp_from_ms(millis: i64) -> ApiResult<Timestamp> {
         .map_err(|_| internal_error("board timestamp is out of range", &millis))
 }
 
-fn board_card_view(card: atrium_core::board::BoardCard) -> ApiResult<BoardCardView> {
+fn board_card_view(
+    card: atrium_core::board::BoardCard,
+    submissions: &HashMap<Uuid, Submission>,
+) -> ApiResult<BoardCardView> {
+    let submission = &submissions[&card.id.as_uuid()];
     let children = card
         .children
         .into_iter()
-        .map(board_child_view)
+        .map(|child| board_child_view(child, submissions))
         .collect::<ApiResult<Vec<_>>>()?;
     let description = (!card.description.is_empty()).then_some(card.description);
     Ok(BoardCardView {
         id: TaskId::from_uuid(card.id.as_uuid()),
+        created_by_name: submission.created_by_name.clone(),
+        pending_approver_id: submission.pending_approver_id,
         title: card.title,
         description,
         kind: card.kind.into(),
@@ -380,9 +420,15 @@ fn board_card_view(card: atrium_core::board::BoardCard) -> ApiResult<BoardCardVi
     })
 }
 
-fn board_child_view(child: atrium_core::board::BoardChild) -> ApiResult<BoardChildView> {
+fn board_child_view(
+    child: atrium_core::board::BoardChild,
+    submissions: &HashMap<Uuid, Submission>,
+) -> ApiResult<BoardChildView> {
+    let submission = &submissions[&child.id.as_uuid()];
     Ok(BoardChildView {
         id: TaskId::from_uuid(child.id.as_uuid()),
+        created_by_name: submission.created_by_name.clone(),
+        pending_approver_id: submission.pending_approver_id,
         parent_id: child.parent_id.map(|id| TaskId::from_uuid(id.as_uuid())),
         title: child.title,
         kind: child.kind.into(),

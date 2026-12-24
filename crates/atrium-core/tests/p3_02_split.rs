@@ -813,7 +813,7 @@ fn gate_regression_matrix_uses_core_signature_and_policy() {
     let distinct = evaluate(ReviewFeedbackInput {
         signature: Some(signature.clone()),
         same_signature_repeat: 1,
-        distinct_signatures: 5,
+        distinct_signatures: 13,
         independent_blockers: 0,
         ..ReviewFeedbackInput::default()
     });
@@ -984,7 +984,19 @@ fn gate_regression_matrix_infra_never_consumes_attempts_or_streak() {
     assert_eq!(after_infra.consecutive_task_failures, 0);
     let after_task = after_infra.observe(FailureReason::VerifyFailed, Some("assert failed"));
     assert_eq!(after_task.consecutive_task_failures, 1);
-    let tripped = after_task.observe(FailureReason::ReviewRejected, None);
+    let after_review = after_task.observe(FailureReason::ReviewRejected, None);
+    assert_eq!(
+        after_review.consecutive_task_failures, 1,
+        "review rejections are routine autonomous iteration and must not trip the gate"
+    );
+    assert!(!after_review.is_tripped());
+    let after_config = after_review
+        .observe(FailureReason::ConfigurationFailed, None)
+        .observe(FailureReason::ReviewerConfigFailed, None)
+        .observe(FailureReason::BudgetExhausted, None);
+    assert_eq!(after_config, after_task, "configuration has its own gate");
+    assert!(!after_config.is_tripped());
+    let tripped = after_config.observe(FailureReason::VerifyFailed, Some("another test failed"));
     assert_eq!(tripped.consecutive_task_failures, 2);
     assert!(tripped.is_tripped());
     assert!(

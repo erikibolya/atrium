@@ -157,7 +157,7 @@ pub fn current_bounds(window: &WebviewWindow) -> Option<WindowBounds> {
 }
 
 /// Applies appearance and background colour to a native window.
-pub fn apply_native_theme(window: &WebviewWindow, theme: NativeTheme) {
+pub fn apply_native_theme<R: tauri::Runtime>(window: &WebviewWindow<R>, theme: NativeTheme) {
     let native_theme = match theme.appearance {
         ThemeAppearance::Light => Theme::Light,
         ThemeAppearance::Dark | ThemeAppearance::HighContrast => Theme::Dark,
@@ -179,12 +179,12 @@ pub fn apply_native_theme_all(app: &AppHandle, theme: NativeTheme) {
 /// Creates a window lazily or focuses/reuses an existing window with the same label.
 ///
 /// The window is created hidden, themed, then shown and focused to avoid a white flash.
-pub fn ensure_window(
-    app: &AppHandle,
+pub fn ensure_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     label: WindowLabel,
     bounds: Option<WindowBounds>,
     theme: NativeTheme,
-) -> tauri::Result<WebviewWindow> {
+) -> tauri::Result<WebviewWindow<R>> {
     if let Some(existing) = app.get_webview_window(label.as_str()) {
         let _ = existing.unminimize();
         apply_native_theme(&existing, theme);
@@ -218,8 +218,8 @@ pub fn ensure_window(
 }
 
 /// Shows and focuses an existing window, creating it if missing.
-pub fn show_or_create(
-    app: &AppHandle,
+pub fn show_or_create<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     label: WindowLabel,
     bounds: Option<WindowBounds>,
     theme: NativeTheme,

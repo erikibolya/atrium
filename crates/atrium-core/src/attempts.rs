@@ -2,8 +2,8 @@
 //!
 //! Three counters are deliberately distinct:
 //!
-//! - `agent_attempts` is the normal, user-visible agent budget. A claim spends one; an
-//!   infrastructure failure refunds it.
+//! - `agent_attempts` is the normal, user-visible agent budget. A claim spends one;
+//!   infrastructure and configuration failures refund it.
 //! - `max_attempts` bounds `agent_attempts`.
 //! - `infrastructure_attempts` is the separate infrastructure budget for worker/OpenCode/offline,
 //!   worktree, timeout, lease-loss, sandbox/render-environment and artifact-IO failures. It never
@@ -15,13 +15,14 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::failure::{FailureClass, FailureReason, classify_failure, is_infrastructure};
+use crate::failure::{FailureClass, FailureReason, classify_failure};
 use crate::model::TaskStatus;
 
 /// Default agent attempt budget used when a task has no explicit maximum.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
-/// Default infrastructure attempt budget (matches `AgentAtrium`'s `MaxInfrastructureFailures`).
-pub const DEFAULT_MAX_INFRASTRUCTURE_ATTEMPTS: u32 = 5;
+/// Default infrastructure attempt budget. Generous enough that deploys, worker restarts and
+/// transient OpenCode/lease outages do not strand autonomous tasks for human unblocking.
+pub const DEFAULT_MAX_INFRASTRUCTURE_ATTEMPTS: u32 = 15;
 
 /// The three attempt counters plus their limits for one task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,8 +141,8 @@ impl AttemptBudget {
     /// - Infrastructure failures refund the claimed agent attempt, increment the infrastructure
     ///   counter and return to `Ready` until the infrastructure budget is exhausted, then block
     ///   with [`BlockReason::InfrastructureExhausted`].
-    /// - Configuration failures block immediately with [`BlockReason::ConfigurationFailure`] or
-    ///   [`BlockReason::BudgetExhausted`]; they never retry automatically.
+    /// - Configuration failures refund the current claim and block immediately with
+    ///   [`BlockReason::ConfigurationFailure`] or [`BlockReason::BudgetExhausted`].
     /// - Task-attributable failures and review rejections keep the spent agent attempt and return
     ///   to `Ready` until the agent budget is exhausted, then block with [`BlockReason::MaxAttempts`].
     ///
@@ -176,7 +177,7 @@ impl AttemptBudget {
                 } else {
                     BlockReason::ConfigurationFailure
                 };
-                FailureResolution::block(failure_class, block_reason, *self)
+                FailureResolution::block(failure_class, block_reason, self.refund_agent_attempt())
             }
             FailureClass::TaskAttributable | FailureClass::ReviewRejection => {
                 if self.is_agent_budget_exhausted() {
@@ -226,6 +227,8 @@ pub enum BlockReason {
     BudgetExhausted,
     /// Reviewer feedback stalled and the task was split; the original task is blocked.
     ReviewStalled,
+    /// A reviewer requires externally supplied evidence.
+    ExternalDependency,
     /// Reviewer configuration or evidence failed; a human must repair it.
     ReviewConfigurationFailure,
 }
@@ -285,9 +288,10 @@ impl FailureResolution {
 
 /// Persistent cross-project repeated-failure streak gate.
 ///
-/// Only task-attributable failures advance the streak. Infrastructure-shaped failures leave the
-/// gate unchanged, so an infrastructure-only streak never stops the project loop or an autonomy
-/// session. A `limit` of zero disables the gate.
+/// Only task-attributable failures advance the streak. Infrastructure
+/// failures and configuration/auth failures leave the gate unchanged, so neither an
+/// infrastructure-only streak nor a global provider configuration error stops the task-failure
+/// gate. A `limit` of zero disables the gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RepeatedFailureGate {
     /// Consecutive task-attributable failures observed so far.
@@ -308,17 +312,18 @@ impl RepeatedFailureGate {
 
     /// Returns the gate after observing one failure.
     ///
-    /// Infrastructure-shaped failures (including `VerifyFailed` feedback naming `MSB3026`/`MSB3027`)
-    /// leave the streak unchanged; every other failure increments it.
+    /// Infrastructure and configuration failures (including `VerifyFailed` feedback naming
+    /// `MSB3026`/`MSB3027` and provider auth/config failures) leave the streak unchanged; only
+    /// task-attributable failures increment it.
     #[must_use]
     pub fn observe(&self, reason: FailureReason, feedback: Option<&str>) -> Self {
-        if is_infrastructure(reason, feedback) {
-            *self
-        } else {
+        if classify_failure(reason, feedback).counts_toward_failure_streak() {
             Self {
                 consecutive_task_failures: self.consecutive_task_failures.saturating_add(1),
                 ..*self
             }
+        } else {
+            *self
         }
     }
 

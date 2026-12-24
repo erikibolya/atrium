@@ -37,7 +37,10 @@ use crate::queue::{
     RunRecord, TaskRecord,
 };
 use crate::review::gate::{RejectionGateContext, SignatureEvidence, apply_rejection_gate_in_tx};
-use crate::runs::failure::{apply_configuration_block_in_tx, apply_infrastructure_failure_in_tx};
+use crate::runs::failure::{
+    ConfigurationKind, apply_configuration_block_in_tx, apply_infrastructure_failure_in_tx,
+    configuration_attention_reason,
+};
 
 /// Pure inputs for one deterministic feedback-gate decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,8 +121,9 @@ pub fn evaluate_feedback_gate(input: &FeedbackGateEvaluationInput) -> FeedbackGa
             }
         }
         FailureClass::Configuration => {
-            let refunded = input.budget.refund_agent_attempt();
-            let resolution = refunded.apply_failure(input.failure_reason, classifier_text);
+            let resolution = input
+                .budget
+                .apply_failure(input.failure_reason, classifier_text);
             let configuration_split_requested = input.failure_reason
                 == FailureReason::ReviewerConfigFailed
                 && input.auto_split_reviewer_config_failure;
@@ -128,6 +132,8 @@ pub fn evaluate_feedback_gate(input: &FeedbackGateEvaluationInput) -> FeedbackGa
             } else {
                 ReviewFeedbackReason::ConfigurationFailure
             };
+            let attention_reason =
+                configuration_attention_reason(input.failure_reason, ConfigurationKind::Local);
             FeedbackGateDecision {
                 failure_class,
                 action: if configuration_split_requested {
@@ -137,7 +143,7 @@ pub fn evaluate_feedback_gate(input: &FeedbackGateEvaluationInput) -> FeedbackGa
                 },
                 reason: Some(reason),
                 next_status: TaskStatus::Blocked,
-                needs_attention_reason: Some(input.failure_reason.as_str().to_owned()),
+                needs_attention_reason: Some(attention_reason.to_owned()),
                 block_reason: resolution.block_reason,
                 budget: resolution.budget,
                 review_resolution: None,
@@ -148,7 +154,13 @@ pub fn evaluate_feedback_gate(input: &FeedbackGateEvaluationInput) -> FeedbackGa
         }
         FailureClass::TaskAttributable | FailureClass::ReviewRejection => {
             let mut effective_budget = input.budget;
+            let requires_human_evidence = failure_class == FailureClass::ReviewRejection
+                && (input.review.requires_human_evidence
+                    || classifier_text.is_some_and(ReviewFeedbackPolicy::requires_human_evidence));
             if input.failure_reason == FailureReason::ReviewRejected
+                && !requires_human_evidence
+                && !input.review.configuration_failure
+                && !input.review.budget_exhausted
                 && let Some(extended) = progressing_review_extension_max_attempts(
                     input.budget.agent_attempts,
                     input.budget.max_attempts,
@@ -163,13 +175,9 @@ pub fn evaluate_feedback_gate(input: &FeedbackGateEvaluationInput) -> FeedbackGa
             let budget_resolution =
                 effective_budget.apply_failure(input.failure_reason, classifier_text);
             let feedback_input = ReviewFeedbackInput {
-                signature: input.review.signature.clone(),
-                same_signature_repeat: input.review.same_signature_repeat,
-                distinct_signatures: input.review.distinct_signatures,
-                independent_blockers: input.review.independent_blockers,
+                requires_human_evidence,
                 agent_budget_exhausted: budget_resolution.is_blocked(),
-                budget_exhausted: input.review.budget_exhausted,
-                configuration_failure: input.review.configuration_failure,
+                ..input.review.clone()
             };
             let resolution = ReviewFeedbackPolicy::evaluate(&feedback_input, &input.limits);
             let blocked = resolution.next_status == TaskStatus::Blocked;
@@ -177,12 +185,14 @@ pub fn evaluate_feedback_gate(input: &FeedbackGateEvaluationInput) -> FeedbackGa
                 None
             } else {
                 Some(match resolution.reason {
+                    ReviewFeedbackReason::ExternalDependency => BlockReason::ExternalDependency,
                     ReviewFeedbackReason::AgentBudget => BlockReason::MaxAttempts,
                     ReviewFeedbackReason::BudgetExhausted => BlockReason::BudgetExhausted,
                     ReviewFeedbackReason::ConfigurationFailure => {
                         BlockReason::ReviewConfigurationFailure
                     }
                     ReviewFeedbackReason::NewFeedback
+                    | ReviewFeedbackReason::ScopeBudgetEscalation
                     | ReviewFeedbackReason::SameSignature
                     | ReviewFeedbackReason::DistinctSignatureLimit
                     | ReviewFeedbackReason::MultipleBlockers => BlockReason::ReviewStalled,

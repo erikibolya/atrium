@@ -9,7 +9,7 @@ use std::sync::Arc;
 use atrium_contracts::scopes::Scope;
 use atrium_server::AppState;
 use atrium_server::artifacts::{ArtifactConfig, ArtifactStore};
-use atrium_server::auth::{AuthConfig, PasswordHasher, SystemClock};
+use atrium_server::auth::{AuthConfig, Clock, PasswordHasher, SystemClock};
 use atrium_server::build_router;
 use atrium_server::config::{DATABASE_URL_ENV, ServerConfig};
 use atrium_server::events_api::SseConfig;
@@ -39,7 +39,20 @@ impl TestApp {
         Self::with_sse(db, artifact_max_bytes, short_sse_config())
     }
 
+    pub fn with_clock(db: &TestDatabase, artifact_max_bytes: u64, clock: Arc<dyn Clock>) -> Self {
+        Self::with_sse_and_clock(db, artifact_max_bytes, short_sse_config(), clock)
+    }
+
     pub fn with_sse(db: &TestDatabase, artifact_max_bytes: u64, sse_config: SseConfig) -> Self {
+        Self::with_sse_and_clock(db, artifact_max_bytes, sse_config, Arc::new(SystemClock))
+    }
+
+    fn with_sse_and_clock(
+        db: &TestDatabase,
+        artifact_max_bytes: u64,
+        sse_config: SseConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         let pool = db.pool().clone();
         let config = ServerConfig::from_lookup(|name| {
             (name == DATABASE_URL_ENV).then(|| db.url().to_owned())
@@ -48,7 +61,7 @@ impl TestApp {
         let auth_config =
             AuthConfig::from_server_config(&config).with_password_hasher(PasswordHasher::testing());
         let artifact_root = std::env::temp_dir().join(format!("atrium-p207-{}", Uuid::now_v7()));
-        let state = AppState::with_auth(pool.clone(), config, auth_config, Arc::new(SystemClock))
+        let state = AppState::with_auth(pool.clone(), config, auth_config, clock)
             .with_artifact_store(ArtifactStore::new(ArtifactConfig::new(
                 artifact_root.clone(),
                 artifact_max_bytes,

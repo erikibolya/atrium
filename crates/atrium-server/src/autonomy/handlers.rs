@@ -561,6 +561,7 @@ async fn decide_feature(
         &body,
         crate::review::HumanReviewContext {
             request_id: Some(context.request_id),
+            allowed_team_ids: actor.allowed_team_ids(),
             ip_address: context.ip_address.clone(),
             user_agent: context.user_agent.clone(),
             token_id: actor

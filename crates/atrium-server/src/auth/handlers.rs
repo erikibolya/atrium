@@ -25,9 +25,9 @@ use uuid::Uuid;
 use atrium_contracts::COOKIE_CSRF;
 use atrium_contracts::auth::{
     AccountStatus, AccountView, AuthSessionView, ChangePasswordRequest, LoginRequest,
-    LogoutRequest, LogoutResponse,
+    LogoutRequest, LogoutResponse, ProjectAccessView,
 };
-use atrium_contracts::ids::{AccountId, SessionId};
+use atrium_contracts::ids::{AccountId, ProjectId, SessionId};
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::{Validate, ValidationIssue, sort_issues};
 
@@ -200,7 +200,8 @@ fn account_view(account: &crate::auth::session::AccountIdentity) -> ApiResult<Ac
     })
 }
 
-fn session_view(
+async fn session_view(
+    state: &AppState,
     principal: &Principal,
     csrf_token: Option<String>,
     now: OffsetDateTime,
@@ -212,11 +213,44 @@ fn session_view(
         )
     })?;
     let session = principal.session();
+    // Keep token responses separate: a PAT may only see its scoped resources.
+    let mut available_projects = Vec::new();
+    if session.is_some() {
+        use crate::authz::{AccessPolicy, ProjectListScope};
+        let all =
+            AccessPolicy::project_list_scope(account.global_role) == ProjectListScope::AllProjects;
+        let rows = sqlx::query_as::<_, (Uuid, String, String, String, Option<String>)>(
+            "SELECT p.id, p.name, p.slug, p.status, m.role FROM projects p \
+             LEFT JOIN project_memberships m ON m.project_id=p.id AND m.account_id=$1 \
+             WHERE p.deleted_at IS NULL AND ($2 OR m.account_id IS NOT NULL) ORDER BY p.name,p.id",
+        )
+        .bind(account.id)
+        .bind(all)
+        .fetch_all(state.pool())
+        .await
+        .map_err(|error| map_sqlx_error(&error))?;
+        for (id, name, slug, status, role) in rows {
+            available_projects.push(ProjectAccessView {
+                id: ProjectId::from_uuid(id),
+                name,
+                slug,
+                status: crate::projects::parse_project_status(&status)
+                    .ok_or_else(ApiError::internal_error)?,
+                role: role
+                    .as_deref()
+                    .map(|value| {
+                        crate::projects::parse_project_role(value)
+                            .ok_or_else(ApiError::internal_error)
+                    })
+                    .transpose()?,
+            });
+        }
+    }
     Ok(AuthSessionView {
         account: account_view(account)?,
         principal: principal.to_principal_view(),
         csrf_token,
-        available_projects: Vec::new(),
+        available_projects,
         session_id: session.map(|session| SessionId::from_uuid(session.session_id)),
         expires_at: session
             .map(|session| timestamp_from_datetime(session.expires_at))
@@ -440,7 +474,7 @@ async fn login(
 
     let record = SessionWithAccount { session, account };
     let principal = Principal::from_session(&record);
-    let view = session_view(&principal, Some(csrf_token.clone()), now)?;
+    let view = session_view(&state, &principal, Some(csrf_token.clone()), now).await?;
     let secure = auth.config().cookie_secure;
     let cookies = vec![
         session_cookie_header(&session_token, secure),
@@ -520,7 +554,7 @@ async fn me(
     } else {
         None
     };
-    let view = session_view(&principal, csrf_token, now)?;
+    let view = session_view(&state, &principal, csrf_token, now).await?;
     json_response(StatusCode::OK, &view, &set_cookies)
 }
 
@@ -689,7 +723,7 @@ async fn change_password(
         },
     };
     let principal = Principal::from_session(&record);
-    let view = session_view(&principal, Some(new_csrf_token.clone()), now)?;
+    let view = session_view(&state, &principal, Some(new_csrf_token.clone()), now).await?;
     let secure = auth.config().cookie_secure;
     let cookies = vec![
         session_cookie_header(&new_session_token, secure),

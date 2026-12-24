@@ -1063,7 +1063,7 @@ impl Validate for KnowledgeSearchInput {
             issues.push(ValidationIssue::body(
                 "/role_key",
                 "invalid_enum",
-                "Role key must be programmer, reviewer, orchestrator or qa.",
+                "Role key must be orchestrator, designer, programmer, reviewer or qa.",
             ));
         }
         if let Some(limit) = self.limit {
@@ -1341,7 +1341,7 @@ pub struct KnowledgeListInput {
     /// Optional scope filter (`project` or `role`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<KnowledgeScope>,
-    /// Optional canonical role key filter (`programmer`, `reviewer`, `orchestrator`, `qa`).
+    /// Optional canonical role key filter (`orchestrator`, `designer`, `programmer`, `reviewer`, `qa`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
     /// Optional exact stable key filter.
@@ -1361,7 +1361,7 @@ impl Validate for KnowledgeListInput {
             issues.push(ValidationIssue::body(
                 "/role_key",
                 "invalid_enum",
-                "Role key must be programmer, reviewer, orchestrator or qa.",
+                "Role key must be orchestrator, designer, programmer, reviewer or qa.",
             ));
         }
         if let Some(stable_key) = self.stable_key.as_deref()
@@ -1383,6 +1383,9 @@ impl Validate for KnowledgeListInput {
 pub struct TaskCreateInput {
     /// Owning project id.
     pub project_id: ProjectId,
+    /// Owning team. Required when the PAT has a team allowlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<crate::ids::TeamId>,
     /// Optional idempotency key (also accepted via the HTTP `Idempotency-Key` header).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
@@ -1424,7 +1427,7 @@ impl TaskCreateInput {
             kind: self.kind,
             priority: self.priority,
             parent_id: self.parent_id,
-            team_id: None,
+            team_id: self.team_id,
             required_capabilities: Vec::new(),
             acceptance_criteria: self.acceptance_criteria.clone(),
             retry_guidance: self.retry_guidance.clone(),
@@ -1533,6 +1536,9 @@ impl Validate for BriefUpdateDraftInput {
 pub struct KnowledgeProposeInput {
     /// Owning project id.
     pub project_id: ProjectId,
+    /// Propose only for this team. Required when the PAT has a team allowlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<crate::ids::TeamId>,
     /// Optional idempotency key (also accepted via the HTTP `Idempotency-Key` header).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
@@ -1566,7 +1572,7 @@ impl KnowledgeProposeInput {
             body: self.body.clone(),
             scope: self.scope,
             role_key: self.role_key.clone(),
-            team_id: None,
+            team_id: self.team_id,
             stable_key: self.stable_key.clone(),
             citations: self.citations.clone(),
         }

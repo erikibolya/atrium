@@ -200,9 +200,26 @@ const en = {
   "capture.actions.createTask": "Create task",
   "capture.actions.createTaskWorking": "Creating task…",
   "capture.actions.createTaskQueued": "Task created and queued.",
+  "capture.actions.createTaskHeld": "Task saved. Awaiting approval.",
   "capture.actions.createStudy": "Create design study",
   "capture.actions.createStudyWorking": "Creating design study…",
   "capture.actions.createStudyDone": "Design study created.",
+  "chat.open": "Upload and discuss with AI",
+  "chat.question": "Question about this screenshot",
+  "chat.send": "Send question",
+  "chat.draft": "Draft documentation",
+  "chat.review": "Documentation",
+  "chat.criteria": "Acceptance criteria",
+  "chat.approve": "Include the reviewed text and criteria in the task",
+  "chat.queued": "Waiting for a worker…",
+  "chat.running": "Preparing a response…",
+  "chat.cancelled": "Question cancelled.",
+  "chat.budget": "Project budget insufficient.",
+  "chat.unsupported_image": "Image unavailable or unsupported. Try a smaller screenshot.",
+  "chat.unavailable": "AI unavailable. You can create a task without AI.",
+  "chat.retry": "Retry discussion",
+  "chat.privacy": "Sending shares the image and project context with the configured model. Only approved text goes into the task.",
+  "chat.close": "Close discussion",
   "capture.actions.defaultTaskTitle": "Task from screenshot",
   "capture.actions.defaultStudyTitle": "Design study from screenshot",
 
@@ -225,6 +242,28 @@ const en = {
   "capture.receipt.taskTitleRequired": "Enter a task title.",
   "capture.receipt.linkKind": "Link",
   "capture.receipt.openTask": "Open task",
+
+  "capture.receipt.createDesignStudyTitle": "Create design study",
+  "capture.receipt.createDesignStudyDesc":
+    "Starts automatic AI generation of 2–3 design variants in Studio. A human selects and approves the variant before an implementation task is created.",
+  "capture.designStudy.titleLabel": "Study title",
+  "capture.designStudy.sourceUnavailable": "The capture or project is unavailable. Check your access or start a text study in Studio.",
+  "capture.designStudy.textContext": "The generator uses the selected screenshot’s description and notes. The original image stays out of generation. For a study without a capture, start in Studio.",
+  "capture.designStudy.titlePlaceholder": "e.g. Checkout redesign",
+  "capture.designStudy.titleRequired": "Enter a study title.",
+  "capture.designStudy.briefHint":
+    "The generator receives this screenshot’s description and notes as text. No DesignStudy task is created.",
+  "capture.designStudy.create": "Create design study",
+  "capture.designStudy.creating": "Creating study…",
+  "capture.designStudy.created": "Design study created — generating variants",
+  "capture.designStudy.generating": "Generating variants",
+  "capture.designStudy.open": "Open design study",
+  "capture.designStudy.openHint":
+    "Opens the Studio study detail. Variants stay unapproved until a human selects one there; no branch is merged automatically.",
+  "capture.designStudy.error": "Could not create the design study.",
+  "capture.designStudy.unavailable":
+    "Creating a design study is not available in this build.",
+  "capture.designStudy.studyId": "Study",
 
   "capture.offline.export": "Export offline bundle",
   "capture.offline.import": "Import offline bundle",
@@ -265,6 +304,12 @@ const en = {
   "capture.error.videoDuration": "Recording reached the maximum duration.",
   "capture.error.provider": "Capture failed. Check the selected source and try again.",
   "capture.error.offlineBundle": "The offline bundle is invalid.",
+  "capture.error.designStudyNetwork":
+    "The server is unreachable. The capture is saved locally; retry creating the design study.",
+  "capture.error.designStudyServer":
+    "The server failed to create the design study. Try again later.",
+  "capture.error.designStudyValidation": "The design study request is invalid.",
+  "capture.error.designStudyGeneric": "Creating the design study failed. Try again.",
 } as const;
 
 export type CaptureMessageKey = keyof typeof en;
@@ -467,11 +512,28 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.actions.createTask": "Vytvořit úkol",
   "capture.actions.createTaskWorking": "Vytváření úkolu…",
   "capture.actions.createTaskQueued": "Úkol vytvořen a zařazen do fronty.",
-  "capture.actions.createStudy": "Vytvořit design study",
-  "capture.actions.createStudyWorking": "Vytváření design study…",
-  "capture.actions.createStudyDone": "Design study vytvořena.",
+  "capture.actions.createTaskHeld": "Úkol uložen. Čeká na schválení.",
+  "capture.actions.createStudy": "Vytvořit designovou studii",
+  "capture.actions.createStudyWorking": "Vytváření designové studie…",
+  "capture.actions.createStudyDone": "Designová studie vytvořena.",
+  "chat.open": "Nahrát a probrat s AI",
+  "chat.question": "Otázka ke snímku",
+  "chat.send": "Odeslat otázku",
+  "chat.draft": "Navrhnout dokumentaci",
+  "chat.review": "Dokumentace",
+  "chat.criteria": "Kritéria přijetí",
+  "chat.approve": "Připojit zkontrolovaný text a kritéria k úkolu",
+  "chat.queued": "Čekám na worker…",
+  "chat.running": "Připravuji odpověď…",
+  "chat.cancelled": "Dotaz byl zrušen.",
+  "chat.budget": "Nedostatečný rozpočet projektu.",
+  "chat.unsupported_image": "Obrázek není dostupný nebo podporovaný. Zkuste menší snímek.",
+  "chat.unavailable": "AI není dostupná. Úkol lze vytvořit i bez AI.",
+  "chat.retry": "Zkusit diskusi znovu",
+  "chat.privacy": "Odesláním sdílíte obrázek a kontext projektu s nastaveným modelem. Do úkolu se přenese jen schválený text.",
+  "chat.close": "Zavřít diskusi",
   "capture.actions.defaultTaskTitle": "Úkol ze snímku",
-  "capture.actions.defaultStudyTitle": "Design study ze snímku",
+  "capture.actions.defaultStudyTitle": "Designová studie ze snímku",
 
   "capture.receipt.createTaskTitle": "Vytvořit úkol ze snímku",
   "capture.receipt.taskTitle": "Název úkolu",
@@ -492,6 +554,28 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.receipt.taskTitleRequired": "Zadejte název úkolu.",
   "capture.receipt.linkKind": "Propojení",
   "capture.receipt.openTask": "Otevřít úkol",
+
+  "capture.receipt.createDesignStudyTitle": "Vytvořit designovou studii",
+  "capture.receipt.createDesignStudyDesc":
+    "Spustí automatické AI generování 2–3 designových variant ve Studiu. Implementační úkol vznikne až po lidském výběru a schválení varianty.",
+  "capture.designStudy.titleLabel": "Název studie",
+  "capture.designStudy.sourceUnavailable": "Snímek nebo projekt není dostupný. Zkontrolujte přístup nebo založte textovou studii ve Studiu.",
+  "capture.designStudy.textContext": "Generátor použije popis a poznámky vybraného snímku. Původní obrázek nedostane. Studii bez snímku můžete založit přímo ve Studiu.",
+  "capture.designStudy.titlePlaceholder": "např. Redesign pokladny",
+  "capture.designStudy.titleRequired": "Zadejte název studie.",
+  "capture.designStudy.briefHint":
+    "Generátor dostane popis a poznámky tohoto snímku jako text. Nevzniká žádný úkol DesignStudy.",
+  "capture.designStudy.create": "Vytvořit designovou studii",
+  "capture.designStudy.creating": "Vytváření studie…",
+  "capture.designStudy.created": "Designová studie vytvořena — generuji varianty",
+  "capture.designStudy.generating": "Generování variant",
+  "capture.designStudy.open": "Otevřít designovou studii",
+  "capture.designStudy.openHint":
+    "Otevře detail studie ve Studiu. Varianty zůstávají neschválené, dokud některou člověk nevybere; žádná větev se neslučuje automaticky.",
+  "capture.designStudy.error": "Designovou studii se nepodařilo vytvořit.",
+  "capture.designStudy.unavailable":
+    "Vytvoření designové studie není v této sestavě dostupné.",
+  "capture.designStudy.studyId": "Studie",
 
   "capture.offline.export": "Exportovat offline balíček",
   "capture.offline.import": "Importovat offline balíček",
@@ -532,6 +616,12 @@ const cs: Record<CaptureMessageKey, string> = {
   "capture.error.videoDuration": "Nahrávání dosáhlo maximální délky.",
   "capture.error.provider": "Zachycení selhalo. Zkontrolujte vybraný zdroj a zkuste to znovu.",
   "capture.error.offlineBundle": "Offline balíček je neplatný.",
+  "capture.error.designStudyNetwork":
+    "Server je nedostupný. Snímek je uložen lokálně; zkuste designovou studii vytvořit znovu.",
+  "capture.error.designStudyServer":
+    "Server designovou studii nevytvořil. Zkuste to později.",
+  "capture.error.designStudyValidation": "Požadavek na designovou studii je neplatný.",
+  "capture.error.designStudyGeneric": "Vytvoření designové studie selhalo. Zkuste to znovu.",
 };
 
 export const CAPTURE_CATALOGS: Record<CaptureLocale, Record<CaptureMessageKey, string>> = {

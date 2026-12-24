@@ -1,5 +1,5 @@
 //! P3-05 trusted auto-curator end-to-end tests against real PostgreSQL: allowlisted guidelines
-//! for project plus four canonical roles (including qa), supersede history/version rows,
+//! for project plus five canonical roles (including designer and qa), supersede history/version rows,
 //! audit/events, caps/secret scanning, arbitrary key rejection, idempotency and concurrency
 //! serialization.
 
@@ -235,7 +235,7 @@ async fn curator_maintains_allowlisted_guidelines_with_history_events_audit_and_
         .expect("active ids");
         rows
     };
-    assert_eq!(all_ids.len(), 5);
+    assert_eq!(all_ids.len(), 6);
 
     // Updating all allowlisted guidelines supersedes each previous active version with history/events.
     for (index, guideline) in CURATOR_GUIDELINES.iter().enumerate() {
@@ -280,13 +280,13 @@ async fn curator_maintains_allowlisted_guidelines_with_history_events_audit_and_
             ["curated", "superseded", "curated"]
         );
     }
-    assert_eq!(superseded_ids.len(), 5);
+    assert_eq!(superseded_ids.len(), 6);
 
     let docs: i64 = sqlx::query_scalar("SELECT count(*) FROM knowledge_documents")
         .fetch_one(pool)
         .await
         .expect("document count");
-    assert_eq!(docs, 10, "5 superseded + 5 active versions");
+    assert_eq!(docs, 12, "6 superseded + 6 active versions");
     let active_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM knowledge_documents WHERE project_id = $1 AND status = 'active'",
     )
@@ -294,12 +294,12 @@ async fn curator_maintains_allowlisted_guidelines_with_history_events_audit_and_
     .fetch_one(pool)
     .await
     .expect("active count");
-    assert_eq!(active_count, 5);
+    assert_eq!(active_count, 6);
 
-    assert_eq!(count_events(pool, project, "knowledge.curated").await, 10);
-    assert_eq!(count_events(pool, project, "knowledge.superseded").await, 5);
-    assert_eq!(count_audit(pool, project, "knowledge.curated").await, 10);
-    assert_eq!(count_audit(pool, project, "knowledge.superseded").await, 5);
+    assert_eq!(count_events(pool, project, "knowledge.curated").await, 12);
+    assert_eq!(count_events(pool, project, "knowledge.superseded").await, 6);
+    assert_eq!(count_audit(pool, project, "knowledge.curated").await, 12);
+    assert_eq!(count_audit(pool, project, "knowledge.superseded").await, 6);
 
     // Re-applying identical content is a no-op (no new version/event/audit).
     let unchanged = curator
@@ -319,9 +319,9 @@ async fn curator_maintains_allowlisted_guidelines_with_history_events_audit_and_
         .fetch_one(pool)
         .await
         .expect("docs after unchanged");
-    assert_eq!(docs_after, 10);
-    assert_eq!(count_events(pool, project, "knowledge.curated").await, 10);
-    assert_eq!(count_audit(pool, project, "knowledge.curated").await, 10);
+    assert_eq!(docs_after, 12);
+    assert_eq!(count_events(pool, project, "knowledge.curated").await, 12);
+    assert_eq!(count_audit(pool, project, "knowledge.curated").await, 12);
 
     // Audit/event metadata contains provenance but never guideline bodies.
     let audit_text: String = {

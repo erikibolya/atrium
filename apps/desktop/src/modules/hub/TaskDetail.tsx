@@ -34,8 +34,16 @@ import type { HubMessageKey, TranslateParams } from "./catalog";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
 import type { HubPermissions } from "./permissions";
+import { Submission } from "./Submission";
 import { PermanentDeleteDialog } from "./PermanentDeleteDialog";
 import { RemediationChatPanel } from "./RemediationChatPanel";
+import { RunCitations } from "./RunCitations";
+import {
+  RunEscalationBadge,
+  RunEscalationNotice,
+  RunEscalationSkipNotice,
+} from "./RunEscalationNotice";
+import { RunFailureNotice } from "./RunFailureNotice";
 import { TaskComments } from "./TaskComments";
 import {
   HubApiError,
@@ -94,6 +102,32 @@ function truncateText(value: string, max = 2000): string {
   return `${value.slice(0, max)}…`;
 }
 
+function attentionNextStepKey(reason: string): HubMessageKey {
+  switch (reason) {
+    case "run_stopped":
+      return "task.attentionNextStep.run_stopped";
+    case "infrastructure_exhausted":
+      return "task.attentionNextStep.infrastructure_exhausted";
+    case "merge_conflict":
+      return "task.attentionNextStep.merge_conflict";
+    case "provider_auth_required":
+    case "provider_auth_expired":
+    case "provider_auth_revoked":
+      return "task.attentionNextStep.provider_auth_required";
+    case "configuration_failure":
+    case "configuration_failed":
+    case "review_configuration_failure":
+    case "reviewer_config_failed":
+      return "task.attentionNextStep.configuration_failure";
+    case "max_attempts":
+      return "task.attentionNextStep.max_attempts";
+    case "budget_exhausted":
+      return "task.attentionNextStep.budget_exhausted";
+    default:
+      return "task.attentionNextStep.default";
+  }
+}
+
 export function TaskDetail({
   api,
   projectId,
@@ -129,9 +163,14 @@ export function TaskDetail({
   });
   const taskArtifacts = artifactsQuery.data?.items ?? [];
   const projectTasks = projectTasksQuery.data ?? [];
+  const deploymentsQuery = useQuery({
+    queryKey: queryKeys.taskDeployments(taskId),
+    queryFn: () => api.getTaskDeployments(taskId),
+  });
   const task: TaskView | null = taskQuery.data ?? null;
   const feedback: TaskFeedbackView | null = feedbackQuery.data ?? null;
   const runs: RunView[] = runsQuery.data ?? [];
+  const deploymentSummary = deploymentsQuery.data ?? null;
   const loading = taskQuery.isPending || feedbackQuery.isPending || runsQuery.isPending;
   const error = taskQuery.error ?? feedbackQuery.error ?? runsQuery.error ?? null;
 
@@ -139,6 +178,9 @@ export function TaskDetail({
   const [actionError, setActionError] = React.useState<unknown>(null);
   const [notice, setNotice] = React.useState<Notice | null>(null);
   const [selectedRunId, setSelectedRunId] = React.useState<string | undefined>(undefined);
+  const [runEventsByRunId, setRunEventsByRunId] = React.useState<
+    Record<string, RunEventView[]>
+  >({});
   const runDetailQuery = useQuery({
     queryKey: queryKeys.runEvidence(selectedRunId ?? ""),
     queryFn: () => api.getRunDetail(selectedRunId as string),
@@ -155,7 +197,9 @@ export function TaskDetail({
     Boolean(selectedRunId) && (runDetailQuery.isPending || runDetailQuery.isFetching);
   const runError = runDetailQuery.error ?? runEventsQuery.error ?? null;
 
-  const [cancelOpen, setCancelOpen] = React.useState(false);
+  const [cancelTarget, setCancelTarget] = React.useState<{
+    kind: "task" | "run"; id: string; revision: number;
+  } | null>(null);
   const [unblockOpen, setUnblockOpen] = React.useState(false);
   const [unblockReason, setUnblockReason] = React.useState("");
   const [unblockExtra, setUnblockExtra] = React.useState("0");
@@ -164,7 +208,6 @@ export function TaskDetail({
   const [splitTitles, setSplitTitles] = React.useState("");
   const [reviewDecision, setReviewDecision] = React.useState<ReviewVerdict | null>(null);
   const [reviewFeedback, setReviewFeedback] = React.useState("");
-  const [stopOpen, setStopOpen] = React.useState(false);
   const [stopReason, setStopReason] = React.useState("");
   const [editOpen, setEditOpen] = React.useState(false);
   const [editTitle, setEditTitle] = React.useState("");
@@ -184,6 +227,9 @@ export function TaskDetail({
 
   React.useEffect(() => {
     setSelectedRunId(undefined);
+    setRunEventsByRunId({});
+    setCancelTarget(null);
+    setStopReason("");
     setNotice(null);
     setActionError(null);
   }, [taskId]);
@@ -195,6 +241,16 @@ export function TaskDetail({
       return list[0]?.id;
     });
   }, [runsQuery.data]);
+
+  React.useEffect(() => {
+    const loaded = runEventsQuery.data;
+    if (!selectedRunId || !loaded) return;
+    setRunEventsByRunId((previous) =>
+      previous[selectedRunId] === loaded
+        ? previous
+        : { ...previous, [selectedRunId]: loaded },
+    );
+  }, [selectedRunId, runEventsQuery.data]);
 
   const runAction = async (
     key: string,
@@ -279,13 +335,15 @@ export function TaskDetail({
   }
 
   const readOnlyNotice = permissions.readOnlyProject;
-  const canQueue = !readOnlyNotice && permissions.canQueueTask && task.status === "backlog";
+  const stopped = task.status === "blocked" && task.needs_attention_reason === "run_stopped";
+  const canQueue = !readOnlyNotice && permissions.canQueueTask && (task.status === "backlog" || stopped) &&
+    (!task.pending_approver_id || task.pending_approver_id === currentAccountId);
   const canCancel =
     !readOnlyNotice &&
     permissions.canWriteTask &&
     task.status !== "done" &&
     task.status !== "cancelled";
-  const canUnblock = !readOnlyNotice && permissions.canWriteTask && task.status === "blocked";
+  const canUnblock = !readOnlyNotice && permissions.canWriteTask && task.status === "blocked" && !stopped;
   const canSplit =
     !readOnlyNotice && permissions.canWriteTask && task.status !== "cancelled" && task.status !== "done";
   const canEdit = !readOnlyNotice && permissions.canWriteTask;
@@ -322,6 +380,23 @@ export function TaskDetail({
     activeRun &&
     ["starting", "running", "waiting_for_approval"].includes(activeRun.status);
   const working = pendingAction !== null;
+  // A refresh while confirming must never redirect a destructive action to a newer run.
+  const currentTarget = cancelTarget?.kind === "run" ? activeRun : task;
+  const targetChanged = cancelTarget !== null && (cancelTarget.id !== currentTarget?.id ||
+    cancelTarget.revision !== currentTarget.revision);
+  const cancelConflict = targetChanged || (actionError instanceof HubApiError && actionError.status === 409);
+  const cancelAlert = actionError || targetChanged ? (
+    <span role="alert" className="block text-xs text-danger">
+      {actionError ? localizedError(i18n, actionError) : t("common.error.conflict")}
+    </span>
+  ) : null;
+  const closeCancellation = () => {
+    if (working) return;
+    setCancelTarget(null);
+    setStopReason("");
+    setActionError(null);
+    if (cancelConflict) reloadAfterMutation();
+  };
   const taskDependencies = task.depends_on_task_ids ?? [];
   const dependencyCandidates = projectTasks.filter(
     (candidate) => candidate.id !== task.id,
@@ -345,12 +420,13 @@ export function TaskDetail({
   };
 
   const handleCancel = () => {
+    if (!canCancel || cancelTarget?.kind !== "task" || cancelConflict || working) return;
     void runAction("cancel", async () => {
-      const result = await api.cancelTask(task.id, {
-        expected_revision: task.revision,
+      const result = await api.cancelTask(cancelTarget.id, {
+        expected_revision: cancelTarget.revision,
       });
       setTaskCache(result.task);
-      setCancelOpen(false);
+      setCancelTarget(null);
       setNotice({ key: "task.action.cancelDone" });
       reloadAfterMutation();
     });
@@ -420,11 +496,11 @@ export function TaskDetail({
   };
 
   const handleStopRun = () => {
-    if (!activeRun) return;
+    if (!canStopRun || cancelTarget?.kind !== "run" || cancelConflict || working) return;
     const reason = stopReason.trim();
     void runAction("stop", async () => {
-      await api.cancelRun(activeRun.id, reason || undefined);
-      setStopOpen(false);
+      await api.cancelRun(cancelTarget.id, reason || undefined, cancelTarget.revision);
+      setCancelTarget(null);
       setStopReason("");
       setNotice({ key: "review.stopDone" });
       reloadAfterMutation();
@@ -567,6 +643,7 @@ export function TaskDetail({
         </Button>
         <div className="min-w-0 flex-1">
           <h2 className="truncate text-sm font-semibold text-primary">{task.title}</h2>
+          <Submission task={task} account={currentAccountId} />
           <p className="truncate text-xs text-muted">{task.id}</p>
         </div>
         <div className="flex flex-wrap items-center gap-1">
@@ -578,7 +655,7 @@ export function TaskDetail({
             {t("board.priorityValue", { priority: task.priority })}
           </Badge>
           {task.needs_attention_reason ? (
-            <Badge variant="warning" title={task.needs_attention_reason}>
+            <Badge variant="warning" title={stopped ? t("task.runStopped") : task.needs_attention_reason}>
               {t("task.field.needsAttention")}
             </Badge>
           ) : null}
@@ -597,7 +674,7 @@ export function TaskDetail({
               {t(notice.key, notice.params)}
             </div>
           ) : null}
-          {actionError ? (
+          {actionError && !cancelTarget ? (
             <div
               role="alert"
               data-hub-state={isRevokedError(actionError) ? "revoked" : "error"}
@@ -638,9 +715,16 @@ export function TaskDetail({
               <MetaItem label={t("task.field.revision")} value={String(task.revision)} />
             </dl>
             {task.needs_attention_reason ? (
-              <p className="mt-2 rounded-sm border border-warning-border bg-warning-bg px-2 py-1 text-xs text-warning">
-                {t("task.field.reason")}: {task.needs_attention_reason}
-              </p>
+              <div className="mt-2 rounded-sm border border-warning-border bg-warning-bg px-2 py-1 text-xs text-warning">
+                <p data-task-attention-reason="true">
+                  <span className="font-semibold">{t("task.field.reason")}:</span>{" "}
+                  {stopped ? t("task.runStopped") : task.needs_attention_reason}
+                </p>
+                <p data-task-attention-next-step="true">
+                  <span className="font-semibold">{t("task.attentionNextStep")}:</span>{" "}
+                  {t(attentionNextStepKey(task.needs_attention_reason))}
+                </p>
+              </div>
             ) : null}
             <div className="mt-3 flex flex-wrap items-center gap-2" role="toolbar" aria-label={t("common.actions", {})}>
               {canQueue ? (
@@ -652,7 +736,8 @@ export function TaskDetail({
                   className="motion-reduce:transition-none"
                 >
                   <Play className="size-3.5" aria-hidden="true" />
-                  {pendingAction === "queue" ? t("task.action.working") : t("task.action.queue")}
+                  {pendingAction === "queue" ? t("task.action.working") :
+                    t(task.pending_approver_id ? "task.action.approveQueue" : "task.action.queue")}
                 </Button>
               ) : null}
               {canUnblock ? (
@@ -692,7 +777,10 @@ export function TaskDetail({
                 <Button
                   variant="danger"
                   size="sm"
-                  onClick={() => setCancelOpen(true)}
+                  onClick={() => {
+                    setActionError(null);
+                    setCancelTarget({ kind: "task", id: task.id, revision: task.revision });
+                  }}
                   disabled={working}
                   className="motion-reduce:transition-none"
                 >
@@ -926,6 +1014,85 @@ export function TaskDetail({
                 : undefined
             }
           />
+          <PanelSection title={t("environments.task.title")}>
+            <div data-task-deployments="true" data-task-deployed={deploymentSummary?.deployed ?? false}>
+              {deploymentsQuery.isPending ? (
+                <p className="text-xs text-secondary">{t("common.loading")}</p>
+              ) : deploymentsQuery.error ? (
+                <p role="alert" className="text-xs text-danger">
+                  {localizedError(i18n, deploymentsQuery.error)}
+                </p>
+              ) : deploymentSummary ? (
+                <div className="grid gap-1.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant={deploymentSummary.deployed ? "success" : "outline"}>
+                      {deploymentSummary.deployed
+                        ? t("environments.task.deployed")
+                        : t("environments.task.notDeployed")}
+                    </Badge>
+                    {deploymentSummary.checkout_sync_status ? (
+                      <span className="text-muted">
+                        {deploymentSummary.checkout_sync_status}
+                      </span>
+                    ) : null}
+                  </div>
+                  {deploymentSummary.checkout_sync_needs_attention ? (
+                    <p
+                      role="alert"
+                      data-task-checkout-sync-attention="true"
+                      className="rounded-sm border border-warning-border bg-warning-bg px-2 py-1 text-warning"
+                    >
+                      {t("environments.task.needsAttention")}
+                      {deploymentSummary.checkout_sync_message
+                        ? ` ${deploymentSummary.checkout_sync_message}`
+                        : ""}
+                    </p>
+                  ) : null}
+                  {deploymentSummary.deployments.length === 0 ? (
+                    <p className="text-muted">{t("environments.task.empty")}</p>
+                  ) : (
+                    <ul role="list" className="grid gap-1">
+                      {deploymentSummary.deployments.map((deployment) => (
+                        <li
+                          key={deployment.deployment_id}
+                          data-task-deployment-environment={deployment.environment_id}
+                          data-task-deployment-deployed={deployment.deployed}
+                          className="flex flex-wrap items-center gap-2 rounded-sm border border-subtle bg-panel-raised px-2 py-1"
+                        >
+                          <span className="font-semibold text-primary">
+                            {deployment.environment_name}
+                          </span>
+                          <Badge variant={deployment.deployed ? "success" : "outline"}>
+                            {deployment.deployed
+                              ? t("environments.task.deployed")
+                              : t(`environments.status.${deployment.status}`)}
+                          </Badge>
+                          <span className="font-mono text-[10px] text-secondary">
+                            {deployment.commit_sha.slice(0, 12)}
+                          </span>
+                          {deployment.version_tag ? (
+                            <span className="text-secondary">{deployment.version_tag}</span>
+                          ) : null}
+                          {deployment.environment_url ? (
+                            <a
+                              href={deployment.environment_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="ml-auto text-brand underline underline-offset-2"
+                            >
+                              {deployment.environment_url}
+                            </a>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-muted">{t("environments.task.empty")}</p>
+              )}
+            </div>
+          </PanelSection>
 
           <TaskComments
             api={api}
@@ -941,7 +1108,7 @@ export function TaskDetail({
             ) : (
               <ul className="grid gap-1.5" role="list" aria-label={t("task.section.runs")}>
                 {runs.map((run) => (
-                  <li key={run.id}>
+                  <li key={run.id} data-run-id={run.id}>
                     <button
                       type="button"
                       onClick={() => setSelectedRunId(run.id)}
@@ -969,6 +1136,11 @@ export function TaskDetail({
                       >
                         {t(`status.${run.status}`)}
                       </Badge>
+                      <RunEscalationBadge
+                        escalation={run.escalation}
+                        runId={run.id}
+                        events={runEventsByRunId[run.id]}
+                      />
                       <span className="text-muted">{i18n.formatDate(run.created_at)}</span>
                       <span className="ml-auto font-mono text-xs text-muted">
                         {run.worker_id ?? t("runs.unassigned")}
@@ -1036,8 +1208,9 @@ export function TaskDetail({
               }}
               canStopRun={Boolean(canStopRun)}
               onStopRun={() => {
+                if (!activeRun) return;
                 setActionError(null);
-                setStopOpen(true);
+                setCancelTarget({ kind: "run", id: activeRun.id, revision: activeRun.revision });
               }}
             />
           )}
@@ -1045,10 +1218,11 @@ export function TaskDetail({
       </div>
 
       <ConfirmDialog
-        open={cancelOpen}
-        onOpenChange={setCancelOpen}
+        open={cancelTarget?.kind === "task"}
+        onOpenChange={(open) => { if (!open) closeCancellation(); }}
         title={t("task.action.cancelTitle")}
-        description={t("task.action.cancelDesc")}
+        description={<>{t("task.action.cancelDesc")}{cancelAlert}</>}
+        confirmDisabled={!canCancel || cancelConflict}
         consequences={[
           t("task.action.cancelConsequence1"),
           t("task.action.cancelConsequence2"),
@@ -1232,7 +1406,7 @@ export function TaskDetail({
         </DialogContent>
       </Dialog>
 
-      <Dialog open={stopOpen} onOpenChange={setStopOpen}>
+      <Dialog open={cancelTarget?.kind === "run"} onOpenChange={(open) => { if (!open) closeCancellation(); }}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t("review.stopTitle")}</DialogTitle>
@@ -1250,11 +1424,12 @@ export function TaskDetail({
               onChange={(event) => setStopReason(event.target.value)}
             />
           </label>
+          {cancelAlert}
           <DialogFooter>
-            <Button variant="secondary" onClick={() => setStopOpen(false)} disabled={working}>
+            <Button variant="secondary" onClick={closeCancellation} disabled={working}>
               {t("common.cancel")}
             </Button>
-            <Button variant="danger" onClick={handleStopRun} disabled={working}>
+            <Button variant="danger" onClick={handleStopRun} disabled={working || !canStopRun || cancelConflict}>
               {pendingAction === "stop" ? t("task.action.working") : t("review.stop")}
             </Button>
           </DialogFooter>
@@ -1627,21 +1802,25 @@ function RunEvidencePanel({
           <MetaItem label={t("task.field.branch")} value={evidence.branch_name ?? run.branch_name ?? "—"} />
         </div>
 
-        {evidence.failure ? (
-          <div
-            data-run-failure={evidence.failure.class}
-            className="mt-2 rounded-sm border border-danger-border bg-danger-bg px-2 py-1 text-xs text-danger"
-          >
-            <span className="font-semibold">
-              {t("runs.failure")}:{" "}
-              {evidence.failure.class === "infrastructure"
-                ? t("runs.failureInfra")
-                : t("runs.failureTask")}
-            </span>{" "}
-            <span className="font-mono">{evidence.failure.reason}</span>
-            {evidence.failure.message ? <p>{evidence.failure.message}</p> : null}
+        <RunFailureNotice
+          failure={evidence.failure}
+          events={events}
+          className="mt-2 text-xs"
+        />
+        {run.escalation ? (
+          <div className="mt-2">
+            <RunEscalationNotice
+              escalation={run.escalation}
+              runId={run.id}
+              events={events}
+              usage={usage}
+            />
           </div>
-        ) : null}
+        ) : (
+          <div className="mt-2">
+            <RunEscalationSkipNotice runId={run.id} events={events} />
+          </div>
+        )}
 
         {evidence.summary ? (
           <div className="mt-2" data-run-summary="agent">
@@ -1684,24 +1863,7 @@ function RunEvidencePanel({
                 </pre>
               </div>
             ) : null}
-            {evidence.prompt.agent_citations.length > 0 ||
-            evidence.prompt.reviewer_citations.length > 0 ? (
-              <div data-run-citations="true">
-                <h5 className="text-xs uppercase tracking-wide text-muted">
-                  {t("runs.knowledgeCitations")}
-                </h5>
-                <ul className="list-disc pl-4 text-xs text-primary">
-                  {[
-                    ...evidence.prompt.agent_citations,
-                    ...evidence.prompt.reviewer_citations,
-                  ].map((citation) => (
-                    <li key={`${citation.marker}-${citation.document_id}`}>
-                      <span className="font-mono">{citation.marker}</span> {citation.title}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
+            <RunCitations prompt={evidence.prompt} />
           </div>
         ) : null}
         {evidence.diff_stat || evidence.changed_files.length > 0 ? (
@@ -1827,7 +1989,7 @@ function RunEvidencePanel({
             {t("review.humanOnly")}
           </p>
         ) : null}
-        {canReviewHuman && !autonomyLinked ? (
+        {canReviewHuman && !autonomyLinked && run.status !== "cancelled" ? (
           <div className="mt-3">
             <div className="mb-2 flex flex-wrap items-center gap-1.5">
               <Badge variant={reviewAwaiting ? "warning" : "neutral"}>
@@ -1875,7 +2037,7 @@ function RunEvidencePanel({
           <p className="text-xs text-muted">{t("task.noEvents")}</p>
         ) : (
           <ol className="grid gap-1 text-xs" data-run-events="">
-            {events.slice(0, 50).map((event) => (
+            {events.slice(-50).map((event) => (
               <li
                 key={event.id}
                 className="rounded-sm border border-subtle bg-panel-raised px-2 py-1"

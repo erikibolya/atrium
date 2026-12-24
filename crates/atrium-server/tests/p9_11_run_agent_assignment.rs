@@ -60,11 +60,7 @@ async fn insert_agent(
 }
 
 async fn clear_default_agents(pool: &PgPool, project: Uuid) {
-    sqlx::query("DELETE FROM agent_instances WHERE project_id = $1")
-        .bind(project)
-        .execute(pool)
-        .await
-        .expect("clear default agents");
+    support::db::clear_bootstrap_roster(pool, project).await;
 }
 
 async fn queue_task(
@@ -207,6 +203,11 @@ async fn deterministic_assignment_serialization_status_transition_and_roster_api
         now - time::Duration::seconds(10),
     )
     .await;
+    sqlx::query("UPDATE agent_instances SET model = 'provider/run-model' WHERE id = $1")
+        .bind(agent_first)
+        .execute(&app.pool)
+        .await
+        .unwrap();
     let service = QueueService::new(app.pool.clone());
     let task_one = queue_task(
         &service,
@@ -250,7 +251,7 @@ async fn deterministic_assignment_serialization_status_transition_and_roster_api
         .await
         .expect("claim one")
         .expect("first programmer task claimable");
-    assert_eq!(claim_one.command.task_id, task_one);
+    assert_eq!(claim_one.command.task_id, Some(task_one));
     let run_one = claim_one.run.as_ref().expect("run one");
     assert_eq!(run_one.status.as_str(), "starting");
     assert_eq!(run_one.agent_id, Some(agent_first));
@@ -303,7 +304,7 @@ async fn deterministic_assignment_serialization_status_transition_and_roster_api
         .await
         .expect("claim two")
         .expect("second programmer task claimable");
-    assert_eq!(claim_two.command.task_id, task_two);
+    assert_eq!(claim_two.command.task_id, Some(task_two));
     let run_two = claim_two.run.as_ref().expect("run two");
     assert_eq!(run_two.agent_id, Some(agent_second));
     let blocked = service
@@ -372,6 +373,11 @@ async fn deterministic_assignment_serialization_status_transition_and_roster_api
     assert_eq!(detail_after.body["run"]["status"], "running");
 
     // Roster API exposes the persisted active run only on the assigned agent.
+    sqlx::query("UPDATE agent_instances SET model = 'provider/next-model' WHERE id = $1")
+        .bind(agent_first)
+        .execute(&app.pool)
+        .await
+        .unwrap();
     let roster = send(
         &app,
         Method::GET,
@@ -391,6 +397,15 @@ async fn deterministic_assignment_serialization_status_transition_and_roster_api
         .find(|agent| agent["id"] == agent_second.to_string())
         .expect("second agent");
     assert_eq!(first_view["active_run_id"], run_one.id.to_string());
+    assert_eq!(first_view["active_model"], "provider/run-model");
+    assert_eq!(first_view["effective_model"], "provider/next-model");
+    assert_eq!(run_one.agent_model_source.as_deref(), Some("agent"));
+    assert_eq!(
+        run_two.agent_model_source.as_deref(),
+        Some("global_default")
+    );
+    assert_eq!(second_view["active_model"], "deepseek/deepseek-flash");
+    assert_eq!(second_view["active_model"], json!(run_two.agent_model));
     assert_eq!(first_view["active_task_id"], task_one.to_string());
     assert_eq!(first_view["active_run_status"], "running");
     assert_eq!(second_view["active_run_id"], run_two.id.to_string());
@@ -413,7 +428,7 @@ async fn deterministic_assignment_serialization_status_transition_and_roster_api
         .await
         .expect("claim after completion")
         .expect("third task claimable after agent freed");
-    assert_eq!(claim_three.command.task_id, task_three);
+    assert_eq!(claim_three.command.task_id, Some(task_three));
     assert_eq!(
         claim_three.run.as_ref().and_then(|run| run.agent_id),
         Some(agent_second),
@@ -503,7 +518,7 @@ async fn temporary_boost_agents_are_claim_assigned_gated_and_visible() {
         .await
         .expect("claim one")
         .expect("permanent lane claimable");
-    assert_eq!(claim_one.command.task_id, task_one);
+    assert_eq!(claim_one.command.task_id, Some(task_one));
     let run_one = claim_one.run.as_ref().expect("run one");
     assert_eq!(run_one.agent_id, Some(permanent));
     assert_eq!(run_one.temporary_agent_id, None);
@@ -517,7 +532,7 @@ async fn temporary_boost_agents_are_claim_assigned_gated_and_visible() {
         .await
         .expect("claim two")
         .expect("temporary lane claimable");
-    assert_eq!(claim_two.command.task_id, task_two);
+    assert_eq!(claim_two.command.task_id, Some(task_two));
     let run_two = claim_two.run.as_ref().expect("run two");
     assert_eq!(run_two.agent_id, None);
     assert_eq!(
@@ -614,7 +629,7 @@ async fn temporary_boost_agents_are_claim_assigned_gated_and_visible() {
         .await
         .expect("claim after stop-all")
         .expect("third task claimable on permanent lane");
-    assert_eq!(claim_three.command.task_id, task_three);
+    assert_eq!(claim_three.command.task_id, Some(task_three));
     assert_eq!(
         claim_three.run.as_ref().and_then(|run| run.agent_id),
         Some(permanent)
@@ -698,7 +713,7 @@ async fn legacy_unassigned_runs_consume_capacity_and_zero_agent_projects_fallbac
         .await
         .expect("claim after legacy run")
         .expect("task claimable after legacy run finishes");
-    assert_eq!(claimed.command.task_id, queued);
+    assert_eq!(claimed.command.task_id, Some(queued));
     assert_eq!(
         claimed.run.as_ref().and_then(|run| run.agent_id),
         Some(programmer)
@@ -725,7 +740,7 @@ async fn legacy_unassigned_runs_consume_capacity_and_zero_agent_projects_fallbac
         .await
         .expect("zero-agent fallback claim")
         .expect("zero-agent project stays claimable");
-    assert_eq!(fallback.command.task_id, fallback_task);
+    assert_eq!(fallback.command.task_id, Some(fallback_task));
     let fallback_run = fallback.run.as_ref().expect("fallback run");
     assert_eq!(fallback_run.agent_id, None);
     assert_eq!(fallback_run.temporary_agent_id, None);
@@ -790,7 +805,7 @@ async fn legacy_unassigned_runs_consume_capacity_and_zero_agent_projects_fallbac
         .await
         .expect("claim after total headroom")
         .expect("task claimable after legacy total frees");
-    assert_eq!(total_claim.command.task_id, total_task);
+    assert_eq!(total_claim.command.task_id, Some(total_task));
     assert_eq!(
         total_claim.run.as_ref().and_then(|run| run.agent_id),
         Some(programmer_two)
@@ -806,6 +821,12 @@ async fn legacy_unassigned_runs_consume_capacity_and_zero_agent_projects_fallbac
         now,
     )
     .await;
+    // Newly created tasks are routed by default. Only migrated rows can still lack a role.
+    sqlx::query("UPDATE tasks SET role_key = NULL WHERE id = $1")
+        .bind(roleless_task)
+        .execute(&app.pool)
+        .await
+        .expect("prepare a legacy roleless task");
     let worker_four = insert_worker(&app.pool, "p911l-worker-4", now).await;
     let roleless = service
         .claim_next(&claim_ctx(
@@ -816,7 +837,7 @@ async fn legacy_unassigned_runs_consume_capacity_and_zero_agent_projects_fallbac
         .await
         .expect("roleless claim")
         .expect("roleless task claimable");
-    assert_eq!(roleless.command.task_id, roleless_task);
+    assert_eq!(roleless.command.task_id, Some(roleless_task));
     let roleless_run = roleless.run.as_ref().expect("roleless run");
     assert_eq!(roleless_run.agent_id, None);
     assert_eq!(roleless_run.temporary_agent_id, None);

@@ -1,4 +1,18 @@
 import { normalizeNeedsAttentionView } from "../../lib/notifications/types";
+import type {
+  CreateCandidateInput,
+  CreateEnvironmentInput,
+  EnvironmentCandidateView,
+  EnvironmentDeploymentEventView,
+  EnvironmentDeploymentView,
+  EnvironmentView,
+  ProductionDeployInput,
+  ProductionTargetView,
+  RollbackDeploymentInput,
+  TaskDeploymentSummaryView,
+  TriggerDeploymentInput,
+  UpdateEnvironmentInput,
+} from "./environments";
 import {
   HubApiError,
   type AccountPreferencesView,
@@ -27,6 +41,7 @@ import {
   type BoostPage,
   type BoostView,
   type BudgetLimitsView,
+  type BudgetStatusView,
   type CommentPage,
   type CommentView,
   type CreateAgentInput,
@@ -66,6 +81,8 @@ import {
   type KnowledgeVersionCompareView,
   type MembershipPage,
   type MembershipView,
+  type ModelAvailabilityPauseView,
+  type ModelAvailabilityView,
   type PreferencesCache,
   type PreferencesSnapshot,
   type ProjectMetricsQuery,
@@ -73,6 +90,7 @@ import {
   type ProjectPage,
   type ProjectScheduleView,
   type ProjectView,
+  type ReadyWaitView,
   type PutProjectScheduleInput,
   type RoleDraftAssistantInput,
   type RoleDraftAssistantView,
@@ -170,8 +188,9 @@ async function collectPages<T>(
   map: (body: unknown) => { items: T[]; has_more?: boolean; next_cursor?: string },
 ): Promise<T[]> {
   const items: T[] = [];
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
-  for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+  for (;;) {
     const { data } = await send<unknown>(transport, {
       method: "GET",
       path,
@@ -180,6 +199,8 @@ async function collectPages<T>(
     const page = map(data);
     items.push(...page.items);
     if (!page.has_more || !page.next_cursor) break;
+    if (seenCursors.has(page.next_cursor)) break;
+    seenCursors.add(page.next_cursor);
     cursor = page.next_cursor;
   }
   return items;
@@ -293,6 +314,16 @@ export function createHubApi(transport: HubTransport): HubApi {
           cursor: query.cursor,
         },
       });
+      const counts = data?.counts;
+      const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
+      if (data?.project_id !== projectId || !Array.isArray(data.items) || !counts ||
+          ![counts.queued, counts.in_progress, counts.failed, counts.done, counts.cancelled, counts.total].every(isCount) ||
+          (counts.backlog !== undefined && !isCount(counts.backlog))) {
+        throw new HubApiError(502, {
+          code: "invalid_server_response",
+          message: "Invalid board snapshot for the selected project.",
+        });
+      }
       return data;
     },
 
@@ -343,11 +374,11 @@ export function createHubApi(transport: HubTransport): HubApi {
       return data;
     },
 
-    async listProjectTasks(projectId): Promise<TaskView[]> {
+    async listProjectTasks(projectId, status): Promise<TaskView[]> {
       return collectPages<TaskView>(
         transport,
         `/api/v1/projects/${encodeURIComponent(projectId)}/tasks`,
-        { limit: 200 },
+        { limit: 200, ...(status ? { status } : {}) },
         (body) => body as { items: TaskView[]; has_more?: boolean; next_cursor?: string },
       );
     },
@@ -515,12 +546,12 @@ export function createHubApi(transport: HubTransport): HubApi {
     },
 
     async listRunEvents(runId): Promise<RunEventView[]> {
-      const { data } = await send<RunEventPage>(transport, {
-        method: "GET",
-        path: `/api/v1/runs/${encodeURIComponent(runId)}/events`,
-        query: { limit: 50 },
-      });
-      return data.items;
+      return collectPages<RunEventView>(
+        transport,
+        `/api/v1/runs/${encodeURIComponent(runId)}/events`,
+        { limit: 50 },
+        (body) => body as RunEventPage,
+      );
     },
 
     async queueTask(taskId, expectedRevision): Promise<TaskQueueResponse> {
@@ -568,10 +599,11 @@ export function createHubApi(transport: HubTransport): HubApi {
       return data;
     },
 
-    async cancelRun(runId, reason): Promise<RunCancelResponse> {
+    async cancelRun(runId, reason, expectedRevision): Promise<RunCancelResponse> {
       const { data } = await send<RunCancelResponse>(transport, {
         method: "POST",
         path: `/api/v1/runs/${encodeURIComponent(runId)}/cancel`,
+        ifMatch: `W/"${expectedRevision}"`,
         body: reason ? { reason } : {},
       });
       return data;
@@ -844,6 +876,28 @@ export function createHubApi(transport: HubTransport): HubApi {
       );
     },
 
+    async listModelAvailability(
+      projectId,
+      includeResolved?: boolean,
+    ): Promise<ModelAvailabilityPauseView[]> {
+      const { data } = await send<ModelAvailabilityView>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/model-availability`,
+        ...(includeResolved ? { query: { include_resolved: true } } : {}),
+      });
+      if (data?.project_id !== projectId || !Array.isArray(data.items) || data.items.some(item =>
+        item?.project_id !== projectId || typeof item.id !== "string" ||
+        typeof item.role_key !== "string" || typeof item.worker_name !== "string" ||
+        typeof item.reason !== "string" || !["active", "resolved"].includes(item.status)
+      )) {
+        throw new HubApiError(502, {
+          code: "invalid_server_response",
+          message: "Model availability response is malformed.",
+        });
+      }
+      return data.items;
+    },
+
     async createAgent(projectId, input: CreateAgentInput): Promise<AgentRosterView> {
       const { data } = await send<AgentRosterView>(transport, {
         method: "POST",
@@ -869,10 +923,29 @@ export function createHubApi(transport: HubTransport): HubApi {
       });
     },
 
+    async getQuota(projectId) {
+      return (await send<import("./settings/quota").QuotaView>(transport, {
+        method: "GET", path: `/api/v1/projects/${encodeURIComponent(projectId)}/quota`,
+      })).data;
+    },
+    async saveQuota(projectId, input) {
+      await send<null>(transport, {
+        method: "POST", path: `/api/v1/projects/${encodeURIComponent(projectId)}/quota`, body: input,
+      });
+    },
     async getBudgets(projectId): Promise<BudgetLimitsView> {
       const { data } = await send<BudgetLimitsView>(transport, {
         method: "GET",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/budgets`,
+      });
+      return data;
+    },
+
+    async getBudgetStatus(projectId, taskId): Promise<BudgetStatusView> {
+      const { data } = await send<BudgetStatusView>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/budgets/status`,
+        ...(taskId ? { query: { task_id: taskId } } : {}),
       });
       return data;
     },
@@ -976,6 +1049,14 @@ export function createHubApi(transport: HubTransport): HubApi {
         method: "PUT",
         path: `/api/v1/projects/${encodeURIComponent(projectId)}/schedule`,
         body: input,
+      });
+      return data;
+    },
+
+    async getReadyWait(projectId): Promise<ReadyWaitView> {
+      const { data } = await send<ReadyWaitView>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/supervisor/ready-wait`,
       });
       return data;
     },
@@ -1325,6 +1406,186 @@ export function createHubApi(transport: HubTransport): HubApi {
               },
             }
           : {}),
+      });
+      return data;
+    },
+
+    async listEnvironments(projectId): Promise<EnvironmentView[]> {
+      const { data } = await send<{ items?: EnvironmentView[] }>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments`,
+      });
+      return data.items ?? [];
+    },
+
+    async createEnvironment(projectId, input: CreateEnvironmentInput): Promise<EnvironmentView> {
+      const { data } = await send<EnvironmentView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments`,
+        body: input,
+      });
+      return data;
+    },
+
+    async updateEnvironment(
+      projectId,
+      environmentId,
+      input: UpdateEnvironmentInput,
+    ): Promise<EnvironmentView> {
+      const { data } = await send<EnvironmentView>(transport, {
+        method: "PATCH",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}`,
+        body: input,
+      });
+      return data;
+    },
+
+    async deleteEnvironment(projectId, environmentId, expectedRevision): Promise<void> {
+      await send<unknown>(transport, {
+        method: "DELETE",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}`,
+        ...(expectedRevision === undefined
+          ? {}
+          : { query: { expected_revision: expectedRevision } }),
+      });
+    },
+
+    async listEnvironmentDeployments(
+      projectId,
+      environmentId,
+    ): Promise<EnvironmentDeploymentView[]> {
+      const { data } = await send<{ items?: EnvironmentDeploymentView[] }>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/deployments`,
+      });
+      return data.items ?? [];
+    },
+
+    async listEnvironmentEvents(
+      projectId,
+      environmentId,
+    ): Promise<EnvironmentDeploymentEventView[]> {
+      const { data } = await send<{ items?: EnvironmentDeploymentEventView[] }>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/events`,
+      });
+      return data.items ?? [];
+    },
+
+    async triggerEnvironmentDeployment(
+      projectId,
+      environmentId,
+      input: TriggerDeploymentInput,
+    ): Promise<EnvironmentDeploymentView> {
+      const { data } = await send<EnvironmentDeploymentView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/deployments`,
+        body: input,
+      });
+      return data;
+    },
+
+    async refreshEnvironmentDeployment(
+      projectId,
+      environmentId,
+      deploymentId,
+    ): Promise<EnvironmentDeploymentView> {
+      const { data } = await send<EnvironmentDeploymentView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/deployments/${encodeURIComponent(deploymentId)}/refresh`,
+      });
+      return data;
+    },
+
+    async cancelEnvironmentDeployment(
+      projectId,
+      environmentId,
+      deploymentId,
+      reason,
+    ): Promise<EnvironmentDeploymentView> {
+      const { data } = await send<EnvironmentDeploymentView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/deployments/${encodeURIComponent(deploymentId)}/cancel`,
+        body: reason === undefined ? {} : { reason },
+      });
+      return data;
+    },
+
+    async rollbackEnvironmentDeployment(
+      projectId,
+      environmentId,
+      input: RollbackDeploymentInput,
+    ): Promise<EnvironmentDeploymentView> {
+      const { data } = await send<EnvironmentDeploymentView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/rollback`,
+        body: input,
+      });
+      return data;
+    },
+
+    async listEnvironmentCandidates(projectId): Promise<EnvironmentCandidateView[]> {
+      const { data } = await send<{ items?: EnvironmentCandidateView[] }>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environment-candidates`,
+      });
+      return data.items ?? [];
+    },
+
+    async createEnvironmentCandidate(
+      projectId,
+      input: CreateCandidateInput,
+    ): Promise<EnvironmentCandidateView> {
+      const { data } = await send<EnvironmentCandidateView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environment-candidates`,
+        body: input,
+      });
+      return data;
+    },
+
+    async promoteEnvironmentCandidate(
+      projectId,
+      environmentId,
+      candidateId,
+      input = {},
+    ): Promise<EnvironmentDeploymentView> {
+      const { data } = await send<EnvironmentDeploymentView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/candidates/${encodeURIComponent(candidateId)}/promote`,
+        body: input,
+      });
+      return data;
+    },
+
+    async getProductionTarget(
+      projectId,
+      environmentId,
+    ): Promise<ProductionTargetView> {
+      const { data } = await send<ProductionTargetView>(transport, {
+        method: "GET",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/production-target`,
+      });
+      return data;
+    },
+
+    async deployProduction(
+      projectId,
+      environmentId,
+      input: ProductionDeployInput,
+    ): Promise<EnvironmentDeploymentView> {
+      const { data } = await send<EnvironmentDeploymentView>(transport, {
+        method: "POST",
+        path: `/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(environmentId)}/production-deployments`,
+        body: input,
+      });
+      return data;
+    },
+
+    async getTaskDeployments(taskId): Promise<TaskDeploymentSummaryView> {
+      const { data } = await send<TaskDeploymentSummaryView>(transport, {
+        method: "GET",
+        path: `/api/v1/tasks/${encodeURIComponent(taskId)}/deployments`,
       });
       return data;
     },

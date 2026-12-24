@@ -48,6 +48,7 @@ mod audit;
 mod git_facts;
 mod merge_run;
 mod orchestrator;
+mod quota;
 mod review;
 mod run_task;
 mod session;
@@ -63,7 +64,9 @@ use atrium_contracts::worker::{
     CommandError, CommandPayload, CommandResultPayload, RunTaskFailure, WorkerRunEventType,
 };
 use atrium_core::redaction::{RedactionConfig, bound_text};
-use atrium_core::{FailureClass, FailureReason, RunFailureClassifier};
+use atrium_core::{
+    FailureClass, FailureReason, RunFailureClassifier, configuration_agent_error_code,
+};
 use serde_json::{Map, Value, json};
 
 use crate::exec::CommandRunner;
@@ -135,6 +138,59 @@ pub type RuntimeProvider = Arc<
         + Sync
         + 'static,
 >;
+
+/// Successful design generation `OpenCode` session result with retained usage stats.
+pub(crate) struct DesignSessionSuccess {
+    pub(crate) session_id: String,
+    pub(crate) summary: String,
+    pub(crate) stats: crate::opencode::SessionStats,
+    pub(crate) duration_ms: u64,
+}
+
+/// Failed/cancelled/timed-out design generation session retaining any observed usage stats.
+pub(crate) struct DesignSessionFailure {
+    pub(crate) error: OpenCodeError,
+    pub(crate) stats: Option<crate::opencode::SessionStats>,
+}
+
+/// Runs one design-generation `OpenCode` session through the shared bounded prompt-session
+/// accumulator so cancellation, timeout, stats failure and event-cap cases preserve actual usage.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+pub(crate) async fn run_design_generation_prompt_session(
+    runtime: &Arc<dyn OpenCodeRuntime>,
+    working_directory: std::path::PathBuf,
+    run_root: std::path::PathBuf,
+    title: String,
+    prompt: String,
+    timeout: Duration,
+    cancel: crate::exec::CancelToken,
+    context: &crate::runtime::CommandContext,
+) -> Result<DesignSessionSuccess, DesignSessionFailure> {
+    let redactor = ExecRedactor::from_context(context);
+    let request = session::SessionRequest {
+        working_directory,
+        run_root,
+        title,
+        prompt,
+        model: None,
+        timeout,
+        source: "design.generate",
+        agent: None,
+        role: None,
+    };
+    match session::run_prompt_session(runtime, &request, cancel, context, &redactor, None).await {
+        Ok(success) => Ok(DesignSessionSuccess {
+            session_id: success.session_id,
+            summary: success.summary,
+            stats: success.stats,
+            duration_ms: success.duration_ms,
+        }),
+        Err(failure) => Err(DesignSessionFailure {
+            error: failure.error,
+            stats: failure.stats,
+        }),
+    }
+}
 
 /// P2-06 command handler executing `run_task` and `merge_run` commands.
 #[derive(Clone)]
@@ -431,7 +487,8 @@ pub(super) fn protocol_class(class: FailureClass) -> ProtocolFailureClass {
 
 /// Result for a command cancelled by the runtime (lease loss, revocation, shutdown or server
 /// request). The runtime shell drops/substitutes no result for cancelled commands; a direct
-/// caller still receives a typed `cancelled` outcome with no success payload.
+/// caller still receives a typed `cancelled` outcome, optionally carrying accumulated usage
+/// evidence through [`cancelled_result_with_payload`] without claiming success.
 pub(super) fn cancelled_result(context: &CommandContext) -> CommandExecutionResult {
     let (code, message) = match context.cancellation.reason() {
         Some(CommandCancelReason::LeaseLost) => (
@@ -465,6 +522,20 @@ pub(super) fn cancelled_result(context: &CommandContext) -> CommandExecutionResu
         usage: None,
         artifacts: Vec::new(),
     }
+}
+
+/// Builds a cancelled outcome that still carries accumulated usage evidence (for example token
+/// and cost metadata from completed agent/reviewer phases) so cancellation never discards actual
+/// consumption. The status stays `cancelled` and the caller never treats it as a success result.
+pub(super) fn cancelled_result_with_payload(
+    context: &CommandContext,
+    result: Option<CommandResultPayload>,
+    usage: Option<atrium_contracts::common::TokenUsage>,
+) -> CommandExecutionResult {
+    let mut outcome = cancelled_result(context);
+    outcome.result = result;
+    outcome.usage = usage;
+    outcome
 }
 
 pub(super) fn failure_result(
@@ -553,12 +624,23 @@ impl ExecEvents {
 }
 
 /// Builds the effective per-session `OpenCode` config from the worker services.
-pub(super) fn session_runtime_config(
+pub(crate) fn session_runtime_config(
     context: &CommandContext,
     timeout: Duration,
     max_diagnostic_bytes: Option<usize>,
 ) -> OpenCodeConfig {
-    let services = context.services.as_ref();
+    let mut config = isolated_config(context.services.as_ref(), timeout, max_diagnostic_bytes);
+    config
+        .known_secrets
+        .push(SecretValue::new(context.command.lease_token.clone()));
+    config
+}
+
+pub(crate) fn isolated_config(
+    services: &crate::runtime::WorkerServices,
+    timeout: Duration,
+    max_diagnostic_bytes: Option<usize>,
+) -> OpenCodeConfig {
     let mut config = services.opencode_config().clone();
     config.prompt_timeout = timeout;
     if let Some(limit) = max_diagnostic_bytes {
@@ -605,9 +687,6 @@ pub(super) fn session_runtime_config(
             SecretValue::new(password),
         ));
     }
-    config
-        .known_secrets
-        .push(SecretValue::new(context.command.lease_token.clone()));
     let worker_token = services.config().token().expose_secret();
     if !worker_token.is_empty() {
         config
@@ -637,16 +716,44 @@ fn generate_process_password() -> Result<String, ()> {
 pub(super) fn create_runtime(
     provider: &RuntimeProvider,
     context: &CommandContext,
+    directory: &std::path::Path,
     timeout: Duration,
     redactor: &ExecRedactor,
     stage: &str,
     max_diagnostic_bytes: Option<usize>,
 ) -> Result<Arc<dyn OpenCodeRuntime>, OpenCodeError> {
-    let config = session_runtime_config(context, timeout, max_diagnostic_bytes);
+    let mut config = session_runtime_config(context, timeout, max_diagnostic_bytes);
+    config.modulator = crate::opencode::Activation::for_command(context, stage);
+    if config.modulator.is_some()
+        && crate::opencode::modulator::configuration_conflict(&config, directory)
+    {
+        config.modulator = None;
+        context.events.try_modulator(&json!({
+            "level":"info",
+            "signal":"agent.modulator_skipped",
+            "reason":"project_configuration",
+            "message":"Modulator disabled to preserve project or explicit OpenCode configuration, permissions and plugins."
+        }));
+    }
     provider(&config, context.services.runner()).map_err(|error| {
         let message = redactor.text(error.message(), 512);
         match error {
             OpenCodeError::Config { .. } => OpenCodeError::config(message),
+            OpenCodeError::ModelUnavailable { model, .. } => {
+                OpenCodeError::model_unavailable(model, message)
+            }
+            OpenCodeError::ModelSubstitution {
+                requested, actual, ..
+            } => OpenCodeError::model_substitution(requested, actual, message),
+            OpenCodeError::ModelIdentitySubstitution {
+                requested, actual, ..
+            } => OpenCodeError::model_identity_substitution(requested, actual, message),
+            OpenCodeError::ModelIdentityMissing { .. } => {
+                OpenCodeError::model_identity_missing(message)
+            }
+            OpenCodeError::ModelIdentityInvalid { .. } => {
+                OpenCodeError::model_identity_invalid(message)
+            }
             OpenCodeError::Offline { operation, .. } => OpenCodeError::offline(operation, message),
             OpenCodeError::HttpStatus {
                 operation, status, ..
@@ -691,10 +798,20 @@ pub(super) fn open_code_failure(
         failure = failure.with_diagnostic("timeout_stage", json!(timeout_stage), redactor);
         failure = failure.with_diagnostic("timeout_ms", json!(timeout_ms), redactor);
     }
-    if let OpenCodeError::AgentFailed { code, .. } = error
-        && let Some(code) = code
-    {
-        failure = failure.with_diagnostic("opencode_error_code", json!(code), redactor);
+    if let OpenCodeError::AgentFailed { code, message } = error {
+        if let Some(code) = code {
+            failure = failure.with_diagnostic("opencode_error_code", json!(code), redactor);
+        }
+        if let Some(configuration_code) = configuration_agent_error_code(code.as_deref(), message) {
+            failure = failure.with_diagnostic(
+                "configuration_error_code",
+                json!(configuration_code),
+                redactor,
+            );
+        }
+    }
+    if error.is_provider_auth_failure() {
+        failure = failure.with_diagnostic("provider_auth_required", json!(true), redactor);
     }
     failure
 }

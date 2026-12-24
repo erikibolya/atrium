@@ -134,7 +134,7 @@ export function CommentsPanel({
   };
 
   return (
-    <div data-comments-panel="true" className="grid gap-3">
+    <div data-comments-panel="true" data-update-pending={Boolean(draft || posting)} className="grid gap-3">
       <section className="grid gap-1.5">
         <h3 className="inline-flex items-center gap-1 text-sm font-semibold text-primary">
           <MessageSquare className="size-3.5" aria-hidden="true" />

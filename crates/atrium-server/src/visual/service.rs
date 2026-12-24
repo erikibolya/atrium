@@ -52,8 +52,8 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::queue::model::{CancelTaskRequest, CreateTaskInput, QueueActor, TaskRecord};
 use crate::queue::rows::{TASK_COLUMNS, map_task_row};
 use crate::queue::{
-    EnqueueRunTaskRequest, NewEvent, TaskTransitionInput, append_event_in_tx, cancel_task_in_tx,
-    create_task_in_tx, enqueue_run_task_in_tx, lock_task_in_tx, transition_task_in_tx,
+    EnqueueRunTaskRequest, NewEvent, TaskTransitionInput, append_event_in_tx, create_task_in_tx,
+    enqueue_run_task_in_tx, lock_task_in_tx, transition_task_in_tx,
 };
 use crate::visual::media::{
     ParsedCaptureUpload, ScrubbedTraceDocument, detect_and_validate_media, parse_and_scrub_trace,
@@ -1169,6 +1169,8 @@ pub fn task_view_from_record(task: &TaskRecord) -> ApiResult<TaskView> {
             .map(atrium_contracts::ids::AutonomyProposalId::from_uuid),
         autonomy_scope: task.autonomy_scope.clone(),
         created_by: task.created_by.map(AccountId::from_uuid),
+        created_by_name: None,
+        pending_approver_id: task.pending_approver_id.map(AccountId::from_uuid),
         updated_by: task.updated_by.map(AccountId::from_uuid),
         revision: task.revision,
         created_at: timestamp_from_datetime(task.created_at)?,
@@ -1236,6 +1238,9 @@ pub(crate) async fn create_task_from_capture(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
+    if let Some(draft) = &request.approved_draft {
+        super::conversation::authorize_draft(tx.as_mut(), capture_id, actor, draft).await?;
+    }
     let begin = begin_idempotency(
         &mut tx,
         actor,
@@ -1281,14 +1286,33 @@ pub(crate) async fn create_task_from_capture(
             "Title must not be empty.",
         )]));
     }
-    let description = match request.description.as_deref() {
-        Some(text) => sanitize_text(text, atrium_contracts::tasks::MAX_TASK_TEXT_CHARS),
-        None => build_capture_context_description(&capture_view, source_round_id),
+    let mut description = match request.description.as_deref() {
+        Some(text) if request.approved_draft.is_none() => {
+            sanitize_text(text, atrium_contracts::tasks::MAX_TASK_TEXT_CHARS)
+        }
+        _ => build_capture_context_description(&capture_view, source_round_id),
     };
-    let acceptance = request
-        .acceptance_criteria
-        .as_deref()
-        .map(|text| sanitize_text(text, atrium_contracts::tasks::MAX_TASK_TEXT_CHARS));
+    let acceptance = if let Some(draft) = &request.approved_draft {
+        if request.acceptance_criteria.is_some() {
+            return Err(conflict_error(
+                "Provide acceptance criteria in the approved draft only.",
+            ));
+        }
+        if let Some(text) = &request.description {
+            description.push('\n');
+            description.push_str(&sanitize_text(
+                text,
+                atrium_contracts::tasks::MAX_TASK_TEXT_CHARS,
+            ));
+        }
+        super::conversation::append_review(draft, &mut description)?;
+        Some(draft.acceptance_criteria.clone())
+    } else {
+        request
+            .acceptance_criteria
+            .as_deref()
+            .map(|text| sanitize_text(text, atrium_contracts::tasks::MAX_TASK_TEXT_CHARS))
+    };
     let retry_guidance = request
         .retry_guidance
         .as_deref()
@@ -1312,7 +1336,12 @@ pub(crate) async fn create_task_from_capture(
     let mut task = create_task_in_tx(&mut tx, &task_input)
         .await
         .map_err(crate::api::access::map_queue_error)?;
-    if request.queue {
+    let queue_now = request.queue
+        && crate::queue::tx::pending_approver(&mut tx, task.id)
+            .await
+            .map_err(crate::api::access::map_queue_error)?
+            .is_none();
+    if queue_now {
         let ready = transition_task_in_tx(
             &mut tx,
             &TaskTransitionInput {
@@ -1412,6 +1441,19 @@ pub(crate) async fn create_task_from_capture(
     )
     .await?;
     copy_round_artifacts_in_tx(&mut tx, source_round_id, round_id, now).await?;
+    if let Some(draft) = &request.approved_draft {
+        sqlx::query(
+            "INSERT INTO capture_intake_approvals(round_id,turn_id,documentation,acceptance_criteria)
+             VALUES($1,$2::text::uuid,$3,$4)",
+        )
+        .bind(round_id)
+        .bind(&draft.turn_id)
+        .bind(&draft.documentation)
+        .bind(&draft.acceptance_criteria)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| database_error(&error))?;
+    }
     let link_id = Uuid::now_v7();
     repo::insert_task_link_in_tx(
         &mut tx,
@@ -1472,7 +1514,7 @@ pub(crate) async fn create_task_from_capture(
         "capture_id": capture_id.to_string(),
         "round_id": round_id.to_string(),
         "kind": task.kind.as_str(),
-        "queued": request.queue,
+        "queued": queue_now,
         "study_id": study_id.map(|id| id.to_string()),
     }));
     record_audit_in_tx(&mut tx, context, audit).await?;
@@ -2225,10 +2267,10 @@ pub(crate) async fn stop_task(
         .begin()
         .await
         .map_err(|error| database_error(&error))?;
-    let task = lock_task_in_tx(&mut tx, task_id)
+    let locks = crate::queue::tx::lock_cancellation_in_tx(&mut tx, task_id)
         .await
-        .map_err(crate::api::access::map_queue_error)?
-        .ok_or_else(ApiError::not_found)?;
+        .map_err(crate::api::access::map_queue_error)?;
+    let task = &locks.task;
     let active_runs: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM runs WHERE task_id = $1 AND status IN ('starting', 'running', 'waiting_for_approval')",
     )
@@ -2236,14 +2278,7 @@ pub(crate) async fn stop_task(
     .fetch_one(tx.as_mut())
     .await
     .map_err(|error| database_error(&error))?;
-    let queued_commands: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND status IN ('queued', 'claimed', 'running')",
-    )
-    .bind(task_id)
-    .fetch_one(tx.as_mut())
-    .await
-    .map_err(|error| database_error(&error))?;
-    let plan = core_visual::plan_stop(task.status, active_runs > 0, queued_commands > 0);
+    let plan = core_visual::plan_stop(task.status, active_runs > 0, !locks.commands.is_empty());
     match plan {
         core_visual::StopPlan::ConflictClosed => {
             return Err(conflict_error("Completed tasks cannot be stopped."));
@@ -2251,7 +2286,7 @@ pub(crate) async fn stop_task(
         core_visual::StopPlan::ReplayCancelled => {
             tx.commit().await.map_err(|error| database_error(&error))?;
             return Ok(StopTaskResponse {
-                task: task_view_from_record(&task)?,
+                task: task_view_from_record(task)?,
                 cancelled_command_count: 0,
                 cancelled_run_count: 0,
                 replayed: true,
@@ -2259,7 +2294,7 @@ pub(crate) async fn stop_task(
         }
         core_visual::StopPlan::Cancel { .. } => {}
     }
-    let outcome = cancel_task_in_tx(
+    let outcome = crate::queue::tx::cancel_locked_task_in_tx(
         &mut tx,
         &CancelTaskRequest {
             task_id,
@@ -2268,11 +2303,12 @@ pub(crate) async fn stop_task(
             actor: actor.queue_actor(),
             now,
         },
+        locks,
     )
     .await
     .map_err(crate::api::access::map_queue_error)?;
     let cancelled_command_count =
-        u32::try_from(outcome.cancelled_commands.len()).unwrap_or(u32::MAX);
+        u32::try_from(outcome.cancelled_command_count).unwrap_or(u32::MAX);
     let cancelled_run_count = if outcome.replayed {
         0
     } else {
@@ -2769,7 +2805,7 @@ pub async fn load_needs_attention(
         .await
         .map_err(|error| database_error(&error))?;
     let task_sql = format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND deleted_at IS NULL \
+        "SELECT {TASK_COLUMNS} FROM tasks WHERE project_id = $1 AND deleted_at IS NULL AND kind <> 'design_study' \
          ORDER BY priority DESC, created_at ASC, id ASC"
     );
     let task_rows = sqlx::query(sqlx::AssertSqlSafe(task_sql))

@@ -53,7 +53,7 @@
 //!   for other routers.
 //! - `AccountView.revision` is populated as `1` because the P1-01 `accounts` table has no revision
 //!   column; this is a baseline contract gap shared with P1-03.
-//! - `AuthSessionView.available_projects` is empty in P1-02; P1-04 fills project visibility.
+//! - Cookie sessions include visible projects and their current membership roles.
 
 mod clock;
 mod config;

@@ -32,7 +32,7 @@ import {
 import { prepareBuild } from "../build.mjs";
 import { parseArgs } from "../manifest.mjs";
 import { generateManifestFromArtifact, verifyManifestFile } from "../manifest.mjs";
-import { findBundleArtifacts, packageRelease } from "../package.mjs";
+import { findBundleArtifacts, packageRelease, signChannelManifest } from "../package.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_VERSION = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "apps/desktop/package.json"), "utf8")).version;
@@ -137,6 +137,15 @@ test("channel templates are distinct placeholders and env overrides fail closed"
     }),
   );
   assert.equal(dev.endpoint, DEV_ENDPOINT);
+  for (const endpoint of [
+    "https://updates.ibolya.cz/%64ev/stable/latest.json",
+    `${STABLE_ENDPOINT}?`, `${STABLE_ENDPOINT}#`,
+  ]) {
+    assert.equal(resolveChannelConfig(REPO_ROOT, "stable", {
+      ATRIUM_UPDATER_STABLE_ENDPOINT: endpoint,
+      ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL: STABLE_BASE,
+    }).configured, false, "tooling must reject paths the native updater rejects");
+  }
 
   // Cross-channel endpoints, http and placeholders are rejected.
   assert.equal(
@@ -184,6 +193,16 @@ test("test-only minisign key pubkey and signature validation rejects fake/placeh
 test("manifest generation and schema validation accept valid fixture and reject malformed fields", () => {
   const manifest = manifestFixture();
   assert.deepEqual(validateManifestObject(manifest), []);
+  for (const commit of [TEST_COMMIT.slice(0, 7), "0".repeat(40), "a".repeat(41)]) {
+    assert.ok(validateManifestObject({ ...manifest, commit }).some(e => e.includes("commit")));
+  }
+  for (const version of ["01.2.3", "0.2.0-..", "0.2.0-01", "0.2.0+build..one"]) {
+    assert.ok(validateManifestObject({ ...manifest, version }).some(e => e.includes("semver")));
+  }
+  const platformKey = "windows-x86_64-nsis";
+  assert.ok(validateManifestObject({ ...manifest, platforms: {
+    [platformKey]: { ...manifest.platforms[platformKey], size_bytes: 128 * 1024 * 1024 + 1 },
+  } }).some(e => e.includes("size_bytes")));
   const errors = validateManifestObject({
     ...manifest,
     schema_version: 2,
@@ -200,6 +219,13 @@ test("manifest generation and schema validation accept valid fixture and reject 
     validateManifestObject({ ...manifest, pub_date: "2026-12-16" }).some((e) => e.includes("pub_date")),
   );
   const platform = manifest.platforms["windows-x86_64-nsis"];
+  for (const url of [TEST_URL.replace("/stable/", "/dev/"), `${TEST_URL}?`,
+    `${TEST_URL}#`, TEST_URL.replace("0.2.0", "0.1.0"), TEST_URL.replace("x64", "arm64"),
+    TEST_URL.replace("/stable/", "/dev/stable/"), TEST_URL.replace("/stable/", "/%64ev/stable/")]) {
+    assert.ok(validateManifestObject({ ...manifest, platforms: {
+      [platformKey]: { ...platform, url },
+    } }).some(e => e.includes("url")), url);
+  }
   assert.ok(
     validateManifestObject({
       ...manifest,
@@ -372,6 +398,8 @@ test("bundle staging packages installer, signature, manifest and checksum manife
     env,
   });
   assert.equal(result.channel, "stable");
+  assert.throws(() => signChannelManifest(REPO_ROOT, result, { ATRIUM_UPDATER_PUBKEY: TEST_PUBKEY }),
+    /requires an owner-provisioned signing key/);
   assert.equal(result.manifest.platforms["windows-x86_64-nsis"].url, `${STABLE_BASE}${installerName}`);
   assert.ok(fs.existsSync(path.join(outDir, "latest.json")));
   assert.ok(fs.existsSync(path.join(outDir, "SHA256SUMS.txt")));
@@ -389,6 +417,40 @@ test("bundle staging packages installer, signature, manifest and checksum manife
   fs.rmSync(path.join(bundleDir, `${installerName}.sig`));
   assert.throws(() => findBundleArtifacts(bundleDir), /missing updater signature/);
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test("staging selects one exact version even with older installers, signatures and archives", (t) => {
+  const tmp = tempDir("mixed-bundles");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const installer = "Atrium_0.2.0_x64-setup.exe";
+  for (const name of [installer, "Atrium_0.1.1_x64-setup.exe", "Atrium_0.1.1_x64-setup.nsis.zip",
+    "Atrium_0.2.0_arm64-setup.exe", "Other_0.2.0_x64-setup.exe", "Atrium_0.2.1_x64-setup.exe"]) {
+    fs.copyFileSync(TEST_ARTIFACT, path.join(tmp, name));
+    fs.copyFileSync(TEST_SIGNATURE, path.join(tmp, `${name}.sig`));
+  }
+  const found = findBundleArtifacts(tmp, "0.2.0");
+  assert.equal(path.basename(found.updaterArtifact), installer);
+  assert.deepEqual(found.artifacts.map((file) => path.basename(file)), [installer, `${installer}.sig`]);
+  assert.throws(() => findBundleArtifacts(tmp), /ambiguous/i);
+  assert.throws(() => findBundleArtifacts(tmp, "0.3.0"), /0\.3\.0/);
+  const outDir = path.join(tmp, "out");
+  const options = {
+    root: REPO_ROOT, bundleDir: tmp, outDir, channel: "stable", version: "0.2.0",
+    commit: TEST_COMMIT,
+    env: { ATRIUM_UPDATER_STABLE_ENDPOINT: STABLE_ENDPOINT, ATRIUM_UPDATER_STABLE_ARTIFACT_BASE_URL: STABLE_BASE },
+  };
+  packageRelease(options);
+  assert.deepEqual(fs.readdirSync(outDir).sort(), [installer, `${installer}.sig`, "SHA256SUMS.txt", "latest.json"].sort());
+  assert.throws(() => packageRelease(options), /empty/i);
+  fs.rmSync(path.join(tmp, `${installer}.sig`));
+  assert.throws(() => findBundleArtifacts(tmp, "0.2.0"), /missing updater signature/);
+});
+
+test("a signed release cannot be relabelled with another prerelease or build identifier", () => {
+  const signature = fs.readFileSync(TEST_SIGNATURE, "utf8");
+  for (const version of ["0.2.0-beta.1", "0.2.0+other"]) {
+    assert.throws(() => validateSignatureBase64(signature, { version }), /signed version/);
+  }
 });
 
 test("release build wrapper fails closed without updater config/signing and dry-run leaks no secrets", () => {
@@ -501,9 +563,17 @@ test("release build wrapper fails closed without updater config/signing and dry-
   assert.equal(prepared.overlay.plugins.updater.allowDowngrades, false);
   assert.equal(prepared.overlay.plugins.updater.dangerousInsecureTransportProtocol, false);
   assert.deepEqual(prepared.overlay.plugins.updater.endpoints, [STABLE_ENDPOINT]);
+  assert.equal(prepared.env.ATRIUM_UPDATER_ARTIFACT_BASE_URL, STABLE_BASE);
   assert.equal(prepared.overlay.plugins.updater.pubkey, TEST_PUBKEY);
+  for (const commit of [TEST_COMMIT.slice(0, 7), `${TEST_COMMIT}f`]) {
+    assert.throws(() => prepareBuild({
+      root: REPO_ROOT, mode: "release", channel: "stable", dryRun: true,
+      env: { ...prepared.env, ATRIUM_BUILD_COMMIT: commit },
+    }), /full.*commit/i);
+  }
   const debugPrepared = prepareBuild({ root: REPO_ROOT, mode: "debug", channel: "dev", dryRun: true, env: baseEnv });
   assert.equal(debugPrepared.overlay.bundle.createUpdaterArtifacts, false);
+  assert.equal(debugPrepared.env.ATRIUM_UPDATER_ARTIFACT_BASE_URL, undefined);
   assert.equal(debugPrepared.overlayPath.endsWith("tauri.dev.debug.conf.json"), true);
   const baseConf = readJson(path.join(REPO_ROOT, "apps/desktop/src-tauri/tauri.conf.json"));
   assert.deepEqual(

@@ -84,9 +84,9 @@ fn assert_secret_error(errors: &[KnowledgeError], secret: &str) {
 }
 
 #[test]
-fn curator_allowlist_covers_project_and_four_role_guidelines() {
-    assert_eq!(CURATOR_STABLE_KEYS.len(), 5);
-    assert_eq!(CURATOR_GUIDELINES.len(), 5);
+fn curator_allowlist_covers_project_and_five_role_guidelines() {
+    assert_eq!(CURATOR_STABLE_KEYS.len(), 6);
+    assert_eq!(CURATOR_GUIDELINES.len(), 6);
     assert_eq!(
         CURATOR_STABLE_KEYS,
         [
@@ -94,7 +94,8 @@ fn curator_allowlist_covers_project_and_four_role_guidelines() {
             "role-guidelines-programmer",
             "role-guidelines-reviewer",
             "role-guidelines-orchestrator",
-            "role-guidelines-qa"
+            "role-guidelines-qa",
+            "role-guidelines-designer"
         ]
     );
     for guideline in CURATOR_GUIDELINES {
@@ -121,6 +122,7 @@ fn curator_allowlist_covers_project_and_four_role_guidelines() {
         assert_eq!(found.role_key, Some(role));
     }
     assert!(CANONICAL_ROLE_KEYS.contains(&"qa"));
+    assert!(CANONICAL_ROLE_KEYS.contains(&"designer"));
     assert!(!is_curator_stable_key("custom-guidelines"));
     assert!(!is_curator_stable_key("role-guidelines-tester"));
     assert!(validate_curator_target("custom-guidelines", KnowledgeScope::Project, None).is_err());
@@ -172,6 +174,13 @@ fn default_guideline_drafts_are_valid_substantive_and_cover_qa() {
     assert_eq!(qa.scope, KnowledgeScope::Role);
     assert_eq!(qa.role_key.as_deref(), Some("qa"));
     assert!(qa.body.contains("acceptance criteria"));
+    let designer =
+        default_guideline_draft("role-guidelines-designer").expect("designer guideline draft");
+    assert_eq!(designer.scope, KnowledgeScope::Role);
+    assert_eq!(designer.role_key.as_deref(), Some("designer"));
+    assert!(designer.body.contains("Design Studio"));
+    assert!(designer.body.contains("human-only"));
+    assert!(designer.body.contains("packages/tokens"));
 }
 
 #[test]

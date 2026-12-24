@@ -62,10 +62,6 @@ async fn render_two_variant_fixture(
     let worker_id = register_design_worker(app, token).await;
     let command = claim_design_render(app, token, worker_id).await;
     assert_eq!(command["kind"], "design.render");
-    let command_id = command["command_id"].as_str().expect("command id");
-    let lease_id = command["lease_id"].as_str().expect("lease id");
-    let lease_token = command["lease_token"].as_str().expect("lease token");
-
     let desktop_html = b"<!doctype html><html><body><h1>Desktop checkout</h1></body></html>";
     let mobile_html = b"<!doctype html><html><body><h1>Mobile checkout</h1></body></html>";
     let mut desktop_png = png_bytes();
@@ -80,17 +76,7 @@ async fn render_two_variant_fixture(
     ];
     let mut uploaded = Vec::new();
     for (filename, kind, data) in uploads {
-        let response = worker_upload_artifact(
-            app,
-            token,
-            command_id,
-            lease_id,
-            lease_token,
-            filename,
-            kind,
-            data,
-        )
-        .await;
+        let response = worker_upload_artifact(app, token, &command, filename, kind, data).await;
         uploaded.push(response.body);
     }
     let desktop_preview = &uploaded[0];
@@ -223,7 +209,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
     .await;
     unauth.assert_error(StatusCode::UNAUTHORIZED, "auth_required");
 
-    // Member creates a study with brief; backing DesignStudy task is Backlog.
+    // Member creates a study with an already approved brief and automatic generation; no task row.
     let created = create_study(
         &app,
         &member_session,
@@ -233,21 +219,51 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
     )
     .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.text);
-    assert_eq!(created.body["status"], "draft");
-    assert_eq!(created.body["state"], "draft");
+    assert_eq!(created.body["status"], "brief_ready");
+    assert_eq!(created.body["state"], "generating");
     assert_eq!(created.body["revision"], 1);
     assert_eq!(created.header("etag"), Some("W/\"1\""));
+    assert!(created.body["task_id"].is_null());
+    assert!(created.body["brief_approved_by"].is_string());
     let study = Uuid::parse_str(created.body["id"].as_str().expect("study id")).expect("uuid");
-    let task_id =
-        Uuid::parse_str(created.body["task_id"].as_str().expect("task id")).expect("uuid");
-    let task_row = sqlx::query("SELECT kind, status, attempts_used FROM tasks WHERE id = $1")
-        .bind(task_id)
-        .fetch_one(&app.pool)
-        .await
-        .expect("design task");
-    assert_eq!(task_row.get::<String, _>("kind"), "design_study");
-    assert_eq!(task_row.get::<String, _>("status"), "backlog");
-    assert_eq!(task_row.get::<i32, _>("attempts_used"), 0);
+    let study_task_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tasks WHERE project_id = $1 AND kind = 'design_study'",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .expect("design task count");
+    assert_eq!(
+        study_task_count, 0,
+        "creating a study must create zero task rows"
+    );
+    let auto_jobs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM design_generation_jobs WHERE study_id = $1 AND state = 'queued'",
+    )
+    .bind(study)
+    .fetch_one(&app.pool)
+    .await
+    .expect("auto generation job");
+    assert_eq!(auto_jobs, 1, "automatic generation must be requested");
+    let legacy_auto_jobs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM design_render_jobs WHERE study_id = $1 AND auto_generated",
+    )
+    .bind(study)
+    .fetch_one(&app.pool)
+    .await
+    .expect("legacy auto generation job");
+    assert_eq!(
+        legacy_auto_jobs, 0,
+        "automatic generation must not queue the legacy design.render path"
+    );
+    let auto_event: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE project_id = $1 AND type = 'design.generation_requested'",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .expect("generation event");
+    assert_eq!(auto_event, 1);
 
     // Project isolation and non-member policy: unknown study/project/non-member -> 404.
     let unknown_study = Uuid::now_v7();
@@ -529,7 +545,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
     .await;
     agent_decision.assert_error(StatusCode::FORBIDDEN, "insufficient_scope");
 
-    // Brief approval required before render.
+    // Editing a brief resets it to draft; render requires an approved brief.
     let draft_study = create_study(
         &app,
         &member_session,
@@ -543,6 +559,16 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
         .expect("draft id")
         .to_owned();
     let draft_uuid = Uuid::parse_str(&draft_id).expect("uuid");
+    let draft_edited = update_brief(
+        &app,
+        &member_session,
+        project,
+        draft_uuid,
+        json!({"title": "Draft only", "brief": "Draft brief", "expected_revision": 1}),
+        None,
+    )
+    .await;
+    assert_eq!(draft_edited.status, StatusCode::OK, "{}", draft_edited.text);
     let draft_render = request_render(
         &app,
         member_session.mutation_headers(),
@@ -653,7 +679,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
             .expect("render command");
     assert_eq!(command_row.get::<String, _>("kind"), "design.render");
     assert_eq!(command_row.get::<String, _>("status"), "queued");
-    assert_eq!(command_row.get::<Uuid, _>("task_id"), task_id);
+    assert_eq!(command_row.get::<Option<Uuid>, _>("task_id"), None);
     let merge_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM worker_commands WHERE project_id = $1 AND kind = 'merge_run'",
     )
@@ -705,7 +731,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
             .len(),
         2
     );
-    assert_eq!(command["task_id"], task_id.to_string());
+    assert!(command.get("task_id").is_none());
     let lease_id = command["lease_id"].as_str().expect("lease id");
     let lease_token = command["lease_token"].as_str().expect("lease token");
     let events_response = send_command_events(
@@ -734,9 +760,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
     let desktop_preview = worker_upload_artifact(
         &app,
         &agent_token,
-        &command_id,
-        lease_id,
-        lease_token,
+        &command,
         "desktop.html",
         "preview_html",
         desktop_html,
@@ -746,9 +770,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
     let desktop_shot = worker_upload_artifact(
         &app,
         &agent_token,
-        &command_id,
-        lease_id,
-        lease_token,
+        &command,
         "desktop.png",
         "screenshot",
         &desktop_png,
@@ -758,9 +780,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
     let mobile_preview = worker_upload_artifact(
         &app,
         &agent_token,
-        &command_id,
-        lease_id,
-        lease_token,
+        &command,
         "mobile.html",
         "preview_html",
         mobile_html,
@@ -770,9 +790,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
     let mobile_shot = worker_upload_artifact(
         &app,
         &agent_token,
-        &command_id,
-        lease_id,
-        lease_token,
+        &command,
         "mobile.png",
         "screenshot",
         &mobile_png,
@@ -953,15 +971,16 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
             .len(),
         4
     );
-    let task_after =
-        sqlx::query("SELECT attempts_used, infra_attempts, status FROM tasks WHERE id = $1")
-            .bind(task_id)
+    let task_after_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tasks WHERE project_id = $1")
+            .bind(project)
             .fetch_one(&app.pool)
             .await
-            .expect("task");
-    assert_eq!(task_after.get::<i32, _>("attempts_used"), 0);
-    assert_eq!(task_after.get::<i32, _>("infra_attempts"), 0);
-    assert_eq!(task_after.get::<String, _>("status"), "backlog");
+            .expect("task count");
+    assert_eq!(
+        task_after_count, 0,
+        "study render flow must not create task rows yet"
+    );
 
     // Artifact project isolation: cross-project download is 404; hash is not a capability.
     let outsider_artifact = send_json(
@@ -1034,6 +1053,36 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
         approved_variant.body["decision"]["policy_snapshot"]["scope"],
         "design:decide"
     );
+    let auto_impl_task_id = approved_variant.body["implementation_task_id"]
+        .as_str()
+        .expect("automatic implementation task id")
+        .to_owned();
+    assert_eq!(
+        approved_variant.body["decision"]["implementation_task_id"],
+        auto_impl_task_id
+    );
+    let queue_state = sqlx::query(
+        "SELECT t.status, t.kind, t.design_study_id, t.design_variant_id, t.design_handoff_id, \
+                (SELECT count(*) FROM worker_commands wc WHERE wc.task_id = t.id AND wc.kind = 'run_task' AND wc.status = 'queued') AS queued \
+         FROM tasks t WHERE t.id = $1",
+    )
+    .bind(Uuid::parse_str(&auto_impl_task_id).expect("impl task uuid"))
+    .fetch_one(&app.pool)
+    .await
+    .expect("implementation task");
+    assert_eq!(queue_state.get::<String, _>("kind"), "implementation");
+    assert_eq!(queue_state.get::<String, _>("status"), "ready");
+    assert_eq!(queue_state.get::<Uuid, _>("design_study_id"), study);
+    assert_eq!(
+        queue_state.get::<Uuid, _>("design_variant_id"),
+        Uuid::parse_str(&desktop_id).expect("variant uuid")
+    );
+    assert!(
+        queue_state
+            .get::<Option<Uuid>, _>("design_handoff_id")
+            .is_some()
+    );
+    assert_eq!(queue_state.get::<i64, _>("queued"), 1);
 
     let variants_after = send_json(
         &app,
@@ -1057,7 +1106,31 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
         &approve_body,
     )
     .await;
-    second_approve.assert_error(StatusCode::CONFLICT, "conflict");
+    assert_eq!(
+        second_approve.status,
+        StatusCode::OK,
+        "{}",
+        second_approve.text
+    );
+    assert_eq!(
+        second_approve.body["implementation_task_id"],
+        auto_impl_task_id
+    );
+    assert_eq!(
+        second_approve.body["decision"]["id"],
+        approved_variant.body["decision"]["id"]
+    );
+    let impl_task_count_after_dup: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tasks WHERE project_id = $1 AND kind = 'implementation'",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .expect("impl task count");
+    assert_eq!(
+        impl_task_count_after_dup, 1,
+        "duplicate approval must be idempotent"
+    );
 
     let decisions_page = send_json(
         &app,
@@ -1134,7 +1207,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
         "{}",
         handoff_response.text
     );
-    assert_eq!(handoff_response.body["replayed"], false);
+    assert_eq!(handoff_response.body["replayed"], true);
     assert_eq!(handoff_response.body["handoff"]["pending_rebuild"], false);
     assert_eq!(
         handoff_response.body["handoff"]["implementation_task_id"],
@@ -1150,7 +1223,7 @@ async fn design_studio_human_flow_auth_render_decisions_handoff() {
     );
     assert_eq!(
         handoff_response.body["implementation_task"]["status"],
-        "backlog"
+        "ready"
     );
     assert!(
         handoff_response.body["implementation_task"]["title"]
@@ -1464,10 +1537,6 @@ async fn render_failure_retry_and_config_block_without_fake_variants() {
         study_response.text
     );
     let study = Uuid::parse_str(study_response.body["id"].as_str().expect("id")).expect("uuid");
-    let task_id =
-        Uuid::parse_str(study_response.body["task_id"].as_str().expect("task")).expect("uuid");
-    let approved = approve_brief(&app, &member_session, project, study, None).await;
-    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
     let render_key = format!("p406-failure-render-{}", Uuid::now_v7());
     let rendered = request_render(
         &app,
@@ -1558,13 +1627,14 @@ async fn render_failure_retry_and_config_block_without_fake_variants() {
     )
     .await;
     assert_eq!(variants.body["items"].as_array().expect("items").len(), 0);
-    let task_row = sqlx::query("SELECT attempts_used, infra_attempts FROM tasks WHERE id = $1")
-        .bind(task_id)
-        .fetch_one(&app.pool)
-        .await
-        .expect("task");
-    assert_eq!(task_row.get::<i32, _>("attempts_used"), 0);
-    assert_eq!(task_row.get::<i32, _>("infra_attempts"), 0);
+    let task_rows_for_study: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tasks WHERE project_id = $1 AND kind = 'design_study'",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .expect("design study task rows");
+    assert_eq!(task_rows_for_study, 0);
     let round_failed_events: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM events WHERE project_id = $1 AND type = 'design.round_failed'",
     )
@@ -1695,13 +1765,52 @@ async fn render_failure_retry_and_config_block_without_fake_variants() {
     let leased_command = claim_design_render(&app, &agent_token, worker_id).await;
     let leased_command_id =
         Uuid::parse_str(leased_command["command_id"].as_str().expect("command")).expect("uuid");
+    let lease = leased_command["lease_id"].as_str().unwrap();
+    for _ in 0..2 {
+        let response = send_json(
+            &app, Method::POST, &format!("/api/v1/worker/leases/{lease}/heartbeat"),
+            p406::worker_headers(&agent_token),
+            Some(&json!({"worker_id": worker_id, "lease_token": leased_command["lease_token"], "extend_ms": 240_000})),
+        ).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+        let bounded: bool = sqlx::query_scalar(
+            "SELECT lease_expires_at = updated_at + interval '120 seconds' FROM worker_commands WHERE id = $1",
+        ).bind(leased_command_id).fetch_one(&app.pool).await.unwrap();
+        assert!(bounded, "render renewals must use one sliding TTL");
+    }
     sqlx::query(
-        "UPDATE worker_commands SET lease_expires_at = now() - interval '1 minute' WHERE id = $1",
+        "UPDATE worker_commands SET lease_expires_at = now() + interval '90 minutes', \
+         updated_at = now() - interval '3 minutes' WHERE id = $1",
     )
     .bind(leased_command_id)
     .execute(&app.pool)
     .await
     .expect("expire lease");
+    let stale = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/worker/leases/{lease}/heartbeat"),
+        p406::worker_headers(&agent_token),
+        Some(&json!({"worker_id": worker_id, "lease_token": leased_command["lease_token"], "extend_ms": 120_000})),
+    )
+    .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.text);
+    assert_eq!(stale.body["error"]["code"], "lease_lost");
+    let queue = atrium_server::queue::QueueService::new(app.pool.clone());
+    queue
+        .recover_expired(time::OffsetDateTime::now_utc())
+        .await
+        .expect("supervisor recovery");
+    let recovered: String =
+        sqlx::query_scalar("SELECT state FROM design_render_jobs WHERE id = $1")
+            .bind(Uuid::parse_str(&lease_job_id).unwrap())
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        recovered, "failed",
+        "a disconnected worker cannot drive its own recovery"
+    );
     let no_command = send_json(
         &app,
         Method::POST,
@@ -1736,14 +1845,14 @@ async fn render_failure_retry_and_config_block_without_fake_variants() {
     assert_eq!(expired_job.body["retryable"], true);
     assert_eq!(expired_job.body["infrastructure_attempts"], 1);
     assert_eq!(expired_job.body["task_attempts"], 0);
-    let task_row_after =
-        sqlx::query("SELECT attempts_used, infra_attempts FROM tasks WHERE id = $1")
-            .bind(task_id)
-            .fetch_one(&app.pool)
-            .await
-            .expect("task");
-    assert_eq!(task_row_after.get::<i32, _>("attempts_used"), 0);
-    assert_eq!(task_row_after.get::<i32, _>("infra_attempts"), 0);
+    let study_task_rows_after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tasks WHERE project_id = $1 AND kind = 'design_study'",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .expect("study task rows");
+    assert_eq!(study_task_rows_after, 0);
     let variants_final = send_json(
         &app,
         Method::GET,
@@ -1797,8 +1906,6 @@ async fn revision_round_supersedes_previous_variants_and_links_previous_round() 
     )
     .await;
     let study = Uuid::parse_str(created.body["id"].as_str().expect("study")).expect("uuid");
-    let approved = approve_brief(&app, &member_session, project, study, None).await;
-    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
     let rounds_before = send_json(
         &app,
         Method::GET,
@@ -1901,12 +2008,6 @@ async fn handoff_records_pending_rebuild_when_approved_artifact_is_missing() {
     )
     .await;
     let study = Uuid::parse_str(created.body["id"].as_str().expect("study")).expect("uuid");
-    assert_eq!(
-        approve_brief(&app, &member_session, project, study, None)
-            .await
-            .status,
-        StatusCode::OK
-    );
     let token = create_agent_token(
         &app.pool,
         manager,
@@ -1950,6 +2051,13 @@ async fn handoff_records_pending_rebuild_when_approved_artifact_is_missing() {
         .clone();
     let preview_id = Uuid::parse_str(desktop["preview_artifact_id"].as_str().expect("preview id"))
         .expect("uuid");
+    // Soft-delete the approved preview artifact before approval so the automatic handoff records
+    // pending_rebuild (P4-07 missing-artifact situation).
+    sqlx::query("UPDATE artifacts SET deleted_at = now() WHERE id = $1")
+        .bind(preview_id)
+        .execute(&app.pool)
+        .await
+        .expect("soft delete artifact");
     let approved = decide(
         &app,
         member_session.mutation_headers(),
@@ -1969,12 +2077,6 @@ async fn handoff_records_pending_rebuild_when_approved_artifact_is_missing() {
     )
     .await;
     assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
-    // Soft-delete the approved preview artifact (P4-07 missing-artifact situation).
-    sqlx::query("UPDATE artifacts SET deleted_at = now() WHERE id = $1")
-        .bind(preview_id)
-        .execute(&app.pool)
-        .await
-        .expect("soft delete artifact");
     let handoff = send_json(
         &app,
         Method::POST,
@@ -1984,6 +2086,7 @@ async fn handoff_records_pending_rebuild_when_approved_artifact_is_missing() {
     )
     .await;
     assert_eq!(handoff.status, StatusCode::OK, "{}", handoff.text);
+    assert_eq!(handoff.body["replayed"], true);
     assert_eq!(handoff.body["handoff"]["pending_rebuild"], true);
     assert!(
         handoff.body["implementation_task"]["acceptance_criteria"]
@@ -2040,12 +2143,6 @@ async fn concurrent_variant_approvals_single_winner() {
     )
     .await;
     let study = Uuid::parse_str(created.body["id"].as_str().expect("study")).expect("uuid");
-    assert_eq!(
-        approve_brief(&app, &member_session, project, study, None)
-            .await
-            .status,
-        StatusCode::OK
-    );
     let token = create_agent_token(
         &app.pool,
         manager,
@@ -2139,7 +2236,7 @@ async fn concurrent_variant_approvals_single_winner() {
     .expect("decisions");
     assert_eq!(decisions, 1);
     let task_attempts = sqlx::query_scalar::<_, i32>(
-        "SELECT t.attempts_used FROM tasks t JOIN design_studies s ON s.task_id = t.id WHERE s.id = $1",
+        "SELECT COALESCE(sum(attempts_used), 0)::int FROM tasks WHERE design_study_id = $1",
     )
     .bind(study)
     .fetch_one(&app.pool)
@@ -2195,13 +2292,6 @@ async fn render_result_with_cross_project_artifact_is_rejected_without_fake_vari
     )
     .await;
     let study = Uuid::parse_str(created.body["id"].as_str().expect("study")).expect("uuid");
-    let task_id = Uuid::parse_str(created.body["task_id"].as_str().expect("task")).expect("uuid");
-    assert_eq!(
-        approve_brief(&app, &member_session, project, study, None)
-            .await
-            .status,
-        StatusCode::OK
-    );
     let rendered = request_render(
         &app,
         member_session.mutation_headers(),
@@ -2297,11 +2387,13 @@ async fn render_result_with_cross_project_artifact_is_rejected_without_fake_vari
     )
     .await;
     assert_eq!(study_after.body["state"], "brief_approved");
-    let task_attempts: i32 = sqlx::query_scalar("SELECT attempts_used FROM tasks WHERE id = $1")
-        .bind(task_id)
-        .fetch_one(&app.pool)
-        .await
-        .expect("attempts");
+    let task_attempts: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(attempts_used), 0)::int FROM tasks WHERE project_id = $1",
+    )
+    .bind(project)
+    .fetch_one(&app.pool)
+    .await
+    .expect("attempts");
     assert_eq!(task_attempts, 0);
     db.cleanup().await.expect("cleanup");
 }

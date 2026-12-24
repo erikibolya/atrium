@@ -20,18 +20,20 @@
 //! server validates it through the shared `RunFailureClassifier` in `atrium-core` and never
 //! trusts a worker to reclassify task exhaustion as infrastructure.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{Metadata, TokenUsage};
+use crate::design::{DesignGenerationJobId, DesignGenerationVisualEvidence, DesignRoundId};
 use crate::domain::{
     FailureReason, MergePolicy, ProtocolFailureClass, ReviewFinding, ReviewVerdict, TaskKind,
 };
 use crate::errors::{ApiErrorEnvelope, ErrorCode};
 use crate::ids::{
-    ArtifactId, CommandId, LeaseId, ProjectId, RenderRequestId, RunId, Sha256Hash, TaskId, WorkerId,
+    ArtifactId, CommandId, DesignStudyId, LeaseId, ProjectId, RenderRequestId, RunId, Sha256Hash,
+    TaskId, WorkerId,
 };
 use crate::renderer::{
     RenderLimits, RenderManifest, RenderVariantRequest, RendererAdapter, RendererRegistration,
@@ -133,6 +135,9 @@ pub enum CommandKind {
     /// Render design/preview variants through an external adapter.
     #[serde(rename = "design.render")]
     DesignRender,
+    /// Generate design variant candidates with `OpenCode` and isolated artifacts.
+    #[serde(rename = "design.generate")]
+    DesignGenerate,
     /// Install a signed worker/renderer update after draining.
     #[serde(rename = "worker.update")]
     WorkerUpdate,
@@ -147,6 +152,7 @@ impl CommandKind {
         Self::Command,
         Self::Git,
         Self::DesignRender,
+        Self::DesignGenerate,
         Self::WorkerUpdate,
     ];
 
@@ -163,6 +169,7 @@ impl CommandKind {
             Self::Command => "command",
             Self::Git => "git",
             Self::DesignRender => "design.render",
+            Self::DesignGenerate => "design.generate",
             Self::WorkerUpdate => "worker.update",
         }
     }
@@ -216,6 +223,12 @@ pub struct ToolchainInfo {
 pub struct OpencodeCapability {
     /// Detected `OpenCode` version.
     pub version: String,
+    /// Optional list of model references the worker can run (`provider/id` or
+    /// `provider/id#variant`). `None`/omitted means the worker did not report its model catalog
+    /// (availability enforcement is skipped for backward compatibility); an explicit empty or
+    /// partial list means only those models are offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<String>>,
 }
 
 /// Git capability advertised by a worker.
@@ -474,6 +487,36 @@ pub struct RegisterRequest {
     pub capacity: WorkerCapacity,
 }
 
+fn validate_model_catalog(issues: &mut Vec<ValidationIssue>, opencode: &OpencodeCapability) {
+    if let Some(models) = &opencode.models {
+        if models.len() > 256 {
+            issues.push(ValidationIssue::body(
+                "/capabilities/opencode/models",
+                "too_long",
+                "At most 256 models may be advertised.",
+            ));
+        }
+        let mut seen_models = BTreeSet::new();
+        for (index, model) in models.iter().enumerate() {
+            if model.chars().count() > 256
+                || crate::model_defaults::parse_model_reference(model).is_err()
+            {
+                issues.push(ValidationIssue::body(
+                    format!("/capabilities/opencode/models/{index}"),
+                    "invalid_format",
+                    "Model references must be credential-safe provider/id values up to 256 characters with an optional #variant.",
+                ));
+            } else if !seen_models.insert(model.as_str()) {
+                issues.push(ValidationIssue::body(
+                    format!("/capabilities/opencode/models/{index}"),
+                    "duplicate",
+                    "Advertised model references must be unique.",
+                ));
+            }
+        }
+    }
+}
+
 impl Validate for RegisterRequest {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
@@ -532,6 +575,7 @@ impl Validate for RegisterRequest {
             "/capabilities/opencode_live",
             self.capabilities.opencode_live.as_ref(),
         );
+        validate_model_catalog(&mut issues, &self.capabilities.opencode);
         for mut issue in self.capacity.validation_issues() {
             issue.path = format!("/capacity{}", issue.path);
             issues.push(issue);
@@ -651,6 +695,14 @@ impl Validate for HeartbeatRequest {
             256,
         );
         if let Some(capabilities) = &self.capabilities {
+            validate_model_catalog(&mut issues, &capabilities.opencode);
+            if capabilities.opencode.version.trim().is_empty() {
+                issues.push(ValidationIssue::body(
+                    "/capabilities/opencode/version",
+                    "required",
+                    "OpenCode version is required.",
+                ));
+            }
             validate_worker_hardware(
                 &mut issues,
                 "/capabilities/hardware",
@@ -1234,6 +1286,179 @@ impl Validate for DesignRenderCommandPayload {
     }
 }
 
+fn default_designer_role_key() -> String {
+    "designer".to_owned()
+}
+
+/// Payload for `kind = design.generate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DesignGenerateCommandPayload {
+    /// Generation job id (also anchors isolated worker branches/commits).
+    pub job_id: DesignGenerationJobId,
+    /// Study id.
+    pub study_id: DesignStudyId,
+    /// Round id.
+    pub round_id: DesignRoundId,
+    /// Renderer request correlation id (manifest must echo this id).
+    pub request_id: RenderRequestId,
+    /// Study title.
+    pub study_title: String,
+    /// Canonical role key that owns design-study variant generation (`designer`).
+    #[serde(default = "default_designer_role_key")]
+    pub role_key: String,
+    /// Study brief text (untrusted data; redacted/capped server-side).
+    pub brief: String,
+    /// Capture/comment annotation notes (untrusted data).
+    #[serde(default)]
+    pub annotations: Vec<String>,
+    /// Screenshot/visual evidence context references (untrusted metadata).
+    #[serde(default)]
+    pub visual_evidence: Vec<DesignGenerationVisualEvidence>,
+    /// Candidate variants to generate (2-3 deterministic plan entries).
+    pub variants: Vec<RenderVariantRequest>,
+    /// Resource and output limits.
+    pub limits: RenderLimits,
+    /// Relative output prefix for uploaded artifacts.
+    pub output_prefix: String,
+    /// Source ref requested (usually project default branch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+    /// Optional source commit requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<String>,
+    /// Project default branch (never `main`/`master`).
+    pub default_branch: String,
+    /// Project description/context when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_description: Option<String>,
+    /// Project repository URL when configured (never credentials).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
+}
+
+impl Validate for DesignGenerateCommandPayload {
+    #[allow(clippy::too_many_lines)]
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_required_text(&mut issues, "/study_title", &self.study_title, 200);
+        push_required_text(&mut issues, "/role_key", &self.role_key, 64);
+        if !self.role_key.is_empty() && self.role_key != "designer" {
+            issues.push(ValidationIssue::body(
+                "/role_key",
+                "invalid_enum",
+                "Design-study variant generation must be routed to the designer role.",
+            ));
+        }
+        push_required_text(&mut issues, "/brief", &self.brief, 16_000);
+        if self.annotations.len() > 64 {
+            issues.push(ValidationIssue::body(
+                "/annotations",
+                "too_many",
+                "At most 64 annotations are allowed.",
+            ));
+        }
+        for (index, note) in self.annotations.iter().enumerate() {
+            push_required_text(&mut issues, &format!("/annotations/{index}"), note, 4000);
+        }
+        if self.visual_evidence.len() > 32 {
+            issues.push(ValidationIssue::body(
+                "/visual_evidence",
+                "too_many",
+                "At most 32 visual evidence items are allowed.",
+            ));
+        }
+        for (index, evidence) in self.visual_evidence.iter().enumerate() {
+            push_required_text(
+                &mut issues,
+                &format!("/visual_evidence/{index}/label"),
+                &evidence.label,
+                300,
+            );
+            push_optional_text(
+                &mut issues,
+                &format!("/visual_evidence/{index}/note"),
+                Some(&evidence.note),
+                4000,
+            );
+            push_optional_text(
+                &mut issues,
+                &format!("/visual_evidence/{index}/mime"),
+                evidence.mime.as_deref(),
+                128,
+            );
+        }
+        if self.variants.len() < 2 || self.variants.len() > 3 {
+            issues.push(ValidationIssue::body(
+                "/variants",
+                "out_of_range",
+                "Provide 2 or 3 candidate variants.",
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, variant) in self.variants.iter().enumerate() {
+            for mut issue in variant.validation_issues() {
+                issue.path = format!("/variants/{index}{}", issue.path);
+                issues.push(issue);
+            }
+            if !seen.insert(variant.id.as_str()) {
+                issues.push(ValidationIssue::body(
+                    format!("/variants/{index}/id"),
+                    "duplicate",
+                    "Variant ids must be unique.",
+                ));
+            }
+        }
+        for mut issue in self.limits.validation_issues() {
+            issue.path = format!("/limits{}", issue.path);
+            issues.push(issue);
+        }
+        if !is_safe_relative_posix_path(&self.output_prefix, false) {
+            issues.push(ValidationIssue::body(
+                "/output_prefix",
+                "invalid_format",
+                "Must be a relative POSIX path prefix.",
+            ));
+        }
+        if self.source_commit.is_none() && self.source_ref.is_none() {
+            issues.push(ValidationIssue::body(
+                "/source_ref",
+                "required",
+                "Provide source_commit or source_ref.",
+            ));
+        }
+        push_optional_text(
+            &mut issues,
+            "/source_commit",
+            self.source_commit.as_deref(),
+            128,
+        );
+        push_optional_text(&mut issues, "/source_ref", self.source_ref.as_deref(), 256);
+        push_required_text(&mut issues, "/default_branch", &self.default_branch, 256);
+        if !is_valid_branch_name(&self.default_branch) || is_protected_branch(&self.default_branch)
+        {
+            issues.push(ValidationIssue::body(
+                "/default_branch",
+                "invalid_value",
+                "Default branch must be a safe non-protected branch name.",
+            ));
+        }
+        push_optional_text(
+            &mut issues,
+            "/project_description",
+            self.project_description.as_deref(),
+            4000,
+        );
+        push_optional_text(
+            &mut issues,
+            "/repository_url",
+            self.repository_url.as_deref(),
+            2048,
+        );
+        issues
+    }
+}
+
 /// Restart policy for `worker.update`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -1299,7 +1524,7 @@ pub const DEFAULT_REVIEWER_TIMEOUT_MS: u64 = 900_000;
 /// Default bounded output cap for verify/agent evidence.
 pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 1_048_576;
 /// Default reviewer evidence section cap offered to the worker prompt renderer.
-pub const DEFAULT_MAX_REVIEWER_EVIDENCE_BYTES: u64 = 8_192;
+pub const DEFAULT_MAX_REVIEWER_EVIDENCE_BYTES: u64 = 98_304;
 
 /// Task metadata carried inside a `run_task` command payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1323,6 +1548,9 @@ pub struct RunTaskTask {
     /// Human retry guidance carried into this attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_guidance: Option<String>,
+    /// Optional approved model override for this attempt (escalated stronger model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// One-based run attempt number for this task.
     pub run_attempt: u32,
     /// Agent attempts spent so far (including this run when claimed).
@@ -1351,6 +1579,7 @@ impl Validate for RunTaskTask {
             self.retry_guidance.as_deref(),
             16_000,
         );
+        push_optional_text(&mut issues, "/model", self.model.as_deref(), 256);
         push_bounds_i64(
             &mut issues,
             "/priority",
@@ -1643,16 +1872,83 @@ impl Validate for RunTaskAttachment {
     }
 }
 
+/// Where an effective implementation/reviewer model was resolved from.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RunTaskModelSource {
+    /// One approved implementation retry, independent of the desk's normal model.
+    Escalation,
+    /// Per-agent model override (`agent_instances.model`).
+    Agent,
+    /// Role-level model (`roles.model`).
+    Role,
+    /// Worker default model (`ATRIUM_WORKER_OPENCODE_MODEL`/`OpenCode` default).
+    WorkerDefault,
+}
+
+impl RunTaskModelSource {
+    /// Stable lowercase wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Escalation => "escalation",
+            Self::Agent => "agent",
+            Self::Role => "role",
+            Self::WorkerDefault => "worker_default",
+        }
+    }
+}
+
+/// Resolved agent/role selection for one `run_task` phase.
+///
+/// The server resolves the active project agent and role configuration for implementation and
+/// the independent reviewer separately. `model = None` means the worker default model must be
+/// used; `model_source` records which configuration level selected a configured model. The
+/// worker must never silently switch provider/model when a selected model is unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunTaskAgentConfig {
+    /// Task/role key used to resolve this selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_key: Option<String>,
+    /// Selected project agent instance id, when one was matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// `OpenCode` agent name selected from role configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    /// Effective configured model reference (`provider/id#variant`) or `None` for worker default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Configuration level that supplied `model` (or `worker_default` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<RunTaskModelSource>,
+}
+
+impl Validate for RunTaskAgentConfig {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        push_optional_text(&mut issues, "/role_key", self.role_key.as_deref(), 64);
+        push_optional_text(&mut issues, "/agent_id", self.agent_id.as_deref(), 64);
+        push_optional_text(&mut issues, "/agent_name", self.agent_name.as_deref(), 120);
+        push_optional_text(&mut issues, "/model", self.model.as_deref(), 200);
+        issues
+    }
+}
+
 /// Payload for `kind = run_task`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunTaskPayload {
+    /// Verify this exact local task head without launching a builder. Older workers
+    /// reject this field via `deny_unknown_fields` instead of executing a normal run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_existing_sha: Option<String>,
     /// Assigned agent override or builder role model (`provider/model#variant`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Independent reviewer role model. Absent means the worker default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reviewer_model: Option<String>,
     /// Task fields and attempt metadata.
     pub task: RunTaskTask,
     /// Project settings/default branch/verify/review policy.
@@ -1661,6 +1957,12 @@ pub struct RunTaskPayload {
     pub worktree: WorktreeSpec,
     /// Server-rendered agent prompt (redacted, byte-capped).
     pub agent_prompt: PromptPayload,
+    /// Effective full model reference for the task role (explicit role override or instance default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    /// Effective full model reference for the reviewer role (explicit role override or instance default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_model: Option<String>,
     /// Server-rendered reviewer template/knowledge context.
     pub reviewer_template: ReviewerTemplate,
     /// Feedback/failure context for this attempt.
@@ -1670,18 +1972,29 @@ pub struct RunTaskPayload {
     /// Intake attachments to stage into the worktree before the agent runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<RunTaskAttachment>,
+    /// Resolved implementation agent/role instructions/model selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation: Option<RunTaskAgentConfig>,
+    /// Resolved independent reviewer agent/role instructions/model selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<RunTaskAgentConfig>,
 }
 
 impl Validate for RunTaskPayload {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
+        if self
+            .verify_existing_sha
+            .as_deref()
+            .is_some_and(|sha| !is_full_commit_sha(sha))
+        {
+            issues.push(ValidationIssue::body(
+                "/verify_existing_sha",
+                "invalid_format",
+                "Expected a full lowercase Git commit SHA.",
+            ));
+        }
         push_optional_text(&mut issues, "/model", self.model.as_deref(), 256);
-        push_optional_text(
-            &mut issues,
-            "/reviewer_model",
-            self.reviewer_model.as_deref(),
-            256,
-        );
         for mut issue in self.task.validation_issues() {
             issue.path = format!("/task{}", issue.path);
             issues.push(issue);
@@ -1697,6 +2010,38 @@ impl Validate for RunTaskPayload {
         for mut issue in self.agent_prompt.validation_issues() {
             issue.path = format!("/agent_prompt{}", issue.path);
             issues.push(issue);
+        }
+        push_optional_text(
+            &mut issues,
+            "/agent_model",
+            self.agent_model.as_deref(),
+            512,
+        );
+        if let Some(model) = self.agent_model.as_deref()
+            && model.chars().count() <= 512
+            && let Err(message) = crate::model_defaults::parse_model_reference(model)
+        {
+            issues.push(ValidationIssue::body(
+                "/agent_model",
+                "invalid_format",
+                message,
+            ));
+        }
+        push_optional_text(
+            &mut issues,
+            "/reviewer_model",
+            self.reviewer_model.as_deref(),
+            512,
+        );
+        if let Some(model) = self.reviewer_model.as_deref()
+            && model.chars().count() <= 512
+            && let Err(message) = crate::model_defaults::parse_model_reference(model)
+        {
+            issues.push(ValidationIssue::body(
+                "/reviewer_model",
+                "invalid_format",
+                message,
+            ));
         }
         for mut issue in self.reviewer_template.validation_issues() {
             issue.path = format!("/reviewer_template{}", issue.path);
@@ -1716,8 +2061,30 @@ impl Validate for RunTaskPayload {
                 issues.push(issue);
             }
         }
+        if let Some(implementation) = &self.implementation {
+            for mut issue in implementation.validation_issues() {
+                issue.path = format!("/implementation{}", issue.path);
+                issues.push(issue);
+            }
+        }
+        if let Some(reviewer) = &self.reviewer {
+            for mut issue in reviewer.validation_issues() {
+                issue.path = format!("/reviewer{}", issue.path);
+                issues.push(issue);
+            }
+        }
         issues
     }
+}
+
+/// Canonical non-null Git object id, with no ref, revision syntax or whitespace.
+#[must_use]
+pub fn is_full_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        && value.bytes().any(|b| b != b'0')
 }
 
 /// Project repository context carried inside a `merge_run` command payload.
@@ -1768,6 +2135,10 @@ pub struct MergeRunPayload {
     /// Expected base commit for the run/branch, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_base_commit: Option<String>,
+    /// Require the target to be the verified base before making a new merge.
+    /// An already completed merge can still be acknowledged after lease recovery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_verified_base: bool,
     /// Expected task branch head commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_head_commit: Option<String>,
@@ -1823,6 +2194,23 @@ impl Validate for MergeRunPayload {
             self.expected_head_commit.as_deref(),
             128,
         );
+        if self.require_verified_base
+            && (!self
+                .expected_base_commit
+                .as_deref()
+                .is_some_and(is_full_commit_sha)
+                || !self
+                    .expected_head_commit
+                    .as_deref()
+                    .is_some_and(is_full_commit_sha)
+                || self.expected_base_commit == self.expected_head_commit)
+        {
+            issues.push(ValidationIssue::body(
+                "/expected_base_commit",
+                "invalid_value",
+                "A verified merge requires distinct full base and task commit ids.",
+            ));
+        }
         issues
     }
 }
@@ -1844,6 +2232,8 @@ pub enum CommandPayload {
     Git(GitCommandPayload),
     /// Design/preview render (P1 kind).
     DesignRender(DesignRenderCommandPayload),
+    /// Design AI variant generation.
+    DesignGenerate(DesignGenerateCommandPayload),
     /// Worker self-update (P1 kind).
     WorkerUpdate(WorkerUpdateCommandPayload),
 }
@@ -1859,6 +2249,7 @@ impl CommandPayload {
             Self::Command(_) => CommandKind::Command,
             Self::Git(_) => CommandKind::Git,
             Self::DesignRender(_) => CommandKind::DesignRender,
+            Self::DesignGenerate(_) => CommandKind::DesignGenerate,
             Self::WorkerUpdate(_) => CommandKind::WorkerUpdate,
         }
     }
@@ -1873,6 +2264,7 @@ impl CommandPayload {
             Self::Command(payload) => payload.validation_issues(),
             Self::Git(payload) => payload.validation_issues(),
             Self::DesignRender(payload) => payload.validation_issues(),
+            Self::DesignGenerate(payload) => payload.validation_issues(),
             Self::WorkerUpdate(payload) => payload.validation_issues(),
         }
     }
@@ -2153,6 +2545,36 @@ pub struct DesignRenderResult {
     pub warnings: Vec<String>,
 }
 
+/// Result payload for `kind = design.generate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DesignGenerateResult {
+    /// Normalized manifest with generated variants and sanitized artifacts.
+    pub manifest: RenderManifest,
+    /// Artifact references uploaded through the lease-bound artifact path.
+    #[serde(default)]
+    pub artifacts: Vec<WorkerArtifactRef>,
+    /// Adapter/renderer versions used for preview normalization.
+    #[serde(default)]
+    pub adapter_versions: Vec<AdapterVersionInfo>,
+    /// Non-fatal generation/sanitization warnings.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// Source ref used for generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+    /// Base/source commit the generation started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<String>,
+    /// Worker-owned isolated branch/ref containing generated candidate files.
+    pub isolated_ref: String,
+    /// Worker-owned isolated commit containing generated candidate files.
+    pub isolated_commit: String,
+    /// Bounded generation metadata (`OpenCode` session id, token/cost stats, prompt context counts).
+    #[serde(default)]
+    pub generation_metadata: Metadata,
+}
+
 /// Result payload for `kind = worker.update`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -2269,6 +2691,9 @@ pub struct ReviewerOutcome {
     /// Reviewer session id when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Actual model reported by the runtime for the reviewer session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl Validate for ReviewerOutcome {
@@ -2277,6 +2702,7 @@ impl Validate for ReviewerOutcome {
         push_optional_text(&mut issues, "/feedback", self.feedback.as_deref(), 16_000);
         push_optional_text(&mut issues, "/summary", self.summary.as_deref(), 2000);
         push_optional_text(&mut issues, "/session_id", self.session_id.as_deref(), 512);
+        push_optional_text(&mut issues, "/model", self.model.as_deref(), 256);
         if self.verdict.is_none() && self.failure.is_none() {
             issues.push(ValidationIssue::body(
                 "/verdict",
@@ -2629,6 +3055,8 @@ pub enum CommandResultPayload {
     Git(GitResult),
     /// Design render result.
     DesignRender(DesignRenderResult),
+    /// Design generation result.
+    DesignGenerate(DesignGenerateResult),
     /// Worker update result.
     WorkerUpdate(WorkerUpdateResult),
 }
@@ -2644,6 +3072,7 @@ impl CommandResultPayload {
             | Self::Command(_)
             | Self::Git(_)
             | Self::DesignRender(_)
+            | Self::DesignGenerate(_)
             | Self::WorkerUpdate(_) => Vec::new(),
         }
     }

@@ -10,12 +10,13 @@ use atrium_contracts::domain::{ReviewVerdict, TaskKind as WireTaskKind};
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{
     AgentRunStats, CommandResultPayload, CommitSummary as WireCommitSummary, ReviewerOutcome,
-    RunTaskPayload, RunTaskResult, VerifyEvidence, is_protected_branch,
+    RunTaskAgentConfig, RunTaskModelSource, RunTaskPayload, RunTaskResult, VerifyEvidence,
+    is_protected_branch,
 };
-use atrium_core::FailureReason;
 use atrium_core::prompt::{
     EvidenceItem, EvidenceKind, PromptCaps, insert_reviewer_evidence_with_redaction,
 };
+use atrium_core::{FailureReason, configuration_agent_error_code};
 use serde_json::json;
 
 use crate::exec::{CommandSpec, OutputCaps, RunOptions};
@@ -30,8 +31,8 @@ use crate::worktree::{
 use super::session::{SessionFailure, SessionRequest, SessionSuccess, run_prompt_session};
 use super::{
     AttachmentFetcher, ExecEvents, ExecFailure, ExecRedactor, RuntimeProvider, cancelled_result,
-    create_runtime, events_for, failure_result, git_facts, open_code_failure, prepare_run_dir,
-    remove_run_dir, succeeded_result,
+    cancelled_result_with_payload, create_runtime, events_for, failure_result, git_facts,
+    open_code_failure, prepare_run_dir, remove_run_dir, succeeded_result,
 };
 
 const MAX_FINDINGS_DIAGNOSTIC: usize = 200;
@@ -43,6 +44,146 @@ struct RunIdentity {
     run_id: String,
     branch: String,
     base_branch: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PhaseSelection {
+    role_key: Option<String>,
+    agent_id: Option<String>,
+    agent_name: Option<String>,
+    effective_model: Option<String>,
+    model_source: Option<RunTaskModelSource>,
+}
+
+fn normalized_model_reference(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(|model| {
+            crate::opencode::normalize_model_ref(model).unwrap_or_else(|_| model.to_owned())
+        })
+}
+
+fn resolve_phase_selection(
+    config: Option<&RunTaskAgentConfig>,
+    payload_model: Option<&str>,
+    override_model: Option<&str>,
+    worker_default_model: Option<&str>,
+    fallback_role_key: Option<&str>,
+    fallback_agent_name: Option<&str>,
+) -> PhaseSelection {
+    let escalation_model = normalized_model_reference(override_model);
+    let configured_model =
+        normalized_model_reference(config.and_then(|config| config.model.as_deref()))
+            .or_else(|| normalized_model_reference(payload_model));
+    let (effective_model, model_source) = if let Some(model) = escalation_model {
+        (Some(model), Some(RunTaskModelSource::Escalation))
+    } else {
+        match configured_model.as_deref() {
+            Some(model) => (
+                Some(model.to_owned()),
+                Some(
+                    config
+                        .and_then(|config| config.model_source)
+                        .unwrap_or(RunTaskModelSource::Role),
+                ),
+            ),
+            None => (
+                normalized_model_reference(worker_default_model),
+                Some(RunTaskModelSource::WorkerDefault),
+            ),
+        }
+    };
+    PhaseSelection {
+        role_key: config
+            .and_then(|config| config.role_key.clone())
+            .or_else(|| fallback_role_key.map(str::to_owned)),
+        agent_id: config.and_then(|config| config.agent_id.clone()),
+        agent_name: config
+            .and_then(|config| config.agent_name.clone())
+            .or_else(|| fallback_agent_name.map(str::to_owned)),
+        effective_model,
+        model_source,
+    }
+}
+
+fn add_selection_diagnostics(
+    stats: &mut Metadata,
+    selection: &PhaseSelection,
+    redactor: &ExecRedactor,
+) {
+    if let Some(role_key) = selection.role_key.as_deref() {
+        stats.insert("role_key".to_owned(), json!(redactor.text(role_key, 64)));
+    }
+    if let Some(agent_id) = selection.agent_id.as_deref() {
+        stats.insert("agent_id".to_owned(), json!(redactor.text(agent_id, 64)));
+    }
+    if let Some(agent_name) = selection.agent_name.as_deref() {
+        stats.insert(
+            "agent_name".to_owned(),
+            json!(redactor.text(agent_name, 120)),
+        );
+    }
+    stats.insert(
+        "requested_model".to_owned(),
+        json!(
+            selection
+                .effective_model
+                .as_deref()
+                .map(|model| redactor.text(model, 200))
+        ),
+    );
+    stats.insert(
+        "model_source".to_owned(),
+        json!(
+            selection
+                .model_source
+                .map_or("worker_default", RunTaskModelSource::as_str)
+        ),
+    );
+}
+
+/// The ledger settles one entry per phase. Distinct sessions within that phase are additive;
+/// partial observations retain their known values without claiming a complete total.
+#[derive(serde::Serialize)]
+struct PhaseUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cost_micros: Option<u64>,
+    cost_known: bool,
+    tokens_known: bool,
+}
+
+impl PhaseUsage {
+    fn from_session(stats: Option<&SessionStats>) -> Self {
+        let usage = stats.map(|stats| &stats.usage);
+        let input_tokens = usage.and_then(|usage| usage.input_tokens);
+        let output_tokens = usage.and_then(|usage| usage.output_tokens);
+        let cost_micros = usage.and_then(|usage| usage.cost_micros);
+        Self {
+            input_tokens,
+            output_tokens,
+            cost_micros,
+            cost_known: cost_micros.is_some() && usage.is_some_and(|usage| usage.cost_complete),
+            tokens_known: input_tokens.is_some()
+                && output_tokens.is_some()
+                && usage.is_some_and(crate::opencode::UsageInfo::tokens_complete),
+        }
+    }
+
+    fn accumulate(&mut self, other: &Self) {
+        fn subtotal(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                _ => a.or(b),
+            }
+        }
+        self.input_tokens = subtotal(self.input_tokens, other.input_tokens);
+        self.output_tokens = subtotal(self.output_tokens, other.output_tokens);
+        self.cost_micros = subtotal(self.cost_micros, other.cost_micros);
+        self.tokens_known &= other.tokens_known;
+        self.cost_known &= other.cost_known;
+    }
 }
 
 #[derive(Default)]
@@ -64,10 +205,56 @@ struct RunTaskResultBuilder {
     audit_report: Option<atrium_contracts::audit_tasks::AuditReportPayload>,
     orchestrator_plan: Option<atrium_contracts::orchestrator::OrchestratorPlanPayload>,
     artifacts: Vec<atrium_contracts::worker::WorkerArtifactRef>,
+    phase_usage: std::collections::BTreeMap<&'static str, PhaseUsage>,
+    total_usage: TokenUsage,
 }
 
 impl RunTaskResultBuilder {
+    fn record_phase_usage(&mut self, phase: &'static str, stats: Option<&SessionStats>) {
+        if let Some(stats) = stats {
+            self.total_usage = add_token_usage(self.total_usage, contract_usage(stats));
+        }
+        let entry = PhaseUsage::from_session(stats);
+        self.phase_usage
+            .entry(phase)
+            .and_modify(|previous| previous.accumulate(&entry))
+            .or_insert(entry);
+    }
+
+    /// Returns a cancelled outcome preserving accumulated usage when any phase was recorded.
+    fn cancelled(self, context: &CommandContext) -> CommandExecutionResult {
+        if self.phase_usage.is_empty() {
+            cancelled_result(context)
+        } else {
+            let usage = self.total_usage;
+            cancelled_result_with_payload(
+                context,
+                Some(CommandResultPayload::RunTask(self.build())),
+                Some(usage),
+            )
+        }
+    }
+
     fn build(&self) -> RunTaskResult {
+        let mut agent = self.agent.clone();
+        // The wire format carries per-phase metering under agent.stats. A
+        // reviewer-only run has no builder identity, duration or builder usage.
+        if agent.is_none() && self.phase_usage.contains_key("reviewer") {
+            agent = Some(AgentRunStats {
+                session_id: None,
+                model: None,
+                duration_ms: None,
+                usage: TokenUsage::default(),
+                stats: Metadata::new(),
+            });
+        }
+        if !self.phase_usage.is_empty()
+            && let Some(agent) = agent.as_mut()
+        {
+            agent
+                .stats
+                .insert("ai_usage".to_owned(), json!(self.phase_usage));
+        }
         RunTaskResult {
             branch_name: self.branch_name.clone(),
             base_branch: self.base_branch.clone(),
@@ -78,7 +265,7 @@ impl RunTaskResultBuilder {
             diff_stat: self.diff_stat.clone(),
             diff_summary: self.diff_summary.clone(),
             verify: self.verify.clone(),
-            agent: self.agent.clone(),
+            agent,
             reviewer: self.reviewer.clone(),
             failure: self.failure.clone(),
             dirty_tree: self.dirty_tree,
@@ -180,7 +367,14 @@ pub(super) async fn execute(
         PrepareRequest::new(&identity.project_id, &identity.task_id, &identity.run_id)
             .with_default_branch(identity.base_branch.clone())
             .with_dirty_recovery(true);
-    let prepared = match context.services.worktree().prepare(&prepare_request) {
+    let preparation = match payload.verify_existing_sha.as_deref() {
+        Some(sha) => context
+            .services
+            .worktree()
+            .prepare_existing(&prepare_request, sha),
+        None => context.services.worktree().prepare(&prepare_request),
+    };
+    let prepared = match preparation {
         Ok(prepared) => prepared,
         Err(error) => {
             let failure = worktree_failure(&error, &redactor, "prepare");
@@ -192,7 +386,7 @@ pub(super) async fn execute(
     };
     let _active_worktree_guard = context.services.active_worktrees().register(&prepared.path);
     if context.cancellation.is_cancelled() {
-        return cancelled_result(context);
+        return acc.cancelled(context);
     }
     acc.base_branch = Some(prepared.base_branch.clone());
     acc.base_commit = Some(prepared.base_commit.clone());
@@ -215,44 +409,19 @@ pub(super) async fn execute(
         .await;
     events.progress(0.15, "worktree prepared").await;
 
-    if let Err(failure) = super::orchestrator::stage_attachments(
-        attachment_fetcher.as_ref(),
-        payload,
-        &identity.task_id,
-        &prepared.path,
-        &redactor,
-    )
-    .await
-    {
-        return finish_failure(
-            context,
-            &events,
+    let (agent_usage, head_commit) = if payload.verify_existing_sha.is_some() {
+        events.phase("verify_existing").await;
+        (None, prepared.head_commit.clone())
+    } else {
+        if let Err(failure) = super::orchestrator::stage_attachments(
+            attachment_fetcher.as_ref(),
+            payload,
+            &identity.task_id,
+            &prepared.path,
             &redactor,
-            &identity,
-            acc,
-            failure,
-            None,
-            Some(&prepared),
-            true,
         )
-        .await;
-    }
-
-    // 2. Agent session with the server-rendered prompt.
-    events.phase("agent").await;
-    let agent_usage = match run_agent_phase(
-        provider, context, payload, &prepared, &identity, &redactor, &mut acc,
-    )
-    .await
-    {
-        AgentPhase::Success(usage, summary) => (usage, summary),
-        AgentPhase::Cancelled => return cancelled_result(context),
-        AgentPhase::Failed {
-            failure,
-            usage,
-            summary,
-        } => {
-            acc.summary = summary;
+        .await
+        {
             return finish_failure(
                 context,
                 &events,
@@ -260,121 +429,267 @@ pub(super) async fn execute(
                 &identity,
                 acc,
                 failure,
-                usage,
+                None,
                 Some(&prepared),
                 true,
             )
             .await;
         }
-    };
-    let (agent_usage, agent_summary) = agent_usage;
-    if context.cancellation.is_cancelled() {
-        return cancelled_result(context);
-    }
-    events.progress(0.45, "agent finished").await;
 
-    // 2b. Read-only orchestrator planning path (Aria goal split).
-    if is_orchestrator {
-        return finish_orchestrator(
-            context,
-            &events,
-            &redactor,
-            &identity,
-            acc,
-            &prepared,
-            agent_usage,
-            &agent_summary,
+        // Validate the run-scoped reservation immediately before the first paid model call.
+        if let Some(gate) = context.phase_budget_gate.as_ref()
+            && let Err(reason) = gate.authorize_phase("agent").await
+        {
+            super::orchestrator::cleanup_staged_attachments(&prepared.path, &identity.task_id);
+            let failure = ExecFailure::new(
+                FailureReason::BudgetExhausted,
+                "agent_reservation_invalid",
+                false,
+                "Agent model call was not launched because the budget reservation is no longer valid.",
+                &redactor,
+            )
+            .with_diagnostic("stage", json!("agent"), &redactor)
+            .with_diagnostic("reservation_gate", json!(reason), &redactor);
+            events
+                .signal("error", "failure", failure.event_fields())
+                .await;
+            return finish_failure(
+                context,
+                &events,
+                &redactor,
+                &identity,
+                acc,
+                failure,
+                None,
+                Some(&prepared),
+                true,
+            )
+            .await;
+        }
+
+        // 2. Agent session with the server-rendered prompt.
+        events.phase("agent").await;
+        let agent_usage = match run_agent_phase(
+            provider, context, payload, &prepared, &identity, &redactor, &mut acc,
         )
-        .await;
-    }
+        .await
+        {
+            AgentPhase::Success(usage, summary) => (usage, summary),
+            AgentPhase::Cancelled => return acc.cancelled(context),
+            AgentPhase::Failed {
+                failure,
+                usage,
+                summary,
+            } => {
+                if !is_read_only {
+                    acc.summary = summary;
+                }
+                return finish_failure(
+                    context,
+                    &events,
+                    &redactor,
+                    &identity,
+                    acc,
+                    failure,
+                    usage,
+                    Some(&prepared),
+                    true,
+                )
+                .await;
+            }
+        };
+        let (agent_usage, agent_summary) = agent_usage;
+        if context.cancellation.is_cancelled() {
+            return acc.cancelled(context);
+        }
+        let trimmed_summary = agent_summary.trim();
+        // Audits and plans carry structured data. Only their validated summaries
+        // may become the durable description of a run.
+        if !is_read_only && !trimmed_summary.is_empty() {
+            acc.summary = Some(redactor.text(trimmed_summary, 12_000));
+        }
+        events.progress(0.45, "agent finished").await;
 
-    // 2c. Read-only audit path: never commit, verify or review.
-    if is_audit {
-        return finish_audit(
-            context,
-            &events,
-            &redactor,
-            &identity,
-            acc,
-            &prepared,
-            agent_usage,
-            &agent_summary,
-        )
-        .await;
-    }
+        // 2b. Read-only orchestrator planning path (Aria goal split).
+        if is_orchestrator {
+            return finish_orchestrator(
+                context,
+                &events,
+                &redactor,
+                &identity,
+                acc,
+                &prepared,
+                agent_usage,
+                &agent_summary,
+            )
+            .await;
+        }
 
-    // 3. Commit builder changes and require a clean tree.
-    events.phase("commit").await;
-    let commit_message = task_commit_message(payload, &identity.task_id, &redactor);
-    let committed_head = match context
-        .services
-        .worktree()
-        .commit_all(&prepared.path, &commit_message)
-    {
-        Ok(head) => head,
-        Err(error) => {
-            let mut failure = dirty_tree_failure(
+        // 2c. Read-only audit path: never commit, verify or review.
+        if is_audit {
+            return finish_audit(
+                context,
+                &events,
+                &redactor,
+                &identity,
+                acc,
+                &prepared,
+                agent_usage,
+                &agent_summary,
+            )
+            .await;
+        }
+
+        // 3. Commit builder changes and require a clean tree.
+        events.phase("commit").await;
+        let commit_message = task_commit_message(payload, &identity.task_id, &redactor);
+        let committed_head = match context
+            .services
+            .worktree()
+            .commit_all(&prepared.path, &commit_message)
+        {
+            Ok(head) => head,
+            Err(error) => {
+                let mut failure = dirty_tree_failure(
+                    format!(
+                        "Worker could not commit agent changes: {}",
+                        safe_worktree_message(&error, "commit")
+                    ),
+                    &redactor,
+                )
+                .with_diagnostic("stage", json!("commit"), &redactor)
+                .with_diagnostic(
+                    "worktree_error_kind",
+                    json!(worktree_error_kind(&error)),
+                    &redactor,
+                );
+                if let Ok(status) = context.services.worktree().inspect(&prepared.path) {
+                    acc.head_commit = Some(status.head_commit);
+                    acc.dirty_tree = status.dirty;
+                    if let Some(reason) = status.dirty_reason {
+                        failure = failure.with_diagnostic(
+                            "dirty_reason",
+                            json!(redactor.text(&reason, 500)),
+                            &redactor,
+                        );
+                    }
+                } else {
+                    acc.dirty_tree = true;
+                }
+                return finish_failure(
+                    context,
+                    &events,
+                    &redactor,
+                    &identity,
+                    acc,
+                    failure,
+                    Some(agent_usage),
+                    Some(&prepared),
+                    true,
+                )
+                .await;
+            }
+        };
+        if context.cancellation.is_cancelled() {
+            return acc.cancelled(context);
+        }
+        match context.services.worktree().is_dirty(&prepared.path) {
+            Ok(false) => {}
+            Ok(true) => {
+                let mut failure = dirty_tree_failure(
+                    "Worktree has uncommitted or untracked leftover files after commit.",
+                    &redactor,
+                )
+                .with_diagnostic("stage", json!("commit"), &redactor);
+                acc.dirty_tree = true;
+                if let Ok(status) = context.services.worktree().inspect(&prepared.path) {
+                    acc.head_commit = Some(status.head_commit);
+                    if let Some(reason) = status.dirty_reason {
+                        failure = failure.with_diagnostic(
+                            "dirty_reason",
+                            json!(redactor.text(&reason, 500)),
+                            &redactor,
+                        );
+                    }
+                }
+                return finish_failure(
+                    context,
+                    &events,
+                    &redactor,
+                    &identity,
+                    acc,
+                    failure,
+                    Some(agent_usage),
+                    Some(&prepared),
+                    true,
+                )
+                .await;
+            }
+            Err(error) => {
+                let failure = worktree_failure(&error, &redactor, "inspect");
+                return finish_failure(
+                    context,
+                    &events,
+                    &redactor,
+                    &identity,
+                    acc,
+                    failure,
+                    Some(agent_usage),
+                    Some(&prepared),
+                    true,
+                )
+                .await;
+            }
+        }
+        let head_commit = match context.services.worktree().head_commit(&prepared.path) {
+            Ok(head) => head,
+            Err(error) => {
+                let failure = worktree_failure(&error, &redactor, "inspect");
+                return finish_failure(
+                    context,
+                    &events,
+                    &redactor,
+                    &identity,
+                    acc,
+                    failure,
+                    Some(agent_usage),
+                    Some(&prepared),
+                    true,
+                )
+                .await;
+            }
+        };
+        let branch = match context.services.worktree().current_branch(&prepared.path) {
+            Ok(branch) => branch,
+            Err(error) => {
+                let failure = worktree_failure(&error, &redactor, "inspect");
+                return finish_failure(
+                    context,
+                    &events,
+                    &redactor,
+                    &identity,
+                    acc,
+                    failure,
+                    Some(agent_usage),
+                    Some(&prepared),
+                    true,
+                )
+                .await;
+            }
+        };
+        if branch.as_deref() != Some(prepared.branch.as_str()) {
+            let failure = ExecFailure::new(
+                FailureReason::WorktreeFailed,
+                "worktree_failed",
+                false,
                 format!(
-                    "Worker could not commit agent changes: {}",
-                    safe_worktree_message(&error, "commit")
+                    "Worktree branch changed unexpectedly (expected {}, got {}).",
+                    prepared.branch,
+                    branch.as_deref().unwrap_or("detached HEAD")
                 ),
                 &redactor,
             )
-            .with_diagnostic("stage", json!("commit"), &redactor)
-            .with_diagnostic(
-                "worktree_error_kind",
-                json!(worktree_error_kind(&error)),
-                &redactor,
-            );
-            if let Ok(status) = context.services.worktree().inspect(&prepared.path) {
-                acc.head_commit = Some(status.head_commit);
-                acc.dirty_tree = status.dirty;
-                if let Some(reason) = status.dirty_reason {
-                    failure = failure.with_diagnostic(
-                        "dirty_reason",
-                        json!(redactor.text(&reason, 500)),
-                        &redactor,
-                    );
-                }
-            } else {
-                acc.dirty_tree = true;
-            }
-            return finish_failure(
-                context,
-                &events,
-                &redactor,
-                &identity,
-                acc,
-                failure,
-                Some(agent_usage),
-                Some(&prepared),
-                true,
-            )
-            .await;
-        }
-    };
-    if context.cancellation.is_cancelled() {
-        return cancelled_result(context);
-    }
-    match context.services.worktree().is_dirty(&prepared.path) {
-        Ok(false) => {}
-        Ok(true) => {
-            let mut failure = dirty_tree_failure(
-                "Worktree has uncommitted or untracked leftover files after commit.",
-                &redactor,
-            )
             .with_diagnostic("stage", json!("commit"), &redactor);
-            acc.dirty_tree = true;
-            if let Ok(status) = context.services.worktree().inspect(&prepared.path) {
-                acc.head_commit = Some(status.head_commit);
-                if let Some(reason) = status.dirty_reason {
-                    failure = failure.with_diagnostic(
-                        "dirty_reason",
-                        json!(redactor.text(&reason, 500)),
-                        &redactor,
-                    );
-                }
-            }
             return finish_failure(
                 context,
                 &events,
@@ -388,102 +703,26 @@ pub(super) async fn execute(
             )
             .await;
         }
-        Err(error) => {
-            let failure = worktree_failure(&error, &redactor, "inspect");
-            return finish_failure(
-                context,
-                &events,
-                &redactor,
-                &identity,
-                acc,
-                failure,
-                Some(agent_usage),
-                Some(&prepared),
-                true,
+        acc.head_commit = Some(head_commit.clone());
+        let commit_subject = commit_message
+            .lines()
+            .next()
+            .map_or_else(String::new, |line| redactor.text(line, 200));
+        events
+            .signal(
+                "info",
+                "commit",
+                json!({
+                    "committed": committed_head.is_some(),
+                    "commit_sha": committed_head,
+                    "branch": redactor.text(&prepared.branch, 200),
+                    "subject": commit_subject,
+                }),
             )
             .await;
-        }
-    }
-    let head_commit = match context.services.worktree().head_commit(&prepared.path) {
-        Ok(head) => head,
-        Err(error) => {
-            let failure = worktree_failure(&error, &redactor, "inspect");
-            return finish_failure(
-                context,
-                &events,
-                &redactor,
-                &identity,
-                acc,
-                failure,
-                Some(agent_usage),
-                Some(&prepared),
-                true,
-            )
-            .await;
-        }
-    };
-    let branch = match context.services.worktree().current_branch(&prepared.path) {
-        Ok(branch) => branch,
-        Err(error) => {
-            let failure = worktree_failure(&error, &redactor, "inspect");
-            return finish_failure(
-                context,
-                &events,
-                &redactor,
-                &identity,
-                acc,
-                failure,
-                Some(agent_usage),
-                Some(&prepared),
-                true,
-            )
-            .await;
-        }
-    };
-    if branch.as_deref() != Some(prepared.branch.as_str()) {
-        let failure = ExecFailure::new(
-            FailureReason::WorktreeFailed,
-            "worktree_failed",
-            false,
-            format!(
-                "Worktree branch changed unexpectedly (expected {}, got {}).",
-                prepared.branch,
-                branch.as_deref().unwrap_or("detached HEAD")
-            ),
-            &redactor,
-        )
-        .with_diagnostic("stage", json!("commit"), &redactor);
-        return finish_failure(
-            context,
-            &events,
-            &redactor,
-            &identity,
-            acc,
-            failure,
-            Some(agent_usage),
-            Some(&prepared),
-            true,
-        )
-        .await;
-    }
-    acc.head_commit = Some(head_commit.clone());
-    let commit_subject = commit_message
-        .lines()
-        .next()
-        .map_or_else(String::new, |line| redactor.text(line, 200));
-    events
-        .signal(
-            "info",
-            "commit",
-            json!({
-                "committed": committed_head.is_some(),
-                "commit_sha": committed_head,
-                "branch": redactor.text(&prepared.branch, 200),
-                "subject": commit_subject,
-            }),
-        )
-        .await;
 
+        (Some(agent_usage), head_commit)
+    };
     // Capture commit list, changed files and bounded diff evidence.
     let commits_raw = match context
         .services
@@ -500,7 +739,7 @@ pub(super) async fn execute(
                 &identity,
                 acc,
                 failure,
-                Some(agent_usage),
+                agent_usage,
                 Some(&prepared),
                 true,
             )
@@ -530,7 +769,7 @@ pub(super) async fn execute(
                 &identity,
                 acc,
                 failure,
-                Some(agent_usage),
+                agent_usage,
                 Some(&prepared),
                 true,
             )
@@ -554,7 +793,7 @@ pub(super) async fn execute(
     .await
     {
         Ok(files) => files,
-        Err(git_facts::GitFactError::Cancelled) => return cancelled_result(context),
+        Err(git_facts::GitFactError::Cancelled) => return acc.cancelled(context),
         Err(git_facts::GitFactError::Failed(message)) => {
             let failure = ExecFailure::new(
                 FailureReason::WorktreeFailed,
@@ -571,7 +810,7 @@ pub(super) async fn execute(
                 &identity,
                 acc,
                 failure,
-                Some(agent_usage),
+                agent_usage,
                 Some(&prepared),
                 true,
             )
@@ -583,6 +822,20 @@ pub(super) async fn execute(
         .take(1000)
         .map(|path| redactor.text(path, 1024))
         .collect();
+    let diff_patch = match git_facts::diff_patch(
+        context.services.runner(),
+        &git_program,
+        git_timeout,
+        &prepared.path,
+        &prepared.base_commit,
+        &head_commit,
+        &cancel,
+    )
+    .await
+    {
+        Ok(patch) if !patch.trim().is_empty() => Some(redactor.text(patch.trim_end(), 64_000)),
+        _ => None,
+    };
     let diff_summary = build_diff_summary(&acc, &redactor);
     acc.diff_summary = Some(diff_summary.clone());
     events
@@ -602,7 +855,7 @@ pub(super) async fn execute(
         .await;
     events.progress(0.55, "changes committed").await;
     if context.cancellation.is_cancelled() {
-        return cancelled_result(context);
+        return acc.cancelled(context);
     }
 
     // 4. Execute the project verify command through the bounded P2-04 runner.
@@ -610,6 +863,37 @@ pub(super) async fn execute(
     let Some(build_permit) = context.acquire_build_slot().await else {
         return cancelled_result(context);
     };
+    if payload.verify_existing_sha.is_some()
+        && !context
+            .services
+            .worktree()
+            .inspect(&prepared.path)
+            .is_ok_and(|tree| {
+                !tree.dirty
+                    && tree.head_commit == head_commit
+                    && tree.branch.as_ref() == Some(&prepared.branch)
+            })
+    {
+        let failure = ExecFailure::new(
+            FailureReason::WorktreeFailed,
+            "worktree_failed",
+            false,
+            "Checkout no longer matches the admitted commit before verification.",
+            &redactor,
+        );
+        return finish_failure(
+            context,
+            &events,
+            &redactor,
+            &identity,
+            acc,
+            failure,
+            None,
+            Some(&prepared),
+            true,
+        )
+        .await;
+    }
     let verify_command = payload
         .project
         .verify_command
@@ -646,8 +930,9 @@ pub(super) async fn execute(
         .await;
     drop(build_permit);
     if context.cancellation.is_cancelled() {
-        return cancelled_result(context);
+        return acc.cancelled(context);
     }
+    let mut verify_highlights: Option<String> = None;
     let verify_evidence = match verify_result {
         Err(error) => {
             let failure = ExecFailure::new(
@@ -680,7 +965,7 @@ pub(super) async fn execute(
                 &identity,
                 acc,
                 failure,
-                Some(agent_usage),
+                agent_usage,
                 Some(&prepared),
                 true,
             )
@@ -689,6 +974,10 @@ pub(super) async fn execute(
         Ok(result) => {
             let duration_ms = u64::try_from(result.duration.as_millis()).unwrap_or(u64::MAX);
             let combined = combine_verify_output(&result.stdout, &result.stderr);
+            let highlights = redactor.text(&extract_verify_highlights(&combined, 8_000), 8_000);
+            if !highlights.trim().is_empty() {
+                verify_highlights = Some(highlights);
+            }
             let (output, extra_truncated) =
                 bound_verify_output(&combined, &redactor, max_output_bytes);
             let output_truncated =
@@ -740,7 +1029,7 @@ pub(super) async fn execute(
                     &identity,
                     acc,
                     failure,
-                    Some(agent_usage),
+                    agent_usage,
                     Some(&prepared),
                     true,
                 )
@@ -808,7 +1097,7 @@ pub(super) async fn execute(
                     &identity,
                     acc,
                     failure,
-                    Some(agent_usage),
+                    agent_usage,
                     Some(&prepared),
                     true,
                 )
@@ -862,7 +1151,7 @@ pub(super) async fn execute(
                 &identity,
                 acc,
                 failure,
-                Some(agent_usage),
+                agent_usage,
                 Some(&prepared),
                 true,
             )
@@ -877,7 +1166,7 @@ pub(super) async fn execute(
                 &identity,
                 acc,
                 failure,
-                Some(agent_usage),
+                agent_usage,
                 Some(&prepared),
                 true,
             )
@@ -885,9 +1174,8 @@ pub(super) async fn execute(
         }
     }
     if context.cancellation.is_cancelled() {
-        return cancelled_result(context);
+        return acc.cancelled(context);
     }
-
     // 5. Reviewer agent runs only after verify passed, in a second session, without modifying the
     // worktree.
     events.phase("reviewer").await;
@@ -902,7 +1190,7 @@ pub(super) async fn execute(
                 &identity,
                 acc,
                 failure,
-                Some(agent_usage),
+                agent_usage,
                 Some(&prepared),
                 true,
             )
@@ -929,13 +1217,20 @@ pub(super) async fn execute(
             &identity,
             acc,
             failure,
-            Some(agent_usage),
+            agent_usage,
             Some(&prepared),
             true,
         )
         .await;
     }
-    let reviewer_prompt = build_reviewer_prompt(payload, &acc, &verify_evidence, &redactor);
+    let reviewer_prompt = build_reviewer_prompt(
+        payload,
+        &acc,
+        &verify_evidence,
+        &redactor,
+        diff_patch.as_deref(),
+        verify_highlights.as_deref(),
+    );
     events
         .signal(
             "info",
@@ -947,126 +1242,46 @@ pub(super) async fn execute(
             }),
         )
         .await;
-    let reviewer_result = run_reviewer_phase(
+    let mut trace = ReviewTrace::default();
+    let review = checked_review(
         provider,
         context,
         payload,
         &prepared,
         &reviewer_prompt,
+        &pre_reviewer.head_commit,
         &identity,
         &events,
         &redactor,
+        &mut acc,
+        &mut trace,
     )
     .await;
+    trace.meter.finish(context).await;
     if context.cancellation.is_cancelled() {
-        return cancelled_result(context);
+        return acc.cancelled(context);
     }
-
-    // Keep agent evidence session-specific, but account for both sessions even if
-    // the reviewer failed or its verdict cannot be accepted.
-    let reviewer_stats = match &reviewer_result {
-        Ok(success) => Some(&success.stats),
-        Err(failure) => failure.stats.as_ref(),
-    };
-    let reviewer_usage = reviewer_stats.map_or_default(contract_usage);
-    let run_usage = TokenUsage {
-        input_tokens: agent_usage
-            .input_tokens
-            .saturating_add(reviewer_usage.input_tokens),
-        output_tokens: agent_usage
-            .output_tokens
-            .saturating_add(reviewer_usage.output_tokens),
-        cost_micros: agent_usage
-            .cost_micros
-            .saturating_add(reviewer_usage.cost_micros),
-    };
-
-    // Verify the reviewer did not modify the worktree/head before accepting any verdict.
-    let post_reviewer = context.services.worktree().inspect(&prepared.path);
-    let (mutated, post_dirty, post_head) = match &post_reviewer {
-        Ok(status) => (
-            status.branch.as_deref() != Some(prepared.branch.as_str())
-                || status.head_commit != pre_reviewer.head_commit
-                || status.dirty,
-            status.dirty,
-            Some(status.head_commit.clone()),
-        ),
-        Err(_) => (true, true, None),
-    };
-    if mutated {
-        acc.dirty_tree = post_dirty;
-        if let Some(head) = post_head {
-            acc.head_commit = Some(head);
-        }
-        let (session_id, error_message) = match &reviewer_result {
-            Ok(success) => (Some(success.session_id.clone()), None),
-            Err(failure) => (
-                failure.session_id.clone(),
-                Some(failure.error.message().to_owned()),
-            ),
-        };
-        let message = error_message.map_or_else(
-            || "Reviewer modified the worktree; the verdict was rejected.".to_owned(),
-            |detail| {
-                format!(
-                    "Reviewer modified the worktree; the verdict was rejected (reviewer error: {detail})."
+    let combined_usage = acc.total_usage;
+    match review {
+        Err(failure) => {
+            let failure = failure
+                .with_diagnostic(
+                    "reviewer_attempts",
+                    json!(trace.session_ids.len()),
+                    &redactor,
                 )
-            },
-        );
-        let failure = reviewer_config_failure("reviewer_worktree_modified", message, &redactor)
-            .with_diagnostic("stage", json!("reviewer"), &redactor)
-            .with_diagnostic("dirty_tree", json!(post_dirty), &redactor);
-        acc.reviewer = Some(ReviewerOutcome {
-            verdict: None,
-            findings: Vec::new(),
-            feedback: None,
-            summary: None,
-            failure: Some(failure.to_command_error()),
-            session_id: session_id.map(|id| redactor.text(&id, 512)),
-        });
-        events
-            .signal(
-                "error",
-                "reviewer.finished",
-                json!({
-                    "verdict": null,
-                    "failure": true,
-                    "code": failure.code,
-                    "message": failure.message,
-                }),
-            )
-            .await;
-        return finish_failure(
-            context,
-            &events,
-            &redactor,
-            &identity,
-            acc,
-            failure,
-            Some(run_usage),
-            Some(&prepared),
-            true,
-        )
-        .await;
-    }
-
-    match reviewer_result {
-        Err(session_failure) => {
-            if session_failure.error.is_cancelled() && context.cancellation.is_cancelled() {
-                return cancelled_result(context);
+                .with_diagnostic("reviewer_session_ids", json!(trace.session_ids), &redactor);
+            if !trace.session_ids.is_empty() || failure.reason != FailureReason::BudgetExhausted {
+                acc.reviewer = Some(ReviewerOutcome {
+                    verdict: None,
+                    findings: Vec::new(),
+                    feedback: None,
+                    summary: None,
+                    failure: Some(failure.to_command_error()),
+                    session_id: trace.session_ids.last().cloned(),
+                    model: trace.model,
+                });
             }
-            let failure = reviewer_failure_from_session(&session_failure, &redactor);
-            acc.reviewer = Some(ReviewerOutcome {
-                verdict: None,
-                findings: Vec::new(),
-                feedback: None,
-                summary: None,
-                failure: Some(failure.to_command_error()),
-                session_id: session_failure
-                    .session_id
-                    .as_deref()
-                    .map(|id| redactor.text(id, 512)),
-            });
             events
                 .signal(
                     "error",
@@ -1076,9 +1291,11 @@ pub(super) async fn execute(
                         "failure": true,
                         "code": failure.code,
                         "message": failure.message,
+                        "reviewer_attempts": trace.session_ids.len(),
                     }),
                 )
                 .await;
+            let usage = (!acc.phase_usage.is_empty()).then_some(combined_usage);
             finish_failure(
                 context,
                 &events,
@@ -1086,133 +1303,241 @@ pub(super) async fn execute(
                 &identity,
                 acc,
                 failure,
-                Some(run_usage),
+                usage,
                 Some(&prepared),
                 true,
             )
             .await
         }
-        Ok(success) => {
-            let parsed = super::review::parse_reviewer_verdict(&success.summary, &redactor);
-            match parsed {
-                Err(message) => {
-                    let failure =
-                        reviewer_config_failure("reviewer_output_invalid", message, &redactor)
-                            .with_diagnostic("stage", json!("reviewer"), &redactor)
-                            .with_diagnostic(
-                                "session_id",
-                                json!(redactor.text(&success.session_id, 512)),
-                                &redactor,
-                            );
-                    acc.reviewer = Some(ReviewerOutcome {
-                        verdict: None,
-                        findings: Vec::new(),
-                        feedback: None,
-                        summary: None,
-                        failure: Some(failure.to_command_error()),
-                        session_id: Some(redactor.text(&success.session_id, 512)),
-                    });
-                    events
-                        .signal(
-                            "error",
-                            "reviewer.finished",
-                            json!({
-                                "verdict": null,
-                                "failure": true,
-                                "code": failure.code,
-                                "message": failure.message,
-                            }),
-                        )
-                        .await;
-                    finish_failure(
-                        context,
-                        &events,
-                        &redactor,
-                        &identity,
-                        acc,
-                        failure,
-                        Some(run_usage),
-                        Some(&prepared),
-                        true,
+        Ok(verdict) => {
+            let verdict_label = verdict.verdict.as_str();
+            let findings_count = verdict.findings.len();
+            let detail = reviewer_rejection_detail(&verdict, &redactor);
+            acc.reviewer = Some(ReviewerOutcome {
+                verdict: Some(verdict.verdict),
+                findings: verdict.findings,
+                feedback: verdict.feedback,
+                summary: verdict.summary,
+                failure: None,
+                session_id: trace.session_ids.last().cloned(),
+                model: trace.model,
+            });
+            events
+                .signal(
+                    "info",
+                    "reviewer.finished",
+                    json!({
+                        "verdict": verdict_label,
+                        "failure": false,
+                        "findings_count": findings_count,
+                        "reviewer_attempts": trace.session_ids.len(),
+                    }),
+                )
+                .await;
+            if verdict.verdict == ReviewVerdict::Approve {
+                acc.summary = Some(
+                    redactor.text("Run succeeded: verify passed and reviewer approved.", 4000),
+                );
+                finish_success(
+                    context,
+                    &events,
+                    &redactor,
+                    &identity,
+                    acc,
+                    combined_usage,
+                    &prepared,
+                    proof_uploader.clone(),
+                )
+                .await
+            } else {
+                let mut failure = ExecFailure::new(
+                    FailureReason::ReviewRejected,
+                    "review_rejected",
+                    false,
+                    format!("Reviewer rejected the run: {detail}"),
+                    &redactor,
+                )
+                .with_diagnostic("stage", json!("reviewer"), &redactor)
+                .with_diagnostic(
+                    "findings_count",
+                    json!(findings_count),
+                    &redactor,
+                );
+                if findings_count > MAX_FINDINGS_DIAGNOSTIC {
+                    failure = failure.with_diagnostic("findings_truncated", json!(true), &redactor);
+                }
+                acc.summary = Some(redactor.text("Run failed: reviewer rejected the run.", 4000));
+                finish_failure(
+                    context,
+                    &events,
+                    &redactor,
+                    &identity,
+                    acc,
+                    failure,
+                    Some(combined_usage),
+                    Some(&prepared),
+                    true,
+                )
+                .await
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReviewTrace {
+    session_ids: Vec<String>,
+    model: Option<String>,
+    meter: super::quota::ReviewMeter,
+}
+
+/// One review, at most one formatting correction. Both calls share the original evidence,
+/// deadline and verified head. Only a *successful*, non-mutating session with invalid JSON
+/// qualifies; a real rejection, timeout, model error or revoked lease is never reformatted.
+#[allow(clippy::too_many_lines)]
+async fn checked_review(
+    provider: &RuntimeProvider,
+    context: &CommandContext,
+    payload: &RunTaskPayload,
+    prepared: &PreparedWorktree,
+    prompt: &str,
+    verified_head: &str,
+    identity: &RunIdentity,
+    events: &ExecEvents,
+    redactor: &ExecRedactor,
+    acc: &mut RunTaskResultBuilder,
+    trace: &mut ReviewTrace,
+) -> Result<super::review::ParsedVerdict, ExecFailure> {
+    let started = Instant::now();
+    let limit = Duration::from_millis(payload.limits.reviewer_timeout_ms);
+    let timeout = || {
+        ExecFailure::new(
+            FailureReason::Timeout,
+            "reviewer_timeout",
+            true,
+            "The shared reviewer deadline elapsed.",
+            redactor,
+        )
+        .with_diagnostic("stage", json!("reviewer"), redactor)
+    };
+    let cancelled = || {
+        ExecFailure::new(
+            FailureReason::LeaseLost,
+            "review_cancelled",
+            true,
+            "Review cancelled.",
+            redactor,
+        )
+    };
+    let mut correction = None;
+    loop {
+        if context.cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
+        if let Some(gate) = &context.phase_budget_gate {
+            let remaining = limit.checked_sub(started.elapsed()).ok_or_else(timeout)?;
+            let authorization = tokio::select! {
+                biased;
+                () = context.cancellation.cancelled() => return Err(cancelled()),
+                () = tokio::time::sleep(remaining) => return Err(timeout()),
+                result = gate.authorize_phase("reviewer") => result,
+            };
+            authorization.map_err(|reason| {
+                    ExecFailure::new(
+                        FailureReason::BudgetExhausted, "review_reservation_invalid", false,
+                        "Reviewer model call was not launched because the budget reservation is no longer valid.",
+                        redactor,
                     )
-                    .await
-                }
-                Ok(verdict) => {
-                    let verdict_label = verdict.verdict.as_str();
-                    let findings_count = verdict.findings.len();
-                    let detail = reviewer_rejection_detail(&verdict, &redactor);
-                    acc.reviewer = Some(ReviewerOutcome {
-                        verdict: Some(verdict.verdict),
-                        findings: verdict.findings,
-                        feedback: verdict.feedback,
-                        summary: verdict.summary,
-                        failure: None,
-                        session_id: Some(redactor.text(&success.session_id, 512)),
-                    });
-                    events
-                        .signal(
-                            "info",
-                            "reviewer.finished",
-                            json!({
-                                "verdict": verdict_label,
-                                "failure": false,
-                                "findings_count": findings_count,
-                            }),
-                        )
-                        .await;
-                    if verdict.verdict == ReviewVerdict::Approve {
-                        acc.summary = Some(
-                            redactor
-                                .text("Run succeeded: verify passed and reviewer approved.", 4000),
-                        );
-                        finish_success(
-                            context,
-                            &events,
-                            &redactor,
-                            &identity,
-                            acc,
-                            run_usage,
-                            &prepared,
-                            proof_uploader.clone(),
-                        )
-                        .await
-                    } else {
-                        let mut failure = ExecFailure::new(
-                            FailureReason::ReviewRejected,
-                            "review_rejected",
-                            false,
-                            format!("Reviewer rejected the run: {detail}"),
-                            &redactor,
-                        )
-                        .with_diagnostic("stage", json!("reviewer"), &redactor)
+                    .with_diagnostic("stage", json!("reviewer"), redactor)
+                    .with_diagnostic("reservation_gate", json!(reason), redactor)
+            })?;
+        }
+        let remaining = limit
+            .checked_sub(started.elapsed())
+            .filter(|time| !time.is_zero())
+            .ok_or_else(timeout)?;
+        let result = run_reviewer_phase(
+            provider,
+            context,
+            payload,
+            prepared,
+            correction.as_deref().unwrap_or(prompt),
+            identity,
+            remaining,
+            redactor,
+            &mut trace.meter,
+        )
+        .await;
+        let (session_id, stats) = match &result {
+            Ok(success) => (Some(&success.session_id), Some(&success.stats)),
+            Err(error) => (error.session_id.as_ref(), error.stats.as_ref()),
+        };
+        if let Some(id) = session_id {
+            trace.session_ids.push(redactor.text(id, 512));
+        }
+        // A preflight failure did not start a billable session. In particular,
+        // a rejected correction must not make the first review's totals partial.
+        // A started session without counters still contributes unknown usage.
+        if session_id.is_some() || stats.is_some() {
+            trace.model = stats
+                .and_then(|stats| stats.model.as_deref())
+                .map(|model| redactor.text(model, 256));
+            acc.record_phase_usage("reviewer", stats);
+        }
+
+        // Check the branch as well as HEAD and the index even if the session itself failed.
+        // Never start a correction on a tree changed by the first session.
+        let tree = context
+            .services
+            .worktree()
+            .inspect(&prepared.path)
+            .map_err(|error| worktree_failure(&error, redactor, "inspect after reviewer"))?;
+        if tree.dirty
+            || tree.head_commit != verified_head
+            || tree.branch.as_deref() != Some(prepared.branch.as_str())
+        {
+            acc.dirty_tree = tree.dirty;
+            acc.head_commit = Some(tree.head_commit);
+            return Err(reviewer_config_failure(
+                "reviewer_worktree_modified",
+                "Reviewer modified the worktree; the verdict was rejected.",
+                redactor,
+            )
+            .with_diagnostic("stage", json!("reviewer"), redactor)
+            .with_diagnostic("dirty_tree", json!(tree.dirty), redactor));
+        }
+        let success = result.map_err(|error| reviewer_failure_from_session(&error, redactor))?;
+        match super::review::parse_reviewer_verdict(&success.summary, redactor) {
+            Ok(verdict) => return Ok(verdict),
+            Err(message) if correction.is_none() => {
+                correction = Some(super::review::correction_prompt(
+                    prompt,
+                    &success.summary,
+                    message,
+                    redactor,
+                ));
+                events
+                    .signal(
+                        "warn",
+                        "reviewer.correction",
+                        json!({
+                            "session_id": redactor.text(&success.session_id, 512),
+                            "reason": message,
+                            "attempt": 2,
+                        }),
+                    )
+                    .await;
+            }
+            Err(message) => {
+                return Err(
+                    reviewer_config_failure("reviewer_output_invalid", message, redactor)
+                        .with_diagnostic("stage", json!("reviewer"), redactor)
                         .with_diagnostic(
-                            "findings_count",
-                            json!(findings_count),
-                            &redactor,
-                        );
-                        if findings_count > MAX_FINDINGS_DIAGNOSTIC {
-                            failure = failure.with_diagnostic(
-                                "findings_truncated",
-                                json!(true),
-                                &redactor,
-                            );
-                        }
-                        acc.summary =
-                            Some(redactor.text("Run failed: reviewer rejected the run.", 4000));
-                        finish_failure(
-                            context,
-                            &events,
-                            &redactor,
-                            &identity,
-                            acc,
-                            failure,
-                            Some(run_usage),
-                            Some(&prepared),
-                            true,
-                        )
-                        .await
-                    }
-                }
+                            "session_id",
+                            json!(redactor.text(&success.session_id, 512)),
+                            redactor,
+                        ),
+                );
             }
         }
     }
@@ -1226,6 +1551,45 @@ enum AgentPhase {
         usage: Option<TokenUsage>,
         summary: Option<String>,
     },
+}
+
+fn build_agent_prompt(
+    payload: &RunTaskPayload,
+    identity: &RunIdentity,
+    prepared: &PreparedWorktree,
+    redactor: &ExecRedactor,
+) -> String {
+    let base_prompt = super::orchestrator::build_prompt(payload, &identity.task_id);
+    let prompt = if payload.task.kind == WireTaskKind::Audit {
+        super::audit::audit_prompt(&base_prompt)
+    } else {
+        base_prompt
+    };
+    let Some(summary) = prepared.sync_conflict.as_deref() else {
+        return prompt;
+    };
+    format!(
+        "IMPORTANT: Syncing the latest `{}` branch into this task branch produced merge conflicts. The conflicted merge is already in progress in your working tree. Resolve every conflict marker while preserving all required changes from both sides, run the relevant tests, and leave the worktree committable before finishing.\nConflict summary: {}\n\n{prompt}",
+        prepared.base_branch,
+        redactor.text(summary, 2_000)
+    )
+}
+
+fn agent_selection(payload: &RunTaskPayload, context: &CommandContext) -> PhaseSelection {
+    let fallback_agent_name = payload
+        .task
+        .role_key
+        .as_deref()
+        .and_then(atrium_core::roles::role_definition)
+        .map(|role| role.agent_name);
+    resolve_phase_selection(
+        payload.implementation.as_ref(),
+        payload.agent_model.as_deref().or(payload.model.as_deref()),
+        payload.task.model.as_deref(),
+        context.services.opencode_config().model.as_deref(),
+        payload.task.role_key.as_deref(),
+        fallback_agent_name,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1249,15 +1613,15 @@ async fn run_agent_phase(
         }
     };
     let timeout = Duration::from_millis(payload.limits.agent_timeout_ms);
-    let large_transcript =
-        payload.task.kind == WireTaskKind::Audit || super::orchestrator::is_orchestrator(payload);
+    let read_only = super::orchestrator::is_read_only(payload);
     let runtime = match create_runtime(
         provider,
         context,
+        &prepared.path,
         timeout,
         redactor,
         "agent",
-        large_transcript.then_some(64 * 1024),
+        read_only.then_some(64 * 1024),
     ) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -1270,57 +1634,55 @@ async fn run_agent_phase(
             };
         }
     };
-    let base_prompt = super::orchestrator::build_prompt(payload, &identity.task_id);
-    let conflict_notice = prepared.sync_conflict.as_deref().map(|summary| {
-        format!(
-            "IMPORTANT: Syncing the latest `{}` branch into this task branch produced merge conflicts. The conflicted merge is already in progress in your working tree. Resolve every conflict marker while preserving all required changes from both sides, run the relevant tests, and leave the worktree committable before finishing.\nConflict summary: {}\n\n",
-            prepared.base_branch,
-            redactor.text(summary, 2_000)
-        )
-    });
-    let prompt = if payload.task.kind == WireTaskKind::Audit {
-        super::audit::audit_prompt(&base_prompt)
-    } else {
-        base_prompt
-    };
-    let prompt = match conflict_notice {
-        Some(notice) => format!("{notice}{prompt}"),
-        None => prompt,
-    };
+    let prompt = build_agent_prompt(payload, identity, prepared, redactor);
+    let selection = agent_selection(payload, context);
     let request = SessionRequest {
         working_directory: prepared.path.clone(),
         run_root: run_dir.clone(),
         title: format!("run:{}:agent", identity.run_id),
-        model: payload.model.clone(),
         prompt,
+        model: selection.effective_model.clone(),
         timeout,
         source: "agent",
+        agent: selection.agent_name.clone(),
+        role: selection.role_key.clone().map(|role| (role, read_only)),
     };
     let result = run_prompt_session(
-        runtime.as_ref(),
+        &runtime,
         &request,
         context.exec_cancel_token(),
         context,
         redactor,
+        None,
     )
     .await;
     remove_run_dir(&run_dir);
     super::orchestrator::cleanup_staged_attachments(&prepared.path, &identity.task_id);
-    if context.cancellation.is_cancelled() {
-        return AgentPhase::Cancelled;
-    }
     match result {
         Ok(success) => {
             let usage = contract_usage(&success.stats);
-            acc.agent = Some(agent_run_stats(&success, usage, redactor));
+            acc.record_phase_usage("agent", Some(&success.stats));
+            acc.agent = Some(agent_run_stats(&success, usage, redactor, &selection));
+            if context.cancellation.is_cancelled() {
+                return AgentPhase::Cancelled;
+            }
             AgentPhase::Success(usage, success.summary)
         }
         Err(failure) => {
-            if failure.error.is_cancelled() && context.cancellation.is_cancelled() {
+            let cancelled = failure.error.is_cancelled() && context.cancellation.is_cancelled();
+            if cancelled {
+                // Cancellation after the session reported stats still preserves actual usage.
+                if failure.stats.is_some() {
+                    acc.record_phase_usage("agent", failure.stats.as_ref());
+                }
+                acc.agent = failure_agent_stats(&failure, redactor, &selection);
                 return AgentPhase::Cancelled;
             }
             let usage = failure.stats.as_ref().map(contract_usage);
-            acc.agent = failure_agent_stats(&failure, redactor);
+            if failure.session_id.is_some() || failure.stats.is_some() {
+                acc.record_phase_usage("agent", failure.stats.as_ref());
+            }
+            acc.agent = failure_agent_stats(&failure, redactor, &selection);
             acc.dirty_tree = context
                 .services
                 .worktree()
@@ -1611,8 +1973,9 @@ async fn run_reviewer_phase(
     prepared: &PreparedWorktree,
     reviewer_prompt: &str,
     identity: &RunIdentity,
-    _events: &ExecEvents,
+    timeout: Duration,
     redactor: &ExecRedactor,
+    meter: &mut super::quota::ReviewMeter,
 ) -> Result<SessionSuccess, SessionFailure> {
     let run_dir =
         prepare_run_dir(context, "reviewer", redactor).map_err(|failure| SessionFailure {
@@ -1621,8 +1984,15 @@ async fn run_reviewer_phase(
             stats: None,
             duration_ms: 0,
         })?;
-    let timeout = Duration::from_millis(payload.limits.reviewer_timeout_ms);
-    let runtime = match create_runtime(provider, context, timeout, redactor, "reviewer", None) {
+    let runtime = match create_runtime(
+        provider,
+        context,
+        &prepared.path,
+        timeout,
+        redactor,
+        "reviewer",
+        None,
+    ) {
         Ok(runtime) => runtime,
         Err(error) => {
             remove_run_dir(&run_dir);
@@ -1634,32 +2004,56 @@ async fn run_reviewer_phase(
             });
         }
     };
+    let selection = resolve_phase_selection(
+        payload.reviewer.as_ref(),
+        payload.reviewer_model.as_deref(),
+        None,
+        context.services.opencode_config().model.as_deref(),
+        Some("reviewer"),
+        Some("reviewer"),
+    );
     let request = SessionRequest {
         working_directory: prepared.path.clone(),
         run_root: run_dir.clone(),
         title: format!("run:{}:reviewer", identity.run_id),
-        model: payload.reviewer_model.clone(),
         prompt: reviewer_prompt.to_owned(),
+        model: selection.effective_model.clone(),
         timeout,
         source: "reviewer",
+        agent: selection.agent_name.clone(),
+        role: Some(("reviewer".to_owned(), true)),
     };
     let result = run_prompt_session(
-        runtime.as_ref(),
+        &runtime,
         &request,
         context.exec_cancel_token(),
         context,
         redactor,
+        Some(meter),
     )
     .await;
     remove_run_dir(&run_dir);
     result
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_payload(
     payload: &RunTaskPayload,
     task_id: &str,
     redactor: &ExecRedactor,
 ) -> Result<(), ExecFailure> {
+    if payload.verify_existing_sha.is_some()
+        && (payload.task.kind != WireTaskKind::Implementation
+            || super::orchestrator::is_read_only(payload))
+    {
+        return Err(ExecFailure::new(
+            FailureReason::ConfigurationFailed,
+            "invalid_verify_existing",
+            false,
+            "Only implementation tasks may verify existing commits.",
+            redactor,
+        ));
+    }
     if is_protected_branch(&payload.project.default_branch) {
         return Err(ExecFailure::new(
             FailureReason::ConfigurationFailed,
@@ -1686,6 +2080,64 @@ fn validate_payload(
             "Task branch must never be main or master.",
             redactor,
         ));
+    }
+    for model in [
+        payload.task.model.as_deref(),
+        payload
+            .implementation
+            .as_ref()
+            .and_then(|config| config.model.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|model| !model.is_empty())
+    {
+        if let Err(error) = crate::opencode::validate_model_ref(model) {
+            let label = if crate::opencode::is_credential_model_validation_error(error.message()) {
+                "[REDACTED]".to_owned()
+            } else {
+                redactor.text(model, 200)
+            };
+            return Err(ExecFailure::new(
+                FailureReason::ConfigurationFailed,
+                "model_unavailable",
+                false,
+                format!(
+                    "Selected implementation model '{label}' is unavailable or invalid ({}); expected provider/id with optional #variant. The run was stopped before launch; no fallback provider/model was attempted.",
+                    error.message()
+                ),
+                redactor,
+            )
+            .with_diagnostic("stage", json!("model_preflight"), redactor)
+            .with_diagnostic("phase", json!("implementation"), redactor));
+        }
+    }
+    if let Some(model) = payload
+        .reviewer
+        .as_ref()
+        .and_then(|config| config.model.as_deref())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        && let Err(error) = crate::opencode::validate_model_ref(model)
+    {
+        let label = if crate::opencode::is_credential_model_validation_error(error.message()) {
+            "[REDACTED]".to_owned()
+        } else {
+            redactor.text(model, 200)
+        };
+        return Err(ExecFailure::new(
+            FailureReason::ReviewerConfigFailed,
+            "reviewer_model_unavailable",
+            false,
+            format!(
+                "Selected reviewer model '{label}' is unavailable or invalid ({}); expected provider/id with optional #variant. The run was stopped before launch; no fallback provider/model was attempted.",
+                error.message()
+            ),
+            redactor,
+        )
+        .with_diagnostic("stage", json!("model_preflight"), redactor)
+        .with_diagnostic("phase", json!("reviewer"), redactor));
     }
     if validate_branch_name(&payload.project.default_branch).is_ok()
         && payload.worktree.base_ref != payload.project.default_branch
@@ -1828,11 +2280,14 @@ fn build_diff_summary(acc: &RunTaskResultBuilder, redactor: &ExecRedactor) -> St
     redactor.text(&parts.join("\n"), 8000)
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_reviewer_prompt(
     payload: &RunTaskPayload,
     acc: &RunTaskResultBuilder,
     verify: &VerifyEvidence,
     redactor: &ExecRedactor,
+    diff_patch: Option<&str>,
+    verify_highlights: Option<&str>,
 ) -> String {
     let template = payload.reviewer_template.prompt.text.as_str();
     let evidence_cap = usize::try_from(payload.limits.max_reviewer_evidence_bytes)
@@ -1840,6 +2295,7 @@ fn build_reviewer_prompt(
         .clamp(1, 1024 * 1024);
     let mut caps = PromptCaps::default();
     caps.reviewer_evidence_bytes = evidence_cap;
+    caps.evidence_item_bytes = caps.evidence_item_bytes.max(git_facts::REVIEW_PATCH_BYTES);
     caps.total_bytes = caps.total_bytes.max(
         template
             .len()
@@ -1872,19 +2328,19 @@ fn build_reviewer_prompt(
                 .cloned()
                 .collect::<Vec<_>>()
                 .join("\n"),
-            4000,
+            8000,
         )
     };
     let verify_content = format!(
         "command: {}\nexit_code: {:?}\ntimed_out: {}\nduration_ms: {}\noutput:\n{}",
         verify.command, verify.exit_code, verify.timed_out, verify.duration_ms, verify.output
     );
-    let evidence = vec![
+    let mut evidence = vec![
         EvidenceItem {
             id: "diff-summary".to_owned(),
             kind: EvidenceKind::Diff,
             title: "Run commits and diff summary".to_owned(),
-            content: redactor.text(&diff_content.join("\n"), 4000),
+            content: redactor.text(&diff_content.join("\n"), 16_000),
             path: None,
         },
         EvidenceItem {
@@ -1897,11 +2353,43 @@ fn build_reviewer_prompt(
         EvidenceItem {
             id: "verify-result".to_owned(),
             kind: EvidenceKind::VerifyOutput,
-            title: "Verify result".to_owned(),
-            content: redactor.text(&verify_content, 4000),
+            title: "Verify result (bounded head and tail)".to_owned(),
+            content: redactor.text(&verify_content, 32_000),
             path: None,
         },
     ];
+    if let Some(highlights) = verify_highlights.filter(|text| !text.trim().is_empty()) {
+        evidence.push(EvidenceItem {
+            id: "verify-highlights".to_owned(),
+            kind: EvidenceKind::VerifyOutput,
+            title: "Verify highlights (test binaries and result lines)".to_owned(),
+            content: redactor.text(highlights, 8_000),
+            path: None,
+        });
+    }
+    if let Some(summary) = acc
+        .summary
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        evidence.push(EvidenceItem {
+            id: "agent-summary".to_owned(),
+            kind: EvidenceKind::Note,
+            title: "Agent final summary and reported checks (self-reported; verify independently)"
+                .to_owned(),
+            content: redactor.text(summary, 12_000),
+            path: None,
+        });
+    }
+    if let Some(patch) = diff_patch.filter(|text| !text.trim().is_empty()) {
+        evidence.push(EvidenceItem {
+            id: "diff-patch".to_owned(),
+            kind: EvidenceKind::Diff,
+            title: "Bounded unified diff (base..head); inspect the full change read-only in the prepared worktree".to_owned(),
+            content: redactor.text(patch, git_facts::REVIEW_PATCH_BYTES),
+            path: None,
+        });
+    }
     insert_reviewer_evidence_with_redaction(template, &evidence, &caps, redactor.config()).text
 }
 
@@ -1952,7 +2440,11 @@ fn bound_verify_output(
     let max_chars = 16_000;
     let text = if redacted.chars().count() > max_chars {
         truncated = true;
-        atrium_core::redaction::bound_text(&redacted, max_chars)
+        head_tail_chars(
+            &redacted,
+            max_chars,
+            "\n...[verify output middle truncated]...\n",
+        )
     } else {
         atrium_core::redaction::bound_text(&redacted, redacted.chars().count().max(1))
     };
@@ -1979,6 +2471,52 @@ fn bound_verify_output(
     (capped, truncated)
 }
 
+fn head_tail_chars(text: &str, max_chars: usize, marker: &str) -> String {
+    let total = text.chars().count();
+    let marker_chars = marker.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= marker_chars {
+        return text.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - marker_chars;
+    let head_chars = keep / 3;
+    let tail_chars = keep - head_chars;
+    let head: String = text.chars().take(head_chars).collect();
+    let tail: String = text.chars().skip(total - tail_chars).collect();
+    format!("{head}{marker}{tail}")
+}
+
+/// Extracts compact, high-signal test lines from a full verify output before its head/tail bound.
+fn extract_verify_highlights(raw: &str, max_chars: usize) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let keep = trimmed.starts_with("Running ")
+            || trimmed.starts_with("Doc-tests ")
+            || trimmed.starts_with("running ")
+            || trimmed.starts_with("test result:")
+            || trimmed.starts_with("failures:")
+            || trimmed.contains(" ... FAILED")
+            || trimmed.starts_with("Test Files ")
+            || trimmed.starts_with("Tests ")
+            || trimmed.starts_with("FAIL ");
+        if keep && lines.last().copied() != Some(trimmed) {
+            lines.push(trimmed);
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let joined = lines.join("\n");
+    head_tail_chars(
+        &joined,
+        max_chars,
+        "\n...[verify highlights middle truncated]...\n",
+    )
+}
+
 fn contract_usage(stats: &SessionStats) -> TokenUsage {
     let (input_tokens, output_tokens, cost_micros) = stats.usage.to_contract_usage();
     TokenUsage {
@@ -1988,10 +2526,19 @@ fn contract_usage(stats: &SessionStats) -> TokenUsage {
     }
 }
 
+fn add_token_usage(left: TokenUsage, right: TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: left.input_tokens.saturating_add(right.input_tokens),
+        output_tokens: left.output_tokens.saturating_add(right.output_tokens),
+        cost_micros: left.cost_micros.saturating_add(right.cost_micros),
+    }
+}
+
 fn agent_run_stats(
     success: &SessionSuccess,
     usage: TokenUsage,
     redactor: &ExecRedactor,
+    selection: &PhaseSelection,
 ) -> AgentRunStats {
     let mut stats = Metadata::new();
     stats.insert("outcome".to_owned(), json!(success.outcome.as_str()));
@@ -2001,6 +2548,7 @@ fn agent_run_stats(
         "events_truncated".to_owned(),
         json!(success.events_truncated),
     );
+    add_selection_diagnostics(&mut stats, selection, redactor);
     AgentRunStats {
         session_id: Some(redactor.text(&success.session_id, 512)),
         model: success
@@ -2014,7 +2562,11 @@ fn agent_run_stats(
     }
 }
 
-fn failure_agent_stats(failure: &SessionFailure, redactor: &ExecRedactor) -> Option<AgentRunStats> {
+fn failure_agent_stats(
+    failure: &SessionFailure,
+    redactor: &ExecRedactor,
+    selection: &PhaseSelection,
+) -> Option<AgentRunStats> {
     let session_id = failure
         .session_id
         .as_deref()
@@ -2025,6 +2577,7 @@ fn failure_agent_stats(failure: &SessionFailure, redactor: &ExecRedactor) -> Opt
     let usage = failure.stats.as_ref().map_or_default(contract_usage);
     let mut stats = Metadata::new();
     stats.insert("failed".to_owned(), json!(true));
+    add_selection_diagnostics(&mut stats, selection, redactor);
     Some(AgentRunStats {
         session_id,
         model: failure
@@ -2039,7 +2592,26 @@ fn failure_agent_stats(failure: &SessionFailure, redactor: &ExecRedactor) -> Opt
 }
 
 fn reviewer_failure_from_session(failure: &SessionFailure, redactor: &ExecRedactor) -> ExecFailure {
-    let message = format!("Reviewer was unavailable: {}", failure.error.detail());
+    let (code, summary) = match &failure.error {
+        crate::opencode::OpenCodeError::ModelSubstitution { .. } => (
+            "reviewer_model_provider_substituted",
+            "Reviewer model provider substitution was rejected",
+        ),
+        crate::opencode::OpenCodeError::ModelIdentitySubstitution { .. } => (
+            "reviewer_model_identity_substituted",
+            "Reviewer model identity substitution was rejected",
+        ),
+        crate::opencode::OpenCodeError::ModelIdentityMissing { .. } => (
+            "reviewer_model_identity_missing",
+            "Reviewer model identity was missing and the run failed closed",
+        ),
+        crate::opencode::OpenCodeError::ModelIdentityInvalid { .. } => (
+            "reviewer_model_identity_invalid",
+            "Reviewer model identity was invalid and the run failed closed",
+        ),
+        _ => ("reviewer_config_failed", "Reviewer was unavailable"),
+    };
+    let message = format!("{summary}: {}", failure.error.detail());
     let mut exec_failure = if matches!(
         failure.error,
         crate::opencode::OpenCodeError::Timeout { .. }
@@ -2053,11 +2625,51 @@ fn reviewer_failure_from_session(failure: &SessionFailure, redactor: &ExecRedact
             message,
             redactor,
         )
+    } else if failure.error.is_infrastructure()
+        && !matches!(
+            failure.error,
+            crate::opencode::OpenCodeError::HttpStatus {
+                status: 401 | 403,
+                ..
+            }
+        )
+    {
+        // A dropped transport, dead process or interrupted transcript supplies no
+        // verdict. Preserve the adapter's typed reason so the server refunds the
+        // task attempt and can schedule a replacement on a healthy worker.
+        open_code_failure(&failure.error, redactor, "reviewer")
     } else {
-        reviewer_config_failure("reviewer_config_failed", message, redactor)
+        reviewer_config_failure(code, message, redactor)
     }
-    .with_diagnostic("stage", json!("reviewer"), redactor)
-    .with_diagnostic("opencode_error_code", json!(failure.error.code()), redactor);
+    .with_diagnostic("stage", json!("reviewer"), redactor);
+    match &failure.error {
+        crate::opencode::OpenCodeError::AgentFailed { code, message } => {
+            if let Some(upstream) = code {
+                exec_failure =
+                    exec_failure.with_diagnostic("opencode_error_code", json!(upstream), redactor);
+            }
+            if let Some(configuration_code) =
+                configuration_agent_error_code(code.as_deref(), message)
+            {
+                exec_failure = exec_failure.with_diagnostic(
+                    "configuration_error_code",
+                    json!(configuration_code),
+                    redactor,
+                );
+            }
+        }
+        _ => {
+            exec_failure = exec_failure.with_diagnostic(
+                "opencode_error_code",
+                json!(failure.error.code()),
+                redactor,
+            );
+        }
+    }
+    if failure.error.is_provider_auth_failure() {
+        exec_failure =
+            exec_failure.with_diagnostic("provider_auth_required", json!(true), redactor);
+    }
     if let Some(session_id) = &failure.session_id {
         exec_failure = exec_failure.with_diagnostic(
             "session_id",
@@ -2285,7 +2897,7 @@ async fn finish_failure(
     do_cleanup: bool,
 ) -> CommandExecutionResult {
     if context.cancellation.is_cancelled() {
-        return cancelled_result(context);
+        return acc.cancelled(context);
     }
     if do_cleanup && let Some(prepared) = prepared {
         events.phase("cleanup").await;
@@ -2316,6 +2928,9 @@ async fn finish_failure(
     }
     if acc.summary.is_none() {
         acc.summary = Some(redactor.text(&format!("Run failed: {}", failure.message), 4000));
+    }
+    if acc.phase_usage.is_empty() && usage.is_none() {
+        failure = failure.with_diagnostic("model_session_started", json!(false), redactor);
     }
     acc.failure = Some(failure.to_run_task_failure());
     let result = CommandResultPayload::RunTask(acc.build());
@@ -2350,7 +2965,7 @@ async fn finish_success(
     proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
 ) -> CommandExecutionResult {
     if context.cancellation.is_cancelled() {
-        return cancelled_result(context);
+        return acc.cancelled(context);
     }
     let is_read_only = matches!(
         &context.command.payload,
@@ -2382,7 +2997,7 @@ async fn finish_success(
         .await;
     }
     if context.cancellation.is_cancelled() {
-        return cancelled_result(context);
+        return acc.cancelled(context);
     }
     events.phase("cleanup").await;
     let delete_branch = !prepared.reused
@@ -2568,4 +3183,33 @@ async fn upload_run_proof(
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_verify_highlights, head_tail_chars};
+
+    #[test]
+    fn head_tail_chars_keeps_head_and_tail_within_cap() {
+        let text: String = (0..5000)
+            .map(|index| char::from(b'a' + u8::try_from(index % 26).unwrap()))
+            .collect();
+        let bounded = head_tail_chars(&text, 120, "\n...cut...\n");
+        assert!(bounded.chars().count() <= 120);
+        assert!(bounded.starts_with(&text[..10]));
+        assert!(bounded.ends_with(&text[text.len() - 10..]));
+        assert!(bounded.contains("...cut..."));
+    }
+
+    #[test]
+    fn verify_highlights_keep_test_binaries_and_results_not_noise() {
+        let raw = "running 4 tests\ntest foo ... ok\ntest bar ... ok\ntest result: ok. 4 passed; 0 failed;\nRunning tests/p2_02_worker_db.rs (target/debug/deps/p2_02)\nrunning 12 tests\ntest db_case ... FAILED\ntest result: FAILED. 11 passed; 1 failed;\nnoise line\n";
+        let highlights = extract_verify_highlights(raw, 4000);
+        assert!(highlights.contains("test result: ok. 4 passed; 0 failed;"));
+        assert!(highlights.contains("Running tests/p2_02_worker_db.rs"));
+        assert!(highlights.contains("test db_case ... FAILED"));
+        assert!(highlights.contains("test result: FAILED. 11 passed; 1 failed;"));
+        assert!(!highlights.contains("noise line"));
+        assert!(highlights.chars().count() <= 4000);
+    }
 }

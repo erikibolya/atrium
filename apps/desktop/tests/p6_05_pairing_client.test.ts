@@ -91,6 +91,7 @@ describe("P6-05 capture pairing client (scoped non-admin PAT via existing token 
       expect(scope).not.toContain("*");
       expect(scope).not.toMatch(/^(ops|audit|token|worker):/);
     }
+    expect(body.scopes).toContain("capture:read");
     expect(body.scopes).toContain("capture:write");
     expect(body.scopes).toContain("task:read");
     expect(body.scopes).toContain("task:write");

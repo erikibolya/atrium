@@ -567,6 +567,30 @@ describe("P10 Atrium Brief workspace environment", () => {
     expect(changes.at(-1)).toBe(false);
   });
 
+  it.each([{ main: { 0: "start" } }, { main: 42 }])(
+    "keeps the selected state when returning from Functional map with invalid journey.main: $main",
+    async ({ main }) => {
+      const { user, api } = await openEnvironment(seedApi({
+        schema_version: 2,
+        spec_nodes: [
+          // Simulate an existing document that bypassed the journey file importer.
+          { id: "flow", kind: "journey", title: "Checkout", main: main as unknown as string[] },
+          { id: "start", kind: "state", title: "Confirm order", parent_id: "flow" },
+        ],
+      }));
+      expect(screen.getByRole("heading", { name: "Checkout" })).toBeVisible();
+      await user.click(screen.getByRole("tab", { name: "Functional map" }));
+      await user.type(screen.getByRole("searchbox"), "Confirm");
+      await user.click(screen.getByRole("button", { name: /Confirm order/ }));
+      await user.click(screen.getByRole("tab", { name: "User journeys" }));
+      expect(screen.getByRole("heading", { name: "Confirm order" })).toBeVisible();
+      expect(screen.queryByRole("navigation", { name: "Main path" })).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Checkout" }));
+      expect(screen.getByRole("heading", { name: "Checkout" })).toBeVisible();
+      expect(api.state.updateCalls).toBe(0);
+    },
+  );
+
   it("opens the selected approved frame in Journeys and keeps it across tabs", async () => {
     const { user } = await openEnvironment(seedApi({
       schema_version: 2,

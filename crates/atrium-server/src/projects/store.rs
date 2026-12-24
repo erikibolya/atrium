@@ -11,6 +11,7 @@ use atrium_contracts::projects::{
     AgentInstanceView, AgentStatus, MembershipView, ProjectRole, ProjectStatus, ProjectView,
     RoleView,
 };
+use atrium_core::roles::ORCHESTRATOR_ROLE_KEY;
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::types::Json;
@@ -35,10 +36,14 @@ pub const ROLE_COLUMNS: &str = concat!(
     "r.created_at, r.updated_at"
 );
 
-/// Agent instance columns used by all agent queries (table alias `a`).
+/// Agent instance columns used by all agent queries (table alias `a`, with a LEFT JOIN to
+/// `roles` aliased `r` on `r.id = a.role_id AND r.project_id = a.project_id`).
+///
+/// `resolved_role_key` preserves compatibility with legacy rows that only have `role_id` set.
 pub const AGENT_COLUMNS: &str = concat!(
-    "a.id, a.project_id, a.role_id, a.role_key, a.team_id, a.name, a.status, a.desk_index, ",
-    "a.model, a.avatar, a.config, a.created_at, a.updated_at"
+    "a.id, a.project_id, a.role_id, a.role_key, COALESCE(a.role_key, r.key) AS resolved_role_key, ",
+    "a.team_id, a.name, a.status, a.desk_index, a.model, a.avatar, a.config, a.system_managed, ",
+    "a.created_at, a.updated_at"
 );
 
 /// Errors returned by the projects store with fixed, secret-free messages.
@@ -143,6 +148,7 @@ impl AccountRow {
 /// Stored membership row optionally joined with the account record.
 #[derive(Debug, Clone)]
 pub struct MembershipRow {
+    pub task_approver_id: Option<Uuid>,
     pub project_id: Uuid,
     pub account_id: Uuid,
     pub role: ProjectRole,
@@ -155,6 +161,7 @@ pub struct MembershipRow {
 impl MembershipRow {
     pub fn to_view(&self) -> ApiResult<MembershipView> {
         Ok(MembershipView {
+            task_approver_id: self.task_approver_id.map(AccountId::from_uuid),
             project_id: ProjectId::from_uuid(self.project_id),
             account_id: AccountId::from_uuid(self.account_id),
             role: self.role,
@@ -209,6 +216,8 @@ pub struct AgentRow {
     pub project_id: Uuid,
     pub role_id: Option<Uuid>,
     pub role_key: Option<String>,
+    /// Role key resolved from `role_id` when a legacy row has no stored `role_key`.
+    pub resolved_role_key: Option<String>,
     pub team_id: Option<Uuid>,
     pub name: String,
     pub status: AgentStatus,
@@ -216,19 +225,33 @@ pub struct AgentRow {
     pub model: Option<String>,
     pub avatar: Option<String>,
     pub config: Metadata,
+    pub system_managed: bool,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
 
 impl AgentRow {
+    /// Returns the effective role key, resolving legacy role_id-only rows through the role join.
+    pub fn effective_role_key(&self) -> Option<&str> {
+        self.role_key
+            .as_deref()
+            .or(self.resolved_role_key.as_deref())
+    }
+
+    pub fn is_immutable_orchestrator(&self) -> bool {
+        self.system_managed && self.effective_role_key() == Some(ORCHESTRATOR_ROLE_KEY)
+    }
+
     pub fn to_view(&self) -> ApiResult<AgentInstanceView> {
         Ok(AgentInstanceView {
             id: AgentInstanceId::from_uuid(self.id),
             project_id: ProjectId::from_uuid(self.project_id),
             role_id: self.role_id.map(RoleId::from_uuid),
-            role_key: self.role_key.clone(),
+            role_key: self.effective_role_key().map(str::to_owned),
             name: self.name.clone(),
             status: self.status,
+            system_managed: self.system_managed,
+            immutable: self.is_immutable_orchestrator(),
             config: self.config.clone(),
             revision: BASELINE_REVISION,
             created_at: timestamp_from_datetime(self.created_at)?,
@@ -359,6 +382,7 @@ pub fn membership_from_joined_row(row: &PgRow) -> Result<MembershipRow, StoreErr
     let role_raw: String = row.try_get("role")?;
     let role = parse_project_role(&role_raw).ok_or(StoreError::CorruptRow)?;
     Ok(MembershipRow {
+        task_approver_id: row.try_get("task_approver_id")?,
         project_id: row.try_get("project_id")?,
         account_id: row.try_get("account_id")?,
         role,
@@ -399,6 +423,7 @@ pub fn agent_from_row(row: &PgRow) -> Result<AgentRow, StoreError> {
         project_id: row.try_get("project_id")?,
         role_id: row.try_get("role_id")?,
         role_key: row.try_get("role_key")?,
+        resolved_role_key: row.try_get("resolved_role_key")?,
         team_id: row.try_get("team_id")?,
         name: row.try_get("name")?,
         status,
@@ -406,6 +431,7 @@ pub fn agent_from_row(row: &PgRow) -> Result<AgentRow, StoreError> {
         model: row.try_get("model")?,
         avatar: row.try_get("avatar")?,
         config: metadata_from_json(config)?,
+        system_managed: row.try_get("system_managed")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
@@ -496,7 +522,7 @@ pub async fn fetch_membership_role(
 }
 
 pub const MEMBERSHIP_JOINED_COLUMNS: &str = concat!(
-    "m.project_id, m.account_id, m.role, m.created_by, ",
+    "m.project_id, m.account_id, m.role, m.created_by, m.task_approver_id, ",
     "m.created_at AS membership_created_at, m.updated_at AS membership_updated_at, ",
     "a.email, a.display_name, a.global_role, a.status AS account_status, ",
     "a.created_at AS account_created_at, a.updated_at AS account_updated_at"
@@ -547,11 +573,39 @@ pub async fn fetch_role_by_key(
 ) -> Result<Option<RoleRow>, StoreError> {
     let sql = format!(
         "SELECT {ROLE_COLUMNS} FROM roles r \
-         WHERE r.project_id = $1 AND r.key = $2 AND r.status = 'active'"
+         WHERE r.project_id = $1 AND r.key = $2 AND r.status = 'active' \
+         ORDER BY (r.team_id IS NOT NULL), r.created_at ASC, r.id ASC LIMIT 1"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
         .bind(key)
+        .fetch_optional(connection)
+        .await?;
+    row.as_ref().map(role_from_row).transpose()
+}
+
+/// Fetches one active role definition by key, preferring the role scoped to `team_id`, then the
+/// shared project role, and finally a role scoped to another team so callers can still report the
+/// team mismatch explicitly instead of silently binding the wrong team's role.
+pub async fn fetch_role_by_key_for_team(
+    connection: &mut PgConnection,
+    project_id: Uuid,
+    key: &str,
+    team_id: Option<Uuid>,
+) -> Result<Option<RoleRow>, StoreError> {
+    let sql = format!(
+        "SELECT {ROLE_COLUMNS} FROM roles r \
+         WHERE r.project_id = $1 AND r.key = $2 AND r.status = 'active' \
+         ORDER BY CASE \
+            WHEN r.team_id IS NOT NULL AND r.team_id = $3 THEN 0 \
+            WHEN r.team_id IS NULL THEN 1 \
+            ELSE 2 \
+         END, r.created_at ASC, r.id ASC LIMIT 1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(key)
+        .bind(team_id)
         .fetch_optional(connection)
         .await?;
     row.as_ref().map(role_from_row).transpose()
@@ -565,6 +619,7 @@ pub async fn fetch_agent(
 ) -> Result<Option<AgentRow>, StoreError> {
     let sql = format!(
         "SELECT {AGENT_COLUMNS} FROM agent_instances a \
+         LEFT JOIN roles r ON r.id = a.role_id AND r.project_id = a.project_id \
          WHERE a.project_id = $1 AND a.id = $2"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))

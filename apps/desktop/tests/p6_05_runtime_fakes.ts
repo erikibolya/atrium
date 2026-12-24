@@ -6,7 +6,7 @@ import type { ApiResponse, AuthSessionView, ProxyRequest } from "../src/lib/runt
 import type { DesktopRuntime } from "../src/lib/runtime/types";
 import { createFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import type { DesktopCaptureDraft } from "../src/modules/capture/types";
-import { makeDraft } from "./p5_05_fakes";
+import { defaultReceipt, makeDraft } from "./p5_05_fakes";
 import { makeBrief } from "./p8_01_brief_fakes";
 
 export const RUNTIME_ACCOUNT_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e02";
@@ -16,6 +16,9 @@ export const RUNTIME_TOKEN_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e90";
 export const RUNTIME_CREATED_TOKEN_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e91";
 export const RUNTIME_CREATED_TOKEN = `atr_pat_${"C".repeat(43)}`;
 export const RUNTIME_TIME = "2026-12-16T10:00:00.000Z";
+export const RUNTIME_STUDY_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f01";
+export const RUNTIME_STUDY_ROUND_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f10";
+export const RUNTIME_GENERATION_JOB_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f32";
 
 export const RUNTIME_PROJECTS = [
   {
@@ -147,6 +150,9 @@ export function makeRuntimeServer(options: {
   };
   const session = options.authSession ?? makeRuntimeSession();
   const requestIds: string[] = [];
+  const designStudies = new Map<string, Record<string, unknown>>();
+  const designRounds = new Map<string, Record<string, unknown>[]>();
+  const designGenerationJobs = new Map<string, Record<string, unknown>[]>();
 
   const handler = (request: ProxyRequest): ApiResponse => {
     requestIds.push(`${request.method} ${request.path}`);
@@ -243,7 +249,142 @@ export function makeRuntimeServer(options: {
       method === "GET" &&
       /^\/api\/v1\/projects\/[^/]+\/design\/studies$/.test(pathname)
     ) {
-      return json(200, { items: [], next_cursor: null, has_more: false });
+      const projectId = pathname.split("/")[4] ?? RUNTIME_PROJECT_ID;
+      const items = [...designStudies.values()].filter(
+        (study) => study.project_id === projectId,
+      );
+      return json(200, { items, next_cursor: null, has_more: false });
+    }
+    if (
+      method === "POST" &&
+      /^\/api\/v1\/projects\/[^/]+\/design\/studies$/.test(pathname)
+    ) {
+      const projectId = pathname.split("/")[4] ?? RUNTIME_PROJECT_ID;
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      const title = typeof body.title === "string" ? body.title : "Design study";
+      const brief = typeof body.brief === "string" ? body.brief : "";
+      const created: Record<string, unknown> = {
+        id: RUNTIME_STUDY_ID,
+        project_id: projectId,
+        title,
+        brief,
+        status: "brief_ready",
+        state: "generating",
+        brief_approved_by: RUNTIME_ACCOUNT_ID,
+        brief_approved_at: RUNTIME_TIME,
+        active_round_id: RUNTIME_STUDY_ROUND_ID,
+        generation_job_id: RUNTIME_GENERATION_JOB_ID,
+        generation_state: "queued",
+        generation_retryable: false,
+        created_by: RUNTIME_ACCOUNT_ID,
+        revision: 1,
+        created_at: RUNTIME_TIME,
+        updated_at: RUNTIME_TIME,
+      };
+      designStudies.set(RUNTIME_STUDY_ID, created);
+      designRounds.set(RUNTIME_STUDY_ID, [
+        {
+          id: RUNTIME_STUDY_ROUND_ID,
+          study_id: RUNTIME_STUDY_ID,
+          round_number: 1,
+          brief_snapshot: brief,
+          adapter: "static-html",
+          adapter_config: {},
+          source_ref: "dev",
+          state: "brief_ready",
+          created_at: RUNTIME_TIME,
+          updated_at: RUNTIME_TIME,
+        },
+      ]);
+      designGenerationJobs.set(RUNTIME_STUDY_ID, [
+        {
+          id: RUNTIME_GENERATION_JOB_ID,
+          project_id: projectId,
+          study_id: RUNTIME_STUDY_ID,
+          round_id: RUNTIME_STUDY_ROUND_ID,
+          idempotency_key: "design.generate:runtime",
+          plan_hash: "sha256:runtimeplan",
+          request_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f92",
+          source_ref: "dev",
+          variants: [
+            {
+              id: "concept_a",
+              name: "Concept A — Balanced",
+              viewport: { width: 1440, height: 900, device_scale_factor: 1 },
+              route: "/",
+              theme: "balanced",
+            },
+            {
+              id: "concept_b",
+              name: "Concept B — Bold",
+              viewport: { width: 1440, height: 900, device_scale_factor: 1 },
+              route: "/",
+              theme: "bold",
+            },
+            {
+              id: "concept_c",
+              name: "Concept C — Compact",
+              viewport: { width: 1440, height: 900, device_scale_factor: 1 },
+              route: "/",
+              theme: "compact",
+            },
+          ],
+          state: "queued",
+          attempt: 0,
+          infrastructure_attempts: 0,
+          task_attempts: 0,
+          retryable: false,
+          warnings: [],
+          adapter_versions: [],
+          artifact_refs: [],
+          metadata: {},
+          created_by: RUNTIME_ACCOUNT_ID,
+          created_at: RUNTIME_TIME,
+          updated_at: RUNTIME_TIME,
+        },
+      ]);
+      return json(200, created, { etag: 'W/"1"' });
+    }
+    const studyMatch = /^\/api\/v1\/projects\/[^/]+\/design\/studies\/([^/]+)$/.exec(pathname);
+    if (method === "GET" && studyMatch) {
+      const study = designStudies.get(studyMatch[1] ?? "");
+      if (!study) return notFound();
+      return json(200, study, { etag: `W/"${String(study.revision ?? 1)}"` });
+    }
+    const roundsMatch = /^\/api\/v1\/projects\/[^/]+\/design\/studies\/([^/]+)\/rounds$/.exec(
+      pathname,
+    );
+    if (method === "GET" && roundsMatch) {
+      const studyId = roundsMatch[1] ?? "";
+      if (!designStudies.has(studyId)) return notFound();
+      return json(200, { items: designRounds.get(studyId) ?? [], has_more: false });
+    }
+    const generationsMatch =
+      /^\/api\/v1\/projects\/[^/]+\/design\/studies\/([^/]+)\/generations$/.exec(pathname);
+    if (method === "GET" && generationsMatch) {
+      const studyId = generationsMatch[1] ?? "";
+      if (!designStudies.has(studyId)) return notFound();
+      return json(200, {
+        items: designGenerationJobs.get(studyId) ?? [],
+        has_more: false,
+      });
+    }
+    const emptyCollections =
+      /^\/api\/v1\/projects\/[^/]+\/design\/studies\/([^/]+)\/(variants|decisions|renders|comments)$/.exec(
+        pathname,
+      );
+    if (method === "GET" && emptyCollections) {
+      const studyId = emptyCollections[1] ?? "";
+      if (!designStudies.has(studyId)) return notFound();
+      return json(200, { items: [], has_more: false });
+    }
+    if (
+      method === "GET" &&
+      /^\/api\/v1\/projects\/[^/]+\/design\/studies\/[^/]+\/decision-handoff$/.test(
+        pathname,
+      )
+    ) {
+      return notFound();
     }
     if (method === "GET" && pathname === "/api/v1/me/tokens") {
       return json(200, {
@@ -298,7 +439,7 @@ export function makeRuntimeServer(options: {
     return notFound();
   };
 
-  return { handler, state, requestIds };
+  return { handler, state, requestIds, designStudies };
 }
 
 export function createRuntimeForTest(options: {
@@ -343,6 +484,8 @@ export function createRuntimeForTest(options: {
         };
       case "capture_list_sources":
         return [];
+      case "capture_upload":
+        return defaultReceipt();
       case "capture_draft_list":
         return draft ? [{ draft_id: draft.draft_id }] : [];
       case "capture_draft_load":

@@ -403,6 +403,7 @@ async fn project_lifecycle_settings_archive_and_visibility() {
     assert_eq!(
         seeded,
         vec![
+            ("designer".to_owned(), true),
             ("orchestrator".to_owned(), true),
             ("programmer".to_owned(), true),
             ("qa".to_owned(), true),
@@ -844,6 +845,42 @@ async fn role_matrix_and_project_isolation_across_endpoints() {
     ] {
         let response = add_membership(&app, &manager, &project_id, account_id, role).await;
         assert_eq!(response.status, StatusCode::OK, "{}", response.text);
+    }
+
+    let fresh = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        HeaderMap::new(),
+        Some(&json!({"email":"matrix-member@example.test","password":PASSWORD}).to_string()),
+    )
+    .await;
+    assert_eq!(fresh.status, StatusCode::OK);
+    assert_eq!(fresh.body["available_projects"][0]["role"], "member");
+    for (session, role) in [
+        (&member, "member"),
+        (&tester, "tester"),
+        (&viewer, "viewer"),
+        (&manager, "manager"),
+        (&outsider, ""),
+    ] {
+        let current = send(
+            &app,
+            Method::GET,
+            "/api/v1/auth/session",
+            session.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(current.status, StatusCode::OK);
+        let projects = current.body["available_projects"].as_array().unwrap();
+        if role.is_empty() {
+            assert_eq!(projects.len(), 0);
+        } else {
+            assert_eq!(projects.len(), 1);
+            assert_eq!(projects[0]["id"], project_id);
+            assert_eq!(projects[0]["role"], role);
+        }
     }
 
     let project_roles: [(&str, &Session); 7] = [
@@ -1575,14 +1612,14 @@ async fn roles_and_agents_crud_protection_and_audit() {
     .await;
     assert_eq!(roles_list.status, StatusCode::OK);
     let role_items = roles_list.body["items"].as_array().unwrap();
-    assert_eq!(role_items.len(), 4);
+    assert_eq!(role_items.len(), 5);
     let seeded_keys: BTreeSet<&str> = role_items
         .iter()
         .map(|item| item["key"].as_str().unwrap())
         .collect();
     assert_eq!(
         seeded_keys,
-        BTreeSet::from(["orchestrator", "programmer", "reviewer", "qa"])
+        BTreeSet::from(["orchestrator", "designer", "programmer", "reviewer", "qa"])
     );
     assert!(role_items.iter().all(|item| item["is_system"] == true));
     let programmer_role = role_items
@@ -1711,7 +1748,7 @@ async fn roles_and_agents_crud_protection_and_audit() {
         .collect();
     assert_eq!(
         default_roles,
-        BTreeSet::from(["orchestrator", "programmer", "reviewer", "qa"])
+        BTreeSet::from(["orchestrator", "designer", "programmer", "reviewer", "qa"])
     );
 
     let agent_by_key = send(
@@ -2079,7 +2116,7 @@ async fn project_list_pagination_search_and_cursor_binding() {
         &app,
         Method::GET,
         &format!(
-            "/api/v1/projects/{}/roles?limit=2",
+            "/api/v1/projects/{}/roles?limit=3",
             alpha["id"].as_str().unwrap()
         ),
         lister.read_headers(),
@@ -2087,14 +2124,14 @@ async fn project_list_pagination_search_and_cursor_binding() {
     )
     .await;
     assert_eq!(member_role.status, StatusCode::OK);
-    assert_eq!(member_role.body["items"].as_array().unwrap().len(), 2);
+    assert_eq!(member_role.body["items"].as_array().unwrap().len(), 3);
     assert_eq!(member_role.body["has_more"], true);
     let role_cursor = member_role.body["next_cursor"].as_str().unwrap().to_owned();
     let role_page2 = send(
         &app,
         Method::GET,
         &format!(
-            "/api/v1/projects/{}/roles?limit=2&cursor={role_cursor}",
+            "/api/v1/projects/{}/roles?limit=3&cursor={role_cursor}",
             alpha["id"].as_str().unwrap()
         ),
         lister.read_headers(),

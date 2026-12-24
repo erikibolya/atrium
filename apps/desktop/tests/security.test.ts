@@ -143,6 +143,18 @@ describe("Tauri bridge IPC mapping", () => {
     };
   }
 
+  it("sends only an opaque offer id and window readiness to the native updater", async () => {
+    const { bridge, calls } = setupBridge();
+    await bridge.updaterCheck();
+    await bridge.updaterInstall("offer-1");
+    await bridge.updaterReady("request-1", false);
+    expect(calls).toEqual([
+      { command: "updater_check", args: undefined },
+      { command: "updater_install", args: { offerId: "offer-1" } },
+      { command: "updater_ready", args: { requestId: "request-1", ready: false } },
+    ]);
+  });
+
   it("maps command args (camelCase) and nested wire structs (snake_case) precisely", async () => {
     const { bridge, calls, setResult } = setupBridge();
     setResult((command) => {
@@ -271,6 +283,18 @@ describe("Tauri bridge IPC mapping", () => {
     expect(calls.filter((call) => call.command === "events_close")).toEqual([
       { command: "events_close", args: { streamId: "sse:account:profile-1:1" } },
     ]);
+  });
+
+  it("forwards a Studio idempotency key without exposing arbitrary headers", async () => {
+    const { bridge, calls } = setupBridge();
+    const request = {
+      method: "POST",
+      path: "/api/v1/projects/p/design/studies",
+      idempotency_key: "desktop-design_study:abc-123",
+      body: { title: "Billing", brief: "Billing page" },
+    };
+    await bridge.apiRequest(undefined, Object.assign({}, request, { headers: { "X-Test": "ignored" } }));
+    expect(calls[0]?.args).toEqual({ profileId: null, request });
   });
 
   it("normalizes Tauri command rejection payloads into typed AtriumApiError instances", async () => {

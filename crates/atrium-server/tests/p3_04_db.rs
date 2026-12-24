@@ -601,7 +601,8 @@ async fn spend_adjustment_append_is_idempotent_and_validated() {
     let now = utc(2026, Month::December, 15, 12, 0, 0);
     let entry = NewSpendEntry {
         project_id: project,
-        task_id: task,
+        task_id: Some(task),
+        design_generation_job_id: None,
         run_id: None,
         attempt: None,
         source: "adjustment".to_owned(),
@@ -640,13 +641,33 @@ async fn spend_adjustment_append_is_idempotent_and_validated() {
     ));
     tx.rollback().await.expect("rollback");
 
-    // Unknown flags with nonzero amounts are rejected before persistence; cross-project tasks too.
-    let mut bad_unknown = entry.clone();
-    bad_unknown.idempotency_key = "adjustment:bad".to_owned();
-    bad_unknown.cost_known = false;
+    // Known partial subtotals are preserved independently from incomplete completeness flags.
+    let mut partial = entry.clone();
+    partial.idempotency_key = "adjustment:partial".to_owned();
+    partial.cost_micros = 25;
+    partial.cost_known = false;
+    let mut tx = pool.begin().await.expect("tx");
+    let appended_partial = append_spend_entry_in_tx(&mut tx, &partial)
+        .await
+        .expect("append known partial cost subtotal");
+    tx.commit().await.expect("commit");
+    assert_eq!(appended_partial.entry.cost_micros, 25);
+    assert!(!appended_partial.entry.cost_known);
+    let mut tx = pool.begin().await.expect("tx");
+    let replayed_partial = append_spend_entry_in_tx(&mut tx, &partial)
+        .await
+        .expect("replay partial cost subtotal");
+    tx.commit().await.expect("commit");
+    assert!(replayed_partial.replayed);
+    assert_eq!(replayed_partial.entry.id, appended_partial.entry.id);
+
+    // Out-of-range amounts and cross-project tasks are still rejected before persistence.
+    let mut bad_amount = entry.clone();
+    bad_amount.idempotency_key = "adjustment:overflow".to_owned();
+    bad_amount.cost_micros = u64::MAX;
     let mut tx = pool.begin().await.expect("tx");
     assert!(matches!(
-        append_spend_entry_in_tx(&mut tx, &bad_unknown).await,
+        append_spend_entry_in_tx(&mut tx, &bad_amount).await,
         Err(BudgetError::Validation(_))
     ));
     tx.rollback().await.expect("rollback");
@@ -1146,6 +1167,15 @@ async fn budget_gate_reservations_are_serialized_and_conserved_under_concurrent_
     .await
     .expect("consumed count");
     assert_eq!(consumed, 2);
+    let aggregate: (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(spend_entry_id), COUNT(*) FILTER (WHERE spend_link_provisional) \
+         FROM budget_reservations WHERE run_id = $1 AND status = 'consumed'",
+    )
+    .bind(run)
+    .fetch_one(pool)
+    .await
+    .expect("legacy aggregate completion");
+    assert_eq!(aggregate, (2, 1, 0), "two holds closed by one final charge");
     let remaining_active: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM budget_reservations WHERE project_id = $1 AND status = 'active'",
     )

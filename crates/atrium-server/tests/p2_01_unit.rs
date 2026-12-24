@@ -247,7 +247,7 @@ fn sensitive_lease_tokens_are_redacted_from_debug_output() {
     let command = WorkerCommandRecord {
         id: Uuid::now_v7(),
         project_id: Uuid::now_v7(),
-        task_id: Uuid::now_v7(),
+        task_id: Some(Uuid::now_v7()),
         run_id: None,
         kind: CommandKind::RunTask,
         status: CommandStatus::Running,

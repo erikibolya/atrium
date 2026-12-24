@@ -76,7 +76,11 @@ async fn insert_task(
     .expect("insert board task");
 }
 
-async fn insert_event(pool: &PgPool, project_id: Uuid, task_id: Uuid) -> i64 {
+async fn insert_event<'a>(
+    connection: impl sqlx::PgExecutor<'a>,
+    project_id: Uuid,
+    task_id: Uuid,
+) -> i64 {
     sqlx::query_scalar(
         "INSERT INTO events (event_id, type, project_id, task_id, actor_type, actor_id, \
          resource_kind, resource_id, payload) \
@@ -87,7 +91,7 @@ async fn insert_event(pool: &PgPool, project_id: Uuid, task_id: Uuid) -> i64 {
     .bind(project_id)
     .bind(task_id)
     .bind(task_id.to_string())
-    .fetch_one(pool)
+    .fetch_one(connection)
     .await
     .expect("insert event")
 }
@@ -96,7 +100,7 @@ async fn core_tasks_from_db(pool: &PgPool, project_id: Uuid) -> Vec<atrium_core:
     let rows = sqlx::query(
         "SELECT id, parent_id, title, description, status, kind, priority, \
          needs_attention_reason, revision, created_at, updated_at \
-         FROM tasks WHERE project_id = $1 ORDER BY id ASC",
+         FROM tasks WHERE project_id = $1 AND kind <> 'design_study' ORDER BY id ASC",
     )
     .bind(project_id)
     .fetch_all(pool)
@@ -151,6 +155,7 @@ fn assert_matches_pure(
     pure: &atrium_core::board::BoardProjection,
 ) {
     assert_eq!(view.total_count, pure.total_count);
+    assert_eq!(view.counts.backlog, pure.tab_counts.backlog);
     assert_eq!(view.counts.queued, pure.tab_counts.queued);
     assert_eq!(view.counts.in_progress, pure.tab_counts.in_progress);
     assert_eq!(view.counts.failed, pure.tab_counts.failed);
@@ -349,7 +354,8 @@ async fn board_tree_projection_expand_search_filters_and_isolation() {
     assert_eq!(view.revision, u64::try_from(seq).unwrap());
     assert_eq!(view.as_of_seq, u64::try_from(seq).unwrap());
     assert_eq!(view.total_count, 3);
-    assert_eq!(view.counts.queued, 2);
+    assert_eq!(view.counts.backlog, 1);
+    assert_eq!(view.counts.queued, 1);
     assert_eq!(view.counts.in_progress, 1);
     assert_eq!(view.counts.cancelled, 0);
     assert_eq!(view.items.len(), 3);
@@ -559,14 +565,9 @@ async fn board_snapshot_is_consistent_under_concurrent_child_update() {
     assert_eq!(before.as_of_seq, u64::try_from(initial_seq).unwrap());
 
     // Hold an exclusive lock on events so the board query (which sets a repeatable-read snapshot
-    // when it reads tasks) blocks on the project max(seq) query. While blocked, another
-    // connection updates the child to running and commits. No sleeps are used: the lock queue is
-    // observed through pg_stat_activity.
-    let mut lock_conn = pool.acquire().await.expect("lock connection");
-    sqlx::query("BEGIN")
-        .execute(lock_conn.as_mut())
-        .await
-        .expect("begin lock");
+    // when it reads tasks) blocks on the project max(seq) query. Observe the actual lock
+    // dependency independently of SQL aliases and transaction-cached activity statistics.
+    let mut lock_conn = pool.begin().await.expect("begin lock");
     sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
         .execute(lock_conn.as_mut())
         .await
@@ -582,10 +583,10 @@ async fn board_snapshot_is_consistent_under_concurrent_child_update() {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                 WHERE datname = current_database() AND pid <> pg_backend_pid() \
-                   AND state = 'active' AND wait_event_type = 'Lock' \
-                   AND query LIKE '%FROM events WHERE project_id%')",
+                "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                 WHERE locktype = 'relation' AND relation = 'events'::regclass \
+                   AND NOT granted AND mode = 'AccessShareLock' \
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
             )
             .fetch_one(lock_conn.as_mut())
             .await
@@ -599,18 +600,19 @@ async fn board_snapshot_is_consistent_under_concurrent_child_update() {
     .await
     .expect("board query must reach the locked events query");
 
-    let mut updater = pool.acquire().await.expect("updater connection");
+    // Commit the child and event together before releasing the reader. A read-committed
+    // implementation would now mix the old card with the new event sequence.
     sqlx::query("UPDATE tasks SET status = 'running', revision = revision + 1, updated_at = now() WHERE id = $1")
         .bind(child)
-        .execute(updater.as_mut())
+        .execute(lock_conn.as_mut())
         .await
         .expect("update child status");
 
-    sqlx::query("ROLLBACK")
-        .execute(lock_conn.as_mut())
+    let new_seq = insert_event(lock_conn.as_mut(), project, child).await;
+    lock_conn
+        .commit()
         .await
-        .expect("release events lock");
-    let new_seq = insert_event(&pool, project, child).await;
+        .expect("commit update and release events lock");
     assert!(new_seq > initial_seq);
 
     let during = handle
@@ -644,8 +646,6 @@ async fn board_snapshot_is_consistent_under_concurrent_child_update() {
     assert_eq!(after.as_of_seq, u64::try_from(new_seq).unwrap());
     assert_eq!(after.revision, after.as_of_seq);
 
-    drop(updater);
-    drop(lock_conn);
     db.cleanup().await.expect("cleanup");
 }
 
@@ -729,7 +729,7 @@ async fn split_shaped_tree_projects_through_queue_service() {
     assert_eq!(card.id.as_uuid(), parent.id);
     assert!(card.is_goal);
     assert!(card.expanded);
-    assert_eq!(card.tab, atrium_contracts::board::BoardTab::Queued);
+    assert_eq!(card.tab, atrium_contracts::board::BoardTab::Backlog);
     assert_eq!(
         card.derived_status,
         Some(atrium_contracts::domain::TaskStatus::Backlog)

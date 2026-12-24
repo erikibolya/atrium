@@ -2,7 +2,7 @@
 //!
 //! Supported grammar (all values validated, unknown query parameters rejected):
 //! - `atrium://<window>` where `<window>` is `hub`, `studio`, `capture` or `brief`
-//! - `atrium://open?window=<window>[&project_id=<uuid>&task_id=<uuid>&run_id=<uuid>&round_id=<uuid>]`
+//! - `atrium://open?window=<window>[&project_id=<uuid>&study_id=<uuid>&task_id=<uuid>&run_id=<uuid>&round_id=<uuid>&brief_id=<uuid>&brief_revision=<n>&node_id=<id>&screen=<id>&variant_id=<uuid>&selected_node_ids=<id,id>&selected_sketch_id=<id>]`
 //! - `atrium://open/<window>` (equivalent to the query form)
 //!
 //! Deep links never carry credentials or tokens and never auto-authenticate. A link only opens or
@@ -16,7 +16,12 @@ use url::Url;
 use crate::windows::WindowLabel;
 
 /// Maximum deep link length accepted from the OS command line.
-pub const MAX_DEEP_LINK_LEN: usize = 2048;
+///
+/// Must be large enough to round-trip any persisted Brief origin selection accepted by the
+/// server/contracts: up to 32 selected node ids (64 ASCII characters each) plus a 64-character
+/// sketch id, with percent-encoded comma separators and the full Brief/study/variant reference set
+/// (~2.7 KiB worst case). 4 KiB keeps bounded input while guaranteeing reopenability.
+pub const MAX_DEEP_LINK_LEN: usize = 4096;
 
 /// Validated deep link action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -35,6 +40,30 @@ pub struct DeepLinkAction {
     /// Optional project reference (UUID string, validated).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Optional design study reference (UUID string, validated) for Studio study deep links.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub study_id: Option<String>,
+    /// Optional Brief document reference (UUID string, validated).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
+    /// Optional pinned Brief revision (positive integer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief_revision: Option<u64>,
+    /// Optional Brief node/step identifier (bounded safe token).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    /// Optional origin screen identifier (bounded safe token).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<String>,
+    /// Optional selected design variant reference (UUID string, validated).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant_id: Option<String>,
+    /// Optional persisted original Brief selection node ids (bounded safe tokens).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_node_ids: Option<Vec<String>>,
+    /// Optional persisted original Brief sketch id (bounded safe token).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_sketch_id: Option<String>,
 }
 
 /// Parses and validates an `atrium://` deep link.
@@ -104,6 +133,14 @@ pub fn parse_deep_link(raw: &str) -> Result<DeepLinkAction, &'static str> {
     let mut run_id = None;
     let mut round_id = None;
     let mut project_id = None;
+    let mut study_id = None;
+    let mut brief_id = None;
+    let mut brief_revision = None;
+    let mut node_id = None;
+    let mut screen = None;
+    let mut variant_id = None;
+    let mut selected_node_ids = None;
+    let mut selected_sketch_id = None;
     let pair_count = url.query_pairs().count();
     for (index, (key, value)) in url.query_pairs().enumerate() {
         let _ = index;
@@ -141,10 +178,73 @@ pub fn parse_deep_link(raw: &str) -> Result<DeepLinkAction, &'static str> {
                 }
                 project_id = Some(validate_uuid(&value)?);
             }
+            "study_id" => {
+                if study_id.is_some() {
+                    return Err("invalid_deep_link");
+                }
+                study_id = Some(validate_uuid(&value)?);
+            }
+            "brief_id" => {
+                if brief_id.is_some() {
+                    return Err("invalid_deep_link");
+                }
+                brief_id = Some(validate_uuid(&value)?);
+            }
+            "variant_id" => {
+                if variant_id.is_some() {
+                    return Err("invalid_deep_link");
+                }
+                variant_id = Some(validate_uuid(&value)?);
+            }
+            "brief_revision" => {
+                if brief_revision.is_some() {
+                    return Err("invalid_deep_link");
+                }
+                let parsed = value.parse::<u64>().map_err(|_| "invalid_reference")?;
+                if parsed == 0 {
+                    return Err("invalid_reference");
+                }
+                brief_revision = Some(parsed);
+            }
+            "node_id" => {
+                if node_id.is_some() {
+                    return Err("invalid_deep_link");
+                }
+                node_id = Some(validate_token(&value, true, false)?);
+            }
+            "screen" => {
+                if screen.is_some() {
+                    return Err("invalid_deep_link");
+                }
+                screen = Some(validate_token(&value, true, true)?);
+            }
+            "selected_node_ids" => {
+                if selected_node_ids.is_some() {
+                    return Err("invalid_deep_link");
+                }
+                let parts = value.split(',').collect::<Vec<_>>();
+                if parts.is_empty() || parts.len() > 32 {
+                    return Err("invalid_reference");
+                }
+                let mut ids = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let id = validate_token(part, true, false)?;
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                selected_node_ids = Some(ids);
+            }
+            "selected_sketch_id" => {
+                if selected_sketch_id.is_some() {
+                    return Err("invalid_deep_link");
+                }
+                selected_sketch_id = Some(validate_token(&value, true, false)?);
+            }
             _ => return Err("invalid_deep_link"),
         }
     }
-    if pair_count > 5 {
+    if pair_count > 13 {
         return Err("invalid_deep_link");
     }
     Ok(DeepLinkAction {
@@ -153,6 +253,14 @@ pub fn parse_deep_link(raw: &str) -> Result<DeepLinkAction, &'static str> {
         run_id,
         round_id,
         project_id,
+        study_id,
+        brief_id,
+        brief_revision,
+        node_id,
+        screen,
+        variant_id,
+        selected_node_ids,
+        selected_sketch_id,
     })
 }
 
@@ -182,6 +290,22 @@ fn parse_window(raw: &str) -> Option<WindowLabel> {
 fn validate_uuid(raw: &str) -> Result<String, &'static str> {
     let parsed = uuid::Uuid::parse_str(raw).map_err(|_| "invalid_reference")?;
     Ok(parsed.hyphenated().to_string())
+}
+
+fn validate_token(raw: &str, allow_dot: bool, allow_colon: bool) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.len() > 64 || !raw.is_ascii() {
+        return Err("invalid_reference");
+    }
+    let valid = raw.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'_' | b'-')
+            || (allow_dot && byte == b'.')
+            || (allow_colon && byte == b':')
+    });
+    if !valid {
+        return Err("invalid_reference");
+    }
+    Ok(raw.to_owned())
 }
 
 /// Returns the first valid `atrium://` deep link found in command-line arguments. Invalid links
@@ -237,6 +361,36 @@ mod tests {
         let host_form = parse_deep_link(&format!("atrium://hub?project_id={}", uuid(10))).unwrap();
         assert_eq!(host_form.window, WindowLabel::Hub);
         assert_eq!(host_form.project_id.as_deref(), Some(uuid(10).as_str()));
+
+        let study = parse_deep_link(&format!(
+            "atrium://open?window=studio&project_id={}&study_id={}",
+            uuid(11),
+            uuid(12)
+        ))
+        .unwrap();
+        assert_eq!(study.window, WindowLabel::Studio);
+        assert_eq!(study.study_id.as_deref(), Some(uuid(12).as_str()));
+
+        let brief_step = parse_deep_link(&format!(
+            "atrium://open?window=brief&project_id={}&brief_id={}&brief_revision=3&node_id=step-a&screen=brief_editor&study_id={}&variant_id={}&selected_node_ids=step-a,sketch-node&selected_sketch_id=sketch-1",
+            uuid(13),
+            uuid(14),
+            uuid(15),
+            uuid(16)
+        ))
+        .unwrap();
+        assert_eq!(brief_step.window, WindowLabel::Brief);
+        assert_eq!(brief_step.brief_id.as_deref(), Some(uuid(14).as_str()));
+        assert_eq!(brief_step.brief_revision, Some(3));
+        assert_eq!(brief_step.node_id.as_deref(), Some("step-a"));
+        assert_eq!(brief_step.screen.as_deref(), Some("brief_editor"));
+        assert_eq!(brief_step.study_id.as_deref(), Some(uuid(15).as_str()));
+        assert_eq!(brief_step.variant_id.as_deref(), Some(uuid(16).as_str()));
+        assert_eq!(
+            brief_step.selected_node_ids,
+            Some(vec!["step-a".to_owned(), "sketch-node".to_owned()])
+        );
+        assert_eq!(brief_step.selected_sketch_id.as_deref(), Some("sketch-1"));
     }
 
     #[test]
@@ -255,6 +409,13 @@ mod tests {
             "atrium://open/hub/extra",
             "atrium://open?window=studio&task_id=not-a-uuid",
             "atrium://open?window=studio&task_id=../../etc",
+            "atrium://open?window=studio&study_id=not-a-uuid",
+            "atrium://open?window=brief&brief_revision=0",
+            "atrium://open?window=brief&node_id=bad%20node",
+            "atrium://open?window=brief&screen=../escape",
+            "atrium://open?window=brief&selected_node_ids=step-a,bad%20node",
+            "atrium://open?window=brief&selected_node_ids=",
+            "atrium://open?window=brief&selected_sketch_id=../escape",
             "atrium://open?window=studio&token=abc",
             "atrium://user:pass@open?window=hub",
             "atrium://open:8080?window=hub",
@@ -268,8 +429,68 @@ mod tests {
                 "expected deep link {raw:?} to be rejected"
             );
         }
-        let long = format!("atrium://open?window=hub&task_id={}", "a".repeat(4000));
+        let long = format!(
+            "atrium://open?window=hub&task_id={}",
+            "a".repeat(MAX_DEEP_LINK_LEN)
+        );
         assert!(parse_deep_link(&long).is_err());
+    }
+
+    #[test]
+    fn accepts_every_persisted_brief_selection_extreme_through_native_path() {
+        // Mirrors the largest selection accepted by `CreateBriefDesignStudyRequest`: 32 node ids
+        // and one sketch id of the full 64-character bound, encoded like the desktop
+        // `URLSearchParams` builder (commas as `%2C`, colon as `%3A`).
+        let node_ids: Vec<String> = (0..32)
+            .map(|index| format!("{index:02}.a_{}", "n".repeat(59)))
+            .collect();
+        assert!(node_ids.iter().all(|id| id.len() == 64));
+        let sketch_id = format!("s._{}", "k".repeat(61));
+        assert_eq!(sketch_id.len(), 64);
+        let encoded_ids = node_ids.join("%2C");
+        let raw = format!(
+            "atrium://open?window=brief&project_id={}&brief_id={}&brief_revision=42&node_id={}&screen=brief%3Aeditor&study_id={}&variant_id={}&selected_node_ids={encoded_ids}&selected_sketch_id={sketch_id}",
+            uuid(21),
+            uuid(22),
+            node_ids[0],
+            uuid(23),
+            uuid(24),
+        );
+        assert!(
+            raw.len() > 2048,
+            "regression link must exceed the old 2 KiB bound (got {})",
+            raw.len()
+        );
+        assert!(raw.len() <= MAX_DEEP_LINK_LEN);
+        let action = parse_deep_link(&raw).expect("accepted persisted selection must parse");
+        assert_eq!(action.window, WindowLabel::Brief);
+        assert_eq!(action.node_id.as_deref(), Some(node_ids[0].as_str()));
+        assert_eq!(action.screen.as_deref(), Some("brief:editor"));
+        assert_eq!(
+            action.selected_node_ids.as_deref(),
+            Some(node_ids.as_slice())
+        );
+        assert_eq!(
+            action.selected_sketch_id.as_deref(),
+            Some(sketch_id.as_str())
+        );
+
+        // A single valid 64-char sketch-only selection also reopens.
+        let sketch_only = format!("atrium://open?window=brief&selected_sketch_id={sketch_id}");
+        let action = parse_deep_link(&sketch_only).expect("sketch-only selection parses");
+        assert!(action.selected_node_ids.is_none());
+        assert_eq!(
+            action.selected_sketch_id.as_deref(),
+            Some(sketch_id.as_str())
+        );
+
+        // Duplicate persisted ids (accepted by validation) collapse without rejecting the link.
+        let duplicates = format!(
+            "atrium://open?window=brief&selected_node_ids={}%2C{}",
+            node_ids[0], node_ids[0]
+        );
+        let action = parse_deep_link(&duplicates).expect("duplicates parse");
+        assert_eq!(action.selected_node_ids, Some(vec![node_ids[0].clone()]));
     }
 
     #[test]

@@ -26,6 +26,7 @@ export const RECOMMENDED_SCOPES = [
   "task:write",
   "events:read",
   "artifact:read",
+  "capture:read",
   "capture:write",
 ] as const;
 

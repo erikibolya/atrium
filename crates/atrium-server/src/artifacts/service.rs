@@ -38,6 +38,15 @@ pub const ARTIFACT_LIST_DEFAULT_LIMIT: u32 = 50;
 /// Maximum artifact list page size.
 pub const ARTIFACT_LIST_MAX_LIMIT: u32 = 200;
 
+// A generic upload can reuse a Brief blob under a different id and kind.
+// Match both image roles by content, scoped to the outer artifact's project.
+pub(crate) const BRIEF_BLOB: &str = "EXISTS (
+    SELECT 1 FROM brief_images bi
+    JOIN artifacts src ON src.id IN (bi.artifact_id, bi.preview_artifact_id)
+    WHERE bi.project_id = artifacts.project_id AND src.project_id = bi.project_id
+      AND src.sha256 = artifacts.sha256
+)";
+
 /// Shared artifact service over PostgreSQL plus the content-addressed blob store.
 #[derive(Debug, Clone)]
 pub struct ArtifactService {
@@ -109,6 +118,9 @@ impl ArtifactService {
         ));
         builder.push_bind(project_id);
         builder.push(" AND purged_at IS NULL");
+        if !filter.include_brief_images {
+            builder.push(" AND NOT ").push(BRIEF_BLOB);
+        }
         if !filter.include_deleted {
             builder.push(" AND deleted_at IS NULL");
         }
@@ -174,9 +186,34 @@ impl ArtifactService {
     /// # Errors
     ///
     /// Returns typed quota/MIME/size/validation errors, or storage/database errors without paths.
-    #[allow(clippy::too_many_lines)]
     pub async fn ingest_staged_user(
         &self,
+        staged: StagedUpload,
+        input: IngestInput,
+        now: OffsetDateTime,
+        context: Option<&RequestContext>,
+    ) -> ApiResult<ArtifactMetadataView> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| database_error(&error))?;
+        let view = self
+            .ingest_staged_user_in_tx(&mut tx, staged, input, now, context)
+            .await?;
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        Ok(view)
+    }
+
+    /// Ingests a user-staged upload inside an existing transaction.
+    ///
+    /// Callers that need content-level idempotency (for example concurrent Brief image
+    /// reimports) acquire the per-content locks and re-check reusable metadata inside the same
+    /// transaction before calling this helper; the caller commits the transaction.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn ingest_staged_user_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
         staged: StagedUpload,
         input: IngestInput,
         now: OffsetDateTime,
@@ -197,20 +234,15 @@ impl ArtifactService {
                 .default_retention()
                 .map(|duration| now + duration)
         });
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|error| database_error(&error))?;
-        let project_status = lock_project_status(&mut tx, input.project_id).await?;
+        let project_status = lock_project_status(tx, input.project_id).await?;
         if project_status == "archived" {
             return Err(archived_error());
         }
         let task_id =
-            validate_links_in_tx(&mut tx, input.project_id, input.task_id, input.run_id).await?;
-        self.enforce_quota_in_tx(&mut tx, input.project_id, size_i64, 1)
+            validate_links_in_tx(tx, input.project_id, input.task_id, input.run_id).await?;
+        self.enforce_quota_in_tx(tx, input.project_id, size_i64, 1)
             .await?;
-        let storage_key = self.promote_under_lock(&mut tx, staged, &hex).await?;
+        let storage_key = self.promote_under_lock(tx, staged, &hex).await?;
         let artifact_id = Uuid::now_v7();
         let sha256 = format!("sha256:{hex}");
         let source = if input.source.is_empty() {
@@ -248,8 +280,7 @@ impl ArtifactService {
             .await
             .map_err(|error| database_error(&error))?;
         let record = map_artifact_row(&row)?;
-        emit_created_event_and_audit(&mut tx, &record, input.actor, now, context).await?;
-        tx.commit().await.map_err(|error| database_error(&error))?;
+        emit_created_event_and_audit(tx, &record, input.actor, now, context).await?;
         record.metadata_view()
     }
 
@@ -286,10 +317,11 @@ impl ArtifactService {
             .map_err(|error| database_error(&error))?;
         let command_row = sqlx::query(
             "SELECT project_id, task_id, run_id, worker_id, lease_id, lease_token_hash, \
-                    lease_expires_at, status \
-             FROM worker_commands WHERE id = $1 FOR UPDATE",
+                    command_lease_deadline(lease_expires_at, lease_renewed_at, $2) AS lease_expires_at, status \
+             FROM worker_commands WHERE id = $1 AND kind <> 'capture.chat' FOR UPDATE",
         )
         .bind(input.command_id)
+        .bind(crate::queue::DEFAULT_LEASE_TTL)
         .fetch_optional(tx.as_mut())
         .await
         .map_err(|error| database_error(&error))?;
@@ -299,7 +331,7 @@ impl ArtifactService {
         let command_project: Uuid = command_row
             .try_get("project_id")
             .map_err(|_| ApiError::internal_error())?;
-        let command_task: Uuid = command_row
+        let command_task: Option<Uuid> = command_row
             .try_get("task_id")
             .map_err(|_| ApiError::internal_error())?;
         let command_run: Option<Uuid> = command_row
@@ -1075,7 +1107,10 @@ async fn lock_artifact_in_tx(
     row.as_ref().map(map_artifact_row).transpose()
 }
 
-async fn acquire_blob_lock(tx: &mut Transaction<'_, Postgres>, hash_key: &str) -> ApiResult<()> {
+pub(crate) async fn acquire_blob_lock(
+    tx: &mut Transaction<'_, Postgres>,
+    hash_key: &str,
+) -> ApiResult<()> {
     let key = format!("artifact_blob:{hash_key}");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0::bigint))")
         .bind(key)
@@ -1200,11 +1235,12 @@ async fn write_audit_in_tx(
 
 fn list_cursor_scope(project_id: Uuid, filter: &ArtifactListFilter) -> String {
     format!(
-        "artifacts:project:{project_id}:deleted={}:task={}:run={}:kind={}",
+        "artifacts:project:{project_id}:deleted={}:task={}:run={}:kind={}:brief={}",
         filter.include_deleted,
         filter.task_id.map_or_default(|id| id.to_string()),
         filter.run_id.map_or_default(|id| id.to_string()),
         filter.kind.as_deref().unwrap_or_default(),
+        filter.include_brief_images,
     )
 }
 

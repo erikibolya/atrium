@@ -8,10 +8,10 @@ mod p2_07_support;
 #[path = "support/mod.rs"]
 mod support;
 
-use atrium_core::{TaskKind, TaskStatus};
+use atrium_core::{RunStatus, TaskKind, TaskStatus};
 use atrium_server::queue::{
-    ClaimContext, CommandKind, CreateTaskInput, QueueActor, QueueService, QueueTaskRequest,
-    TaskTransitionInput, transition_task_in_tx,
+    ClaimContext, ClaimedCommand, CommandCompletionStatus, CommandKind, CompleteCommandRequest,
+    CreateTaskInput, QueueActor, QueueService, QueueTaskRequest,
 };
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -500,6 +500,85 @@ async fn task_dependencies_validate_persist_return_in_views_and_cleanup_on_delet
     db.cleanup().await.expect("cleanup");
 }
 
+async fn finish_and_merge(
+    service: &QueueService,
+    claimed: &ClaimedCommand,
+    project: Uuid,
+    now: OffsetDateTime,
+) {
+    let task = claimed.command.task_id.unwrap();
+    let branch = format!("atrium/task-{task}");
+    let worker = claimed.command.worker_id.unwrap();
+    let finish = async |claim: &ClaimedCommand, result: Value| {
+        service
+            .complete_command(
+                &CompleteCommandRequest {
+                    command_id: claim.command.id,
+                    worker_id: worker,
+                    lease_id: claim.lease_id,
+                    lease_token: claim.lease_token.clone(),
+                    idempotency_key: Some(claim.command.idempotency_key.clone()),
+                    status: CommandCompletionStatus::Succeeded,
+                    result: Some(result),
+                    error: None,
+                    usage: None,
+                    artifacts: Vec::new(),
+                    started_at: Some(now),
+                    finished_at: Some(now),
+                    now,
+                },
+                &atrium_server::budgets::BudgetSpendCompletionHook::new(),
+            )
+            .await
+            .expect("complete claimed command");
+    };
+    finish(
+        claimed,
+        json!({
+            "branch_name":branch,"base_branch":"dev","base_commit":"a".repeat(40),
+            "head_commit":"b".repeat(40),"changed_files":["src/lib.rs"],
+            "verify":{"command":"cargo test","exit_code":0,"timed_out":false,"duration_ms":1,
+                      "output":"passed","output_truncated":false},
+            "reviewer":{"verdict":"approve","session_id":"independent-review","summary":"Approved"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        service.get_task(task).await.unwrap().unwrap().status,
+        TaskStatus::Review
+    );
+    let merge = service
+        .claim_next(&ClaimContext {
+            supported_kinds: vec![CommandKind::MergeRun],
+            ..claim_context(worker, project, 1, now)
+        })
+        .await
+        .unwrap()
+        .expect("verified merge");
+    assert_eq!(merge.command.run_id, claimed.command.run_id);
+    finish(
+        &merge,
+        json!({
+            "target_branch":"dev","task_branch":branch,"merged":true,
+            "target_head":"c".repeat(40),"merge_commit":"c".repeat(40)
+        }),
+    )
+    .await;
+    assert_eq!(
+        service.get_task(task).await.unwrap().unwrap().status,
+        TaskStatus::Done
+    );
+    assert_eq!(
+        service
+            .get_run(claimed.command.run_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RunStatus::Succeeded
+    );
+}
+
 #[tokio::test]
 async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_blocks() {
     let Some(db) = migrated_test_db_or_skip("p9_task_dependency_claim_gating").await else {
@@ -509,6 +588,8 @@ async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_
     let owner = seed_account(&pool, "dep-queue@example.test", "owner").await;
     let project = seed_project(&pool, "dep-queue", owner).await;
     add_membership(&pool, project, owner, "manager", owner).await;
+    sqlx::query("UPDATE projects SET review_policy='full_autonomy', verify_command='cargo test' WHERE id=$1")
+        .bind(project).execute(&pool).await.unwrap();
     let worker_one = seed_worker(&pool, "dep-worker-one").await;
     let worker_two = seed_worker(&pool, "dep-worker-two").await;
     let worker_three = seed_worker(&pool, "dep-worker-three").await;
@@ -567,7 +648,7 @@ async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_
         .await
         .expect("claim")
         .expect("dependency should be claimed");
-    assert_eq!(first_claim.command.task_id, dependency.id);
+    assert_eq!(first_claim.command.task_id, Some(dependency.id));
     assert!(first_claim.run.is_some());
 
     // While the dependency is Running, the queued dependent cannot be claimed by another worker.
@@ -586,56 +667,22 @@ async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_
         .expect("dependent status");
     assert_eq!(dependent_status, "ready");
 
-    // Finish the dependency through the core state machine: Running -> Review -> Done.
-    let mut tx = pool.begin().await.expect("tx");
-    let running = atrium_server::queue::lock_task_in_tx(&mut tx, dependency.id)
-        .await
-        .expect("lock dependency")
-        .expect("dependency exists");
-    let review = transition_task_in_tx(
-        &mut tx,
-        &TaskTransitionInput {
-            task_id: dependency.id,
-            expected_status: Some(TaskStatus::Running),
-            expected_revision: Some(running.revision),
-            to: TaskStatus::Review,
-            reason: Some("completed".to_owned()),
-            attempt_budget: None,
-            actor: QueueActor::Worker(worker_one),
-            now,
-        },
-    )
-    .await
-    .expect("dependency to review");
-    transition_task_in_tx(
-        &mut tx,
-        &TaskTransitionInput {
-            task_id: dependency.id,
-            expected_status: Some(TaskStatus::Review),
-            expected_revision: Some(review.revision),
-            to: TaskStatus::Done,
-            reason: Some("approved".to_owned()),
-            attempt_budget: None,
-            actor: QueueActor::System,
-            now,
-        },
-    )
-    .await
-    .expect("dependency to done");
-    tx.commit().await.expect("commit dependency done");
+    // Completing both commands releases the single programmer's desk.
+    finish_and_merge(&service, &first_claim, project, now).await;
 
     let unblocked_claim = service
         .claim_next(&claim_context(worker_two, project, 1, now))
         .await
         .expect("claim after dependency done")
         .expect("dependent should be claimed once dependency is done");
-    assert_eq!(unblocked_claim.command.task_id, dependent.id);
+    assert_eq!(unblocked_claim.command.task_id, Some(dependent.id));
     let claimed_dependent = service
         .get_task(dependent.id)
         .await
         .expect("reload dependent")
         .expect("dependent exists");
     assert_eq!(claimed_dependent.depends_on_task_ids, vec![dependency.id]);
+    finish_and_merge(&service, &unblocked_claim, project, now).await;
 
     // Cancelled dependencies never satisfy the gate (old AgentAtrium semantics).
     let cancelled_dependency =
@@ -724,7 +771,7 @@ async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_
         .await
         .expect("claim after edge cleanup")
         .expect("waiting task should be claimable after prerequisite edge cleanup");
-    assert_eq!(released.command.task_id, waiting.id);
+    assert_eq!(released.command.task_id, Some(waiting.id));
 
     // Sanity: the confirmed dependency edge rows persist as expected.
     let edge_rows =

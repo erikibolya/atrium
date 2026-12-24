@@ -13,13 +13,14 @@ use time::Duration;
 
 use crate::AppState;
 use crate::api::access::{
-    authorize_project, check_pat_project, load_project_access, require_actor,
+    authorize_project, check_pat_project, load_project_access,
+    require_project_actor as require_actor,
 };
 use crate::api::http::{
     archived_error, body_validation_failed, database_error, forbidden_error, json_ok,
     parse_if_match, parse_path_uuid, read_json_body_or_default,
 };
-use crate::artifacts::ArtifactService;
+use crate::artifacts::{ArtifactService, authorize_brief_blobs};
 use crate::auth::{Principal, RateLimitPolicy, RequestContext};
 use crate::authz::{AccessPolicy, Capability};
 use crate::error::{ApiError, ApiResult, ErrorCode};
@@ -173,6 +174,13 @@ async fn variant_preview_handler(
         return Err(ApiError::not_found());
     };
     authorize_preview_variant(&state, &actor, ctx.project_id).await?;
+    authorize_brief_blobs(
+        &state,
+        &actor,
+        ctx.project_id,
+        ctx.preview_artifact_id.as_slice(),
+    )
+    .await?;
     enforce_rate_limit(
         &state,
         &format!("preview.serve:{}", actor.account_id),
@@ -210,6 +218,11 @@ async fn variant_descriptor_handler(
         return Err(ApiError::not_found());
     };
     authorize_preview_variant(&state, &actor, ctx.project_id).await?;
+    let ids: Vec<_> = super::serving::variant_artifact_ids(&ctx)
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    authorize_brief_blobs(&state, &actor, ctx.project_id, &ids).await?;
     enforce_rate_limit(
         &state,
         &format!("preview.serve:{}", actor.account_id),
@@ -235,6 +248,7 @@ async fn artifact_preview_handler(
         return Err(ApiError::not_found());
     };
     authorize_preview_artifact(&state, &actor, record.project_id).await?;
+    authorize_brief_blobs(&state, &actor, record.project_id, &[artifact_id]).await?;
     enforce_rate_limit(
         &state,
         &format!("preview.serve:{}", actor.account_id),
@@ -259,6 +273,7 @@ async fn artifact_descriptor_handler(
         return Err(ApiError::not_found());
     };
     authorize_preview_artifact(&state, &actor, record.project_id).await?;
+    authorize_brief_blobs(&state, &actor, record.project_id, &[artifact_id]).await?;
     enforce_rate_limit(
         &state,
         &format!("preview.serve:{}", actor.account_id),

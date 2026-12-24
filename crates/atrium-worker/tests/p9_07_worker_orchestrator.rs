@@ -246,6 +246,9 @@ async fn orchestrator_mutation_fails_and_invalid_plan_blocks_with_typed_failure(
     let error2 = execution2.error.as_ref().expect("error");
     assert_eq!(error2.code, "orchestrator_plan_invalid");
     let result2 = expect_result(&execution2);
+    let summary = result2.summary.as_deref().expect("safe failure summary");
+    assert!(summary.contains("failed"), "{summary}");
+    assert!(!summary.contains("\"disposition\""));
     assert!(result2.orchestrator_plan.is_none());
     assert_eq!(
         result2.failure.as_ref().map(|failure| failure.reason),

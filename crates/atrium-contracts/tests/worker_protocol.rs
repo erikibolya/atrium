@@ -46,6 +46,7 @@ fn sample_capabilities() -> WorkerCapabilities {
         }],
         opencode: OpencodeCapability {
             version: "0.15.2".to_owned(),
+            models: None,
         },
         git: None,
         shell: None,
@@ -143,7 +144,7 @@ fn worker_registration_fixture_and_validation() {
             .validate()
             .unwrap_err()
             .iter()
-            .any(|issue| issue.path == "/capabilities/command_kinds/7")
+            .any(|issue| issue.path == "/capabilities/command_kinds/8")
     );
 
     let mut zero_slots = request.clone();
@@ -154,6 +155,31 @@ fn worker_registration_fixture_and_validation() {
             .unwrap_err()
             .iter()
             .any(|issue| issue.path == "/capacity/slots")
+    );
+
+    let mut with_models = request.clone();
+    with_models.capabilities.opencode.models = Some(vec![
+        "deepseek/deepseek-flash".to_owned(),
+        "openai/gpt-6.3-astra#high".to_owned(),
+    ]);
+    assert!(with_models.validate().is_ok());
+    roundtrip(&with_models);
+    let mut invalid_models = request.clone();
+    invalid_models.capabilities.opencode.models = Some(vec![
+        "deepseek/deepseek-flash".to_owned(),
+        "not-a-model".to_owned(),
+        "deepseek/deepseek-flash".to_owned(),
+    ]);
+    let issues = invalid_models.validate().unwrap_err();
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.path == "/capabilities/opencode/models/1")
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.path == "/capabilities/opencode/models/2")
     );
 
     let mut extra = fixture.clone();
@@ -168,6 +194,30 @@ fn worker_registration_fixture_and_validation() {
     let mut bad_capacity = capacity_with_recommendation.clone();
     bad_capacity.build_capacity_slots = Some(13);
     assert!(bad_capacity.validate().is_err());
+    let mut credential_model = request.clone();
+    credential_model.capabilities.opencode.models = Some(vec![
+        "openai/gpt-6.3-astra?api_key=TEST_ATS05_CREDENTIAL".to_owned(),
+    ]);
+    let issues = credential_model.validate().unwrap_err();
+    let rendered = format!("{issues:?}");
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.path == "/capabilities/opencode/models/0")
+    );
+    assert!(!rendered.contains("TEST_ATS05_CREDENTIAL"));
+    assert!(rendered.contains("credential-safe"));
+
+    let mut malformed_model = request.clone();
+    malformed_model.capabilities.opencode.models = Some(vec!["missing-provider".to_owned()]);
+    assert!(
+        malformed_model
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/capabilities/opencode/models/0")
+    );
+
     let response = RegisterResponse {
         worker_id: id(WORKER_ID),
         protocol_version: 1,
@@ -212,6 +262,17 @@ fn heartbeat_claim_lease_and_worker_view_dtos() {
     };
     assert!(heartbeat.validate().is_ok());
     roundtrip(&heartbeat);
+    let mut refresh = heartbeat.clone();
+    let mut catalog = sample_capabilities();
+    catalog.opencode.models = Some(vec!["invalid".to_owned()]);
+    refresh.capabilities = Some(catalog);
+    assert!(
+        refresh
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|issue| issue.path == "/capabilities/opencode/models/0")
+    );
 
     let mut bad_heartbeat = heartbeat.clone();
     bad_heartbeat.active_leases[0].progress = 1.5;
@@ -237,6 +298,25 @@ fn heartbeat_claim_lease_and_worker_view_dtos() {
     let mut extra_heartbeat = serde_json::to_value(&heartbeat).unwrap();
     extra_heartbeat["extra"] = json!(1);
     assert!(serde_json::from_value::<HeartbeatRequest>(extra_heartbeat).is_err());
+
+    let mut credential_refresh = heartbeat.clone();
+    credential_refresh.capabilities = Some(sample_capabilities());
+    credential_refresh
+        .capabilities
+        .as_mut()
+        .expect("capabilities")
+        .opencode
+        .models = Some(vec![
+        "openai/sk-1234567890abcdefghijklmnopqrstuv".to_owned(),
+    ]);
+    let issues = credential_refresh.validate().unwrap_err();
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.path == "/capabilities/opencode/models/0")
+    );
+    let rendered = format!("{issues:?}");
+    assert!(!rendered.contains("sk-1234567890"));
 
     let response = HeartbeatResponse {
         server_time: ts(CREATED_AT),
@@ -559,6 +639,7 @@ fn run_task_and_merge_run_result_roundtrip_and_validation() {
             summary: Some("Approved".to_owned()),
             failure: None,
             session_id: Some("review-session".to_owned()),
+            model: None,
         }),
         failure: None,
         dirty_tree: false,
@@ -596,6 +677,7 @@ fn run_task_and_merge_run_result_roundtrip_and_validation() {
                     "Reviewer output was malformed.",
                 )),
                 session_id: None,
+                model: None,
             }),
             failure: Some(RunTaskFailure {
                 reason: WireFailureReason::ReviewerConfigFailed,
@@ -630,6 +712,7 @@ fn run_task_and_merge_run_result_roundtrip_and_validation() {
             summary: None,
             failure: None,
             session_id: None,
+            model: None,
         });
     }
     assert!(

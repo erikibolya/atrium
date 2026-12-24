@@ -25,6 +25,8 @@
 //! are stable (`https://contracts.atrium.local/schemas/v1/<file>`), object properties and
 //! `required` arrays are sorted, and no host paths or timestamps appear.
 
+mod studio;
+
 use std::path::Path;
 
 use schemars::JsonSchema;
@@ -55,7 +57,10 @@ use crate::capture::{
     VisualCapture, VisualRound,
 };
 use crate::common::{Metadata, TokenUsage};
-use crate::design::{CreateDesignStudyRequest, DesignStudyView};
+use crate::design::DesignGenerationJobEventPayload;
+use crate::environments::{
+    EnvironmentCandidateEventPayload, EnvironmentDeploymentEventPayload, EnvironmentEventPayload,
+};
 use crate::errors::{ApiErrorBody, ApiErrorEnvelope, ErrorCode, ErrorDetails};
 use crate::events::{
     ArtifactCreatedPayload, AuditCreatedPayload, BudgetBoostExpiredPayload, BudgetExhaustedPayload,
@@ -76,6 +81,10 @@ use crate::lifecycle::{
     PermanentDeleteProjectRequest, PermanentDeleteProjectResponse, PermanentDeleteTaskRequest,
     PermanentDeleteTaskResponse,
 };
+use crate::model_defaults::{
+    InstanceModelDefaultsView, ModelAvailabilityView, PatchInstanceModelDefaultsRequest,
+    UpdateInstanceModelDefaultsRequest,
+};
 use crate::ops::{
     AuditEventPage, HealthLiveResponse, HealthReadyResponse, LoopActionRequest, LoopStopRequest,
     ProjectLoopView,
@@ -94,6 +103,7 @@ use crate::renderer::{
 };
 use crate::reviews::{ReviewSubmitRequest, ReviewSubmitResponse};
 use crate::runs::{RunCancelRequest, RunCancelResponse, RunDetailView};
+use crate::supervisor::ReadyWaitView;
 use crate::tasks::{
     CreateTaskRequest, TaskCancelRequest, TaskCancelResponse, TaskPage, TaskQueueRequest,
     TaskQueueResponse, TaskView, UpdateTaskRequest,
@@ -107,14 +117,15 @@ use crate::worker::{
     ActiveLease, AdapterVersionInfo, AgentRunStats, ClaimRequest, ClaimResponse, CommandBudget,
     CommandCommandPayload, CommandEnvelope, CommandError, CommandKind, CommandOutputRef,
     CommandPayload, CommandResult, CommandResultPayload, CommandResultRequest,
-    CommandResultResponse, CommitSummary, DesignRenderCommandPayload, DesignRenderResult,
-    EvidenceRef, GitCommandPayload, GitConflictInfo, GitResult, HeartbeatRequest,
-    HeartbeatResponse, KnowledgeCitation, LeaseExtendRequest, LeaseExtendResponse, MergeRunPayload,
-    MergeRunResult, OpencodeCapability, OpencodeCommandPayload, OpencodeInvocation, OpencodeResult,
-    ProjectRepoContext, PromptCitationScope, PromptPayload, RegisterRequest, RegisterResponse,
-    ReviewerOutcome, ReviewerTemplate, RunTaskAttachment, RunTaskFailure, RunTaskFeedback,
-    RunTaskLimits, RunTaskPayload, RunTaskProject, RunTaskResult, RunTaskTask, ToolchainInfo,
-    VerifyEvidence, WORKER_PROTOCOL_VERSION, WorkerArtifactRef, WorkerCapabilities, WorkerCapacity,
+    CommandResultResponse, CommitSummary, DesignGenerateCommandPayload, DesignGenerateResult,
+    DesignRenderCommandPayload, DesignRenderResult, EvidenceRef, GitCommandPayload,
+    GitConflictInfo, GitResult, HeartbeatRequest, HeartbeatResponse, KnowledgeCitation,
+    LeaseExtendRequest, LeaseExtendResponse, MergeRunPayload, MergeRunResult, OpencodeCapability,
+    OpencodeCommandPayload, OpencodeInvocation, OpencodeResult, ProjectRepoContext,
+    PromptCitationScope, PromptPayload, RegisterRequest, RegisterResponse, ReviewerOutcome,
+    ReviewerTemplate, RunTaskAttachment, RunTaskFailure, RunTaskFeedback, RunTaskLimits,
+    RunTaskPayload, RunTaskProject, RunTaskResult, RunTaskTask, ToolchainInfo, VerifyEvidence,
+    WORKER_PROTOCOL_VERSION, WorkerArtifactRef, WorkerCapabilities, WorkerCapacity,
     WorkerEventBatchRequest, WorkerEventBatchResponse, WorkerLoad, WorkerPage, WorkerRunEvent,
     WorkerRunEventType, WorkerUpdateCommandPayload, WorkerUpdateResult, WorkerView, WorktreeSpec,
 };
@@ -213,6 +224,9 @@ pub fn export_worker_schema() -> String {
         register_type::<HeartbeatResponse>(&mut generator),
         register_type::<ClaimRequest>(&mut generator),
         register_type::<ClaimResponse>(&mut generator),
+        register_type::<crate::capture_chat::Claim>(&mut generator),
+        register_type::<crate::capture_chat::Job>(&mut generator),
+        register_type::<crate::capture_chat::Completion>(&mut generator),
         register_type::<CommandEnvelope>(&mut generator),
         register_type::<LeaseExtendRequest>(&mut generator),
         register_type::<LeaseExtendResponse>(&mut generator),
@@ -325,7 +339,7 @@ pub fn export_openapi() -> String {
         "info": {
             "title": "Atrium API",
             "version": CONTRACT_VERSION,
-            "description": "Self-hosted Atrium v1 HTTP API. Error responses use the shared ApiErrorEnvelope; lists are cursor-paginated; mutations accept If-Match/expected_revision and Idempotency-Key.",
+            "description": "Self-hosted Atrium v1 HTTP API. Errors use ApiErrorEnvelope. Pagination, revision checks and idempotency support depend on the operation.",
         },
         "jsonSchemaDialect": JSON_SCHEMA_DIALECT,
         "paths": doc.paths,
@@ -482,6 +496,7 @@ fn register_event_payload_types(generator: &mut SchemaGenerator) {
     let _ = register_type::<CaptureEventPayload>(generator);
     let _ = register_type::<RoundCreatedPayload>(generator);
     let _ = register_type::<DesignStudyEventPayload>(generator);
+    let _ = register_type::<DesignGenerationJobEventPayload>(generator);
     let _ = register_type::<DesignVariantReadyPayload>(generator);
     let _ = register_type::<DesignDecisionEventPayload>(generator);
     let _ = register_type::<KnowledgeProposedPayload>(generator);
@@ -505,6 +520,9 @@ fn register_event_payload_types(generator: &mut SchemaGenerator) {
     let _ = register_type::<AuditFindingRestoredPayload>(generator);
     let _ = register_type::<AuditRequestCreatedPayload>(generator);
     let _ = register_type::<OpsEventPayload>(generator);
+    let _ = register_type::<EnvironmentEventPayload>(generator);
+    let _ = register_type::<EnvironmentDeploymentEventPayload>(generator);
+    let _ = register_type::<EnvironmentCandidateEventPayload>(generator);
     let _ = register_type::<EventResource>(generator);
     let _ = register_type::<EventEnvelope<serde_json::Value>>(generator);
 }
@@ -536,6 +554,7 @@ fn register_worker_nested(generator: &mut SchemaGenerator) {
     let _ = register_type::<CommandCommandPayload>(generator);
     let _ = register_type::<GitCommandPayload>(generator);
     let _ = register_type::<DesignRenderCommandPayload>(generator);
+    let _ = register_type::<DesignGenerateCommandPayload>(generator);
     let _ = register_type::<WorkerUpdateCommandPayload>(generator);
     let _ = register_type::<PromptPayload>(generator);
     let _ = register_type::<WorktreeSpec>(generator);
@@ -547,6 +566,7 @@ fn register_worker_nested(generator: &mut SchemaGenerator) {
     let _ = register_type::<CommandResult>(generator);
     let _ = register_type::<GitResult>(generator);
     let _ = register_type::<DesignRenderResult>(generator);
+    let _ = register_type::<DesignGenerateResult>(generator);
     let _ = register_type::<WorkerUpdateResult>(generator);
     let _ = register_type::<CommandError>(generator);
     let _ = register_type::<WorkerArtifactRef>(generator);
@@ -701,31 +721,6 @@ impl OpenApiDoc {
         self.insert("post", path, operation);
     }
 
-    fn add_post_json_content<Req: ?Sized + JsonSchema, Resp: ?Sized + JsonSchema>(
-        &mut self,
-        path: &str,
-        operation_id: &str,
-        tag: &str,
-        summary: &str,
-        media_type: &str,
-        success_status: &str,
-    ) {
-        let request = self.schemas.reference::<Req>();
-        let response = self.schemas.reference::<Resp>();
-        let operation = build_operation(
-            path,
-            operation_id,
-            tag,
-            summary,
-            Some(request),
-            Some(media_type),
-            success_status,
-            Some(("application/json", response)),
-            &[],
-        );
-        self.insert("post", path, operation);
-    }
-
     fn add_patch<Req: ?Sized + JsonSchema, Resp: ?Sized + JsonSchema>(
         &mut self,
         path: &str,
@@ -747,6 +742,29 @@ impl OpenApiDoc {
             &[],
         );
         self.insert("patch", path, operation);
+    }
+
+    fn add_put<Req: ?Sized + JsonSchema, Resp: ?Sized + JsonSchema>(
+        &mut self,
+        path: &str,
+        operation_id: &str,
+        tag: &str,
+        summary: &str,
+    ) {
+        let request = self.schemas.reference::<Req>();
+        let response = self.schemas.reference::<Resp>();
+        let operation = build_operation(
+            path,
+            operation_id,
+            tag,
+            summary,
+            Some(request),
+            None,
+            "200",
+            Some(("application/json", response)),
+            &[],
+        );
+        self.insert("put", path, operation);
     }
 }
 
@@ -789,6 +807,9 @@ fn build_operation(
         "tags": [tag],
         "summary": summary,
     });
+    if tag == "design" {
+        operation["security"] = json!([{"sessionCookie":[]},{"bearerPat":[]}]);
+    }
     if !parameters.is_empty()
         && let Some(object) = operation.as_object_mut()
     {
@@ -833,6 +854,16 @@ fn build_operation(
     operation
 }
 
+fn revisioned(operation: &mut Value) {
+    if let Some(params) = operation["parameters"].as_array_mut() {
+        params.push(json!({
+            "in": "header", "name": crate::common::HEADER_IF_MATCH, "required": false,
+            "description": "Use the displayed resource revision. A stale revision returns 409 revision_conflict.",
+            "schema": {"type": "string", "example": "W/\"5\""}
+        }));
+    }
+}
+
 fn pagination_params() -> Vec<(&'static str, Value)> {
     vec![
         (
@@ -843,8 +874,70 @@ fn pagination_params() -> Vec<(&'static str, Value)> {
     ]
 }
 
+fn capture_discussion_paths(doc: &mut OpenApiDoc) {
+    use crate::capture_chat::{
+        Ask, CaptureConversation, CaptureTurnCancelled, Claim, Completion, Job,
+    };
+    use crate::visual::{CreateTaskFromCaptureRequest, CreateTaskFromCaptureResponse};
+    let path = "/api/v1/projects/{project_id}/captures/{capture_id}/conversation";
+    doc.add_get::<CaptureConversation>(
+        path,
+        "capture_conversation",
+        "capture",
+        "Read the uploader's private discussion",
+        &[],
+    );
+    doc.add_post::<Ask, CaptureConversation>(
+        path,
+        "capture_ask",
+        "capture",
+        "Submit one question or request a draft",
+        "200",
+    );
+    let cancel =
+        "/api/v1/projects/{project_id}/captures/{capture_id}/conversation/{turn_id}/cancel";
+    let response = doc.schemas.reference::<CaptureTurnCancelled>();
+    doc.insert(
+        "post",
+        cancel,
+        build_operation(
+            cancel,
+            "capture_cancel",
+            "capture",
+            "Cancel a queued or running turn",
+            None,
+            None,
+            "200",
+            Some(("application/json", response)),
+            &[],
+        ),
+    );
+    doc.add_post::<CreateTaskFromCaptureRequest, CreateTaskFromCaptureResponse>(
+        "/api/v1/captures/{capture_id}/task",
+        "capture_create_task",
+        "capture",
+        "Create a visual task with an optional human-reviewed draft",
+        "200",
+    );
+    doc.add_post::<Claim, Option<Job>>(
+        "/api/v1/worker/capture-chat/claim",
+        "worker_capture_chat_claim",
+        "worker",
+        "Claim a private turn with a fixed deadline or return null",
+        "200",
+    );
+    doc.add_post::<Completion, bool>(
+        "/api/v1/worker/capture-chat/result",
+        "worker_capture_chat_result",
+        "worker",
+        "Deliver a fenced reply and settle measured usage",
+        "200",
+    );
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_openapi_paths(doc: &mut OpenApiDoc) {
+    capture_discussion_paths(doc);
     // Authentication.
     doc.add_post::<LoginRequest, AuthSessionView>(
         "/api/v1/auth/login",
@@ -937,6 +1030,43 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "accounts",
         "Issue a one-time password reset token",
         "200",
+    );
+
+    // Instance-wide role model defaults (AT-S09).
+    doc.add_get::<InstanceModelDefaultsView>(
+        "/api/v1/settings/model-defaults",
+        "settings_model_defaults_get",
+        "settings",
+        "Read instance-wide default models per role",
+        &[],
+    );
+    doc.add_put::<UpdateInstanceModelDefaultsRequest, InstanceModelDefaultsView>(
+        "/api/v1/settings/model-defaults",
+        "settings_model_defaults_put",
+        "settings",
+        "Replace instance-wide default models for all four roles",
+    );
+    doc.add_patch::<PatchInstanceModelDefaultsRequest, InstanceModelDefaultsView>(
+        "/api/v1/settings/model-defaults",
+        "settings_model_defaults_patch",
+        "settings",
+        "Partially update instance-wide default models per role",
+    );
+    // AT-S12: agent effective model sources and model availability pauses.
+    doc.add_get::<ModelAvailabilityView>(
+        "/api/v1/projects/{project_id}/model-availability",
+        "projects_model_availability_get",
+        "projects",
+        "List active model availability pauses for a project",
+        &[(
+            "include_resolved",
+            json!({
+                "name": "include_resolved",
+                "in": "query",
+                "required": false,
+                "schema": { "type": "boolean" }
+            }),
+        )],
     );
 
     // Invites.
@@ -1223,6 +1353,40 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
     );
 
     // Tasks.
+    let mut board_params = pagination_params();
+    board_params.extend([
+        ("tab", json!({"type": "string"})),
+        (
+            "status",
+            json!({"type": "array", "items": {"type": "string"}}),
+        ),
+        (
+            "kind",
+            json!({"type": "array", "items": {"type": "string"}}),
+        ),
+        ("priority", json!({"type": "integer"})),
+        ("team_id", json!({"type": "string", "format": "uuid"})),
+        ("q", json!({"type": "string"})),
+        (
+            "expanded",
+            json!({"type": "array", "items": {"type": "string", "format": "uuid"}}),
+        ),
+        ("include_cancelled", json!({"type": "boolean"})),
+    ]);
+    doc.add_get::<crate::board::BoardSnapshotView>(
+        "/api/v1/projects/{project_id}/board",
+        "tasks_board",
+        "tasks",
+        "Get the project board with optionally expanded children",
+        &board_params,
+    );
+    doc.add_get::<crate::board::BoardChildPageView>(
+        "/api/v1/tasks/{task_id}/children",
+        "tasks_children",
+        "tasks",
+        "List direct child tasks",
+        &pagination_params(),
+    );
     doc.add_get::<TaskPage>(
         "/api/v1/projects/{project_id}/tasks",
         "tasks_list",
@@ -1255,6 +1419,13 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "tasks_queue",
         "tasks",
         "Queue a Backlog task for execution",
+        "200",
+    );
+    doc.add_post::<crate::tasks::VerifyExistingRequest, crate::tasks::VerifyExistingResponse>(
+        "/api/v1/tasks/{task_id}/verify-existing",
+        "tasks_verify_existing",
+        "tasks",
+        "Verify a prepared task commit and request independent review without a builder",
         "200",
     );
     doc.add_post::<TaskCancelRequest, TaskCancelResponse>(
@@ -1305,17 +1476,13 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "/api/v1/runs/{run_id}/cancel",
         "runs_cancel",
         "runs",
-        "Cancel a run",
+        "Stop a run before merge starts and block the task for explicit requeue",
         "200",
     );
-    doc.add_post_json_content::<CreateDesignStudyRequest, DesignStudyView>(
-        "/api/v1/projects/{project_id}/design-studies",
-        "design_studies_create",
-        "design",
-        "Create a Design Studio study (human-only workflow)",
-        "application/json",
-        "200",
-    );
+    revisioned(&mut doc.paths["/api/v1/runs/{run_id}/review"]["post"]);
+    let stop = &mut doc.paths["/api/v1/runs/{run_id}/cancel"]["post"];
+    revisioned(stop);
+    stop["requestBody"]["required"] = json!(false);
 
     // Artifacts, loop, events, health.
     let artifact_ref = doc.schemas.reference::<ArtifactView>();
@@ -1414,6 +1581,13 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "loop",
         "Stop a project loop with a typed reason and detail",
         "200",
+    );
+    doc.add_get::<ReadyWaitView>(
+        "/api/v1/projects/{project_id}/supervisor/ready-wait",
+        "supervisor_ready_wait_get",
+        "supervisor",
+        "Get deterministic long-waiting Ready work explanation, recommendation and incidents",
+        &[],
     );
 
     let sse_operation = build_operation(
@@ -1515,4 +1689,5 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "Get a registered worker",
         &[],
     );
+    studio::paths(doc);
 }

@@ -35,6 +35,8 @@ pub enum DesignStudyStatus {
     Draft,
     /// Brief approved and variants can be rendered.
     BriefReady,
+    /// Automatic AI generation is queued or running.
+    Generating,
     /// Variants are being rendered.
     Rendering,
     /// Variants are ready for a human decision.
@@ -43,6 +45,8 @@ pub enum DesignStudyStatus {
     Approved,
     /// A human rejected the study.
     Rejected,
+    /// Automatic AI generation failed; visible to humans for retry/editing.
+    Failed,
 }
 
 /// Design variant status.
@@ -155,22 +159,34 @@ pub struct DesignDecisionView {
     pub created_at: Timestamp,
 }
 
-/// Minimal `POST /api/v1/projects/{project_id}/design-studies` request body.
+/// A single screenshot whose text may be used for design generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DesignCaptureSource {
+    /// Uploaded screenshot.
+    pub capture_id: crate::ids::CaptureId,
+    /// Original visual round, distinct from a design iteration.
+    pub round_id: crate::ids::RoundId,
+}
+
+/// Minimal `POST /api/v1/projects/{project_id}/design/studies` request body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateDesignStudyRequest {
     /// Study title.
     pub title: String,
-    /// Optional brief text.
+    /// Brief text (required for explicit human brief approval at creation).
+    pub brief: String,
+    /// Only the selected description and notes are shared with the generator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub brief: Option<String>,
+    pub source_capture: Option<DesignCaptureSource>,
 }
 
 impl Validate for CreateDesignStudyRequest {
     fn validation_issues(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
         push_required_text(&mut issues, "/title", &self.title, 200);
-        push_optional_text(&mut issues, "/brief", self.brief.as_deref(), 16_000);
+        push_required_text(&mut issues, "/brief", &self.brief, MAX_DESIGN_BRIEF_CHARS);
         issues
     }
 }
@@ -313,6 +329,11 @@ define_design_id!(
     DesignHandoffId,
     "design handoff id"
 );
+define_design_id!(
+    /// Design generation job identifier.
+    DesignGenerationJobId,
+    "design generation job id"
+);
 
 /// Rich Design Studio study workflow state (additive alongside legacy [`DesignStudyStatus`]).
 #[derive(
@@ -322,8 +343,10 @@ define_design_id!(
 pub enum DesignStudyState {
     /// Brief editable and awaiting human approval.
     Draft,
-    /// Brief approved; ready to render.
+    /// Brief approved; ready to render/generate.
     BriefApproved,
+    /// Automatic AI generation is queued or running.
+    Generating,
     /// Render job queued/running.
     Rendering,
     /// Variants ready for a human decision.
@@ -334,6 +357,8 @@ pub enum DesignStudyState {
     Approved,
     /// Human rejected variants/study.
     Rejected,
+    /// Automatic generation failed; readable failure state for humans.
+    GenerationFailed,
     /// Read-only archived study.
     Archived,
 }
@@ -396,6 +421,24 @@ pub enum DesignRenderJobState {
     Cancelled,
 }
 
+/// Design generation job state.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignGenerationJobState {
+    /// Queued for supervisor dispatch / worker claim.
+    Queued,
+    /// Running on a worker.
+    Running,
+    /// Succeeded with generated variants persisted.
+    Succeeded,
+    /// Failed with typed failure classification.
+    Failed,
+    /// Cancelled.
+    Cancelled,
+}
+
 /// `PATCH /api/v1/projects/{project_id}/design/studies/{study_id}` request body.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -442,7 +485,8 @@ pub struct DesignStudyDetailView {
     pub id: DesignStudyId,
     /// Owning project.
     pub project_id: ProjectId,
-    /// Backing `DesignStudy` task.
+    /// Legacy backing `DesignStudy` task when present (new studies have no task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<TaskId>,
     /// Study title.
     pub title: String,
@@ -465,6 +509,24 @@ pub struct DesignStudyDetailView {
     /// Latest/active round id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_round_id: Option<DesignRoundId>,
+    /// Latest design generation job id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_job_id: Option<DesignGenerationJobId>,
+    /// Latest design generation job state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_state: Option<DesignGenerationJobState>,
+    /// Latest generation failure class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_failure_class: Option<FailureClass>,
+    /// Latest generation failure code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_failure_code: Option<String>,
+    /// Latest generation redacted failure message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_failure_message: Option<String>,
+    /// True when the latest generation failure may be retried.
+    #[serde(default)]
+    pub generation_retryable: bool,
     /// Creating account.
     pub created_by: AccountId,
     /// Optimistic concurrency revision.
@@ -831,8 +893,9 @@ pub struct DesignRenderJobView {
     pub study_id: DesignStudyId,
     /// Round id.
     pub round_id: DesignRoundId,
-    /// Backing `DesignStudy` task id.
-    pub task_id: TaskId,
+    /// Legacy backing `DesignStudy` task id when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
     /// Worker command id when enqueued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_id: Option<CommandId>,
@@ -916,6 +979,162 @@ pub struct RequestDesignRenderResponse {
     pub replayed: bool,
 }
 
+/// Visual screenshot/annotation context item passed to the generation worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DesignGenerationVisualEvidence {
+    /// Short label (page title, annotation note summary or filename).
+    pub label: String,
+    /// Bounded context note.
+    #[serde(default)]
+    pub note: String,
+    /// Screenshot/artifact metadata id when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<ArtifactId>,
+    /// Sniffed MIME type when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+}
+
+/// Design generation job view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DesignGenerationJobView {
+    /// Job id.
+    pub id: DesignGenerationJobId,
+    /// Owning project.
+    pub project_id: ProjectId,
+    /// Study id.
+    pub study_id: DesignStudyId,
+    /// Round id.
+    pub round_id: DesignRoundId,
+    /// Backing `DesignStudy` task id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    /// Worker command id when enqueued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<CommandId>,
+    /// Idempotency key for the job.
+    pub idempotency_key: String,
+    /// Deterministic plan hash.
+    pub plan_hash: String,
+    /// Renderer request correlation id.
+    pub request_id: RenderRequestId,
+    /// Source ref requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+    /// Source commit requested/resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<String>,
+    /// Worker-owned isolated branch/ref produced by generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_ref: Option<String>,
+    /// Isolated commit produced by generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_commit: Option<String>,
+    /// Requested candidate variants (2-3).
+    pub variants: Vec<RenderVariantRequest>,
+    /// Resource limits.
+    pub limits: RenderLimits,
+    /// Output prefix.
+    pub output_prefix: String,
+    /// Job state.
+    pub state: DesignGenerationJobState,
+    /// Delivery attempt count.
+    pub attempt: u32,
+    /// Infrastructure failures counted separately.
+    pub infrastructure_attempts: u32,
+    /// Task-attributable generation failures counted separately.
+    pub task_attempts: u32,
+    /// Classified failure class when failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<FailureClass>,
+    /// Typed failure code when failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+    /// Bounded redacted failure message when failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_message: Option<String>,
+    /// Whether a human may retry the job.
+    pub retryable: bool,
+    /// Normalized manifest when succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_manifest: Option<RenderManifest>,
+    /// Non-fatal warnings.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// Adapter versions reported.
+    #[serde(default)]
+    pub adapter_versions: Vec<Metadata>,
+    /// Referenced artifact metadata summary (ids/paths/hashes only).
+    #[serde(default)]
+    pub artifact_refs: Vec<Metadata>,
+    /// Generation metadata (source refs/commits, isolation, session stats).
+    #[serde(default)]
+    pub metadata: Metadata,
+    /// Creating human account.
+    pub created_by: AccountId,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Start timestamp when claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    /// Finish timestamp when terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Cursor page of design generation jobs.
+pub type DesignGenerationJobPage = CursorPage<DesignGenerationJobView>;
+
+/// Retry a render or generation, or cancel generation, for the current study revision.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DesignJobActionRequest {
+    /// Expected study revision (also accepted via `If-Match`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+/// Request body for explicit human-requested design generation (2-3 candidates).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestDesignGenerationRequest {
+    /// Number of candidate variants (2 or 3; defaults to 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_count: Option<u8>,
+    /// Expected study revision (also accepted via `If-Match`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+impl Validate for RequestDesignGenerationRequest {
+    fn validation_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        if let Some(count) = self.variant_count
+            && !(2..=3).contains(&count)
+        {
+            issues.push(ValidationIssue::body(
+                "/variant_count",
+                "out_of_range",
+                "Must be 2 or 3.",
+            ));
+        }
+        issues
+    }
+}
+
+/// Design generation request/retry/cancel response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DesignGenerationResponse {
+    /// Queued or replayed generation job.
+    pub job: DesignGenerationJobView,
+    /// Study after state transition.
+    pub study: DesignStudyDetailView,
+    /// True when an existing job/command was returned idempotently.
+    pub replayed: bool,
+}
+
 /// Comment create request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -965,6 +1184,96 @@ pub struct DesignCommentView {
 
 /// Cursor page of comments.
 pub type DesignCommentPage = CursorPage<DesignCommentView>;
+
+/// Per-study Design Studio activity entry for the activity rail.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DesignStudyActivityView {
+    /// Study id.
+    pub study_id: DesignStudyId,
+    /// Study title.
+    pub title: String,
+    /// Legacy wire status.
+    pub status: DesignStudyStatus,
+    /// Rich study workflow state.
+    pub state: DesignStudyState,
+    /// Study revision.
+    pub revision: u64,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+    /// Active/latest round id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_round_id: Option<DesignRoundId>,
+    /// Latest render/generation job id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_job_id: Option<DesignRenderJobId>,
+    /// Latest render/generation job state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_job_state: Option<DesignRenderJobState>,
+    /// Latest job failure code when failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+    /// Latest job failure class label when failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
+    /// Whether the latest failed job may be retried.
+    pub retryable: bool,
+    /// True while automatic/AI generation is pending or running.
+    pub generating: bool,
+    /// True while a render/generation job is queued or running.
+    pub rendering: bool,
+    /// True when rendered variants await a human decision.
+    pub awaiting_decision: bool,
+    /// True when the study or latest render failed.
+    pub failed: bool,
+    /// Total variant count across rounds.
+    pub variant_count: u32,
+    /// New/ready variants awaiting a human decision.
+    pub new_variants_ready: u32,
+    /// Pending variants.
+    pub pending_variants: u32,
+    /// Approved variants.
+    pub approved_variants: u32,
+    /// Rejected/superseded variants.
+    pub rejected_variants: u32,
+}
+
+/// Project Design Studio activity counts derived from the same per-study snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DesignStudioActivityCounts {
+    /// Total studies.
+    pub total: u32,
+    /// Studies in `brief_ready` (legacy status).
+    pub brief_ready: u32,
+    /// Studies generating automatically.
+    pub generating: u32,
+    /// Studies rendering.
+    pub rendering: u32,
+    /// Studies awaiting a human variant decision.
+    pub awaiting_decision: u32,
+    /// Studies approved by a human.
+    pub approved: u32,
+    /// Studies rejected by a human.
+    pub rejected: u32,
+    /// Studies with a failed latest render.
+    pub failed: u32,
+    /// Ready variants awaiting decisions across studies.
+    pub new_variants_ready: u32,
+}
+
+/// Project Design Studio activity rail projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DesignStudioActivityView {
+    /// Project id.
+    pub project_id: ProjectId,
+    /// Snapshot generation timestamp.
+    pub generated_at: Timestamp,
+    /// Aggregate counts.
+    pub counts: DesignStudioActivityCounts,
+    /// Per-study activity entries ordered by most recently updated first.
+    #[serde(default)]
+    pub studies: Vec<DesignStudyActivityView>,
+}
 
 /// Explicit human implementation handoff request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1087,6 +1396,37 @@ pub struct DesignRenderJobEventPayload {
     /// Failure class label when failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_class: Option<String>,
+}
+
+/// Design generation job requested/started/completed/failed/cancelled event payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DesignGenerationJobEventPayload {
+    /// Generation job id.
+    pub job_id: DesignGenerationJobId,
+    /// Study id.
+    pub study_id: DesignStudyId,
+    /// Round id.
+    pub round_id: DesignRoundId,
+    /// Worker command id when enqueued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<CommandId>,
+    /// Job state.
+    pub state: DesignGenerationJobState,
+    /// Number of candidate variants in the plan/result.
+    #[serde(default)]
+    pub variant_count: u32,
+    /// Typed failure code when failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+    /// Failure class label when failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
+    /// Whether a human may retry the failed job.
+    #[serde(default)]
+    pub retryable: bool,
+    /// Bounded redacted failure message when failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_message: Option<String>,
 }
 
 /// Implementation handoff event payload.
@@ -1219,6 +1559,12 @@ mod tests {
             brief_approved_by: Some(account_id),
             brief_approved_at: Some(now),
             active_round_id: Some(round_id),
+            generation_job_id: None,
+            generation_state: None,
+            generation_failure_class: None,
+            generation_failure_code: None,
+            generation_failure_message: None,
+            generation_retryable: false,
             created_by: account_id,
             revision: 2,
             created_at: now,

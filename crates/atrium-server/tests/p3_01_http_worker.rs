@@ -536,6 +536,7 @@ fn worker_capabilities() -> WorkerCapabilities {
         renderers: Vec::new(),
         opencode: atrium_contracts::worker::OpencodeCapability {
             version: "0.15.2".to_owned(),
+            models: None,
         },
         git: None,
         shell: Some("sh".to_owned()),
@@ -770,6 +771,7 @@ async fn worker_desired_state_drain_and_claim_block_with_active_command_completi
             summary: Some("Approved".to_owned()),
             failure: None,
             session_id: Some("rev_p301".to_owned()),
+            model: None,
         }),
         failure: None,
         dirty_tree: false,

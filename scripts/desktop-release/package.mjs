@@ -6,50 +6,48 @@
 //     --out-dir <dir> [--version x.y.z] [--commit <sha>]
 
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
   assertChannelConfigured,
+  assertReleaseIdentity,
   assertVersionsConsistent,
   buildCommitFromEnvOrGit,
   ensureChannel,
   normalizeCommit,
   resolveChannelConfig,
+  resolveUpdaterPubkey,
   sha256File,
   validateSignatureBase64,
 } from "./lib.mjs";
 import { parseArgs } from "./manifest.mjs";
 import { generateManifestFromArtifact, verifyManifestFile } from "./manifest.mjs";
 
-export function findBundleArtifacts(bundleDir) {
+export function findBundleArtifacts(bundleDir, version) {
   if (!fs.existsSync(bundleDir) || !fs.statSync(bundleDir).isDirectory()) {
     throw new Error(`bundle directory does not exist: ${bundleDir}`);
   }
-  const files = fs.readdirSync(bundleDir).map((name) => path.join(bundleDir, name));
-  const regularFiles = files.filter((file) => fs.statSync(file).isFile());
-  const installer = regularFiles.find((file) => /setup\.exe$/i.test(path.basename(file)));
-  if (!installer) throw new Error("no NSIS *setup.exe installer found in bundle directory");
-  const zipped = regularFiles.find((file) => /\.nsis\.zip$/i.test(path.basename(file)));
-  const updaterArtifact = zipped ?? installer;
-  const signature = regularFiles.find(
-    (file) => path.basename(file) === `${path.basename(updaterArtifact)}.sig`,
-  );
-  if (!signature) {
+  // createUpdaterArtifacts: true (Tauri 2) signs the exact NSIS executable. The
+  // build directory can also contain stale versions and legacy v1 archives.
+  const files = fs.readdirSync(bundleDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name);
+  const matches = files.filter((name) =>
+    /^Atrium_\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?_x64-setup\.exe$/.test(name) &&
+    (version === undefined || name === `Atrium_${version}_x64-setup.exe`));
+  if (matches.length > 1) throw new Error("ambiguous NSIS installers: specify the exact version");
+  if (!matches.length) throw new Error(`no Atrium x64 NSIS installer for ${version ?? "this build"}`);
+  const [name] = matches;
+  const installer = path.join(bundleDir, name);
+  const signature = `${installer}.sig`;
+  if (!files.includes(`${name}.sig`)) {
     throw new Error(
-      `missing updater signature ${path.basename(updaterArtifact)}.sig (createUpdaterArtifacts failed or signing key missing)`,
+      `missing updater signature ${name}.sig (createUpdaterArtifacts failed or signing key missing)`,
     );
   }
-  const artifacts = regularFiles.filter((file) => {
-    const name = path.basename(file);
-    return /setup\.exe(\.sig)?$/i.test(name) || /\.nsis\.zip(\.sig)?$/i.test(name);
-  });
-  return {
-    installer,
-    updaterArtifact,
-    signature,
-    artifacts: artifacts.sort(),
-  };
+  return { installer, updaterArtifact: installer, signature, artifacts: [installer, signature] };
 }
 
 export function packageRelease({
@@ -64,8 +62,9 @@ export function packageRelease({
   ensureChannel(channel);
   const resolvedVersion = version ?? assertVersionsConsistent(root);
   const resolvedCommit = normalizeCommit(commit ?? buildCommitFromEnvOrGit(root, env));
+  assertReleaseIdentity(channel, resolvedVersion, resolvedCommit);
   const channelConfig = assertChannelConfigured(resolveChannelConfig(root, channel, env));
-  const found = findBundleArtifacts(bundleDir);
+  const found = findBundleArtifacts(bundleDir, resolvedVersion);
   const signatureText = fs.readFileSync(found.signature, "utf8");
   validateSignatureBase64(signatureText, { version: resolvedVersion });
   const artifactName = path.basename(found.updaterArtifact);
@@ -74,10 +73,12 @@ export function packageRelease({
     channelConfig.artifact_base_url,
   ).toString();
   fs.mkdirSync(outDir, { recursive: true });
+  if (fs.readdirSync(outDir).length) throw new Error("release output directory must be empty");
   for (const artifact of found.artifacts) {
-    fs.copyFileSync(artifact, path.join(outDir, path.basename(artifact)));
+    fs.copyFileSync(artifact, path.join(outDir, path.basename(artifact)), fs.constants.COPYFILE_EXCL);
   }
   const manifestPath = path.join(outDir, "latest.json");
+  const notesPath = path.join(root, "docs/release", `${resolvedVersion}.md`);
   const manifest = generateManifestFromArtifact({
     root,
     channel,
@@ -86,6 +87,7 @@ export function packageRelease({
     artifactPath: found.updaterArtifact,
     signaturePath: found.signature,
     url: artifactUrl,
+    notes: fs.existsSync(notesPath) ? fs.readFileSync(notesPath, "utf8").trim() : "",
     outPath: manifestPath,
     env,
   });
@@ -111,6 +113,29 @@ export function packageRelease({
   };
 }
 
+// Sign the exact bytes that pin the channel, release commit, notes and artifact.
+// The private key reaches only Tauri's signer via its environment, never argv.
+export function signChannelManifest(root, staged, env = process.env) {
+  resolveUpdaterPubkey(env);
+  if (!env.TAURI_SIGNING_PRIVATE_KEY?.trim() && !env.TAURI_SIGNING_PRIVATE_KEY_PATH?.trim()) {
+    throw new Error("signing the release manifest requires an owner-provisioned signing key");
+  }
+  const manifestPath = path.resolve(staged.manifestPath);
+  const signature = `${manifestPath}.sig`;
+  if (fs.existsSync(signature)) throw new Error("release manifest signature already exists");
+  const cli = path.resolve(root, "apps/desktop/node_modules/@tauri-apps/cli/tauri.js");
+  const result = spawnSync(process.execPath, [
+    cli, "signer", "sign", "--app-version", staged.version, manifestPath,
+  ], { env, stdio: "ignore", timeout: 60_000 });
+  if (result.status !== 0 || !fs.existsSync(signature)) {
+    throw new Error("could not sign the channel manifest with the project Tauri CLI");
+  }
+  validateSignatureBase64(fs.readFileSync(signature, "utf8"), { version: staged.version });
+  const lines = [manifestPath, signature].map(file => `${sha256File(file)}  ${path.basename(file)}\n`);
+  fs.appendFileSync(path.join(path.dirname(manifestPath), "SHA256SUMS.txt"), lines.join(""), "utf8");
+  return { ...staged, files: [...staged.files, path.basename(signature)] };
+}
+
 function main(argv) {
   const args = parseArgs(argv);
   if (!args["bundle-dir"] || !args.channel || !args["out-dir"]) {
@@ -128,7 +153,8 @@ function main(argv) {
     commit: args.commit,
     env: process.env,
   });
-  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  const signed = signChannelManifest(root, result);
+  process.stdout.write(`${JSON.stringify(signed, null, 2)}\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

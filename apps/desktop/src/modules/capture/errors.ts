@@ -223,6 +223,10 @@ export function captureErrorKey(error: unknown): CaptureMessageKey {
       return "capture.receipt.taskTitleRequired";
     case "task_id_required":
       return "capture.receipt.taskIdRequired";
+    case "design_study_title_required":
+      return "capture.designStudy.titleRequired";
+    case "design_study_unavailable":
+      return "capture.designStudy.unavailable";
     case "capture_backend_unavailable":
       return "capture.error.captureBackend";
     case "hotkey_unavailable":
@@ -263,6 +267,41 @@ export function captureErrorLabel(
   error: unknown,
 ): string {
   return t(captureErrorKey(error), captureErrorParams(error));
+}
+
+/** Context-specific error label for the Capture → design-study create action. */
+export function designStudyErrorKey(error: unknown): CaptureMessageKey {
+  const typed = toCaptureApiError(error);
+  if (typed.code === "design_study_title_required") return "capture.designStudy.titleRequired";
+  if (typed.code === "design_study_unavailable") return "capture.designStudy.unavailable";
+  if (typed.status === 404) return "capture.designStudy.sourceUnavailable";
+  if (typed.status === 401) return "capture.error.auth";
+  if (typed.status === 403) {
+    return typed.code.includes("scope")
+      ? "capture.error.forbiddenScope"
+      : "capture.error.forbidden";
+  }
+  if (typed.status === 409) return "capture.error.conflict";
+  if (typed.status === 429) return "capture.error.rateLimited";
+  if (typed.status === 400 || typed.status === 422) return "capture.error.designStudyValidation";
+  if (typed.status !== null && typed.status >= 500) return "capture.error.designStudyServer";
+  if (
+    typed.status === 0 ||
+    typed.status === null ||
+    typed.code === "network_error" ||
+    typed.code === "offline" ||
+    typed.code === "timeout"
+  ) {
+    return "capture.error.designStudyNetwork";
+  }
+  return "capture.error.designStudyGeneric";
+}
+
+export function designStudyErrorLabel(
+  t: (key: CaptureMessageKey, params?: CaptureMessageParams) => string,
+  error: unknown,
+): string {
+  return t(designStudyErrorKey(error), captureErrorParams(error));
 }
 
 export function isRetryableCaptureError(error: unknown): boolean {

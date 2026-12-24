@@ -824,3 +824,10 @@ code {
     animation: none !important;
   }
 }
+
+#chat-log {
+  max-height: 16rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

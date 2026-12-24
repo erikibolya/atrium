@@ -21,6 +21,10 @@ export interface HubPermissions {
   canStopRun: boolean;
   canProposeKnowledge: boolean;
   canApproveKnowledge: boolean;
+  canReadEnvironments: boolean;
+  canManageEnvironments: boolean;
+  canDeployEnvironment: boolean;
+  canApproveEnvironment: boolean;
 }
 
 const NO_PERMISSIONS: HubPermissions = {
@@ -37,6 +41,10 @@ const NO_PERMISSIONS: HubPermissions = {
   canStopRun: false,
   canProposeKnowledge: false,
   canApproveKnowledge: false,
+  canReadEnvironments: false,
+  canManageEnvironments: false,
+  canDeployEnvironment: false,
+  canApproveEnvironment: false,
 };
 
 export function principalHasScope(session: SessionView | null | undefined, scope: string): boolean {
@@ -120,5 +128,20 @@ export function derivePermissions(
       isMember &&
       (session.principal.kind === "session" || principalHasScope(session, "knowledge:propose")),
     canApproveKnowledge: mutatingAllowed && isManager && humanSession,
+    canReadEnvironments:
+      session.principal.kind === "session" || principalHasScope(session, "environment:read"),
+    canManageEnvironments:
+      mutatingAllowed &&
+      isManager &&
+      (session.principal.kind === "session" || principalHasScope(session, "environment:manage")),
+    canDeployEnvironment:
+      mutatingAllowed &&
+      isMember &&
+      (session.principal.kind === "session" || principalHasScope(session, "environment:deploy")),
+    canApproveEnvironment:
+      mutatingAllowed &&
+      isManager &&
+      humanSession &&
+      (session.principal.kind === "session" || principalHasScope(session, "environment:approve")),
   };
 }

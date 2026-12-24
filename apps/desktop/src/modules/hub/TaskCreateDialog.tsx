@@ -23,7 +23,8 @@ import type {
   TaskView,
 } from "./types";
 
-const TASK_KINDS: TaskKind[] = ["implementation", "design_study", "audit", "visual_task"];
+// Design studies are decoupled Studio entities created via auto-start generation, never tasks.
+const TASK_KINDS: TaskKind[] = ["implementation", "audit", "visual_task"];
 const MAX_ATTACHMENTS = 5;
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const MAX_TOTAL_ATTACHMENT_BYTES = 10 * 1024 * 1024;

@@ -1,5 +1,12 @@
 # Atrium v1 wire artifacts (`docs/api`)
 
+Membership POST and PATCH support `require_task_approval: true`. The granting account
+becomes `task_approver_id`. Omission on PATCH preserves the setting. Future submissions
+via intake or Capture return `task.status = backlog` even when immediate dispatch was
+requested. The designated account uses `POST /api/v1/tasks/{id}/queue` to approve.
+Changing membership does not release existing submissions. The project merge policy
+is independent of this check.
+
 See [Operator setup](../HEADLESS.cs.md) for project-scoped REST and MCP access.
 
 These files are **generated and committed** from `crates/atrium-contracts` (P1-07). They are the

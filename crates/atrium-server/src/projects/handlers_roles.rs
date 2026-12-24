@@ -9,6 +9,9 @@
 
 use atrium_contracts::common::{Metadata, PageQuery};
 use atrium_contracts::ids::{ProjectId, RoleId};
+use atrium_contracts::model_defaults::{
+    format_model_reference, parse_model_reference, validate_variant_value,
+};
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::ValidationIssue;
 use axum::Router;
@@ -71,6 +74,23 @@ pub struct RoleExtView {
     /// Optional model reference.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Effective full model reference (`provider/id` or `provider/id#variant`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_model: Option<String>,
+    /// Effective base model reference without any `#variant` suffix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_model_name: Option<String>,
+    /// Effective model variant when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_model_variant: Option<String>,
+    /// Effective model variant when configured (alias of `effective_model_variant`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_variant: Option<String>,
+    /// Source layer that supplied the effective model (`agent`, `team_role`, `project_role`,
+    /// `global_default` or `worker_default`).
+    pub effective_model_source: String,
+    /// Source layer alias of `effective_model_source`.
+    pub effective_source: String,
     /// System prompt.
     pub prompt: String,
     /// Permission policy JSON object.
@@ -117,9 +137,12 @@ pub struct CreateRoleBody {
     /// Optional agent name.
     #[serde(default)]
     pub agent_name: Option<String>,
-    /// Optional model reference.
+    /// Optional model reference (`provider/id` or `provider/id#variant`).
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional model variant separate from the model reference.
+    #[serde(default)]
+    pub variant: Option<String>,
     /// Optional system prompt.
     #[serde(default)]
     pub prompt: Option<String>,
@@ -150,6 +173,9 @@ pub struct UpdateRoleBody {
     /// New model reference; explicit `null` clears it.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub model: Option<Option<String>>,
+    /// New model variant; explicit `null` clears it, omitted keeps it.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub variant: Option<Option<String>>,
     /// New system prompt.
     #[serde(default)]
     pub prompt: Option<String>,
@@ -224,6 +250,7 @@ fn validate_role_fields(
     description: Option<Option<&str>>,
     agent_name: Option<&str>,
     model: Option<Option<&str>>,
+    variant: Option<Option<&str>>,
     prompt: Option<&str>,
     permissions: Option<&Metadata>,
     issues: &mut Vec<ValidationIssue>,
@@ -266,12 +293,37 @@ fn validate_role_fields(
     }
     if let Some(Some(model)) = model {
         let trimmed = model.trim();
-        if trimmed.chars().count() > 200 {
+        if trimmed.is_empty() {
+            issues.push(ValidationIssue::body(
+                "/model",
+                "required",
+                "Must not be blank; use null to clear it.",
+            ));
+        } else if trimmed.chars().count() > 200 {
             issues.push(ValidationIssue::body(
                 "/model",
                 "too_long",
                 "Must be at most 200 characters.",
             ));
+        } else {
+            let normalized = crate::projects::normalize_model_reference(Some(trimmed))
+                .unwrap_or_else(|| trimmed.to_owned());
+            if let Err(message) = parse_model_reference(&normalized) {
+                issues.push(ValidationIssue::body("/model", "invalid_format", message));
+            }
+        }
+    }
+    if let Some(Some(variant)) = variant {
+        if variant.trim().is_empty() {
+            issues.push(ValidationIssue::body(
+                "/variant",
+                "required",
+                "Variant must not be empty; use null to clear it.",
+            ));
+        } else {
+            let mut variant_issues = Vec::new();
+            validate_variant_value("/variant", variant, &mut variant_issues);
+            issues.extend(variant_issues);
         }
     }
     if let Some(prompt) = prompt
@@ -289,6 +341,7 @@ fn validate_role_fields(
 async fn role_team_and_count(
     conn: &mut PgConnection,
     role: &RoleRow,
+    teams: Option<&[Uuid]>,
 ) -> ApiResult<(Option<String>, u64)> {
     let team_name: Option<String> = match role.team_id {
         Some(team_id) => sqlx::query_scalar("SELECT name FROM teams WHERE id = $1")
@@ -300,20 +353,35 @@ async fn role_team_and_count(
     };
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM agent_instances a \
-         WHERE a.project_id = $1 AND (a.role_id = $2 OR (a.role_id IS NULL AND a.role_key = $3))",
+         WHERE a.project_id = $1 AND (a.role_id = $2 OR (a.role_id IS NULL AND a.role_key = $3)) \
+         AND ($4::uuid[] IS NULL OR a.team_id=ANY($4))",
     )
     .bind(role.project_id)
     .bind(role.id)
     .bind(&role.key)
+    .bind(teams)
     .fetch_one(&mut *conn)
     .await
     .map_err(|error| database_error(&error))?;
     Ok((team_name, u64::try_from(count).unwrap_or(0)))
 }
 
-async fn role_ext_view(conn: &mut PgConnection, role: &RoleRow) -> ApiResult<RoleExtView> {
+async fn role_ext_view(
+    conn: &mut PgConnection,
+    role: &RoleRow,
+    teams: Option<&[Uuid]>,
+) -> ApiResult<RoleExtView> {
     let base = role.to_view()?;
-    let (team_name, agent_count) = role_team_and_count(conn, role).await?;
+    let (team_name, agent_count) = role_team_and_count(conn, role, teams).await?;
+    let selection = crate::model_defaults::resolve_role_model_in(
+        conn,
+        role.project_id,
+        role.team_id,
+        Some(role.key.as_str()),
+    )
+    .await?;
+    let effective_model = selection.full_reference();
+    let effective_model_source = selection.source.as_str().to_owned();
     Ok(RoleExtView {
         id: base.id,
         project_id: base.project_id,
@@ -327,6 +395,12 @@ async fn role_ext_view(conn: &mut PgConnection, role: &RoleRow) -> ApiResult<Rol
         team_name,
         agent_name: role.agent_name.clone(),
         model: role.model.clone(),
+        effective_model,
+        effective_model_name: selection.model.clone(),
+        effective_model_variant: selection.variant.clone(),
+        effective_variant: selection.variant,
+        effective_model_source: effective_model_source.clone(),
+        effective_source: effective_model_source,
         prompt: role.prompt.clone(),
         permissions: role.permissions.clone(),
         agent_count,
@@ -382,6 +456,10 @@ async fn list_roles(
         .map_err(|error| database_error(&error))?;
     authorize_read(&mut connection, project_id, &actor, Capability::RoleRead).await?;
     let (query, team_id, scope, role_key) = parse_role_list_query(request.uri())?;
+    if team_id.is_some() && !principal.allows_team(team_id) {
+        return Err(ApiError::not_found());
+    }
+    let teams = principal.allowed_team_ids();
     let limit = query
         .effective_limit()
         .map_err(|issue| query_validation_failed(vec![issue]))?;
@@ -404,6 +482,12 @@ async fn list_roles(
     builder
         .push_bind(project_id)
         .push(" AND r.status = 'active'");
+    if let Some(grants) = &teams {
+        builder
+            .push(" AND (r.team_id IS NULL OR r.team_id = ANY(")
+            .push_bind(grants.clone())
+            .push("))");
+    }
     if let Some(team_id) = team_id {
         builder.push(" AND r.team_id = ").push_bind(team_id);
     }
@@ -446,7 +530,7 @@ async fn list_roles(
             created_at: role.created_at,
             id: role.id,
         });
-        items.push(role_ext_view(&mut connection, &role).await?);
+        items.push(role_ext_view(&mut connection, &role, teams.as_deref()).await?);
     }
     let next_cursor = if has_more {
         last_position
@@ -486,6 +570,7 @@ async fn create_role(
         body.description.as_deref().map(Some),
         body.agent_name.as_deref(),
         body.model.as_deref().map(Some),
+        body.variant.as_deref().map(Some),
         body.prompt.as_deref(),
         body.permissions.as_ref(),
         &mut issues,
@@ -522,12 +607,39 @@ async fn create_role(
         .map(str::trim)
         .unwrap_or("")
         .to_owned();
-    let model = body
+    let model = match body
         .model
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_owned);
+    {
+        Some(value) => {
+            let normalized = crate::projects::normalize_model_reference(Some(value))
+                .unwrap_or_else(|| value.to_owned());
+            let parsed = parse_model_reference(&normalized).map_err(|message| {
+                body_validation_failed(vec![ValidationIssue::body(
+                    "/model",
+                    "invalid_format",
+                    message,
+                )])
+            })?;
+            let variant = body
+                .variant
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_owned)
+                .or(parsed.variant);
+            Some(format_model_reference(&parsed.model, variant.as_deref()))
+        }
+        None => None,
+    };
+    if body.variant.is_some() && model.is_none() {
+        return Err(body_validation_failed(vec![ValidationIssue::body(
+            "/variant",
+            "required",
+            "Provide model when setting variant.",
+        )]));
+    }
     let prompt = body.prompt.clone().unwrap_or_default();
     let permissions = body.permissions.clone().unwrap_or_default();
     sqlx::query(
@@ -569,7 +681,7 @@ async fn create_role(
         .acquire()
         .await
         .map_err(|error| database_error(&error))?;
-    let view = role_ext_view(&mut conn, &role).await?;
+    let view = role_ext_view(&mut conn, &role, principal.allowed_team_ids().as_deref()).await?;
     json_ok(&view, Some(BASELINE_REVISION))
 }
 
@@ -618,6 +730,7 @@ async fn update_role(
         body.description.as_ref().map(|value| value.as_deref()),
         body.agent_name.as_deref(),
         body.model.as_ref().map(|value| value.as_deref()),
+        body.variant.as_ref().map(|value| value.as_deref()),
         body.prompt.as_deref(),
         body.permissions.as_ref(),
         &mut issues,
@@ -639,6 +752,7 @@ async fn update_role(
         || body.description.is_some()
         || body.agent_name.is_some()
         || body.model.is_some()
+        || body.variant.is_some()
         || body.prompt.is_some()
         || body.permissions.is_some()
         || body.required_capabilities.is_some();
@@ -653,7 +767,7 @@ async fn update_role(
         return Err(body_validation_failed(issues));
     }
     let has_description = body.description.is_some();
-    let has_model = body.model.is_some();
+    let has_model = body.model.is_some() || body.variant.is_some();
     let has_permissions = body.permissions.is_some();
     let mut changed_fields = Vec::new();
     if body.name.is_some() {
@@ -689,13 +803,38 @@ async fn update_role(
         .agent_name
         .as_deref()
         .map_or_else(|| role.agent_name.clone(), |value| value.trim().to_owned());
-    let model = match body.model {
-        Some(value) => value
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned),
-        None => role.model.clone(),
+    let model = {
+        let mut next = match body.model {
+            Some(value) => value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            None => role.model.clone(),
+        };
+        if let Some(value) = next.as_deref() {
+            let normalized = crate::projects::normalize_model_reference(Some(value))
+                .unwrap_or_else(|| value.to_owned());
+            let parsed = parse_model_reference(&normalized).map_err(|message| {
+                body_validation_failed(vec![ValidationIssue::body(
+                    "/model",
+                    "invalid_format",
+                    message,
+                )])
+            })?;
+            let variant = match &body.variant {
+                Some(inner) => inner.clone(),
+                None => parsed.variant,
+            };
+            next = Some(format_model_reference(&parsed.model, variant.as_deref()));
+        } else if let Some(Some(_)) = &body.variant {
+            return Err(body_validation_failed(vec![ValidationIssue::body(
+                "/model",
+                "required",
+                "Provide model when setting or clearing a variant.",
+            )]));
+        }
+        next
     };
     let prompt = body.prompt.clone().unwrap_or_else(|| role.prompt.clone());
     let permissions = body
@@ -742,7 +881,7 @@ async fn update_role(
         .acquire()
         .await
         .map_err(|error| database_error(&error))?;
-    let view = role_ext_view(&mut conn, &updated).await?;
+    let view = role_ext_view(&mut conn, &updated, principal.allowed_team_ids().as_deref()).await?;
     json_ok(&view, Some(BASELINE_REVISION))
 }
 

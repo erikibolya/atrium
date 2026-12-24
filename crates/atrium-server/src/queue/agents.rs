@@ -19,6 +19,8 @@ use crate::queue::model::TaskRecord;
 /// SQL predicate appended to the queued-command candidate query (`c` = `worker_commands`,
 /// `t` = `tasks`, `$3` = claim time). Mirrors [`assign_agent_for_task_in_tx`].
 ///
+/// A task without an explicit team occupies the selected agent's team only. Legacy runs
+/// with neither team still count against every matching role, as before.
 /// Roleless tasks are left ungated (legacy unassigned behavior). Role tasks require either zero
 /// active agents in the project (legacy unassigned fallback) or both project-wide total capacity
 /// and role-level capacity headroom.
@@ -61,7 +63,7 @@ pub(crate) const CANDIDATE_AGENT_CAPACITY_SQL: &str = concat!(
     "             WHERE rt.project_id = t.project_id AND rt.deleted_at IS NULL ",
     "               AND r.status IN ('starting', 'running', 'waiting_for_approval') ",
     "               AND rt.role_key = t.role_key ",
-    "               AND (t.team_id IS NULL OR rt.team_id IS NULL OR rt.team_id = t.team_id))",
+    "               AND (t.team_id IS NULL OR COALESCE(r.agent_team_id, rt.team_id) IS NULL OR COALESCE(r.agent_team_id, rt.team_id) = t.team_id))",
     "      )",
     "    )",
     "  )",
@@ -106,8 +108,8 @@ impl AgentAssignment {
 /// - Role tasks additionally require role-level capacity (active agents matching role/team >
 ///   active runs for tasks of that role/team).
 /// - Candidate order is deterministic: matching permanent agents first, then temporary boost
-///   agents, each ordered by team match, creation time and id; agents with an active run are
-///   skipped (also enforced by partial unique indexes on `runs`).
+///   agents. Prefer a team match and explicit model, then stable desk order. Agents with an
+///   active run are skipped (also enforced by partial unique indexes on `runs`).
 ///
 /// # Errors
 ///
@@ -185,7 +187,7 @@ pub(crate) async fn assign_agent_for_task_in_tx(
               WHERE rt.project_id = $1 AND rt.deleted_at IS NULL \
                 AND r.status IN ('starting', 'running', 'waiting_for_approval') \
                 AND rt.role_key = $3 \
-                AND ($4::uuid IS NULL OR rt.team_id IS NULL OR rt.team_id = $4)) \
+                AND ($4::uuid IS NULL OR COALESCE(r.agent_team_id, rt.team_id) IS NULL OR COALESCE(r.agent_team_id, rt.team_id) = $4)) \
               AS role_used",
     )
     .bind(task.project_id)
@@ -213,7 +215,9 @@ pub(crate) async fn assign_agent_for_task_in_tx(
                WHERE r.agent_id = a.id \
                  AND r.status IN ('starting', 'running', 'waiting_for_approval') \
            ) \
-         ORDER BY CASE WHEN a.team_id = $3 THEN 0 ELSE 1 END, a.created_at ASC, a.id ASC \
+         ORDER BY (a.team_id IS NOT DISTINCT FROM $3) DESC, \
+                  (a.model IS NOT NULL AND btrim(a.model) <> '') DESC, \
+                  a.system_managed DESC, a.desk_index ASC NULLS LAST, a.created_at ASC, a.id ASC \
          LIMIT 1",
     )
     .bind(task.project_id)
@@ -238,7 +242,7 @@ pub(crate) async fn assign_agent_for_task_in_tx(
                WHERE r.temporary_agent_id = ta.id \
                  AND r.status IN ('starting', 'running', 'waiting_for_approval') \
            ) \
-         ORDER BY ta.created_at ASC, ta.id ASC \
+         ORDER BY (b.team_id IS NOT DISTINCT FROM $4) DESC, ta.created_at ASC, ta.id ASC \
          LIMIT 1",
     )
     .bind(task.project_id)

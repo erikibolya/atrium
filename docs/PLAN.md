@@ -5,7 +5,10 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
 
 ## Working model
 
-- [ ] Desktop 0.1.2 Windows x64 preview: validate the installer and publish checksums.
+- [x] Verify project-specific, pre-dispatch task approval in production (held intake in Backlog with zero attempts).
+- [ ] Verify the compact roster, task author, and Approvals tab with the updated Windows client and server.
+
+- [x] Desktop 0.1.2 Windows x64 preview: validate the installer and published checksums.
 
 - [x] [Headless access](HEADLESS.cs.md): CLI HTTPS, MCP project check, loop control
   and daily token limits tested locally.
@@ -247,6 +250,253 @@ Deferred: P9-12 Pixel Office/live roster UI. P9-13 optional runtime/UX extras ar
 resources + single-agent get, per-worker hardware profile UI, deterministic hiring calculator,
 worker live OpenCode probe, task-scoped remediation chat and shared native provider adapter for
 role drafts/chat (provider disabled by default). See P9.md.
+
+### P9 — Design Studio decoupling, AI generation and regression coverage (verified slices)
+
+Acceptance: Design Studio studies are independent of board/backlog tasks, auto-approve their brief
+and request deterministic AI generation of 2-3 variants; a human approves one variant to create and
+queue one linked implementation task; design branches never automerge; legacy studies with backing
+tasks stay readable and hidden from board projections; infrastructure failures/retries, project
+isolation, secret redaction and the authoritative activity rail projection (including live SSE
+updates) are regression-tested against real PostgreSQL and a fake worker/OpenCode path.
+
+Tasks:
+- [x] **P9-08 Decoupled Design Studio study lifecycle**: `task_id = NULL` studies with auto-approved
+  brief and automatic generation request; legacy `DesignStudy` tasks preserved and hidden from
+  board/task/needs-attention projections; human variant approval creates/queues one linked
+  Implementation handoff task idempotently and never enqueues a merge; cancelled/superseded
+  auto-generation is not counted as failed; activity rail projection; supervisor generation
+  trigger. Verified by `crates/atrium-server/tests/p9_08_design_study_lifecycle.rs`.
+- [x] **P9-09 Deterministic AI variant generation**: worker `design.generate` with fake OpenCode and
+  real isolated git branch/commit provenance, 2-3 sanitized previews, preview serving, human
+  selection, regeneration into a new round, infrastructure-vs-task failure classification and
+  retry budget, project isolation, redaction, failed-attempt worktree cleanup and rerunnable
+  migrations. Verified by server/worker `tests/p9_09_design_generation.rs`.
+- [x] **P9-10 Cross-cutting Design Studio regression coverage & docs**:
+  Capture-to-handoff real-Postgres + fake-worker/SSE workflow, live authoritative activity rail
+  projection, no board/backlog task before approval, linked implementation task creation/queueing
+  without merge, infrastructure failure/retry preserving attempts, project isolation and persisted
+  secret-redaction scan across events, audits, captures, studies, variants, generation jobs,
+  handoffs, commands, tasks, artifacts, decisions and comments; legacy migration readability and
+  hidden backing-task compatibility covered by `p9_08_design_study_lifecycle.rs`; shared
+  `ActivityRail` badge live update/accessibility test. Automated coverage (real PostgreSQL + fake
+  worker; executed by CI's PostgreSQL workspace job):
+  `crates/atrium-server/tests/p9_10_design_studio_e2e.rs` (2 tests), `p9_08` (4 tests),
+  server/worker `p9_09_design_generation.rs` (11 + 5 tests, including pre-dispatch cancellation
+  preserving the round `source_ref`), and `packages/ui` suite: 7 files, 53 tests, including
+  `tests/shell.test.tsx` 15 tests for ActivityRail badge live update/removal/accessibility.
+  Desktop Design Studio, Capture→study and activity-rail suites: 9 files, 87 tests:
+  `p6_04_studio_api.test.ts` (4), `p6_04_studio_generation.test.tsx` (4),
+  `p6_04_studio_decisions.test.tsx` (12), `p6_04_studio_views.test.tsx` (9),
+  `p6_04_studio_preview.test.tsx` (12), `p5_05_capture_ui.test.tsx` (16),
+  `p6_05_runtime_wiring.test.tsx` (8), `activity-rail.test.tsx` (13),
+  `reconcile.test.ts` (9). Desktop runtime-shell live rail-badge wiring is covered by
+  `activity-rail.test.tsx` and Capture→study UI wiring by `p6_05_runtime_wiring.test.tsx`
+  alongside the server activity/SSE feed and shared `ActivityRail` behavior above.
+- [x] **Studio discovery and API (local)**: find failed generations by title and status,
+  retry from the detail view, and ignore late pages when the project or filter changes.
+  Export the registered study, job, human decision, Brief link and preview routes in OpenAPI.
+- [x] **Study creation retries (local)**: replay the same authorized study after a lost
+  response from Studio, Brief or Capture. Retain the Studio draft in the current window,
+  require confirmation before discarding it, and ignore responses for a previous selection.
+- [x] **Studio preview regression (local)**: `test:studio` exercises study creation, a failed
+  first draft, human retry, authenticated HTML/CSS previews, comparison, regeneration and round
+  history in Chrome against a real worker and PostgreSQL. Only the model response is scripted.
+  The sanitizer now consumes the closing delimiter of HTML/SVG declarations so the artifact
+  store can identify documents by their bytes.
+- [ ] **Studio deployment validation**: verify migrated studies, the packaged renderer,
+  active worker capabilities and authorized provider access on the deployment before closing
+  the operational task. Keep review and approval human-only.
+- [x] **AT-S16 Environment Management**: project-scoped alpha/beta/production/custom environments
+  with additive contracts, pure core state machines/guards (alpha auto only for reviewed default
+  branch commits after confirmed checkout sync with idempotency; beta immutable candidate
+  manifests selecting done tasks/merge commits with conflict/test checks, server-authoritative
+  persisted verification/review evidence and contiguous merge-history validation at freeze and
+  promotion; production never automatic and only explicit human owner/manager approval of the
+  latest current stable beta snapshot with durable distinct-approver thresholds
+  (`required_approvals` 1–10) and no provider dispatch below threshold; rollback to previous
+  succeeded deployment that supersedes the live deployment only after provider/CI confirms the
+  restored commit, so failed rollbacks preserve current state and task visibility, with idempotent
+  replay that cannot mutate current state; concurrency/revision/invalid-transition guards;
+  current deployment evidence bound to immutable dispatch identity plus the environment's
+  configured destination so destination edits clear persisted current evidence, exclude old
+  destination deployments from rollback choices and reject direct rollback to them with zero
+  provider dispatch while preserving rollback for matching destinations, and complete
+  configuration-change auditing records every field's safe before/after values; alpha provider
+  `ref` bound to the actual synchronized branch; per-environment and per-deferred-commit alpha auto-deploy savepoint
+  isolation with visible failed deployments/timeline/audit on idempotency conflicts or
+  recoverable SQL failures, subsequent pending commits progressing, and non-duplicating replay;
+  server background reconciliation sweeping active dispatched deployments and draining deferred
+  alpha commits unattended, with transient status-observation outages (transport unavailable,
+  timeout/rate-limit/5xx) recorded as visible timeline/audit observations that keep the deployment
+  active instead of producing false terminal failures; contradictory provider success evidence
+  (conflicting status/conclusion/boolean/error fields) fails closed before any succeeded transition
+  and latest stable beta selection follows authoritative append-only confirmation event ordering;
+  desktop deployment timeline sorts events oldest-first by id and renders transient status
+  observations as non-terminal localized notices, and timeline/beta-candidate query failures
+  render localized EN/CS error states with retry instead of empty states; non-2xx provider poll
+  response statuses are classified through the same transient/terminal observation rules; the
+  bounded timeline API returns the newest 500 events (still ascending by id) so recent activity
+  beyond 500 total events remains visible),
+  PostgreSQL migrations `0057_environments.sql`, append-only
+  `0058_environment_production_approvals.sql`,
+  `0059_environment_pending_alpha_deployments.sql` (distinct alpha commits retained while active
+  and dispatched FIFO after terminal status),
+  `0060_environment_manifest_capacity.sql` (candidate manifests and deployment snapshots accept
+  large contiguous prefixes; core/contracts candidate validation has no fixed lifetime merge
+  history task-count ceiling, with SSE event task attribution bounded for payload safety) and
+  `0061_environment_pending_alpha_sequence.sql` (monotonic queue sequence for deterministic FIFO
+  alpha draining) and `0062_environment_policy_lane_guards.sql` (approval policy production-only
+  DB invariant) and
+  `0063_environment_production_immutability_and_dispatch_claims.sql` (database trigger forbidding
+  any production kind reclassification plus autonomously committed provider dispatch claims for
+  replay-safe fail-closed dispatch across transaction/commit failures) and
+  `0064_environment_secret_bindings.sql` (owner/admin-authorized project + provider + secret_ref +
+  destination bindings) and
+  `0065_environment_candidate_composition.sql` (deterministic composition request digest +
+  exact composed commit SHA/tree SHA/immutable artifact digest/provider persisted on candidates) and
+  `0066_environment_production_approval_replay.sql` (production approval request replay key per
+  distinct approver);
+  existing dev migrations `0032`–`0036` including dev-synced
+  `0056_project_loop_configuration_pause.sql` remain unchanged and environment migrations are
+  additive `0037`–`0046`, covered by real-PostgreSQL fresh-install and dev-upgrade compatibility
+  tests),
+  provider-delegated candidate composition/tests over the actual selected base/head source
+  commits before freeze (composition conflicts/failed tests/source mismatches/missing identity/
+  unproven baseline/unverified ancestry rejected before candidate/deployment persistence or
+  deployment dispatch; baseline is the proven persisted project baseline or selected predecessor
+  commit and provider reports must echo it plus verified ancestor evidence; beta promotion,
+  production approval/rollback and task summaries all use the frozen composed identity, verified
+  ancestry and selected contents; task environment membership follows verified commit ancestry
+  from persisted merge evidence and fails closed when ancestry evidence is missing or tampered), project-scoped audited HTTP API + RBAC
+  (`environment:read/deploy/approve/manage`, PAT scopes, worker tokens denied), isolated provider
+  adapter with fake + signed Gitea Actions/Watchtower-like fixture where success requires exact
+  commit/tag confirmation bound to the exact dispatched provider handle/run and secrets never
+  persist (provider config whitelist/URL validation, sanitized provider-returned run URLs,
+  namespaced secret resolver, owner-authorized `environment_secret_bindings` enforced at
+  environment create/update and before every provider dispatch/refresh/cancel (owner/admin-only
+  binding management, cross-project and destination isolation, fail-closed revocation), isolated
+  test registry, beta candidate selection resolves persisted run base-commit prerequisites so
+  dependent predecessors must be included (rejected before dispatch) while independent later tasks
+  can be selected without unrelated earlier tasks, with legacy/unknown bases failing closed and no
+  lifetime merge-history ceiling, alpha immediate and deferred dispatch
+  fail closed unless the exact checkout-sync task/run has persisted done-task merge evidence,
+  passing verification and latest approved review (missing/rejected review never dispatches),
+  production eligibility bound to the
+  deployment snapshot's original `environment_kind = "beta"` so reclassifying a previously
+  deployed custom environment can never establish production eligibility, rollback snapshots
+  preserve the target deployment's original `environment_kind` provenance (so rollback cannot
+  launder custom/alpha deployments into stable beta), candidate requests fail
+  closed on unverified or noncontiguous facts, dispatch
+  run correlation required and dispatch persistence
+  failure recovered to a durable failed deployment without duplicate triggers), approval-pending
+  production refresh closed (409 for every queued pre-dispatch row regardless of mutable snapshot
+  flags/thresholds, no provider poll), production kind immutable across reclassification in both
+  directions via pure core guard, service conflict and migration 0043 database trigger (no
+  custom/beta/alpha environment can become production with or without deployment history and
+  production cannot be downgraded), approval policy explicitly disallowed outside production in
+  core/contracts/service + migration 0042 + desktop form (including contract PATCH kind/policy
+  pair validation and service required-approvals validation) so unsupported approval gates never
+  silently behave as manual deployment, provider dispatch claims committed before external
+  triggers so transaction/commit failures fail closed without duplicate provider requests, alpha
+  auto-dispatch and pending drain bound to the actual synchronized checkout-sync branch/ref equal
+  to the project non-protected default branch and environment target branch, rollback
+  re-authorizing inside the locked environment transaction so a
+  concurrent kind reclassification cannot bypass production approval/human-session requirements,
+  provider poll/cancel binding credentials and signed requests to the exact dispatched destination
+  (immutable dispatch-identity handle snapshot rejects rewritten destinations even when mutable
+  config matches; config changes/tampered handles fail closed; Debug output redacts credential
+  headers), cancellation terminalizing only on a provider-confirmed report (pending/queued cancel
+  responses return `409 conflict`, negative/error responses, contradictory status fields and
+  mismatched provider run/deployment/commit/tag/image identities fail closed, and none marks the
+  deployment `cancelled` or drains pending alpha commits), with
+  distinct alpha pending commits drained FIFO before newer syncs, configuration changes invalidating pending
+  multi-approval production requests, frozen production confirmation targets validated against the
+  immutable snapshot plus frozen destination environment revision in desktop confirmations, fresh
+  approvals after cancellation without an explicit idempotency key, production replay identity
+  bound to the immutable beta deployment id with explicit-key and implicit-key retry-lineage
+  replay checked before active/stale guards and the frozen destination revision check (including
+  per-approver multi-approval replay keys, original frozen revision after success, mixed
+  explicit-first/no-key-later multi-approval replay after success, and repeated requests after a
+  successful implicit-key retry replaying that retry), and failed/cancelled/
+  rolled-back implicit-key retries creating fresh deployments,
+  failed/cancelled rollback attempts retryable for the same target, live-vs-latest environment list
+  state, provider confirmation bound to the append-only dispatch run/image record, and candidate
+  task membership bound to the actual confirmed candidate head commit, SSH
+  `ssh://user@host:port/path` URL validation fix with
+  regression tests, checkout-sync needs-attention visibility forcing task deployment summaries to
+  not present tasks as deployed, task attribution bound to persisted merge evidence across manual
+  triggers/checkout sync/candidate manifests, current-snapshot task deployment visibility across
+  superseding deployments and rollback lineage, environment deployment events carrying
+  `task_id`/`task_ids` for SSE task-summary reconciliation, desktop Hub "Environments / Prostředí" tab
+  (list/add/edit with Gitea and generic webhook status/cancel/image configuration/beta
+  picker paginating done tasks beyond the first 100/production confirmation/rollback/SSE), and
+  runbook `docs/runbooks/environments.md`.
+  Verified by core/contract/provider tests and `at_s16_environments_http.rs` +
+  `at-s16-environments.test.tsx` suites (real PostgreSQL + isolated provider; no live
+  deployment).
+
+## Local worker integration
+
+- [x] **Desktop updates (local)**: check from Settings or the tray in Czech and English.
+  Exercise signed discovery and cancellation through native IPC, protect hidden windows,
+  drafts and active transfers. Build a test-signed Windows x64 NSIS package and verify its
+  channel manifest, installer and checksums without installing it. See [desktop release](release/desktop.md).
+- [x] **Restart protection (local)**: preserve model defaults across Settings tabs, veto
+  restart with pending inline edits or a missing reply, and block deep links while frozen.
+- [x] **Settings theme picker (local)**: verify pointer hits, keyboard selection and
+  persisted appearance after reloading in Chrome. See [the regression record](tasks/theme-picker.md).
+- [x] **Workstation preflight (local)**: verify a published release by exact tag, version and
+  SHA-256 from both a mixed cache and the GitHub download. Refuse an in-use desktop.
+- [ ] **Operational rollout**: provision the approved signing key and HTTPS endpoints, run
+  the clean-profile upgrade, and verify the installed and running version on the workstation
+  after each approved release. The local test key cannot be used for distribution.
+- [x] **Capture discussion (local)**: restore private threads, send the selected image
+  with permitted context, and include only manually reviewed documentation in task
+  intake. Exercise cancellation, scope changes, budgets and recovery on PostgreSQL;
+  verify the desktop, extension and isolated OpenCode process with synthetic images.
+  See [Capture discussion](CAPTURE_DISCUSSION.md). A live provider remains opt-in.
+- [x] **Backlog (local)**: separate saved tasks from Queued. Verify an active supervisor
+  leaves saved submissions untouched, the designated approver can admit them, and both
+  languages support saving, reloading, filtering and queueing. Retain the combined view
+  for older servers. Check partial shell metadata, reject mismatched HTTP responses
+  and preserve one banner when switching projects. See [P3-03](tasks/P3.md) and
+  [P6-03](tasks/P6.md).
+- [x] **Board terminology (local)**: show Blocked / Blokované for blocked cards, preserve the
+  `failed` filter, distinguish retryable work and keep the Needs attention view separate.
+- [x] **AT-S12 dispatch (local)**: validate prescribed implementation and reviewer models before
+  claim, persist the exact selected model and team, and scope availability warnings to permitted teams.
+- [x] **Roster and project totals (local)**: open bootstrap and user-created agents from the
+  MCP roster. Include standalone Studio work and private Capture charges in project totals,
+  and scope role capacity, queue counts and costs to the selected team.
+- [x] **Team access (local)**: check the current task team and historical agent and reviewer
+  assignments in REST, MCP, metrics and worker operations. Recheck locked resources on writes,
+  protect hidden task links, and restrict checkout and deletion jobs to project-wide workers.
+- [x] **Stop run (local)**: stop the selected run at the displayed revision, retain evidence and
+  spending, and block the task for explicit requeue. Preserve a newer attempt. Refuse cancellation
+  once a worker has started the merge, including recovery after a lost lease.
+- [x] **Prepared task verification (local)**: [admit one local commit](tasks/verify-existing.md)
+  atomically with a restricted resume. Verify and review without a builder, require human
+  approval, and check both Git heads, the target and the project check through merge and recovery.
+- [x] **Single-task repair (local, scripted models)**: verify a correction after feedback and
+  stop after two identical rejections. Exercise the worker, server and Git without a remote.
+- [x] **Upgrade of queued tasks (local)**: migrate a paused queue from version 45, adopt one
+  lower-priority child and preserve the other 23 commands. Verify that only the approved merge
+  closes the child and its parent. Check missing model handling and pre-session accounting.
+- [x] **Review evidence (local)**: check long Windows checkout paths, compact diffs with oversized
+  context, complete evidence boundaries and the actual check output sent to the reviewer.
+- [x] **Worker tools (local)**: run isolated Rust and Node tests as non-root with clean homes and
+  verify the optional Linux image can build and test an Atrium checkout.
+- [ ] **Live pilot**: reconcile the worker repository, obtain deployment and run approval,
+  then observe one selected task, its actual cost, review evidence and the automatic pause.
+- [x] **AT-S15**: verify version-pinned programmer guards, parser and hook tests,
+  isolated replay, authenticated decisions and PostgreSQL event deduplication. See
+  [the experiment](tasks/AT-S15.md). Guards are disabled by default.
+- [x] **OpenCode V2 roles**: test a clean installation, explicitly named profiles and
+  missing profiles. Exercise the implementation and the separate review session with
+  real OpenCode processes and an isolated scripted provider.
+- [ ] Rebuild and verify the combined Linux worker image with its static renderer and
+  plugin before operational rollout. Real-provider cost and quality remain unmeasured.
 
 ## Cross-cutting workstreams (run throughout)
 

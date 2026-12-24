@@ -24,18 +24,27 @@ use atrium_contracts::domain::{
 use atrium_contracts::ids::Sha256Hash;
 use atrium_contracts::worker::{
     AgentRunStats, CommandError, CommitSummary, GitConflictInfo, MergeRunResult, ReviewerOutcome,
-    RunTaskResult, VerifyEvidence, WorkerArtifactRef,
+    RunTaskFailure, RunTaskResult, VerifyEvidence, WorkerArtifactRef,
 };
 use atrium_core::{ReviewFeedbackLimits, TaskKind};
 use atrium_server::queue::{
-    ClaimContext, ClaimedCommand, CommandCompletionHook, CommandCompletionStatus, CommandKind,
-    CompleteCommandRequest, CompletionOutcome, CreateTaskInput, QueueActor, QueueError,
-    QueueService, QueueTaskRequest,
+    AppendWorkerEventsRequest, ClaimContext, ClaimedCommand, CommandCompletionHook,
+    CommandCompletionStatus, CommandKind, CompleteCommandRequest, CompletionOutcome,
+    CreateTaskInput, ProjectLoopState, QueueActor, QueueError, QueueService, QueueTaskRequest,
+    RenewLeaseRequest, SetProjectLoopStateRequest, WorkerEventInput,
 };
 use atrium_server::runs::RunsCompletionHook;
+use atrium_worker::exec::{CommandRunner, ExecPolicy};
+use atrium_worker::worktree::{
+    CleanupRequest, MergeToDefaultRequest, PrepareRequest, WorktreeConfig, WorktreeError,
+    WorktreeService,
+};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
-use time::OffsetDateTime;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use support::db::migrated_test_db_or_skip;
@@ -238,6 +247,7 @@ fn approve_result(branch: &str, verify_command: &str) -> RunTaskResult {
             summary: Some("Approved".to_owned()),
             failure: None,
             session_id: Some("rev_p06".to_owned()),
+            model: None,
         }),
         failure: None,
         dirty_tree: false,
@@ -291,6 +301,7 @@ fn reviewer_reject_result(
         summary: Some("Changes requested".to_owned()),
         failure: None,
         session_id: Some("rev_p06".to_owned()),
+        model: None,
     });
     result
 }
@@ -419,6 +430,395 @@ async fn assert_no_secret_anywhere(pool: &PgPool, secret: &str) {
             "review feedback leaked secret: {row}"
         );
     }
+}
+
+struct GitFixture {
+    root: PathBuf,
+    repo_root: PathBuf,
+    fixture_home: PathBuf,
+    fixture_tmp: PathBuf,
+    git_exe: PathBuf,
+    git_dir: PathBuf,
+    service: WorktreeService,
+}
+
+impl GitFixture {
+    fn new(label: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("atrium-p206-{label}-{}", Uuid::now_v7().simple()));
+        let repo_root = root.join("repos");
+        let worktree_root = root.join("worktrees");
+        let run_root = root.join("run");
+        let fixture_home = root.join("home");
+        let fixture_tmp = root.join("tmp");
+        for dir in [
+            &repo_root,
+            &worktree_root,
+            &run_root,
+            &fixture_home,
+            &fixture_tmp,
+        ] {
+            fs::create_dir_all(dir).expect("create git fixture dir");
+        }
+        let root = fs::canonicalize(&root).expect("canonical git fixture root");
+        let repo_root = fs::canonicalize(&repo_root).expect("canonical repo root");
+        let worktree_root = fs::canonicalize(&worktree_root).expect("canonical worktree root");
+        let run_root = fs::canonicalize(&run_root).expect("canonical run root");
+        let fixture_home = fs::canonicalize(&fixture_home).expect("canonical home");
+        let fixture_tmp = fs::canonicalize(&fixture_tmp).expect("canonical tmp");
+        let git_exe = find_git_executable();
+        let git_dir =
+            fs::canonicalize(git_exe.parent().expect("git parent")).expect("canonical git dir");
+        let policy = ExecPolicy::builder()
+            .allowed_root(&root)
+            .run_root(&run_root)
+            .path_dir(&git_dir)
+            .build()
+            .expect("exec policy");
+        let runner = CommandRunner::with_direct_sandbox(policy);
+        let service = WorktreeService::new(WorktreeConfig::new(&worktree_root, &repo_root), runner)
+            .expect("worktree service");
+        Self {
+            root,
+            repo_root,
+            fixture_home,
+            fixture_tmp,
+            git_exe,
+            git_dir,
+            service,
+        }
+    }
+
+    fn git_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(&self.git_exe);
+        for (key, value) in [
+            ("core.autocrlf", "false"),
+            ("core.safecrlf", "false"),
+            ("core.fsmonitor", "false"),
+            ("commit.gpgsign", "false"),
+            ("gc.auto", "0"),
+            ("user.name", "Atrium P206 Fixture"),
+            ("user.email", "p206@atrium.invalid"),
+        ] {
+            command.arg("-c").arg(format!("{key}={value}"));
+        }
+        command.args(args);
+        command.current_dir(cwd);
+        command.env_clear();
+        command.env("PATH", &self.git_dir);
+        command.env("HOME", &self.fixture_home);
+        command.env("TMPDIR", &self.fixture_tmp);
+        command.env("TMP", &self.fixture_tmp);
+        command.env("TEMP", &self.fixture_tmp);
+        command.env("LC_ALL", "C");
+        command.env("GIT_CONFIG_NOSYSTEM", "1");
+        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        command.stdin(Stdio::null());
+        command
+    }
+
+    fn git_ok(&self, cwd: &Path, args: &[&str]) -> String {
+        let output = self
+            .git_command(cwd, args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run fixture git");
+        assert!(
+            output.status.success(),
+            "fixture git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn init_repo(&self, project_id: &str) -> PathBuf {
+        let repo = self.repo_root.join(project_id);
+        fs::create_dir_all(&repo).expect("create repo");
+        self.git_ok(&repo, &["init", "-b", "dev"]);
+        fs::write(repo.join("README.md"), "initial\n").expect("write readme");
+        self.git_ok(&repo, &["add", "README.md"]);
+        self.git_ok(&repo, &["commit", "-m", "initial commit"]);
+        repo
+    }
+
+    fn head_of(&self, repo: &Path, reference: &str) -> String {
+        self.git_ok(repo, &["rev-parse", &format!("{reference}^{{commit}}")])
+            .trim()
+            .to_owned()
+    }
+
+    fn branch_exists(&self, repo: &Path, branch: &str) -> bool {
+        self.git_command(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+    }
+}
+
+fn find_git_executable() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(format!("git{}", std::env::consts::EXE_SUFFIX));
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("git executable not found in PATH");
+}
+
+impl Drop for GitFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_waiting_for_approval_captures_new_merge() {
+    let Some(db) = migrated_test_db_or_skip("cancel_approval_race").await else {
+        return;
+    };
+    let pool = db.pool();
+    let service = QueueService::new(pool.clone());
+    let account = seed_account(pool, "race@example.test").await;
+    let project = seed_project(
+        pool,
+        "race",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker = seed_worker(pool, "race-worker").await;
+    let task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Race",
+        at(0),
+    )
+    .await;
+    let claimed = claim_next(&service, worker, project, at(1), &[CommandKind::RunTask]).await;
+    let run = claimed.run.as_ref().unwrap().id;
+    let request = atrium_server::queue::CancelTaskRequest {
+        task_id: task,
+        expected_revision: None,
+        reason: None,
+        actor: QueueActor::User(account),
+        now: at(3),
+    };
+    // Hold the task until delivery owns the command and cancellation is queued behind it.
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE")
+        .bind(task)
+        .execute(barrier.as_mut())
+        .await
+        .unwrap();
+    let hook = RunsCompletionHook::new();
+    let approve = || {
+        complete_run_task(
+            &service,
+            &hook,
+            &claimed,
+            CommandCompletionStatus::Succeeded,
+            Some(approve_result(&format!("atrium/task-{task}"), "verify.sh")),
+            None,
+            Some(sample_usage()),
+            vec![],
+            at(2),
+        )
+    };
+    let (completion, cancelled, ()) = tokio::join!(
+        approve(),
+        async {
+            support::db::wait_for_lock_wait(pool, "FROM tasks", None, "completion").await;
+            service.cancel_task(&request).await.unwrap()
+        },
+        async {
+            support::db::wait_for_lock_wait(pool, "FROM worker_commands", None, "cancel").await;
+            barrier.commit().await.unwrap();
+        },
+    );
+    assert!(!completion.unwrap().replayed);
+    assert_eq!(cancelled.cancelled_commands.len(), 1);
+    let merge = &cancelled.cancelled_commands[0];
+    assert_eq!(merge.kind, CommandKind::MergeRun);
+    assert_eq!(merge.run_id, Some(run));
+    assert_eq!(merge.task_id, Some(task));
+    assert_eq!(merge.project_id, project);
+    assert_eq!(merge.attempt, 0);
+    assert!(approve().await.unwrap().replayed);
+    let replay = service.cancel_task(&request).await.unwrap();
+    assert!(replay.replayed && replay.cancelled_commands.is_empty());
+    assert_eq!(replay.task.revision, cancelled.task.revision);
+    assert_eq!(
+        (replay.task.attempts_used, replay.task.infra_attempts),
+        (1, 0)
+    );
+    let states: (String, String, String, String) = sqlx::query_as(
+        "SELECT t.status, r.status, c.status, m.status FROM tasks t JOIN runs r ON r.task_id=t.id \
+         JOIN worker_commands c ON c.run_id=r.id AND c.kind='run_task' \
+         JOIN worker_commands m ON m.run_id=r.id AND m.kind='merge_run' WHERE m.id=$1 AND t.id=$2",
+    )
+    .bind(merge.id)
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        states,
+        (
+            "cancelled".into(),
+            "cancelled".into(),
+            "completed".into(),
+            "cancelled".into()
+        )
+    );
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_counts_mixed_commands_without_decoding_design_as_run() {
+    let Some(db) = migrated_test_db_or_skip("cancel_linked_design").await else {
+        return;
+    };
+    let pool = db.pool();
+    let service = QueueService::new(pool.clone());
+    let account = seed_account(pool, "design-link@example.test").await;
+    let project = seed_project(
+        pool,
+        "design-link",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Linked",
+        at(0),
+    )
+    .await;
+    for kind in ["design.generate", "design.render"] {
+        sqlx::query(
+            "INSERT INTO worker_commands (id, project_id, task_id, kind, idempotency_key) \
+                     VALUES ($1,$2,$3,$4,$4)",
+        )
+        .bind(new_id())
+        .bind(project)
+        .bind(task)
+        .bind(kind)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let cancelled = service
+        .cancel_task(&atrium_server::queue::CancelTaskRequest {
+            task_id: task,
+            expected_revision: None,
+            reason: None,
+            actor: QueueActor::User(account),
+            now: at(2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(cancelled.cancelled_commands.len(), 1);
+    assert_eq!(cancelled.cancelled_command_count, 3);
+    assert_eq!(cancelled.cancelled_commands[0].kind, CommandKind::RunTask);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id=$1 AND kind LIKE 'design.%' \
+         AND status='cancelled'",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_merge_after_cancellation_cannot_be_claimed() {
+    let Some(db) = migrated_test_db_or_skip("cancel_stale_merge").await else {
+        return;
+    };
+    let pool = db.pool();
+    let service = QueueService::new(pool.clone());
+    let account = seed_account(pool, "stale@example.test").await;
+    let project = seed_project(
+        pool,
+        "stale",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker = seed_worker(pool, "stale-worker").await;
+    let task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Stale",
+        at(0),
+    )
+    .await;
+    let claimed = claim_next(&service, worker, project, at(1), &[CommandKind::RunTask]).await;
+    let run = claimed.run.unwrap().id;
+    service
+        .cancel_task(&atrium_server::queue::CancelTaskRequest {
+            task_id: task,
+            expected_revision: None,
+            reason: None,
+            actor: QueueActor::User(account),
+            now: at(2),
+        })
+        .await
+        .unwrap();
+    // Simulate a stranded queued command from a pre-fix cancellation.
+    let id = new_id();
+    sqlx::query("INSERT INTO worker_commands (id, project_id, task_id, run_id, kind, status, idempotency_key, payload) \
+                 VALUES ($1,$2,$3,$4,'merge_run','queued','stale','{}')")
+        .bind(id).bind(project).bind(task).bind(run).execute(pool).await.unwrap();
+    assert!(
+        service
+            .claim_next(&ClaimContext {
+                worker_id: worker,
+                allowed_project_ids: vec![project],
+                supported_kinds: vec![CommandKind::MergeRun],
+                available_slots: 1,
+                now: at(3),
+            })
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let state: (String, i32, Option<Uuid>) =
+        sqlx::query_as("SELECT status, attempt, lease_id FROM worker_commands WHERE id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(state, ("cancelled".into(), 0, None));
+    db.cleanup().await.unwrap();
 }
 
 #[tokio::test]
@@ -1698,7 +2098,7 @@ async fn infrastructure_failures_use_infra_budget_and_respect_core_classificatio
     .await;
     set_task_limits(&pool, reclass_task, 3, 2).await;
     let reclass_claim = claim_next(&service, worker, project, at(9), &[CommandKind::RunTask]).await;
-    assert_eq!(reclass_claim.command.task_id, reclass_task);
+    assert_eq!(reclass_claim.command.task_id, Some(reclass_task));
     complete_run_task(
         &service,
         &hook,
@@ -1901,10 +2301,12 @@ async fn dirty_tree_missing_verify_config_reviewer_failure_and_malformed_result(
             code: "reviewer_config_failed".to_owned(),
             classification: ProtocolFailureClass::Task,
             retryable: false,
-            message: "Reviewer modified worktree during review".to_owned(),
+            message: "Reviewer was unavailable: This ChatGPT sign-in has expired or was revoked. Connect again."
+                .to_owned(),
             details: serde_json::Map::new(),
         }),
         session_id: Some("rev_bad".to_owned()),
+        model: None,
     });
     complete_run_task(
         &service,
@@ -2005,6 +2407,7 @@ async fn dirty_tree_missing_verify_config_reviewer_failure_and_malformed_result(
         summary: None,
         failure: None,
         session_id: None,
+        model: None,
     });
     complete_run_task(
         &service,
@@ -2662,5 +3065,3148 @@ async fn merge_conflict_blocks_target_unchanged_and_merge_infra_retries() {
     .await
     .unwrap();
     assert_eq!(protected_merges, 0, "main is never a merge target");
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn worker_outage_lease_expiry_late_results_and_takeover_never_duplicate_merge() {
+    let Some(db) = migrated_test_db_or_skip(
+        "worker_outage_lease_expiry_late_results_and_takeover_never_duplicate_merge",
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let hook = RunsCompletionHook::new();
+    let account = seed_account(&pool, "p206-outage@example.test").await;
+    let project = seed_project(
+        &pool,
+        "p206-outage",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker_a = seed_worker(&pool, "p206-outage-worker-a").await;
+    let worker_b = seed_worker(&pool, "p206-outage-worker-b").await;
+
+    // --- Implementation heartbeat outage: lease expires while the agent is running. ---
+    let task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Outage takeover",
+        at(0),
+    )
+    .await;
+    let first_claim = claim_next(&service, worker_a, project, at(1), &[CommandKind::RunTask]).await;
+    let first_run = first_claim.run.as_ref().expect("first run").id;
+    assert_eq!(first_claim.lease_expires_at, at(121));
+
+    // No premature recovery before the 120s lease TTL expires (check 1 ms before expiry).
+    let early = service
+        .recover_expired(first_claim.lease_expires_at - Duration::milliseconds(1))
+        .await
+        .expect("early sweep");
+    assert!(
+        early
+            .recovered_commands
+            .iter()
+            .all(|command| command.command_id != first_claim.command.id)
+    );
+
+    // A late reply that arrives after the lease expiry but before any recovery sweep is
+    // already rejected as lease_lost and must not mutate the command, run or task.
+    let lease_expiry = first_claim.lease_expires_at;
+    let pre_sweep_late = complete_run_task(
+        &service,
+        &hook,
+        &first_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(approve_result(&format!("atrium/task-{task}"), "verify.sh")),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        lease_expiry + Duration::milliseconds(250),
+    )
+    .await
+    .expect_err("late result before recovery sweep must be lease_lost");
+    assert!(matches!(pre_sweep_late, QueueError::LeaseLost));
+    let first_command_before_sweep: (String, Option<Value>) =
+        sqlx::query_as("SELECT status, result FROM worker_commands WHERE id = $1")
+            .bind(first_claim.command.id)
+            .fetch_one(&pool)
+            .await
+            .expect("first command before sweep");
+    assert!(
+        matches!(first_command_before_sweep.0.as_str(), "claimed" | "running"),
+        "expired but unrecovered command must stay active: {first_command_before_sweep:?}"
+    );
+    assert!(first_command_before_sweep.1.is_none());
+    assert_eq!(
+        column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
+        "running"
+    );
+    assert_eq!(
+        column_string(&pool, "SELECT status FROM runs WHERE id = $1", first_run).await,
+        "starting"
+    );
+
+    // Simulate a sweep 750 ms after the lease expired and measure the persisted recovery
+    // delay from the recorded lease expiry to the recorded completion time, not from a
+    // hard-coded "now" value. Recovery must be prompt (well under the 30s sweep budget).
+    let recovery_sweep_at = lease_expiry + Duration::milliseconds(750);
+    let sweep_started = std::time::Instant::now();
+    let recovered = service
+        .recover_expired(recovery_sweep_at)
+        .await
+        .expect("recover first lease");
+    let sweep_elapsed_ms = u64::try_from(sweep_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    assert!(
+        sweep_elapsed_ms <= 30_000,
+        "lease recovery sweep took {sweep_elapsed_ms} ms"
+    );
+    let (recorded_lease_expiry, recorded_finished_at): (
+        Option<OffsetDateTime>,
+        Option<OffsetDateTime>,
+    ) = sqlx::query_as("SELECT lease_expires_at, finished_at FROM worker_commands WHERE id = $1")
+        .bind(first_claim.command.id)
+        .fetch_one(&pool)
+        .await
+        .expect("first command timing row");
+    let recorded_lease_expiry = recorded_lease_expiry.expect("lease expiry recorded");
+    let recorded_finished_at = recorded_finished_at.expect("recovery time recorded");
+    let measured_recovery_delay_ms =
+        (recorded_finished_at - recorded_lease_expiry).whole_milliseconds();
+    assert_eq!(recorded_lease_expiry, lease_expiry);
+    assert_eq!(measured_recovery_delay_ms, 750);
+    assert!(measured_recovery_delay_ms <= 30_000);
+    eprintln!(
+        "measured run_task lease recovery: sweep_elapsed_ms={sweep_elapsed_ms}, persisted_recovery_delay_ms={measured_recovery_delay_ms}"
+    );
+    let recovered_command = recovered
+        .recovered_commands
+        .iter()
+        .find(|command| command.command_id == first_claim.command.id)
+        .expect("first command recovered once");
+    assert_eq!(
+        recovered_command.failure_reason,
+        atrium_core::FailureReason::LeaseExpired
+    );
+    assert_eq!(recovered_command.run_id, Some(first_run));
+    assert_eq!(
+        recovered_command.task_status,
+        Some(atrium_core::TaskStatus::Ready)
+    );
+    assert_eq!(
+        recovered_command.run_status,
+        Some(atrium_core::RunStatus::Failed)
+    );
+    let replacement_run_task = recovered_command
+        .new_command_id
+        .expect("replacement run_task command");
+
+    let first_run_row =
+        sqlx::query("SELECT status, failure_class, failure_reason FROM runs WHERE id = $1")
+            .bind(first_run)
+            .fetch_one(&pool)
+            .await
+            .expect("first run row");
+    assert_eq!(first_run_row.get::<String, _>("status"), "failed");
+    assert_eq!(
+        first_run_row
+            .get::<Option<String>, _>("failure_class")
+            .as_deref(),
+        Some("infrastructure")
+    );
+    assert_eq!(
+        first_run_row
+            .get::<Option<String>, _>("failure_reason")
+            .as_deref(),
+        Some("lease_expired")
+    );
+    let task_row =
+        sqlx::query("SELECT status, attempts_used, infra_attempts FROM tasks WHERE id = $1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .expect("task row after outage");
+    assert_eq!(task_row.get::<String, _>("status"), "ready");
+    assert_eq!(task_row.get::<i32, _>("attempts_used"), 0);
+    assert_eq!(task_row.get::<i32, _>("infra_attempts"), 1);
+    let failure_event: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE run_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'run.infrastructure_failure' LIMIT 1",
+    )
+    .bind(first_run)
+    .fetch_optional(&pool)
+    .await
+    .expect("infrastructure failure event");
+    let failure_event = failure_event.expect("infrastructure failure event");
+    assert_eq!(failure_event["failure_reason"], "lease_expired");
+    assert_eq!(failure_event["failure_class"], "infrastructure");
+    assert_eq!(failure_event["outcome"], "auto_takeover");
+    assert_eq!(failure_event["recovery_delay_ms"], json!(750));
+    let lease_expires_at_ms = failure_event["lease_expires_at_ms"]
+        .as_i64()
+        .expect("lease expiry measurement persisted");
+    let recovered_at_ms = failure_event["recovered_at_ms"]
+        .as_i64()
+        .expect("recovery time persisted");
+    assert_eq!(recovered_at_ms - lease_expires_at_ms, 750);
+    assert!(failure_event["next_step"].as_str().is_some());
+
+    // Late reply from the old owner after expiry is rejected as lease_lost and changes nothing.
+    let late_first = complete_run_task(
+        &service,
+        &hook,
+        &first_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(approve_result(&format!("atrium/task-{task}"), "verify.sh")),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(122),
+    )
+    .await
+    .expect_err("late result must be lease_lost");
+    assert!(matches!(late_first, QueueError::LeaseLost));
+    let late_renew = service
+        .renew_lease(&RenewLeaseRequest {
+            command_id: first_claim.command.id,
+            worker_id: worker_a,
+            lease_id: first_claim.lease_id,
+            lease_token: first_claim.lease_token.clone(),
+            extend_ms: Some(30_000),
+            now: at(122),
+        })
+        .await
+        .expect_err("old owner cannot renew after expiry");
+    assert!(matches!(late_renew, QueueError::LeaseLost));
+    let late_events = service
+        .append_worker_events(&AppendWorkerEventsRequest {
+            command_id: first_claim.command.id,
+            worker_id: worker_a,
+            lease_id: first_claim.lease_id,
+            lease_token: first_claim.lease_token.clone(),
+            events: vec![WorkerEventInput {
+                worker_seq: 1,
+                event_type: "run.log".to_owned(),
+                occurred_at: at(122),
+                payload: json!({ "message": "late progress" }),
+            }],
+            now: at(122),
+        })
+        .await
+        .expect_err("old owner cannot append events after expiry");
+    assert!(matches!(late_events, QueueError::LeaseLost));
+
+    // New worker takes over the requeued command; it is the single valid owner.
+    let takeover_claim = claim_next(
+        &service,
+        worker_b,
+        project,
+        at(122),
+        &[CommandKind::RunTask],
+    )
+    .await;
+    assert_eq!(takeover_claim.command.id, replacement_run_task);
+    let takeover_run = takeover_claim.run.as_ref().expect("takeover run").clone();
+    assert_eq!(takeover_run.attempt_number, 2);
+    assert_eq!(takeover_run.worker_id, Some(worker_b));
+    let takeover_renew = service
+        .renew_lease(&RenewLeaseRequest {
+            command_id: takeover_claim.command.id,
+            worker_id: worker_b,
+            lease_id: takeover_claim.lease_id,
+            lease_token: takeover_claim.lease_token.clone(),
+            extend_ms: Some(30_000),
+            now: at(123),
+        })
+        .await
+        .expect("valid owner renews lease");
+    assert!(takeover_renew.expires_at > at(123));
+    let task_row =
+        sqlx::query("SELECT status, attempts_used, infra_attempts FROM tasks WHERE id = $1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .expect("task row after takeover");
+    assert_eq!(task_row.get::<String, _>("status"), "running");
+    assert_eq!(task_row.get::<i32, _>("attempts_used"), 1);
+    assert_eq!(task_row.get::<i32, _>("infra_attempts"), 1);
+    let active_run_commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task' \
+         AND status IN ('queued', 'claimed', 'running')",
+    )
+    .bind(task)
+    .fetch_one(&pool)
+    .await
+    .expect("active run commands");
+    assert_eq!(active_run_commands, 1);
+    let late_after_takeover = complete_run_task(
+        &service,
+        &hook,
+        &first_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(approve_result(&format!("atrium/task-{task}"), "verify.sh")),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(124),
+    )
+    .await
+    .expect_err("old owner stays rejected after takeover");
+    assert!(matches!(late_after_takeover, QueueError::LeaseLost));
+
+    // The takeover run completes once and enqueues exactly one queued merge command.
+    let takeover_result = approve_result(&format!("atrium/task-{task}"), "verify.sh");
+    complete_run_task(
+        &service,
+        &hook,
+        &takeover_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(takeover_result.clone()),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(130),
+    )
+    .await
+    .expect("takeover run completes");
+    assert_eq!(
+        column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
+        "review"
+    );
+    assert_eq!(
+        column_string(
+            &pool,
+            "SELECT status FROM runs WHERE id = $1",
+            takeover_run.id
+        )
+        .await,
+        "running"
+    );
+    let queued_merges: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE run_id = $1 AND kind = 'merge_run' \
+         AND status = 'queued'",
+    )
+    .bind(takeover_run.id)
+    .fetch_one(&pool)
+    .await
+    .expect("queued merge count");
+    assert_eq!(queued_merges, 1);
+
+    // Completion is idempotent for the valid owner: an identical replay returns the stored
+    // outcome without new events/audits/commands, and a conflicting resend is rejected.
+    let events_before_completion_replay: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE project_id = $1")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .expect("events before completion replay");
+    let audits_before_completion_replay: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE project_id = $1")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .expect("audits before completion replay");
+    let completion_replay = complete_run_task(
+        &service,
+        &hook,
+        &takeover_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(takeover_result.clone()),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(130),
+    )
+    .await
+    .expect("identical takeover completion replay");
+    assert!(completion_replay.replayed);
+    assert_eq!(completion_replay.status, CommandCompletionStatus::Succeeded);
+    assert_eq!(completion_replay.run_id, Some(takeover_run.id));
+    let conflicting_completion = complete_run_task(
+        &service,
+        &hook,
+        &takeover_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(approve_result(
+            &format!("atrium/task-{task}-conflict"),
+            "verify.sh",
+        )),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(131),
+    )
+    .await
+    .expect_err("conflicting terminal completion must be rejected");
+    assert!(matches!(conflicting_completion, QueueError::Conflict(_)));
+    let events_after_completion_conflict: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE project_id = $1")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .expect("events after completion conflict");
+    let audits_after_completion_conflict: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE project_id = $1")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .expect("audits after completion conflict");
+    assert_eq!(
+        events_after_completion_conflict,
+        events_before_completion_replay
+    );
+    assert_eq!(
+        audits_after_completion_conflict,
+        audits_before_completion_replay
+    );
+    let queued_merges_after_replay: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE run_id = $1 AND kind = 'merge_run' \
+         AND status = 'queued'",
+    )
+    .bind(takeover_run.id)
+    .fetch_one(&pool)
+    .await
+    .expect("queued merge count after replay");
+    assert_eq!(queued_merges_after_replay, 1);
+
+    // --- Result handoff outage during merge: lease expires, late merge result is ignored. ---
+    let merge_claim = claim_next(
+        &service,
+        worker_a,
+        project,
+        at(131),
+        &[CommandKind::MergeRun],
+    )
+    .await;
+    assert_eq!(merge_claim.command.kind, CommandKind::MergeRun);
+    assert_eq!(merge_claim.command.run_id, Some(takeover_run.id));
+    assert_eq!(merge_claim.lease_expires_at, at(251));
+    let early_merge = service
+        .recover_expired(merge_claim.lease_expires_at - Duration::milliseconds(1))
+        .await
+        .expect("early merge sweep");
+    assert!(
+        early_merge
+            .recovered_commands
+            .iter()
+            .all(|command| command.command_id != merge_claim.command.id)
+    );
+    let merge_lease_expiry = merge_claim.lease_expires_at;
+    // A late merge result from the old owner that arrives after expiry but before the
+    // recovery sweep is rejected without recording a merge or mutating task/run state.
+    let late_merge_before_sweep = complete_merge_run(
+        &service,
+        &hook,
+        &merge_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(MergeRunResult {
+            target_branch: "dev".to_owned(),
+            task_branch: Some(format!("atrium/task-{task}")),
+            merge_commit: Some("merge-before-sweep".to_owned()),
+            target_head: Some("devhead999".to_owned()),
+            merged: true,
+            conflict: None,
+            failure_reason: None,
+            failure: None,
+            post_merge_status: Some("merged".to_owned()),
+        }),
+        None,
+        merge_lease_expiry + Duration::milliseconds(250),
+    )
+    .await
+    .expect_err("late merge result before recovery sweep must be rejected");
+    assert!(matches!(late_merge_before_sweep, QueueError::LeaseLost));
+    let merge_command_before_sweep: (String, Option<Value>) =
+        sqlx::query_as("SELECT status, result FROM worker_commands WHERE id = $1")
+            .bind(merge_claim.command.id)
+            .fetch_one(&pool)
+            .await
+            .expect("merge command before sweep");
+    assert!(
+        matches!(merge_command_before_sweep.0.as_str(), "claimed" | "running"),
+        "expired but unrecovered merge command must stay active: {merge_command_before_sweep:?}"
+    );
+    assert!(merge_command_before_sweep.1.is_none());
+    assert_eq!(
+        column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
+        "review"
+    );
+    assert_eq!(
+        column_string(
+            &pool,
+            "SELECT status FROM runs WHERE id = $1",
+            takeover_run.id
+        )
+        .await,
+        "running"
+    );
+    let merge_commit_before_sweep: Option<String> =
+        sqlx::query_scalar("SELECT merge_commit FROM runs WHERE id = $1")
+            .bind(takeover_run.id)
+            .fetch_one(&pool)
+            .await
+            .expect("merge commit before sweep");
+    assert!(merge_commit_before_sweep.is_none());
+
+    let merge_recovery_sweep_at = merge_lease_expiry + Duration::milliseconds(750);
+    let merge_sweep_started = std::time::Instant::now();
+    let recovered_merge = service
+        .recover_expired(merge_recovery_sweep_at)
+        .await
+        .expect("recover merge lease");
+    let merge_sweep_elapsed_ms =
+        u64::try_from(merge_sweep_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    assert!(
+        merge_sweep_elapsed_ms <= 30_000,
+        "merge lease recovery sweep took {merge_sweep_elapsed_ms} ms"
+    );
+    let (merge_recorded_expiry, merge_recorded_finished_at): (
+        Option<OffsetDateTime>,
+        Option<OffsetDateTime>,
+    ) = sqlx::query_as("SELECT lease_expires_at, finished_at FROM worker_commands WHERE id = $1")
+        .bind(merge_claim.command.id)
+        .fetch_one(&pool)
+        .await
+        .expect("merge command timing row");
+    let merge_recorded_expiry = merge_recorded_expiry.expect("merge lease expiry recorded");
+    let merge_recorded_finished_at =
+        merge_recorded_finished_at.expect("merge recovery time recorded");
+    let merge_recovery_delay_ms =
+        (merge_recorded_finished_at - merge_recorded_expiry).whole_milliseconds();
+    assert_eq!(merge_recorded_expiry, merge_lease_expiry);
+    assert_eq!(merge_recovery_delay_ms, 750);
+    assert!(merge_recovery_delay_ms <= 30_000);
+    eprintln!(
+        "measured merge lease recovery: sweep_elapsed_ms={merge_sweep_elapsed_ms}, persisted_recovery_delay_ms={merge_recovery_delay_ms}"
+    );
+    let recovered_merge_command = recovered_merge
+        .recovered_commands
+        .iter()
+        .find(|command| command.command_id == merge_claim.command.id)
+        .expect("merge command recovered once");
+    assert_eq!(
+        recovered_merge_command.failure_reason,
+        atrium_core::FailureReason::LeaseExpired
+    );
+    assert_eq!(recovered_merge_command.run_id, Some(takeover_run.id));
+    assert_eq!(
+        recovered_merge_command.task_status,
+        Some(atrium_core::TaskStatus::Review)
+    );
+    assert_eq!(
+        recovered_merge_command.run_status,
+        Some(atrium_core::RunStatus::Running)
+    );
+    let retry_merge_command = recovered_merge_command
+        .new_command_id
+        .expect("retry merge command");
+    let task_row =
+        sqlx::query("SELECT status, attempts_used, infra_attempts FROM tasks WHERE id = $1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .expect("task row after merge lease loss");
+    assert_eq!(task_row.get::<String, _>("status"), "review");
+    assert_eq!(task_row.get::<i32, _>("attempts_used"), 1);
+    assert_eq!(task_row.get::<i32, _>("infra_attempts"), 2);
+    let merge_lease_event: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE run_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'merge.lease_lost' LIMIT 1",
+    )
+    .bind(takeover_run.id)
+    .fetch_optional(&pool)
+    .await
+    .expect("merge lease lost event");
+    let merge_lease_event = merge_lease_event.expect("merge lease lost event");
+    assert_eq!(merge_lease_event["failure_reason"], "lease_expired");
+    assert_eq!(merge_lease_event["failure_class"], "infrastructure");
+    assert_eq!(merge_lease_event["outcome"], "merge_retry");
+    assert_eq!(merge_lease_event["recovery_delay_ms"], json!(750));
+    assert_eq!(
+        merge_lease_event["next_command_id"],
+        json!(retry_merge_command)
+    );
+    assert!(merge_lease_event["next_step"].as_str().is_some());
+
+    let merge_result = |merge_commit: &str, post_merge_status: &str| MergeRunResult {
+        target_branch: "dev".to_owned(),
+        task_branch: Some(format!("atrium/task-{task}")),
+        merge_commit: Some(merge_commit.to_owned()),
+        target_head: Some("devhead999".to_owned()),
+        merged: true,
+        conflict: None,
+        failure_reason: None,
+        failure: None,
+        post_merge_status: Some(post_merge_status.to_owned()),
+    };
+    let late_merge = complete_merge_run(
+        &service,
+        &hook,
+        &merge_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(merge_result("merge-old", "merged")),
+        None,
+        at(252),
+    )
+    .await
+    .expect_err("late merge result must be rejected");
+    assert!(matches!(late_merge, QueueError::LeaseLost));
+    assert_eq!(
+        column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
+        "review"
+    );
+    assert_eq!(
+        column_string(
+            &pool,
+            "SELECT status FROM runs WHERE id = $1",
+            takeover_run.id
+        )
+        .await,
+        "running"
+    );
+    let run_merge_commit: Option<String> =
+        sqlx::query_scalar("SELECT merge_commit FROM runs WHERE id = $1")
+            .bind(takeover_run.id)
+            .fetch_one(&pool)
+            .await
+            .expect("run merge commit");
+    assert!(run_merge_commit.is_none());
+
+    // New worker takes over the merge command; git-level merge is idempotent (already_merged)
+    // and the server records exactly one merge completion.
+    let retry_claim = claim_next(
+        &service,
+        worker_b,
+        project,
+        at(252),
+        &[CommandKind::MergeRun],
+    )
+    .await;
+    assert_eq!(retry_claim.command.id, retry_merge_command);
+    assert_eq!(retry_claim.command.run_id, Some(takeover_run.id));
+    complete_merge_run(
+        &service,
+        &hook,
+        &retry_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(merge_result("merge-final", "already_merged")),
+        None,
+        at(253),
+    )
+    .await
+    .expect("retry merge completes once");
+    assert_eq!(
+        column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
+        "done"
+    );
+    let final_run = sqlx::query("SELECT status, merge_commit, finished_at FROM runs WHERE id = $1")
+        .bind(takeover_run.id)
+        .fetch_one(&pool)
+        .await
+        .expect("final run row");
+    assert_eq!(final_run.get::<String, _>("status"), "succeeded");
+    assert_eq!(
+        final_run
+            .get::<Option<String>, _>("merge_commit")
+            .as_deref(),
+        Some("merge-final")
+    );
+    // Merge completion replay is idempotent and a conflicting resend is rejected without
+    // recording another merge or emitting duplicate completion events/audits.
+    let events_before_merge_replay: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE project_id = $1")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .expect("events before merge replay");
+    let audits_before_merge_replay: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE project_id = $1")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .expect("audits before merge replay");
+    let merge_replay = complete_merge_run(
+        &service,
+        &hook,
+        &retry_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(merge_result("merge-final", "already_merged")),
+        None,
+        at(253),
+    )
+    .await
+    .expect("identical merge completion replay");
+    assert!(merge_replay.replayed);
+    assert_eq!(merge_replay.run_id, Some(takeover_run.id));
+    let conflicting_merge = complete_merge_run(
+        &service,
+        &hook,
+        &retry_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(merge_result("merge-conflicting-resend", "merged")),
+        None,
+        at(254),
+    )
+    .await
+    .expect_err("conflicting merge completion must be rejected");
+    assert!(matches!(conflicting_merge, QueueError::Conflict(_)));
+    let events_after_merge_conflict: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE project_id = $1")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .expect("events after merge conflict");
+    let audits_after_merge_conflict: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE project_id = $1")
+            .bind(project)
+            .fetch_one(&pool)
+            .await
+            .expect("audits after merge conflict");
+    assert_eq!(events_after_merge_conflict, events_before_merge_replay);
+    assert_eq!(audits_after_merge_conflict, audits_before_merge_replay);
+    assert_eq!(
+        column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
+        "done"
+    );
+    assert_eq!(
+        column_string(
+            &pool,
+            "SELECT status FROM runs WHERE id = $1",
+            takeover_run.id
+        )
+        .await,
+        "succeeded"
+    );
+
+    // Old worker returning after takeover still cannot create a second merge.
+    let late_merge_again = complete_merge_run(
+        &service,
+        &hook,
+        &merge_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(merge_result("merge-old", "merged")),
+        None,
+        at(254),
+    )
+    .await
+    .expect_err("old merge owner stays rejected after completion");
+    assert!(matches!(late_merge_again, QueueError::LeaseLost));
+    let merge_commands: Vec<(String, String)> = sqlx::query_as(
+        "SELECT status, idempotency_key FROM worker_commands \
+         WHERE run_id = $1 AND kind = 'merge_run' ORDER BY created_at ASC, id ASC",
+    )
+    .bind(takeover_run.id)
+    .fetch_all(&pool)
+    .await
+    .expect("merge commands");
+    assert_eq!(merge_commands.len(), 2);
+    assert_eq!(
+        merge_commands
+            .iter()
+            .filter(|(status, _)| status == "completed")
+            .count(),
+        1,
+        "only one merge command completes: {merge_commands:?}"
+    );
+    assert_eq!(
+        merge_commands
+            .iter()
+            .filter(|(status, _)| status == "failed")
+            .count(),
+        1
+    );
+    let merge_completed_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE run_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'merge.completed'",
+    )
+    .bind(takeover_run.id)
+    .fetch_one(&pool)
+    .await
+    .expect("merge completed events");
+    assert_eq!(merge_completed_events, 1);
+    let merge_completed_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'merge.completed' AND target_id = $1",
+    )
+    .bind(takeover_run.id)
+    .fetch_one(&pool)
+    .await
+    .expect("merge completed audits");
+    assert_eq!(merge_completed_audits, 1);
+    let task_final = sqlx::query("SELECT attempts_used, infra_attempts FROM tasks WHERE id = $1")
+        .bind(task)
+        .fetch_one(&pool)
+        .await
+        .expect("final task row");
+    assert_eq!(task_final.get::<i32, _>("attempts_used"), 1);
+    assert_eq!(task_final.get::<i32, _>("infra_attempts"), 2);
+
+    // Merge infrastructure budget exhaustion never leaves a duplicate merge queued.
+    let budget_task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Merge budget exhausted",
+        at(300),
+    )
+    .await;
+    set_task_limits(&pool, budget_task, 3, 1).await;
+    let budget_claim = claim_next(
+        &service,
+        worker_a,
+        project,
+        at(301),
+        &[CommandKind::RunTask],
+    )
+    .await;
+    complete_run_task(
+        &service,
+        &hook,
+        &budget_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(approve_result(
+            &format!("atrium/task-{budget_task}"),
+            "verify.sh",
+        )),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(302),
+    )
+    .await
+    .expect("budget run_task success");
+    let budget_run = budget_claim.run.as_ref().expect("budget run").id;
+    let budget_merge_claim = claim_next(
+        &service,
+        worker_a,
+        project,
+        at(303),
+        &[CommandKind::MergeRun],
+    )
+    .await;
+    assert_eq!(budget_merge_claim.command.run_id, Some(budget_run));
+    // A worker heartbeat one second ago cannot revive an unrenewed legacy merge.
+    sqlx::query("UPDATE workers SET last_heartbeat_at=$2 WHERE id=$1")
+        .bind(worker_a)
+        .bind(at(422))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE worker_commands SET lease_expires_at=$2 WHERE id=$1")
+        .bind(budget_merge_claim.command.id)
+        .bind(at(5703))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stale = service
+        .renew_lease(&RenewLeaseRequest {
+            command_id: budget_merge_claim.command.id,
+            worker_id: worker_a,
+            lease_id: budget_merge_claim.lease_id,
+            lease_token: budget_merge_claim.lease_token.clone(),
+            extend_ms: None,
+            now: budget_merge_claim.lease_expires_at,
+        })
+        .await;
+    assert!(matches!(stale, Err(QueueError::LeaseLost)));
+    let budget_sweep_at = budget_merge_claim.lease_expires_at + Duration::milliseconds(750);
+    let budget_recovery = service
+        .recover_expired(budget_sweep_at)
+        .await
+        .expect("recover budget merge");
+    let budget_recovered = budget_recovery
+        .recovered_commands
+        .iter()
+        .find(|command| command.command_id == budget_merge_claim.command.id)
+        .expect("budget merge recovered");
+    assert_eq!(
+        budget_recovered.failure_reason,
+        atrium_core::FailureReason::LeaseLost
+    );
+    assert!(
+        budget_recovered.new_command_id.is_none(),
+        "exhausted merge budget must not schedule another merge"
+    );
+    assert_eq!(
+        budget_recovered.task_status,
+        Some(atrium_core::TaskStatus::Blocked)
+    );
+    assert_eq!(
+        budget_recovered.run_status,
+        Some(atrium_core::RunStatus::Failed)
+    );
+    let budget_task_row = sqlx::query(
+        "SELECT status, attempts_used, infra_attempts, needs_attention_reason FROM tasks WHERE id = $1",
+    )
+    .bind(budget_task)
+    .fetch_one(&pool)
+    .await
+    .expect("budget task row");
+    assert_eq!(budget_task_row.get::<String, _>("status"), "blocked");
+    assert_eq!(budget_task_row.get::<i32, _>("attempts_used"), 1);
+    assert_eq!(budget_task_row.get::<i32, _>("infra_attempts"), 1);
+    assert_eq!(
+        budget_task_row
+            .get::<Option<String>, _>("needs_attention_reason")
+            .as_deref(),
+        Some("infrastructure_exhausted")
+    );
+    let budget_merge_commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE run_id = $1 AND kind = 'merge_run'",
+    )
+    .bind(budget_run)
+    .fetch_one(&pool)
+    .await
+    .expect("budget merge commands");
+    assert_eq!(budget_merge_commands, 1);
+    let budget_merge_event: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE run_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'merge.failed' LIMIT 1",
+    )
+    .bind(budget_run)
+    .fetch_optional(&pool)
+    .await
+    .expect("budget merge event");
+    let budget_merge_event = budget_merge_event.expect("budget merge event");
+    assert_eq!(budget_merge_event["failure_class"], "infrastructure");
+    assert_eq!(budget_merge_event["outcome"], "budget_blocked");
+    assert_eq!(
+        budget_merge_event["infrastructure_budget_exhausted"],
+        json!(true)
+    );
+    assert_eq!(budget_merge_event["task_status"], "blocked");
+    assert_eq!(budget_merge_event["run_status"], "failed");
+    assert_eq!(budget_merge_event["recovery_delay_ms"], json!(750));
+    assert!(budget_merge_event["next_step"].as_str().is_some());
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn merge_retry_after_completed_merge_deleted_branch_and_lost_result_never_merges_twice() {
+    let Some(db) = migrated_test_db_or_skip(
+        "merge_retry_after_completed_merge_deleted_branch_and_lost_result_never_merges_twice",
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let hook = RunsCompletionHook::new();
+    let account = seed_account(&pool, "p206-merge-deleted@example.test").await;
+    let project = seed_project(
+        &pool,
+        "p206-merge-deleted",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker_a = seed_worker(&pool, "p206-merge-deleted-worker-a").await;
+    let worker_b = seed_worker(&pool, "p206-merge-deleted-worker-b").await;
+    let fixture = GitFixture::new("merge-deleted");
+    let project_id = project.to_string();
+    let repo = fixture.init_repo(&project_id);
+    let base = fixture.head_of(&repo, "dev");
+
+    let task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Merge recovery after deleted branch",
+        at(0),
+    )
+    .await;
+    let task_id = task.to_string();
+    let prepared = fixture
+        .service
+        .prepare(&PrepareRequest::new(&project_id, &task_id, "run-1"))
+        .expect("prepare task branch");
+    fs::write(prepared.path.join("feature.txt"), "feature work\n").expect("write feature");
+    let task_head = fixture
+        .service
+        .commit_all(&prepared.path, "task: feature work")
+        .expect("commit task")
+        .expect("task commit created");
+    assert_ne!(task_head, base);
+
+    let run_claim = claim_next(&service, worker_a, project, at(1), &[CommandKind::RunTask]).await;
+    let run_id = run_claim.run.as_ref().expect("claimed run").id;
+    let mut run_result = approve_result(&format!("atrium/task-{task}"), "verify.sh");
+    run_result.base_commit = Some(base.clone());
+    run_result.head_commit = Some(task_head.clone());
+    run_result.commits = vec![CommitSummary {
+        sha: task_head.clone(),
+        subject: "task: feature work".to_owned(),
+    }];
+    run_result.changed_files = vec!["feature.txt".to_owned()];
+    complete_run_task(
+        &service,
+        &hook,
+        &run_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(run_result),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(2),
+    )
+    .await
+    .expect("run_task completes and queues merge");
+    let merge_claim =
+        claim_next(&service, worker_a, project, at(3), &[CommandKind::MergeRun]).await;
+    assert_eq!(merge_claim.command.kind, CommandKind::MergeRun);
+    assert_eq!(merge_claim.command.run_id, Some(run_id));
+
+    // Worker A performs the real Git merge and cleanup (deleting the merged task branch),
+    // then its result is lost and the lease expires before the server records completion.
+    let merge_request = MergeToDefaultRequest::new(&project_id, &task_id, &task_head, "dev")
+        .with_expected_target_head(&base);
+    let first_merge = fixture
+        .service
+        .merge_to_default(&merge_request)
+        .expect("initial Git merge");
+    assert!(!first_merge.already_merged);
+    let cleanup = fixture
+        .service
+        .cleanup(&CleanupRequest::new(&project_id, &task_id).with_delete_branch(true))
+        .expect("cleanup merged task");
+    assert!(cleanup.removed_branch);
+    let task_branch = format!("atrium/task-{task}");
+    assert!(!fixture.branch_exists(&repo, &task_branch));
+    let dev_after_first_merge = fixture.head_of(&repo, "dev");
+    assert_eq!(dev_after_first_merge, first_merge.target_head);
+    let rev_count_after_first = fixture.git_ok(&repo, &["rev-list", "--count", "dev"]);
+    let merge_count_after_first =
+        fixture.git_ok(&repo, &["rev-list", "--merges", "--count", "dev"]);
+
+    let recovery_at = merge_claim.lease_expires_at + Duration::milliseconds(750);
+    let recovered = service
+        .recover_expired(recovery_at)
+        .await
+        .expect("recover lost merge lease");
+    let recovered_merge = recovered
+        .recovered_commands
+        .iter()
+        .find(|command| command.command_id == merge_claim.command.id)
+        .expect("merge command recovered");
+    let retry_command_id = recovered_merge
+        .new_command_id
+        .expect("merge retry command queued");
+    assert_eq!(
+        recovered_merge.task_status,
+        Some(atrium_core::TaskStatus::Review)
+    );
+    assert_eq!(
+        recovered_merge.run_status,
+        Some(atrium_core::RunStatus::Running)
+    );
+    let task_row =
+        sqlx::query("SELECT status, attempts_used, infra_attempts FROM tasks WHERE id = $1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .expect("task after lost merge result");
+    assert_eq!(task_row.get::<String, _>("status"), "review");
+    assert_eq!(task_row.get::<i32, _>("attempts_used"), 1);
+    assert_eq!(task_row.get::<i32, _>("infra_attempts"), 1);
+    let run_count: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE task_id = $1")
+        .bind(task)
+        .fetch_one(&pool)
+        .await
+        .expect("runs count");
+    assert_eq!(
+        run_count, 1,
+        "merge recovery must not start another task attempt"
+    );
+
+    // Worker B claims the single replacement merge command and retries against the repo where
+    // cleanup already deleted the merged branch. Git must detect already_merged without a
+    // second merge commit.
+    let retry_claim = claim_next(
+        &service,
+        worker_b,
+        project,
+        recovery_at + Duration::seconds(1),
+        &[CommandKind::MergeRun],
+    )
+    .await;
+    assert_eq!(retry_claim.command.id, retry_command_id);
+    assert_eq!(retry_claim.command.run_id, Some(run_id));
+    let retry_request = MergeToDefaultRequest::new(&project_id, &task_id, &task_head, "dev")
+        .with_expected_target_head(&dev_after_first_merge);
+    let retry_merge = fixture
+        .service
+        .merge_to_default(&retry_request)
+        .expect("retry merge after deleted branch");
+    assert!(retry_merge.already_merged);
+    assert_eq!(retry_merge.merge_commit, dev_after_first_merge);
+    assert_eq!(retry_merge.target_head, dev_after_first_merge);
+    assert_eq!(fixture.head_of(&repo, "dev"), dev_after_first_merge);
+    assert_eq!(
+        fixture.git_ok(&repo, &["rev-list", "--count", "dev"]),
+        rev_count_after_first,
+        "retry must not create another Git merge commit"
+    );
+    assert_eq!(
+        fixture.git_ok(&repo, &["rev-list", "--merges", "--count", "dev"]),
+        merge_count_after_first
+    );
+    assert!(!fixture.branch_exists(&repo, &task_branch));
+
+    let retry_result = MergeRunResult {
+        target_branch: "dev".to_owned(),
+        task_branch: Some(task_branch.clone()),
+        merge_commit: Some(retry_merge.merge_commit.clone()),
+        target_head: Some(retry_merge.target_head.clone()),
+        merged: true,
+        conflict: None,
+        failure_reason: None,
+        failure: None,
+        post_merge_status: Some("already_merged".to_owned()),
+    };
+    complete_merge_run(
+        &service,
+        &hook,
+        &retry_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(retry_result),
+        None,
+        recovery_at + Duration::seconds(2),
+    )
+    .await
+    .expect("retry merge completes once");
+    assert_eq!(
+        column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
+        "done"
+    );
+    let final_run = sqlx::query("SELECT status, merge_commit FROM runs WHERE id = $1")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("final run row");
+    assert_eq!(final_run.get::<String, _>("status"), "succeeded");
+    assert_eq!(
+        final_run
+            .get::<Option<String>, _>("merge_commit")
+            .as_deref(),
+        Some(dev_after_first_merge.as_str())
+    );
+    let task_final = sqlx::query("SELECT attempts_used, infra_attempts FROM tasks WHERE id = $1")
+        .bind(task)
+        .fetch_one(&pool)
+        .await
+        .expect("final task row");
+    assert_eq!(task_final.get::<i32, _>("attempts_used"), 1);
+    assert_eq!(task_final.get::<i32, _>("infra_attempts"), 1);
+    let final_run_count: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE task_id = $1")
+        .bind(task)
+        .fetch_one(&pool)
+        .await
+        .expect("final runs count");
+    assert_eq!(final_run_count, 1);
+    let merge_commands: Vec<(String, String)> = sqlx::query_as(
+        "SELECT status, idempotency_key FROM worker_commands \
+         WHERE run_id = $1 AND kind = 'merge_run' ORDER BY created_at ASC, id ASC",
+    )
+    .bind(run_id)
+    .fetch_all(&pool)
+    .await
+    .expect("merge commands");
+    assert_eq!(merge_commands.len(), 2);
+    assert_eq!(
+        merge_commands
+            .iter()
+            .filter(|(status, _)| status == "completed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        merge_commands
+            .iter()
+            .filter(|(status, _)| status == "failed")
+            .count(),
+        1
+    );
+    let merge_completed_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE run_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'merge.completed'",
+    )
+    .bind(run_id)
+    .fetch_one(&pool)
+    .await
+    .expect("merge completed events");
+    assert_eq!(merge_completed_events, 1);
+    let late_old_result = complete_merge_run(
+        &service,
+        &hook,
+        &merge_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(MergeRunResult {
+            target_branch: "dev".to_owned(),
+            task_branch: Some(task_branch.clone()),
+            merge_commit: Some("merge-old-worker".to_owned()),
+            target_head: Some("target-old-worker".to_owned()),
+            merged: true,
+            conflict: None,
+            failure_reason: None,
+            failure: None,
+            post_merge_status: Some("merged".to_owned()),
+        }),
+        None,
+        recovery_at + Duration::seconds(3),
+    )
+    .await
+    .expect_err("late result from old worker must be rejected");
+    assert!(matches!(late_old_result, QueueError::LeaseLost));
+    assert_eq!(fixture.head_of(&repo, "dev"), dev_after_first_merge);
+    assert_eq!(
+        fixture.git_ok(&repo, &["rev-list", "--merges", "--count", "dev"]),
+        merge_count_after_first
+    );
+
+    // A genuinely missing task branch whose expected head was never merged still fails.
+    let missing_task_id = Uuid::now_v7().to_string();
+    let missing_prepared = fixture
+        .service
+        .prepare(&PrepareRequest::new(
+            &project_id,
+            &missing_task_id,
+            "run-missing",
+        ))
+        .expect("prepare unmerged branch");
+    fs::write(
+        missing_prepared.path.join("unmerged.txt"),
+        "unmerged work\n",
+    )
+    .expect("write unmerged file");
+    let unmerged_head = fixture
+        .service
+        .commit_all(&missing_prepared.path, "task: unmerged work")
+        .expect("commit unmerged task")
+        .expect("unmerged commit created");
+    let missing_cleanup = fixture
+        .service
+        .cleanup(&CleanupRequest::new(&project_id, &missing_task_id))
+        .expect("cleanup unmerged worktree");
+    assert!(missing_cleanup.branch_present);
+    let missing_branch = format!("atrium/task-{missing_task_id}");
+    fixture.git_ok(&repo, &["branch", "-D", &missing_branch]);
+    assert!(!fixture.branch_exists(&repo, &missing_branch));
+    let missing_error = fixture
+        .service
+        .merge_to_default(&MergeToDefaultRequest::new(
+            &project_id,
+            &missing_task_id,
+            &unmerged_head,
+            "dev",
+        ))
+        .expect_err("missing unmerged branch must fail");
+    assert!(
+        matches!(missing_error, WorktreeError::TaskBranchMissing { .. }),
+        "unexpected error for missing unmerged branch: {missing_error:?}"
+    );
+    assert_eq!(fixture.head_of(&repo, "dev"), dev_after_first_merge);
+    assert_eq!(
+        fixture.git_ok(&repo, &["rev-list", "--count", "dev"]),
+        rev_count_after_first
+    );
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn merge_retry_after_lease_expiry_with_advanced_target_persists_original_merge_sha() {
+    let Some(db) = migrated_test_db_or_skip(
+        "merge_retry_after_lease_expiry_with_advanced_target_persists_original_merge_sha",
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let hook = RunsCompletionHook::new();
+    let account = seed_account(&pool, "p206-merge-advanced@example.test").await;
+    let project = seed_project(
+        &pool,
+        "p206-merge-advanced",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker_a = seed_worker(&pool, "p206-merge-advanced-worker-a").await;
+    let worker_b = seed_worker(&pool, "p206-merge-advanced-worker-b").await;
+    let fixture = GitFixture::new("merge-advanced");
+    let project_id = project.to_string();
+    let repo = fixture.init_repo(&project_id);
+    let base = fixture.head_of(&repo, "dev");
+
+    let task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Merge recovery after target advanced",
+        at(0),
+    )
+    .await;
+    let task_id = task.to_string();
+    let prepared = fixture
+        .service
+        .prepare(&PrepareRequest::new(&project_id, &task_id, "run-1"))
+        .expect("prepare task branch");
+    fs::write(prepared.path.join("feature.txt"), "feature work\n").expect("write feature");
+    let task_head = fixture
+        .service
+        .commit_all(&prepared.path, "task: feature work")
+        .expect("commit task")
+        .expect("task commit created");
+    assert_ne!(task_head, base);
+
+    let run_claim = claim_next(&service, worker_a, project, at(1), &[CommandKind::RunTask]).await;
+    let run_id = run_claim.run.as_ref().expect("claimed run").id;
+    let mut run_result = approve_result(&format!("atrium/task-{task}"), "verify.sh");
+    run_result.base_commit = Some(base.clone());
+    run_result.head_commit = Some(task_head.clone());
+    run_result.commits = vec![CommitSummary {
+        sha: task_head.clone(),
+        subject: "task: feature work".to_owned(),
+    }];
+    run_result.changed_files = vec!["feature.txt".to_owned()];
+    complete_run_task(
+        &service,
+        &hook,
+        &run_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(run_result),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(2),
+    )
+    .await
+    .expect("run_task completes and queues merge");
+    let merge_claim =
+        claim_next(&service, worker_a, project, at(3), &[CommandKind::MergeRun]).await;
+    assert_eq!(merge_claim.command.kind, CommandKind::MergeRun);
+    assert_eq!(merge_claim.command.run_id, Some(run_id));
+
+    // Worker A performs the real Git merge and cleanup (deleting the merged task branch),
+    // then its result is lost and the lease expires before the server records completion.
+    let merge_request = MergeToDefaultRequest::new(&project_id, &task_id, &task_head, "dev")
+        .with_expected_target_head(&base);
+    let first_merge = fixture
+        .service
+        .merge_to_default(&merge_request)
+        .expect("initial Git merge");
+    assert!(!first_merge.already_merged);
+    let original_merge_commit = first_merge.merge_commit.clone();
+    assert_eq!(original_merge_commit, first_merge.target_head);
+    let cleanup = fixture
+        .service
+        .cleanup(&CleanupRequest::new(&project_id, &task_id).with_delete_branch(true))
+        .expect("cleanup merged task");
+    assert!(cleanup.removed_branch);
+    let task_branch = format!("atrium/task-{task}");
+    assert!(!fixture.branch_exists(&repo, &task_branch));
+    let dev_after_first_merge = fixture.head_of(&repo, "dev");
+    assert_eq!(dev_after_first_merge, original_merge_commit);
+
+    // Unrelated work advances dev before recovery; the retry must not merge the task again.
+    fs::write(repo.join("unrelated.txt"), "later dev work\n").expect("write unrelated commit");
+    fixture.git_ok(&repo, &["add", "unrelated.txt"]);
+    fixture.git_ok(&repo, &["commit", "-m", "unrelated dev commit"]);
+    let newer_target_head = fixture.head_of(&repo, "dev");
+    assert_ne!(newer_target_head, original_merge_commit);
+    let rev_count_before_retry = fixture.git_ok(&repo, &["rev-list", "--count", "dev"]);
+    let merge_count_before_retry =
+        fixture.git_ok(&repo, &["rev-list", "--merges", "--count", "dev"]);
+
+    let recovery_at = merge_claim.lease_expires_at + Duration::milliseconds(750);
+    let recovered = service
+        .recover_expired(recovery_at)
+        .await
+        .expect("recover lost merge lease");
+    let recovered_merge = recovered
+        .recovered_commands
+        .iter()
+        .find(|command| command.command_id == merge_claim.command.id)
+        .expect("merge command recovered");
+    let retry_command_id = recovered_merge
+        .new_command_id
+        .expect("merge retry command queued");
+    assert_eq!(
+        recovered_merge.task_status,
+        Some(atrium_core::TaskStatus::Review)
+    );
+    assert_eq!(fixture.head_of(&repo, "dev"), newer_target_head);
+    assert_eq!(
+        fixture.git_ok(&repo, &["rev-list", "--merges", "--count", "dev"]),
+        merge_count_before_retry
+    );
+
+    // Worker B claims the single replacement merge command and retries after the lease expired.
+    let retry_claim = claim_next(
+        &service,
+        worker_b,
+        project,
+        recovery_at + Duration::seconds(1),
+        &[CommandKind::MergeRun],
+    )
+    .await;
+    assert_eq!(retry_claim.command.id, retry_command_id);
+    assert_eq!(retry_claim.command.run_id, Some(run_id));
+    let retry_request = MergeToDefaultRequest::new(&project_id, &task_id, &task_head, "dev")
+        .with_expected_target_head(&newer_target_head);
+    let retry_merge = fixture
+        .service
+        .merge_to_default(&retry_request)
+        .expect("retry merge after deleted branch and advanced target");
+    assert!(retry_merge.already_merged);
+    assert_eq!(
+        retry_merge.merge_commit, original_merge_commit,
+        "retry must report the original merge SHA, not the newer target head"
+    );
+    assert_eq!(retry_merge.target_head, newer_target_head);
+    assert_eq!(fixture.head_of(&repo, "dev"), newer_target_head);
+    assert_eq!(
+        fixture.git_ok(&repo, &["rev-list", "--count", "dev"]),
+        rev_count_before_retry,
+        "retry must not add any commit to dev"
+    );
+    assert_eq!(
+        fixture.git_ok(&repo, &["rev-list", "--merges", "--count", "dev"]),
+        merge_count_before_retry,
+        "retry must not create another Git merge commit"
+    );
+    assert!(!fixture.branch_exists(&repo, &task_branch));
+
+    let retry_result = MergeRunResult {
+        target_branch: "dev".to_owned(),
+        task_branch: Some(task_branch.clone()),
+        merge_commit: Some(retry_merge.merge_commit.clone()),
+        target_head: Some(retry_merge.target_head.clone()),
+        merged: true,
+        conflict: None,
+        failure_reason: None,
+        failure: None,
+        post_merge_status: Some("already_merged".to_owned()),
+    };
+    complete_merge_run(
+        &service,
+        &hook,
+        &retry_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(retry_result),
+        None,
+        recovery_at + Duration::seconds(2),
+    )
+    .await
+    .expect("retry merge completes once");
+    assert_eq!(
+        column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
+        "done"
+    );
+    let final_run = sqlx::query("SELECT status, merge_commit FROM runs WHERE id = $1")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("final run row");
+    assert_eq!(final_run.get::<String, _>("status"), "succeeded");
+    assert_eq!(
+        final_run
+            .get::<Option<String>, _>("merge_commit")
+            .as_deref(),
+        Some(original_merge_commit.as_str()),
+        "the original merge SHA must be persisted, not the advanced target head"
+    );
+    let merge_event: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE run_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'merge.completed' LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("merge completed event");
+    let merge_event = merge_event.expect("merge.completed persisted");
+    assert_eq!(merge_event["merge_commit"], json!(original_merge_commit));
+    assert_eq!(merge_event["target_head"], json!(newer_target_head));
+    assert_eq!(merge_event["post_merge_status"], json!("already_merged"));
+    assert_eq!(fixture.head_of(&repo, "dev"), newer_target_head);
+    assert_eq!(
+        fixture.git_ok(&repo, &["rev-list", "--count", "dev"]),
+        rev_count_before_retry
+    );
+    assert_eq!(
+        fixture.git_ok(&repo, &["rev-list", "--merges", "--count", "dev"]),
+        merge_count_before_retry
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runs WHERE task_id = $1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .expect("run count"),
+        1,
+        "merge recovery must not start another task attempt"
+    );
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn expired_run_task_after_task_left_running_reports_no_action_guidance() {
+    let Some(db) = migrated_test_db_or_skip(
+        "expired_run_task_after_task_left_running_reports_no_action_guidance",
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let account = seed_account(&pool, "p206-no-action@example.test").await;
+    let project = seed_project(
+        &pool,
+        "p206-no-action",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker = seed_worker(&pool, "p206-no-action-worker").await;
+    let task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "No action stale lease",
+        at(0),
+    )
+    .await;
+    let claim = claim_next(&service, worker, project, at(1), &[CommandKind::RunTask]).await;
+    let run_id = claim.run.as_ref().expect("claimed run").id;
+
+    // Simulate the task having already moved on (for example a manual review or cancellation
+    // reconciliation) while the old worker's command lease is still active.
+    sqlx::query("UPDATE tasks SET status = 'review', revision = revision + 1 WHERE id = $1")
+        .bind(task)
+        .execute(&pool)
+        .await
+        .expect("move task out of running");
+    let before_recovery =
+        sqlx::query("SELECT attempts_used, infra_attempts FROM tasks WHERE id = $1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .expect("task counters before no_action recovery");
+    assert_eq!(
+        before_recovery.get::<i32, _>("attempts_used"),
+        1,
+        "the interrupted claim spent one agent attempt before lease recovery"
+    );
+    assert_eq!(before_recovery.get::<i32, _>("infra_attempts"), 0);
+
+    let recovery_at = claim.lease_expires_at + Duration::milliseconds(750);
+    let recovered = service
+        .recover_expired(recovery_at)
+        .await
+        .expect("recover stale command");
+    let recovered_command = recovered
+        .recovered_commands
+        .iter()
+        .find(|command| command.command_id == claim.command.id)
+        .expect("stale command recovered once");
+    assert_eq!(
+        recovered_command.failure_reason,
+        atrium_core::FailureReason::LeaseExpired
+    );
+    assert!(
+        recovered_command.new_command_id.is_none(),
+        "a task that already left running must not get a replacement command"
+    );
+    assert_eq!(
+        recovered_command.task_status,
+        Some(atrium_core::TaskStatus::Review)
+    );
+    assert_eq!(
+        recovered_command.run_status,
+        Some(atrium_core::RunStatus::Failed)
+    );
+    let queued_commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM worker_commands WHERE task_id = $1 AND kind = 'run_task' \
+         AND status IN ('queued', 'claimed', 'running')",
+    )
+    .bind(task)
+    .fetch_one(&pool)
+    .await
+    .expect("active commands");
+    assert_eq!(queued_commands, 0);
+    assert_eq!(
+        column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
+        "review"
+    );
+    let task_after = sqlx::query("SELECT attempts_used, infra_attempts FROM tasks WHERE id = $1")
+        .bind(task)
+        .fetch_one(&pool)
+        .await
+        .expect("task counters after no_action recovery");
+    assert_eq!(
+        task_after.get::<i32, _>("attempts_used"),
+        0,
+        "lease loss must refund the claimed agent attempt even when no replacement is queued"
+    );
+    assert_eq!(
+        task_after.get::<i32, _>("infra_attempts"),
+        1,
+        "lease loss must be recorded on the separate infrastructure budget"
+    );
+    let task_updated: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE task_id = $1 AND type = 'task.updated' \
+         AND payload->>'attempts_used' = '0' LIMIT 1",
+    )
+    .bind(task)
+    .fetch_optional(&pool)
+    .await
+    .expect("no_action task counter event");
+    let task_updated = task_updated.expect("task.updated records refunded counters");
+    assert_eq!(task_updated["infra_attempts"], json!(1));
+    assert_eq!(
+        task_updated["changed_fields"],
+        json!(["attempts_used", "infra_attempts"])
+    );
+    let event: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE run_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'run.infrastructure_failure' LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("no_action event");
+    let event = event.expect("no_action event");
+    assert_eq!(event["outcome"], "no_action");
+    assert_eq!(event["infrastructure_budget_exhausted"], json!(false));
+    assert_eq!(event["attempts_used"], json!(0));
+    assert_eq!(event["infra_attempts"], json!(1));
+    assert_eq!(event["task_status"], "review");
+    assert_eq!(event["run_status"], "failed");
+    assert!(event["next_command_id"].is_null());
+    assert_eq!(event["recovery_delay_ms"], json!(750));
+    let next_step = event["next_step"]
+        .as_str()
+        .expect("no_action next_step guidance");
+    assert!(next_step.contains("No task attempt was consumed"));
+    assert!(next_step.contains("claimed attempt was refunded"));
+    assert!(next_step.contains("separate infrastructure budget"));
+    assert!(next_step.contains("no replacement command was enqueued"));
+    assert!(next_step.contains("no longer running"));
+    assert!(next_step.contains("Review the task state"));
+    assert!(next_step.contains("worker or infrastructure health"));
+    assert!(
+        !next_step.contains("unblock"),
+        "no_action guidance must not tell the operator to unblock an unblocked task: {next_step}"
+    );
+
+    db.cleanup().await.expect("cleanup");
+}
+fn auth_notification_error(message: &str) -> CommandError {
+    CommandError {
+        code: "opencode_config_invalid".to_owned(),
+        classification: ProtocolFailureClass::Infrastructure,
+        retryable: false,
+        message: format!("OpenCode agent failed: {message}"),
+        details: serde_json::Map::from_iter([
+            ("opencode_error_code".to_owned(), json!("provider.auth")),
+            ("provider_auth_required".to_owned(), json!(true)),
+        ]),
+    }
+}
+
+fn provider_auth_result(
+    branch: &str,
+    message: &str,
+    reason: atrium_contracts::domain::FailureReason,
+) -> RunTaskResult {
+    let mut result = approve_result(branch, "verify.sh");
+    result.verify = None;
+    result.reviewer = None;
+    result.agent = None;
+    result.failure = Some(RunTaskFailure {
+        reason,
+        classification: ProtocolFailureClass::Infrastructure,
+        retryable: false,
+        message: format!("OpenCode agent failed: {message}"),
+        diagnostics: serde_json::Map::from_iter([
+            ("opencode_error_code".to_owned(), json!("provider.auth")),
+            ("provider_auth_required".to_owned(), json!(true)),
+        ]),
+    });
+    result
+}
+
+async fn task_counter_row(
+    pool: &PgPool,
+    task_id: Uuid,
+) -> (String, Option<String>, i32, i32, i32, Option<String>) {
+    let row = sqlx::query(
+        "SELECT status, needs_attention_reason, attempts_used, infra_attempts, \
+                same_signature_streak, last_feedback_signature FROM tasks WHERE id = $1",
+    )
+    .bind(task_id)
+    .fetch_one(pool)
+    .await
+    .expect("task counters");
+    (
+        row.get::<String, _>("status"),
+        row.get::<Option<String>, _>("needs_attention_reason"),
+        row.get::<i32, _>("attempts_used"),
+        row.get::<i32, _>("infra_attempts"),
+        row.get::<i32, _>("same_signature_streak"),
+        row.get::<Option<String>, _>("last_feedback_signature"),
+    )
+}
+
+async fn loop_gate_row(
+    pool: &PgPool,
+    project: Uuid,
+) -> (String, Option<String>, Option<String>, i32) {
+    let row = sqlx::query(
+        "SELECT state, pause_reason, pause_detail, consecutive_configuration_failures \
+         FROM project_loops WHERE project_id = $1",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await
+    .expect("loop gate row");
+    (
+        row.get::<String, _>("state"),
+        row.get::<Option<String>, _>("pause_reason"),
+        row.get::<Option<String>, _>("pause_detail"),
+        row.get::<i32, _>("consecutive_configuration_failures"),
+    )
+}
+
+#[tokio::test]
+async fn provider_auth_configuration_failures_pause_loop_without_attempts_or_review() {
+    let Some(db) = migrated_test_db_or_skip("p206_provider_auth_configuration_loop").await else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let hook = RunsCompletionHook::new();
+    let account = seed_account(&pool, "p206-provider-auth@example.test").await;
+    let project = seed_project(
+        &pool,
+        "p206-provider-auth",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker = seed_worker(&pool, "p206-provider-auth-worker").await;
+    let code_only_details =
+        serde_json::Map::from_iter([("opencode_error_code".to_owned(), json!("provider.auth"))]);
+
+    // Task 0: agent provider.auth RunTaskFailure with code-only structured diagnostics and a
+    // generic message (no expired-sign-in text) still blocks as provider auth.
+    let task0 = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Provider auth agent failure",
+        at(0),
+    )
+    .await;
+    let claim0 = claim_next(&service, worker, project, at(1), &[CommandKind::RunTask]).await;
+    let error0 = CommandError {
+        code: "opencode_config_invalid".to_owned(),
+        classification: ProtocolFailureClass::Infrastructure,
+        retryable: false,
+        message: "OpenCode agent failed: upstream request failed".to_owned(),
+        details: code_only_details.clone(),
+    };
+    let mut result0 = provider_auth_result(
+        &format!("atrium/task-{task0}"),
+        "upstream request failed",
+        atrium_contracts::domain::FailureReason::ConfigurationFailed,
+    );
+    result0.failure.as_mut().expect("failure").diagnostics = error0.details.clone();
+    complete_run_task(
+        &service,
+        &hook,
+        &claim0,
+        CommandCompletionStatus::Failed,
+        Some(result0),
+        Some(error0),
+        None,
+        Vec::new(),
+        at(2),
+    )
+    .await
+    .expect("agent provider auth completion");
+    let (status, attention, attempts, infra, streak, signature) =
+        task_counter_row(&pool, task0).await;
+    assert_eq!(status, "blocked");
+    assert_eq!(attention.as_deref(), Some("provider_auth_required"));
+    assert_eq!((attempts, infra, streak), (0, 0, 0));
+    assert_eq!(signature, None);
+    let decisions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE task_id = $1")
+            .bind(task0)
+            .fetch_one(&pool)
+            .await
+            .expect("review decisions");
+    assert_eq!(decisions, 0, "no fake review rejection on provider auth");
+    let run0 = sqlx::query("SELECT status, failure_class, failure_reason FROM runs WHERE id = $1")
+        .bind(claim0.run.as_ref().expect("run").id)
+        .fetch_one(&pool)
+        .await
+        .expect("run row");
+    assert_eq!(run0.get::<String, _>("status"), "failed");
+    assert_eq!(
+        run0.get::<Option<String>, _>("failure_class").as_deref(),
+        Some("configuration")
+    );
+    assert_eq!(
+        run0.get::<Option<String>, _>("failure_reason").as_deref(),
+        Some("configuration_failed")
+    );
+    let blocked_event: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE task_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'run.configuration_blocked' LIMIT 1",
+    )
+    .bind(task0)
+    .fetch_optional(&pool)
+    .await
+    .expect("configuration event");
+    let blocked_event = blocked_event.expect("run.configuration_blocked event");
+    assert_eq!(blocked_event["attention_reason"], "provider_auth_required");
+    assert_eq!(blocked_event["provider_auth_required"], json!(true));
+    assert_eq!(blocked_event["attempt_refunded"], json!(true));
+    assert!(blocked_event["next_step"].as_str().is_some_and(
+        |step| step.contains("Connect again") && step.contains("No task attempt was consumed")
+    ));
+    assert_eq!(
+        loop_gate_row(&pool, project).await,
+        ("active".to_owned(), None, None, 1)
+    );
+
+    // Task 1: reviewer provider-auth failure (reviewer branch reports reviewer_config_failed with
+    // the structured provider_auth_required diagnostic only, stops the task without a fake
+    // rejection or infrastructure attempt consumption, and advances the global configuration gate).
+    let task1 = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Provider auth reviewer failure",
+        at(4),
+    )
+    .await;
+    let claim1 = claim_next(&service, worker, project, at(5), &[CommandKind::RunTask]).await;
+    let mut result1 = approve_result(&format!("atrium/task-{task1}"), "verify.sh");
+    result1.reviewer = Some(ReviewerOutcome {
+        verdict: None,
+        findings: Vec::new(),
+        feedback: None,
+        summary: None,
+        failure: Some(CommandError {
+            code: "reviewer_config_failed".to_owned(),
+            classification: ProtocolFailureClass::Infrastructure,
+            retryable: false,
+            message: "Reviewer was unavailable: request failed".to_owned(),
+            details: serde_json::Map::from_iter([
+                ("stage".to_owned(), json!("reviewer")),
+                ("provider_auth_required".to_owned(), json!(true)),
+            ]),
+        }),
+        session_id: Some("rev_provider_auth".to_owned()),
+        model: None,
+    });
+    complete_run_task(
+        &service,
+        &hook,
+        &claim1,
+        CommandCompletionStatus::Succeeded,
+        Some(result1),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(6),
+    )
+    .await
+    .expect("reviewer provider auth completion");
+    let (status, attention, attempts, infra, streak, signature) =
+        task_counter_row(&pool, task1).await;
+    assert_eq!(status, "blocked");
+    assert_eq!(attention.as_deref(), Some("provider_auth_required"));
+    assert_eq!((attempts, infra, streak), (0, 0, 0));
+    assert_eq!(signature, None);
+    let decisions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE task_id = $1")
+            .bind(task1)
+            .fetch_one(&pool)
+            .await
+            .expect("reviewer review decisions");
+    assert_eq!(
+        decisions, 0,
+        "no fake review rejection on reviewer provider auth"
+    );
+    let run1 = sqlx::query("SELECT status, failure_class, failure_reason FROM runs WHERE id = $1")
+        .bind(claim1.run.as_ref().expect("run").id)
+        .fetch_one(&pool)
+        .await
+        .expect("reviewer run row");
+    assert_eq!(run1.get::<String, _>("status"), "failed");
+    assert_eq!(
+        run1.get::<Option<String>, _>("failure_class").as_deref(),
+        Some("configuration")
+    );
+    assert_eq!(
+        run1.get::<Option<String>, _>("failure_reason").as_deref(),
+        Some("reviewer_config_failed")
+    );
+    let reviewer_evidence: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE task_id = $1 AND type = 'run.event' \
+         AND payload->>'event_type' = 'run.evidence_recorded' LIMIT 1",
+    )
+    .bind(task1)
+    .fetch_optional(&pool)
+    .await
+    .expect("reviewer evidence");
+    let reviewer_evidence = reviewer_evidence.expect("reviewer evidence event");
+    assert_eq!(
+        reviewer_evidence["reviewer"]["failure"]["details"]["provider_auth_required"],
+        json!(true)
+    );
+    assert_eq!(
+        loop_gate_row(&pool, project).await,
+        ("active".to_owned(), None, None, 2)
+    );
+
+    // Task 2: legacy task-attributed OpencodeFailed carrying code-only structured provider.auth
+    // diagnostics and generic message; the server must reclassify it as configuration without
+    // consuming attempts or review history.
+    let task2 = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Legacy provider auth failure",
+        at(8),
+    )
+    .await;
+    let claim2 = claim_next(&service, worker, project, at(9), &[CommandKind::RunTask]).await;
+    let error2 = CommandError {
+        code: "opencode_failed".to_owned(),
+        classification: ProtocolFailureClass::Task,
+        retryable: false,
+        message: "OpenCode agent failed: upstream request failed".to_owned(),
+        details: code_only_details,
+    };
+    let mut result2 = provider_auth_result(
+        &format!("atrium/task-{task2}"),
+        "upstream request failed",
+        atrium_contracts::domain::FailureReason::OpencodeFailed,
+    );
+    result2.failure.as_mut().expect("failure").diagnostics = error2.details.clone();
+    complete_run_task(
+        &service,
+        &hook,
+        &claim2,
+        CommandCompletionStatus::Failed,
+        Some(result2),
+        Some(error2),
+        None,
+        Vec::new(),
+        at(10),
+    )
+    .await
+    .expect("legacy provider auth completion");
+    let (status, attention, attempts, infra, streak, signature) =
+        task_counter_row(&pool, task2).await;
+    assert_eq!(status, "blocked");
+    assert_eq!(attention.as_deref(), Some("provider_auth_required"));
+    assert_eq!((attempts, infra, streak), (0, 0, 0));
+    assert_eq!(signature, None);
+    let decisions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE task_id = $1")
+            .bind(task2)
+            .fetch_one(&pool)
+            .await
+            .expect("legacy review decisions");
+    assert_eq!(decisions, 0);
+    let run2 = sqlx::query("SELECT status, failure_class, failure_reason FROM runs WHERE id = $1")
+        .bind(claim2.run.as_ref().expect("run").id)
+        .fetch_one(&pool)
+        .await
+        .expect("legacy run row");
+    assert_eq!(
+        run2.get::<Option<String>, _>("failure_class").as_deref(),
+        Some("configuration")
+    );
+    assert_eq!(
+        run2.get::<Option<String>, _>("failure_reason").as_deref(),
+        Some("configuration_failed")
+    );
+
+    let loop_row = sqlx::query(
+        "SELECT state, pause_reason, pause_detail, consecutive_configuration_failures, revision \
+         FROM project_loops WHERE project_id = $1",
+    )
+    .bind(project)
+    .fetch_one(&pool)
+    .await
+    .expect("loop row");
+    assert_eq!(loop_row.get::<String, _>("state"), "paused");
+    assert_eq!(
+        loop_row.get::<Option<String>, _>("pause_reason").as_deref(),
+        Some("provider_auth_required")
+    );
+    assert_eq!(
+        loop_row.get::<i32, _>("consecutive_configuration_failures"),
+        3
+    );
+    let detail = loop_row
+        .get::<Option<String>, _>("pause_detail")
+        .expect("pause detail");
+    assert!(detail.contains("Connect again"), "{detail}");
+    assert!(detail.contains("No task attempt was consumed"), "{detail}");
+    let loop_event: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE project_id = $1 AND type = 'loop.updated' \
+         AND payload->>'pause_reason' = 'provider_auth_required' LIMIT 1",
+    )
+    .bind(project)
+    .fetch_optional(&pool)
+    .await
+    .expect("loop event");
+    let loop_event = loop_event.expect("loop.updated pause event");
+    assert_eq!(loop_event["state"], "paused");
+    assert_eq!(loop_event["reason"], "provider_auth_required");
+    assert_eq!(loop_event["consecutive_configuration_failures"], 3);
+    assert!(
+        loop_event["next_step"]
+            .as_str()
+            .is_some_and(|step| step.contains("Connect again"))
+    );
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE project_id = $1 \
+         AND action = 'loop.configuration_paused'",
+    )
+    .bind(project)
+    .fetch_one(&pool)
+    .await
+    .expect("loop audit");
+    assert_eq!(audits, 1);
+
+    // The paused project loop refuses new claims while tasks stay Ready with untouched counters.
+    let queued_task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Queued after provider auth pause",
+        at(12),
+    )
+    .await;
+    let claim = service
+        .claim_next(&ClaimContext {
+            worker_id: worker,
+            allowed_project_ids: vec![project],
+            supported_kinds: vec![CommandKind::RunTask],
+            available_slots: 1,
+            now: at(13),
+        })
+        .await
+        .expect("claim after pause");
+    assert!(claim.is_none(), "paused loop must not claim new work");
+    let queued_row =
+        sqlx::query("SELECT status, attempts_used, infra_attempts FROM tasks WHERE id = $1")
+            .bind(queued_task)
+            .fetch_one(&pool)
+            .await
+            .expect("queued task");
+    assert_eq!(queued_row.get::<String, _>("status"), "ready");
+    assert_eq!(queued_row.get::<i32, _>("attempts_used"), 0);
+    assert_eq!(queued_row.get::<i32, _>("infra_attempts"), 0);
+    let queued_command_status: String = sqlx::query_scalar(
+        "SELECT status FROM worker_commands WHERE task_id = $1 AND kind = 'run_task'",
+    )
+    .bind(queued_task)
+    .fetch_one(&pool)
+    .await
+    .expect("queued command");
+    assert_eq!(queued_command_status, "queued");
+
+    // Resuming the loop clears the automatic pause metadata/counter and allows claiming again.
+    let resumed = service
+        .set_project_loop_state(&SetProjectLoopStateRequest {
+            project_id: project,
+            state: ProjectLoopState::Active,
+            expected_revision: Some(
+                u64::try_from(loop_row.get::<i64, _>("revision")).expect("loop revision"),
+            ),
+            actor_account_id: Some(account),
+            now: at(14),
+        })
+        .await
+        .expect("resume loop");
+    assert_eq!(resumed.state, ProjectLoopState::Active);
+    assert!(resumed.pause_reason.is_none());
+    assert!(resumed.pause_detail.is_none());
+    assert_eq!(resumed.consecutive_configuration_failures, 0);
+    let resumed_claim =
+        claim_next(&service, worker, project, at(15), &[CommandKind::RunTask]).await;
+    assert_eq!(resumed_claim.command.task_id, Some(queued_task));
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn codeless_provider_configuration_failures_pause_loop_without_attempts_or_review() {
+    let Some(db) = migrated_test_db_or_skip("p206_codeless_provider_configuration_loop").await
+    else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let hook = RunsCompletionHook::new();
+    let account = seed_account(&pool, "p206-codeless-config@example.test").await;
+    let worker = seed_worker(&pool, "p206-codeless-config-worker").await;
+    let expired_text = "This ChatGPT sign-in has expired or was revoked. Connect again.";
+
+    // Three code-less recognized provider-auth failures (agent and reviewer sessions) have no
+    // upstream `opencode_error_code`: they carry only the normalized configuration marker and the
+    // boolean auth flag. They must not spend task/infrastructure attempts or create review
+    // decisions, and the third failure pauses the project loop with a re-login reason.
+    let auth_project = seed_project(
+        &pool,
+        "p206-codeless-provider-auth",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    for index in 0..3_i64 {
+        let task_id = create_task(
+            &service,
+            auth_project,
+            account,
+            TaskKind::Implementation,
+            &format!("Code-less provider auth failure {index}"),
+            at(index * 2),
+        )
+        .await;
+        let claimed = claim_next(
+            &service,
+            worker,
+            auth_project,
+            at(index * 2 + 1),
+            &[CommandKind::RunTask],
+        )
+        .await;
+        if index == 1 {
+            let mut result = approve_result(&format!("atrium/task-{task_id}"), "verify.sh");
+            result.reviewer = Some(ReviewerOutcome {
+                verdict: None,
+                findings: Vec::new(),
+                feedback: None,
+                summary: None,
+                failure: Some(CommandError {
+                    code: "reviewer_config_failed".to_owned(),
+                    classification: ProtocolFailureClass::Infrastructure,
+                    retryable: false,
+                    message: format!("Reviewer was unavailable: {expired_text}"),
+                    details: serde_json::Map::from_iter([
+                        ("stage".to_owned(), json!("reviewer")),
+                        (
+                            "configuration_error_code".to_owned(),
+                            json!("provider.auth"),
+                        ),
+                        ("provider_auth_required".to_owned(), json!(true)),
+                    ]),
+                }),
+                session_id: Some("rev_codeless_provider_auth".to_owned()),
+                model: None,
+            });
+            complete_run_task(
+                &service,
+                &hook,
+                &claimed,
+                CommandCompletionStatus::Succeeded,
+                Some(result),
+                None,
+                Some(sample_usage()),
+                Vec::new(),
+                at(index * 2 + 2),
+            )
+            .await
+            .expect("code-less reviewer provider auth completion");
+        } else {
+            let details = serde_json::Map::from_iter([
+                ("stage".to_owned(), json!("agent")),
+                (
+                    "configuration_error_code".to_owned(),
+                    json!("provider.auth"),
+                ),
+                ("provider_auth_required".to_owned(), json!(true)),
+            ]);
+            let error = CommandError {
+                code: "opencode_config_invalid".to_owned(),
+                classification: ProtocolFailureClass::Infrastructure,
+                retryable: false,
+                message: format!("OpenCode agent failed: {expired_text}"),
+                details: details.clone(),
+            };
+            let mut result = approve_result(&format!("atrium/task-{task_id}"), "verify.sh");
+            result.verify = None;
+            result.reviewer = None;
+            result.agent = None;
+            result.failure = Some(RunTaskFailure {
+                reason: atrium_contracts::domain::FailureReason::ConfigurationFailed,
+                classification: ProtocolFailureClass::Infrastructure,
+                retryable: false,
+                message: format!("OpenCode agent failed: {expired_text}"),
+                diagnostics: details,
+            });
+            complete_run_task(
+                &service,
+                &hook,
+                &claimed,
+                CommandCompletionStatus::Failed,
+                Some(result),
+                Some(error),
+                None,
+                Vec::new(),
+                at(index * 2 + 2),
+            )
+            .await
+            .expect("code-less agent provider auth completion");
+        }
+        let (status, attention, attempts, infra, streak, signature) =
+            task_counter_row(&pool, task_id).await;
+        assert_eq!(status, "blocked", "auth task {index}");
+        assert_eq!(
+            attention.as_deref(),
+            Some("provider_auth_required"),
+            "auth task {index}"
+        );
+        assert_eq!((attempts, infra, streak), (0, 0, 0), "auth task {index}");
+        assert_eq!(signature, None, "auth task {index}");
+        let decisions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE task_id = $1")
+                .bind(task_id)
+                .fetch_one(&pool)
+                .await
+                .expect("code-less auth review decisions");
+        assert_eq!(decisions, 0, "no fake review rejection on task {index}");
+        let expected_gate = if index < 2 {
+            (
+                "active".to_owned(),
+                None,
+                None,
+                i32::try_from(index).expect("task index") + 1,
+            )
+        } else {
+            (
+                "paused".to_owned(),
+                Some("provider_auth_required".to_owned()),
+                Some(String::new()),
+                3,
+            )
+        };
+        let gate = loop_gate_row(&pool, auth_project).await;
+        assert_eq!(gate.0, expected_gate.0, "auth loop state after {index}");
+        assert_eq!(
+            gate.1, expected_gate.1,
+            "auth loop pause reason after {index}"
+        );
+        assert_eq!(gate.3, expected_gate.3, "auth loop count after {index}");
+        if index == 2 {
+            let detail = gate.2.expect("auth pause detail");
+            assert!(detail.contains("Connect again"), "{detail}");
+            assert!(detail.contains("No task attempt was consumed"), "{detail}");
+        } else {
+            assert!(gate.2.is_none(), "auth loop must stay active after {index}");
+        }
+    }
+    let auth_queued = create_task(
+        &service,
+        auth_project,
+        account,
+        TaskKind::Implementation,
+        "Queued after code-less auth pause",
+        at(20),
+    )
+    .await;
+    assert!(
+        service
+            .claim_next(&ClaimContext {
+                worker_id: worker,
+                allowed_project_ids: vec![auth_project],
+                supported_kinds: vec![CommandKind::RunTask],
+                available_slots: 1,
+                now: at(21),
+            })
+            .await
+            .expect("claim after code-less auth pause")
+            .is_none(),
+        "paused auth loop must not claim new work"
+    );
+    let auth_queued_row =
+        sqlx::query("SELECT status, attempts_used, infra_attempts FROM tasks WHERE id = $1")
+            .bind(auth_queued)
+            .fetch_one(&pool)
+            .await
+            .expect("queued auth task");
+    assert_eq!(auth_queued_row.get::<String, _>("status"), "ready");
+    assert_eq!(auth_queued_row.get::<i32, _>("attempts_used"), 0);
+    assert_eq!(auth_queued_row.get::<i32, _>("infra_attempts"), 0);
+
+    // Three code-less recognized provider-config failures (no upstream code, normalized
+    // `configuration_error_code=provider.config`) pause the loop with the configuration reason.
+    let config_project = seed_project(
+        &pool,
+        "p206-codeless-provider-config",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    for index in 0..3_i64 {
+        let task_id = create_task(
+            &service,
+            config_project,
+            account,
+            TaskKind::Implementation,
+            &format!("Code-less provider config failure {index}"),
+            at(index * 2),
+        )
+        .await;
+        let claimed = claim_next(
+            &service,
+            worker,
+            config_project,
+            at(index * 2 + 1),
+            &[CommandKind::RunTask],
+        )
+        .await;
+        let details = serde_json::Map::from_iter([
+            ("stage".to_owned(), json!("agent")),
+            (
+                "configuration_error_code".to_owned(),
+                json!("provider.config"),
+            ),
+        ]);
+        let error = CommandError {
+            code: "opencode_config_invalid".to_owned(),
+            classification: ProtocolFailureClass::Infrastructure,
+            retryable: false,
+            message: "OpenCode agent failed: Provider is not configured.".to_owned(),
+            details: details.clone(),
+        };
+        let mut result = approve_result(&format!("atrium/task-{task_id}"), "verify.sh");
+        result.verify = None;
+        result.reviewer = None;
+        result.agent = None;
+        result.failure = Some(RunTaskFailure {
+            reason: atrium_contracts::domain::FailureReason::ConfigurationFailed,
+            classification: ProtocolFailureClass::Infrastructure,
+            retryable: false,
+            message: "OpenCode agent failed: Provider is not configured.".to_owned(),
+            diagnostics: details,
+        });
+        complete_run_task(
+            &service,
+            &hook,
+            &claimed,
+            CommandCompletionStatus::Failed,
+            Some(result),
+            Some(error),
+            None,
+            Vec::new(),
+            at(index * 2 + 2),
+        )
+        .await
+        .expect("code-less provider config completion");
+        let (status, attention, attempts, infra, streak, signature) =
+            task_counter_row(&pool, task_id).await;
+        assert_eq!(status, "blocked", "config task {index}");
+        assert_eq!(
+            attention.as_deref(),
+            Some("configuration_failed"),
+            "config task {index}"
+        );
+        assert_eq!((attempts, infra, streak), (0, 0, 0), "config task {index}");
+        assert_eq!(signature, None, "config task {index}");
+        let decisions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE task_id = $1")
+                .bind(task_id)
+                .fetch_one(&pool)
+                .await
+                .expect("code-less config review decisions");
+        assert_eq!(
+            decisions, 0,
+            "no fake review rejection on config task {index}"
+        );
+    }
+    let (state, pause_reason, pause_detail, count) = loop_gate_row(&pool, config_project).await;
+    assert_eq!(state, "paused");
+    assert_eq!(pause_reason.as_deref(), Some("configuration_failed"));
+    assert_eq!(count, 3);
+    let detail = pause_detail.expect("code-less provider config pause detail");
+    assert!(detail.contains("provider configuration"), "{detail}");
+    assert!(detail.contains("No task attempt was consumed"), "{detail}");
+
+    // Ordinary project-local configuration errors (no provider marker, no upstream provider code)
+    // never increment or trip the global configuration gate even when three occur in a row.
+    let local_project = seed_project(
+        &pool,
+        "p206-codeless-local-config-negative",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    for index in 0..3_i64 {
+        let task_id = create_task(
+            &service,
+            local_project,
+            account,
+            TaskKind::Implementation,
+            &format!("Local config failure {index}"),
+            at(30 + index * 2),
+        )
+        .await;
+        let claimed = claim_next(
+            &service,
+            worker,
+            local_project,
+            at(31 + index * 2),
+            &[CommandKind::RunTask],
+        )
+        .await;
+        let details = serde_json::Map::from_iter([("stage".to_owned(), json!("agent"))]);
+        let error = CommandError {
+            code: "opencode_config_invalid".to_owned(),
+            classification: ProtocolFailureClass::Infrastructure,
+            retryable: false,
+            message: "OpenCode agent failed: local adapter configuration is invalid".to_owned(),
+            details: details.clone(),
+        };
+        let mut result = approve_result(&format!("atrium/task-{task_id}"), "verify.sh");
+        result.verify = None;
+        result.reviewer = None;
+        result.agent = None;
+        result.failure = Some(RunTaskFailure {
+            reason: atrium_contracts::domain::FailureReason::ConfigurationFailed,
+            classification: ProtocolFailureClass::Infrastructure,
+            retryable: false,
+            message: "OpenCode agent failed: local adapter configuration is invalid".to_owned(),
+            diagnostics: details,
+        });
+        complete_run_task(
+            &service,
+            &hook,
+            &claimed,
+            CommandCompletionStatus::Failed,
+            Some(result),
+            Some(error),
+            None,
+            Vec::new(),
+            at(32 + index * 2),
+        )
+        .await
+        .expect("local config completion");
+        let (status, attention, attempts, infra, streak, signature) =
+            task_counter_row(&pool, task_id).await;
+        assert_eq!(status, "blocked", "local task {index}");
+        assert_eq!(
+            attention.as_deref(),
+            Some("configuration_failed"),
+            "local task {index}"
+        );
+        assert_eq!((attempts, infra, streak), (0, 0, 0), "local task {index}");
+        assert_eq!(signature, None, "local task {index}");
+    }
+    assert_eq!(
+        loop_gate_row(&pool, local_project).await,
+        ("active".to_owned(), None, None, 0)
+    );
+    let local_claimable = create_task(
+        &service,
+        local_project,
+        account,
+        TaskKind::Implementation,
+        "Still claimable after local config failures",
+        at(40),
+    )
+    .await;
+    let local_claim = claim_next(
+        &service,
+        worker,
+        local_project,
+        at(41),
+        &[CommandKind::RunTask],
+    )
+    .await;
+    assert_eq!(local_claim.command.task_id, Some(local_claimable));
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn repeated_provider_config_failures_pause_loop_with_configuration_reason() {
+    let Some(db) = migrate_or_skip().await else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let hook = RunsCompletionHook::new();
+    let account = seed_account(&pool, "p206-provider-config@example.test").await;
+    let project = seed_project(
+        &pool,
+        "p206-provider-config",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker = seed_worker(&pool, "p206-provider-config-worker").await;
+
+    for index in 0..3_i64 {
+        let task_id = create_task(
+            &service,
+            project,
+            account,
+            TaskKind::Implementation,
+            &format!("Provider config failure {index}"),
+            at(index * 2),
+        )
+        .await;
+        let claimed = claim_next(
+            &service,
+            worker,
+            project,
+            at(index * 2 + 1),
+            &[CommandKind::RunTask],
+        )
+        .await;
+        let mut result = approve_result(&format!("atrium/task-{task_id}"), "verify.sh");
+        result.verify = None;
+        result.reviewer = None;
+        result.agent = None;
+        result.failure = Some(RunTaskFailure {
+            reason: atrium_contracts::domain::FailureReason::OpencodeFailed,
+            classification: ProtocolFailureClass::Task,
+            retryable: false,
+            message: "OpenCode agent failed: Provider is not configured.".to_owned(),
+            diagnostics: serde_json::Map::from_iter([(
+                "opencode_error_code".to_owned(),
+                json!("provider.config"),
+            )]),
+        });
+        let error = CommandError {
+            code: "opencode_config_invalid".to_owned(),
+            classification: ProtocolFailureClass::Infrastructure,
+            retryable: false,
+            message: "OpenCode agent failed: Provider is not configured.".to_owned(),
+            details: serde_json::Map::from_iter([(
+                "opencode_error_code".to_owned(),
+                json!("provider.config"),
+            )]),
+        };
+        complete_run_task(
+            &service,
+            &hook,
+            &claimed,
+            CommandCompletionStatus::Failed,
+            Some(result),
+            Some(error),
+            None,
+            Vec::new(),
+            at(index * 2 + 2),
+        )
+        .await
+        .expect("provider config completion");
+        let (status, attention, attempts, infra, streak, signature) =
+            task_counter_row(&pool, task_id).await;
+        assert_eq!(status, "blocked");
+        assert_eq!(attention.as_deref(), Some("configuration_failed"));
+        assert_eq!((attempts, infra, streak), (0, 0, 0));
+        assert_eq!(signature, None);
+        let decisions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE task_id = $1")
+                .bind(task_id)
+                .fetch_one(&pool)
+                .await
+                .expect("provider config review decisions");
+        assert_eq!(decisions, 0);
+        let run =
+            sqlx::query("SELECT status, failure_class, failure_reason FROM runs WHERE id = $1")
+                .bind(claimed.run.as_ref().expect("run").id)
+                .fetch_one(&pool)
+                .await
+                .expect("provider config run");
+        assert_eq!(
+            run.get::<Option<String>, _>("failure_class").as_deref(),
+            Some("configuration")
+        );
+        assert_eq!(
+            run.get::<Option<String>, _>("failure_reason").as_deref(),
+            Some("configuration_failed")
+        );
+    }
+
+    let (state, pause_reason, pause_detail, count) = loop_gate_row(&pool, project).await;
+    assert_eq!(state, "paused");
+    assert_eq!(pause_reason.as_deref(), Some("configuration_failed"));
+    assert_eq!(count, 3);
+    let detail = pause_detail.expect("provider config pause detail");
+    assert!(detail.contains("provider configuration"), "{detail}");
+    assert!(detail.contains("No task attempt was consumed"), "{detail}");
+    let event: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE project_id = $1 AND type = 'loop.updated' \
+         AND payload->>'pause_reason' = 'configuration_failed' LIMIT 1",
+    )
+    .bind(project)
+    .fetch_optional(&pool)
+    .await
+    .expect("provider config loop event");
+    let event = event.expect("loop pause event");
+    assert_eq!(event["state"], "paused");
+    assert_eq!(event["reason"], "configuration_failed");
+    assert!(
+        event["next_step"]
+            .as_str()
+            .is_some_and(|step| step.contains("provider configuration"))
+    );
+
+    let queued_task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Queued after provider config pause",
+        at(10),
+    )
+    .await;
+    let claim = service
+        .claim_next(&ClaimContext {
+            worker_id: worker,
+            allowed_project_ids: vec![project],
+            supported_kinds: vec![CommandKind::RunTask],
+            available_slots: 1,
+            now: at(11),
+        })
+        .await
+        .expect("claim after provider config pause");
+    assert!(claim.is_none());
+    let queued_row =
+        sqlx::query("SELECT status, attempts_used, infra_attempts FROM tasks WHERE id = $1")
+            .bind(queued_task)
+            .fetch_one(&pool)
+            .await
+            .expect("queued task");
+    assert_eq!(queued_row.get::<String, _>("status"), "ready");
+    assert_eq!(queued_row.get::<i32, _>("attempts_used"), 0);
+    assert_eq!(queued_row.get::<i32, _>("infra_attempts"), 0);
+
+    db.cleanup().await.expect("cleanup");
+}
+
+async fn migrate_or_skip() -> Option<support::db::TestDatabase> {
+    migrated_test_db_or_skip("p206_provider_config_loop").await
+}
+
+#[tokio::test]
+async fn ordinary_failures_and_local_config_do_not_trip_global_configuration_gate() {
+    let Some(db) = migrated_test_db_or_skip("p206_global_configuration_gate_negative").await else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let hook = RunsCompletionHook::new();
+    let account = seed_account(&pool, "p206-config-negative@example.test").await;
+    let verify_project = seed_project(
+        &pool,
+        "p206-config-negative-verify",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let agent_project = seed_project(
+        &pool,
+        "p206-config-negative-agent",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let reviewer_project = seed_project(
+        &pool,
+        "p206-config-negative-reviewer",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker = seed_worker(&pool, "p206-config-negative-worker").await;
+
+    // A verify failure whose output contains provider auth phrases is still task-attributable:
+    // freeform verify output is never an upstream provider diagnostic.
+    let verify_task = create_task(
+        &service,
+        verify_project,
+        account,
+        TaskKind::Implementation,
+        "Verify output mentions auth",
+        at(0),
+    )
+    .await;
+    let verify_claim = claim_next(
+        &service,
+        worker,
+        verify_project,
+        at(1),
+        &[CommandKind::RunTask],
+    )
+    .await;
+    complete_run_task(
+        &service,
+        &hook,
+        &verify_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(verify_failure_result(
+            "verify.sh",
+            "This ChatGPT sign-in has expired or was revoked. Connect again. provider.auth authentication failed",
+        )),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(2),
+    )
+    .await
+    .expect("verify failure completion");
+    let (status, attention, attempts, infra, streak, signature) =
+        task_counter_row(&pool, verify_task).await;
+    assert_eq!(status, "ready");
+    assert_eq!(attention, None);
+    assert_eq!((attempts, infra), (1, 0));
+    assert_eq!(streak, 1);
+    assert!(signature.is_some());
+    let verify_decisions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE task_id = $1")
+            .bind(verify_task)
+            .fetch_one(&pool)
+            .await
+            .expect("verify review decisions");
+    assert_eq!(
+        verify_decisions, 1,
+        "real task failure keeps review history"
+    );
+    assert_eq!(
+        loop_gate_row(&pool, verify_project).await,
+        ("active".to_owned(), None, None, 0)
+    );
+
+    // An agent failure mentioning generic auth words without structured upstream diagnostics stays
+    // task-attributable and creates the normal review decision/signature.
+    let agent_task = create_task(
+        &service,
+        agent_project,
+        account,
+        TaskKind::Implementation,
+        "Agent message mentions auth",
+        at(4),
+    )
+    .await;
+    let agent_claim = claim_next(
+        &service,
+        worker,
+        agent_project,
+        at(5),
+        &[CommandKind::RunTask],
+    )
+    .await;
+    let mut agent_result = approve_result(&format!("atrium/task-{agent_task}"), "verify.sh");
+    agent_result.verify = None;
+    agent_result.reviewer = None;
+    agent_result.agent = None;
+    let expired_text = "This ChatGPT sign-in has expired or was revoked. Connect again.";
+    agent_result.failure = Some(RunTaskFailure {
+        reason: atrium_contracts::domain::FailureReason::OpencodeFailed,
+        classification: ProtocolFailureClass::Task,
+        retryable: false,
+        message: format!("OpenCode agent failed: {expired_text}"),
+        diagnostics: serde_json::Map::new(),
+    });
+    let agent_error = CommandError {
+        code: "opencode_failed".to_owned(),
+        classification: ProtocolFailureClass::Task,
+        retryable: false,
+        message: format!("OpenCode agent failed: {expired_text}"),
+        details: serde_json::Map::new(),
+    };
+    complete_run_task(
+        &service,
+        &hook,
+        &agent_claim,
+        CommandCompletionStatus::Failed,
+        Some(agent_result),
+        Some(agent_error),
+        None,
+        Vec::new(),
+        at(6),
+    )
+    .await
+    .expect("agent failure completion");
+    let (status, attention, attempts, infra, streak, signature) =
+        task_counter_row(&pool, agent_task).await;
+    assert_eq!(status, "ready");
+    assert_eq!(attention, None);
+    assert_eq!((attempts, infra), (1, 0));
+    assert_eq!(streak, 1);
+    assert!(signature.is_some());
+    let agent_decisions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM review_decisions WHERE task_id = $1")
+            .bind(agent_task)
+            .fetch_one(&pool)
+            .await
+            .expect("agent review decisions");
+    assert_eq!(agent_decisions, 1);
+    assert_eq!(
+        loop_gate_row(&pool, agent_project).await,
+        ("active".to_owned(), None, None, 0)
+    );
+
+    // A non-auth reviewer configuration failure stays local (reviewer_config_failed) and does not
+    // touch the global provider configuration counter.
+    let reviewer_task = create_task(
+        &service,
+        reviewer_project,
+        account,
+        TaskKind::Implementation,
+        "Reviewer config failure",
+        at(8),
+    )
+    .await;
+    let reviewer_claim = claim_next(
+        &service,
+        worker,
+        reviewer_project,
+        at(9),
+        &[CommandKind::RunTask],
+    )
+    .await;
+    let mut reviewer_result = approve_result(&format!("atrium/task-{reviewer_task}"), "verify.sh");
+    reviewer_result.reviewer = Some(ReviewerOutcome {
+        verdict: None,
+        findings: Vec::new(),
+        feedback: None,
+        summary: None,
+        failure: Some(CommandError {
+            code: "reviewer_config_failed".to_owned(),
+            classification: ProtocolFailureClass::Task,
+            retryable: false,
+            message: "Reviewer was unavailable: This ChatGPT sign-in has expired or was revoked. Connect again."
+                .to_owned(),
+            details: serde_json::Map::new(),
+        }),
+        session_id: None,
+        model: None,
+    });
+    complete_run_task(
+        &service,
+        &hook,
+        &reviewer_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(reviewer_result),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(10),
+    )
+    .await
+    .expect("reviewer config completion");
+    let (status, attention, attempts, infra, streak, signature) =
+        task_counter_row(&pool, reviewer_task).await;
+    assert_eq!(status, "blocked");
+    assert_eq!(attention.as_deref(), Some("reviewer_config_failed"));
+    assert_eq!((attempts, infra, streak), (0, 0, 0));
+    assert_eq!(signature, None);
+    assert_eq!(
+        loop_gate_row(&pool, reviewer_project).await,
+        ("active".to_owned(), None, None, 0)
+    );
+
+    // Repeated project-local configuration errors (missing verify_command) block each task but do
+    // not increment or trip the global provider configuration gate.
+    let local_project = seed_project(
+        &pool,
+        "p206-local-config-negative",
+        account,
+        "full_autonomy",
+        None,
+        "dev",
+    )
+    .await;
+    for index in 0..3_i64 {
+        let task_id = create_task(
+            &service,
+            local_project,
+            account,
+            TaskKind::Implementation,
+            &format!("Local config failure {index}"),
+            at(20 + index * 2),
+        )
+        .await;
+        let claimed = claim_next(
+            &service,
+            worker,
+            local_project,
+            at(21 + index * 2),
+            &[CommandKind::RunTask],
+        )
+        .await;
+        complete_run_task(
+            &service,
+            &hook,
+            &claimed,
+            CommandCompletionStatus::Succeeded,
+            Some(approve_result(
+                &format!("atrium/task-{task_id}"),
+                "verify.sh",
+            )),
+            None,
+            Some(sample_usage()),
+            Vec::new(),
+            at(22 + index * 2),
+        )
+        .await
+        .expect("local config completion");
+        let (status, attention, attempts, infra, streak, signature) =
+            task_counter_row(&pool, task_id).await;
+        assert_eq!(status, "blocked");
+        assert_eq!(attention.as_deref(), Some("configuration_failed"));
+        assert_eq!((attempts, infra, streak), (0, 0, 0));
+        assert_eq!(signature, None);
+    }
+    assert_eq!(
+        loop_gate_row(&pool, local_project).await,
+        ("active".to_owned(), None, None, 0)
+    );
+    // The loop is still active: a new task can be claimed normally.
+    let claimable_task = create_task(
+        &service,
+        local_project,
+        account,
+        TaskKind::Implementation,
+        "Still claimable after local config failures",
+        at(30),
+    )
+    .await;
+    let local_claim = claim_next(
+        &service,
+        worker,
+        local_project,
+        at(31),
+        &[CommandKind::RunTask],
+    )
+    .await;
+    assert_eq!(local_claim.command.kind, CommandKind::RunTask);
+    assert_eq!(local_claim.command.task_id, Some(claimable_task));
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn successful_run_resets_global_configuration_failure_streak() {
+    let Some(db) = migrated_test_db_or_skip("p206_global_configuration_streak_reset").await else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let hook = RunsCompletionHook::new();
+    let account = seed_account(&pool, "p206-config-reset@example.test").await;
+    let project = seed_project(
+        &pool,
+        "p206-config-reset",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker = seed_worker(&pool, "p206-config-reset-worker").await;
+    let message = "This ChatGPT sign-in has expired or was revoked. Connect again.";
+
+    for index in 0..2_i64 {
+        let task_id = create_task(
+            &service,
+            project,
+            account,
+            TaskKind::Implementation,
+            &format!("Auth failure {index}"),
+            at(index * 2),
+        )
+        .await;
+        let claimed = claim_next(
+            &service,
+            worker,
+            project,
+            at(index * 2 + 1),
+            &[CommandKind::RunTask],
+        )
+        .await;
+        let error = auth_notification_error(message);
+        let mut result = provider_auth_result(
+            &format!("atrium/task-{task_id}"),
+            message,
+            atrium_contracts::domain::FailureReason::ConfigurationFailed,
+        );
+        result.failure.as_mut().expect("failure").diagnostics = error.details.clone();
+        complete_run_task(
+            &service,
+            &hook,
+            &claimed,
+            CommandCompletionStatus::Failed,
+            Some(result),
+            Some(error),
+            None,
+            Vec::new(),
+            at(index * 2 + 2),
+        )
+        .await
+        .expect("auth failure completion");
+    }
+    assert_eq!(
+        loop_gate_row(&pool, project).await,
+        ("active".to_owned(), None, None, 2)
+    );
+
+    // A successful agent/reviewer run resets the consecutive global configuration failure streak.
+    let good_task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Successful run resets streak",
+        at(6),
+    )
+    .await;
+    let good_claim = claim_next(&service, worker, project, at(7), &[CommandKind::RunTask]).await;
+    complete_run_task(
+        &service,
+        &hook,
+        &good_claim,
+        CommandCompletionStatus::Succeeded,
+        Some(approve_result(
+            &format!("atrium/task-{good_task}"),
+            "verify.sh",
+        )),
+        None,
+        Some(sample_usage()),
+        Vec::new(),
+        at(8),
+    )
+    .await
+    .expect("success completion");
+    assert_eq!(
+        loop_gate_row(&pool, project).await,
+        ("active".to_owned(), None, None, 0)
+    );
+
+    // The successful run still owns the project's only programmer until its
+    // policy-approved merge is acknowledged. Exercise that release too.
+    let merge = claim_next(&service, worker, project, at(9), &[CommandKind::MergeRun]).await;
+    assert_eq!(merge.command.run_id, good_claim.command.run_id);
+    complete_merge_run(
+        &service,
+        &hook,
+        &merge,
+        CommandCompletionStatus::Succeeded,
+        Some(MergeRunResult {
+            target_branch: "dev".to_owned(),
+            task_branch: Some(format!("atrium/task-{good_task}")),
+            merge_commit: Some("merge333".to_owned()),
+            target_head: Some("merge333".to_owned()),
+            merged: true,
+            conflict: None,
+            failure_reason: None,
+            failure: None,
+            post_merge_status: Some("merged".to_owned()),
+        }),
+        None,
+        at(10),
+    )
+    .await
+    .expect("complete merge before reusing programmer");
+    assert_eq!(
+        column_string(&pool, "SELECT status FROM tasks WHERE id=$1", good_task).await,
+        "done"
+    );
+
+    let third_task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Auth failure after reset",
+        at(10),
+    )
+    .await;
+    let third_claim = claim_next(&service, worker, project, at(11), &[CommandKind::RunTask]).await;
+    let error = auth_notification_error(message);
+    let mut result = provider_auth_result(
+        &format!("atrium/task-{third_task}"),
+        message,
+        atrium_contracts::domain::FailureReason::ConfigurationFailed,
+    );
+    result.failure.as_mut().expect("failure").diagnostics = error.details.clone();
+    complete_run_task(
+        &service,
+        &hook,
+        &third_claim,
+        CommandCompletionStatus::Failed,
+        Some(result),
+        Some(error),
+        None,
+        Vec::new(),
+        at(12),
+    )
+    .await
+    .expect("post-reset auth failure");
+    assert_eq!(
+        loop_gate_row(&pool, project).await,
+        ("active".to_owned(), None, None, 1)
+    );
+
     db.cleanup().await.expect("cleanup");
 }

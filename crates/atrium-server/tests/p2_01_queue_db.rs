@@ -651,6 +651,7 @@ async fn concurrent_claims_never_double_claim_and_order_by_priority_created() {
     };
     let service = QueueService::with_config(pool.clone(), config);
     let (account, project) = seed_project(&pool, "claim-order").await;
+    support::provision_programmers(&pool, project, 4).await;
 
     // Deterministic ordering: priority DESC, created_at ASC.
     let t_low = create_task(&service, project, account, "Low", 1, at(0)).await;
@@ -702,7 +703,7 @@ async fn concurrent_claims_never_double_claim_and_order_by_priority_created() {
             .await
             .expect("claim ordered")
             .expect("command available");
-        order.push(claimed.command.task_id);
+        order.push(claimed.command.task_id.expect("task id"));
     }
     assert_eq!(
         order,
@@ -723,6 +724,7 @@ async fn concurrent_claims_never_double_claim_and_order_by_priority_created() {
 
     // Concurrent claims over a fresh project: 16 workers race for 8 commands.
     let (_, concurrent_project) = seed_project(&pool, "claim-concurrency").await;
+    support::provision_programmers(&pool, concurrent_project, 8).await;
     let mut task_ids = Vec::new();
     for index in 0..8 {
         let task = create_task(
@@ -779,7 +781,10 @@ async fn concurrent_claims_never_double_claim_and_order_by_priority_created() {
     );
     let claimed_command_ids: BTreeSet<Uuid> = claimed.iter().map(|c| c.command.id).collect();
     assert_eq!(claimed_command_ids.len(), 8);
-    let claimed_task_ids: BTreeSet<Uuid> = claimed.iter().map(|c| c.command.task_id).collect();
+    let claimed_task_ids: BTreeSet<Uuid> = claimed
+        .iter()
+        .map(|c| c.command.task_id.expect("task id"))
+        .collect();
     assert_eq!(claimed_task_ids.len(), 8);
     assert!(claimed_task_ids.is_subset(&task_ids.iter().copied().collect()));
     for claimed_command in &claimed {
@@ -808,6 +813,14 @@ async fn concurrent_claims_never_double_claim_and_order_by_priority_created() {
     .await
     .expect("count runs");
     assert_eq!(runs, 8);
+    let agents: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT r.agent_id) FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project_id = $1",
+    )
+    .bind(concurrent_project)
+    .fetch_one(&pool)
+    .await
+    .expect("count assigned agents");
+    assert_eq!(agents, 8, "one active worker command per roster agent");
     let ready_or_running: Vec<(String, i32, i32)> = sqlx::query_as(
         "SELECT status, attempts_used, infra_attempts FROM tasks WHERE project_id = $1",
     )
@@ -1017,6 +1030,7 @@ async fn stale_commands_are_cancelled_and_claim_scans_next_candidate() {
     let pool = db.pool().clone();
     let service = QueueService::new(pool.clone());
     let (account, project) = seed_project(&pool, "stale-command").await;
+    support::provision_programmers(&pool, project, 2).await;
     let stale_task = create_task(&service, project, account, "Stale task", 10, at(0)).await;
     let stale = queue_task(
         &service,
@@ -1184,7 +1198,7 @@ async fn lease_renewal_ownership_expiry_release_and_restart_recovery() {
             .expect("read task after claim");
     assert_eq!(task_row, ("running".to_owned(), 1, 0));
 
-    // Owner renews: extends from current expiry (or now, whichever is later).
+    // Owner renews: sliding expiry from the server clock (now + extend), never additive drift.
     let renewal = service
         .renew_lease(&RenewLeaseRequest {
             command_id: claimed.command.id,
@@ -1196,7 +1210,7 @@ async fn lease_renewal_ownership_expiry_release_and_restart_recovery() {
         })
         .await
         .expect("renew owner");
-    assert_eq!(renewal.expires_at, at(100));
+    assert_eq!(renewal.expires_at, at(50));
     // Non-owner / wrong token / wrong lease are rejected.
     assert!(matches!(
         service
@@ -1433,6 +1447,266 @@ async fn lease_renewal_ownership_expiry_release_and_restart_recovery() {
         .expect("task status");
     assert_eq!(task_after, "review");
 
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn live_worker_loses_only_the_unrenewed_command_despite_recent_events() {
+    let Some(db) = migrated_test_db_or_skip("live_worker_lost_command").await else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let worker = insert_worker_with_capacity(&pool, "multi-worker", at(10), 2).await;
+    let mut claims = Vec::new();
+    for slug in ["lost-lease", "healthy-lease"] {
+        let (account, project) = seed_project(&pool, slug).await;
+        let task = create_task(&service, project, account, slug, 0, at(0)).await;
+        queue_task(
+            &service,
+            task.id,
+            account,
+            None,
+            serde_json::json!({}),
+            at(1),
+        )
+        .await;
+        claims.push(
+            service
+                .claim_next(&claim_context(worker, &[project], run_kinds(), 1, at(10)))
+                .await
+                .unwrap()
+                .expect("claimed"),
+        );
+    }
+    let lost = &claims[0];
+    let live = &claims[1];
+    let renewal = |index: usize, now| RenewLeaseRequest {
+        command_id: claims[index].command.id,
+        worker_id: worker,
+        lease_id: claims[index].lease_id,
+        lease_token: claims[index].lease_token.clone(),
+        extend_ms: None,
+        now: at(now),
+    };
+    for i in 0..2 {
+        service.renew_lease(&renewal(i, 70)).await.unwrap();
+    }
+    // Both rows have legacy deadlines. Only the second command keeps renewing.
+    sqlx::query("UPDATE worker_commands SET lease_expires_at=$2 WHERE worker_id=$1")
+        .bind(worker)
+        .bind(at(5410))
+        .execute(&pool)
+        .await
+        .unwrap();
+    service.renew_lease(&renewal(1, 130)).await.unwrap();
+    service
+        .heartbeat_worker(&WorkerHeartbeatUpdate {
+            worker_id: worker,
+            status: WorkerStatus::Busy,
+            version: "0.2.0".into(),
+            build_commit: "abc1234".into(),
+            capabilities: None,
+            now: at(189),
+        })
+        .await
+        .unwrap();
+    // An in-flight batch updates updated_at, but cannot renew ownership.
+    service
+        .append_worker_events(&atrium_server::queue::AppendWorkerEventsRequest {
+            command_id: lost.command.id,
+            worker_id: worker,
+            lease_id: lost.lease_id,
+            lease_token: lost.lease_token.clone(),
+            events: vec![atrium_server::queue::WorkerEventInput {
+                worker_seq: 1,
+                event_type: "run.started".into(),
+                occurred_at: at(71),
+                payload: serde_json::json!({}),
+            }],
+            now: at(189),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .recover_expired(at(189))
+            .await
+            .unwrap()
+            .recovered_commands
+            .len(),
+        0
+    );
+    // Before the sweeper runs, no proof may revive the old command at the boundary.
+    let renewal_at_boundary = service.renew_lease(&renewal(0, 190)).await;
+    let event = service
+        .append_worker_events(&atrium_server::queue::AppendWorkerEventsRequest {
+            command_id: lost.command.id,
+            worker_id: worker,
+            lease_id: lost.lease_id,
+            lease_token: lost.lease_token.clone(),
+            events: vec![atrium_server::queue::WorkerEventInput {
+                worker_seq: 2,
+                event_type: "run.started".into(),
+                occurred_at: at(71),
+                payload: serde_json::json!({}),
+            }],
+            now: at(190),
+        })
+        .await;
+    let result = service
+        .complete_command_noop(&CompleteCommandRequest {
+            command_id: lost.command.id,
+            worker_id: worker,
+            lease_id: lost.lease_id,
+            lease_token: lost.lease_token.clone(),
+            idempotency_key: None,
+            status: CommandCompletionStatus::Succeeded,
+            result: Some(serde_json::json!({"stale": true})),
+            error: None,
+            usage: None,
+            artifacts: Vec::new(),
+            started_at: None,
+            finished_at: None,
+            now: at(190),
+        })
+        .await;
+    assert!(matches!(event, Err(QueueError::LeaseLost)));
+    assert!(matches!(result, Err(QueueError::LeaseLost)));
+    assert!(matches!(renewal_at_boundary, Err(QueueError::LeaseLost)));
+    let report = service.recover_expired(at(190)).await.unwrap();
+    assert_eq!(report.recovered_commands.len(), 1);
+    let recovered = &report.recovered_commands[0];
+    assert_eq!(recovered.command_id, lost.command.id);
+    assert_eq!(recovered.failure_reason, FailureReason::LeaseLost);
+    let replacement = recovered.new_command_id.expect("replacement");
+    let row: (String, i32, i32, String, String, String) = sqlx::query_as(
+        "SELECT t.status, t.attempts_used, t.infra_attempts, r.failure_class, r.failure_reason, c.status \
+         FROM tasks t JOIN runs r ON r.task_id=t.id JOIN worker_commands c ON c.task_id=t.id \
+         WHERE t.id=$1 AND c.id=$2",
+    ).bind(lost.command.task_id).bind(replacement).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        row,
+        (
+            "ready".into(),
+            0,
+            1,
+            "infrastructure".into(),
+            "lease_lost".into(),
+            "queued".into()
+        )
+    );
+    assert!(matches!(
+        service.renew_lease(&renewal(0, 191)).await,
+        Err(QueueError::LeaseLost)
+    ));
+    assert_eq!(
+        service
+            .renew_lease(&renewal(1, 191))
+            .await
+            .unwrap()
+            .expires_at,
+        at(311)
+    );
+    let active: (String, i32, i32, String, String) = sqlx::query_as(
+        "SELECT t.status, t.attempts_used, t.infra_attempts, c.status, w.status \
+         FROM tasks t JOIN worker_commands c ON c.task_id=t.id JOIN workers w ON w.id=c.worker_id \
+         WHERE c.id=$1",
+    )
+    .bind(live.command.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        active,
+        ("running".into(), 1, 0, "running".into(), "busy".into())
+    );
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn long_extension_is_capped_and_legacy_deadline_recovers_on_stale_worker() {
+    let Some(db) = migrated_test_db_or_skip("legacy_lease").await else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let (account, project) = seed_project(&pool, "legacy-lease").await;
+    let task = create_task(&service, project, account, "Legacy lease", 0, at(0)).await;
+    queue_task(
+        &service,
+        task.id,
+        account,
+        None,
+        serde_json::json!({}),
+        at(1),
+    )
+    .await;
+    let worker = insert_worker(&pool, "legacy-worker", at(10)).await;
+    let claim = service
+        .claim_next(&claim_context(worker, &[project], run_kinds(), 1, at(10)))
+        .await
+        .unwrap()
+        .expect("claimed");
+    for now in [70, 130, 190, 250] {
+        let renewal = service
+            .renew_lease(&RenewLeaseRequest {
+                command_id: claim.command.id,
+                worker_id: worker,
+                lease_id: claim.lease_id,
+                lease_token: claim.lease_token.clone(),
+                extend_ms: Some(3_600_000),
+                now: at(now),
+            })
+            .await
+            .unwrap();
+        assert_eq!(renewal.expires_at, at(now + 120));
+    }
+    // Simulate the persisted lease left behind by a pre-sliding-renewal worker.
+    sqlx::query("UPDATE worker_commands SET lease_expires_at=$2 WHERE id=$1")
+        .bind(claim.command.id)
+        .bind(at(5410))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .recover_expired(at(310))
+            .await
+            .unwrap()
+            .recovered_commands,
+        Vec::<atrium_server::queue::RecoveredCommand>::new()
+    );
+    // The stale heartbeat alone must not invalidate a recently renewed lease.
+    let report = service.recover_expired(at(370)).await.unwrap();
+    assert_eq!(report.recovered_commands.len(), 1);
+    let lost = &report.recovered_commands[0];
+    assert_eq!(lost.failure_reason, FailureReason::LeaseLost);
+    let replacement = lost.new_command_id.expect("replacement");
+    let persisted: (String, i32, i32, String, String, String) = sqlx::query_as(
+        "SELECT t.status, t.attempts_used, t.infra_attempts, r.failure_class, r.failure_reason, c.status \
+         FROM tasks t JOIN runs r ON r.task_id=t.id JOIN worker_commands c ON c.task_id=t.id \
+         WHERE t.id=$1 AND c.id=$2",
+    ).bind(task.id).bind(replacement).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        persisted,
+        (
+            "ready".into(),
+            0,
+            1,
+            "infrastructure".into(),
+            "lease_lost".into(),
+            "queued".into()
+        )
+    );
+    assert_eq!(
+        service
+            .recover_expired(at(371))
+            .await
+            .unwrap()
+            .recovered_commands,
+        Vec::<atrium_server::queue::RecoveredCommand>::new()
+    );
     db.cleanup().await.expect("cleanup");
 }
 

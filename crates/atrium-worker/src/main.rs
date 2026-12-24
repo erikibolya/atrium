@@ -10,6 +10,7 @@ use std::sync::Arc;
 use atrium_contracts::updates::PlatformExpectation;
 use atrium_contracts::worker::CommandKind;
 use atrium_worker::config::{WorkerConfig, build_commit, worker_version};
+use atrium_worker::design_generation::DesignGenerationHandler;
 use atrium_worker::executor::AtriumExecutor;
 use atrium_worker::protocol::timestamp_now;
 use atrium_worker::renderer::RendererDispatchHandler;
@@ -38,6 +39,7 @@ ENVIRONMENT (see deploy/wsl/worker.env.example):
   ATRIUM_WORKER_DATA_DIR, ATRIUM_WORKER_REPO_ROOT, ATRIUM_WORKER_WORKTREE_ROOT,
   ATRIUM_WORKER_TMP_ROOT, ATRIUM_WORKER_TOOLCHAIN_PATH, ATRIUM_WORKER_OPENCODE_BIN,
   ATRIUM_WORKER_OPENCODE_CONFIG_DIR, ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS,
+  ATRIUM_WORKER_OPENCODE_MODELS, ATRIUM_WORKER_OPENCODE_MODEL,
   ATRIUM_WORKER_OPENCODE_SECRET_ENV, ATRIUM_WORKER_RUNTIME,
   ATRIUM_WORKER_CAPACITY, ATRIUM_WORKER_BUILD_CAPACITY, ATRIUM_WORKER_BUILD_CLEANUP,
   ATRIUM_WORKER_POLL_INTERVAL_MS, ATRIUM_WORKER_HEARTBEAT_INTERVAL_MS,
@@ -110,32 +112,39 @@ async fn main() -> ExitCode {
         }
     };
     let executor: Arc<dyn atrium_worker::runtime::CommandHandler> = Arc::new(executor_impl);
-    let uploader = match HttpRenderArtifactUploader::from_config(&config) {
-        Ok(uploader) => Arc::new(uploader),
-        Err(error) => {
-            eprintln!(
-                "atrium-worker: renderer uploader configuration error: {}",
-                error.message
-            );
-            return ExitCode::from(3);
-        }
-    };
+    let uploader: Arc<dyn atrium_worker::renderer::upload::RenderArtifactUploader> =
+        match HttpRenderArtifactUploader::from_config(&config) {
+            Ok(uploader) => Arc::new(uploader),
+            Err(error) => {
+                eprintln!(
+                    "atrium-worker: renderer uploader configuration error: {}",
+                    error.message
+                );
+                return ExitCode::from(3);
+            }
+        };
     let renderer_handler =
-        match RendererDispatchHandler::from_worker_config(&config, executor, uploader) {
+        match RendererDispatchHandler::from_worker_config(&config, executor, Arc::clone(&uploader))
+        {
             Ok(handler) => handler,
             Err(error) => {
                 eprintln!("atrium-worker: renderer configuration error: {error}");
                 return ExitCode::from(3);
             }
         };
+    let renderers = renderer_handler.registrations();
+    let sandbox_modes = renderer_handler.sandbox_modes();
+    let generation_handler: Arc<dyn atrium_worker::runtime::CommandHandler> = Arc::new(
+        DesignGenerationHandler::real(Arc::new(renderer_handler), uploader),
+    );
+    // with_renderers filters DesignRender before registration and claim.
     let command_kinds = vec![
         CommandKind::RunTask,
         CommandKind::MergeRun,
         CommandKind::DesignRender,
+        CommandKind::DesignGenerate,
         CommandKind::WorkerUpdate,
     ];
-    let renderers = renderer_handler.registrations();
-    let sandbox_modes = renderer_handler.sandbox_modes();
     let (update_bridge, update_config) =
         match WorkerUpdateBridge::production_with_config(&config, &renderers) {
             Ok((bridge, update_config)) => (Arc::new(bridge), update_config),
@@ -155,7 +164,7 @@ async fn main() -> ExitCode {
         Arc::new(timestamp_now);
     let handler: Arc<dyn atrium_worker::runtime::CommandHandler> =
         Arc::new(UpdateAwareExecutor::new(
-            Arc::new(renderer_handler),
+            generation_handler,
             update_profile,
             PlatformExpectation::default(),
             update_executor,

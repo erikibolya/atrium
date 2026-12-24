@@ -16,7 +16,7 @@ atrium-renderer = { path = "../atrium-renderer" }
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 getrandom = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -49,4 +49,5 @@ url = "2"
 uuid = { version = "1", features = ["serde", "v7"] }
 
 [dev-dependencies]
+atrium-worker = { path = "../atrium-worker" }
 tower = { version = "0.5", features = ["util"] }

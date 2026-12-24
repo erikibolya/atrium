@@ -19,6 +19,7 @@ pub const PAT_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e09";
 pub const AGENT_TOKEN_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e0a";
 pub const ROLE_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e0b";
 pub const AGENT_INSTANCE_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e0c";
+pub const TEAM_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e0e";
 pub const WORKER_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e0d";
 pub const COMMAND_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e10";
 pub const LEASE_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e11";

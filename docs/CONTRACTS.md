@@ -47,7 +47,7 @@ TypeScript types.
   registered names where explicitly stated). Rust fields are `snake_case`; TypeScript local code
   is `camelCase` but generated/wire DTOs keep `snake_case` unchanged.
 - Rust enums serialize as lowercase `snake_case`; command kinds keep their registered dotted names
-  (`"opencode"`, `"command"`, `"git"`, `"design.render"`, `"worker.update"`).
+  (`"opencode"`, `"command"`, `"git"`, `"design.render"`, `"design.generate"`, `"worker.update"`).
 - Event `type` values are `<entity>.<past_tense_verb>` in lowercase (`task.updated`,
   `run.finished`, `capture.created`). Media MIME types are lowercase IANA strings.
 - HTTP route paths are plural, kebab-case nouns under `/api/v1` (`/projects/{project_id}/tasks`,
@@ -96,8 +96,8 @@ TypeScript types.
 - Unsafe non-idempotent requests accept an `Idempotency-Key` header (UUIDv7 recommended); the
   server caches the first response for 24 h per actor+route+key and returns it verbatim on replay
   (with `X-Atrium-Idempotent-Replay: true`). Same key with a different request body returns
-  `409 idempotency_conflict`. Worker command results and uploads have their own idempotency rules
-  (§6.3, §7).
+  `409 idempotency_conflict`. Studio creation is a resource replay (see below); worker command
+  results and uploads have their own idempotency rules (§6.3, §7).
 
 ## 2. REST error envelope and typed codes
 
@@ -398,7 +398,7 @@ DTO in `atrium-contracts::worker`; all secrets are redacted before logging.
   "os": "linux",
   "arch": "x86_64",
   "capabilities": {
-    "command_kinds": ["opencode", "command", "git", "design.render", "worker.update"],
+    "command_kinds": ["opencode", "command", "git", "design.render", "design.generate", "worker.update"],
     "sandboxes": ["bubblewrap", "docker", "process"],
     "toolchains": [
       { "name": "node", "version": "22.11.0", "path_class": "project_local" },
@@ -470,6 +470,7 @@ keys/branches, never host secrets):
 | `command` | `argv: string[]` (no implicit shell; `["sh","-lc",...]` only if project profile explicitly declares it), `cwd` (relative to worktree), `timeout_ms`, `max_output_bytes`, `env` (allowlisted non-secret additions only), `sandbox_profile` | `exit_code`, `stdout_ref`/`stderr_ref` (artifact or bounded inline), `duration_ms`, `timed_out` |
 | `git` | `action`: `worktree_ensure` \| `worktree_sync` \| `commit` \| `diff` \| `cleanup`, `repo_url`, `worktree_key`, `task_id`, `run_id`, `branch`, `base_ref`, `commit_message?`, `expected_head?` | `branch`, `head_sha`, `commit_sha?`, `changed_files?`, `diff_stat?`, `conflict?` |
 | `design.render` | `adapter` (`static-html` \| `playwright-web` \| `blazor-static`), `source_commit`/`source_ref`, `adapter_config`, `variants: [{id, name, viewport, route?, theme?}]`, `limits` (bounded by server caps), `output_prefix` | `manifest` (normalized, §7), `artifacts` refs, `adapter_versions`, `warnings` |
+| `design.generate` | `job_id`, `study_id`, `round_id`, `request_id`, `study_title`, `brief`, `annotations[]`, `visual_evidence: [{label, note, artifact_id?, mime?}]`, `variants: [{id, name, viewport, route?, theme?}]` (2-3), `limits`, `output_prefix`, `source_ref`/`source_commit`, `default_branch`, optional `project_description`/`repository_url` | `manifest` (normalized, §7), `artifacts` refs, `adapter_versions`, `warnings`, `source_ref`/`source_commit`, `isolated_ref`, `isolated_commit`, `generation_metadata` |
 | `worker.update` | `target_version`, `expected_commit`, `artifact_url`, `sha256`, `signature`, `restart_policy` (`drain_then_restart`), `drain_timeout_ms` | `installed_version`, `restart_scheduled`, `drained` |
 
 A worker that cannot execute a kind it claimed returns a typed `failed` result with
@@ -483,7 +484,23 @@ decisions remain server-side deterministic rules; `git` commands report facts on
 `finished_at`, kind-specific `result`, `usage`, `artifacts: [{kind, path, sha256, size_bytes,
 mime}]`, `error?`). Result submission is idempotent per `(command_id, attempt)`: repeating the
 same payload returns the stored response; a different payload for a finalised attempt returns
-`409 conflict`. Stale `lease_token`/expired lease returns `409 lease_lost` and is discarded.
+`409 conflict`. A stale token or expired lease returns `409 lease_lost`. A cancelled or expired
+command can settle late usage only with proof of the original lease. This never renews the lease
+or permits completion, publication or merge.
+
+For `run_task`, `result.agent.stats.ai_usage` separates implementation and review. A started
+session with no counters has unknown usage. A phase with no session or counters is omitted;
+an unstarted correction does not change totals from a completed review. A failure before
+any session can report `result.failure.diagnostics.model_session_started: false`. The server
+releases the reservation without adding an unknown charge only when the failure evidence is
+consistent across run, reviewer and command diagnostics. Recorded sessions or usage take
+precedence. For a [prepared commit](tasks/verify-existing.md) the only billable phase is review.
+
+Review prompts include bounded, redacted evidence. The worker first collects a two-line-context
+diff; if it exceeds 32,000 bytes or the command output limit, it requests a zero-context diff
+within the same timeout. Neither pass runs external diffs or text conversion. The renderer
+accounts for the escaped text and section boundaries before dividing the remaining space among
+items. Large patches may still require read-only inspection of the prepared checkout.
 
 Error object: `{ "code": "sandbox_unavailable", "classification": "infrastructure" | "task",
 "retryable": true, "message": "...", "details": {} }`. `classification` is validated by the shared
@@ -514,7 +531,7 @@ Idempotency and lease-loss rules:
   attempt.
 - `worker.update` requires a signed manifest/hash verification; the worker drains active leases,
   then restarts and re-registers with the new build commit. Mismatched binary/adapter versions are
-  reported as stale build in heartbeat and do not execute `design.render` until in sync.
+  reported as stale build in heartbeat and do not execute `design.render`/`design.generate` until in sync.
 
 ## 7. Renderer adapter protocol v1 (sketch)
 
@@ -833,6 +850,76 @@ Shape types:
   `knowledge:read|propose`, `worker:update` and `worker:event` are used as documented in §3.2;
   project-scope exceptions allow `task:read` on board reads, `project:read|run:read` on metrics,
   and `project:read|task:read|run:read` on audit-report reads.
+- **Instance role model defaults (AT-S09):** `GET|PUT|PATCH /api/v1/settings/model-defaults`
+  exposes instance-wide defaults shared by every project for the four canonical roles
+  (`orchestrator`, `reviewer`, `programmer`, `qa`). Each role stores `model` (plain `provider/id`
+  with optional `/`-separated ID segments, without a `#variant` suffix, URL userinfo, query
+  parameters or percent-encoded credentials) and nullable `variant` separately; initial values are
+  `openai/gpt-6.3-astra#high` for orchestrator/reviewer and `deepseek/deepseek-flash` (no variant)
+  for programmer/QA. `PUT` is a full strict replacement (`roles` with all four entries); `PATCH`
+  updates selected role entries and treats explicit `"variant": null` as clearing the variant.
+  Reads return `schema_version: 1`, `revision`, `updated_at`, `roles` and `ETag: W/"<revision>"`
+  from one database snapshot; writes require global `owner`/`admin` (project `manager`/`member`
+  roles receive `403 forbidden`), session CSRF or a PAT with `ops:admin` (read-only PAT denied),
+  reject unknown/credential fields (strict schema, no credentials stored), and require a revision
+  precondition via `expected_revision` and/or `If-Match` (omitting both returns
+  `validation_failed`; stale revisions return `409 revision_conflict` with
+  `details.revision`). Each successful write updates all four persisted rows and records an
+  additive `instance.model_defaults.updated` audit row with bounded metadata (`revision`,
+  `changed_roles`, `roles` model/variant map) in the same transaction. Migration
+  `0050_global_role_model_defaults.sql` seeds the singleton revision and defaults while leaving
+  explicit per-project `roles.model` and `agent_instances.model` exceptions untouched. Effective
+  model resolution inherits instance defaults for canonical roles when project overrides are null:
+  project role/agent read models expose additive `effective_model`
+  (`agent.model` > `role.model` > instance default), and `run_task` worker payloads carry additive
+  `agent_model` / `reviewer_model` fields used for the corresponding `OpenCode` sessions so
+  explicit overrides remain authoritative.
+- **Unified model selection (AT-S10):** effective model resolution is one deterministic chain for
+  orchestration, implementation, QA and independent review:
+  `agent override (agent_instances.model) > team role (team-scoped roles.model for the task/agent
+  team) > project role (team_id IS NULL roles.model) > global role default
+  (instance_role_model_defaults)`. Only roles without any configured layer return
+  `worker_default` (no model reference in `run_task` payloads), allowing the worker default; a
+  configured but blank/malformed stored reference or a missing canonical global default fails with
+  `409 conflict` instead of a silent fallback. Migration
+  `0051_role_model_inheritance.sql` replaces the project-key role constraint with partial unique
+  indexes (`roles_project_key_key` for shared roles and `roles_team_key_key` for team roles) so a
+  team role override can coexist with the same-key project role. Role/agent read models expose
+  additive `effective_model` (full reference), `effective_model_name`, `effective_variant` /
+  `effective_model_variant`, and `effective_model_source` / `effective_source` (`agent`,
+  `team_role`, `project_role`, `global_default`, `worker_default`); role/agent writes accept
+  `provider/id#variant` or separate `model` + validated `variant` fields and clear exceptions with
+  `model: null`. `run_task` resolves `agent_model` and `reviewer_model` through the same chain with
+  the task team and its deterministic active agent, and `RunTaskPayload` validation rejects
+  malformed/blank prescribed model references. Changes apply to subsequent runs; an already
+  claimed/running payload keeps the model snapshot it was claimed with.
+- **Stop run:** `POST /api/v1/runs/{run_id}/cancel` accepts an optional reason. Desktop sends
+  `If-Match: W/"<run revision>"` for the displayed run. Stopping the last active run during
+  implementation or review blocks the task with `run_stopped`, returns its unfinished attempt,
+  releases its reservation and keeps the spend, decisions and evidence. Explicitly queue the
+  blocked task to try again. A repeated stop cannot affect a later run. A stale revision yields
+  `409 revision_conflict`. Once any worker has claimed the run's merge, stopping the run or
+  cancelling the task yields `409 conflict` with `details.reason_code = "merge_started"` until
+  reconciliation, including when a replacement merge is queued after lease expiry.
+- **Studio:** `GET /api/v1/projects/{project_id}/design/studies` supports `limit`, `cursor`,
+  a case-insensitive title query `q` and `status`. Start a fresh page after a filter change.
+  `status=failed` finds studies with `state=generation_failed`; `status=generating` selects
+  the generating state even though the compatibility status is `brief_ready`. Use `state` to
+  display progress. `POST` to the same collection returns a `DesignStudyDetailView`.
+  A successful preview response can contain a placeholder: check `X-Atrium-Preview-State`
+  before displaying the bytes. See `docs/api/openapi.json` for supported request bodies,
+  revision headers, replay keys, human decisions and preview media types.
+- **Study creation retries:** send one `Idempotency-Key` (1–300 printable ASCII bytes after
+  trimming) on `POST /api/v1/projects/{project_id}/design/studies` (including Capture) or
+  `POST /api/v1/projects/{project_id}/briefs/{brief_id}/design-studies`. Reuse it for retries
+  of that input. Use a fresh key for a new action. Omitting the header creates a new study.
+  For 24 hours, a matching account, route and key recover the same study, with its current
+  `ETag` and `X-Atrium-Idempotent-Replay: true`. No second round, job or charge is requested.
+  Changing the request under a retained key returns `409 idempotency_conflict`. Replays check
+  current project and source access. Reading later revisions requires `design:read` in
+  addition to the creation scopes. The cache stores hashes and the original study ID and
+  revision; it does not duplicate the brief, Capture notes or image. A failed transaction
+  leaves no key. After expiry the server can accept the key as a new action.
 - **Routes (all under `/api/v1` unless noted):** projects/tasks/runs/reviews/loop/SSE/artifacts
   (P2); feedback/unblock/split (P3-02); `/projects/{id}/board`, `/tasks/{id}/children` (P3-03);
   `/projects/{id}/budgets|boosts` (P3-04); `/projects/{id}/knowledge` propose/approve/reject and
@@ -845,7 +932,20 @@ Shape types:
   typed reasoned audited actions (P7-03); worker update/checkout-sync routes (P3-09);
   artifact project upload/list/metadata/delete/restore/retention + `/worker/artifacts` (P4-01);
   renderer protocol v1 + static-html/playwright-web/blazor-static adapter packages (P4-02..05);
-  `/projects/{id}/design/...` Design Studio studies/renders/comments/decisions/handoff (P4-06);
+  `/projects/{id}/design/...` Design Studio studies/renders/comments/decisions/handoff, the
+  activity rail projection `/projects/{id}/design/activity` (P4-06/P9) and Brief-originated study
+  links `POST /projects/{id}/briefs/{brief_id}/design-studies` +
+  `GET /projects/{id}/design/studies/{study_id}/brief-link` (AT-S07; stores project, Brief
+  document/revision/node/screen/state; both require Brief read access in addition to Design
+  write/read respectively). `brief_editor` targets graph nodes, `steps` workspace steps and
+  `catalog`/`journeys` workspace spec nodes. `journeys:N` requires zero-based frame N.
+  The stored index belongs to `brief_revision`. On successful resolution `screen`
+  addresses `current_brief_revision`, following a unique matching source across
+  frame reordering. A removed or ambiguous frame makes the target unavailable.
+  Selection (`selected_node_ids`/`selected_sketch_id`) is checked against the pinned revision.
+  Resolution returns `available`, `revision_changed`, `node_removed` (including missing frames)
+  or `target_missing` (including archive); the last two require project fallback. An approved
+  variant carries its own `variant_id` and `round_id`. No Brief approval change or merge;
   design/artifact preview descriptors/rebuild/recovery (P4-07); `/projects/{id}/captures`,
   `/captures/{id}`, `/tasks/{id}/rounds|visual-proof|visual/compare|confirm|stop`, comments,
   `/me/notifications`, `/projects/{id}/needs-attention`, worker proof-round upload (P5); and
@@ -857,7 +957,16 @@ Shape types:
   and preferences; remaining
   component-emitted P4/P5 events (`design.*`, `capture.*`, `round.*`, `proof.*`, `comment.*`,
   `notification.*`, `preview.*`, `artifact.*`, `visual.*`) are valid open `EventType` strings per
-  the open-enum rule and use bounded/redacted payloads.
+  the open-enum rule and use bounded/redacted payloads. `design.generation_requested` and the
+  Design Studio activity projection are additive for decoupled studies: creation auto-approves the
+  brief and requests deterministic generation with zero task rows; legacy `DesignStudy` tasks are
+  hidden from board/task/review/needs-attention projections and preserved; only human variant
+  approval creates and queues one linked Implementation handoff (idempotent, never automerge).
+  Cancelled/superseded automatic generation jobs (for example after a brief edit or revision
+  request) are not reported or counted as failed in the activity projection; only a failed latest
+  render job or a human-rejected study counts as failed. `CreateDesignStudyRequest` requires a
+  non-null `brief`; reusing a handoff `Idempotency-Key` with a different payload (including a key
+  first used to replay the auto-created handoff) returns `409 idempotency_conflict`.
 - **MCP:** protocol version pinned to `2025-06-18`; bearer PAT only, no cookies, agent tokens
   denied; the 25 tools in `schemas/mcp-tools.json` (project/task/run/knowledge/audit reads,
   board/queue/metrics/loop/agent/transition reads; writes: task create, knowledge propose,
@@ -865,7 +974,8 @@ Shape types:
   Audit finding dismiss/restore require `task:write`, are idempotent and never modify tasks or
   delete audit history.
 - **Workers/protocol v1:** command kinds are `run_task`, `merge_run`, `design.render`,
-  `checkout.sync` (plus legacy names) with `worker_commands.kind` forward migration; optional
-  `RunTaskResult.audit_report`; `design.render` results carry `DesignRenderResult`; proof upload
+  `design.generate`, `checkout.sync` (plus legacy names) with `worker_commands.kind` forward
+  migration; optional `RunTaskResult.audit_report`; `design.render` results carry
+  `DesignRenderResult`, `design.generate` results carry `DesignGenerateResult`; proof upload
   uses `POST /api/v1/worker/runs/{run_id}/proof-rounds`; update/checkout routes require
   `worker:update`/`worker:execute` scopes.

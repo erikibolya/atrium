@@ -6,6 +6,7 @@ export class AtriumApiError extends Error {
   readonly status: number | null;
   readonly retryable: boolean;
   readonly requestId: string | null;
+  readonly details?: ApiErrorPayload["details"];
 
   constructor(payload: ApiErrorPayload) {
     super(payload.message || "Request failed.");
@@ -14,6 +15,7 @@ export class AtriumApiError extends Error {
     this.status = payload.status ?? null;
     this.retryable = Boolean(payload.retryable);
     this.requestId = payload.request_id ?? null;
+    this.details = conflictDetails(payload.status, payload.details);
   }
 
   toPayload(): ApiErrorPayload {
@@ -23,6 +25,7 @@ export class AtriumApiError extends Error {
       status: this.status,
       retryable: this.retryable,
       request_id: this.requestId,
+      ...(this.details && { details: this.details }),
     };
   }
 }
@@ -89,6 +92,16 @@ function cleanMessage(value: unknown, fallback: string): string {
   return cleaned || fallback;
 }
 
+// Never pass arbitrary diagnostics from the server through the shell.
+function conflictDetails(status: number | null | undefined, value: unknown): ApiErrorPayload["details"] {
+  if (status !== 409 || !value || typeof value !== "object") return undefined;
+  const { reason_code, revision } = value as Record<string, unknown>;
+  const details: NonNullable<ApiErrorPayload["details"]> = {};
+  if (reason_code === "merge_started") details.reason_code = reason_code;
+  if (typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0) details.revision = revision;
+  return Object.keys(details).length ? details : undefined;
+}
+
 /** Parses the contract error envelope (`{ error: { code, message, ... } }`) with status fallback. */
 export function parseErrorEnvelope(
   body: string,
@@ -126,11 +139,13 @@ export function parseErrorEnvelope(
       : [429, 502, 503, 504].includes(status);
   const resolvedRequestId =
     typeof envelope?.request_id === "string" ? envelope.request_id : (requestId ?? null);
+  const details = conflictDetails(status, envelope?.details);
   return {
     code,
     message,
     status,
     retryable,
     request_id: resolvedRequestId,
+    ...(details && { details }),
   };
 }

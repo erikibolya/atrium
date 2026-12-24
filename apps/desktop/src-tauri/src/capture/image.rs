@@ -174,10 +174,8 @@ pub fn thumbnail_dimensions(width: u32, height: u32) -> CaptureResult<(u32, u32)
     let scale = (f64::from(MAX_THUMBNAIL_WIDTH) / f64::from(width))
         .min(f64::from(MAX_THUMBNAIL_HEIGHT) / f64::from(height))
         .min(1.0);
-    let target_width = ((f64::from(width) * scale).round() as u32)
-        .clamp(1, MAX_THUMBNAIL_WIDTH);
-    let target_height = ((f64::from(height) * scale).round() as u32)
-        .clamp(1, MAX_THUMBNAIL_HEIGHT);
+    let target_width = ((f64::from(width) * scale).round() as u32).clamp(1, MAX_THUMBNAIL_WIDTH);
+    let target_height = ((f64::from(height) * scale).round() as u32).clamp(1, MAX_THUMBNAIL_HEIGHT);
     Ok((target_width, target_height))
 }
 
@@ -232,7 +230,8 @@ pub fn resize_bgra(
         let row_start = usize::try_from(source_y).unwrap_or(0) * stride;
         for x in 0..target_width {
             let source_x = (u64::from(x) * u64::from(width)) / u64::from(target_width);
-            let source_x = usize::try_from(source_x.min(u64::from(width.saturating_sub(1)))).unwrap_or(0);
+            let source_x =
+                usize::try_from(source_x.min(u64::from(width.saturating_sub(1)))).unwrap_or(0);
             let offset = row_start + source_x * 4;
             out.extend_from_slice(&bgra[offset..offset + 4]);
         }

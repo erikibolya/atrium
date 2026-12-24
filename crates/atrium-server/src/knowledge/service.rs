@@ -158,6 +158,9 @@ pub struct ListKnowledgeFilter {
 /// Extra curation filters applied additively by `list_with_extra`.
 #[derive(Debug, Clone, Default)]
 pub struct ListKnowledgeExtra {
+    /// Assigned teams. Active project guidance remains shared; pending,
+    /// superseded, disabled and archived versions require a matching grant.
+    pub allowed_team_ids: Option<Vec<Uuid>>,
     /// Case-insensitive substring search over title/summary/body.
     pub query: Option<String>,
     /// Filter by pinned flag.
@@ -863,6 +866,10 @@ impl KnowledgeService {
         }
         if let Some(team_id) = filter.team_id {
             builder.push(" AND team_id = ").push_bind(team_id);
+        }
+        if let Some(teams) = &extra.allowed_team_ids {
+            builder.push(" AND (team_id=ANY(").push_bind(teams.clone())
+                .push(") OR (team_id IS NULL AND status='active' AND archived_at IS NULL AND disabled_at IS NULL))");
         }
         if let Some(stable_key) = filter.stable_key.as_deref() {
             builder.push(" AND stable_key = ").push_bind(stable_key);

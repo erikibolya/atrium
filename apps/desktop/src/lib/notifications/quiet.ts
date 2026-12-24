@@ -138,6 +138,8 @@ export function routeForNotification(item: NotificationView): DeepLinkAction {
   if (isUuid(item.run_id)) action.run_id = item.run_id.toLowerCase();
   if (isUuid(item.round_id)) action.round_id = item.round_id.toLowerCase();
   if (isUuid(item.project_id)) action.project_id = item.project_id.toLowerCase();
+  const studyId = (item as { study_id?: string | null }).study_id;
+  if (isUuid(studyId)) action.study_id = studyId.toLowerCase();
   return action;
 }
 
@@ -145,7 +147,7 @@ export function routeForNotification(item: NotificationView): DeepLinkAction {
 export function deepLinkForRoute(action: DeepLinkAction): string {
   const params = new URLSearchParams();
   params.set("window", action.window);
-  for (const key of ["project_id", "task_id", "run_id", "round_id"] as const) {
+  for (const key of ["project_id", "study_id", "task_id", "run_id", "round_id"] as const) {
     const value = action[key];
     if (value && isUuid(value)) params.set(key, value.toLowerCase());
   }

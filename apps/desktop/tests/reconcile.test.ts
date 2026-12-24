@@ -222,6 +222,58 @@ describe("RealtimeQueryBridge cache reconciliation", () => {
     expect(keys).toContain(JSON.stringify(queryKeys.metrics(PROJECT_ID)));
   });
 
+  it("invalidates design caches on generation/handoff events and task caches after handoff", () => {
+    const { queryClient, bridge } = setup();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const keys = () =>
+      invalidateSpy.mock.calls.map(([arg]) => JSON.stringify(arg?.queryKey));
+
+    for (const [index, type] of [
+      "design.generation_requested",
+      "design.generation_started",
+      "design.generation_completed",
+      "design.generation_failed",
+      "design.generation_cancelled",
+      "design.study_updated",
+      "design.round_ready",
+      "design.round_failed",
+      "design.variant_decided",
+      "design.brief_approved",
+      "design.handoff_created",
+    ].entries()) {
+      bridge.apply(
+        envelope({
+          seq: 60 + index,
+          type,
+          resource: { kind: "design_generation_job", id: "gen-1" },
+          payload: { study_id: "study-1" },
+        }),
+      );
+    }
+    expect(keys()).toContain(JSON.stringify(queryKeys.design(PROJECT_ID)));
+
+    const beforeHandoff = invalidateSpy.mock.calls.length;
+    bridge.apply(
+      envelope({
+        seq: 80,
+        type: "design.handoff_created",
+        resource: { kind: "design_handoff", id: "handoff-1" },
+        payload: {
+          study_id: "study-1",
+          variant_id: "variant-1",
+          decision_id: "decision-1",
+          implementation_task_id: TASK_ID,
+          pending_rebuild: false,
+        },
+      }),
+    );
+    const afterHandoff = keys().slice(beforeHandoff);
+    expect(afterHandoff).toContain(JSON.stringify(queryKeys.design(PROJECT_ID)));
+    expect(afterHandoff).toContain(JSON.stringify(queryKeys.board(PROJECT_ID)));
+    expect(afterHandoff).toContain(JSON.stringify(queryKeys.task(TASK_ID)));
+    expect(afterHandoff).toContain(JSON.stringify(queryKeys.needsAttention(PROJECT_ID)));
+  });
+
   it("ignores unknown event types and safely handles unknown fields", () => {
     const { queryClient, bridge } = setup();
     queryClient.setQueryData(queryKeys.projects, [{ id: PROJECT_ID }]);

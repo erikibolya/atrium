@@ -10,6 +10,7 @@ import type { DesktopRuntime, DesktopSettings } from "../../lib/runtime/types";
 import { syncThemeToNative } from "../../lib/theme/native";
 import type { WindowLabel } from "../window";
 import { RuntimeShell } from "./runtime-shell";
+import { DesktopUpdates } from "./desktop-updates";
 
 export interface RuntimeAppProps {
   windowLabel: WindowLabel;
@@ -100,7 +101,9 @@ function RuntimeProviders({
             onPreferenceChange={onPreferenceChange}
             onThemeChange={onThemeChange}
           >
-            <AuthGate windowLabel={windowLabel} runtime={runtime} queryClient={queryClient} />
+            <DesktopUpdates native={runtime.native} windowLabel={windowLabel}>
+              <AuthGate windowLabel={windowLabel} runtime={runtime} queryClient={queryClient} />
+            </DesktopUpdates>
           </ThemeProvider>
         </TooltipProvider>
       </ToastProvider>

@@ -70,6 +70,18 @@ pub const MAX_ROLE_KEY_CHARS: usize = 64;
 pub const MAX_CONVERSION_DESCRIPTION_CHARS: usize = 16_000;
 /// Maximum idempotency key characters.
 pub const MAX_IDEMPOTENCY_KEY_CHARS: usize = 200;
+/// Maximum reference images attached to one brief.
+pub const MAX_BRIEF_IMAGES: usize = 64;
+/// Maximum active regions per reference image.
+pub const MAX_IMAGE_REGIONS: usize = 100;
+/// Maximum reference image title characters.
+pub const MAX_IMAGE_TITLE_CHARS: usize = 200;
+/// Maximum region label characters.
+pub const MAX_REGION_LABEL_CHARS: usize = 200;
+/// Maximum region note characters.
+pub const MAX_REGION_NOTE_CHARS: usize = 4_000;
+/// Maximum HTML selector characters for region comparison.
+pub const MAX_HTML_SELECTOR_CHARS: usize = 300;
 
 /// Node kinds accepted by Atrium Brief.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -430,6 +442,205 @@ pub struct BriefSketch {
 
 fn default_workspace_value() -> serde_json::Value {
     serde_json::Value::Object(serde_json::Map::new())
+}
+
+/// One normalized active region on a reference image.
+///
+/// Coordinates stay normalized `[0,1]` so every device maps the same area over the original
+/// pixel dimensions. `html_selector` optionally records the HTML element the region compares to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BriefImageRegion {
+    /// Plain label (never rendered as HTML).
+    #[serde(default)]
+    pub label: String,
+    /// Plain note (never rendered as HTML).
+    #[serde(default)]
+    pub note: String,
+    /// Active regions are highlighted; inactive regions stay stored but muted.
+    #[serde(default = "default_region_active")]
+    pub active: bool,
+    /// Optional plain HTML selector used for comparison with an HTML rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_selector: Option<String>,
+    /// Normalized x in `[0,1]`.
+    pub x: f64,
+    /// Normalized y in `[0,1]`.
+    pub y: f64,
+    /// Normalized width in `(0,1]`.
+    pub width: f64,
+    /// Normalized height in `(0,1]`.
+    pub height: f64,
+}
+
+const fn default_region_active() -> bool {
+    true
+}
+
+/// Pixel rectangle derived from a normalized region over original image dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BriefImagePixelRect {
+    /// Left pixel offset.
+    pub x: u32,
+    /// Top pixel offset.
+    pub y: u32,
+    /// Pixel width (at least 1).
+    pub width: u32,
+    /// Pixel height (at least 1).
+    pub height: u32,
+}
+
+impl BriefImageRegion {
+    /// Maps the normalized region onto the image's original pixel dimensions.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn pixel_rect(&self, image_width: u32, image_height: u32) -> BriefImagePixelRect {
+        // Coordinates are clamped finite values in `[0,1]`, scaled by a `u32` extent and rounded
+        // into the non-negative bounded pixel range before the saturating cast.
+        fn scaled(value: f64, extent: u32) -> u32 {
+            let raw = (value.clamp(0.0, 1.0) * f64::from(extent)).round();
+            if !raw.is_finite() || raw <= 0.0 {
+                return 0;
+            }
+            if raw >= f64::from(u32::MAX) {
+                return u32::MAX;
+            }
+            raw as u32
+        }
+        let x = scaled(self.x, image_width).min(image_width.saturating_sub(1));
+        let y = scaled(self.y, image_height).min(image_height.saturating_sub(1));
+        let width = scaled(self.width, image_width)
+            .max(1)
+            .min(image_width.saturating_sub(x).max(1));
+        let height = scaled(self.height, image_height)
+            .max(1)
+            .min(image_height.saturating_sub(y).max(1));
+        BriefImagePixelRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Validates bounded active regions on a reference image.
+///
+/// Regions must use normalized `[0,1]` geometry inside the image bounds, bounded plain text and
+/// unique ids where supplied by callers. No raw HTML/script markup is accepted.
+#[must_use]
+pub fn validate_image_regions(regions: &[BriefImageRegion]) -> Vec<BriefError> {
+    let mut issues = Vec::new();
+    if regions.len() > MAX_IMAGE_REGIONS {
+        issues.push(BriefError::new(
+            "/regions",
+            "too_many",
+            format!("At most {MAX_IMAGE_REGIONS} regions are allowed."),
+        ));
+    }
+    for (index, region) in regions.iter().enumerate() {
+        let base = format!("/regions/{index}");
+        if !region.x.is_finite() || !(0.0..=1.0).contains(&region.x) {
+            issues.push(BriefError::new(
+                format!("{base}/x"),
+                "out_of_range",
+                "Coordinate must be within [0,1].",
+            ));
+        }
+        if !region.y.is_finite() || !(0.0..=1.0).contains(&region.y) {
+            issues.push(BriefError::new(
+                format!("{base}/y"),
+                "out_of_range",
+                "Coordinate must be within [0,1].",
+            ));
+        }
+        if !region.width.is_finite() || region.width <= 0.0 || region.width > 1.0 {
+            issues.push(BriefError::new(
+                format!("{base}/width"),
+                "out_of_range",
+                "Width must be within (0,1].",
+            ));
+        }
+        if !region.height.is_finite() || region.height <= 0.0 || region.height > 1.0 {
+            issues.push(BriefError::new(
+                format!("{base}/height"),
+                "out_of_range",
+                "Height must be within (0,1].",
+            ));
+        }
+        if region.x.is_finite()
+            && region.y.is_finite()
+            && region.width.is_finite()
+            && region.height.is_finite()
+            && region.width > 0.0
+            && region.height > 0.0
+            && (region.x + region.width > 1.000_000_1 || region.y + region.height > 1.000_000_1)
+        {
+            issues.push(BriefError::new(
+                format!("{base}/bounds"),
+                "out_of_bounds",
+                "Region extends beyond the image bounds.",
+            ));
+        }
+        if char_len(&region.label) > MAX_REGION_LABEL_CHARS {
+            issues.push(BriefError::new(
+                format!("{base}/label"),
+                "too_long",
+                format!("Must be at most {MAX_REGION_LABEL_CHARS} characters."),
+            ));
+        }
+        if char_len(&region.note) > MAX_REGION_NOTE_CHARS {
+            issues.push(BriefError::new(
+                format!("{base}/note"),
+                "too_long",
+                format!("Must be at most {MAX_REGION_NOTE_CHARS} characters."),
+            ));
+        }
+        if has_unsafe_markup(&region.label) || has_unsafe_markup(&region.note) {
+            issues.push(BriefError::new(
+                base.clone(),
+                "unsafe_markup",
+                "Raw HTML/script markup is not allowed.",
+            ));
+        }
+        if let Some(selector) = region.html_selector.as_deref() {
+            if char_len(selector) > MAX_HTML_SELECTOR_CHARS {
+                issues.push(BriefError::new(
+                    format!("{base}/html_selector"),
+                    "too_long",
+                    format!("Must be at most {MAX_HTML_SELECTOR_CHARS} characters."),
+                ));
+            }
+            if selector.chars().any(char::is_control) || has_unsafe_markup(selector) {
+                issues.push(BriefError::new(
+                    format!("{base}/html_selector"),
+                    "invalid_format",
+                    "HTML selector must be plain comparison selector text.",
+                ));
+            }
+        }
+    }
+    issues
+}
+
+/// Validates a reference image title/display label.
+#[must_use]
+pub fn validate_image_title(title: &str) -> Vec<BriefError> {
+    let mut issues = Vec::new();
+    if char_len(title) > MAX_IMAGE_TITLE_CHARS {
+        issues.push(BriefError::new(
+            "/title",
+            "too_long",
+            format!("Must be at most {MAX_IMAGE_TITLE_CHARS} characters."),
+        ));
+    }
+    if has_unsafe_markup(title) {
+        issues.push(BriefError::new(
+            "/title",
+            "unsafe_markup",
+            "Raw HTML/script markup is not allowed.",
+        ));
+    }
+    issues
 }
 
 /// Complete editable brief content.

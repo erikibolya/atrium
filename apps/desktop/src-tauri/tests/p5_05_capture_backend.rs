@@ -88,8 +88,7 @@ fn image_helpers_scale_bounded_thumbnails_and_reject_bad_buffers() {
     bgra[0] = 11;
     bgra[1] = 22;
     bgra[2] = 33;
-    let (target_width, target_height, png) =
-        encode_thumbnail_bgra(width, height, &bgra).unwrap();
+    let (target_width, target_height, png) = encode_thumbnail_bgra(width, height, &bgra).unwrap();
     assert_eq!((target_width, target_height), (480, 240));
     assert!(png.len() as u64 <= MAX_THUMBNAIL_BYTES);
     let (decoded_width, decoded_height, pixels) = decode_png(&png);

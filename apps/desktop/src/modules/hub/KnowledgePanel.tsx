@@ -875,6 +875,7 @@ export function KnowledgePanel({
           <form
             className="mx-auto mt-4 grid max-w-6xl gap-2 rounded-md border border-subtle bg-panel p-3"
             aria-label={t("knowledge.proposeTitle")}
+            data-update-pending={Boolean(title || summary || body)}
             onSubmit={(event) => {
               event.preventDefault();
               handlePropose();

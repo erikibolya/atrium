@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::AppState;
-use crate::api::access::{authorize_project, require_actor};
+use crate::api::access::{authorize_project, require_project_actor as require_actor};
 use crate::api::http::{
     body_validation_failed, database_error, invalid_query_value, json_ok, parse_if_match,
     parse_path_uuid, parse_query_pairs, parse_query_u32, query_validation_failed, read_json_body,
@@ -13,9 +13,10 @@ use crate::auth::{Principal, RequestContext};
 use crate::authz::Capability;
 use crate::design::live_preview_host::LivePreviewSettings;
 use crate::design::service::{
-    create_comment, create_handoff, create_study, decision_actor_for, get_handoff, get_render_job,
-    get_study, list_comments, list_decisions, list_render_jobs, list_rounds, list_studies,
-    list_variants, record_decision, request_render, retry_render, update_brief,
+    create_comment, create_handoff, create_study, create_study_from_brief, decision_actor_for,
+    get_handoff, get_render_job, get_study, get_study_brief_link, list_comments, list_decisions,
+    list_render_jobs, list_rounds, list_studies, list_variants, load_activity, record_decision,
+    request_render, retry_render, update_brief,
 };
 use crate::design::{
     get_live_preview_status, resolve_host_for_state, start_live_preview_session,
@@ -27,9 +28,10 @@ use atrium_contracts::HEADER_IDEMPOTENT_REPLAY;
 use atrium_contracts::common::CursorPage;
 use atrium_contracts::design::{
     CreateDesignCommentRequest, CreateDesignDecisionRequest, CreateDesignHandoffRequest,
-    CreateDesignStudyRequest, RequestDesignRenderRequest, UpdateDesignBriefRequest,
-    VariantDecisionRequest,
+    CreateDesignStudyRequest, DesignJobActionRequest, DesignStudyStatus,
+    RequestDesignRenderRequest, UpdateDesignBriefRequest, VariantDecisionRequest,
 };
+use atrium_contracts::design_brief_link::CreateBriefDesignStudyRequest;
 use atrium_contracts::preview::StartLivePreviewRequest;
 use atrium_contracts::validation::Validate;
 use axum::Router;
@@ -50,8 +52,20 @@ pub(crate) fn router() -> Router<AppState> {
             get(list_studies_handler).post(create_study_handler),
         )
         .route(
+            "/api/v1/projects/{project_id}/briefs/{brief_id}/design-studies",
+            post(create_study_from_brief_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/design/activity",
+            get(activity_handler),
+        )
+        .route(
             "/api/v1/projects/{project_id}/design/studies/{study_id}",
             get(get_study_handler).patch(update_brief_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/design/studies/{study_id}/brief-link",
+            get(get_study_brief_link_handler),
         )
         .route(
             "/api/v1/projects/{project_id}/design/studies/{study_id}/rounds",
@@ -122,7 +136,7 @@ fn parse_query_text(
     Ok(Some(value.to_owned()))
 }
 
-fn idempotency_key_header(headers: &HeaderMap) -> ApiResult<Option<String>> {
+pub(crate) fn idempotency_key_header(headers: &HeaderMap) -> ApiResult<Option<String>> {
     let Some(value) = headers.get("idempotency-key") else {
         return Ok(None);
     };
@@ -146,7 +160,7 @@ fn idempotency_key_header(headers: &HeaderMap) -> ApiResult<Option<String>> {
     Ok(Some(trimmed.to_owned()))
 }
 
-fn with_replay_header(mut response: Response, replayed: bool) -> Response {
+pub(crate) fn with_replay_header(mut response: Response, replayed: bool) -> Response {
     if replayed {
         response.headers_mut().insert(
             header::HeaderName::from_static("x-atrium-idempotent-replay"),
@@ -189,10 +203,7 @@ async fn list_studies_handler(
     let q = parse_query_text(&params, "q", MAX_QUERY_TEXT_CHARS)?;
     let status = single_query_value(&params, "status")?.map(str::to_owned);
     if let Some(status) = status.as_deref()
-        && !matches!(
-            status,
-            "draft" | "brief_ready" | "rendering" | "awaiting_decision" | "approved" | "rejected"
-        )
+        && serde_json::from_value::<DesignStudyStatus>(json!(status)).is_err()
     {
         return Err(invalid_query_value(
             "status",
@@ -220,9 +231,88 @@ async fn create_study_handler(
         &["design:write"],
     )
     .await?;
+    let key = idempotency_key_header(request.headers())?;
     let body: CreateDesignStudyRequest = read_json_body(request).await?;
-    let outcome = create_study(&state, &actor, &context, project_id, &body).await?;
-    json_ok(&outcome.study, Some(outcome.revision))
+    let (outcome, replayed) =
+        create_study(&state, &actor, &context, project_id, &body, key.as_deref()).await?;
+    Ok(with_replay_header(
+        json_ok(&outcome.study, Some(outcome.revision))?,
+        replayed,
+    ))
+}
+
+async fn create_study_from_brief_handler(
+    State(state): State<AppState>,
+    principal: Principal,
+    context: RequestContext,
+    Path((project_id, brief_id)): Path<(String, String)>,
+    request: Request,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let brief_id = parse_path_uuid(&brief_id)?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::DesignWrite,
+        &["design:write"],
+    )
+    .await?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::TaskRead,
+        crate::brief::READ_SCOPES,
+    )
+    .await?;
+    let key = idempotency_key_header(request.headers())?;
+    let body: CreateBriefDesignStudyRequest = read_json_body(request).await?;
+    let (outcome, revision, replayed) = create_study_from_brief(
+        &state,
+        &actor,
+        &context,
+        project_id,
+        brief_id,
+        &body,
+        key.as_deref(),
+    )
+    .await?;
+    Ok(with_replay_header(
+        json_ok(&outcome, Some(revision))?,
+        replayed,
+    ))
+}
+
+async fn get_study_brief_link_handler(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((project_id, study_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    let study_id = parse_path_uuid(&study_id)?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::DesignRead,
+        &["design:read"],
+    )
+    .await?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::TaskRead,
+        crate::brief::READ_SCOPES,
+    )
+    .await?;
+    let link = get_study_brief_link(&state, project_id, study_id)
+        .await?
+        .ok_or_else(crate::error::ApiError::not_found)?;
+    json_ok(&link, None)
 }
 
 async fn get_study_handler(
@@ -667,7 +757,7 @@ async fn retry_render_handler(
     )
     .await?;
     let if_match = parse_if_match(request.headers())?;
-    let body: RetryRenderBody = read_json_body_or_default(request).await?;
+    let body: DesignJobActionRequest = read_json_body_or_default(request).await?;
     let response = retry_render(
         &state,
         &actor,
@@ -681,13 +771,6 @@ async fn retry_render_handler(
     .await?;
     let revision = response.study.revision;
     json_ok(&response, Some(revision))
-}
-
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RetryRenderBody {
-    #[serde(default)]
-    expected_revision: Option<u64>,
 }
 
 async fn create_comment_handler(
@@ -796,4 +879,24 @@ async fn get_handoff_handler(
     .await?;
     let response = get_handoff(&state, project_id, study_id).await?;
     json_ok(&response, None)
+}
+
+async fn activity_handler(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project_id): Path<String>,
+) -> ApiResult<Response> {
+    let actor = require_actor(&principal)?;
+    let project_id = parse_path_uuid(&project_id)?;
+    authorize_project(
+        &state,
+        &actor,
+        project_id,
+        Capability::DesignRead,
+        &["design:read"],
+    )
+    .await?;
+    let now = state.auth().now();
+    let activity = load_activity(&state, project_id, now).await?;
+    json_ok(&activity, None)
 }

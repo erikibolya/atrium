@@ -4,16 +4,21 @@ import {
   type CreateDesignDecisionRequest,
   type CreateDesignHandoffRequest,
   type CreateDesignHandoffResponse,
+  type CreateBriefDesignStudyResponse,
   type CreateDesignStudyRequest,
   type CursorPage,
+  type DesignStudyBriefLinkView,
   type DesignCommentView,
   type DesignDecisionDetailView,
   type DesignDecisionResponse,
+  type DesignGenerationJobView,
+  type DesignGenerationResponse,
   type DesignHandoffView,
   type DesignRenderJobView,
   type DesignRoundView,
   type DesignStudyDetailView,
   type DesignVariantDetailView,
+  type RequestDesignGenerationRequest,
   type RequestDesignRenderRequest,
   type RequestDesignRenderResponse,
   type StudioApi,
@@ -39,6 +44,7 @@ export const STUDIO_VARIANT_B_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f21";
 export const STUDIO_VARIANT_C_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f22";
 export const STUDIO_JOB_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f30";
 export const STUDIO_JOB2_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f31";
+export const STUDIO_GENERATION_JOB_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f32";
 export const STUDIO_DECISION_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f40";
 export const STUDIO_COMMENT_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f50";
 export const STUDIO_HANDOFF_ID = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f60";
@@ -112,7 +118,6 @@ export function makeStudy(overrides: Partial<DesignStudyDetailView> = {}): Desig
   return {
     id: STUDIO_STUDY_ID,
     project_id: STUDIO_PROJECT_ID,
-    task_id: STUDIO_TASK_ID,
     title: "Checkout redesign",
     brief: "Clarify order totals and simplify the payment step.",
     status: "awaiting_decision",
@@ -242,6 +247,71 @@ export function makeJob(overrides: Partial<DesignRenderJobView> = {}): DesignRen
   };
 }
 
+export function makeGenerationJob(
+  overrides: Partial<DesignGenerationJobView> = {},
+): DesignGenerationJobView {
+  return {
+    id: STUDIO_GENERATION_JOB_ID,
+    project_id: STUDIO_PROJECT_ID,
+    study_id: STUDIO_STUDY_ID,
+    round_id: STUDIO_ROUND1_ID,
+    idempotency_key: "design.generate:test",
+    plan_hash: "sha256:generationplan",
+    request_id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f92",
+    source_ref: "dev",
+    source_commit: "abcdef1234567890abcdef1234567890abcdef12",
+    isolated_ref: "refs/heads/atrium/design/study-1/job-1",
+    isolated_commit: "1234567890abcdef1234567890abcdef12345678",
+    variants: [
+      {
+        id: "concept_a",
+        name: "Concept A — Balanced",
+        viewport: { width: 1440, height: 900, device_scale_factor: 1 },
+        route: "/",
+        theme: "balanced",
+      },
+      {
+        id: "concept_b",
+        name: "Concept B — Bold",
+        viewport: { width: 1440, height: 900, device_scale_factor: 1 },
+        route: "/",
+        theme: "bold",
+      },
+      {
+        id: "concept_c",
+        name: "Concept C — Compact",
+        viewport: { width: 1440, height: 900, device_scale_factor: 1 },
+        route: "/",
+        theme: "compact",
+      },
+    ],
+    limits: {
+      wall_timeout_ms: 60000,
+      cpu_seconds: 30,
+      memory_bytes: 536870912,
+      address_space_bytes: 1073741824,
+      max_artifacts: 16,
+      max_artifact_bytes: 1048576,
+      max_total_artifact_bytes: 4194304,
+      max_output_bytes: 1048576,
+    },
+    output_prefix: "design/study/job",
+    state: "queued",
+    attempt: 0,
+    infrastructure_attempts: 0,
+    task_attempts: 0,
+    retryable: false,
+    warnings: [],
+    adapter_versions: [],
+    artifact_refs: [],
+    metadata: {},
+    created_by: STUDIO_ACCOUNT_ID,
+    created_at: "2026-12-15T12:00:00.000Z",
+    updated_at: "2026-12-15T12:00:00.000Z",
+    ...overrides,
+  };
+}
+
 export function makeComment(overrides: Partial<DesignCommentView> = {}): DesignCommentView {
   return {
     id: STUDIO_COMMENT_ID,
@@ -284,7 +354,7 @@ export function makeImportedTask(
     title: "Implement Desktop 1440 checkout redesign",
     description: "Implement the approved variant.",
     kind: "implementation",
-    status: "backlog",
+    status: "ready",
     priority: 0,
     acceptance_criteria: "Implementation matches the approved design reference.",
     attempts_used: 0,
@@ -347,9 +417,11 @@ export interface FakeStudioState {
   rounds: Record<string, DesignRoundView[]>;
   variants: Record<string, DesignVariantDetailView[]>;
   jobs: Record<string, DesignRenderJobView[]>;
+  generationJobs: Record<string, DesignGenerationJobView[]>;
   comments: Record<string, DesignCommentView[]>;
   decisions: Record<string, DesignDecisionDetailView[]>;
   handoffs: Record<string, CreateDesignHandoffResponse | null>;
+  briefLinks: Record<string, DesignStudyBriefLinkView | null>;
   livePreview: StudioLivePreviewStatusView;
 }
 
@@ -360,9 +432,11 @@ export interface FakeStudioOptions {
   rounds?: DesignRoundView[];
   variants?: DesignVariantDetailView[];
   jobs?: DesignRenderJobView[];
+  generationJobs?: DesignGenerationJobView[];
   comments?: DesignCommentView[];
   decisions?: DesignDecisionDetailView[];
   handoff?: CreateDesignHandoffResponse | null;
+  briefLink?: DesignStudyBriefLinkView | null;
   livePreview?: StudioLivePreviewStatusView;
   previewUrls?: {
     preview?: (ctx: StudioPreviewContext) => string | null;
@@ -384,7 +458,13 @@ export interface FakeStudioApi extends StudioApi {
 let idCounter = 0;
 function fakeId(suffix: string): string {
   idCounter += 1;
-  return `0193b7a2-5c1e-7f30-9a44-${suffix}${idCounter.toString(16).padStart(10, "0")}`;
+  const hexPrefix = Array.from(suffix)
+    .map((char) => char.charCodeAt(0).toString(16))
+    .join("")
+    .replace(/[^0-9a-f]/g, "")
+    .slice(0, 2)
+    .padEnd(2, "0");
+  return `0193b7a2-5c1e-7f30-9a44-${hexPrefix}${idCounter.toString(16).padStart(10, "0")}`;
 }
 
 function nowIso(): string {
@@ -428,9 +508,11 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
     rounds: { [study.id]: rounds },
     variants: { [study.id]: variants },
     jobs: { [study.id]: options.jobs ?? [] },
+    generationJobs: { [study.id]: options.generationJobs ?? [] },
     comments: { [study.id]: options.comments ?? [] },
     decisions: { [study.id]: options.decisions ?? [] },
     handoffs: { [study.id]: options.handoff ?? null },
+    briefLinks: { [study.id]: options.briefLink ?? null },
     livePreview: options.livePreview ?? { enabled: false },
   };
   const calls: Array<{ method: string; args: unknown[] }> = [];
@@ -518,6 +600,73 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
     };
     state.rounds[view.id] = [...existing, next];
     return next;
+  };
+
+  const ensureHandoff = (
+    view: DesignStudyDetailView,
+    variant: DesignVariantDetailView,
+    decisionId?: string,
+  ): CreateDesignHandoffResponse => {
+    const existing = state.handoffs[view.id];
+    if (existing && existing.handoff.variant_id === variant.id) {
+      return { ...clone(existing), replayed: true };
+    }
+    const decision =
+      decisionId ??
+      (state.decisions[view.id] ?? []).find(
+        (item) => item.decision === "approve_variant" && item.variant_id === variant.id,
+      )?.id ??
+      STUDIO_DECISION_ID;
+    const taskId = fakeId("m");
+    const handoffId = fakeId("h");
+    const response: CreateDesignHandoffResponse = {
+      handoff: {
+        id: handoffId,
+        project_id: view.project_id,
+        study_id: view.id,
+        variant_id: variant.id,
+        decision_id: decision,
+        implementation_task_id: taskId,
+        idempotency_key: "design.handoff:test",
+        pending_rebuild: false,
+        references: [
+          {
+            role: "preview",
+            artifact_id: variant.preview_artifact_id ?? STUDIO_PREVIEW_ARTIFACT_ID,
+            sha256: `sha256:${"a".repeat(64)}`,
+            mime: "text/html",
+            size_bytes: 1024,
+            kind: "preview_html",
+          },
+        ],
+        created_by: session.account.id,
+        created_at: nowIso(),
+      },
+      implementation_task: makeImportedTask({
+        id: taskId,
+        title: `Implement ${variant.name} checkout redesign`,
+        status: "ready",
+        created_at: nowIso(),
+        updated_at: nowIso(),
+      }),
+      replayed: false,
+    };
+    state.handoffs[view.id] = response;
+    return clone(response);
+  };
+
+  const withApprovalHandoff = (
+    response: DesignDecisionResponse,
+    variantId?: string,
+  ): DesignDecisionResponse => {
+    if (response.decision.decision !== "approve_variant") return response;
+    const targetVariantId = variantId ?? response.decision.variant_id;
+    if (!targetVariantId) return response;
+    const view = requireStudy(response.study.project_id, response.study.id);
+    const variant = (state.variants[view.id] ?? []).find((item) => item.id === targetVariantId);
+    if (!variant) return response;
+    const handoff = ensureHandoff(view, variant, response.decision.id);
+    return { ...response, implementation_task_id: handoff.implementation_task.id };
   };
 
   const applyDecision = (
@@ -608,6 +757,8 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
       view.selected_variant_id = variant.id;
       view.revision += 1;
       view.updated_at = nowIso();
+      const link = state.briefLinks[view.id];
+      if (link) link.variant_id = variant.id;
       updatedVariant = clone(variant);
     } else if (input.decision === "reject_variant") {
       variant.state = "rejected";
@@ -659,6 +810,39 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
       guard("listProjects");
       return clone(state.projects);
     },
+    async getActivity(projectId: string) {
+      record("getActivity", [projectId]);
+      guard("getActivity");
+      const studies = Object.values(state.studies).filter(
+        (item) => item.project_id === projectId,
+      );
+      const countState = (values: string[]) =>
+        studies.filter((item) => values.includes(item.state)).length;
+      return {
+        project_id: projectId,
+        generated_at: nowIso(),
+        counts: {
+          total: studies.length,
+          brief_ready: countState(["brief_approved"]),
+          generating: countState(["generating"]),
+          rendering: countState(["rendering"]),
+          awaiting_decision: countState(["variants_ready"]),
+          approved: countState(["approved"]),
+          rejected: countState(["rejected"]),
+          failed: countState(["generation_failed", "rejected"]),
+          new_variants_ready: studies
+            .filter((item) => item.state === "variants_ready")
+            .reduce(
+              (sum, item) =>
+                sum +
+                (state.variants[item.id] ?? []).filter((variant) => variant.state === "ready")
+                  .length,
+              0,
+            ),
+        },
+        studies: [],
+      };
+    },
     async listStudies(projectId: string, query: StudioListStudiesQuery = {}) {
       record("listStudies", [projectId, query]);
       guard("listStudies");
@@ -689,19 +873,24 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
       record("createStudy", [projectId, input]);
       guard("createStudy");
       if (!input.title.trim()) throw validationError("/title", "Title must not be empty.");
+      if (!input.brief.trim()) throw validationError("/brief", "A non-empty brief is required.");
       const now = nowIso();
       const studyId = fakeId("s");
       const roundId = fakeId("r");
-      const taskId = fakeId("t");
+      const generationJobId = fakeId("g");
       const created: DesignStudyDetailView = {
         id: studyId,
         project_id: projectId,
-        task_id: taskId,
         title: input.title.trim(),
-        ...(input.brief !== undefined ? { brief: input.brief } : {}),
-        status: "draft",
-        state: "draft",
+        brief: input.brief.trim(),
+        status: "brief_ready",
+        state: "generating",
+        brief_approved_by: session.account.id,
+        brief_approved_at: now,
         active_round_id: roundId,
+        generation_job_id: generationJobId,
+        generation_state: "queued",
+        generation_retryable: false,
         created_by: session.account.id,
         revision: 1,
         created_at: now,
@@ -711,21 +900,79 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
         id: roundId,
         study_id: studyId,
         round_number: 1,
-        brief_snapshot: input.brief ?? "",
+        brief_snapshot: input.brief.trim(),
         adapter: "static-html",
         adapter_config: {},
-        state: "draft",
+        state: "brief_ready",
         created_at: now,
         updated_at: now,
       };
+      const generationJob = makeGenerationJob({
+        id: generationJobId,
+        project_id: projectId,
+        study_id: studyId,
+        round_id: roundId,
+        source_ref: "dev",
+        source_commit: undefined,
+        isolated_ref: undefined,
+        isolated_commit: undefined,
+        state: "queued",
+        created_at: now,
+        updated_at: now,
+      });
       state.studies[studyId] = created;
       state.rounds[studyId] = [round];
       state.variants[studyId] = [];
       state.jobs[studyId] = [];
+      state.generationJobs[studyId] = [generationJob];
       state.comments[studyId] = [];
       state.decisions[studyId] = [];
       state.handoffs[studyId] = null;
       return snapshot(created);
+    },
+    async createStudyFromBrief(
+      projectId: string,
+      briefId: string,
+      input: {
+        brief_revision: number;
+        node_id: string;
+        screen?: string;
+        state?: Record<string, unknown>;
+        title?: string;
+        brief?: string;
+      },
+    ): Promise<CreateBriefDesignStudyResponse> {
+      record("createStudyFromBrief", [projectId, briefId, input]);
+      guard("createStudyFromBrief");
+      const created = await api.createStudy(projectId, {
+        title: input.title ?? `Design ${input.node_id}`,
+        brief: input.brief ?? `Brief step ${input.node_id}`,
+      });
+      const study = created.study;
+      const link: DesignStudyBriefLinkView = {
+        study_id: study.id,
+        project_id: projectId,
+        brief_id: briefId,
+        brief_revision: input.brief_revision,
+        node_id: input.node_id,
+        screen: input.screen ?? "brief_editor",
+        state: input.state ?? {},
+        revision_changed: false,
+        node_present_at_revision: true,
+        node_present_current: true,
+        broken: false,
+        target_available: true,
+        target_state: "available",
+      };
+      state.briefLinks[study.id] = link;
+      return { study, brief_link: link };
+    },
+    async getBriefLink(projectId: string, studyId: string) {
+      record("getBriefLink", [projectId, studyId]);
+      guard("getBriefLink");
+      const study = requireStudy(projectId, studyId);
+      const link = state.briefLinks[studyId] ?? null;
+      return link ? clone(link) : null;
     },
     async getStudy(projectId: string, studyId: string) {
       record("getStudy", [projectId, studyId]);
@@ -754,8 +1001,22 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
         view.brief_approved_by = undefined;
         view.brief_approved_at = undefined;
       }
+      for (const job of state.generationJobs[view.id] ?? []) {
+        if (job.state === "queued" || job.state === "running") {
+          job.state = "cancelled";
+          job.failure_class = "infrastructure";
+          job.failure_code = "cancelled";
+          job.failure_message = "Automatic generation was superseded.";
+          job.updated_at = nowIso();
+        }
+      }
       view.state = "draft";
       view.status = "draft";
+      view.generation_state = undefined;
+      view.generation_failure_class = undefined;
+      view.generation_failure_code = undefined;
+      view.generation_failure_message = undefined;
+      view.generation_retryable = false;
       view.revision += 1;
       view.updated_at = nowIso();
       const roundsList = state.rounds[view.id] ?? [];
@@ -797,10 +1058,13 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
       guard("createDecision");
       const view = requireStudy(projectId, studyId);
       if (input.variant_id) {
-        return applyDecision(
-          view,
-          { decision: input.decision, variantId: input.variant_id, ...(input.feedback ? { feedback: input.feedback } : {}) },
-          expectedRevision,
+        return withApprovalHandoff(
+          applyDecision(
+            view,
+            { decision: input.decision, variantId: input.variant_id, ...(input.feedback ? { feedback: input.feedback } : {}) },
+            expectedRevision,
+          ),
+          input.variant_id,
         );
       }
       return applyDecision(
@@ -819,14 +1083,17 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
       record("createVariantDecision", [projectId, studyId, variantId, input, expectedRevision]);
       guard("createVariantDecision");
       const view = requireStudy(projectId, studyId);
-      return applyDecision(
-        view,
-        {
-          decision: input.decision,
-          variantId,
-          ...(input.feedback ? { feedback: input.feedback } : {}),
-        },
-        expectedRevision,
+      return withApprovalHandoff(
+        applyDecision(
+          view,
+          {
+            decision: input.decision,
+            variantId,
+            ...(input.feedback ? { feedback: input.feedback } : {}),
+          },
+          expectedRevision,
+        ),
+        variantId,
       );
     },
     async listRenderJobs(projectId: string, studyId: string) {
@@ -834,6 +1101,137 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
       guard("listRenderJobs");
       requireStudy(projectId, studyId);
       return clone(state.jobs[studyId] ?? []);
+    },
+    async listGenerationJobs(projectId: string, studyId: string) {
+      record("listGenerationJobs", [projectId, studyId]);
+      guard("listGenerationJobs");
+      requireStudy(projectId, studyId);
+      return clone(
+        [...(state.generationJobs[studyId] ?? [])].sort(
+          (a, b) =>
+            new Date(b.created_at).getTime() - new Date(a.created_at).getTime() ||
+            b.id.localeCompare(a.id),
+        ),
+      );
+    },
+    async getGenerationJob(projectId: string, studyId: string, jobId: string) {
+      record("getGenerationJob", [projectId, studyId, jobId]);
+      guard("getGenerationJob");
+      requireStudy(projectId, studyId);
+      const job = (state.generationJobs[studyId] ?? []).find((item) => item.id === jobId);
+      if (!job) throw notFound();
+      return clone(job);
+    },
+    async requestGeneration(
+      projectId: string,
+      studyId: string,
+      input: RequestDesignGenerationRequest,
+      expectedRevision: number,
+    ): Promise<DesignGenerationResponse> {
+      record("requestGeneration", [projectId, studyId, input, expectedRevision]);
+      guard("requestGeneration");
+      const view = requireStudy(projectId, studyId);
+      if (view.revision !== expectedRevision) throw conflictError("stale", view.revision);
+      if (input.variant_count !== undefined && input.variant_count !== 2 && input.variant_count !== 3) {
+        throw validationError("/variant_count", "Must be 2 or 3.");
+      }
+      const active = (state.generationJobs[studyId] ?? []).find(
+        (job) => job.state === "queued" || job.state === "running",
+      );
+      if (active) {
+        return { job: clone(active), study: clone(view), replayed: true };
+      }
+      const now = nowIso();
+      if (view.state === "variants_ready") {
+        const previous = state.rounds[studyId] ?? [];
+        for (const round of previous) {
+          if (round.state !== "superseded") round.state = "superseded";
+        }
+        const nextRound: DesignRoundView = {
+          id: fakeId("r"),
+          study_id: studyId,
+          round_number: (previous.at(-1)?.round_number ?? 0) + 1,
+          previous_round_id: previous.at(-1)?.id,
+          brief_snapshot: view.brief ?? "",
+          adapter: "static-html",
+          adapter_config: {},
+          state: "render_requested",
+          created_at: now,
+          updated_at: now,
+        };
+        state.rounds[studyId] = [...previous, nextRound];
+        for (const variant of state.variants[studyId] ?? []) {
+          if (variant.state === "pending" || variant.state === "ready") {
+            variant.state = "superseded";
+            variant.status = "rejected";
+            variant.updated_at = now;
+          }
+        }
+        view.active_round_id = nextRound.id;
+      }
+      const job = makeGenerationJob({
+        id: fakeId("g"),
+        project_id: projectId,
+        study_id: studyId,
+        round_id:
+          view.active_round_id ??
+          state.rounds[studyId]?.[0]?.id ??
+          STUDIO_ROUND1_ID,
+        variants: makeGenerationJob().variants.slice(0, input.variant_count ?? 3),
+        state: "queued",
+        created_at: now,
+        updated_at: now,
+      });
+      state.generationJobs[studyId] = [job, ...(state.generationJobs[studyId] ?? [])];
+      view.state = "generating";
+      view.status = "brief_ready";
+      view.generation_job_id = job.id;
+      view.generation_state = "queued";
+      view.generation_failure_class = undefined;
+      view.generation_failure_code = undefined;
+      view.generation_failure_message = undefined;
+      view.generation_retryable = false;
+      view.selected_variant_id = undefined;
+      view.revision += 1;
+      view.updated_at = now;
+      return { job: clone(job), study: clone(view), replayed: false };
+    },
+    async retryGeneration(
+      projectId: string,
+      studyId: string,
+      jobId: string,
+      expectedRevision: number,
+    ): Promise<DesignGenerationResponse> {
+      record("retryGeneration", [projectId, studyId, jobId, expectedRevision]);
+      guard("retryGeneration");
+      const view = requireStudy(projectId, studyId);
+      if (view.revision !== expectedRevision) throw conflictError("stale", view.revision);
+      const job = (state.generationJobs[studyId] ?? []).find((item) => item.id === jobId);
+      if (!job) throw notFound();
+      if (job.state !== "failed" || !job.retryable) {
+        throw conflictError("Generation job cannot be retried.");
+      }
+      const now = nowIso();
+      job.state = "queued";
+      job.attempt += 1;
+      job.failure_class = undefined;
+      job.failure_code = undefined;
+      job.failure_message = undefined;
+      job.retryable = false;
+      job.updated_at = now;
+      const round = (state.rounds[studyId] ?? []).find((item) => item.id === job.round_id);
+      if (round) round.state = "render_requested";
+      view.state = "generating";
+      view.status = "brief_ready";
+      view.generation_job_id = job.id;
+      view.generation_state = "queued";
+      view.generation_failure_class = undefined;
+      view.generation_failure_code = undefined;
+      view.generation_failure_message = undefined;
+      view.generation_retryable = false;
+      view.revision += 1;
+      view.updated_at = now;
+      return { job: clone(job), study: clone(view), replayed: false };
     },
     async getRenderJob(projectId: string, studyId: string, jobId: string) {
       record("getRenderJob", [projectId, studyId, jobId]);
@@ -993,49 +1391,7 @@ export function createFakeStudioApi(options: FakeStudioOptions = {}): FakeStudio
       if (!variant || variant.state !== "approved") {
         throw conflictError("Variant is not approved for handoff.");
       }
-      const existing = state.handoffs[studyId];
-      if (existing && existing.handoff.variant_id === variant.id) {
-        return { ...clone(existing), replayed: true };
-      }
-      const decision =
-        (state.decisions[studyId] ?? []).find(
-          (item) => item.decision === "approve_variant" && item.variant_id === variant.id,
-        )?.id ?? STUDIO_DECISION_ID;
-      const taskId = fakeId("m");
-      const handoffId = fakeId("h");
-      const response: CreateDesignHandoffResponse = {
-        handoff: {
-          id: handoffId,
-          project_id: projectId,
-          study_id: studyId,
-          variant_id: variant.id,
-          decision_id: input.decision_id ?? decision,
-          implementation_task_id: taskId,
-          idempotency_key: "design.handoff:test",
-          pending_rebuild: false,
-          references: [
-            {
-              role: "preview",
-              artifact_id: variant.preview_artifact_id ?? STUDIO_PREVIEW_ARTIFACT_ID,
-              sha256: `sha256:${"a".repeat(64)}`,
-              mime: "text/html",
-              size_bytes: 1024,
-              kind: "preview_html",
-            },
-          ],
-          created_by: session.account.id,
-          created_at: nowIso(),
-        },
-        implementation_task: makeImportedTask({
-          id: taskId,
-          title: `Implement ${variant.name} checkout redesign`,
-          created_at: nowIso(),
-          updated_at: nowIso(),
-        }),
-        replayed: false,
-      };
-      state.handoffs[studyId] = response;
-      return clone(response);
+      return ensureHandoff(view, variant, input.decision_id);
     },
     async getLivePreview(projectId: string, studyId: string) {
       record("getLivePreview", [projectId, studyId]);

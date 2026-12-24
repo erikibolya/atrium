@@ -672,7 +672,8 @@ impl<D: WindowsCaptureDriver> CaptureBackend for WindowsCaptureBackend<D> {
         if raw.width != plan.target.width || raw.height != plan.target.height {
             return Err(capture_failed("Capture returned unexpected dimensions."));
         }
-        let (width, height, bytes) = image::encode_thumbnail_bgra(raw.width, raw.height, &raw.bgra)?;
+        let (width, height, bytes) =
+            image::encode_thumbnail_bgra(raw.width, raw.height, &raw.bgra)?;
         Ok(CapturedThumbnail {
             mime: "image/png".to_string(),
             bytes,

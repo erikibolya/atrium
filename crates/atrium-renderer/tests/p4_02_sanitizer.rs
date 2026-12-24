@@ -42,6 +42,28 @@ fn assert_svg_idempotent(input: &str) -> String {
 }
 
 #[test]
+fn stripped_declarations_leave_the_document_root_first() {
+    let document = "<html><body>Proceed &gt; Shipping</body></html>";
+    for prefix in [
+        "<!doctype html>",
+        "<!DOCTYPE html PUBLIC \"a>b\">",
+        "<?xml version='1.0'?>",
+    ] {
+        assert_eq!(
+            assert_html_idempotent(&format!("{prefix}{document}")),
+            document
+        );
+    }
+    let svg = "<svg><title>Shipping</title></svg>";
+    assert_eq!(
+        assert_svg_idempotent(&format!("<?xml version=\"1.0\"?><!DOCTYPE svg>{svg}")),
+        svg
+    );
+    assert_eq!(assert_html_idempotent("ok<!doctype html"), "ok");
+    assert_eq!(assert_svg_idempotent("<svg></svg><?xml"), "<svg></svg>");
+}
+
+#[test]
 fn csp_header_matches_security_baseline() {
     assert_eq!(
         CSP_HEADER,
@@ -355,4 +377,21 @@ fn local_url_rule_rejects_schemes_absolute_and_traversal() {
         assert!(!is_safe_local_url(bad, true), "should reject {bad:?}");
     }
     assert!(!is_safe_local_url("#section", false));
+}
+#[test]
+fn local_raster_css_is_inert_and_survives_resanitization() {
+    let input = r#"a { background: url("../logo.png?v=2#icon") center; }
+        b { background: url(logo.png?token=private); }
+        c { background: url(https://invalid.test/logo.png); }"#;
+    let output = sanitize_css(input, CAP).unwrap().output;
+    assert!(output.contains("var(--atrium-raster-2e2e2f6c6f676f2e706e67) center"));
+    assert_eq!(output.matches("--atrium-raster-").count(), 1);
+    assert!(!output.contains("url("));
+    assert_eq!(sanitize_css(&output, CAP).unwrap().output, output);
+    let html = assert_html_idempotent(
+        r#"<link rel="stylesheet" href="styles.css?v=2#base" media="print"><img src="logo.png?token=private"><div style="background:url(logo.png?v=2)"></div>"#,
+    );
+    assert!(html.contains("href=\"styles.css?v=2#base\" media=\"print\""));
+    assert!(html.contains("var(--atrium-raster-6c6f676f2e706e67)"));
+    assert!(!html.contains("private"));
 }

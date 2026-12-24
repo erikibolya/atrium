@@ -12,8 +12,10 @@ import {
   STUDIO_ROUND1_ID,
   STUDIO_STUDY_ID,
   STUDIO_VARIANT_A_ID,
+  STUDIO_GENERATION_JOB_ID,
   makeComment,
   makeDecision,
+  makeGenerationJob,
   makeHandoff,
   makeJob,
   makeRound,
@@ -38,6 +40,81 @@ function jsonResponse(
 }
 
 describe("Studio injectable API adapter (P4-06 wire contract)", () => {
+  it("resolves only manifest assets relative to HTML and CSS and preserves media", async () => {
+    const path = `/api/v1/design/variants/${STUDIO_VARIANT_A_ID}/preview`;
+    const css = `/api/v1/artifacts/${STUDIO_ROUND1_ID}/preview`;
+    const image = `/api/v1/artifacts/${STUDIO_STUDY_ID}/preview`;
+    const request = vi.fn(async (url: string) => {
+      const [mime, body] = url === path
+        ? ["text/html", '<link rel="stylesheet" href="./css/styles.css?v=2#theme" media="print"><img src="logo.png?v=3#icon">']
+        : url === css
+          ? ["text/css", 'body{background:url("../logo.png?v=4#bg")}a{background:var(--atrium-raster-2e2e2f6c6f676f2e706e67)}']
+          : ["image/png", "PNG"];
+      return new Response(body, { headers: { "content-type": mime!, "x-atrium-preview-state": "available" } });
+    });
+    const api = createStudioApi(createFetchTransport({ fetchImpl: request as unknown as typeof fetch }));
+    const html = await (await api.loadPreview!(path, "preview", [
+      { role: "preview", path: "a/index.html" },
+      { role: "asset", path: "a/css/styles.css", artifact_id: STUDIO_ROUND1_ID, mime: "text/css" },
+      { role: "asset", path: "a/logo.png", artifact_id: STUDIO_STUDY_ID, mime: "image/png" },
+    ])).text();
+    expect(request.mock.calls.map(([url]) => url)).toEqual([path, css, image]);
+    expect(html).toContain('<style media="print">');
+    expect(html.match(/data:image\/png;base64,UE5H/g)).toHaveLength(3);
+    expect(html).not.toContain("?v=");
+  });
+
+  it("rejects credential queries in preview URLs and manifest links", async () => {
+    for (const raw of ["/p?token=x", "https://preview.example/p?v=2&access_token=x", "/p?%74oken=x", "/p#token=x"]) {
+      expect(sanitizePreviewUrl(raw)).toBeNull();
+    }
+    expect(sanitizePreviewUrl("/p?v=2#icon")).toBe("/p?v=2#icon");
+    const request = vi.fn().mockResolvedValue(new Response('<img src="logo.png?token=private">', {
+      headers: { "content-type": "text/html", "x-atrium-preview-state": "available" },
+    }));
+    const api = createStudioApi(createFetchTransport({ fetchImpl: request }));
+    await expect(api.loadPreview!(`/api/v1/design/variants/${STUDIO_VARIANT_A_ID}/preview`, "preview", [
+      { role: "preview", path: "index.html" },
+    ])).rejects.toThrow();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("never fetches CSS references outside the manifest or with a credential query", async () => {
+    const path = `/api/v1/design/variants/${STUDIO_VARIANT_A_ID}/preview`;
+    for (const ref of ["../logo.png", "//example.test/logo.png", "logo.png?v=2&token=x", "%2e%2e/logo.png"]) {
+      const request = vi.fn().mockResolvedValue(new Response(`<style>b{background:url(${ref})}</style>`, {
+        headers: { "content-type": "text/html", "x-atrium-preview-state": "available" },
+      }));
+      const api = createStudioApi(createFetchTransport({ fetchImpl: request }));
+      await expect(api.loadPreview!(path, "preview", [
+        { role: "preview", path: "index.html" },
+        { role: "asset", path: "logo.png", artifact_id: STUDIO_STUDY_ID, mime: "image/png" },
+      ])).rejects.toThrow();
+      expect(request).toHaveBeenCalledTimes(1);
+    }
+  });
+  it("uses authenticated fetch for preview bytes and refuses foreign paths and placeholders", async () => {
+    const path = `/api/v1/artifacts/${STUDIO_VARIANT_A_ID}/preview`;
+    const request = vi.fn()
+      .mockResolvedValueOnce(new Response(new Uint8Array([0x89, 0xff]), {
+        headers: { "content-type": "image/png", "x-atrium-preview-state": "available" },
+      }))
+      .mockResolvedValueOnce(new Response("<p>Unavailable</p>", {
+        headers: { "content-type": "text/html", "x-atrium-preview-state": "corrupt" },
+      }));
+    const api = createStudioApi(createFetchTransport({
+      fetchImpl: request, baseUrl: "https://studio.example.test",
+      headers: () => ({ Authorization: "Bearer fixture" }),
+    }));
+    const image = await api.loadPreview!(path, "screenshot");
+    expect(new Uint8Array(await image.arrayBuffer())).toEqual(new Uint8Array([0x89, 0xff]));
+    expect(request).toHaveBeenCalledWith(`https://studio.example.test${path}`, expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: "Bearer fixture" }), redirect: "error",
+    }));
+    await expect(api.loadPreview!(`https://other.example.test${path}`, "screenshot")).rejects.toThrow();
+    await expect(api.loadPreview!(`/api/v1/design/variants/${STUDIO_VARIANT_A_ID}/preview`, "preview")).rejects.toThrow();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
   it("builds wire-accurate routes/headers with ETag, If-Match, idempotency and shell auth/CSRF headers", async () => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const study = makeStudy();
@@ -46,6 +123,7 @@ describe("Studio injectable API adapter (P4-06 wire contract)", () => {
     const variant = makeVariant();
     const secondVariant = makeSecondVariant();
     const job = makeJob({ state: "queued" });
+    const generationJob = makeGenerationJob({ state: "queued" });
     const decision = makeDecision({
       decision: "approve_brief",
       id: "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9f41",
@@ -131,6 +209,39 @@ describe("Studio injectable API adapter (P4-06 wire contract)", () => {
           replayed: false,
         });
       }
+      if (url.includes(`/studies/${STUDIO_STUDY_ID}/generations?`) && method === "GET") {
+        return jsonResponse({ items: [generationJob], has_more: false });
+      }
+      if (
+        url.endsWith(
+          `/studies/${STUDIO_STUDY_ID}/generations/${STUDIO_GENERATION_JOB_ID}`,
+        ) &&
+        method === "GET"
+      ) {
+        return jsonResponse(generationJob);
+      }
+      if (url.endsWith(`/studies/${STUDIO_STUDY_ID}/generations`) && method === "POST") {
+        return jsonResponse(
+          {
+            job: { ...generationJob, state: "queued" },
+            study: { ...study, state: "generating", status: "brief_ready", revision: 6 },
+            replayed: false,
+          },
+          { etag: 'W/"6"', headers: { "X-Atrium-Idempotent-Replay": "true" } },
+        );
+      }
+      if (
+        url.endsWith(
+          `/studies/${STUDIO_STUDY_ID}/generations/${STUDIO_GENERATION_JOB_ID}/retry`,
+        ) &&
+        method === "POST"
+      ) {
+        return jsonResponse({
+          job: { ...generationJob, state: "queued", attempt: 2 },
+          study: { ...study, state: "generating", status: "brief_ready", revision: 6 },
+          replayed: false,
+        });
+      }
       if (url.includes(`/studies/${STUDIO_STUDY_ID}/comments`) && method === "GET") {
         return jsonResponse({ items: [comment], has_more: false });
       }
@@ -203,7 +314,7 @@ describe("Studio injectable API adapter (P4-06 wire contract)", () => {
 
     const created = await api.createStudy(STUDIO_PROJECT_ID, {
       title: study.title,
-      brief: study.brief,
+      brief: study.brief ?? "",
     });
     expect(created.revision).toBe(5);
     expect(created.etag).toBe('W/"5"');
@@ -303,6 +414,68 @@ describe("Studio injectable API adapter (P4-06 wire contract)", () => {
     expect(jobs).toHaveLength(1);
     const fetchedJob = await api.getRenderJob(STUDIO_PROJECT_ID, STUDIO_STUDY_ID, job.id);
     expect(fetchedJob.id).toBe(job.id);
+
+    const generationJobs = await api.listGenerationJobs(STUDIO_PROJECT_ID, STUDIO_STUDY_ID);
+    expect(generationJobs.map((item) => item.id)).toEqual([generationJob.id]);
+    expect(
+      calls.some(
+        (call) =>
+          call.url ===
+          `https://atrium.example.test/api/v1/projects/${STUDIO_PROJECT_ID}/design/studies/${STUDIO_STUDY_ID}/generations?limit=50`,
+      ),
+    ).toBe(true);
+    const fetchedGeneration = await api.getGenerationJob(
+      STUDIO_PROJECT_ID,
+      STUDIO_STUDY_ID,
+      STUDIO_GENERATION_JOB_ID,
+    );
+    expect(fetchedGeneration.id).toBe(generationJob.id);
+
+    const generationResponse = await api.requestGeneration(
+      STUDIO_PROJECT_ID,
+      STUDIO_STUDY_ID,
+      { variant_count: 2 },
+      5,
+      "idem-gen-1",
+    );
+    expect(generationResponse.replayed).toBe(true);
+    expect(generationResponse.job.id).toBe(STUDIO_GENERATION_JOB_ID);
+    const generationCall = calls.find(
+      (call) =>
+        call.init.method === "POST" &&
+        call.url.endsWith(`/studies/${STUDIO_STUDY_ID}/generations`),
+    );
+    expect(JSON.parse(String(generationCall?.init.body))).toEqual({
+      variant_count: 2,
+      expected_revision: 5,
+    });
+    expect((generationCall?.init.headers as Record<string, string>)["If-Match"]).toBe('W/"5"');
+    expect((generationCall?.init.headers as Record<string, string>)["Idempotency-Key"]).toBe(
+      "idem-gen-1",
+    );
+
+    const retriedGeneration = await api.retryGeneration(
+      STUDIO_PROJECT_ID,
+      STUDIO_STUDY_ID,
+      STUDIO_GENERATION_JOB_ID,
+      5,
+      "idem-gen-retry",
+    );
+    expect(retriedGeneration.job.state).toBe("queued");
+    const retryGenerationCall = calls.find(
+      (call) =>
+        call.init.method === "POST" &&
+        call.url.endsWith(`/generations/${STUDIO_GENERATION_JOB_ID}/retry`),
+    );
+    expect(JSON.parse(String(retryGenerationCall?.init.body))).toEqual({
+      expected_revision: 5,
+    });
+    expect((retryGenerationCall?.init.headers as Record<string, string>)["If-Match"]).toBe(
+      'W/"5"',
+    );
+    expect((retryGenerationCall?.init.headers as Record<string, string>)["Idempotency-Key"]).toBe(
+      "idem-gen-retry",
+    );
 
     const renderRequest = await api.requestRender(
       STUDIO_PROJECT_ID,

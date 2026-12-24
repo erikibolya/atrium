@@ -33,8 +33,10 @@ pub mod broker;
 pub mod config;
 pub mod error;
 pub mod gates;
+pub mod http;
 pub mod model;
 pub mod planner;
+pub mod ready_wait;
 pub mod runner;
 pub mod service;
 
@@ -43,6 +45,7 @@ pub use broker::{
 };
 pub use config::SupervisorConfig;
 pub use error::SupervisorError;
+pub use http::router;
 pub use model::{
     DeployDrainStatus, PlanDecision, PlanEntry, PlanSnapshot, PlanSummary, SupervisorQueueState,
     SupervisorStateSnapshot, TickOutcome,

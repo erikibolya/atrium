@@ -343,6 +343,7 @@ fn worker_renderer_and_capture_schemas() {
             "command",
             "git",
             "design.render",
+            "design.generate",
             "worker.update"
         ])
     );
@@ -377,6 +378,7 @@ fn worker_renderer_and_capture_schemas() {
         "CommandCommandPayload",
         "GitCommandPayload",
         "DesignRenderCommandPayload",
+        "DesignGenerateCommandPayload",
         "WorkerUpdateCommandPayload",
         "CommandResultRequest",
         "CommandResultPayload",
@@ -466,6 +468,378 @@ fn worker_renderer_and_capture_schemas() {
 }
 
 #[test]
+fn prepared_commit_requires_task_revision_evidence_and_an_exact_worker_head() {
+    let api = parse(&export_openapi());
+    let post = &api["paths"]["/api/v1/tasks/{task_id}/verify-existing"]["post"];
+    assert_eq!(
+        post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/VerifyExistingRequest"
+    );
+    assert_eq!(
+        post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/VerifyExistingResponse"
+    );
+    let schemas = &api["components"]["schemas"];
+    let input = &schemas["VerifyExistingRequest"];
+    assert_eq!(input["additionalProperties"], false);
+    for field in ["expected_revision", "commit_sha", "evidence_ref"] {
+        assert!(
+            input["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry == field)
+        );
+    }
+    assert!(schemas["LoopActionRequest"]["properties"]["verify_existing"].is_object());
+    let worker = parse(&export_worker_schema());
+    assert!(worker["$defs"]["RunTaskPayload"]["properties"]["verify_existing_sha"].is_object());
+}
+
+#[test]
+fn private_capture_routes_include_lease_and_reviewed_draft_contracts() {
+    let api = parse(&export_openapi());
+    let paths = &api["paths"];
+    let conversation = "/api/v1/projects/{project_id}/captures/{capture_id}/conversation";
+    let content = |method: &str| {
+        paths[conversation][method]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(content("get"), "#/components/schemas/CaptureConversation");
+    assert_eq!(content("post"), content("get"));
+    let cancel = &paths[format!("{conversation}/{{turn_id}}/cancel")]["post"];
+    assert!(cancel["operationId"].is_string());
+    assert!(cancel.get("requestBody").is_none());
+    assert!(paths["/api/v1/captures/{capture_id}/task"]["post"].is_object());
+    let schemas = &api["components"]["schemas"];
+    assert!(schemas["CreateTaskFromCaptureRequest"]["properties"]["approved_draft"].is_object());
+    assert!(
+        schemas["CaptureTurn"]["properties"]
+            .get("knowledge")
+            .is_none()
+    );
+    let worker = parse(&export_worker_schema());
+    for (path, name) in [
+        ("claim", "CaptureChatClaim"),
+        ("result", "CaptureChatCompletion"),
+    ] {
+        let post = &paths[format!("/api/v1/worker/capture-chat/{path}")]["post"];
+        assert_eq!(
+            post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{name}")
+        );
+        assert!(worker["$defs"][name].is_object());
+    }
+    let job = &worker["$defs"]["CaptureChatJob"];
+    for field in [
+        "image",
+        "context",
+        "lease_ttl_ms",
+        "lease_id",
+        "lease_token",
+    ] {
+        assert!(
+            job["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| key == field)
+        );
+    }
+}
+
+#[test]
+fn run_mutations_document_the_revision_check_and_optional_stop_reason() {
+    let api = parse(&export_openapi());
+    for action in ["cancel", "review"] {
+        let operation = &api["paths"][format!("/api/v1/runs/{{run_id}}/{action}")]["post"];
+        assert!(
+            operation["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["in"] == "header"
+                    && entry["name"] == "If-Match"
+                    && entry["required"] == false)
+        );
+        assert_eq!(operation["requestBody"]["required"], action == "review");
+    }
+}
+
+#[test]
+fn design_studio_openapi_covers_real_studies_jobs_and_human_decisions() {
+    let api = parse(&export_openapi());
+    let paths = &api["paths"];
+    let project = "/api/v1/projects/{project_id}";
+    let studies = format!("{project}/design/studies");
+    let study = format!("{studies}/{{study_id}}");
+    assert!(
+        paths.get(format!("{project}/design-studies")).is_none(),
+        "unregistered legacy route"
+    );
+    let response = |path: &str, method: &str| {
+        paths[path][method]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing {method} {path}"))
+    };
+    let check = |path: &str, method: &str, request: &str, reply: &str| {
+        assert_eq!(
+            response(path, method),
+            format!("#/components/schemas/{reply}"),
+            "{method} {path}"
+        );
+        let body = &paths[path][method]["requestBody"];
+        if request.is_empty() {
+            assert!(body.is_null(), "{method} {path}");
+        } else {
+            assert_eq!(
+                body["content"]["application/json"]["schema"]["$ref"],
+                format!("#/components/schemas/{request}"),
+                "{method} {path}"
+            );
+        }
+    };
+    check(
+        &studies,
+        "post",
+        "CreateDesignStudyRequest",
+        "DesignStudyDetailView",
+    );
+    check(&study, "get", "", "DesignStudyDetailView");
+    check(
+        &study,
+        "patch",
+        "UpdateDesignBriefRequest",
+        "DesignStudyDetailView",
+    );
+    check(
+        &format!("{project}/briefs/{{brief_id}}/design-studies"),
+        "post",
+        "CreateBriefDesignStudyRequest",
+        "CreateBriefDesignStudyResponse",
+    );
+    for path in [
+        &studies,
+        &format!("{project}/briefs/{{brief_id}}/design-studies"),
+    ] {
+        let op = &paths[path]["post"];
+        let headers: Vec<_> = op["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|param| param["in"] == "header")
+            .collect();
+        assert_eq!(headers.len(), 1, "{path}");
+        assert_eq!(headers[0]["name"], "Idempotency-Key");
+        assert_eq!(headers[0]["required"], false);
+        assert_eq!(headers[0]["schema"]["maxLength"], 300);
+        assert_eq!(
+            op["responses"]["200"]["headers"]["X-Atrium-Idempotent-Replay"]["schema"]["const"],
+            true
+        );
+    }
+    check(
+        &format!("{project}/design/activity"),
+        "get",
+        "",
+        "DesignStudioActivityView",
+    );
+    for (suffix, method, request, reply) in [
+        ("brief-link", "get", "", "DesignStudyBriefLinkView"),
+        ("live-preview", "get", "", "LivePreviewStatusView"),
+        (
+            "live-preview",
+            "post",
+            "StartLivePreviewRequest",
+            "LivePreviewStatusView",
+        ),
+        ("live-preview", "delete", "", "LivePreviewStatusView"),
+        (
+            "decisions",
+            "post",
+            "CreateDesignDecisionRequest",
+            "DesignDecisionResponse",
+        ),
+        (
+            "variants/{variant_id}/decisions",
+            "post",
+            "VariantDecisionRequest",
+            "DesignDecisionResponse",
+        ),
+        (
+            "comments",
+            "post",
+            "CreateDesignCommentRequest",
+            "DesignCommentView",
+        ),
+        ("decision-handoff", "get", "", "CreateDesignHandoffResponse"),
+        (
+            "decision-handoff",
+            "post",
+            "CreateDesignHandoffRequest",
+            "CreateDesignHandoffResponse",
+        ),
+        (
+            "renders",
+            "post",
+            "RequestDesignRenderRequest",
+            "RequestDesignRenderResponse",
+        ),
+        ("renders/{job_id}", "get", "", "DesignRenderJobView"),
+        (
+            "renders/{job_id}/retry",
+            "post",
+            "DesignJobActionRequest",
+            "RequestDesignRenderResponse",
+        ),
+        (
+            "generations",
+            "post",
+            "RequestDesignGenerationRequest",
+            "DesignGenerationResponse",
+        ),
+        ("generations/{job_id}", "get", "", "DesignGenerationJobView"),
+        (
+            "generations/{job_id}/retry",
+            "post",
+            "DesignJobActionRequest",
+            "DesignGenerationResponse",
+        ),
+        (
+            "generations/{job_id}/cancel",
+            "post",
+            "DesignJobActionRequest",
+            "DesignGenerationResponse",
+        ),
+    ] {
+        let path = format!("{study}/{suffix}");
+        check(&path, method, request, reply);
+        if method == "post" {
+            let operation = &paths[&path][method];
+            assert_eq!(
+                operation["requestBody"]["required"],
+                !matches!(
+                    suffix,
+                    "generations"
+                        | "renders/{job_id}/retry"
+                        | "generations/{job_id}/retry"
+                        | "generations/{job_id}/cancel"
+                )
+            );
+            let header = |name: &str| {
+                operation["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["name"] == name && v["in"] == "header" && v["required"] == false)
+            };
+            assert_eq!(
+                header("If-Match"),
+                !matches!(suffix, "comments" | "live-preview")
+            );
+            assert_eq!(
+                header("Idempotency-Key"),
+                matches!(suffix, "generations" | "renders" | "decision-handoff")
+            );
+        }
+    }
+    for (path, item) in [
+        (studies.clone(), "DesignStudyDetailView"),
+        (format!("{study}/rounds"), "DesignRoundView"),
+        (format!("{study}/variants"), "DesignVariantDetailView"),
+        (format!("{study}/decisions"), "DesignDecisionDetailView"),
+        (format!("{study}/renders"), "DesignRenderJobView"),
+        (format!("{study}/generations"), "DesignGenerationJobView"),
+        (format!("{study}/comments"), "DesignCommentView"),
+    ] {
+        let page = resolve_ref(&api, response(&path, "get")).unwrap();
+        assert_eq!(
+            page["properties"]["items"]["items"]["$ref"],
+            format!("#/components/schemas/{item}")
+        );
+        let query: BTreeSet<_> = paths[&path]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["in"] == "query")
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        let expected = if path == studies {
+            vec!["cursor", "limit", "q", "status"]
+        } else if path.ends_with("/rounds") {
+            vec![]
+        } else {
+            vec!["cursor", "limit"]
+        };
+        assert_eq!(query, expected.into_iter().collect(), "{path}");
+    }
+    let params = paths[&studies]["get"]["parameters"].as_array().unwrap();
+    let status = &params.iter().find(|p| p["name"] == "status").unwrap()["schema"];
+    assert_eq!(status["$ref"], "#/components/schemas/DesignStudyStatus");
+    assert_eq!(
+        api["components"]["schemas"]["DesignJobActionRequest"]["additionalProperties"],
+        false
+    );
+    let schema = &api["components"]["schemas"]["DesignStudyDetailView"]["properties"];
+    for field in [
+        "state",
+        "generation_job_id",
+        "generation_state",
+        "generation_failure_message",
+        "generation_retryable",
+    ] {
+        assert!(schema[field].is_object(), "{field}");
+    }
+}
+
+#[test]
+fn design_preview_documents_bytes_descriptors_and_rebuilds() {
+    let api = parse(&export_openapi());
+    let paths = &api["paths"];
+    for path in [
+        "/api/v1/design/variants/{variant_id}/preview",
+        "/api/v1/artifacts/{artifact_id}/preview",
+    ] {
+        let response = &paths[path]["get"]["responses"]["200"];
+        for mime in [
+            "text/html",
+            "text/css",
+            "image/svg+xml",
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+        ] {
+            assert!(response["content"][mime].is_object(), "{path}: {mime}");
+        }
+        assert!(response["headers"]["X-Atrium-Preview-State"].is_object());
+        assert_eq!(
+            paths[format!("{path}/descriptor")]["get"]["responses"]["200"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/PreviewDescriptor"
+        );
+    }
+    let base = "/api/v1/projects/{project_id}/design";
+    let rebuild = &paths[format!("{base}/variants/{{variant_id}}/rebuild")]["post"];
+    assert_eq!(
+        rebuild["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/PreviewRebuildRequest"
+    );
+    assert_eq!(rebuild["requestBody"]["required"], false);
+    let scan = &paths[format!("{base}/previews/recovery-scan")]["post"];
+    assert!(scan.get("requestBody").is_none());
+    for (op, reply) in [
+        (rebuild, "PreviewRebuildResponse"),
+        (scan, "PreviewRecoveryReport"),
+    ] {
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{reply}")
+        );
+    }
+}
+
+#[test]
 fn openapi_document_is_complete_and_self_consistent() {
     let openapi = parse(&export_openapi());
     assert_eq!(openapi["openapi"], "3.1.0");
@@ -508,6 +882,8 @@ fn openapi_document_is_complete_and_self_consistent() {
         "/api/v1/audit-reports/{report_id}/findings/{finding_key}/dismiss",
         "/api/v1/audit-reports/{report_id}/findings/{finding_key}/restore",
         "/api/v1/projects/{project_id}/tasks",
+        "/api/v1/projects/{project_id}/board",
+        "/api/v1/tasks/{task_id}/children",
         "/api/v1/tasks/{task_id}",
         "/api/v1/tasks/{task_id}/queue",
         "/api/v1/tasks/{task_id}/cancel",

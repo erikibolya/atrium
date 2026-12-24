@@ -15,6 +15,7 @@ import {
   PenTool,
   Plus,
   RefreshCw,
+  Server,
   Timer,
 } from "lucide-react";
 import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
@@ -46,7 +47,9 @@ import { queryKeys } from "../../lib/events/reconcile";
 import { AuditsPanel } from "./AuditsPanel";
 import { ArchiveWarning } from "./ArchiveWarning";
 import { AutonomyPanel } from "./AutonomyPanel";
+import { EnvironmentsPanel } from "./EnvironmentsPanel";
 import { BoardView } from "./BoardView";
+import { BudgetStatusBar } from "./BudgetStatusBar";
 import type { HubMessageKey, TranslateParams } from "./catalog";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { HubI18nProvider, useHubI18n } from "./i18n";
@@ -54,6 +57,7 @@ import { KnowledgePanel } from "./KnowledgePanel";
 import { MetricsPanel } from "./MetricsPanel";
 import { derivePermissions } from "./permissions";
 import { ProjectRosterPanel } from "./ProjectRosterPanel";
+import { ReadyWaitNotice } from "./ReadyWaitNotice";
 import {
   ProjectSettingsDialog,
   type ProjectSettingsTab,
@@ -77,6 +81,7 @@ export type HubView =
   | "runs"
   | "autonomy"
   | "audits"
+  | "environments"
   | "metrics"
   | "theme";
 
@@ -439,7 +444,7 @@ function HubShell({
           onValueChange={handleViewChange}
           className="flex min-h-0 min-w-0 flex-1 flex-col"
         >
-          <header
+          <div
             data-hub-header="merged"
             className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-2 py-1.5"
           >
@@ -588,7 +593,7 @@ function HubShell({
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
-          </header>
+          </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-subtle bg-toolbar px-2 py-1">
             <TabsList aria-label={t("hub.nav.aria")} className="h-auto min-w-0 flex-wrap gap-1">
@@ -605,7 +610,7 @@ function HubShell({
                 {t("hub.nav.knowledge")}
               </TabsTrigger>
               <div role="group" aria-label={t("hub.nav.advanced")} className="flex flex-wrap gap-1 border-l border-subtle pl-1.5">
-                {([["autonomy", Timer], ["audits", ClipboardList], ["metrics", BarChart3], ["theme", Palette]] as const).map(([id, Icon]) => (
+                {([["autonomy", Timer], ["audits", ClipboardList], ["environments", Server], ["metrics", BarChart3], ["theme", Palette]] as const).map(([id, Icon]) => (
                   <TabsTrigger
                     key={id}
                     value={id}
@@ -650,6 +655,20 @@ function HubShell({
             >
               {localizedError(i18n, actionError)}
             </div>
+          ) : null}
+          {selectedProject ? (
+            <ReadyWaitNotice
+              api={api}
+              projectId={selectedProject.id}
+            />
+          ) : null}
+
+          {selectedProject ? (
+            <BudgetStatusBar
+              api={api}
+              projectId={selectedProject.id}
+              {...(selectedTaskId ? { taskId: selectedTaskId } : {})}
+            />
           ) : null}
 
           <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -704,6 +723,7 @@ function HubShell({
               <>
                 <TabsContent value="board" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
                   <BoardView
+                    currentAccountId={session.account.id}
                     api={api}
                     projectId={selectedProject.id}
                     permissions={permissions}
@@ -741,6 +761,13 @@ function HubShell({
                     projectId={selectedProject.id}
                     permissions={permissions}
                     onSelectTask={(taskId) => setSelectedTaskId(taskId)}
+                  />
+                </TabsContent>
+                <TabsContent value="environments" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
+                  <EnvironmentsPanel
+                    api={api}
+                    projectId={selectedProject.id}
+                    permissions={permissions}
                   />
                 </TabsContent>
                 <TabsContent value="metrics" className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">

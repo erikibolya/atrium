@@ -6,6 +6,9 @@
 
 mod support;
 
+#[path = "support/lease_delivery.rs"]
+mod lease_delivery;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -312,6 +315,7 @@ fn capabilities() -> WorkerCapabilities {
         renderers: Vec::new(),
         opencode: atrium_contracts::worker::OpencodeCapability {
             version: "0.15.2".to_owned(),
+            models: None,
         },
         git: Some(atrium_contracts::worker::GitCapability {
             version: Some("2.43.0".to_owned()),
@@ -790,7 +794,14 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
     assert_eq!(stale_rows, 1);
 
     let heartbeat = HeartbeatRequest {
-        opencode_live: None,
+        opencode_live: Some(atrium_contracts::worker::WorkerOpenCodeLive {
+            online: true,
+            version: Some("v2.5.1".to_owned()),
+            message: "Managed runtime active.".to_owned(),
+            sessions: Vec::new(),
+            probed_at: atrium_contracts::time::Timestamp::from_unix_millis(1_750_000_000_000)
+                .unwrap(),
+        }),
         worker_id,
         status: WorkerRuntimeStatus::Busy,
         active_leases: Vec::new(),
@@ -824,13 +835,15 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
     assert!(parsed.claim_wait_max_ms > 0);
     assert!(parsed.lease_ttl_ms > 0);
     let row = sqlx::query(
-        "SELECT status, version, build_commit, last_heartbeat_at, stale_build FROM workers WHERE id = $1",
+        "SELECT status, version, build_commit, last_heartbeat_at, stale_build, \
+         capabilities #>> '{opencode_live,online}' AS live FROM workers WHERE id = $1",
     )
     .bind(worker_id.as_uuid())
     .fetch_one(&app.pool)
     .await
     .expect("worker row");
     assert_eq!(row.get::<String, _>("status"), "busy");
+    assert_eq!(row.get::<String, _>("live"), "true");
     assert_eq!(row.get::<String, _>("version"), "0.2.0");
     assert_eq!(row.get::<String, _>("build_commit"), "newsha123");
     assert!(
@@ -882,6 +895,16 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
     let parsed: HeartbeatResponse =
         serde_json::from_value(stale_response.body.clone()).expect("stale response");
     assert!(parsed.stale_build);
+    let has_probe: bool =
+        sqlx::query_scalar("SELECT capabilities ? 'opencode_live' FROM workers WHERE id = $1")
+            .bind(worker_id.as_uuid())
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(
+        !has_probe,
+        "retired runtime must not appear in the idle worker snapshot"
+    );
     let stale_events: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM events WHERE type = 'worker.stale_build' AND worker_id = $1",
     )
@@ -907,15 +930,6 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
     let command = claim_command(&app, &token.token, worker_id, &[CommandKind::RunTask])
         .await
         .expect("claimed command");
-    service
-        .cancel_command(&atrium_server::queue::CancelCommandRequest {
-            command_id: command.command_id.as_uuid(),
-            reason: Some("test cancel".to_owned()),
-            actor: QueueActor::System,
-            now: OffsetDateTime::now_utc(),
-        })
-        .await
-        .expect("cancel command");
     let cancel_heartbeat = HeartbeatRequest {
         opencode_live: None,
         worker_id,
@@ -937,23 +951,52 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
         capabilities_digest: "sha256:fixture".to_owned(),
         capabilities: None,
     };
-    let cancel_response = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/worker/heartbeat",
-        auth_headers(&token.token, Some("1")),
-        Some(&serde_json::to_value(&cancel_heartbeat).expect("cancel heartbeat")),
+    let report_lease = || async {
+        let cancel_response = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/worker/heartbeat",
+            auth_headers(&token.token, Some("1")),
+            Some(&serde_json::to_value(&cancel_heartbeat).expect("cancel heartbeat")),
+        )
+        .await;
+        assert_eq!(
+            cancel_response.status,
+            StatusCode::OK,
+            "{}",
+            cancel_response.text
+        );
+        let parsed: HeartbeatResponse =
+            serde_json::from_value(cancel_response.body.clone()).expect("cancel response");
+        parsed.cancel_requested
+    };
+    assert_eq!(report_lease().await, vec![]);
+    // A live worker must stop a stale command even before the next sweep.
+    sqlx::query(
+        "UPDATE worker_commands SET lease_expires_at = now() + interval '90 minutes', \
+                 updated_at = now() - interval '3 minutes' WHERE id = $1",
     )
-    .await;
-    assert_eq!(
-        cancel_response.status,
-        StatusCode::OK,
-        "{}",
-        cancel_response.text
-    );
-    let parsed: HeartbeatResponse =
-        serde_json::from_value(cancel_response.body.clone()).expect("cancel response");
-    assert_eq!(parsed.cancel_requested, vec![command.command_id]);
+    .bind(command.command_id.as_uuid())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(report_lease().await, vec![command.command_id]);
+    sqlx::query("UPDATE worker_commands SET lease_expires_at = lease_expires_at, updated_at = now() WHERE id = $1")
+        .bind(command.command_id.as_uuid())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(report_lease().await, vec![]);
+    service
+        .cancel_command(&atrium_server::queue::CancelCommandRequest {
+            command_id: command.command_id.as_uuid(),
+            reason: Some("test cancel".to_owned()),
+            actor: QueueActor::System,
+            now: OffsetDateTime::now_utc(),
+        })
+        .await
+        .expect("cancel command");
+    assert_eq!(report_lease().await, vec![command.command_id]);
 
     // Revoked worker registration yields revoked=true heartbeat and forbidden claim.
     sqlx::query("UPDATE workers SET revoked_at = now() WHERE id = $1")
@@ -1110,6 +1153,20 @@ async fn claim_respects_allowlist_capacity_loop_kinds_and_builds_run_merge_paylo
     let wire = serde_json::to_value(&payload).expect("serialize run_task");
     assert_eq!(wire["model"], "build/override#low");
     assert_eq!(wire["reviewer_model"], "review/strong#high");
+    let dispatched: Option<String> =
+        sqlx::query_scalar("SELECT dispatched_model FROM runs WHERE id=$1")
+            .bind(envelope.run_id.unwrap().as_uuid())
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(dispatched.as_deref(), Some("build/override#low"));
+    let reviewer: Option<String> =
+        sqlx::query_scalar("SELECT dispatched_reviewer_model FROM runs WHERE id=$1")
+            .bind(envelope.run_id.unwrap().as_uuid())
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(reviewer.as_deref(), Some("review/strong#high"));
     assert_eq!(
         payload.task.kind,
         atrium_contracts::domain::TaskKind::Implementation
@@ -1235,10 +1292,11 @@ async fn claim_respects_allowlist_capacity_loop_kinds_and_builds_run_merge_paylo
     .await;
     wrong_worker.assert_error(StatusCode::FORBIDDEN, "forbidden");
 
-    // Cancel the active command to free capacity, then verify project-loop pause blocks claims.
+    // Release both the worker slot and the agent assigned to the active run.
     service
-        .cancel_command(&atrium_server::queue::CancelCommandRequest {
-            command_id: envelope.command_id.as_uuid(),
+        .cancel_task(&atrium_server::queue::CancelTaskRequest {
+            task_id: task_a,
+            expected_revision: None,
             reason: Some("free slot".to_owned()),
             actor: QueueActor::System,
             now: OffsetDateTime::now_utc(),
@@ -1291,8 +1349,9 @@ async fn claim_respects_allowlist_capacity_loop_kinds_and_builds_run_merge_paylo
     assert_eq!(alias_envelope.task_id.expect("task").as_uuid(), task_a2);
     // Project B is outside the token allowlist even though it has a queued command.
     service
-        .cancel_command(&atrium_server::queue::CancelCommandRequest {
-            command_id: alias_envelope.command_id.as_uuid(),
+        .cancel_task(&atrium_server::queue::CancelTaskRequest {
+            task_id: task_a2,
+            expected_revision: None,
             reason: Some("free slot".to_owned()),
             actor: QueueActor::System,
             now: OffsetDateTime::now_utc(),
@@ -1644,6 +1703,9 @@ async fn lease_ownership_events_dedupe_and_idempotent_results() {
     let app = TestApp::with_hook(&db, None, Arc::new(CountingHook(hook_calls.clone())));
     let account = seed_account(&app.pool, "lease@example.test", "owner").await;
     let project = seed_project(&app.pool, "lease-project", account).await;
+    // CountingHook records callbacks without applying the domain transition that releases
+    // the first agent. The second claim tests ownership and validation on a distinct run.
+    support::provision_programmers(&app.pool, project, 2).await;
     let token = seed_agent_token(&app.pool, account, &[project], ALL_WORKER_SCOPES, None).await;
     let (worker_id, _) = register_worker(
         &app,
@@ -1682,7 +1744,7 @@ async fn lease_ownership_events_dedupe_and_idempotent_results() {
     let parsed: LeaseExtendResponse =
         serde_json::from_value(extend_response.body.clone()).expect("lease response");
     assert_eq!(parsed.lease_id, envelope.lease_id);
-    assert!(parsed.expires_at.unix_millis() >= envelope.expires_at.unix_millis());
+    assert!(parsed.expires_at.unix_millis() > envelope.issued_at.unix_millis());
     let alias_response = send_json(
         &app,
         Method::POST,
@@ -1948,6 +2010,7 @@ async fn lease_ownership_events_dedupe_and_idempotent_results() {
             summary: Some("Approved".to_owned()),
             failure: None,
             session_id: Some("rev_1".to_owned()),
+            model: None,
         }),
         failure: None,
         dirty_tree: false,
@@ -2403,6 +2466,69 @@ async fn run_task_payloads_inject_project_output_language_for_task_reviewer_and_
             .prompt
             .text
             .contains("in Czech (čeština)")
+    );
+
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn orchestrator_payload_keeps_available_roles_despite_long_existing_task_list() {
+    let Some(db) = migrated_test_db_or_skip("p202_orchestrator_roles_budget").await else {
+        return;
+    };
+    let app = TestApp::new(&db, None);
+    let account = seed_account(&app.pool, "roles-budget@example.test", "owner").await;
+    let project = seed_project(&app.pool, "roles-budget", account).await;
+    let token = seed_agent_token(&app.pool, account, &[project], ALL_WORKER_SCOPES, None).await;
+    let (worker_id, _) = register_worker(
+        &app,
+        &token.token,
+        &register_body("wk_roles_budget", "roles-budget-worker", "abc", 4),
+    )
+    .await;
+    let service = QueueService::new(app.pool.clone());
+    for index in 0..30 {
+        let title = format!(
+            "Very long existing task title that would exhaust the evidence section before roles {index}"
+        );
+        let _ = create_queued_task_with_role(
+            &service,
+            project,
+            account,
+            &title,
+            "Existing work",
+            1,
+            "programmer",
+        )
+        .await;
+    }
+    let (_orchestrator_id, _) = create_queued_task_with_role(
+        &service,
+        project,
+        account,
+        "Orchestrator goal with existing long task list",
+        "Plan the work.",
+        100,
+        "orchestrator",
+    )
+    .await;
+
+    let envelope = claim_command(&app, &token.token, worker_id, &[CommandKind::RunTask])
+        .await
+        .expect("orchestrator envelope");
+    let CommandPayload::RunTask(payload) = envelope.payload else {
+        panic!("expected run_task payload");
+    };
+    assert_eq!(
+        payload.task.title,
+        "Orchestrator goal with existing long task list"
+    );
+    assert!(payload.agent_prompt.text.contains("=== EVIDENCE ==="));
+    assert!(payload.agent_prompt.text.contains("Available roles"));
+    assert!(payload.agent_prompt.text.contains("programmer"));
+    assert_eq!(
+        usize::try_from(payload.agent_prompt.bytes).expect("bytes"),
+        payload.agent_prompt.text.len()
     );
 
     db.cleanup().await.expect("cleanup");

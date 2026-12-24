@@ -15,8 +15,12 @@ pub struct SseEvent {
     pub event: String,
     /// Joined `data:` payload.
     pub data: String,
-    /// Last seen `id:` field, if any.
+    /// Last seen `id:` field, if any (per SSE semantics this remains set for subsequent events
+    /// that omit their own `id:` line).
     pub id: Option<String>,
+    /// True when this event carried its own explicit `id:` field rather than inheriting the
+    /// previous event's last id.
+    pub id_explicit: bool,
     /// Optional `retry:` field in milliseconds.
     pub retry: Option<u64>,
     /// True when the event type was explicitly supplied by the SSE `event:` field.
@@ -37,6 +41,7 @@ pub enum SseItem {
 
 /// Incremental SSE parser with a strict per-event data cap.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SseParser {
     max_event_bytes: usize,
     line: Vec<u8>,
@@ -44,6 +49,7 @@ pub struct SseParser {
     data: String,
     event: Option<String>,
     last_id: Option<String>,
+    current_id_explicit: bool,
     retry: Option<u64>,
     has_data: bool,
     oversized: bool,
@@ -60,6 +66,7 @@ impl SseParser {
             data: String::new(),
             event: None,
             last_id: None,
+            current_id_explicit: false,
             retry: None,
             has_data: false,
             oversized: false,
@@ -142,6 +149,7 @@ impl SseParser {
             "id" => {
                 if !value.contains('\0') {
                     self.last_id = Some(cap_text(value, 256));
+                    self.current_id_explicit = true;
                 }
             }
             "retry" => {
@@ -154,6 +162,8 @@ impl SseParser {
     }
 
     fn dispatch(&mut self, out: &mut Vec<SseItem>) {
+        let id_explicit = self.current_id_explicit;
+        self.current_id_explicit = false;
         if self.oversized {
             out.push(SseItem::Skipped {
                 reason: "oversized",
@@ -171,6 +181,7 @@ impl SseParser {
             event: self.event.take().unwrap_or_else(|| "message".to_owned()),
             data: std::mem::take(&mut self.data),
             id: self.last_id.clone(),
+            id_explicit,
             retry: self.retry,
             explicit_event: explicit,
         }));
@@ -213,7 +224,17 @@ mod tests {
         assert!(second.explicit_event);
         assert_eq!(second.data, "{}");
         assert_eq!(second.id.as_deref(), Some("7"));
+        assert!(second.id_explicit);
         assert_eq!(second.retry, Some(1500));
+
+        // A subsequent event without its own `id:` inherits the last SSE id for Last-Event-ID
+        // purposes, but must be marked as not explicitly carrying that id.
+        items.extend(parser.push(b"data: {\"continue\":true}\n\n"));
+        let SseItem::Event(third) = &items[2] else {
+            panic!("expected inherited-id event");
+        };
+        assert_eq!(third.id.as_deref(), Some("7"));
+        assert!(!third.id_explicit);
     }
 
     #[test]

@@ -248,6 +248,10 @@ wire_enum! {
         BudgetExhausted => "budget_exhausted" => BudgetExhausted,
         /// Reviewer configuration or run evidence is invalid.
         ConfigurationFailure => "configuration_failure" => ConfigurationFailure,
+        /// A reviewer requires externally supplied evidence.
+        ExternalDependency => "external_dependency" => ExternalDependency,
+        /// Repeated recoveries require a human split decision.
+        ScopeBudgetEscalation => "scope_budget_escalation" => ScopeBudgetEscalation,
     }
 }
 

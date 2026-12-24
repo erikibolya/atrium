@@ -1,0 +1,64 @@
+# AT-S17 — Review recovery and external evidence
+
+## Why production used 12
+
+An anonymized deployment observation (2026-12-24, UTC) identifies the
+running build as `00689302b30f59d80c6258086ce5550d6a323b45`, image ID
+`sha256:acab46d13941bcd8b253667e5575913f0f4fe1b3b0c032c48a2930fed7b61c17`
+(local image content digest). The image was built on Dec 23 at 14:13:32 and started at 14:14:29.
+The supplied observation found no review-limit environment overrides.
+
+| `policy_snapshot.limits.max_distinct_attempts` | Decisions | First through last observed (UTC) |
+|---|---:|---|
+| 4 | 130 | 2026-12-16 15:00:20 – 2026-12-23 14:14:08 |
+| 12 | 162 | 2026-12-23 14:22:02 – 2026-12-24 08:49:25 |
+| absent | 96 | synthetic `human_unblock` records |
+
+Local source check: `git show 0068930 -- crates/atrium-core/src/review.rs`
+changes `ReviewFeedbackLimits::DEFAULT` from `(1, 4, 2)` to `(1, 12, 2)`
+and raises the progress extension cap from 10 to 24. `ReviewPolicyConfig::default`
+uses that constant for the completion hook and human review. The hook's
+`with_review_limits` is a programmatic test override. No environment override
+is wired into that build. The observed change falls across the build rollout.
+These historical observations come from the supplied record; verification here
+used Git and local tests only.
+
+## Recovery
+
+`reset_signature_streak` restarts the consecutive repeat count. The synthetic
+decision remains in history, preserves cumulative distinct signatures and
+leaves the real findings available to the next prompt. A substantive human
+decision still ends the automatic history. Progress can still receive +2
+attempts through 24, within the signature and blocker limits.
+
+Count one recovery per committed `task.unblocked` audit entry with a positive
+grant or a review/attempt block reason, including pre-upgrade records. The
+limit is lifetime per task; replaying a request adds no entry. After two
+recoveries the next stalled or exhausted review
+reports `scope_budget_escalation`. Select unresolved findings from the latest
+real rejection in `GET /api/v1/tasks/{id}/feedback` and submit them as
+`{"findings":[...]}` to `POST /api/v1/tasks/{id}/split` with task-write
+permission. For text-only feedback submit `children` drafts instead. The
+children start in Backlog. Closing children cannot approve the blocked parent.
+
+For an indispensable fact only a human can supply, reject with a blocker
+whose message starts with `[requires_human_evidence]`. This category uses
+the existing strict reviewer JSON contract. Ordinary references to evidence,
+digests and commits are actionable. The English fallback matches only sentences
+starting with “deployment-owner evidence is required”, “deployment-owner evidence
+required”, “requires deployment-owner evidence”, “only the deployment owner can
+provide” or “owner-supplied evidence is required” (case insensitive). It checks
+summary, feedback and significant findings on rejection. Use the explicit
+category in other languages. A mixed review blocks immediately:
+the external prerequisite must be supplied even if code changes remain.
+`external_dependency` takes precedence over split, grants and budget checks.
+The completed attempt counts; there is no automatic extension or replacement.
+
+For either protected reason, use a reviewer session with CSRF, the current
+revision and an explicit `Guidance:` note in the Unblock reason field, e.g.
+`{"expected_revision":42,"reason":"Guidance: Owner verified the build; see docs/build.md"}`.
+Reference accessible evidence without secrets. The server saves the redacted
+guidance for the next run. Include `grant_extra_attempts` only if needed;
+the normal grant limits apply. A PAT, ordinary retry or direct queue action
+cannot release these blocks. Unblocking starts a new attempt with normal
+verification and review.

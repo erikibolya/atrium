@@ -17,6 +17,9 @@ use crate::validation::{
     push_bounds, push_optional_text, push_required_text,
 };
 
+/// Canonical project agent role keys in deterministic order.
+pub const CANONICAL_ROLE_KEYS: [&str; 5] = atrium_core::roles::CANONICAL_ROLE_KEYS;
+
 /// Maximum project/membership display name length.
 pub const MAX_PROJECT_NAME_CHARS: usize = 120;
 /// Maximum project description length.
@@ -467,6 +470,9 @@ pub type ProjectPage = CursorPage<ProjectView>;
 /// Project membership read model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MembershipView {
+    /// Only this account may release new submissions to the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_approver_id: Option<AccountId>,
     /// Project id.
     pub project_id: ProjectId,
     /// Account id.
@@ -489,6 +495,9 @@ pub struct MembershipView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AddMembershipRequest {
+    /// Hold new submissions for the granting account to explicitly queue.
+    #[serde(default)]
+    pub require_task_approval: bool,
     /// Existing account id to add.
     pub account_id: AccountId,
     /// Project role to grant.
@@ -499,6 +508,9 @@ pub struct AddMembershipRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateMembershipRequest {
+    /// True designates the caller; false disables the hold for future tasks. Omit to preserve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_task_approval: Option<bool>,
     /// New project role.
     pub role: ProjectRole,
 }
@@ -513,7 +525,7 @@ pub struct RoleView {
     pub id: RoleId,
     /// Project id.
     pub project_id: ProjectId,
-    /// Stable role key (`orchestrator`, `programmer`, `reviewer`, `qa`, custom).
+    /// Stable role key (`orchestrator`, `designer`, `programmer`, `reviewer`, `qa`, custom).
     pub key: String,
     /// Display name.
     pub name: String,
@@ -634,6 +646,12 @@ pub struct AgentInstanceView {
     pub name: String,
     /// Enabled/disabled status.
     pub status: AgentStatus,
+    /// True for the seeded singleton system-managed Orchestrator agent.
+    #[serde(default)]
+    pub system_managed: bool,
+    /// True when role/status/delete mutations are rejected as immutable.
+    #[serde(default)]
+    pub immutable: bool,
     /// Open configuration JSON.
     #[serde(default)]
     pub config: Metadata,
@@ -699,7 +717,7 @@ pub struct UpdateAgentRequest {
     /// New role key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_key: Option<String>,
-    /// New status (disable/enable).
+    /// New status (disable/enable). Disabling the system-managed Orchestrator is rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentStatus>,
     /// Replacement config JSON.

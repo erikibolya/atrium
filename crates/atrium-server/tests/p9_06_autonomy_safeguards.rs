@@ -22,7 +22,8 @@ use atrium_contracts::domain::ReviewVerdict as WireVerdict;
 use atrium_contracts::worker::{ReviewerOutcome, RunTaskResult, VerifyEvidence};
 use atrium_server::autonomy;
 use atrium_server::queue::{
-    ClaimContext, CommandCompletionStatus, CommandKind, CompleteCommandRequest, QueueService,
+    ClaimContext, CommandCompletionStatus, CommandKind, CompleteCommandRequest, QueueActor,
+    QueueService, QueueTaskRequest,
 };
 use axum::http::{Method, StatusCode};
 use serde_json::json;
@@ -30,8 +31,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use p7_03_support::{
-    TestApp, add_membership, dt, login, seed_account, seed_command, seed_project, seed_worker,
-    send, send_json,
+    TestApp, add_membership, dt, login, seed_account, seed_project, seed_worker, send, send_json,
 };
 use support::db::migrated_test_db_or_skip;
 
@@ -1014,9 +1014,20 @@ async fn autonomy_linked_run_never_auto_merges_under_full_autonomy() {
         .await
         .unwrap();
     let worker = seed_worker(&app.pool, "p906-merge-worker").await;
-    let _ = seed_command(&app.pool, project, task, None, None, "queued", None, None).await;
     let queue = QueueService::new(app.pool.clone());
     let now = dt("2026-03-28T10:10:00.000Z");
+    // Admission must reserve the implementation and independent review before claim.
+    let queued = queue
+        .queue_task(&QueueTaskRequest {
+            task_id: task,
+            expected_revision: None,
+            payload: None,
+            priority: None,
+            actor: QueueActor::User(manager),
+            now,
+        })
+        .await
+        .expect("queue linked task");
     let claimed = queue
         .claim_next(&ClaimContext {
             worker_id: worker,
@@ -1028,6 +1039,7 @@ async fn autonomy_linked_run_never_auto_merges_under_full_autonomy() {
         .await
         .expect("claim")
         .expect("claimed command");
+    assert_eq!(claimed.command.id, queued.command.id);
     let run_id = claimed.run.as_ref().expect("run").id;
     let result = RunTaskResult {
         branch_name: Some(format!("atrium/task-{task}")),
@@ -1048,6 +1060,7 @@ async fn autonomy_linked_run_never_auto_merges_under_full_autonomy() {
         }),
         agent: None,
         reviewer: Some(ReviewerOutcome {
+            model: None,
             verdict: Some(WireVerdict::Approve),
             findings: Vec::new(),
             feedback: Some("Approved".to_owned()),
