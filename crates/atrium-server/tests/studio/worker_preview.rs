@@ -21,7 +21,7 @@ fn concepts(revision: u32) -> FakeScript {
         );
         let css = format!(
             "body {{ font-family: sans-serif; padding: 3rem }} main {{ max-width: 32rem }} \
-             h1 {{ font-size: {size}px }} button {{ padding: 1rem 2rem; border-radius: 8px }}"
+             main > h1 {{ font-size: {size}px }} main>button {{ padding: 1rem 2rem; border-radius: 8px }}"
         );
         script = script
             .with_file_edit(format!("{path}/index.html"), html)

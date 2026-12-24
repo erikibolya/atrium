@@ -578,6 +578,53 @@ async fn fake_opencode_generates_variants_uploads_previews_and_leaves_default_br
 }
 
 #[tokio::test]
+async fn generated_previews_prefer_the_variant_root_index_over_other_html() {
+    let env = TestEnv::new("p909index");
+    env.init_repo(PROJECT_ID);
+    let mut script = FakeScript::success("Generated layouts with supporting pages");
+    for path in [
+        "concept_a/about.html",
+        "concept_a/index.html",
+        "concept_b/docs/index.html",
+        "concept_b/index.htm",
+        "concept_c/index.htm",
+        "concept_c/index.html",
+    ] {
+        script = script.with_file_edit(format!("design-variants/{path}"), variant_html(path));
+    }
+    let uploader = RecordingUploader::new(false);
+    let (handler, _) = build_handler(Arc::new(FakeRuntime::new(script)), Arc::clone(&uploader));
+    let (context, _receiver) = context_for(
+        &env.services(),
+        CommandPayload::DesignGenerate(generation_payload(3)),
+        Cancellation::new(),
+    );
+    let execution = handler.handle(context).await;
+    let Some(CommandResultPayload::DesignGenerate(result)) = execution.result else {
+        panic!("generation failed: {:?}", execution.error);
+    };
+    let uploads = uploader.uploads();
+    assert_eq!(uploads.len(), 6);
+    assert!(
+        uploads
+            .iter()
+            .all(|upload| !String::from_utf8_lossy(&upload.content).contains("<script"))
+    );
+    let variants = &result.manifest.variants;
+    assert_eq!(
+        variants
+            .iter()
+            .map(|variant| variant.preview_path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "variants/concept_a/index.html",
+            "variants/concept_b/index.htm",
+            "variants/concept_c/index.html",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn generation_failures_classify_infrastructure_vs_generation_and_redact_errors() {
     let env = TestEnv::new("p909genfail");
     let repo = env.init_repo(PROJECT_ID);
@@ -667,11 +714,13 @@ async fn generation_failures_classify_infrastructure_vs_generation_and_redact_er
     assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
     assert!(uploader.uploads().is_empty());
 
-    // 4. Missing generated variant output -> generation_invalid (task) and no partial uploads.
-    let partial = FakeScript::success("only one").with_file_edit(
-        "design-variants/concept_a/index.html",
-        variant_html("Only A"),
-    );
+    // 4. A nested index cannot replace the variant root index; no partial uploads.
+    let partial = FakeScript::success("only one root index")
+        .with_file_edit("design-variants/concept_a/index.html", variant_html("A"))
+        .with_file_edit(
+            "design-variants/concept_b/docs/index.html",
+            variant_html("Docs"),
+        );
     let runtime: Arc<dyn OpenCodeRuntime> =
         Arc::new(FakeRuntime::with_scripts(vec![partial.clone()]));
     let uploader = RecordingUploader::new(false);

@@ -651,7 +651,8 @@ impl ArtifactStore {
             .map_err(|_| ArtifactInspectionError::Io)?;
         let mut mime = detect_upload_mime(&prefix);
         let mut sniffed_full: Option<Vec<u8>> = None;
-        if mime.is_none() || mime == Some("text/plain") {
+        // A stylesheet prefix cannot rule out markup later in the upload.
+        if size > prefix.len() as u64 && matches!(mime, None | Some("text/plain" | "text/css")) {
             let probe_limit = self
                 .config
                 .json_max_bytes
@@ -663,9 +664,7 @@ impl ArtifactStore {
                 let full = staged
                     .read_all_bounded(usize::try_from(probe_limit).unwrap_or(usize::MAX))
                     .map_err(|_| ArtifactInspectionError::Io)?;
-                if let Some(full_mime) = detect_upload_mime(&full) {
-                    mime = Some(full_mime);
-                }
+                mime = detect_upload_mime(&full);
                 sniffed_full = Some(full);
             }
         }
@@ -1621,7 +1620,8 @@ pub fn detect_upload_mime(bytes: &[u8]) -> Option<&'static str> {
     {
         return Some("text/html");
     }
-    if looks_like_css(&lower) {
+    // `>` is a CSS child combinator. A `<` anywhere in the input can introduce markup.
+    if looks_like_css(&lower) && !trimmed.contains('<') {
         return Some("text/css");
     }
     detect_mime(bytes)
@@ -1632,12 +1632,7 @@ fn is_svg_start(lower: &str) -> bool {
 }
 
 fn looks_like_css(lower: &str) -> bool {
-    lower.contains('{')
-        && lower.contains('}')
-        && lower.contains(':')
-        && !lower.contains('<')
-        && !lower.contains('>')
-        && !lower.starts_with('{')
+    lower.contains('{') && lower.contains('}') && lower.contains(':') && !lower.starts_with('{')
 }
 
 /// Returns true when the MIME type is in the upload allowlist.

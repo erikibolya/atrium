@@ -133,6 +133,36 @@ fn mime_sniffing_uses_content_magic_and_allowlist_only() {
 }
 
 #[test]
+fn css_child_selectors_are_detected_without_treating_markup_as_css() {
+    let css = "main > h1, .card>button { display: block; }";
+    assert_eq!(detect_upload_mime(css.as_bytes()), Some("text/css"));
+    for (payload, mime) in [
+        (format!("<html><style>{css}</style></html>"), "text/html"),
+        (format!("<svg><style>{css}</style></svg>"), "image/svg+xml"),
+        (format!("{css}<script>alert(1)</script>"), "text/plain"),
+        (format!("{css}{}<svg/>", " ".repeat(2048)), "text/plain"),
+    ] {
+        assert_eq!(detect_upload_mime(payload.as_bytes()), Some(mime));
+    }
+}
+
+#[test]
+fn staged_css_child_selectors_cannot_hide_markup_beyond_the_upload_prefix() {
+    let root = std::env::temp_dir().join(format!("atrium-p401-css-{}", Uuid::now_v7()));
+    let store = ArtifactStore::new(ArtifactConfig::new(root.clone(), 128 * 1024));
+    let css = format!("main > h1 {{ display: block; }}{}", " ".repeat(64 * 1024));
+    let mimes = ["", "<html></html>"].map(|suffix| {
+        let mut staged = store.stage_upload().unwrap();
+        staged.append(css.as_bytes()).unwrap();
+        staged.append(suffix.as_bytes()).unwrap();
+        staged.finish().unwrap();
+        store.inspect_staged(&staged).unwrap().mime
+    });
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(mimes, ["text/css", "text/plain"]);
+}
+
+#[test]
 fn hash_format_storage_keys_and_containment_are_strict() {
     assert_eq!(
         sha256_hex(b"abc"),

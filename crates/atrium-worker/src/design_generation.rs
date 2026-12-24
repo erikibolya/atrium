@@ -706,12 +706,6 @@ fn collect_variant_files(
             files.push((relative, bytes));
         }
     }
-    if !files
-        .iter()
-        .any(|(path, _)| path == "index.html" || path == "index.htm")
-    {
-        return Err(format!("variant {variant_id} is missing index.html"));
-    }
     files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(files)
 }
@@ -978,9 +972,23 @@ impl DesignGenerationHandler {
                     );
                 }
             };
+            let Some(index) = ["index.html", "index.htm"]
+                .into_iter()
+                .find(|&name| files.iter().any(|(path, _)| path == name))
+            else {
+                return failure_result(
+                    context,
+                    "generation_invalid",
+                    ProtocolFailureClass::Task,
+                    true,
+                    &format!("variant {} is missing index.html", variant.id),
+                    redactor,
+                );
+            };
+            let variant_prefix = format!("variants/{}", variant.id);
             let mut artifact_paths = Vec::new();
             for (relative, bytes) in files {
-                let manifest_relative = format!("variants/{}/{}", variant.id, relative);
+                let manifest_relative = format!("{variant_prefix}/{relative}");
                 if write_sanitized_file(output_dir, &manifest_relative, &bytes).is_err() {
                     return failure_result(
                         context,
@@ -1012,28 +1020,12 @@ impl DesignGenerationHandler {
                 });
                 artifact_paths.push(manifest_relative);
             }
-            artifact_paths.sort();
-            let preview_path = artifact_paths.iter().find(|path| {
-                Path::new(path).extension().is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
-                })
-            });
-            let Some(preview_path) = preview_path.cloned() else {
-                return failure_result(
-                    context,
-                    "generation_invalid",
-                    ProtocolFailureClass::Task,
-                    true,
-                    "Generated variant is missing an HTML preview.",
-                    redactor,
-                );
-            };
             manifest_variants.push(RenderVariantManifest {
                 id: variant.id.clone(),
                 name: variant.name.clone(),
                 viewport: variant.viewport.clone(),
                 route: variant.route.clone(),
-                preview_path,
+                preview_path: format!("{variant_prefix}/{index}"),
                 screenshot_path: None,
                 artifact_paths,
                 warnings: Vec::new(),
