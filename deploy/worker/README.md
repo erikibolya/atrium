@@ -12,16 +12,17 @@ Use its unique local tag in `WORKER_IMAGE` below. Build the optional image with
 an empty context, then check the new image before scheduling any work.
 
 ```bash
-docker build --network=none --build-arg WORKER_IMAGE="$tag" \
+docker build --build-arg WORKER_IMAGE="$tag" \
   -t "atrium-tools:$rev" - < deploy/worker/Dockerfile.tools
 python3 deploy/worker/smoke-toolchain.py "atrium-tools:$rev"
 ```
 
 The development image adds the Rust compiler, Cargo, a linker, Node 24 and npm
-from digest-pinned Linux images. The worker starts each command with an isolated
+from digest-pinned Linux images. The image build downloads Clippy and rustfmt once
+for that exact Rust toolchain. The worker starts each command with an isolated
 home. Rust executables are reachable without a per-run rustup configuration
 on the default PATH and when `/usr/local/cargo/bin` comes first. The offline
-check links and runs a Rust test and runs a Node test as the default non-root
+check formats, lints, links and runs a Rust test and runs a Node test as the default non-root
 user and UID 1000. Real project dependencies still need a registry or a local
 cache. The image does not supply a database, credentials, or a browser.
 Keep database-backed tests on isolated CI or development fixtures and never

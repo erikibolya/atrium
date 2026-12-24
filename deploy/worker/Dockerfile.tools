@@ -6,8 +6,7 @@ FROM ${WORKER_IMAGE} AS runtime
 FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS node
 FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
 
-COPY --from=runtime /opt/atrium/bin/ /opt/atrium/bin/
-COPY --from=runtime /usr/bin/bwrap /usr/bin/bwrap
+RUN rustup component add clippy rustfmt
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm/ /usr/local/lib/node_modules/npm/
 
@@ -17,7 +16,7 @@ COPY --from=node /usr/local/lib/node_modules/npm/ /usr/local/lib/node_modules/np
 RUN set -eu; \
     rust_bin="$(rustc --print sysroot)/bin"; \
     chmod -R go-w /usr/local/rustup /usr/local/cargo; \
-    for tool in cargo rustc rustdoc; do \
+    for tool in cargo rustc rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver; do \
         test -x "$rust_bin/$tool"; \
         ln -sf "$rust_bin/$tool" "/usr/local/cargo/bin/$tool"; \
         ln -s "$rust_bin/$tool" "/usr/local/bin/$tool"; \
@@ -32,6 +31,8 @@ RUN set -eu; \
     chown -R atrium-worker:atrium-worker /var/lib/atrium-worker; \
     chmod 0700 /var/lib/atrium-worker/data /var/lib/atrium-worker/tmp
 
+COPY --from=runtime /opt/atrium/bin/ /opt/atrium/bin/
+COPY --from=runtime /usr/bin/bwrap /usr/bin/bwrap
 ENV PATH=/usr/local/bin:/usr/bin:/bin
 USER atrium-worker
 WORKDIR /var/lib/atrium-worker

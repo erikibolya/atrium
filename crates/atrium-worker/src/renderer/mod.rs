@@ -65,6 +65,8 @@ pub struct RendererService {
     orchestrator: Orchestrator,
     uploader: Arc<dyn RenderArtifactUploader>,
     adapter_version_constraint: String,
+    sandbox_modes: Vec<SandboxMode>,
+    configured_sandbox_available: bool,
 }
 
 impl std::fmt::Debug for RendererService {
@@ -156,33 +158,42 @@ impl RendererService {
         adapter_version_constraint: String,
     ) -> Result<Self, String> {
         let orchestrator = Orchestrator::new(registry, config)?;
+        // Use the same startup probe for both registration fields. A packaged binary
+        // alone cannot run design.render if the container denies namespace creation.
+        let sandbox = &orchestrator.config().sandbox;
+        let available = probe_sandbox_capabilities(sandbox).available_mode_names();
+        let configured_sandbox_available = available.contains(&sandbox.mode.as_str());
+        let sandbox_modes = available
+            .into_iter()
+            .filter_map(|name| match name {
+                "bubblewrap" => Some(SandboxMode::Bubblewrap),
+                "docker" => Some(SandboxMode::Docker),
+                "process" => Some(SandboxMode::Process),
+                _ => None,
+            })
+            .collect();
         Ok(Self {
             orchestrator,
             uploader,
             adapter_version_constraint,
+            sandbox_modes,
+            configured_sandbox_available,
         })
     }
 
     /// Registered adapter descriptors for worker capabilities/version reporting.
     #[must_use]
     pub fn registrations(&self) -> Vec<RendererRegistration> {
+        if !self.configured_sandbox_available {
+            return Vec::new();
+        }
         self.orchestrator.registry().registrations()
     }
 
     /// Honestly probed sandbox modes available on this host for worker registration.
     #[must_use]
     pub fn sandbox_modes(&self) -> Vec<SandboxMode> {
-        let capabilities = probe_sandbox_capabilities(&self.orchestrator.config().sandbox);
-        let mut modes = Vec::new();
-        for name in capabilities.available_mode_names() {
-            match name {
-                "bubblewrap" => modes.push(SandboxMode::Bubblewrap),
-                "docker" => modes.push(SandboxMode::Docker),
-                "process" => modes.push(SandboxMode::Process),
-                _ => {}
-            }
-        }
-        modes
+        self.sandbox_modes.clone()
     }
 
     /// Orchestrator configuration (for diagnostics/tests).
@@ -297,12 +308,19 @@ impl RendererDispatchHandler {
         }
         // design.generate has its own static verifier. Only explicit design.render
         // commands require a registered executable for the requested adapter.
-        if !self.registrations().iter().any(|adapter| {
-            adapter.name == payload.adapter
-                && adapter
-                    .protocol_versions
-                    .contains(&RENDERER_PROTOCOL_VERSION)
-        }) {
+        if !self
+            .service
+            .orchestrator
+            .registry()
+            .registrations()
+            .iter()
+            .any(|adapter| {
+                adapter.name == payload.adapter
+                    && adapter
+                        .protocol_versions
+                        .contains(&RENDERER_PROTOCOL_VERSION)
+            })
+        {
             emit_failure_log(&context, "renderer_stale_build").await;
             return CommandExecutionResult::failed(CommandError::new(
                 "renderer_stale_build",

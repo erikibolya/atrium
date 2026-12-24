@@ -7,6 +7,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 
+async function checkRegistration(sandbox) {
 const root = await mkdtemp("/tmp/registration-");
 const tokenFile = resolve(root, "fixture.token");
 await writeFile(tokenFile, "atr_agt_offline_registration_fixture", { mode: 0o600 });
@@ -23,6 +24,9 @@ const worker = spawn("/opt/atrium/bin/atrium-worker", [], {
         ATRIUM_WORKER_OPENCODE_BIN: resolve("package/bin/opencode"),
         ATRIUM_WORKER_OPENCODE_MODELS: "deepseek/deepseek-flash,openai/gpt-6.3-astra#high",
         ATRIUM_WORKER_NAME: "offline-image-test",
+        // Empty fixture, no lease: process mode tests registration only.
+        ATRIUM_RENDERER_SANDBOX_MODE: sandbox,
+        ATRIUM_RENDERER_BWRAP_BIN: resolve(root, "unavailable-bwrap"),
     },
     stdio: "ignore",
     timeout: 25000,
@@ -48,13 +52,13 @@ try {
     assert.match(caps.opencode.version, /^v?2\.5\.1$/);
     assert.deepEqual(caps.opencode.models.toSorted(), ["deepseek/deepseek-flash", "openai/gpt-6.3-astra#high"]);
     assert.ok(caps.labels.includes("verify-existing-v1"), "prepared commit verification");
-    for (const kind of ["design.generate", "design.render"]) {
-        assert.ok(caps.command_kinds.includes(kind), kind);
-    }
+    assert.ok(caps.command_kinds.includes("design.generate"));
+    assert.equal(caps.command_kinds.includes("design.render"), sandbox === "process");
     const html = caps.renderers.find((item) => item.name === "static-html");
-    assert.ok(html?.protocol_versions.includes(1), "static-html protocol 1");
+    if (sandbox === "process") assert.ok(html?.protocol_versions.includes(1), "static-html protocol 1");
+    else assert.equal(html, undefined);
     console.log("Registration PASS: OpenCode", caps.opencode.version,
-        "static-html", html.adapter_version, "sandbox modes", caps.sandboxes,
+        "static-html", html?.adapter_version ?? "unavailable", "sandbox modes", caps.sandboxes,
         "verify-existing-v1", caps.opencode.models);
 } finally {
     worker.kill();
@@ -62,3 +66,7 @@ try {
     endpoint.close();
     await exited;
 }
+}
+
+await checkRegistration("bubblewrap");
+await checkRegistration("process");

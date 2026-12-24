@@ -24,6 +24,9 @@ mkdir src
 printf '[package]\nname="worker_probe"\nversion="0.1.0"\nedition="2024"\n' >Cargo.toml
 printf '[toolchain]\nchannel="stable"\n' >rust-toolchain.toml
 printf '#[test] fn worker_can_link() { assert_eq!(2 + 2, 4); }\n' >src/lib.rs
+cargo fmt --all
+cargo fmt --all -- --check
+cargo clippy --offline --workspace --all-targets -- -D warnings
 cargo test --offline --workspace --all-targets
 printf '{"name":"worker-probe","private":true,"scripts":{"test":"node --test"}}\n' >package.json
 printf 'require("node:test")("worker can run Node", () => {});\n' >worker.test.cjs

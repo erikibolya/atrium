@@ -44,6 +44,49 @@ use atrium_worker::runtime::{
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+#[test]
+fn configured_sandbox_must_launch_before_advertising_manual_render() {
+    use atrium_contracts::worker::CommandKind;
+    use atrium_renderer::sandbox::{BWRAP_BIN_ENV, DOCKER_BIN_ENV, SANDBOX_MODE_ENV};
+    use atrium_worker::renderer::STATIC_HTML_BIN_ENV;
+
+    let fixture = WorkerFixture::new("sandbox-gate");
+    for mode in ["bubblewrap", "docker", "process"] {
+        let service = RendererService::from_lookup(
+            &fixture.config,
+            TestUploader::new(UploaderMode::Success),
+            |name| match name {
+                SANDBOX_MODE_ENV => Some(mode.to_owned()),
+                STATIC_HTML_BIN_ENV => Some(find_worker_fake_adapter().display().to_string()),
+                BWRAP_BIN_ENV | DOCKER_BIN_ENV => {
+                    Some(fixture.root.join("missing").display().to_string())
+                }
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(service.orchestrator().registry().registrations().len(), 1);
+        let runtime = WorkerRuntime::new(
+            fixture.config.clone(),
+            Arc::new(RecordingInnerHandler {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+        .unwrap()
+        .with_command_kinds(vec![CommandKind::DesignGenerate, CommandKind::DesignRender])
+        .with_renderers(service.registrations())
+        .with_sandbox_modes(service.sandbox_modes());
+        let caps = runtime.capabilities();
+        assert!(caps.command_kinds.contains(&CommandKind::DesignGenerate));
+        assert_eq!(
+            caps.command_kinds.contains(&CommandKind::DesignRender),
+            mode == "process",
+            "{mode}"
+        );
+        assert_eq!(caps.renderers.len(), usize::from(mode == "process"));
+    }
+}
+
 const PROJECT_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e00";
 const TASK_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e03";
 const RUN_ID: &str = "0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e04";
