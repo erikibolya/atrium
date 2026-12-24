@@ -183,13 +183,19 @@ impl GitClient<'_> {
 
     /// Lists all registered worktrees of a repository.
     pub(crate) fn worktree_list(&self, repo: &Path) -> Result<Vec<WorktreeEntry>, WorktreeError> {
-        let output = self.run_checked(
-            repo,
-            &["worktree", "list", "--porcelain"],
-            false,
-            "worktree list",
-        )?;
-        Ok(parse_worktree_list(&output))
+        let result = self.run(repo, &["worktree", "list", "--porcelain"], false)?;
+        if !result.success() {
+            return Err(self.failure("worktree list", &result));
+        }
+        // A partial record can omit the lock flag or an additional checkout of the task.
+        if result.stdout.truncated {
+            return Err(WorktreeError::GitFailed {
+                operation: "worktree list",
+                exit_code: result.exit.code,
+                summary: "worktree list was truncated".to_owned(),
+            });
+        }
+        Ok(parse_worktree_list(&result.stdout.text))
     }
 
     /// Returns true when `ancestor` is an ancestor of `descendant` (or equal).
@@ -362,7 +368,8 @@ impl GitClient<'_> {
         target: Option<&Path>,
     ) -> Result<DirtyInfo, WorktreeError> {
         let target_arg = target.map(git_path_arg);
-        let mut status_args: Vec<&str> = Vec::new();
+        // Inspecting a checkout we may have to preserve must not refresh its index on disk.
+        let mut status_args = vec!["--no-optional-locks"];
         if let Some(arg) = target_arg.as_deref() {
             status_args.push("-C");
             status_args.push(arg);

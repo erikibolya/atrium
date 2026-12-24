@@ -9,7 +9,7 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atrium_core::{FailureClass, FailureReason, RunFailureClassifier, classify_failure};
-use atrium_worker::exec::{CommandRunner, ExecPolicy};
+use atrium_worker::exec::{CommandRunner, ExecPolicy, OutputCaps};
 use atrium_worker::worktree::{
     CleanupRequest, GitIdentity, MergeToDefaultRequest, PrepareRequest, StaleCleanupRequest,
     WorktreeConfig, WorktreeError, WorktreeService, is_protected_branch, task_branch_name,
@@ -1221,6 +1221,73 @@ fn path_traversal_symlink_escapes_and_outside_paths_are_rejected() {
         fs::read_to_string(&outside_file).expect("outside intact"),
         "outside\n"
     );
+}
+
+#[test]
+fn pinned_release_respects_worker_locks_and_rejects_a_redirected_run_path() {
+    let env = TestEnv::new("pinned-links");
+    let repo = env.init_repo("source", "dev");
+    let branch = task_branch_name("T-1").unwrap();
+    env.fixture_git_ok(&repo, &["checkout", "-b", &branch]);
+    let head = env.commit_file(&repo, "ready.txt", "implementation\n", "prepared");
+    env.fixture_git_ok(&repo, &["checkout", "dev"]);
+    // The configured project repository can itself be a linked checkout of the cache.
+    let project = env.repo_path("project-1");
+    env.fixture_git_ok(
+        &repo,
+        &["worktree", "add", "--detach", &cli_path(&project), "dev"],
+    );
+    let service = env.service_with_config(
+        WorktreeConfig::new(&env.worktree_root, &env.repo_root).with_lock_timeout(Duration::ZERO),
+    );
+    let request = PrepareRequest::new("project-1", "T-1", "first");
+    let prepared = service.prepare_existing(&request, &head).unwrap();
+    let paths = service.lock_paths("project-1", "T-1", &branch).unwrap();
+    for lock in [paths.repo_lock, paths.task_lock, paths.branch_lock] {
+        fs::write(&lock, "busy").unwrap();
+        let error = service
+            .release_lost_verification(&request, &prepared)
+            .expect_err("held lock");
+        assert!(matches!(error, WorktreeError::WorktreeLocked { .. }));
+        assert_eq!(fs::read(&lock).unwrap(), b"busy");
+        fs::remove_file(lock).unwrap();
+    }
+
+    let listing = env.worktree_list(&repo);
+    let policy = ExecPolicy::builder()
+        .allowed_root(&env.root)
+        .run_root(&env.run_root)
+        .path_dirs(env.policy().path_dirs().iter().cloned())
+        .default_output_caps(OutputCaps::per_stream(listing.len() - 12))
+        .build()
+        .unwrap();
+    let bounded = WorktreeService::new(
+        service.config().clone(),
+        CommandRunner::with_direct_sandbox(policy),
+    )
+    .unwrap();
+    assert!(matches!(
+        bounded.release_lost_verification(&request, &prepared),
+        Err(WorktreeError::GitFailed {
+            operation: "worktree list",
+            ..
+        })
+    ));
+    assert_eq!(env.worktree_list(&repo), listing);
+
+    let moved = env.outside.join("moved");
+    fs::rename(&prepared.path, &moved).unwrap();
+    assert!(create_dir_link(&prepared.path, &moved));
+    let error = service
+        .release_lost_verification(&request, &prepared)
+        .expect_err("redirected run");
+    assert!(matches!(error, WorktreeError::PathEscape(_)));
+    assert!(fs::symlink_metadata(&prepared.path).is_ok());
+    assert_eq!(
+        fs::read(moved.join("ready.txt")).unwrap(),
+        b"implementation\n"
+    );
+    assert_eq!(env.head_of(&repo, &branch), head);
 }
 
 #[test]

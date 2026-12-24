@@ -109,6 +109,15 @@ pub struct PreparedWorktree {
     /// Conflict summary when syncing the default branch conflicted; the merge is materialized
     /// in the run worktree so the coding agent can resolve it before committing.
     pub sync_conflict: Option<String>,
+    // Only the creator of a pinned checkout can release that particular Git registration.
+    pinned_owner: Option<Box<PinnedOwner>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PinnedOwner {
+    marker: PathBuf,
+    base: String,
+    head: String,
 }
 
 /// Inspection snapshot of a worktree.
@@ -737,6 +746,7 @@ impl WorktreeService {
                 reused: false,
                 synced: false,
                 sync_conflict: None,
+                pinned_owner: None,
             });
         };
 
@@ -807,6 +817,7 @@ impl WorktreeService {
                     reused: true,
                     synced: merged_synced,
                     sync_conflict: None,
+                    pinned_owner: None,
                 });
             }
             let git_dir = git.absolute_git_dir(&canonical_run)?;
@@ -838,6 +849,7 @@ impl WorktreeService {
                 reused: true,
                 synced: false,
                 sync_conflict: Some(summary),
+                pinned_owner: None,
             });
         }
         let head_commit = git.head_commit(&canonical_run)?;
@@ -858,6 +870,7 @@ impl WorktreeService {
             reused: true,
             synced,
             sync_conflict: None,
+            pinned_owner: None,
         })
     }
 
@@ -987,9 +1000,13 @@ impl WorktreeService {
         Ok(())
     }
 
-    /// Strict adoption has no sync, recovery, pruning, branch creation or reuse of
-    /// existing checkouts. Git also refuses a concurrent checkout of this branch.
-    pub(crate) fn prepare_existing(
+    /// Checks out an existing pinned implementation without syncing, pruning or reusing
+    /// any checkout. A clean registration alone is never evidence that its owner stopped.
+    ///
+    /// # Errors
+    ///
+    /// Rejects occupied paths, changed pins, invalid ancestry, dirty checkouts and Git errors.
+    pub fn prepare_existing(
         &self,
         request: &PrepareRequest,
         expected: &str,
@@ -1030,20 +1047,7 @@ impl WorktreeService {
             return Err(WorktreeError::InvalidCommit(head_commit));
         }
         let task_dir = self.task_dir_path(&request.project_id, &request.task_id);
-        for entry in git.worktree_list(&repo)? {
-            if entry.branch.as_deref() == Some(&branch) || entry.path.starts_with(&task_dir) {
-                return Err(WorktreeError::PathOccupied(entry.path));
-            }
-            if !entry.bare
-                && entry.branch.as_deref() == Some(&base_branch)
-                && git.dirty_info_external(&repo, &entry.path)?.dirty
-            {
-                return Err(WorktreeError::WorktreeDirty {
-                    path: entry.path,
-                    reason: "Dirty default branch checkout".to_owned(),
-                });
-            }
-        }
+        self.check_pinned_entries(&repo, &task_dir, &branch, None)?;
         let dir = ensure_safe_dir(
             &self.worktree_root,
             &[
@@ -1061,7 +1065,26 @@ impl WorktreeService {
                 reason: "Dirty verification checkout".to_owned(),
             });
         }
+        // A remove/add at the same path can reuse both the branch and Git's admin directory
+        // name. Keep a per-registration marker there, outside the source tree. Git removes
+        // it with this worktree; a recreated checkout cannot inherit it.
+        let admin = self.pinned_admin_dir(&git, &repo, &path)?;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|error| WorktreeError::Io {
+            operation: "identify pinned checkout",
+            message: error.to_string(),
+        })?;
+        let marker = admin.join(format!("atrium-pin-{:032x}", u128::from_ne_bytes(nonce)));
+        fs::File::create_new(&marker).map_err(|error| WorktreeError::Io {
+            operation: "record pinned checkout ownership",
+            message: error.to_string(),
+        })?;
         Ok(PreparedWorktree {
+            pinned_owner: Some(Box::new(PinnedOwner {
+                marker,
+                base: base_commit.clone(),
+                head: head_commit.clone(),
+            })),
             path,
             branch,
             base_branch,
@@ -1071,6 +1094,160 @@ impl WorktreeService {
             synced: false,
             sync_conflict: None,
         })
+    }
+
+    // Admission requires no associated worktree. Release requires exactly the registration
+    // this worker created. Git's porcelain paths omit the Windows verbatim prefix.
+    fn check_pinned_entries(
+        &self,
+        repo: &Path,
+        task_dir: &Path,
+        branch: &str,
+        mut owned: Option<&PreparedWorktree>,
+    ) -> Result<(), WorktreeError> {
+        let git = self.git();
+        let task_dir = PathBuf::from(git_path_arg(task_dir));
+        for entry in git.worktree_list(repo)? {
+            let matches_branch = entry.branch.as_deref() == Some(branch);
+            if matches_branch || entry.path.starts_with(&task_dir) {
+                if !owned.take().is_some_and(|tree| {
+                    matches_branch
+                        && entry.path == Path::new(&git_path_arg(&tree.path))
+                        && entry.head.as_ref() == Some(&tree.head_commit)
+                        && !entry.locked
+                        && !entry.prunable
+                        && !entry.detached
+                        && !entry.bare
+                }) {
+                    return Err(WorktreeError::PathOccupied(entry.path));
+                }
+            } else if !entry.bare
+                && entry.branch.as_deref() == Some(&self.config.default_branch)
+                && git.dirty_info_external(repo, &entry.path)?.dirty
+            {
+                return Err(WorktreeError::WorktreeDirty {
+                    path: entry.path,
+                    reason: "Dirty default branch checkout".to_owned(),
+                });
+            }
+        }
+        if let Some(missing) = owned {
+            return Err(WorktreeError::WorktreeMissing(missing.path.clone()));
+        }
+        Ok(())
+    }
+
+    fn pinned_admin_dir(
+        &self,
+        git: &GitClient<'_>,
+        repo: &Path,
+        path: &Path,
+    ) -> Result<PathBuf, WorktreeError> {
+        let gitfile = path.join(".git");
+        if !fs::symlink_metadata(&gitfile).is_ok_and(|meta| meta.is_file()) {
+            return Err(WorktreeError::PathEscape(gitfile));
+        }
+        let common = git.run_checked(
+            repo,
+            &["rev-parse", "--git-common-dir"],
+            false,
+            "resolve worktree registry",
+        )?;
+        let common = canonical_contained_dir(&repo.join(common.trim()), &self.repo_root)?;
+        let worktrees = common.join("worktrees");
+        if canonical_contained_dir(&worktrees, &self.repo_root)? != worktrees {
+            return Err(WorktreeError::PathEscape(worktrees));
+        }
+        let admin = git.absolute_git_dir(path)?;
+        let canonical = canonical_contained_dir(&admin, &worktrees)?;
+        if canonical.parent() != Some(&worktrees) || Path::new(&git_path_arg(&canonical)) != admin {
+            return Err(WorktreeError::PathEscape(admin));
+        }
+        for name in ["gitdir", "commondir", "HEAD", "index"] {
+            let file = canonical.join(name);
+            if !fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
+                return Err(WorktreeError::PathEscape(file));
+            }
+        }
+        Ok(canonical)
+    }
+
+    /// Releases the original pinned checkout after the verifier has stopped on lease loss.
+    /// The caller must have awaited the command runner. Never call this from `Drop`: abandoning
+    /// an executor future can leave a blocking command still draining. No other run may take
+    /// over the checkout; a replacement will prepare a fresh one under its own run ID.
+    ///
+    /// # Errors
+    ///
+    /// Preserves the checkout on ownership, path, branch, commit, lock or cleanliness failures.
+    pub fn release_lost_verification(
+        &self,
+        request: &PrepareRequest,
+        prepared: &PreparedWorktree,
+    ) -> Result<(), WorktreeError> {
+        let path =
+            self.run_worktree_path(&request.project_id, &request.task_id, &request.run_id)?;
+        let branch = task_branch_name(&request.task_id)?;
+        let base = self.resolve_base_branch_name(request.default_branch.as_deref())?;
+        let occupied = || WorktreeError::PathOccupied(path.clone());
+        let owner = prepared.pinned_owner.as_ref().ok_or_else(occupied)?;
+        if path != prepared.path
+            || prepared.branch != branch
+            || prepared.base_branch != base
+            || base != self.config.default_branch
+            || prepared.base_commit != owner.base
+            || prepared.head_commit != owner.head
+        {
+            return Err(occupied());
+        }
+        let _locks = self.acquire_locks(&request.project_id, &request.task_id, &branch)?;
+        let task = self.task_dir_path(&request.project_id, &request.task_id);
+        for dir in [&self.worktree_root.join(&request.project_id), &task, &path] {
+            if self.canonical_worktree(dir)? != *dir {
+                return Err(WorktreeError::PathEscape(dir.clone()));
+            }
+        }
+        let repo = self.repo_path(&request.project_id)?;
+        let git = self.git();
+        let admin = self.pinned_admin_dir(&git, &repo, &path)?;
+        if owner.marker.parent() != Some(&admin)
+            || !fs::symlink_metadata(&owner.marker).is_ok_and(|meta| meta.is_file())
+        {
+            return Err(occupied());
+        }
+        for name in ["index.lock", "HEAD.lock", "locked"] {
+            if !fs::symlink_metadata(admin.join(name))
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            {
+                return Err(WorktreeError::WorktreeLocked {
+                    resource: name.to_owned(),
+                });
+            }
+        }
+        self.check_pinned_entries(&repo, &task, &branch, Some(prepared))?;
+        if git.branch_head(&repo, &branch)?.as_ref() != Some(&prepared.head_commit)
+            || git.branch_head(&repo, &base)?.as_ref() != Some(&prepared.base_commit)
+        {
+            return Err(occupied());
+        }
+        Self::verify_worktree(&git, &path, &branch, &prepared.head_commit)?;
+        let info = git.dirty_info_cwd(&path)?;
+        if info.dirty {
+            return Err(WorktreeError::WorktreeDirty {
+                path,
+                reason: info
+                    .reason
+                    .unwrap_or_else(|| "dirty verification checkout".to_owned()),
+            });
+        }
+        // No force, branch deletion, prune of unrelated registrations or dirty quarantine.
+        git.run_checked(
+            &repo,
+            &["worktree", "remove", &git_path_arg(&path)],
+            false,
+            "release pinned checkout",
+        )?;
+        Ok(())
     }
 
     fn verify_worktree(
