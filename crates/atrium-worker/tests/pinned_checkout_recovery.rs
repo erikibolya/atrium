@@ -15,7 +15,7 @@ use atrium_worker::executor::AtriumExecutor;
 use atrium_worker::opencode::{FakeRuntime, FakeScript};
 use atrium_worker::runtime::{
     Cancellation, CommandCancelReason, CommandExecutionResult, CommandHandler,
-    PhaseAuthorizationError, PhaseBudgetGate,
+    PhaseAuthorizationError, PhaseBudgetGate, WorkerServices,
 };
 use atrium_worker::worktree::{PrepareRequest, WorktreeError, task_branch_name};
 use support::*;
@@ -42,14 +42,19 @@ fn prepared_branch(env: &TestEnv) -> (PathBuf, String, String) {
 }
 
 async fn retry(env: &TestEnv, sha: &str, fake: &Arc<FakeRuntime>) -> CommandExecutionResult {
+    retry_on(&env.services(), sha, fake, Cancellation::new()).await
+}
+
+async fn retry_on(
+    services: &Arc<WorkerServices>,
+    sha: &str,
+    fake: &Arc<FakeRuntime>,
+    stop: Cancellation,
+) -> CommandExecutionResult {
     let mut payload = run_task_payload(Some(&verify_ok_command()));
     payload.verify_existing_sha = Some(sha.to_owned());
     payload.worktree.worktree_key = format!("{PROJECT_ID}/task-{TASK_ID}/run-{RETRY_RUN}");
-    let (mut context, mut rx) = context_for(
-        &env.services(),
-        CommandPayload::RunTask(payload),
-        Cancellation::new(),
-    );
+    let (mut context, mut rx) = context_for(services, CommandPayload::RunTask(payload), stop);
     let command = Arc::make_mut(&mut context.command);
     command.run_id = Some(RunId::parse(RETRY_RUN).unwrap());
     command.command_id = CommandId::parse("0193b7a2-5c1e-7f30-9a44-2b8f1c6d9e12").unwrap();
@@ -57,6 +62,71 @@ async fn retry(env: &TestEnv, sha: &str, fake: &Arc<FakeRuntime>) -> CommandExec
     let (result, _) =
         run_context(AtriumExecutor::with_runtime(fake.clone()), context, &mut rx).await;
     result
+}
+
+#[tokio::test]
+async fn same_worker_waits_for_the_pinned_owner_and_can_cancel_a_waiting_replacement() {
+    let env = TestEnv::new("pin-overlap");
+    let (repo, base, head) = prepared_branch(&env);
+    let services = env.services();
+    let fake = Arc::new(FakeRuntime::new(FakeScript::success(approve_json())));
+    let mut payload = run_task_payload(Some(wait_for_cancellation()));
+    payload.verify_existing_sha = Some(head.clone());
+    let cancel = Cancellation::new();
+    let (context, mut rx) =
+        context_for(&services, CommandPayload::RunTask(payload), cancel.clone());
+    let executor = AtriumExecutor::with_runtime(fake.clone());
+    let owner = tokio::spawn(async move { executor.handle(context).await });
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(event) = rx.recv().await {
+            if event.payload["signal"] == "verify.started" {
+                return;
+            }
+        }
+        panic!("verification did not start");
+    })
+    .await
+    .unwrap();
+
+    let waiting = Cancellation::new();
+    let mut first = Box::pin(retry_on(&services, &head, &fake, waiting.clone()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut first)
+            .await
+            .is_err(),
+        "same-worker replacement must wait while the first verifier drains"
+    );
+    waiting.cancel(CommandCancelReason::LeaseLost);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .unwrap()
+            .status,
+        CommandResultStatus::Cancelled
+    );
+    assert!(env.worktree_path().exists());
+    assert!(!owner.is_finished());
+    let mut next = Box::pin(retry_on(&services, &head, &fake, Cancellation::new()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut next)
+            .await
+            .is_err()
+    );
+    cancel.cancel(CommandCancelReason::LeaseLost);
+    let (owner, replacement) = tokio::join!(owner, next);
+    assert_eq!(owner.unwrap().status, CommandResultStatus::Cancelled);
+    assert_eq!(
+        replacement.status,
+        CommandResultStatus::Succeeded,
+        "{:?}",
+        replacement.error
+    );
+    assert_eq!(fake.recorded().sessions.len(), 1);
+    assert_eq!(env.head_of(&repo, "dev"), base);
+    assert_eq!(
+        env.head_of(&repo, &task_branch_name(TASK_ID).unwrap()),
+        head
+    );
 }
 
 #[tokio::test]
@@ -117,6 +187,15 @@ async fn pinned_retry_refuses_a_live_owner_and_preserves_a_dirty_cancelled_check
 
 #[tokio::test]
 async fn executor_releases_its_clean_pin_on_lease_loss_and_allows_the_replacement_to_verify() {
+    assert_clean_retry(CommandCancelReason::LeaseLost).await;
+}
+
+#[tokio::test]
+async fn heartbeat_cancellation_releases_the_pin_before_renewal_reports_lease_loss() {
+    assert_clean_retry(CommandCancelReason::ServerRequested).await;
+}
+
+async fn assert_clean_retry(reason: CommandCancelReason) {
     let env = TestEnv::new("pin-executor");
     let (repo, base, head) = prepared_branch(&env);
     let services = env.services();
@@ -139,13 +218,16 @@ async fn executor_releases_its_clean_pin_on_lease_loss_and_allows_the_replacemen
     .await
     .unwrap();
     assert!(services.active_worktrees().is_active(&env.worktree_path()));
-    cancel.cancel(CommandCancelReason::LeaseLost);
+    cancel.cancel(reason);
     assert_eq!(owner.await.unwrap().status, CommandResultStatus::Cancelled);
     assert!(
         !env.worktree_path().exists(),
         "an abandoned checkout would block the next lease"
     );
-    assert!(fake.recorded().sessions.is_empty());
+    assert_eq!(
+        fake.recorded().sessions,
+        [] as [atrium_worker::opencode::CreateSessionRequest; 0]
+    );
     let result = retry(&env, &head, &fake).await;
     assert_eq!(
         result.status,
@@ -192,7 +274,10 @@ async fn lease_loss_at_reviewer_authorization_releases_the_pin_without_a_prompt(
     let (result, _) =
         run_context(AtriumExecutor::with_runtime(fake.clone()), context, &mut rx).await;
     assert_eq!(result.status, CommandResultStatus::Cancelled);
-    assert!(fake.recorded().sessions.is_empty());
+    assert_eq!(
+        fake.recorded().sessions,
+        [] as [atrium_worker::opencode::CreateSessionRequest; 0]
+    );
     assert!(!env.worktree_path().exists());
     assert_eq!(
         retry(&env, &head, &fake).await.status,

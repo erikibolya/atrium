@@ -265,14 +265,26 @@ async fn check_released_merge(expire_during_review: bool) {
         assert!(prompt.contains(term), "missing {term}");
     }
     if expire_during_review {
-        sqlx::query(
-            "UPDATE project_loops SET deadline_at=now()-interval '1 second' WHERE project_id=$1",
+        // Use the supervisor's clock throughout: the PostgreSQL host can be ahead.
+        let tick_at = OffsetDateTime::now_utc();
+        sqlx::query("UPDATE project_loops SET deadline_at=$2 WHERE project_id=$1")
+            .bind(project)
+            .bind(tick_at - time::Duration::SECOND)
+            .execute(pool)
+            .await
+            .unwrap();
+        supervisor.tick(tick_at).await.unwrap();
+        let gate: (String, Option<String>, Option<Uuid>) = sqlx::query_as(
+            "SELECT state,stop_reason,only_task_id FROM project_loops WHERE project_id=$1",
         )
         .bind(project)
-        .execute(pool)
+        .fetch_one(pool)
         .await
         .unwrap();
-        supervisor.tick(OffsetDateTime::now_utc()).await.unwrap();
+        assert_eq!(
+            gate,
+            ("stopped".into(), Some("deadline".into()), Some(task))
+        );
     }
     let response = client
         .post(format!("{}/api/v1/runs/{run_id}/review", server.url))

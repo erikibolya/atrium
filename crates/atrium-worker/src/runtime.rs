@@ -76,6 +76,10 @@ const DELIVERY_WINDOW: Duration = Duration::from_secs(300);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const HANDLER_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+// Pinned verification may need two seconds each for abort and usage collection,
+// three for the managed process, then a final ownership check and Git removal.
+const PINNED_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn millis_u64(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -165,6 +169,8 @@ impl Cancellation {
     }
 }
 
+type PinLocks = Mutex<HashMap<atrium_contracts::ids::TaskId, std::sync::Weak<Mutex<()>>>>;
+
 /// Shared services context available to command handlers (worktree/runner/OpenCode config).
 #[derive(Clone)]
 pub struct WorkerServices {
@@ -175,6 +181,7 @@ pub struct WorkerServices {
     probes: Arc<live::Probes>,
     capacity: Arc<CapacityControl>,
     active_worktrees: Arc<ActiveWorktrees>,
+    pin_locks: Arc<PinLocks>,
 }
 
 impl fmt::Debug for WorkerServices {
@@ -270,6 +277,7 @@ impl WorkerServices {
             probes: Arc::default(),
             capacity,
             active_worktrees: ActiveWorktrees::new(),
+            pin_locks: Arc::default(),
         })
     }
 
@@ -320,6 +328,26 @@ impl WorkerServices {
     #[must_use]
     pub fn active_worktrees(&self) -> &Arc<ActiveWorktrees> {
         &self.active_worktrees
+    }
+
+    /// A replacement lease can arrive on another slot before the previous owner
+    /// hears its cancellation. Wait only for this worker's run of the same task.
+    /// Git still enforces ownership across processes and on dirty checkouts.
+    pub(crate) async fn lock_pin(
+        &self,
+        task: atrium_contracts::ids::TaskId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut pins = self.pin_locks.lock().await;
+            pins.retain(|_, lock| lock.strong_count() > 0);
+            let entry = pins.entry(task).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
     }
 
     fn cleanup_target_tracked(&self, path: &std::path::Path) -> Option<bool> {
@@ -1317,7 +1345,7 @@ impl WorkerRuntime {
             cleanup_handle.abort();
             let _ = cleanup_handle.await;
         }
-        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let drain_deadline = tokio::time::Instant::now() + COMMAND_DRAIN_TIMEOUT;
         loop {
             if active_tasks.is_empty() {
                 break;
@@ -2009,8 +2037,13 @@ async fn run_command_task(inputs: CommandTaskInputs) {
             // Let a cooperative handler stop its model/verify work and return its typed
             // cancelled result with accumulated usage; bound the drain so a non-cooperative
             // handler cannot wedge the command task forever.
+            let drain = match &command.payload {
+                atrium_contracts::worker::CommandPayload::RunTask(task)
+                    if task.verify_existing_sha.is_some() => PINNED_CANCEL_DRAIN_TIMEOUT,
+                _ => HANDLER_CANCEL_DRAIN_TIMEOUT,
+            };
             if let Ok(result) =
-                tokio::time::timeout(HANDLER_CANCEL_DRAIN_TIMEOUT, &mut handler_future).await
+                tokio::time::timeout(drain, &mut handler_future).await
             {
                 Some(result)
             } else {
@@ -2622,12 +2655,14 @@ fn build_result_request(
     request
 }
 
-// A command-level cancellation changes the report to late usage, but cannot
-// bypass Retry-After. A credential or protocol revocation stops delivery.
+// Only a graceful process exit may interrupt the wait for a completion that
+// cannot fit in the drain window. The next iteration sends the first cancelled
+// usage report. Rate limits and retries of that report always keep their delay.
 async fn wait_for_usage_retry(
     delay: Duration,
     state: &SharedState,
     shutdown: &Cancellation,
+    can_downgrade: bool,
 ) -> bool {
     let retry_at = tokio::time::Instant::now() + delay;
     tokio::select! {
@@ -2636,7 +2671,9 @@ async fn wait_for_usage_retry(
             if state.fatal().is_some() || shutdown.reason() != Some(CommandCancelReason::Shutdown) {
                 return false;
             }
-            tokio::time::sleep_until(retry_at).await;
+            if !can_downgrade || retry_at.saturating_duration_since(tokio::time::Instant::now()) < COMMAND_DRAIN_TIMEOUT {
+                tokio::time::sleep_until(retry_at).await;
+            }
         }
     }
     state.fatal().is_none()
@@ -2729,7 +2766,9 @@ async fn submit_result_with_retry(
                     "result submission failed; retrying idempotently"
                 );
                 if request_has_ai_usage(&request) {
-                    if !wait_for_usage_retry(delay, state, shutdown).await {
+                    let can_downgrade = request.status != CommandResultStatus::Cancelled
+                        && !matches!(error, ClientError::RateLimited { .. });
+                    if !wait_for_usage_retry(delay, state, shutdown, can_downgrade).await {
                         return;
                     }
                 } else {

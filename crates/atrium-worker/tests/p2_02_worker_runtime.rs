@@ -1629,6 +1629,51 @@ async fn lease_loss_cancels_handler_frees_slot_and_never_submits_stale_result() 
     assert!(outcome.is_ok(), "lease loss must not be fatal: {outcome:?}");
 }
 
+#[tokio::test]
+async fn pinned_lease_loss_allows_reviewer_abort_stats_and_reap_before_returning_usage() {
+    struct SlowReviewer;
+    impl CommandHandler for SlowReviewer {
+        fn handle(&self, context: CommandContext) -> HandlerFuture<'_> {
+            Box::pin(async move {
+                context.cancellation.cancelled().await;
+                // An unresponsive reviewer can consume two seconds each for abort,
+                // final stats and process termination before the checkout is safe.
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                success_result()
+            })
+        }
+    }
+    let server = FakeWorkerServer::start().await;
+    let fixture = RuntimeFixture::new("slow-pin-drain");
+    let lease = id_lease(0x2b);
+    let mut command = sample_envelope(id_command(0x2b), lease, 120);
+    let CommandPayload::RunTask(task) = &mut command.payload else {
+        unreachable!()
+    };
+    task.verify_existing_sha = Some("a".repeat(40));
+    server.push_command(command);
+    server.set_lease_lost(lease);
+    let runtime =
+        WorkerRuntime::new(fixture.config(server.base_url()), Arc::new(SlowReviewer)).unwrap();
+    let shutdown = Cancellation::new();
+    let stop = shutdown.clone();
+    let worker = tokio::spawn(async move { runtime.run_with_shutdown(stop).await });
+    assert!(
+        server
+            .wait_for(Duration::from_secs(12), |s| {
+                s.results.lock().is_ok_and(|v| !v.is_empty())
+            })
+            .await,
+        "worker dropped a cooperative pinned handler during reviewer shutdown"
+    );
+    shutdown.cancel(CommandCancelReason::Shutdown);
+    worker.await.unwrap().unwrap();
+    let results = server.results();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].1.status, CommandResultStatus::Cancelled);
+    assert_eq!(results[0].1.usage.as_ref().unwrap().cost_micros, 5);
+}
+
 struct CancelledUsageHandler;
 
 impl CommandHandler for CancelledUsageHandler {
@@ -1927,6 +1972,14 @@ async fn graceful_shutdown_delivers_cancelled_usage_once_without_stale_success()
         2,
         "transient failure retried once during shutdown grace, then accepted once"
     );
+    let delivery_times: Vec<_> = server
+        .requests()
+        .iter()
+        .filter(|request| request.path.ends_with("/result"))
+        .map(|request| request.received_at)
+        .collect();
+    assert_eq!(delivery_times.len(), 2);
+    assert!(delivery_times[1].duration_since(delivery_times[0]) >= Duration::from_millis(375));
     assert!(results.iter().all(|(_, request)| {
         request.status != CommandResultStatus::Succeeded
             && request.status != CommandResultStatus::Failed

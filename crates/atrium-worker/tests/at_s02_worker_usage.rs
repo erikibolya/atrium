@@ -765,6 +765,7 @@ async fn incomplete_or_conflicting_review_completion_cannot_approve_or_request_a
 
 #[tokio::test]
 async fn stalled_correction_transcript_obeys_original_review_deadline_and_retains_usage() {
+    const LIMIT: Duration = Duration::from_secs(60);
     let env = TestEnv::new("review-stalled-correction");
     let _repo = env.init_repo(PROJECT_ID);
     let runtime = Arc::new(ReviewTestRuntime::new(
@@ -774,8 +775,7 @@ async fn stalled_correction_transcript_obeys_original_review_deadline_and_retain
     let mut payload = run_task_payload(Some(&verify_ok_command()));
     // Let real Git finish its post-review inspection even on a busy Windows
     // host. Advance only the stalled transcript's timer, never the setup.
-    const LIMIT: Duration = Duration::from_secs(60);
-    payload.limits.reviewer_timeout_ms = LIMIT.as_millis() as u64;
+    payload.limits.reviewer_timeout_ms = u64::try_from(LIMIT.as_millis()).unwrap();
     let (context, mut receiver) = context_for(
         &env.services(),
         CommandPayload::RunTask(payload),

@@ -1196,13 +1196,13 @@ async fn expired_archived_run_does_not_block_another_projects_claim() {
         row,
         ("ready".into(), 0, 1, "failed".into(), "failed".into(), 1, 0)
     );
-    assert!(
+    assert_eq!(
         service
             .recover_expired(at(64))
             .await
             .unwrap()
-            .recovered_commands
-            .is_empty()
+            .recovered_commands,
+        [] as [atrium_server::queue::RecoveredCommand; 0]
     );
     db.cleanup().await.expect("cleanup");
 }

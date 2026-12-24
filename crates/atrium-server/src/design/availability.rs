@@ -43,7 +43,7 @@ pub(super) async fn annotate(
     // legacy wildcard. Renderer registration additionally requires protocol compatibility.
     let commands: Vec<_> = jobs
         .iter()
-        .filter_map(|job| job.command_id.map(|id| id.as_uuid()))
+        .filter_map(|job| job.command_id.map(atrium_contracts::CommandId::as_uuid))
         .collect();
     let sql = format!(
         r"WITH eligible AS (

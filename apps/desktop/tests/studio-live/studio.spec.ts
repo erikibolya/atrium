@@ -6,7 +6,7 @@ import { expect, test } from "@playwright/test";
 test("Studio recovers a lost creation response, retries generation and reopens both preview rounds", async ({ page }) => {
   const binary = process.env.ATRIUM_STUDIO_TEST_BINARY;
   if (!binary) throw new Error("Studio fixture was not built");
-  const server = spawn(binary, ["studio_worker_uploads", "--nocapture"], {
+  const server = spawn(binary, ["studio_worker_uploads", "--nocapture", "--test-threads=1"], {
     cwd: fileURLToPath(new URL("../../../../crates/atrium-server/", import.meta.url)),
     env: { ...process.env, ATRIUM_STUDIO_BROWSER: "1" },
     stdio: ["ignore", "pipe", "inherit"],

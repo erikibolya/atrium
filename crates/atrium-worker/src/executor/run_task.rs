@@ -280,13 +280,64 @@ impl RunTaskResultBuilder {
 }
 
 /// Executes one `run_task` command.
-#[allow(clippy::too_many_lines)]
 pub(super) async fn execute(
     provider: &RuntimeProvider,
     proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
     attachment_fetcher: Option<Arc<dyn AttachmentFetcher>>,
     context: &CommandContext,
     payload: &RunTaskPayload,
+) -> CommandExecutionResult {
+    let guard =
+        if let (Some(_), Some(task)) = (&payload.verify_existing_sha, context.command.task_id) {
+            tokio::select! {
+                biased;
+                () = context.cancellation.cancelled() => return cancelled_result(context),
+                guard = context.services.lock_pin(task) => Some(guard),
+            }
+        } else {
+            None
+        };
+    let mut pin = None;
+    let result = execute_inner(
+        provider,
+        proof_uploader,
+        attachment_fetcher,
+        context,
+        payload,
+        &mut pin,
+    )
+    .await;
+    // A heartbeat can signal expiry before renewal returns 409. Never clean
+    // from Drop: only a returned handler can establish that children drained.
+    if matches!(
+        context.cancellation.reason(),
+        Some(CommandCancelReason::LeaseLost | CommandCancelReason::ServerRequested)
+    ) && let Some((request, checkout)) = pin
+    {
+        let service = context.services.worktree().clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            // Hold the permit through Git removal even if the async caller is dropped.
+            let _guard = guard;
+            if let Err(error) = service.release_lost_verification(&request, &checkout) {
+                tracing::warn!(
+                    kind = worktree_error_kind(&error),
+                    "Preserved pinned checkout after cancellation"
+                );
+            }
+        })
+        .await;
+    }
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_inner(
+    provider: &RuntimeProvider,
+    proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
+    attachment_fetcher: Option<Arc<dyn AttachmentFetcher>>,
+    context: &CommandContext,
+    payload: &RunTaskPayload,
+    pin: &mut Option<(PrepareRequest, PreparedWorktree)>,
 ) -> CommandExecutionResult {
     let redactor = ExecRedactor::from_context(context);
     let events = events_for(context, &redactor);
@@ -387,29 +438,10 @@ pub(super) async fn execute(
         }
     };
     let _active_worktree_guard = context.services.active_worktrees().register(&prepared.path);
-    // Owner-only release, at points where no child is using the checkout. A
-    // dropped handler cannot establish that the verifier has finished draining.
-    let release_lost_pin = async || {
-        if payload.verify_existing_sha.is_none()
-            || context.cancellation.reason() != Some(CommandCancelReason::LeaseLost)
-        {
-            return;
-        }
-        let service = context.services.worktree().clone();
-        let request = prepare_request.clone();
-        let checkout = prepared.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(error) = service.release_lost_verification(&request, &checkout) {
-                tracing::warn!(
-                    kind = worktree_error_kind(&error),
-                    "Preserved pinned checkout after lease loss"
-                );
-            }
-        })
-        .await;
-    };
+    if payload.verify_existing_sha.is_some() {
+        *pin = Some((prepare_request, prepared.clone()));
+    }
     if context.cancellation.is_cancelled() {
-        release_lost_pin().await;
         return acc.cancelled(context);
     }
     acc.base_branch = Some(prepared.base_branch.clone());
@@ -807,7 +839,6 @@ pub(super) async fn execute(
     {
         Ok(files) => files,
         Err(git_facts::GitFactError::Cancelled) => {
-            release_lost_pin().await;
             return acc.cancelled(context);
         }
         Err(git_facts::GitFactError::Failed(message)) => {
@@ -871,14 +902,12 @@ pub(super) async fn execute(
         .await;
     events.progress(0.55, "changes committed").await;
     if context.cancellation.is_cancelled() {
-        release_lost_pin().await;
         return acc.cancelled(context);
     }
 
     // 4. Execute the project verify command through the bounded P2-04 runner.
     events.phase("verify").await;
     let Some(build_permit) = context.acquire_build_slot().await else {
-        release_lost_pin().await;
         return cancelled_result(context);
     };
     if payload.verify_existing_sha.is_some()
@@ -947,10 +976,10 @@ pub(super) async fn execute(
         )
         .await;
     drop(build_permit);
+    if verify_result.is_err() {
+        *pin = None;
+    }
     if context.cancellation.is_cancelled() {
-        if verify_result.is_ok() {
-            release_lost_pin().await;
-        }
         return acc.cancelled(context);
     }
     let mut verify_highlights: Option<String> = None;
@@ -1195,7 +1224,6 @@ pub(super) async fn execute(
         }
     }
     if context.cancellation.is_cancelled() {
-        release_lost_pin().await;
         return acc.cancelled(context);
     }
     // 5. Reviewer agent runs only after verify passed, in a second session, without modifying the
@@ -1285,10 +1313,10 @@ pub(super) async fn execute(
     ) {
         trace.meter.finish(context).await;
     }
+    if trace.unconfirmed_stop {
+        *pin = None;
+    }
     if context.cancellation.is_cancelled() {
-        if !trace.unconfirmed_stop {
-            release_lost_pin().await;
-        }
         return acc.cancelled(context);
     }
     let combined_usage = acc.total_usage;

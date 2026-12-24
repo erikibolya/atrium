@@ -373,7 +373,8 @@ async fn browser_scenario() {
     let shutdown = stop.clone();
     let worker = tokio::spawn(async move { runtime.run_with_shutdown(shutdown).await });
     wait_for_worker_registration(pool, Duration::from_secs(10)).await;
-    println!("STUDIO_TEST_URL={}", server.url);
+    // In single-threaded libtest the test name is already on stdout without a newline.
+    println!("\nSTUDIO_TEST_URL={}", server.url);
     let supervisor = SupervisorService::new(pool.clone());
     let mut ticks = tokio::time::interval(Duration::from_millis(500));
     tokio::time::timeout(Duration::from_secs(600), async {

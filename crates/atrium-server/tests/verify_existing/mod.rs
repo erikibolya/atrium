@@ -297,8 +297,12 @@ async fn verify_existing_rejects_another_selected_task_and_elapsed_deadline() {
     assert_eq!(resume.status, 200, "{}", resume.text);
     for id in [other, task] {
         if id == task {
-            sqlx::query("UPDATE project_loops SET deadline_at=now()-interval '1 second' WHERE project_id=$1")
-                .bind(project).execute(db.pool()).await.unwrap();
+            sqlx::query("UPDATE project_loops SET deadline_at=$2 WHERE project_id=$1")
+                .bind(project)
+                .bind(OffsetDateTime::now_utc() - time::Duration::SECOND)
+                .execute(db.pool())
+                .await
+                .unwrap();
         }
         let response = send_json(
             &app,
