@@ -31,6 +31,7 @@ import { useStudioI18n } from "./i18n";
 import type { StudioMessageKey, StudioTranslateParams } from "./catalog";
 import type { StudioPermissions } from "./permissions";
 import { RenderPanel } from "./RenderPanel";
+import { StudioApiError } from "./types";
 import type {
   CreateDesignCommentRequest,
   CreateDesignDecisionRequest,
@@ -192,19 +193,27 @@ export function StudyDetail({
         // A fast transient error on a secondary route must not mask a later
         // permission denial. Drain transient failures, fail closed immediately.
         let failure: { error: unknown } | undefined;
-        const checked = async <T,>(read: Promise<T>): Promise<T | undefined> => {
+        const checked = async <T,>(read: () => Promise<T>): Promise<T | undefined> => {
           try {
-            return await read;
+            return await read();
           } catch (error) {
             if (isStudyAccessLost(error)) throw error;
+            // Retry just this GET, once, on a transient server response. Polls
+            // already have their own cadence. Never repeat a generation POST.
+            if (!options.silent && error instanceof StudioApiError &&
+                error.retryable && error.status >= 500 && flight.current === request) {
+              try {
+                return await read();
+              } catch (retryError) {
+                if (isStudyAccessLost(retryError)) throw retryError;
+                failure ??= { error: retryError };
+                return undefined;
+              }
+            }
             failure ??= { error };
             return undefined;
           }
         };
-        const generationPromise: Promise<DesignGenerationJobView[]> =
-          typeof api.listGenerationJobs === "function"
-            ? api.listGenerationJobs(projectId, studyId)
-            : Promise.resolve([]);
         const briefLinkPromise: Promise<DesignStudyBriefLinkView | null> =
           typeof api.getBriefLink === "function"
             ? api.getBriefLink(projectId, studyId).catch(() => null)
@@ -220,28 +229,40 @@ export function StudyDetail({
           handoffResult,
           briefLinkResult,
         ] = await Promise.all([
-          checked(api.getStudy(projectId, studyId)),
-          checked(api.listRounds(projectId, studyId)),
-          checked(api.listVariants(projectId, studyId)),
-          checked(api.listRenderJobs(projectId, studyId)),
-          checked(generationPromise),
-          checked(api.listComments(projectId, studyId)),
-          checked(api.listDecisions(projectId, studyId)),
-          checked(api.getHandoff(projectId, studyId)),
+          checked(() => api.getStudy(projectId, studyId)),
+          checked(() => api.listRounds(projectId, studyId)),
+          checked(() => api.listVariants(projectId, studyId)),
+          checked(() => api.listRenderJobs(projectId, studyId)),
+          checked(() => api.listGenerationJobs?.(projectId, studyId) ?? Promise.resolve([])),
+          checked(() => api.listComments(projectId, studyId)),
+          checked(() => api.listDecisions(projectId, studyId)),
+          checked(() => api.getHandoff(projectId, studyId)),
           briefLinkPromise,
         ]);
         if (flight.current !== request) return;
         if (failure) throw failure.error;
         if (!snapshot || !roundList || !variantList || !jobList || !generationList ||
             !commentList || !decisionList || handoffResult === undefined) throw new Error("Incomplete study");
+        // The worker can commit between the detail and variant GETs. A terminal
+        // study stops polling, so reconcile the active round before displaying it.
+        const currentRound = snapshot.study.active_round_id;
+        const justGenerated = snapshot.study.state === "variants_ready" &&
+          snapshot.study.generation_state === "succeeded" && currentRound;
+        const [currentRounds, currentVariants] = await Promise.all([
+          justGenerated && !roundList.some(round => round.id === currentRound)
+            ? api.listRounds(projectId, studyId) : roundList,
+          justGenerated && !variantList.some(variant => variant.round_id === currentRound)
+            ? api.listVariants(projectId, studyId) : variantList,
+        ]);
+        if (flight.current !== request) return;
         if (studyRef.current && snapshot.study.revision < studyRef.current.revision) return;
         setStudy(snapshot.study);
         if (snapshot.study.state !== "generating") {
           setNotice((current) => current?.key.startsWith("studio.generation.") ? null : current);
         }
         setStale(false);
-        setRounds(roundList);
-        setVariants(variantList);
+        setRounds(currentRounds);
+        setVariants(currentVariants);
         setJobs(jobList);
         setGenerationJobs(generationList);
         setComments(commentList);

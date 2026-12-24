@@ -2,6 +2,8 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: ".",
+  globalSetup: "./build-worker.ts",
+  outputDir: "../../target/studio-results",
   workers: 1,
   timeout: 240_000,
   expect: { timeout: 30_000 },

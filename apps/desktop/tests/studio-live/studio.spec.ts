@@ -4,11 +4,10 @@ import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 
 test("Studio recovers a lost creation response, retries generation and reopens both preview rounds", async ({ page }) => {
-  const server = spawn("cargo", [
-    "test", "-p", "atrium-server", "--test", "at_s02_worker_server_e2e",
-    "--", "studio_worker_uploads", "--nocapture",
-  ], {
-    cwd: fileURLToPath(new URL("../../../../", import.meta.url)),
+  const binary = process.env.ATRIUM_STUDIO_TEST_BINARY;
+  if (!binary) throw new Error("Studio fixture was not built");
+  const server = spawn(binary, ["studio_worker_uploads", "--nocapture"], {
+    cwd: fileURLToPath(new URL("../../../../crates/atrium-server/", import.meta.url)),
     env: { ...process.env, ATRIUM_STUDIO_BROWSER: "1" },
     stdio: ["ignore", "pipe", "inherit"],
   });
@@ -22,7 +21,13 @@ test("Studio recovers a lost creation response, retries generation and reopens b
     url = /^STUDIO_TEST_URL=(http:\/\/127\.0\.0\.87:\d+)$/.exec(line)?.[1];
     if (url) break;
   }
-  if (!url) throw new Error(`Studio fixture unavailable (cargo exit ${await closed}); check TEST_DATABASE_URL`);
+  if (!url) throw new Error(`Studio fixture unavailable (exit ${await closed}); check TEST_DATABASE_URL`);
+  const errors: string[] = [];
+  page.on("response", (response) => {
+    if (response.status() < 400 || !response.url().startsWith(`${url}/api/`)) return;
+    errors.push(`${response.request().method()} ${new URL(response.url()).pathname}: ${response.status()}`);
+  });
+  let completed = false;
   try {
     // Drop the reply *after* the real server commits. Both submissions must reach
     // the same study; the Rust fixture also counts worker calls, rounds and variants.
@@ -109,9 +114,14 @@ test("Studio recovers a lost creation response, retries generation and reopens b
     expect(await variants.first().getAttribute("data-variant-id")).toEqual(first);
     await page.getByRole("button", { name: "Compare grid" }).click();
     await expect(page.locator('[data-preview-state="loaded"] iframe')).toHaveCount(3);
+    completed = true;
   } finally {
     const response = await page.request.post(`${url}/finish`, { headers: { "X-Studio-Fixture": "1" } });
-    expect(response.status()).toBe(204);
-    expect(await closed).toBe(0);
+    const exit = await closed;
+    if (!completed) console.error("Studio fixture exit", exit, "HTTP failures:", errors.slice(-12));
+    else {
+      expect(response.status()).toBe(204);
+      expect(exit).toBe(0);
+    }
   }
 });

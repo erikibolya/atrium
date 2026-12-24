@@ -28,7 +28,7 @@ pub(super) async fn annotate(
     let threshold = now.saturating_sub(Duration::milliseconds(offline_ms));
     // Keep claim eligibility aligned with the worker API. An empty command list is the
     // legacy wildcard. Renderer registration additionally requires protocol compatibility.
-    let (generation, renderer): (String, bool) = sqlx::query_as(
+    let (generation, renderer, gate): (String, bool, Option<String>) = sqlx::query_as(
         r"WITH eligible AS (
             SELECT w.capabilities AS caps, w.stale_build,
                    NULLIF(w.capabilities->'command_kinds', '[]'::jsonb) AS kinds
@@ -53,7 +53,10 @@ pub(super) async fn annotate(
             ELSE 'awaiting_claim' END,
             coalesce(bool_or(NOT stale_build AND (kinds IS NULL OR kinds ? 'design.render')
                 AND caps->'renderers' @> jsonb_build_array(jsonb_build_object(
-                    'name','static-html','protocol_versions',jsonb_build_array($4::bigint)))), false)
+                    'name','static-html','protocol_versions',jsonb_build_array($4::bigint)))), false),
+            (SELECT CASE WHEN state <> 'active' THEN 'loop_paused'
+                         WHEN only_task_id IS NOT NULL THEN 'task_only' END
+             FROM project_loops WHERE project_id = $1)
         FROM eligible",
     )
     .bind(project_id)
@@ -64,9 +67,14 @@ pub(super) async fn annotate(
     .await
     .map_err(|error| database_error(&error))?;
     for job in jobs.iter_mut().filter(|job| relevant(job)) {
+        let reason = if job.state == DesignGenerationJobState::Queued {
+            gate.as_deref().unwrap_or(&generation)
+        } else {
+            &generation
+        };
         job.metadata.insert(
             "availability".into(),
-            json!({"generation": generation, "static_html_renderer": renderer}),
+            json!({"generation": reason, "static_html_renderer": renderer}),
         );
     }
     Ok(())

@@ -102,6 +102,47 @@ async fn scoped_pat_cannot_read_or_change_unassigned_studies_or_previews() {
 }
 
 #[tokio::test]
+async fn waiting_generation_reports_loop_gate_without_exposing_selected_task() {
+    let Some(db) = support::db::migrated_test_db_or_skip("design_loop_wait").await else {
+        return;
+    };
+    let app = TestApp::new(&db, 1024 * 1024);
+    let (_, _, _, _, _, _, project, _, _, session, ..) = p406::seed_design_project(&app).await;
+    let study = p406::create_study(&app, &session, project, "Draft", Some("Generate")).await;
+    let id = Uuid::parse_str(study.body["id"].as_str().unwrap()).unwrap();
+    let selected = Uuid::now_v7();
+    for (state, task, expected) in [
+        ("paused", None, "loop_paused"),
+        ("active", Some(selected), "task_only"),
+        ("active", None, "no_generation_worker"),
+    ] {
+        sqlx::query("UPDATE project_loops SET state=$2, only_task_id=$3 WHERE project_id=$1")
+            .bind(project)
+            .bind(state)
+            .bind(task)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let read = send_json(
+            &app,
+            Method::GET,
+            &study_child_url(project, id, "/generations"),
+            session.read_headers(),
+            None,
+        )
+        .await;
+        assert_eq!(read.status, StatusCode::OK);
+        assert_eq!(
+            read.body["items"][0]["metadata"]["availability"]["generation"],
+            expected
+        );
+        assert!(!read.text.contains(&selected.to_string()));
+        assert_eq!(read.body["items"][0]["state"], "queued");
+        assert!(read.body["items"][0]["command_id"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn restricted_worker_cannot_claim_project_design() {
     check_worker_scope(false).await;
 }

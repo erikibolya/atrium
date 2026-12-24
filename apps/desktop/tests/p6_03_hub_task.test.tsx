@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HubModule, catalogs } from "../src/modules/hub";
 import {
@@ -52,8 +52,22 @@ describe("Hub task detail, evidence and human review", () => {
       pending_approver_id: makeSession().account.id });
     const api = createFakeHubApi({state: {task}});
     Object.assign(api.state.board.items.find(item => item.tab === "queued")!, task, { tab: "backlog" });
+    const getBoard = api.getBoard.bind(api);
+    let release!: () => void;
+    const firstPage = new Promise<void>(resolve => { release = resolve; });
+    api.getBoard = async (...args) => {
+      const page = await getBoard(...args);
+      await firstPage;
+      return page;
+    };
     render(<HubModule api={api} preferencesCache={memoryCache()} />);
-    await user.click(await screen.findByRole("tab", {name: "Backlog: 1"}));
+    // The separated Backlog tab depends on the first server snapshot.
+    await waitFor(() => expect(api.boardCallCount).toBe(1), { timeout: 5000 });
+    expect(document.querySelector('[data-board-tab="backlog"]')).toBeNull();
+    await act(async () => release());
+    await waitFor(() => expect(document.querySelector('[data-board-tab="backlog"]'))
+      .toHaveAttribute("data-tab-count", "1"), { timeout: 5000 });
+    await user.click(screen.getByRole("tab", {name: "Backlog: 1"}));
     expect(await screen.findByText("Submitted by Alex Example")).toBeVisible();
     expect(screen.getByText("Awaiting your approval")).toHaveClass("text-warning");
     await user.click(screen.getByRole("tab", {name: /Approvals/}));

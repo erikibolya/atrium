@@ -140,7 +140,8 @@ const en = {
   "studio.variants.aria": "Variants",
   "studio.variants.empty": "No rendered variants in this round yet.",
   "studio.variants.emptyHint":
-    "Variants are generated automatically after study creation; a manual render can also be requested.",
+    "Add a brief to generate design variants, or open the Render tab to inspect render options.",
+  "studio.variants.generateHint": "Choose two or three variants above. Generating them uses the saved brief and starts an AI job.",
   "studio.variants.generatingHint":
     "Generating 2–3 variants automatically. They appear here for human review when ready.",
   "studio.variants.pending": "Variant is still rendering.",
@@ -325,6 +326,8 @@ const en = {
   "studio.generation.progress": "Generation progress",
   "studio.generation.progress.queued": "Waiting to start",
   "studio.generation.dispatch": "Waiting for supervisor dispatch. Check that the project and its loop are active.",
+  "studio.generation.paused": "The project loop is paused. Generation will stay queued until the loop can run design jobs.",
+  "studio.generation.restricted": "The project is running only the selected task. Generation will stay queued until the restriction is lifted.",
   "studio.generation.claim": "Dispatched. Waiting for a worker to claim the command.",
   "studio.generation.stale": "Study data may be out of date. Refresh to check generation and previews.",
   "studio.generation.noWorker": "No recent worker can claim design.generate for this project. Check worker access and heartbeat.",
@@ -356,6 +359,7 @@ const en = {
   "studio.generation.retryNotAvailable":
     "This generation cannot be retried. Start a new generation instead.",
   "studio.generation.retryError": "Could not retry generation.",
+  "studio.generation.start": "Generate variants",
   "studio.generation.request": "Generate again",
   "studio.generation.requesting": "Starting…",
   "studio.generation.requested": "Generation started",
@@ -636,7 +640,8 @@ const cs: Record<StudioMessageKey, string> = {
   "studio.variants.aria": "Varianty",
   "studio.variants.empty": "V tomto kole zatím nejsou vykreslené varianty.",
   "studio.variants.emptyHint":
-    "Varianty se po vytvoření studie generují automaticky; vykreslení lze také vyžádat ručně.",
+    "Pro generování variant doplňte zadání. Možnosti vykreslení najdete na kartě Vykreslení.",
+  "studio.variants.generateHint": "Nahoře vyberte dvě nebo tři varianty. Generování spustí úlohu AI s uloženým zadáním.",
   "studio.variants.generatingHint":
     "Automaticky se generují 2–3 varianty. Až budou hotové, zobrazí se zde k lidskému posouzení.",
   "studio.variants.pending": "Varianta se stále vykresluje.",
@@ -822,6 +827,8 @@ const cs: Record<StudioMessageKey, string> = {
   "studio.generation.progress": "Průběh generování",
   "studio.generation.progress.queued": "Čeká na spuštění",
   "studio.generation.dispatch": "Čeká na předání úlohy supervisorem. Zkontrolujte, zda jsou projekt a jeho smyčka aktivní.",
+  "studio.generation.paused": "Smyčka projektu je pozastavená. Generování zůstane ve frontě, dokud smyčka nebude moct spouštět návrhy.",
+  "studio.generation.restricted": "Projekt teď zpracovává jen vybraný úkol. Generování zůstane ve frontě do zrušení omezení.",
   "studio.generation.claim": "Příkaz je ve frontě a čeká na převzetí workerem.",
   "studio.generation.stale": "Data studie mohou být zastaralá. Obnovte studii a zkontrolujte generování a náhledy.",
   "studio.generation.noWorker": "Žádný aktuálně dostupný worker nemůže převzít design.generate pro tento projekt. Zkontrolujte přístup a heartbeat.",
@@ -853,6 +860,7 @@ const cs: Record<StudioMessageKey, string> = {
   "studio.generation.retryNotAvailable":
     "Toto generování nelze zopakovat. Spusťte místo toho nové generování.",
   "studio.generation.retryError": "Generování se nepodařilo zopakovat.",
+  "studio.generation.start": "Vygenerovat varianty",
   "studio.generation.request": "Vygenerovat znovu",
   "studio.generation.requesting": "Spouštění…",
   "studio.generation.requested": "Generování spuštěno",

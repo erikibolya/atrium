@@ -2,7 +2,7 @@ import * as React from "react";
 import { AlertTriangle, Boxes, Clock, RotateCw } from "lucide-react";
 import { Badge, Button, Select, cn } from "@atrium/ui";
 import { localizedError } from "./errors";
-import { generationStateBadge, shortId, writeDeniedMessage } from "./helpers";
+import { canGenerateFromBrief, generationStateBadge, shortId, writeDeniedMessage } from "./helpers";
 import { useStudioI18n } from "./i18n";
 import type { StudioPermissions } from "./permissions";
 import type {
@@ -76,14 +76,10 @@ export function GenerationPanel({
   const latestJob = study.generation_job_id
     ? sortedJobs.find((job) => job.id === study.generation_job_id)
     : sortedJobs[0];
-  const state = effectiveGenerationState(study, latestJob);
-
-  const visible =
-    study.state === "generating" ||
-    study.state === "generation_failed" ||
-    study.generation_state !== undefined ||
-    jobs.length > 0;
-  if (!visible || !state) return null;
+  const canStart = canGenerateFromBrief(study, permissions) &&
+    !jobs.some((job) => job.state === "queued" || job.state === "running");
+  const state = canStart ? undefined : effectiveGenerationState(study, latestJob);
+  if (!canStart && !state) return null;
 
   const failureClass = latestJob?.failure_class ?? study.generation_failure_class;
   const failureCode = latestJob?.failure_code ?? study.generation_failure_code;
@@ -92,6 +88,7 @@ export function GenerationPanel({
   const retryable = failed && latestJob?.state === "failed" && latestJob.retryable;
   const snapshot = latestJob?.metadata?.availability;
   const availability = snapshot && typeof snapshot === "object" ? snapshot : null;
+  const waitingFor = availability && "generation" in availability ? availability.generation : null;
   const active = state === "queued" || state === "running";
   const sourceRef = latestJob?.source_ref ?? undefined;
   const sourceCommit = latestJob?.source_commit ?? undefined;
@@ -134,7 +131,7 @@ export function GenerationPanel({
   return (
     <section
       data-generation-panel="true"
-      data-generation-state={state}
+      data-generation-state={state ?? "idle"}
       role="region"
       aria-label={t("studio.generation.region")}
       className="shrink-0 border-b border-subtle bg-panel px-2.5 py-1.5"
@@ -144,6 +141,7 @@ export function GenerationPanel({
           <Boxes className="size-3.5" aria-hidden="true" />
           {t("studio.generation.heading")}
         </h3>
+        {state ? <>
         <Badge variant={generationStateBadge(state)} data-generation-badge="true">
           {t(`studio.generation.state.${state}` as const)}
         </Badge>
@@ -169,8 +167,9 @@ export function GenerationPanel({
         >
           {t(`studio.generation.progress.${state}` as const)}
         </span>
+        </> : null}
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          {canRequestAgain ? (
+          {canStart || canRequestAgain ? (
             <>
               <label htmlFor="studio-generation-variant-count" className="sr-only">
                 {t("studio.generation.variantCount")}
@@ -183,7 +182,7 @@ export function GenerationPanel({
                   setVariantCount(event.target.value === "2" ? 2 : 3)
                 }
                 wrapperClassName="w-28"
-                disabled={requesting}
+                disabled={requesting || retrying}
                 data-generation-variant-select="true"
               >
                 <option value="2">
@@ -204,7 +203,7 @@ export function GenerationPanel({
                 <RotateCw className="size-3" aria-hidden="true" />
                 {requesting
                   ? t("studio.generation.requesting")
-                  : t("studio.generation.request")}
+                  : t(canStart ? "studio.generation.start" : "studio.generation.request")}
               </Button>
             </>
           ) : null}
@@ -212,6 +211,7 @@ export function GenerationPanel({
       </div>
 
       <div className="mt-1 grid gap-1">
+        {state ? <>
         <div
           role="progressbar"
           aria-label={t("studio.generation.progress")}
@@ -276,15 +276,17 @@ export function GenerationPanel({
           <p className="text-xs text-muted">{t("studio.generation.reviewHint")}</p>
         ) : null}
         {state === "queued" && latestJob ? (
-          <p className="text-xs text-secondary">
-            {latestJob.command_id ? t("studio.generation.claim") : t("studio.generation.dispatch")}
+          <p role="status" className="text-xs text-secondary">
+            {waitingFor === "loop_paused" ? t("studio.generation.paused")
+              : waitingFor === "task_only" ? t("studio.generation.restricted")
+              : latestJob.command_id ? t("studio.generation.claim") : t("studio.generation.dispatch")}
           </p>
         ) : null}
         {(state === "queued" || failed) && availability ? (
           <div role="status" className="text-xs text-warning">
-            {"generation" in availability && availability.generation === "no_generation_worker" ? (
+            {waitingFor === "no_generation_worker" ? (
               <p>{t("studio.generation.noWorker")}</p>
-            ) : "generation" in availability && availability.generation === "opencode_offline" ? (
+            ) : waitingFor === "opencode_offline" ? (
               <p>{t("studio.generation.offline")}</p>
             ) : null}
             {"static_html_renderer" in availability && availability.static_html_renderer === false ? (
@@ -293,6 +295,7 @@ export function GenerationPanel({
           </div>
         ) : null}
 
+        </> : null}
         {failed ? (
           <div
             data-generation-failure="true"

@@ -21,6 +21,7 @@ import {
   cn,
 } from "@atrium/ui";
 import {
+  canGenerateFromBrief,
   metadataString,
   roundStateBadge,
   shortId,
@@ -1064,6 +1065,7 @@ export function VariantStage({
         study.generation_state === "queued" ||
         study.generation_state === "running";
       const failed = study.state === "generation_failed" || study.generation_state === "failed";
+      const startFromBrief = canGenerateFromBrief(study, permissions);
       return (
         <div
           data-variant-stage="empty"
@@ -1077,9 +1079,10 @@ export function VariantStage({
             <p className="text-xs text-secondary">
               {generating
                 ? t("studio.variants.generatingHint")
+                : startFromBrief ? t("studio.variants.generateHint")
                 : failed ? t("studio.variants.failedHint") : t("studio.variants.emptyHint")}
             </p>
-            {onOpenRender && !generating && !failed ? (
+            {onOpenRender && !generating && !failed && !startFromBrief ? (
               <Button
                 variant="secondary"
                 size="xs"

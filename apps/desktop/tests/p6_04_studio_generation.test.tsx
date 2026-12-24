@@ -66,6 +66,86 @@ function renderLive(api: FakeStudioApi, emitBridge: ReturnType<typeof eventBridg
 }
 
 describe("Studio automatic generation, live updates and human-approved handoff", () => {
+  it.each([
+    ["draft", "en", "Generate variants", "Candidate variants"],
+    ["brief_approved", "cs", "Vygenerovat varianty", "Kandidátní varianty"],
+  ] as const)("starts the first generation from an existing %s study", async (state, locale, label, count) => {
+    const user = userEvent.setup();
+    const api = createFakeStudioApi({
+      study: makeStudy({ state, status: state === "draft" ? "draft" : "brief_ready", revision: 1 }),
+      generationJobs: [], variants: [], rounds: [makeRound({ state: "draft" })],
+    });
+    const props = { api, locale, initialStudyId: STUDIO_STUDY_ID,
+      runtime: { session: api.state.session, projects: api.state.projects } };
+    const mounted = render(<StudioModule {...props} />);
+    const button = await screen.findByRole("button", { name: label });
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Request render" })).toBeNull();
+    await user.selectOptions(screen.getByLabelText(count), "2");
+    await user.click(button);
+    await waitFor(() => expect(document.querySelector('[data-generation-state="queued"]')).toBeVisible());
+    expect(api.state.studies[STUDIO_STUDY_ID]).toMatchObject({ state: "generating", revision: 2 });
+    const jobs = api.state.generationJobs[STUDIO_STUDY_ID];
+    expect(jobs).toHaveLength(1);
+    expect(jobs?.[0]?.variants).toHaveLength(2);
+    expect(api.calls.filter(c => c.method === "requestGeneration").map(c => c.args)).toEqual([
+      [STUDIO_PROJECT_ID, STUDIO_STUDY_ID, { variant_count: 2 }, 1],
+    ]);
+    mounted.unmount();
+    render(<StudioModule {...props} />);
+    await waitFor(() => expect(document.querySelector('[data-generation-state="queued"]')).toBeVisible());
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]).toHaveLength(1);
+  });
+
+  it.each(["empty", "read-only"])("does not offer generation for a %s draft", async (condition) => {
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "draft", status: "draft", brief: condition === "empty" ? "  " : "A checkout" }),
+      generationJobs: [], variants: [],
+    });
+    if (condition === "read-only") api.state.session.principal.read_only = true;
+    renderLive(api, eventBridge());
+    await waitFor(() => expect(document.querySelector("[data-variant-stage=empty]")).toBeVisible());
+    expect(screen.queryByRole("button", { name: "Generate variants" })).toBeNull();
+    expect(api.calls.some(c => c.method === "requestGeneration")).toBe(false);
+  });
+
+  it("recovers a temporary server error when opening a newly generated study", async () => {
+    const api = createFakeStudioApi();
+    const read = vi.fn(api.listVariants.bind(api));
+    api.listVariants = read;
+    api.failNext.listVariants = new StudioApiError(503, { code: "dependency_unavailable" });
+    renderLive(api, eventBridge());
+    await waitFor(() => expect(document.querySelector("[data-variant-id]")).toBeVisible());
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(document.body).toHaveTextContent("Checkout redesign");
+  });
+
+  it.each([403, 404, 503])("limits retries and keeps a failed initial read closed on %i", async (status) => {
+    const api = createFakeStudioApi();
+    const read = vi.fn(api.listVariants.bind(api)).mockRejectedValue(new StudioApiError(status, null));
+    api.listVariants = read;
+    renderLive(api, eventBridge());
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(status === 503 ? 2 : 1);
+    expect(document.querySelector("[data-variant-id]")).toBeNull();
+    expect(document.body).not.toHaveTextContent("Checkout redesign");
+  });
+
+  it("rereads variants when a successful generation commits between concurrent detail requests", async () => {
+    const job = makeGenerationJob({ state: "succeeded" });
+    const api = createFakeStudioApi({
+      study: makeStudy({ generation_state: "succeeded", generation_job_id: job.id }),
+      generationJobs: [job], variants: [makeVariant()],
+    });
+    const read = vi.fn(api.listVariants.bind(api)).mockResolvedValueOnce([]);
+    api.listVariants = read;
+    renderLive(api, eventBridge());
+    await waitFor(() => expect(document.querySelector("[data-variant-id]")).toBeVisible());
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(document.querySelector("[data-generation-state=succeeded]")).toBeVisible();
+  });
+
   it.each([403, 404])("drops all study data and revokes the Blob after a silent %i", async (status) => {
     const api = createFakeStudioApi({ study: makeStudy({ title: "Restricted project draft" }) });
     const bridge = eventBridge();
@@ -196,6 +276,23 @@ describe("Studio automatic generation, live updates and human-approved handoff",
     await user.click(document.querySelector("[data-study-refresh]")!);
     await waitFor(() => expect(document.querySelector("[data-study-detail=loaded]")).toBeVisible());
     expect(screen.queryByText(/Study data may be out of date/)).toBeNull();
+  });
+
+  it.each([
+    ["loop_paused", "en", "The project loop is paused"],
+    ["task_only", "cs", "Projekt teď zpracovává jen vybraný úkol"],
+  ] as const)("shows why generation is waiting on %s and leaves the queue alone", async (generation, locale, text) => {
+    const job = makeGenerationJob({ state: "queued", metadata: { availability: { generation } } });
+    const api = createFakeStudioApi({
+      study: makeStudy({ state: "generating", generation_state: "queued", generation_job_id: job.id }),
+      generationJobs: [job], variants: [],
+    });
+    render(<StudioModule api={api} locale={locale} initialStudyId={STUDIO_STUDY_ID}
+      runtime={{ session: api.state.session, projects: api.state.projects }} />);
+    await waitFor(() => expect(document.querySelector("[data-generation-state=queued]")).toHaveTextContent(text));
+    expect(screen.queryByText(/Waiting for supervisor dispatch|Čeká na předání úlohy/)).toBeNull();
+    expect(api.state.generationJobs[STUDIO_STUDY_ID]).toHaveLength(1);
+    expect(api.calls.some(c => c.method === "requestGeneration")).toBe(false);
   });
 
   it("shows auto-approved generating state, updates live to 2-3 variants with previews and source refs", async () => {

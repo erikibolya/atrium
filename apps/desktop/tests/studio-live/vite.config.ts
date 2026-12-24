@@ -4,7 +4,7 @@ import base from "../../vite.config.ts";
 // Separate from the desktop bundle. Served only by the loopback integration test.
 export default mergeConfig(base, defineConfig({
   build: {
-    outDir: "dist/studio-test",
+    outDir: "target/studio-test",
     lib: {
       entry: "tests/studio-live/fixture.tsx",
       formats: ["es"],

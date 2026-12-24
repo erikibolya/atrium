@@ -5,11 +5,19 @@ import type {
   DesignGenerationJobState,
   DesignRenderJobState,
   DesignRoundState,
+  DesignStudyDetailView,
   DesignStudyState,
   DesignVariantState,
   RendererAdapter,
   Viewport,
 } from "./types";
+
+export function canGenerateFromBrief(study: DesignStudyDetailView, permissions: StudioPermissions): boolean {
+  return permissions.canWriteDesign &&
+    (study.state === "draft" || study.state === "brief_approved") &&
+    Boolean(study.brief?.trim()) &&
+    study.generation_state !== "queued" && study.generation_state !== "running";
+}
 
 export function decideDeniedMessage(
   i18n: StudioI18n,

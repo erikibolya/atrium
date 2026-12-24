@@ -253,7 +253,7 @@ async fn browser_scenario() {
         );
     }
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/dist/studio-test");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/target/studio-test");
     let js = fs::read(dir.join("studio.js")).expect("build:studio-test");
     let css = fs::read(dir.join("studio.css")).expect("build:studio-test");
     let done = Arc::new(tokio::sync::Notify::new());
