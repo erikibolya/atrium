@@ -25,7 +25,8 @@ use atrium_worker::opencode::{
     SessionInfo, SessionOutcome, SessionStats, StreamOptions, StreamOutcome, TranscriptSummary,
 };
 use atrium_worker::runtime::{
-    Cancellation, CommandCancelReason, CommandExecutionResult, PhaseBudgetGate,
+    Cancellation, CommandCancelReason, CommandExecutionResult, PhaseAuthorizationError,
+    PhaseBudgetGate,
 };
 use serde_json::Value;
 
@@ -806,7 +807,7 @@ impl PhaseBudgetGate for CancelCorrectionGate {
     fn authorize_phase<'a>(
         &'a self,
         phase: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), PhaseAuthorizationError>> + Send + 'a>> {
         Box::pin(async move {
             if phase == "reviewer" && self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
                 self.cancellation
@@ -864,7 +865,7 @@ impl PhaseBudgetGate for DenyReviewerGate {
     fn authorize_phase<'a>(
         &'a self,
         phase: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), PhaseAuthorizationError>> + Send + 'a>> {
         Box::pin(async move {
             let previous = self.calls.fetch_add(1, Ordering::SeqCst);
             self.phases
@@ -872,7 +873,7 @@ impl PhaseBudgetGate for DenyReviewerGate {
                 .expect("phases lock")
                 .push(phase.to_owned());
             if phase == "reviewer" && (!self.allow_initial_review || previous > 1) {
-                Err("lease_lost".to_owned())
+                Err(PhaseAuthorizationError::BudgetExhausted)
             } else {
                 Ok(())
             }
@@ -922,6 +923,11 @@ async fn worker_does_not_launch_reviewer_when_reservation_gate_rejects() {
     );
     let result = run_result(&execution);
     assert!(result.reviewer.is_none(), "reviewer must not run");
+    assert_eq!(
+        result.failure.as_ref().unwrap().reason,
+        atrium_contracts::domain::FailureReason::BudgetExhausted
+    );
+    assert!(!execution.error.as_ref().unwrap().retryable);
     let agent = result.agent.as_ref().expect("agent stats");
     let ai_usage = agent
         .stats
@@ -972,6 +978,10 @@ async fn reviewer_correction_rechecks_reservation_and_preserves_prior_usage() {
     assert_eq!(fake.recorded().sessions.len(), 2);
     assert_eq!(execution.usage.unwrap().cost_micros, 50);
     let result = run_result(&execution);
+    assert_eq!(
+        result.failure.as_ref().unwrap().reason,
+        atrium_contracts::domain::FailureReason::BudgetExhausted
+    );
     assert!(
         result
             .reviewer

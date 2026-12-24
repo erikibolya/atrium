@@ -22,7 +22,9 @@ use serde_json::json;
 use crate::exec::{CommandSpec, OutputCaps, RunOptions};
 use crate::opencode::SessionStats;
 use crate::proof::{HttpProofRoundUploader, ProofRoundUploader};
-use crate::runtime::{CommandContext, CommandExecutionResult};
+use crate::runtime::{
+    CommandCancelReason, CommandContext, CommandExecutionResult, PhaseAuthorizationError,
+};
 use crate::worktree::{
     CleanupRequest, PrepareRequest, PreparedWorktree, WorktreeError, task_branch_name,
     validate_branch_name,
@@ -441,18 +443,7 @@ pub(super) async fn execute(
             && let Err(reason) = gate.authorize_phase("agent").await
         {
             super::orchestrator::cleanup_staged_attachments(&prepared.path, &identity.task_id);
-            let failure = ExecFailure::new(
-                FailureReason::BudgetExhausted,
-                "agent_reservation_invalid",
-                false,
-                "Agent model call was not launched because the budget reservation is no longer valid.",
-                &redactor,
-            )
-            .with_diagnostic("stage", json!("agent"), &redactor)
-            .with_diagnostic("reservation_gate", json!(reason), &redactor);
-            events
-                .signal("error", "failure", failure.event_fields())
-                .await;
+            let failure = phase_authorization_failure("agent", reason, &redactor);
             return finish_failure(
                 context,
                 &events,
@@ -1257,7 +1248,12 @@ pub(super) async fn execute(
         &mut trace,
     )
     .await;
-    trace.meter.finish(context).await;
+    if !matches!(
+        context.cancellation.reason(),
+        Some(CommandCancelReason::Revocation | CommandCancelReason::ProtocolUnsupported)
+    ) {
+        trace.meter.finish(context).await;
+    }
     if context.cancellation.is_cancelled() {
         return acc.cancelled(context);
     }
@@ -1271,7 +1267,7 @@ pub(super) async fn execute(
                     &redactor,
                 )
                 .with_diagnostic("reviewer_session_ids", json!(trace.session_ids), &redactor);
-            if !trace.session_ids.is_empty() || failure.reason != FailureReason::BudgetExhausted {
+            if trace.attempted {
                 acc.reviewer = Some(ReviewerOutcome {
                     verdict: None,
                     findings: Vec::new(),
@@ -1386,6 +1382,8 @@ pub(super) async fn execute(
 
 #[derive(Default)]
 struct ReviewTrace {
+    // A denied correction must retain the first review; a denied first call has no outcome.
+    attempted: bool,
     session_ids: Vec<String>,
     model: Option<String>,
     meter: super::quota::ReviewMeter,
@@ -1442,20 +1440,14 @@ async fn checked_review(
                 () = tokio::time::sleep(remaining) => return Err(timeout()),
                 result = gate.authorize_phase("reviewer") => result,
             };
-            authorization.map_err(|reason| {
-                    ExecFailure::new(
-                        FailureReason::BudgetExhausted, "review_reservation_invalid", false,
-                        "Reviewer model call was not launched because the budget reservation is no longer valid.",
-                        redactor,
-                    )
-                    .with_diagnostic("stage", json!("reviewer"), redactor)
-                    .with_diagnostic("reservation_gate", json!(reason), redactor)
-            })?;
+            authorization
+                .map_err(|reason| phase_authorization_failure("reviewer", reason, redactor))?;
         }
         let remaining = limit
             .checked_sub(started.elapsed())
             .filter(|time| !time.is_zero())
             .ok_or_else(timeout)?;
+        trace.attempted = true;
         let result = run_reviewer_phase(
             provider,
             context,
@@ -2589,6 +2581,52 @@ fn failure_agent_stats(
         usage,
         stats,
     })
+}
+
+fn phase_authorization_failure(
+    phase: &str,
+    error: PhaseAuthorizationError,
+    redactor: &ExecRedactor,
+) -> ExecFailure {
+    let (reason, code, diagnostic, message) = match error {
+        PhaseAuthorizationError::BudgetExhausted => (
+            FailureReason::BudgetExhausted,
+            if phase == "reviewer" {
+                "review_reservation_invalid"
+            } else {
+                "agent_reservation_invalid"
+            },
+            "budget_exhausted",
+            "The budget reservation is no longer valid.",
+        ),
+        PhaseAuthorizationError::Unavailable => (
+            FailureReason::Infrastructure,
+            "phase_authorization_unavailable",
+            "lease_renewal_failed",
+            "The server could not confirm the lease and budget reservation.",
+        ),
+        PhaseAuthorizationError::Rejected => (
+            FailureReason::ConfigurationFailed,
+            "phase_authorization_rejected",
+            "authorization_rejected",
+            "The server rejected the model authorization request.",
+        ),
+        PhaseAuthorizationError::Cancelled => (
+            FailureReason::LeaseLost,
+            "phase_cancelled",
+            "cancelled",
+            "The command was cancelled during model authorization.",
+        ),
+    };
+    ExecFailure::new(
+        reason,
+        code,
+        error == PhaseAuthorizationError::Unavailable,
+        format!("The {phase} model call was not launched. {message}"),
+        redactor,
+    )
+    .with_diagnostic("stage", json!(phase), redactor)
+    .with_diagnostic("reservation_gate", json!(diagnostic), redactor)
 }
 
 fn reviewer_failure_from_session(failure: &SessionFailure, redactor: &ExecRedactor) -> ExecFailure {

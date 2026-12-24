@@ -54,7 +54,7 @@ use crate::cleanup::{
     ActiveWorktrees, BuildCleanupReport, DEFAULT_CLEANUP_MAX_ENTRIES, TargetCleanup,
     TargetCleanupStatus,
 };
-use crate::client::WorkerClient;
+use crate::client::{ClientError, WorkerClient};
 use crate::config::{ConfigError, WorkerConfig, WorkerRuntimeKind, build_commit, worker_version};
 use crate::exec::{CancelToken, CommandRunner, ExecPolicy};
 use crate::opencode::OpenCodeConfig;
@@ -555,6 +555,20 @@ impl EventSink {
     }
 }
 
+/// A failed preflight never authorizes a model call. Only an explicit budget
+/// decision is evidence of exhaustion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseAuthorizationError {
+    /// The server explicitly rejected the budget reservation.
+    BudgetExhausted,
+    /// A transport, rate limit or server failure prevented authorization.
+    Unavailable,
+    /// The server rejected the request for a non-budget reason.
+    Rejected,
+    /// Lease loss or a fatal worker error has already cancelled the command.
+    Cancelled,
+}
+
 /// Server-checked gate invoked before a model phase launches.
 ///
 /// The production runtime renews the command lease through the server, which also verifies the
@@ -565,36 +579,38 @@ pub trait PhaseBudgetGate: Send + Sync {
     fn authorize_phase<'a>(
         &'a self,
         phase: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<(), PhaseAuthorizationError>> + Send + 'a>>;
 }
 
-struct LeasePhaseBudgetGate {
-    client: WorkerClient,
-    worker_id: WorkerId,
-    lease_id: LeaseId,
-    lease_token: String,
-    extend_ms: u64,
-}
-
-impl PhaseBudgetGate for LeasePhaseBudgetGate {
+impl PhaseBudgetGate for LeaseRenewalInputs {
     fn authorize_phase<'a>(
         &'a self,
         phase: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), PhaseAuthorizationError>> + Send + 'a>> {
         Box::pin(async move {
-            let request = LeaseExtendRequest {
-                worker_id: self.worker_id,
-                lease_token: self.lease_token.clone(),
-                extend_ms: self.extend_ms.max(1),
-            };
             match self
                 .client
-                .renew_lease_for_phase(self.lease_id, &request, Some(phase))
+                .renew_lease_for_phase(self.lease_id, &self.request, Some(phase))
                 .await
             {
                 Ok(_) => Ok(()),
-                Err(error) if error.is_lease_lost() => Err("lease_lost".to_owned()),
-                Err(_) => Err("lease_renewal_failed".to_owned()),
+                Err(error) if self.cancel_on_rejection(&error) => {
+                    Err(PhaseAuthorizationError::Cancelled)
+                }
+                // The current server also returns lease_lost for an expired reservation.
+                // Never infer exhaustion from that ambiguous response or from free text.
+                Err(
+                    ClientError::Conflict { code, .. }
+                    | ClientError::Api {
+                        status: 400..=499,
+                        code,
+                        ..
+                    },
+                ) if code == "budget_exhausted" => Err(PhaseAuthorizationError::BudgetExhausted),
+                Err(error) if error.is_retryable() || matches!(error, ClientError::Decode) => {
+                    Err(PhaseAuthorizationError::Unavailable)
+                }
+                Err(_) => Err(PhaseAuthorizationError::Rejected),
             }
         })
     }
@@ -1958,25 +1974,21 @@ async fn run_command_task(inputs: CommandTaskInputs) {
         state: Arc::clone(&state),
         shutdown: shutdown.clone(),
     }));
-    let phase_budget_gate: Arc<dyn PhaseBudgetGate> = Arc::new(LeasePhaseBudgetGate {
-        client: client.clone(),
-        worker_id,
-        lease_id,
-        lease_token: lease_token.clone(),
-        extend_ms: lease_duration_ms.max(50),
-    });
-    let renewal_handle = tokio::spawn(lease_renewal_task(LeaseRenewalInputs {
+    let renewal = Arc::new(LeaseRenewalInputs {
         client: client.clone(),
         command_id,
-        worker_id,
         lease_id,
-        lease_token,
-        lease_duration_ms: lease_duration_ms.max(50),
+        request: LeaseExtendRequest {
+            worker_id,
+            lease_token,
+            extend_ms: lease_duration_ms.clamp(50, 3_600_000),
+        },
         lease_expires_at_ms: command.expires_at.unix_millis(),
         state: Arc::clone(&state),
         cancellation: cancellation.clone(),
         shutdown: shutdown.clone(),
-    }));
+    });
+    let renewal_handle = tokio::spawn(lease_renewal_task(Arc::clone(&renewal)));
 
     let context = CommandContext {
         command: Arc::new(command.clone()),
@@ -1985,7 +1997,7 @@ async fn run_command_task(inputs: CommandTaskInputs) {
         events: events.clone(),
         cancellation: cancellation.clone(),
         services: Arc::clone(&services),
-        phase_budget_gate: Some(phase_budget_gate),
+        phase_budget_gate: Some(renewal),
     };
     drop(events);
     let handler_future = handler.handle(context);
@@ -2732,31 +2744,41 @@ async fn submit_result_with_retry(
 struct LeaseRenewalInputs {
     client: WorkerClient,
     command_id: CommandId,
-    worker_id: WorkerId,
     lease_id: LeaseId,
-    lease_token: String,
-    lease_duration_ms: u64,
+    request: LeaseExtendRequest,
     lease_expires_at_ms: i64,
     state: Arc<SharedState>,
     cancellation: Cancellation,
     shutdown: Cancellation,
 }
 
-async fn lease_renewal_task(inputs: LeaseRenewalInputs) {
-    let LeaseRenewalInputs {
-        client,
-        command_id,
-        worker_id,
-        lease_id,
-        lease_token,
-        lease_duration_ms,
-        mut lease_expires_at_ms,
-        state,
-        cancellation,
-        shutdown,
-    } = inputs;
-    let lease_duration_ms = lease_duration_ms.clamp(50, 3_600_000);
-    let interval = Duration::from_millis((lease_duration_ms / 2).max(25));
+impl LeaseRenewalInputs {
+    // Phase checks and periodic heartbeats have identical ownership and auth rules.
+    fn cancel_on_rejection(&self, error: &ClientError) -> bool {
+        let (reason, fatal) = match error {
+            ClientError::LeaseLost { .. } => (CommandCancelReason::LeaseLost, None),
+            ClientError::Auth { .. } => (CommandCancelReason::Revocation, Some(FatalKind::Auth)),
+            ClientError::ProtocolUnsupported { .. } => (
+                CommandCancelReason::ProtocolUnsupported,
+                Some(FatalKind::ProtocolUnsupported),
+            ),
+            _ => return false,
+        };
+        warn!(command_id = %self.command_id, ?reason, "lease renewal rejected; cancelling command");
+        self.cancellation.cancel(reason);
+        if let Some(kind) = fatal {
+            self.state.set_fatal(kind);
+            self.shutdown.cancel(reason);
+        }
+        true
+    }
+}
+
+async fn lease_renewal_task(inputs: Arc<LeaseRenewalInputs>) {
+    let command_id = inputs.command_id;
+    let cancellation = &inputs.cancellation;
+    let mut lease_expires_at_ms = inputs.lease_expires_at_ms;
+    let interval = Duration::from_millis((inputs.request.extend_ms / 2).max(25));
     let mut renew_at = tokio::time::Instant::now() + interval;
     loop {
         tokio::select! {
@@ -2767,37 +2789,20 @@ async fn lease_renewal_task(inputs: LeaseRenewalInputs) {
         if cancellation.is_cancelled() {
             return;
         }
-        let request = LeaseExtendRequest {
-            worker_id,
-            lease_token: lease_token.clone(),
-            extend_ms: lease_duration_ms,
-        };
-        match client.renew_lease(lease_id, &request).await {
+        match inputs
+            .client
+            .renew_lease(inputs.lease_id, &inputs.request)
+            .await
+        {
             Ok(response) => {
                 lease_expires_at_ms = response.expires_at.unix_millis();
-                state.update_lease_expiry(command_id, response.expires_at);
+                inputs
+                    .state
+                    .update_lease_expiry(command_id, response.expires_at);
                 debug!(command_id = %command_id, "lease renewed");
                 renew_at = tokio::time::Instant::now() + interval;
             }
-            Err(error) if error.is_lease_lost() => {
-                warn!(command_id = %command_id, "lease lost; cancelling command");
-                cancellation.cancel(CommandCancelReason::LeaseLost);
-                return;
-            }
-            Err(error) if error.is_auth_failure() => {
-                warn!(command_id = %command_id, error = %safe_error(&error), "lease renewal rejected by server auth");
-                state.set_fatal(FatalKind::Auth);
-                shutdown.cancel(CommandCancelReason::Revocation);
-                cancellation.cancel(CommandCancelReason::Revocation);
-                return;
-            }
-            Err(error) if error.is_protocol_unsupported() => {
-                warn!(command_id = %command_id, error = %safe_error(&error), "lease renewal rejected by protocol");
-                state.set_fatal(FatalKind::ProtocolUnsupported);
-                shutdown.cancel(CommandCancelReason::ProtocolUnsupported);
-                cancellation.cancel(CommandCancelReason::ProtocolUnsupported);
-                return;
-            }
+            Err(error) if inputs.cancel_on_rejection(&error) => return,
             Err(error) => {
                 warn!(command_id = %command_id, error = %safe_error(&error), "lease renewal failed; will retry before expiry");
                 let now_ms = timestamp_now().unix_millis();

@@ -3,6 +3,9 @@
 
 #![allow(clippy::too_many_lines, clippy::similar_names, clippy::assert_is_empty)]
 
+#[path = "p2_06_worker_support/mod.rs"]
+mod task;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
@@ -17,16 +20,19 @@ use atrium_contracts::domain::{
 };
 use atrium_contracts::ids::{CommandId, LeaseId, ProjectId, RunId, Sha256Hash, TaskId, WorkerId};
 use atrium_contracts::time::Timestamp;
+use atrium_core::{AttemptBudget, FailureReason};
 use atrium_worker::client::{ClientError, WorkerClient};
 use atrium_worker::config::{
     CAPACITY_ENV, DATA_DIR_ENV, HEARTBEAT_INTERVAL_ENV, LEASE_TTL_ENV, OPENCODE_BIN_ENV,
     POLL_INTERVAL_ENV, REPO_ROOT_ENV, RUNTIME_ENV, SERVER_URL_ENV, TMP_ROOT_ENV, TOKEN_FILE_ENV,
     TOOLCHAIN_PATH_ENV, WORKTREE_ROOT_ENV, WorkerConfig, WorkerRuntimeKind,
 };
+use atrium_worker::executor::AtriumExecutor;
+use atrium_worker::opencode::{FakeRuntime, FakeScript};
 use atrium_worker::protocol::*;
 use atrium_worker::runtime::{
     Cancellation, CommandCancelReason, CommandContext, CommandExecutionResult, CommandHandler,
-    HandlerFuture, WorkerRuntime,
+    HandlerFuture, RuntimeError, WorkerRuntime,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -329,6 +335,7 @@ struct FakeState {
     event_attempts: AtomicUsize,
     event_batches: Mutex<Vec<(CommandId, WorkerEventBatchRequest)>>,
     lease_renewals: Mutex<Vec<(LeaseId, LeaseExtendRequest)>>,
+    reviewer_replies: Mutex<VecDeque<Option<FakeReply>>>,
     heartbeat_stale: AtomicBool,
     heartbeat_revoked: AtomicBool,
     heartbeat_cancel: Mutex<Vec<CommandId>>,
@@ -357,6 +364,7 @@ impl FakeState {
             event_attempts: AtomicUsize::new(0),
             event_batches: Mutex::new(Vec::new()),
             lease_renewals: Mutex::new(Vec::new()),
+            reviewer_replies: Mutex::new(VecDeque::new()),
             heartbeat_stale: AtomicBool::new(false),
             heartbeat_revoked: AtomicBool::new(false),
             heartbeat_cancel: Mutex::new(Vec::new()),
@@ -814,12 +822,18 @@ async fn handle_fake_connection(stream: TcpStream, state: Arc<FakeState>) -> std
         requests.push(RecordedRequest {
             received_at: std::time::Instant::now(),
             method: method.clone(),
-            path: path.clone(),
+            path: raw_path.clone(),
             headers: headers.clone(),
             body: body.clone(),
         });
     }
-    let reply = state.respond(&method, &path, &body);
+    // Only intercept the named phase. Periodic lease renewal must stay healthy.
+    let reply = if raw_path.ends_with("/heartbeat?phase=reviewer") {
+        state.reviewer_replies.lock().unwrap().pop_front().flatten()
+    } else {
+        None
+    }
+    .unwrap_or_else(|| state.respond(&method, &path, &body));
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nConnection: close\r\nCache-Control: no-store\r\n",
         reply.status,
@@ -836,6 +850,191 @@ async fn handle_fake_connection(stream: TcpStream, state: Arc<FakeState>) -> std
     }
     writer.flush().await?;
     Ok(())
+}
+
+fn pinned_run(request: &CommandResultRequest) -> &RunTaskResult {
+    let Some(CommandResultPayload::RunTask(result)) = &request.result else {
+        panic!("expected pinned run evidence");
+    };
+    result
+}
+
+async fn deny_review(
+    status: u16,
+    code: &str,
+    correction: bool,
+) -> (Result<(), RuntimeError>, Option<CommandResultRequest>) {
+    let server = FakeWorkerServer::start().await;
+    let env = task::TestEnv::new("review-authorization");
+    let repo = env.init_repo(PROJECT_ID);
+    let mut payload = task::run_task_payload(Some(&task::verify_ok_command()));
+    let branch = payload.worktree.branch.clone();
+    env.fixture_git_ok(&repo, &["checkout", "-b", &branch]);
+    let head = env.commit_file(&repo, "change.txt", "prepared\n", "prepared change");
+    env.fixture_git_ok(&repo, &["checkout", "dev"]);
+    payload.verify_existing_sha = Some(head.clone());
+    let mut command = sample_envelope(id_command(1), id_lease(1), 60_000);
+    command.payload = CommandPayload::RunTask(payload);
+    if code == "lease_lost" {
+        server.set_result_lease_lost(command.command_id);
+    }
+    server.push_command(command);
+    {
+        let mut replies = server.state.reviewer_replies.lock().unwrap();
+        if correction {
+            replies.push_back(None); // Authorize only the first, malformed review.
+        }
+        replies.push_back(Some(FakeReply::error(status, code, "private gate detail")));
+    }
+    let model = Arc::new(FakeRuntime::with_scripts(vec![
+        FakeScript::success("**Approve**").with_usage(11, 3, 5),
+        FakeScript::success(task::approve_json()).with_usage(20, 7, 9),
+    ]));
+    let config = env.config_with_extra_env(&[
+        (SERVER_URL_ENV, server.base_url()),
+        (RUNTIME_ENV, "fake"),
+        (CAPACITY_ENV, "1"),
+    ]);
+    let executor = AtriumExecutor::with_runtime(model.clone());
+    let runtime = WorkerRuntime::new(config, Arc::new(executor)).unwrap();
+    let shutdown = Cancellation::new();
+    let worker = tokio::spawn(runtime.run_with_shutdown(shutdown.clone()));
+    // A second claim on a single-slot worker proves delivery (or cancellation) is over.
+    assert!(
+        server
+            .wait_for(Duration::from_secs(90), |state| {
+                let requests = state.requests.lock().unwrap();
+                worker.is_finished() || requests.iter().filter(|r| r.path == PATH_CLAIM).count() > 1
+            })
+            .await,
+        "timed out waiting for command completion: {:?}",
+        server
+            .requests()
+            .iter()
+            .filter(|r| !r.path.ends_with("/heartbeat"))
+            .map(|r| &r.path)
+            .collect::<Vec<_>>()
+    );
+    shutdown.cancel(CommandCancelReason::Shutdown);
+    let outcome = worker.await.unwrap();
+    let requests = server.requests();
+    let count = |suffix: &str| requests.iter().filter(|r| r.path.ends_with(suffix)).count();
+    let authorized = usize::from(correction);
+    assert_eq!(count("?phase=reviewer"), 1 + authorized);
+    assert_eq!(count("?phase=agent"), 0);
+    let recorded = model.recorded();
+    assert_eq!(recorded.sessions.len(), authorized);
+    assert_eq!(recorded.prompts.len(), authorized);
+    assert_eq!(env.head_of(&repo, &branch), head);
+    let attempts = server.result_attempts();
+    assert!(attempts.len() <= 1);
+    let request = attempts.into_iter().next().map(|(_, request)| request);
+    if let Some(request) = &request {
+        let result = pinned_run(request);
+        assert_eq!(result.head_commit.as_ref(), Some(&head));
+        assert_eq!(result.verify.as_ref().unwrap().exit_code, Some(0));
+        assert!(
+            !serde_json::to_string(request)
+                .unwrap()
+                .contains("private gate detail")
+        );
+        if correction {
+            assert_eq!(request.usage.unwrap().cost_micros, 5);
+            let usage = &result.agent.as_ref().unwrap().stats["ai_usage"];
+            assert!(usage.get("agent").is_none());
+            assert_eq!(usage["reviewer"]["input_tokens"], 11);
+            assert_eq!(usage["reviewer"]["tokens_known"], true);
+        } else {
+            assert!(request.usage.is_none() && result.agent.is_none() && result.reviewer.is_none());
+            let diagnostics = &result.failure.as_ref().unwrap().diagnostics;
+            assert_eq!(diagnostics["model_session_started"], false);
+            assert_eq!(diagnostics["reviewer_attempts"], 0);
+        }
+    }
+    if outcome.is_err() && correction {
+        // The rejected credential cannot be used to report the closing quota boundary.
+        assert_eq!(count("/quota"), 1);
+    }
+    (outcome, request)
+}
+
+#[tokio::test]
+async fn reviewer_authorization_outage_refunds_attempt_and_preserves_pin() {
+    let (outcome, request) = deny_review(503, "dependency_unavailable", false).await;
+    outcome.unwrap();
+    let request = request.unwrap();
+    assert_eq!(request.status, CommandResultStatus::Failed);
+    let error = request.error.as_ref().unwrap();
+    assert_eq!(error.code, "phase_authorization_unavailable");
+    assert!(error.retryable);
+    assert_eq!(error.details["reservation_gate"], "lease_renewal_failed");
+    let failure = pinned_run(&request).failure.as_ref().unwrap();
+    let resolution = AttemptBudget::default()
+        .claim()
+        .unwrap()
+        .apply_failure(failure.reason.into(), Some(&failure.message));
+    assert!(failure.retryable && resolution.failure_class.is_infrastructure());
+    assert_eq!(resolution.budget.agent_attempts, 0);
+    assert_eq!(resolution.budget.infrastructure_attempts, 1);
+}
+
+#[tokio::test]
+async fn reviewer_authorization_outage_on_correction_keeps_first_charge_only() {
+    let (outcome, request) = deny_review(503, "dependency_unavailable", true).await;
+    outcome.unwrap();
+    let request = request.unwrap();
+    let result = pinned_run(&request);
+    let failure = result.failure.as_ref().unwrap();
+    assert_eq!(
+        FailureReason::from(failure.reason),
+        FailureReason::Infrastructure
+    );
+    assert_eq!(failure.diagnostics["reviewer_attempts"], 1);
+    assert!(result.reviewer.as_ref().unwrap().session_id.is_some());
+}
+
+#[tokio::test]
+async fn reviewer_authorization_lease_loss_only_delivers_cancelled_usage() {
+    let (outcome, request) = deny_review(409, "lease_lost", false).await;
+    outcome.unwrap();
+    assert!(request.is_none(), "no stale result before any paid session");
+    let (outcome, request) = deny_review(409, "lease_lost", true).await;
+    outcome.unwrap();
+    let request = request.unwrap();
+    assert_eq!(request.status, CommandResultStatus::Cancelled);
+    assert_eq!(request.error.unwrap().code, "lease_lost");
+}
+
+#[tokio::test]
+async fn reviewer_authorization_stops_on_worker_auth_or_protocol_rejection() {
+    for (status, code) in [
+        (401, "invalid_token"),
+        (403, "forbidden"),
+        (426, "protocol_unsupported"),
+    ] {
+        let (outcome, request) = deny_review(status, code, status == 403).await;
+        if status == 426 {
+            assert!(matches!(outcome, Err(RuntimeError::ProtocolUnsupported(_))));
+        } else {
+            assert!(matches!(outcome, Err(RuntimeError::Auth(_))));
+        }
+        assert!(request.is_none());
+    }
+}
+
+#[tokio::test]
+async fn reviewer_authorization_explicit_budget_denial_still_blocks() {
+    let (outcome, request) = deny_review(409, "budget_exhausted", false).await;
+    outcome.unwrap();
+    let request = request.unwrap();
+    let error = request.error.as_ref().unwrap();
+    assert!(!error.retryable);
+    assert_eq!(error.code, "review_reservation_invalid");
+    let failure = pinned_run(&request).failure.as_ref().unwrap();
+    assert_eq!(
+        FailureReason::from(failure.reason),
+        FailureReason::BudgetExhausted
+    );
 }
 
 struct RuntimeFixture {
