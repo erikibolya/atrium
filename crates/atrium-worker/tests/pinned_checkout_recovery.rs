@@ -319,7 +319,7 @@ async fn lost_lease_during_pinned_verify_allows_a_new_run_after_the_owner_stops(
     assert_eq!(cancel.reason(), Some(CommandCancelReason::LeaseLost));
     services
         .worktree()
-        .release_lost_verification(&request, &prepared)
+        .release_verification(&request, &prepared)
         .unwrap();
     drop(active);
     assert!(!path.exists());
@@ -397,7 +397,7 @@ fn owner_preserves_dirty_interrupted_locked_and_replaced_checkouts() {
         env.fixture_git_ok(path, &["rev-parse", "--absolute-git-dir"])
             .trim(),
     );
-    let release = || service.release_lost_verification(&request, &prepared);
+    let release = || service.release_verification(&request, &prepared);
 
     fs::write(path.join("feature.txt"), "unsaved\n").unwrap();
     assert!(matches!(
@@ -444,11 +444,7 @@ fn owner_preserves_changed_refs_even_when_the_checkout_is_clean() {
         let prepared = service.prepare_existing(&request, &head).unwrap();
         let changed = if advance_base { &repo } else { &prepared.path };
         let updated = env.commit_file(changed, "another.txt", "change\n", "new work");
-        assert!(
-            service
-                .release_lost_verification(&request, &prepared)
-                .is_err()
-        );
+        assert!(service.release_verification(&request, &prepared).is_err());
         let retry = PrepareRequest::new(PROJECT_ID, TASK_ID, RETRY_RUN);
         let error = service.prepare_existing(&retry, &head).unwrap_err();
         if advance_base {

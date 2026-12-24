@@ -1172,7 +1172,7 @@ impl WorktreeService {
         Ok(canonical)
     }
 
-    /// Releases the original pinned checkout after the verifier has stopped on lease loss.
+    /// Releases the original pinned checkout after the verifier and reviewers have stopped.
     /// The caller must have awaited the command runner. Never call this from `Drop`: abandoning
     /// an executor future can leave a blocking command still draining. No other run may take
     /// over the checkout; a replacement will prepare a fresh one under its own run ID.
@@ -1180,7 +1180,7 @@ impl WorktreeService {
     /// # Errors
     ///
     /// Preserves the checkout on ownership, path, branch, commit, lock or cleanliness failures.
-    pub fn release_lost_verification(
+    pub fn release_verification(
         &self,
         request: &PrepareRequest,
         prepared: &PreparedWorktree,

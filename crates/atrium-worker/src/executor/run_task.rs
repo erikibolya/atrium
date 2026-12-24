@@ -26,8 +26,8 @@ use crate::runtime::{
     CommandCancelReason, CommandContext, CommandExecutionResult, PhaseAuthorizationError,
 };
 use crate::worktree::{
-    CleanupRequest, PrepareRequest, PreparedWorktree, WorktreeError, task_branch_name,
-    validate_branch_name,
+    CleanupOutcome, CleanupRequest, PrepareRequest, PreparedWorktree, WorktreeError,
+    task_branch_name, validate_branch_name,
 };
 
 use super::session::{SessionFailure, SessionRequest, SessionSuccess, run_prompt_session};
@@ -209,6 +209,7 @@ struct RunTaskResultBuilder {
     artifacts: Vec<atrium_contracts::worker::WorkerArtifactRef>,
     phase_usage: std::collections::BTreeMap<&'static str, PhaseUsage>,
     total_usage: TokenUsage,
+    pin: Option<VerificationPin>,
 }
 
 impl RunTaskResultBuilder {
@@ -224,7 +225,16 @@ impl RunTaskResultBuilder {
     }
 
     /// Returns a cancelled outcome preserving accumulated usage when any phase was recorded.
-    fn cancelled(self, context: &CommandContext) -> CommandExecutionResult {
+    async fn cancelled(mut self, context: &CommandContext) -> CommandExecutionResult {
+        // A heartbeat can signal expiry before renewal returns 409. Never clean
+        // from Drop: an abandoned handler cannot attest that children stopped.
+        if matches!(
+            context.cancellation.reason(),
+            Some(CommandCancelReason::LeaseLost | CommandCancelReason::ServerRequested)
+        ) && let Some(pin) = self.pin.take()
+        {
+            let _ = pin.release(context, !self.phase_usage.is_empty()).await;
+        }
         if self.phase_usage.is_empty() {
             cancelled_result(context)
         } else {
@@ -283,9 +293,54 @@ struct VerificationPin {
     request: PrepareRequest,
     checkout: PreparedWorktree,
     active: crate::cleanup::ActiveWorktreeGuard,
+    permit: tokio::sync::OwnedMutexGuard<()>,
+    unconfirmed_stop: bool,
+}
+
+impl VerificationPin {
+    // Both ordinary completion and cancellation transfer the same ownership
+    // proof to exactly one job. Cancellation may interrupt the wait, never the
+    // ownership checks, the Git operation or either guard.
+    async fn release(
+        self,
+        context: &CommandContext,
+        has_usage: bool,
+    ) -> Result<Option<CleanupOutcome>, WorktreeError> {
+        if self.unconfirmed_stop {
+            tracing::warn!("Preserved pinned checkout because process exit was not confirmed");
+            return Err(WorktreeError::PathOccupied(self.checkout.path));
+        }
+        let service = context.services.worktree().clone();
+        let cleanup = tokio::task::spawn_blocking(move || {
+            let _permit = self.permit;
+            let _active = self.active;
+            service
+                .release_verification(&self.request, &self.checkout)
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        kind = worktree_error_kind(error),
+                        "Preserved pinned checkout"
+                    );
+                })?;
+            Ok(Some(CleanupOutcome {
+                removed_worktrees: vec![self.checkout.path],
+                branch_present: true,
+                ..CleanupOutcome::default()
+            }))
+        });
+        tokio::select! {
+            biased;
+            () = context.cancellation.cancelled(), if has_usage => Ok(None),
+            joined = cleanup => joined.map_err(|_| WorktreeError::Io {
+                operation: "release verification checkout",
+                message: "cleanup task did not finish".to_owned(),
+            })?,
+        }
+    }
 }
 
 /// Executes one `run_task` command.
+#[allow(clippy::too_many_lines)]
 pub(super) async fn execute(
     provider: &RuntimeProvider,
     proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
@@ -303,54 +358,6 @@ pub(super) async fn execute(
         } else {
             None
         };
-    let mut pin = None;
-    let result = execute_inner(
-        provider,
-        proof_uploader,
-        attachment_fetcher,
-        context,
-        payload,
-        &mut pin,
-    )
-    .await;
-    // A heartbeat can signal expiry before renewal returns 409. Never clean
-    // from Drop: only a returned handler can establish that children drained.
-    if matches!(
-        context.cancellation.reason(),
-        Some(CommandCancelReason::LeaseLost | CommandCancelReason::ServerRequested)
-    ) && let Some(pin) = pin
-    {
-        let service = context.services.worktree().clone();
-        let cleanup = tokio::task::spawn_blocking(move || {
-            // A replacement and the idle sweeper must wait through Git removal,
-            // even if the async caller has already returned the usage report.
-            let _guard = guard;
-            let _active = pin.active;
-            if let Err(error) = service.release_lost_verification(&pin.request, &pin.checkout) {
-                tracing::warn!(
-                    kind = worktree_error_kind(&error),
-                    "Preserved pinned checkout after cancellation"
-                );
-            }
-        });
-        // A repository lock alone can outlast the cancellation deadline.
-        // With no model usage, keep the synchronous verification-only path.
-        if result.usage.is_none() {
-            let _ = cleanup.await;
-        }
-    }
-    result
-}
-
-#[allow(clippy::too_many_lines)]
-async fn execute_inner(
-    provider: &RuntimeProvider,
-    proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
-    attachment_fetcher: Option<Arc<dyn AttachmentFetcher>>,
-    context: &CommandContext,
-    payload: &RunTaskPayload,
-    pin: &mut Option<VerificationPin>,
-) -> CommandExecutionResult {
     let redactor = ExecRedactor::from_context(context);
     let events = events_for(context, &redactor);
     let command = &context.command;
@@ -450,15 +457,17 @@ async fn execute_inner(
         }
     };
     let active = context.services.active_worktrees().register(&prepared.path);
-    if payload.verify_existing_sha.is_some() {
-        *pin = Some(VerificationPin {
+    if let Some(permit) = guard {
+        acc.pin = Some(VerificationPin {
             request: prepare_request,
             checkout: prepared.clone(),
             active,
+            permit,
+            unconfirmed_stop: false,
         });
     }
     if context.cancellation.is_cancelled() {
-        return acc.cancelled(context);
+        return acc.cancelled(context).await;
     }
     acc.base_branch = Some(prepared.base_branch.clone());
     acc.base_commit = Some(prepared.base_commit.clone());
@@ -536,7 +545,7 @@ async fn execute_inner(
         .await
         {
             AgentPhase::Success(usage, summary) => (usage, summary),
-            AgentPhase::Cancelled => return acc.cancelled(context),
+            AgentPhase::Cancelled => return acc.cancelled(context).await,
             AgentPhase::Failed {
                 failure,
                 usage,
@@ -561,7 +570,7 @@ async fn execute_inner(
         };
         let (agent_usage, agent_summary) = agent_usage;
         if context.cancellation.is_cancelled() {
-            return acc.cancelled(context);
+            return acc.cancelled(context).await;
         }
         let trimmed_summary = agent_summary.trim();
         // Audits and plans carry structured data. Only their validated summaries
@@ -652,7 +661,7 @@ async fn execute_inner(
             }
         };
         if context.cancellation.is_cancelled() {
-            return acc.cancelled(context);
+            return acc.cancelled(context).await;
         }
         match context.services.worktree().is_dirty(&prepared.path) {
             Ok(false) => {}
@@ -855,7 +864,7 @@ async fn execute_inner(
     {
         Ok(files) => files,
         Err(git_facts::GitFactError::Cancelled) => {
-            return acc.cancelled(context);
+            return acc.cancelled(context).await;
         }
         Err(git_facts::GitFactError::Failed(message)) => {
             let failure = ExecFailure::new(
@@ -918,13 +927,13 @@ async fn execute_inner(
         .await;
     events.progress(0.55, "changes committed").await;
     if context.cancellation.is_cancelled() {
-        return acc.cancelled(context);
+        return acc.cancelled(context).await;
     }
 
     // 4. Execute the project verify command through the bounded P2-04 runner.
     events.phase("verify").await;
     let Some(build_permit) = context.acquire_build_slot().await else {
-        return cancelled_result(context);
+        return acc.cancelled(context).await;
     };
     if payload.verify_existing_sha.is_some()
         && !context
@@ -992,11 +1001,13 @@ async fn execute_inner(
         )
         .await;
     drop(build_permit);
-    if verify_result.is_err() {
-        *pin = None;
+    if verify_result.is_err()
+        && let Some(pin) = &mut acc.pin
+    {
+        pin.unconfirmed_stop = true;
     }
     if context.cancellation.is_cancelled() {
-        return acc.cancelled(context);
+        return acc.cancelled(context).await;
     }
     let mut verify_highlights: Option<String> = None;
     let verify_evidence = match verify_result {
@@ -1240,7 +1251,7 @@ async fn execute_inner(
         }
     }
     if context.cancellation.is_cancelled() {
-        return acc.cancelled(context);
+        return acc.cancelled(context).await;
     }
     // 5. Reviewer agent runs only after verify passed, in a second session, without modifying the
     // worktree.
@@ -1329,11 +1340,13 @@ async fn execute_inner(
     ) {
         trace.meter.finish(context).await;
     }
-    if trace.unconfirmed_stop {
-        *pin = None;
+    if trace.unconfirmed_stop
+        && let Some(pin) = &mut acc.pin
+    {
+        pin.unconfirmed_stop = true;
     }
     if context.cancellation.is_cancelled() {
-        return acc.cancelled(context);
+        return acc.cancelled(context).await;
     }
     let combined_usage = acc.total_usage;
     match review {
@@ -1561,6 +1574,21 @@ async fn checked_review(
         // original owner's release path checks the tree before removing it.
         if context.cancellation.is_cancelled() {
             return Err(cancelled());
+        }
+        // A pinned checkout cannot be inspected, accepted or given to another
+        // paid session until the previous reviewer has relinquished it.
+        if trace.unconfirmed_stop && acc.pin.is_some() {
+            return Err(match result {
+                Err(error) => reviewer_failure_from_session(&error, redactor),
+                Ok(_) => ExecFailure::new(
+                    FailureReason::WorktreeFailed,
+                    "worktree_cleanup_failed",
+                    true,
+                    "Reviewer shutdown was not confirmed. The checkout was preserved.",
+                    redactor,
+                )
+                .with_diagnostic("stage", json!("reviewer"), redactor),
+            });
         }
         // Check the branch as well as HEAD and the index even if the session itself failed.
         // Never start a correction on a tree changed by the first session.
@@ -2952,13 +2980,11 @@ pub(super) fn safe_worktree_message(error: &WorktreeError, stage: &str) -> Strin
     }
 }
 
-async fn cleanup_run_worktree(
+fn cleanup_unpinned(
     context: &CommandContext,
-    events: &ExecEvents,
-    redactor: &ExecRedactor,
     identity: &RunIdentity,
     delete_branch: bool,
-) -> Result<crate::worktree::CleanupOutcome, WorktreeError> {
+) -> Result<(CleanupOutcome, usize), WorktreeError> {
     let request =
         CleanupRequest::for_run(&identity.project_id, &identity.task_id, &identity.run_id)
             .with_delete_branch(delete_branch);
@@ -2985,7 +3011,39 @@ async fn cleanup_run_worktree(
         preserved.push(path.clone());
     }
     let target_cleanups = context.services.cleanup_preserved_targets(&preserved);
-    let outcome = result?;
+    let removed = target_cleanups
+        .iter()
+        .filter(|cleanup| cleanup.status == crate::cleanup::TargetCleanupStatus::Removed)
+        .count();
+    Ok((result?, removed))
+}
+
+async fn cleanup_run_worktree(
+    context: &CommandContext,
+    events: &ExecEvents,
+    redactor: &ExecRedactor,
+    identity: &RunIdentity,
+    prepared: &PreparedWorktree,
+    acc: &mut RunTaskResultBuilder,
+) -> Result<(), WorktreeError> {
+    events.phase("cleanup").await;
+    if context.cancellation.is_cancelled() {
+        return Ok(());
+    }
+    let (outcome, removed) = if let Some(pin) = acc.pin.take() {
+        let Some(outcome) = pin.release(context, !acc.phase_usage.is_empty()).await? else {
+            return Ok(());
+        };
+        (outcome, 0)
+    } else {
+        let delete_branch = !prepared.reused
+            && matches!(
+                &context.command.payload,
+                atrium_contracts::worker::CommandPayload::RunTask(payload)
+                    if super::orchestrator::is_read_only(payload)
+            );
+        cleanup_unpinned(context, identity, delete_branch)?
+    };
     events
         .signal(
             "info",
@@ -2996,15 +3054,12 @@ async fn cleanup_run_worktree(
                 "preserved_outside_root": outcome.preserved_outside_root.len(),
                 "preserved_other": outcome.preserved_other.len(),
                 "branch_present": outcome.branch_present,
-                "build_targets_removed": target_cleanups
-                    .iter()
-                    .filter(|cleanup| cleanup.status == crate::cleanup::TargetCleanupStatus::Removed)
-                    .count(),
+                "build_targets_removed": removed,
                 "scope": redactor.text("run", 64),
             }),
         )
         .await;
-    Ok(outcome)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3020,19 +3075,15 @@ async fn finish_failure(
     do_cleanup: bool,
 ) -> CommandExecutionResult {
     if context.cancellation.is_cancelled() {
-        return acc.cancelled(context);
+        return acc.cancelled(context).await;
     }
     if do_cleanup && let Some(prepared) = prepared {
-        events.phase("cleanup").await;
-        let delete_branch = !prepared.reused
-            && matches!(
-                &context.command.payload,
-                atrium_contracts::worker::CommandPayload::RunTask(payload)
-                    if super::orchestrator::is_read_only(payload)
-            );
-        if let Err(error) =
-            cleanup_run_worktree(context, events, redactor, identity, delete_branch).await
-        {
+        let cleanup =
+            cleanup_run_worktree(context, events, redactor, identity, prepared, &mut acc).await;
+        if context.cancellation.is_cancelled() {
+            return acc.cancelled(context).await;
+        }
+        if let Err(error) = cleanup {
             failure = failure.with_diagnostic(
                 "cleanup_error_kind",
                 json!(worktree_error_kind(&error)),
@@ -3088,7 +3139,7 @@ async fn finish_success(
     proof_uploader: Option<Arc<dyn ProofRoundUploader>>,
 ) -> CommandExecutionResult {
     if context.cancellation.is_cancelled() {
-        return acc.cancelled(context);
+        return acc.cancelled(context).await;
     }
     let is_read_only = matches!(
         &context.command.payload,
@@ -3120,18 +3171,14 @@ async fn finish_success(
         .await;
     }
     if context.cancellation.is_cancelled() {
-        return acc.cancelled(context);
+        return acc.cancelled(context).await;
     }
-    events.phase("cleanup").await;
-    let delete_branch = !prepared.reused
-        && matches!(
-            &context.command.payload,
-            atrium_contracts::worker::CommandPayload::RunTask(payload)
-                if super::orchestrator::is_read_only(payload)
-        );
-    if let Err(error) =
-        cleanup_run_worktree(context, events, redactor, identity, delete_branch).await
-    {
+    let cleanup =
+        cleanup_run_worktree(context, events, redactor, identity, prepared, &mut acc).await;
+    if context.cancellation.is_cancelled() {
+        return acc.cancelled(context).await;
+    }
+    if let Err(error) = cleanup {
         let failure = ExecFailure::new(
             FailureReason::WorktreeFailed,
             "worktree_cleanup_failed",
@@ -3169,7 +3216,6 @@ async fn finish_success(
         events.phase("failed").await;
         return failure_result(result, &failure, Some(usage));
     }
-    let _ = prepared;
     if acc.summary.is_none() {
         acc.summary = Some(redactor.text("Run succeeded.", 4000));
     }

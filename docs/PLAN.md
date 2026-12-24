@@ -491,7 +491,8 @@ Tasks:
   checkout after the verifier has exited and any reviewer runtime has confirmed shutdown.
   Keep the branch and both commits. Preserve modified, locked and replaced checkouts.
   Let a replacement on the same worker wait for cleanup even when heartbeat reports
-  cancellation first. Allow time for final reviewer usage and confirmed termination.
+  cancellation first. Return reviewer usage even if the lease expires while normal
+  cleanup is already waiting for a Git lock. Keep both guards until that job finishes.
 - [x] **Reviewer authorization (local)**: distinguish reservation denial, infrastructure outage,
   lease loss and revocation. Honor server backoff even on cancelled usage reports.
 - [x] **Single-task repair (local, scripted models)**: verify a correction after feedback and

@@ -1133,8 +1133,14 @@ impl OpenCodeClient {
             OpenCodeError::config("process launch requires a run-scoped root directory")
         })?;
         let mut guard = self.process_slot.mutex().lock().await;
-        if let Some(existing) = guard.take() {
-            existing.stop().await;
+        if let Some(existing) = guard.as_mut() {
+            if !existing.stop().await {
+                return Err(OpenCodeError::offline(
+                    "start runtime",
+                    "previous process shutdown was not confirmed",
+                ));
+            }
+            *guard = None;
         }
         let startup_deadline = TokioInstant::now()
             .checked_add(process.startup_timeout)
@@ -1177,9 +1183,9 @@ impl OpenCodeClient {
                 health = probe => health,
             };
             guard = self.process_slot.mutex().lock().await;
-            if !guard.as_ref().is_some_and(|managed| managed.owns(&startup)) {
+            let Some(managed) = guard.as_mut().filter(|managed| managed.owns(&startup)) else {
                 return Err(OpenCodeError::cancelled("superseded startup"));
-            }
+            };
             // Only the owner may retry without the plugin. Keep the same process slot
             // and deadline, and never retry a session or change its requested model.
             let retry_plain = installed
@@ -1188,12 +1194,16 @@ impl OpenCodeClient {
                     .is_ok_and(|h| h.version == super::modulator::PIN);
             if result.is_ok() && !retry_plain {
                 startup.ready();
-            } else if let Some(managed) = guard.take() {
-                managed.stop().await;
+            } else if !managed.stop().await && retry_plain {
+                return Err(OpenCodeError::offline(
+                    "start runtime",
+                    "plugin process shutdown was not confirmed",
+                ));
             }
             if !retry_plain {
                 return result;
             }
+            *guard = None;
         }
     }
 
@@ -1203,10 +1213,7 @@ impl OpenCodeClient {
     ///
     /// Always returns `Ok(())`; process cleanup is best effort and idempotent.
     pub async fn stop_runtime(&self) -> OpenCodeResult<()> {
-        let managed = self.process_slot.mutex().lock().await.take();
-        if let Some(managed) = managed {
-            managed.stop().await;
-        }
+        let _ = self.stop_and_confirm().await;
         Ok(())
     }
 
@@ -1363,7 +1370,7 @@ impl OpenCodeRuntime for OpenCodeClient {
         Box::pin(async move {
             let mut slot = self.process_slot.mutex().lock().await;
             match slot.take() {
-                Some(process) => process.stop().await,
+                Some(mut process) => process.stop().await,
                 None => false,
             }
         })

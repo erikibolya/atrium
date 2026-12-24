@@ -33,6 +33,7 @@ const MAX_OWNER_DEPTH: usize = 8;
 pub(crate) struct ManagedProcess {
     cancel: CancelToken,
     task: JoinHandle<bool>,
+    reaped: Option<bool>,
     exit: watch::Receiver<Option<String>>,
     pub(crate) modulator_location: Option<String>,
 }
@@ -79,12 +80,20 @@ impl ManagedProcess {
     }
 
     /// Cancels the process group and waits briefly for the runner task to reap it.
-    pub(crate) async fn stop(mut self) -> bool {
+    pub(crate) async fn stop(&mut self) -> bool {
+        if let Some(reaped) = self.reaped {
+            return reaped;
+        }
         self.cancel.cancel();
-        matches!(
-            tokio::time::timeout(STOP_GRACE, &mut self.task).await,
-            Ok(Ok(true))
-        )
+        // A failed startup may have already joined this exact launch. Keep
+        // confirmation with its handle until the executor consumes the slot.
+        // A timeout leaves the handle pending, never proof of termination.
+        let Ok(result) = tokio::time::timeout(STOP_GRACE, &mut self.task).await else {
+            return false;
+        };
+        let reaped = result.unwrap_or(false);
+        self.reaped = Some(reaped);
+        reaped
     }
 }
 
@@ -205,6 +214,7 @@ pub(crate) fn spawn_managed_process(
     Ok(ManagedProcess {
         cancel,
         task,
+        reaped: None,
         exit,
         modulator_location,
     })

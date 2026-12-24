@@ -85,6 +85,12 @@ worker refuses the mismatched head. Investigate dirty worktrees locally before r
 - The merge service checks the local branch under lock and merges by SHA only against the
   verified base. If the default branch advances, re-prepare and verify against that version.
   Recovery can recognize an already integrated commit without applying the change twice.
+- After verification, the worker checks the original Git registration, both heads, lock
+  files and cleanliness under the same locks for completion and lease loss. If a lease
+  expires during cleanup, the worker can send observed usage immediately. A replacement
+  on the same worker waits until cleanup finishes. A confirmed exit during reviewer
+  startup permits a retry. An unconfirmed exit leaves the checkout in place for
+  inspection, blocks approval and rules out a second prompt for a malformed verdict.
 - Upgrade every server instance before accepting pins. Do not roll back to a server that
   ignores command metadata with outstanding adopted tasks. The server relies on trusted,
   scoped workers for the local Git operations and their results.

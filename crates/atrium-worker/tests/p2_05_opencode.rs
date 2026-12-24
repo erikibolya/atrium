@@ -1333,7 +1333,8 @@ async fn managed_startup_observes_process_exit_and_deadline_during_stalled_healt
             child.write_u8(1).await.unwrap();
         }
         let outcome = tokio::time::timeout(Duration::from_secs(4), &mut start).await;
-        client.stop_runtime().await.unwrap();
+        assert!(client.stop_and_confirm().await, "reaped {action} startup");
+        assert!(!client.stop_and_confirm().await, "stale exit confirmation");
         let error = outcome
             .expect("an in-flight health read must not outlive startup")
             .expect_err("the unresponsive server cannot be ready");

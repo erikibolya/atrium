@@ -1246,7 +1246,7 @@ fn pinned_release_respects_worker_locks_and_rejects_a_redirected_run_path() {
     for lock in [paths.repo_lock, paths.task_lock, paths.branch_lock] {
         fs::write(&lock, "busy").unwrap();
         let error = service
-            .release_lost_verification(&request, &prepared)
+            .release_verification(&request, &prepared)
             .expect_err("held lock");
         assert!(matches!(error, WorktreeError::WorktreeLocked { .. }));
         assert_eq!(fs::read(&lock).unwrap(), b"busy");
@@ -1267,7 +1267,7 @@ fn pinned_release_respects_worker_locks_and_rejects_a_redirected_run_path() {
     )
     .unwrap();
     assert!(matches!(
-        bounded.release_lost_verification(&request, &prepared),
+        bounded.release_verification(&request, &prepared),
         Err(WorktreeError::GitFailed {
             operation: "worktree list",
             ..
@@ -1279,7 +1279,7 @@ fn pinned_release_respects_worker_locks_and_rejects_a_redirected_run_path() {
     fs::rename(&prepared.path, &moved).unwrap();
     assert!(create_dir_link(&prepared.path, &moved));
     let error = service
-        .release_lost_verification(&request, &prepared)
+        .release_verification(&request, &prepared)
         .expect_err("redirected run");
     assert!(matches!(error, WorktreeError::PathEscape(_)));
     assert!(fs::symlink_metadata(&prepared.path).is_ok());

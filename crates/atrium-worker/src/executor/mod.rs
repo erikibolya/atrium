@@ -288,13 +288,13 @@ impl AtriumExecutor {
         }
         match &context.command.payload {
             CommandPayload::RunTask(payload) => {
-                run_task::execute(
+                Box::pin(run_task::execute(
                     &self.provider,
                     self.proof_uploader.clone(),
                     self.attachment_fetcher.clone(),
                     &context,
                     payload,
-                )
+                ))
                 .await
             }
             CommandPayload::MergeRun(payload) => {

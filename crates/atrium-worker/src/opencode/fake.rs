@@ -722,6 +722,11 @@ impl OpenCodeRuntime for FakeRuntime {
         })
     }
 
+    fn stop_and_confirm(&self) -> BoxFuture<'_, bool> {
+        // The in-process fixture has no external child or background I/O.
+        Box::pin(async move { self.stop().await.is_ok() })
+    }
+
     fn take_stream_usage(&self, session_id: &str) -> Option<UsageInfo> {
         let mut state = self.state.lock().ok()?;
         if state
