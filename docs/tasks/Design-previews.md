@@ -18,6 +18,20 @@ missing, and queues one generation job in the same transaction. Opening a draft 
 generation. A paused or single-task loop holds the job without a worker command or budget
 reservation. Resuming all tasks also permits unrelated work in that project.
 
+## Designer model selection
+
+The supervisor resolves the Designer model from the linked task's team role, then the
+project role. Without an override, the worker uses its configured default. A prescribed
+model travels on the worker command. The worker must advertise `design-model-v1` and,
+when it reports a model catalog, an exact match or the corresponding unqualified model.
+`designer_model_unavailable` means that no eligible generation worker can use this
+selection. Check the worker registration before starting another study.
+
+The server checks the selection again before issuing the lease. A changed selection
+requires a new generation. A rejected preflight creates no usage record when the worker
+confirms that no session started and reports no conflicting evidence. Usage already
+observed during a failed session is retained.
+
 ## Diagnose before retrying
 
 - Inspect the current job via `GET …/design/studies/{study_id}/generations`.

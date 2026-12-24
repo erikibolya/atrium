@@ -304,6 +304,12 @@ Tasks:
   history in Chrome against a real worker and PostgreSQL. Only the model response is scripted.
   The sanitizer now consumes the closing delimiter of HTML/SVG declarations so the artifact
   store can identify documents by their bytes.
+- [x] **Existing Studio drafts (local)**: start generation explicitly with a non-empty brief,
+  create a missing first round once, distinguish paused and restricted loops, and reload
+  variants that arrived during the initial read.
+- [x] **Designer model (local)**: pin the effective role model at dispatch, require compatible
+  workers and check the selection again at claim. Reject unavailable models before prompting
+  without charging the project or retrying with a different model.
 - [ ] **Studio deployment validation**: verify migrated studies, the packaged renderer,
   active worker capabilities and authorized provider access on the deployment before closing
   the operational task. Keep review and approval human-only.
@@ -478,6 +484,11 @@ Tasks:
 - [x] **Prepared task verification (local)**: [admit one local commit](tasks/verify-existing.md)
   atomically with a restricted resume. Verify and review without a builder, require human
   approval, and check both Git heads, the target and the project check through merge and recovery.
+- [x] **Lost verification lease (local)**: only the original executor can release its clean
+  checkout after the verifier has exited and any reviewer runtime has confirmed shutdown.
+  Keep the branch and both commits. Preserve modified, locked and replaced checkouts.
+- [x] **Reviewer authorization (local)**: distinguish reservation denial, infrastructure outage,
+  lease loss and revocation. Honor server backoff even on cancelled usage reports.
 - [x] **Single-task repair (local, scripted models)**: verify a correction after feedback and
   stop after two identical rejections. Exercise the worker, server and Git without a remote.
 - [x] **Upgrade of queued tasks (local)**: migrate a paused queue from version 45, adopt one
