@@ -450,6 +450,9 @@ Tasks:
   channel manifest, installer and checksums without installing it. See [desktop release](release/desktop.md).
 - [x] **Restart protection (local)**: preserve model defaults across Settings tabs, veto
   restart with pending inline edits or a missing reply, and block deep links while frozen.
+- [x] **Incomplete updates (local)**: recover a lost install reply using the native result
+  for that window and offer. Keep the editor locked during handoff. Protect Brief creation,
+  feedback, links, conversions and diagram labels across navigation and restart checks.
 - [x] **Settings theme picker (local)**: verify pointer hits, keyboard selection and
   persisted appearance after reloading in Chrome. See [the regression record](tasks/theme-picker.md).
 - [x] **Workstation preflight (local)**: verify a published release by exact tag, version and
@@ -487,6 +490,8 @@ Tasks:
 - [x] **Lost verification lease (local)**: only the original executor can release its clean
   checkout after the verifier has exited and any reviewer runtime has confirmed shutdown.
   Keep the branch and both commits. Preserve modified, locked and replaced checkouts.
+  Let a replacement on the same worker wait for cleanup even when heartbeat reports
+  cancellation first. Allow time for final reviewer usage and confirmed termination.
 - [x] **Reviewer authorization (local)**: distinguish reservation denial, infrastructure outage,
   lease loss and revocation. Honor server backoff even on cancelled usage reports.
 - [x] **Single-task repair (local, scripted models)**: verify a correction after feedback and
