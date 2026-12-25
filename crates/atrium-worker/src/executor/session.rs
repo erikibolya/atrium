@@ -310,6 +310,20 @@ async fn run_prompt_session_inner(
         agent: request.agent.clone(),
         model: request.model.clone(),
     };
+    if request.source == "reviewer"
+        && request
+            .role
+            .as_ref()
+            .is_some_and(|(role, _)| role == "orchestrator")
+        && !health.version.starts_with("2.")
+    {
+        return Err(error_failure(
+            OpenCodeError::config("Review diagnosis requires verified V2 inspection permissions."),
+            None,
+            None,
+            started,
+        ));
+    }
     if health.version.starts_with("2.")
         && let Some((role, read_only)) = &request.role
     {

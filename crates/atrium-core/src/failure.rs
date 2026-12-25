@@ -445,14 +445,21 @@ pub fn agent_error_failure_reason(code: Option<&str>, message: &str) -> FailureR
 
 /// Classifies a failure reason together with optional feedback.
 ///
-/// A `VerifyFailed` reason whose feedback contains an `MSB3026`/`MSB3027` lock marker or a
-/// missing-executable/toolchain marker (case-insensitive) is infrastructure: the task never got a
-/// fair verify attempt. Every other reason keeps its base [`FailureReason::class`].
+/// A `VerifyFailed` reason with an `MSB3026`/`MSB3027` lock, a missing toolchain or
+/// PostgreSQL shared memory exhaustion is infrastructure. Every other reason keeps
+/// its base [`FailureReason::class`].
 #[must_use]
 pub fn classify_failure(reason: FailureReason, feedback: Option<&str>) -> FailureClass {
     if reason == FailureReason::VerifyFailed
         && feedback.is_some_and(|text| {
-            contains_msb_lock_marker(text) || contains_missing_toolchain_marker(text)
+            contains_msb_lock_marker(text)
+                || contains_missing_toolchain_marker(text)
+                || text.lines().any(|line| {
+                    line.split_once("could not resize shared memory segment \"/PostgreSQL.")
+                        .is_some_and(|(_, detail)| {
+                            detail.contains("bytes: No space left on device")
+                        })
+                })
         })
     {
         FailureClass::Infrastructure

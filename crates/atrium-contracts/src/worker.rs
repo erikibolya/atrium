@@ -1946,6 +1946,38 @@ impl Validate for RunTaskAgentConfig {
     }
 }
 
+/// Read-only diagnosis of a second review rejection. Neither outcome grants approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosisAction {
+    /// A concrete correction for the builder, subject to normal retry gates.
+    Repair,
+    /// The missing evidence must come from outside the worktree.
+    ExternalDependency,
+}
+
+/// Bounded, untrusted advice carried in the review rejection diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewDiagnosis {
+    /// Recommended next step.
+    pub action: DiagnosisAction,
+    /// Reproduction and correction, or the exact missing evidence.
+    pub guidance: String,
+}
+
+impl ReviewDiagnosis {
+    /// Never accept positional arrays, unknown actions, empty or oversized advice.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        if !raw.trim_start().starts_with('{') {
+            return None;
+        }
+        let advice: Self = serde_json::from_str(raw).ok()?;
+        (!advice.guidance.trim().is_empty() && advice.guidance.len() <= 2_000).then_some(advice)
+    }
+}
+
 /// Payload for `kind = run_task`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1986,6 +2018,9 @@ pub struct RunTaskPayload {
     /// Resolved independent reviewer agent/role instructions/model selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<RunTaskAgentConfig>,
+    /// Optional read-only orchestrator for a consecutive rejection, under the reviewer budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_diagnosis: Option<RunTaskAgentConfig>,
 }
 
 impl Validate for RunTaskPayload {
@@ -2069,19 +2104,45 @@ impl Validate for RunTaskPayload {
                 issues.push(issue);
             }
         }
-        if let Some(implementation) = &self.implementation {
-            for mut issue in implementation.validation_issues() {
-                issue.path = format!("/implementation{}", issue.path);
-                issues.push(issue);
-            }
-        }
-        if let Some(reviewer) = &self.reviewer {
-            for mut issue in reviewer.validation_issues() {
-                issue.path = format!("/reviewer{}", issue.path);
-                issues.push(issue);
-            }
-        }
+        self.validate_phase_configs(&mut issues);
         issues
+    }
+}
+
+impl RunTaskPayload {
+    fn validate_phase_configs(&self, issues: &mut Vec<ValidationIssue>) {
+        for (name, selection) in [
+            ("implementation", &self.implementation),
+            ("reviewer", &self.reviewer),
+            ("review_diagnosis", &self.review_diagnosis),
+        ] {
+            if let Some(config) = selection {
+                for mut issue in config.validation_issues() {
+                    issue.path = format!("/{name}{}", issue.path);
+                    issues.push(issue);
+                }
+            }
+        }
+        if let Some(config) = &self.review_diagnosis
+            && (config.role_key.as_deref() != Some(crate::orchestrator::ORCHESTRATOR_ROLE_KEY)
+                || config
+                    .model
+                    .as_deref()
+                    .is_none_or(|model| model.trim().is_empty())
+                || config.model != self.reviewer_model
+                || self.reviewer.as_ref().and_then(|r| r.model.as_ref()) != config.model.as_ref()
+                || self.verify_existing_sha.is_some()
+                || self.feedback.failure_reason != Some(FailureReason::ReviewRejected)
+                || self.feedback.previous_feedback.is_none()
+                || self.project.review_policy != MergePolicy::FullAutonomy
+                || self.task.kind != TaskKind::Implementation)
+        {
+            issues.push(ValidationIssue::body(
+                "/review_diagnosis",
+                "invalid_format",
+                "Diagnosis requires an autonomous review retry on the same configured model.",
+            ));
+        }
     }
 }
 

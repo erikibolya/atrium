@@ -9,9 +9,9 @@ use atrium_contracts::common::{Metadata, TokenUsage};
 use atrium_contracts::domain::{ReviewVerdict, TaskKind as WireTaskKind};
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{
-    AgentRunStats, CommandResultPayload, CommitSummary as WireCommitSummary, ReviewerOutcome,
-    RunTaskAgentConfig, RunTaskModelSource, RunTaskPayload, RunTaskResult, VerifyEvidence,
-    is_protected_branch,
+    AgentRunStats, CommandResultPayload, CommitSummary as WireCommitSummary, ReviewDiagnosis,
+    ReviewerOutcome, RunTaskAgentConfig, RunTaskModelSource, RunTaskPayload, RunTaskResult,
+    VerifyEvidence, is_protected_branch,
 };
 use atrium_core::prompt::{
     EvidenceItem, EvidenceKind, PromptCaps, insert_reviewer_evidence_with_redaction,
@@ -1453,6 +1453,9 @@ pub(super) async fn execute(
                 if findings_count > MAX_FINDINGS_DIAGNOSTIC {
                     failure = failure.with_diagnostic("findings_truncated", json!(true), &redactor);
                 }
+                if let Some(advice) = trace.diagnosis {
+                    failure = failure.with_diagnostic("review_diagnosis", json!(advice), &redactor);
+                }
                 acc.summary = Some(redactor.text("Run failed: reviewer rejected the run.", 4000));
                 finish_failure(
                     context,
@@ -1477,12 +1480,14 @@ pub(super) struct ReviewTrace {
     attempted: bool,
     session_ids: Vec<String>,
     model: Option<String>,
+    // Advice never replaces the reviewer's identity, findings or verdict.
+    diagnosis: Option<ReviewDiagnosis>,
     pub(super) meter: super::quota::ReviewMeter,
     // Both the initial session and any format correction must have stopped.
     pub(super) unconfirmed_stop: bool,
 }
 
-/// One review, at most one formatting correction. Both calls share the original evidence,
+/// One review, at most one formatting correction and one optional diagnosis. Calls share the
 /// deadline and verified head. Only a *successful*, non-mutating session with invalid JSON
 /// qualifies; a real rejection, timeout, model error or revoked lease is never reformatted.
 #[allow(clippy::too_many_lines)]
@@ -1521,52 +1526,72 @@ async fn checked_review(
         )
     };
     let mut correction = None;
+    let mut diagnosis: Option<(super::review::ParsedVerdict, String)> = None;
     loop {
         if context.cancellation.is_cancelled() {
             return Err(cancelled());
         }
         if let Some(gate) = &context.phase_budget_gate {
-            let remaining = limit.checked_sub(started.elapsed()).ok_or_else(timeout)?;
+            let remaining = limit.saturating_sub(started.elapsed());
             let authorization = tokio::select! {
                 biased;
                 () = context.cancellation.cancelled() => return Err(cancelled()),
-                () = tokio::time::sleep(remaining) => return Err(timeout()),
+                () = tokio::time::sleep(remaining) => return diagnosis.map(|(v, _)| v).ok_or_else(timeout),
                 result = gate.authorize_phase("reviewer") => result,
             };
+            if authorization.is_err()
+                && let Some((verdict, _)) = diagnosis
+            {
+                return Ok(verdict);
+            }
             authorization
                 .map_err(|reason| phase_authorization_failure("reviewer", reason, redactor))?;
         }
-        let remaining = limit
-            .checked_sub(started.elapsed())
-            .filter(|time| !time.is_zero())
-            .ok_or_else(timeout)?;
+        let remaining = limit.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return diagnosis.map(|(v, _)| v).ok_or_else(timeout);
+        }
+        let diagnostic_config = diagnosis.as_ref().and(payload.review_diagnosis.as_ref());
+        let next_prompt = diagnosis.as_ref().map_or_else(
+            || correction.as_deref().unwrap_or(prompt),
+            |(_, prompt)| prompt.as_str(),
+        );
         trace.attempted = true;
         let result = run_reviewer_phase(
             provider,
             context,
             payload,
             prepared,
-            correction.as_deref().unwrap_or(prompt),
+            next_prompt,
             identity,
-            remaining,
+            if diagnosis.is_some() {
+                remaining.min(Duration::from_secs(120))
+            } else {
+                remaining
+            },
             redactor,
             trace,
+            diagnostic_config,
         )
         .await;
         let (session_id, stats) = match &result {
             Ok(success) => (Some(&success.session_id), Some(&success.stats)),
             Err(error) => (error.session_id.as_ref(), error.stats.as_ref()),
         };
-        if let Some(id) = session_id {
+        if diagnosis.is_none()
+            && let Some(id) = session_id
+        {
             trace.session_ids.push(redactor.text(id, 512));
         }
         // A preflight failure did not start a billable session. In particular,
         // a rejected correction must not make the first review's totals partial.
         // A started session without counters still contributes unknown usage.
         if session_id.is_some() || stats.is_some() {
-            trace.model = stats
-                .and_then(|stats| stats.model.as_deref())
-                .map(|model| redactor.text(model, 256));
+            if diagnosis.is_none() {
+                trace.model = stats
+                    .and_then(|stats| stats.model.as_deref())
+                    .map(|model| redactor.text(model, 256));
+            }
             acc.record_phase_usage("reviewer", stats);
         }
 
@@ -1577,7 +1602,7 @@ async fn checked_review(
         }
         // A pinned checkout cannot be inspected, accepted or given to another
         // paid session until the previous reviewer has relinquished it.
-        if trace.unconfirmed_stop && acc.pin.is_some() {
+        if trace.unconfirmed_stop && (acc.pin.is_some() || diagnosis.is_some()) {
             return Err(match result {
                 Err(error) => reviewer_failure_from_session(&error, redactor),
                 Ok(_) => ExecFailure::new(
@@ -1611,8 +1636,39 @@ async fn checked_review(
             .with_diagnostic("stage", json!("reviewer"), redactor)
             .with_diagnostic("dirty_tree", json!(tree.dirty), redactor));
         }
+        if let Some((verdict, _)) = diagnosis {
+            // Optional analysis can fail or return unusable data. Keep the
+            // independently established rejection and account for every call.
+            trace.diagnosis = result
+                .as_ref()
+                .ok()
+                .filter(|s| !trace.session_ids.contains(&s.session_id))
+                .and_then(|s| ReviewDiagnosis::parse(&s.summary));
+            events
+                .signal(
+                    if trace.diagnosis.is_some() {
+                        "info"
+                    } else {
+                        "warn"
+                    },
+                    "orchestrator.review_diagnosis",
+                    json!({"action":trace.diagnosis.as_ref().map(|d| d.action),
+                       "session_id":session_id.map(|id| redactor.text(id, 512))}),
+                )
+                .await;
+            return Ok(verdict);
+        }
         let success = result.map_err(|error| reviewer_failure_from_session(&error, redactor))?;
         match super::review::parse_reviewer_verdict(&success.summary, redactor) {
+            Ok(verdict)
+                if verdict.verdict == ReviewVerdict::Reject
+                    && payload.review_diagnosis.is_some()
+                    && !trace.unconfirmed_stop
+                    && context.phase_budget_gate.is_some() =>
+            {
+                let prompt = super::review::diagnosis_prompt(payload, &verdict, redactor);
+                diagnosis = Some((verdict, prompt));
+            }
             Ok(verdict) => return Ok(verdict),
             Err(message) if correction.is_none() => {
                 correction = Some(super::review::correction_prompt(
@@ -2081,14 +2137,19 @@ async fn run_reviewer_phase(
     timeout: Duration,
     redactor: &ExecRedactor,
     trace: &mut ReviewTrace,
+    diagnosis: Option<&RunTaskAgentConfig>,
 ) -> Result<SessionSuccess, SessionFailure> {
-    let run_dir =
-        prepare_run_dir(context, "reviewer", redactor).map_err(|failure| SessionFailure {
-            error: crate::opencode::OpenCodeError::config(failure.message),
-            session_id: None,
-            stats: None,
-            duration_ms: 0,
-        })?;
+    let (stage, role) = if diagnosis.is_some() {
+        ("review_diagnosis", "orchestrator")
+    } else {
+        ("reviewer", "reviewer")
+    };
+    let run_dir = prepare_run_dir(context, stage, redactor).map_err(|failure| SessionFailure {
+        error: crate::opencode::OpenCodeError::config(failure.message),
+        session_id: None,
+        stats: None,
+        duration_ms: 0,
+    })?;
     let runtime = match create_runtime(
         provider,
         context,
@@ -2110,23 +2171,23 @@ async fn run_reviewer_phase(
         }
     };
     let selection = resolve_phase_selection(
-        payload.reviewer.as_ref(),
+        diagnosis.or(payload.reviewer.as_ref()),
         payload.reviewer_model.as_deref(),
         None,
         context.services.opencode_config().model.as_deref(),
-        Some("reviewer"),
-        Some("reviewer"),
+        Some(role),
+        Some(role),
     );
     let request = SessionRequest {
         working_directory: prepared.path.clone(),
         run_root: run_dir.clone(),
-        title: format!("run:{}:reviewer", identity.run_id),
+        title: format!("run:{}:{stage}", identity.run_id),
         prompt: reviewer_prompt.to_owned(),
         model: selection.effective_model.clone(),
         timeout,
         source: "reviewer",
         agent: selection.agent_name.clone(),
-        role: Some(("reviewer".to_owned(), true)),
+        role: Some((role.to_owned(), true)),
     };
     let result = run_prompt_session(
         &runtime,

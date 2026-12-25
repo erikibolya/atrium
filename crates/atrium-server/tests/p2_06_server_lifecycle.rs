@@ -2151,6 +2151,50 @@ async fn infrastructure_failures_use_infra_budget_and_respect_core_classificatio
             .await
             .unwrap();
     assert_eq!(reclass_decisions, 1);
+    // The failed worker command contains a generic error. Only its actual
+    // verify output identifies an exhausted PostgreSQL shared memory segment.
+    let retry = claim_next(&service, worker, project, at(11), &[CommandKind::RunTask]).await;
+    assert_eq!(retry.command.task_id, Some(reclass_task));
+    let mut result = verify_failure_result(
+        "verify.sh",
+        r#"could not resize shared memory segment "/PostgreSQL.123" to 33554432 bytes: No space left on device"#,
+    );
+    result.failure = Some(RunTaskFailure {
+        reason: atrium_contracts::domain::FailureReason::VerifyFailed,
+        classification: ProtocolFailureClass::Task,
+        message: "Verify exited with 101".into(),
+        diagnostics: serde_json::Map::new(),
+        retryable: false,
+    });
+    complete_run_task(
+        &service,
+        &hook,
+        &retry,
+        CommandCompletionStatus::Failed,
+        Some(result),
+        Some(CommandError {
+            code: "verify_failed".into(),
+            classification: ProtocolFailureClass::Task,
+            message: "Verify exited with 101".into(),
+            details: serde_json::Map::new(),
+            retryable: false,
+        }),
+        None,
+        Vec::new(),
+        at(12),
+    )
+    .await
+    .unwrap();
+    let saved: (String, i32, i32, i64, String) = sqlx::query_as(
+        "SELECT t.status,t.attempts_used,t.infra_attempts,
+          (SELECT count(*) FROM review_decisions WHERE task_id=t.id),r.failure_class
+         FROM tasks t JOIN runs r ON r.task_id=t.id WHERE r.id=$1",
+    )
+    .bind(retry.run.unwrap().id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, ("ready".into(), 1, 1, 1, "infrastructure".into()));
     db.cleanup().await.expect("cleanup");
 }
 

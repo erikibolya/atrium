@@ -14522,6 +14522,17 @@
             "$ref": "#/components/schemas/RunTaskProject",
             "description": "Project settings/default branch/verify/review policy."
           },
+          "review_diagnosis": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunTaskAgentConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional read-only orchestrator for a consecutive rejection, under the reviewer budget."
+          },
           "reviewer": {
             "anyOf": [
               {

@@ -187,6 +187,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn diagnosis_restricts_even_a_writable_profile_to_inspection() {
+        let server = FakeOpenCodeServer::start(FakeServerConfig::default())
+            .await
+            .unwrap();
+        let client = OpenCodeClient::new(OpenCodeConfig::new(server.base_url())).unwrap();
+        let cancel = CancelToken::new();
+        let request = CreateSessionRequest {
+            working_directory: "/fixture".into(),
+            title: "run:fixture:review_diagnosis".into(),
+            agent: Some("build".into()),
+            model: None,
+        };
+        client
+            .resolve_role_agent(&request, "orchestrator", true, &cancel)
+            .await
+            .unwrap();
+        client.create_session(&request, &cancel).await.unwrap();
+        let requests = server.requests();
+        let create = requests.iter().find(|r| r.path == "/api/session").unwrap();
+        let body: Value = serde_json::from_str(&create.body).unwrap();
+        let permissions = body["permissions"].as_array().unwrap();
+        assert_eq!(
+            permissions[0],
+            json!({"action":"*","resource":"*","effect":"deny"})
+        );
+        assert!(
+            permissions
+                .iter()
+                .filter(|p| p["effect"] == "allow")
+                .all(|p| INSPECTION.contains(&p["action"].as_str().unwrap()))
+        );
+    }
+
+    #[tokio::test]
     async fn unsupported_readback_fails_closed_and_an_outage_stays_infrastructure() {
         for status in [404, 503] {
             let server = FakeOpenCodeServer::start(FakeServerConfig {

@@ -159,6 +159,29 @@ fn lock_marker_detection_is_case_insensitive_and_marker_specific() {
 }
 
 #[test]
+fn postgres_shared_memory_exhaustion_refunds_only_failed_verification() {
+    let message = r#"database migration failed: could not resize shared memory segment "/PostgreSQL.123" to 33554432 bytes: No space left on device"#;
+    assert!(is_infrastructure(
+        FailureReason::VerifyFailed,
+        Some(message)
+    ));
+    assert!(!is_infrastructure(
+        FailureReason::ReviewRejected,
+        Some(message)
+    ));
+    for ordinary in [
+        "assertion failed: No space left on device",
+        "could not resize shared memory segment: invalid argument",
+        "could not resize shared memory segment \"/PostgreSQL.123\"\nNo space left on device",
+    ] {
+        assert!(is_task_attributable_failure(
+            FailureReason::VerifyFailed,
+            Some(ordinary)
+        ));
+    }
+}
+
+#[test]
 fn verify_failed_with_lock_feedback_is_reclassified_as_infrastructure() {
     for feedback in [
         "error MSB3026: Could not copy \"obj\\x.dll\"",

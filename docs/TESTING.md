@@ -5,6 +5,15 @@ feature without an automated test; no bug fix without a regression test that fai
 
 ## Test layers
 
+- Review retries: `at_s02_worker_server_e2e.rs` (`self_repair_*`) drives the
+  selected loop through worker HTTP, PostgreSQL and Git. It checks structured
+  reviewer findings beyond 2 KiB in the next builder prompt, independent review
+  after repair, diagnosis usage, repeated and changed signatures, invalid
+  advice, external evidence, a hard attempt ceiling and the actual merge.
+  `failure_and_attempts.rs` and `p2_06_server_lifecycle.rs` distinguish PostgreSQL
+  shared memory exhaustion from ordinary failures and check the persisted refund.
+  `diagnosis_restricts_even_a_writable_profile_to_inspection` inspects the actual
+  session permissions sent to the OpenCode test server.
 - `node --test scripts/legacy-import/tests/*.test.mjs` verifies deterministic planning,
   redaction, output and tamper detection from a clean checkout. The synthetic verification
   log and JSON artifacts must match the byte counts and hashes in the fixture exports.

@@ -501,6 +501,7 @@ pub fn run_task_payload_with(
         attachments: Vec::new(),
         implementation: None,
         reviewer: None,
+        review_diagnosis: None,
     }
 }
 

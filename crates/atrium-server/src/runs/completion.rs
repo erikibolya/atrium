@@ -7,8 +7,10 @@
 //! Identical duplicate result submissions replay the stored outcome without re-running the hook.
 
 use atrium_contracts::domain::ReviewVerdict as WireReviewVerdict;
+use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{
-    CommandError, ReviewerOutcome, RunTaskFailure, RunTaskResult, is_protected_branch,
+    CommandError, ReviewDiagnosis, ReviewerOutcome, RunTaskFailure, RunTaskResult,
+    is_protected_branch,
 };
 use atrium_core::{
     FailureReason, ReviewFeedbackLimits, ReviewVerdict, RunFailureClassifier, RunStatus, TaskKind,
@@ -96,6 +98,34 @@ fn wire_findings_to_core(
     findings: &[atrium_contracts::domain::ReviewFinding],
 ) -> Vec<atrium_core::ReviewFinding> {
     findings.iter().cloned().map(Into::into).collect()
+}
+
+// Workers return a typed *failed* command for a genuine rejection. Accept only the
+// negative verdict here; a failed command can never reach the approval path.
+fn verified_rejection<'a>(
+    parsed: &'a ParsedStoredResult,
+    task: &TaskRecord,
+    project: &ProjectReviewSettings,
+) -> Option<&'a ReviewerOutcome> {
+    let result = parsed.run_task.as_ref()?;
+    let reviewer = result.reviewer.as_ref()?;
+    let verify = result.verify.as_ref()?;
+    (parsed.status == CommandCompletionStatus::Failed
+        && task.kind == TaskKind::Implementation
+        && FailureReason::from(result.failure.as_ref()?.reason) == FailureReason::ReviewRejected
+        && !result.dirty_tree
+        && verification_command_matches(Some(result), project.verify_command.as_deref())
+        && !verify.timed_out
+        && verify.exit_code == Some(0)
+        && reviewer.verdict == Some(WireReviewVerdict::Reject)
+        && reviewer.failure.is_none()
+        && reviewer.validate().is_ok()
+        && (!reviewer.findings.is_empty()
+            || reviewer
+                .feedback
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())))
+    .then_some(reviewer)
 }
 
 fn merge_task_branch(run: &RunRecord, task: &TaskRecord) -> String {
@@ -336,6 +366,18 @@ impl RunsCompletionHook {
         let result = parsed.run_task.as_ref();
 
         if parsed.status != CommandCompletionStatus::Succeeded {
+            if let Some(reviewer) = verified_rejection(parsed, &task, &project) {
+                let diagnosis = result
+                    .and_then(|r| r.failure.as_ref())
+                    .and_then(|f| f.diagnostics.get("review_diagnosis"))
+                    .and_then(|v| ReviewDiagnosis::parse(&v.to_string()))
+                    .filter(|_| project.review_policy == atrium_core::MergePolicy::FullAutonomy);
+                return self
+                    .handle_reviewer_rejection(
+                        tx, &run, &task, &project, reviewer, diagnosis, actor, now,
+                    )
+                    .await;
+            }
             if let Some(failure) = result.and_then(|result| result.failure.as_ref()) {
                 self.dispatch_task_failure(
                     tx,
@@ -671,46 +713,10 @@ impl RunsCompletionHook {
                 "reviewer error verdict should have blocked earlier",
             )),
             WireReviewVerdict::Reject => {
-                let findings = wire_findings_to_core(&reviewer.findings);
-                let feedback_text = reviewer
-                    .feedback
-                    .clone()
-                    .or_else(|| reviewer.summary.clone());
-                let signature = SignatureEvidence {
-                    verdict: ReviewVerdict::Reject,
-                    error_code: None,
-                    summary: reviewer.summary.clone(),
-                    error: None,
-                    feedback: reviewer.feedback.clone(),
-                };
-                apply_rejection_gate_in_tx(
-                    tx,
-                    RejectionGateContext {
-                        run_id: run.id,
-                        task_id: task.id,
-                        source: ReviewDecisionSource::ReviewerAgent,
-                        actor_account_id: None,
-                        decision_verdict: ReviewDecisionVerdict::Reject,
-                        feedback: feedback_text.clone(),
-                        findings,
-                        signature,
-                        failure_reason: FailureReason::ReviewRejected,
-                        failure_feedback: feedback_text,
-                        policy_snapshot: json!({
-                            "decision": "reviewer_reject",
-                            "review_policy": merge_policy_label(project.review_policy),
-                            "task_kind": task.kind.as_str(),
-                            "verify_exit_code": verify.exit_code,
-                            "reviewer_session_id": reviewer.session_id.as_deref().map(|id| redact_bounded(id, 512)),
-                            "reviewer_summary": reviewer.summary.as_deref().map(|text| redact_bounded(text, 2_000)),
-                        }),
-                        limits: self.config.feedback_limits,
-                        actor,
-                        now,
-                    },
+                self.handle_reviewer_rejection(
+                    tx, &run, &task, &project, reviewer, None, actor, now,
                 )
-                .await?;
-                Ok(())
+                .await
             }
             WireReviewVerdict::Approve => {
                 self.handle_reviewer_approval(
@@ -728,6 +734,64 @@ impl RunsCompletionHook {
                 .await
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_reviewer_rejection(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        run: &RunRecord,
+        task: &TaskRecord,
+        project: &ProjectReviewSettings,
+        reviewer: &ReviewerOutcome,
+        diagnosis: Option<ReviewDiagnosis>,
+        actor: QueueActor,
+        now: OffsetDateTime,
+    ) -> Result<(), QueueError> {
+        let feedback = reviewer
+            .feedback
+            .clone()
+            .or_else(|| reviewer.summary.clone());
+        let mut policy = json!({
+            "decision": "reviewer_reject",
+            "review_policy": merge_policy_label(project.review_policy),
+            "task_kind": task.kind.as_str(),
+            "verify_exit_code": 0,
+            "reviewer_session_id": reviewer.session_id.as_deref().map(|id| redact_bounded(id, 512)),
+            "reviewer_summary": reviewer.summary.as_deref().map(|text| redact_bounded(text, 2_000)),
+        });
+        // Advice is separate from the signature: rewording it must not buy another retry.
+        if let Some(mut advice) = diagnosis {
+            advice.guidance = redact_bounded(&advice.guidance, 2_000);
+            policy["review_diagnosis"] = json!(advice);
+        }
+        apply_rejection_gate_in_tx(
+            tx,
+            RejectionGateContext {
+                run_id: run.id,
+                task_id: task.id,
+                source: ReviewDecisionSource::ReviewerAgent,
+                actor_account_id: None,
+                decision_verdict: ReviewDecisionVerdict::Reject,
+                feedback: feedback.clone(),
+                findings: wire_findings_to_core(&reviewer.findings),
+                signature: SignatureEvidence {
+                    verdict: ReviewVerdict::Reject,
+                    error_code: None,
+                    summary: reviewer.summary.clone(),
+                    error: None,
+                    feedback: reviewer.feedback.clone(),
+                },
+                failure_reason: FailureReason::ReviewRejected,
+                failure_feedback: feedback,
+                policy_snapshot: policy,
+                limits: self.config.feedback_limits,
+                actor,
+                now,
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

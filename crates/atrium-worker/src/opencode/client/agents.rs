@@ -74,10 +74,10 @@ impl OpenCodeClient {
         read_only: bool,
         cancel: &CancelToken,
     ) -> OpenCodeResult<Option<String>> {
-        let review = read_only && role == "reviewer";
+        let review = read_only && matches!(role, "reviewer" | "orchestrator");
         let requested = match request.agent.as_deref() {
             Some(requested) => requested,
-            None if review => "reviewer",
+            None if review => role,
             None => return Ok(None),
         };
         let directory = request

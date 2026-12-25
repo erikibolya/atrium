@@ -835,14 +835,44 @@ impl OpenCodeRuntime for CappedEventRuntime {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repair {
+    Approved,
+    Repeated,
+    NewFinding,
+    InvalidDiagnosis,
+    External,
+    Limit,
+}
+
 #[tokio::test]
 async fn self_repair_reuses_feedback_verifies_twice_and_merges_only_the_approved_commit() {
-    Box::pin(exercise_self_repair(false)).await;
+    Box::pin(exercise_self_repair(Repair::Approved)).await;
 }
 
 #[tokio::test]
 async fn self_repair_repeated_rejection_stops_without_a_third_attempt_or_merge() {
-    Box::pin(exercise_self_repair(true)).await;
+    Box::pin(exercise_self_repair(Repair::Repeated)).await;
+}
+
+#[tokio::test]
+async fn self_repair_orchestrator_routes_a_new_case_to_the_builder_and_review_stays_independent() {
+    Box::pin(exercise_self_repair(Repair::NewFinding)).await;
+}
+
+#[tokio::test]
+async fn self_repair_invalid_diagnosis_cannot_approve_or_erase_a_rejection() {
+    Box::pin(exercise_self_repair(Repair::InvalidDiagnosis)).await;
+}
+
+#[tokio::test]
+async fn self_repair_missing_evidence_stops_the_selected_loop() {
+    Box::pin(exercise_self_repair(Repair::External)).await;
+}
+
+#[tokio::test]
+async fn self_repair_progress_never_extends_a_selected_task_limit() {
+    Box::pin(exercise_self_repair(Repair::Limit)).await;
 }
 
 async fn scoped_repair(app: &TestApp, slug: &str) -> (Uuid, Uuid, Uuid, Uuid) {
@@ -884,43 +914,87 @@ async fn scoped_repair(app: &TestApp, slug: &str) -> (Uuid, Uuid, Uuid, Uuid) {
     (owner, project, task, other)
 }
 
-async fn exercise_self_repair(stalled: bool) {
+async fn exercise_self_repair(case: Repair) {
     type RunOutcome = (String, Option<String>, Option<i32>, Option<String>);
+    let third = case == Repair::NewFinding;
+    let diagnosed = case != Repair::Approved;
+    let stalled = diagnosed && !third;
     let Some(db) = migrated_test_db_or_skip("self_repair_loop").await else {
         return;
     };
     let app = TestApp::new(&db);
     let pool = db.pool();
     let (owner, project, task, other) = scoped_repair(&app, "self-repair").await;
+    if case == Repair::Limit {
+        sqlx::query("UPDATE tasks SET max_attempts=2 WHERE id=$1")
+            .bind(task)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
     let token = create_agent_token(pool, owner, &[project], WORKER_SCOPES).await;
     let server = LiveServer::spawn(app.router.clone()).await;
     let fixture = WorkerFixture::new(project, &token);
     let repo = fixture.repo_root.join(project.to_string());
-    let feedback = "Replace the placeholder with the verified answer of 42.";
+    let feedback = "Replace the placeholder.";
+    let finding = "For an empty input, return 42 instead of 0; add assert_eq!(answer(), 42).";
     let rejection = json!({
         "verdict": "reject", "summary": feedback, "feedback": feedback,
-        "findings": [{"file":"src/lib.rs", "line":1, "severity":"major", "message":feedback}]
+        "findings": [
+            {"file":"src/lib.rs", "line":1, "severity":"minor", "message":"boundary case. ".repeat(160).trim()},
+            {"file":"src/lib.rs", "line":1, "severity":"major", "message":finding}
+        ]
     });
+    let second_finding = "The exported answer is missing the documented type annotation.";
+    let mut second = rejection.clone();
+    if matches!(case, Repair::NewFinding | Repair::Limit | Repair::External) {
+        second["findings"][1]["message"] = json!(second_finding);
+    }
+    let advice = "Check the public signature with let _: u32 = answer();";
+    let diagnosis = match case {
+        Repair::InvalidDiagnosis => approve_json(),
+        Repair::External => json!({"action":"external_dependency","guidance":"Owner must supply the actual signed report."}).to_string(),
+        _ => json!({"action":"repair","guidance":advice}).to_string(),
+    };
     let final_code = if stalled {
         "pub fn answer() -> u32 { 0 } // still a placeholder\n"
     } else {
         "pub fn answer() -> u32 { 42 }\n"
     };
-    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+    let mut scripts = vec![
         s02_agent_script("Initial implementation.")
             .with_usage(23, 7, 45)
             .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 0 }\n"),
         s02_reviewer_script(rejection.to_string()).with_usage(11, 3, 5),
         s02_agent_script("Fixed based on feedback.")
             .with_usage(27, 8, 39)
-            .with_file_edit("src/lib.rs", final_code),
-        s02_reviewer_script(if stalled {
-            rejection.to_string()
+            .with_file_edit(
+                "src/lib.rs",
+                if third {
+                    "pub fn answer() -> i32 { 42 }\n"
+                } else {
+                    final_code
+                },
+            ),
+        s02_reviewer_script(if diagnosed {
+            second.to_string()
         } else {
             approve_json()
         })
         .with_usage(10, 4, 17),
-    ]));
+    ];
+    if diagnosed {
+        scripts.push(s02_reviewer_script(diagnosis).with_usage(7, 3, 11));
+    }
+    if third {
+        scripts.push(
+            s02_agent_script("Updated return type.")
+                .with_usage(13, 3, 13)
+                .with_file_edit("src/lib.rs", final_code),
+        );
+        scripts.push(s02_reviewer_script(approve_json()).with_usage(6, 2, 7));
+    }
+    let fake = Arc::new(FakeRuntime::with_scripts(scripts).with_version("2.5.1"));
     let executor = Arc::new(AtriumExecutor::with_runtime(fake.clone()));
     let runtime = WorkerRuntime::new(
         fixture.config_with_lease_ttl(&server.url, "60000"),
@@ -982,7 +1056,7 @@ async fn exercise_self_repair(stalled: bool) {
         restricted,
         ("paused".to_owned(), task, "ready".to_owned(), 0, 0)
     );
-    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes.len(), if third { 3 } else { 2 });
     assert_eq!(
         outcomes[0],
         (
@@ -1012,33 +1086,85 @@ async fn exercise_self_repair(stalled: bool) {
               (SELECT count(DISTINCT feedback_signature) FROM review_decisions WHERE task_id=$1 AND verdict='reject')
              FROM tasks WHERE id=$1"
         ).bind(task).fetch_one(pool).await.unwrap();
-        assert_eq!(saved, ("same_signature".into(), 2, 2, 2, 1));
+        let expected = match case {
+            Repair::External => ("external_dependency".into(), 1, 2, 2, 2),
+            Repair::Limit => ("agent_budget".into(), 1, 2, 2, 2),
+            _ => ("same_signature".into(), 2, 2, 2, 1),
+        };
+        assert_eq!(saved, expected);
+        if case == Repair::Limit {
+            let max: i32 = sqlx::query_scalar("SELECT max_attempts FROM tasks WHERE id=$1")
+                .bind(task)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(max, 2);
+        }
     } else {
-        assert_eq!(outcomes[1].0, "succeeded");
-        assert_eq!(
-            commands,
-            [
-                ("run_task".to_owned(), "failed".to_owned()),
-                ("run_task".to_owned(), "completed".to_owned()),
-                ("merge_run".to_owned(), "completed".to_owned()),
-            ]
-        );
+        assert_eq!(outcomes.last().unwrap().0, "succeeded");
+        let mut expected = vec![("run_task".to_owned(), "failed".to_owned()); outcomes.len() - 1];
+        expected.push(("run_task".to_owned(), "completed".to_owned()));
+        expected.push(("merge_run".to_owned(), "completed".to_owned()));
+        assert_eq!(commands, expected);
     }
     let recorded = fake.recorded();
-    assert_eq!(recorded.sessions.len(), 4);
+    let mut expected_models = [Some(S02_AGENT_MODEL), Some(S02_REVIEWER_MODEL)].repeat(2);
+    if diagnosed {
+        expected_models.push(Some(S02_REVIEWER_MODEL));
+        let saved: (String, serde_json::Value, Option<String>, String) = sqlx::query_as(
+            "SELECT source,findings,policy_snapshot #>> '{review_diagnosis,action}',
+                    policy_snapshot->>'reviewer_session_id'
+             FROM review_decisions WHERE task_id=$1 AND verdict='reject' ORDER BY created_at,id OFFSET 1 LIMIT 1"
+        ).bind(task).fetch_one(pool).await.unwrap();
+        assert_eq!(saved.0, "reviewer_agent");
+        assert_eq!(saved.1, second["findings"]);
+        assert_eq!(
+            saved.2.as_deref(),
+            match case {
+                Repair::InvalidDiagnosis => None,
+                Repair::External => Some("external_dependency"),
+                _ => Some("repair"),
+            }
+        );
+        assert_eq!(saved.3, "fake-ses-4");
+        assert_eq!(recorded.sessions[4].agent.as_deref(), Some("orchestrator"));
+        assert!(recorded.sessions[4].title.ends_with(":review_diagnosis"));
+        assert!(recorded.prompts[4].contains("read-only orchestrator"));
+        assert!(recorded.prompts[4].contains(finding));
+    }
+    if third {
+        expected_models.extend([Some(S02_AGENT_MODEL), Some(S02_REVIEWER_MODEL)]);
+        assert!(recorded.prompts[4].contains(second_finding));
+        assert!(recorded.prompts[5].contains(second_finding));
+        assert!(recorded.prompts[5].contains(advice));
+        assert!(!recorded.prompts[6].contains(advice));
+    }
+    assert_eq!(recorded.sessions.len(), expected_models.len());
+    assert!(recorded.prompts[1].contains("minimal suggested code change"));
     assert!(
         recorded.prompts[2].contains(feedback),
         "next builder must receive the rejection"
+    );
+    let decision: (String, serde_json::Value) = sqlx::query_as(
+        "SELECT source, findings FROM review_decisions WHERE task_id=$1 AND verdict='reject' \
+         ORDER BY created_at,id LIMIT 1",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(decision.1, rejection["findings"]);
+    assert_eq!(decision.0, "reviewer_agent");
+    assert!(
+        recorded.prompts[2].contains(&format!("[major] src/lib.rs:1: {finding}")),
+        "the retry must include the concrete regression case, location and suggested fix"
     );
     let models: Vec<_> = recorded
         .sessions
         .iter()
         .map(|session| session.model.as_deref())
         .collect();
-    assert_eq!(
-        models,
-        [Some(S02_AGENT_MODEL), Some(S02_REVIEWER_MODEL)].repeat(2)
-    );
+    assert_eq!(models, expected_models);
     let spend: (i64, i64) = sqlx::query_as(
         "SELECT count(*),sum(cost_micros)::bigint FROM spend_ledger WHERE task_id=$1",
     )
@@ -1046,7 +1172,17 @@ async fn exercise_self_repair(stalled: bool) {
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(spend, (4, 106), "only two builder and two review calls");
+    assert_eq!(
+        spend,
+        if third {
+            (6, 137)
+        } else if diagnosed {
+            (4, 117)
+        } else {
+            (4, 106)
+        },
+        "diagnosis must be included exactly once in the reviewer phase"
+    );
     let retained: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM budget_reservations WHERE task_id=$1 AND status='active'",
     )
@@ -1071,7 +1207,12 @@ async fn exercise_self_repair(stalled: bool) {
     if stalled {
         assert_eq!(git(&["rev-list", "--count", "dev"]).trim(), "1");
     } else {
-        let merge = outcomes[1].3.as_ref().expect("persisted merge SHA");
+        let merge = outcomes
+            .last()
+            .unwrap()
+            .3
+            .as_ref()
+            .expect("persisted merge SHA");
         assert_eq!(git(&["rev-parse", "dev"]).trim(), merge);
         assert_eq!(git(&["show", "dev:src/lib.rs"]), final_code);
     }

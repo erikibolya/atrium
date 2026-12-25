@@ -7,6 +7,7 @@
 //! into the next attempt's prompt and `RunTaskFeedback`.
 
 use atrium_core::FailureReason;
+use atrium_core::prompt::PromptCaps;
 use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
@@ -18,8 +19,10 @@ use crate::runs::evidence::redact_bounded;
 /// Persisted feedback/failure context for a task's next worker attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskFeedbackContext {
-    /// Latest review/human/verify feedback text (with structured findings appended).
+    /// Latest review/human/verify feedback text, including structured findings.
     pub previous_feedback: Option<String>,
+    /// The scoped decision was an independent rejection, not a human or system action.
+    pub(crate) reviewer_rejected: bool,
     /// Canonical feedback signature of the latest rejection or the task's stored signature.
     pub feedback_signature: Option<String>,
     /// Typed failure reason of the previous run when available.
@@ -30,15 +33,30 @@ pub struct TaskFeedbackContext {
     pub needs_attention_reason: Option<String>,
 }
 
-fn format_previous_feedback(feedback: Option<&str>, findings: &Value) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(feedback) = feedback.map(str::trim).filter(|text| !text.is_empty()) {
-        parts.push(feedback.to_owned());
+/// Reserve space for the already bounded handoff in both the preview and the
+/// actual worker prompt. The extra space covers escaped untrusted delimiters.
+pub(crate) fn retry_caps(mut caps: PromptCaps, previous: Option<&str>) -> PromptCaps {
+    if let Some(text) = previous {
+        caps.previous_feedback_bytes = caps.previous_feedback_bytes.max(text.len());
+        caps.total_bytes += text.len() * 2;
     }
+    caps
+}
+
+fn format_previous_feedback(
+    feedback: Option<&str>,
+    findings: &Value,
+    diagnosis: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(advice) = diagnosis {
+        parts.push(format!("Orchestrator diagnosis: {advice}"));
+    }
+    // Give actionable evidence priority over a potentially long general summary.
     if let Ok(findings) =
         serde_json::from_value::<Vec<atrium_contracts::domain::ReviewFinding>>(findings.clone())
     {
-        for finding in findings.iter().take(20) {
+        for finding in findings {
             let file = finding.file.trim();
             let location = match (file.is_empty(), finding.line) {
                 (false, Some(line)) => format!("{file}:{line}"),
@@ -52,6 +70,9 @@ fn format_previous_feedback(feedback: Option<&str>, findings: &Value) -> Option<
                 finding.message.trim()
             ));
         }
+    }
+    if let Some(feedback) = feedback.map(str::trim).filter(|text| !text.is_empty()) {
+        parts.push(feedback.to_owned());
     }
     if parts.is_empty() {
         None
@@ -100,8 +121,11 @@ pub(crate) async fn load_scoped_feedback(
     let needs_attention_reason: Option<String> = task_row.try_get("needs_attention_reason")?;
 
     let decision_row = sqlx::query(
-        "SELECT feedback, feedback_signature, findings FROM (
-            SELECT run_id,feedback,feedback_signature,findings FROM review_decisions
+        "SELECT feedback, feedback_signature, findings, diagnosis, reviewer_rejected FROM (
+            SELECT run_id,feedback,feedback_signature,findings,
+                   policy_snapshot #>> '{review_diagnosis,guidance}' AS diagnosis,
+                   (source='reviewer_agent' AND verdict='reject') AS reviewer_rejected
+            FROM review_decisions
             WHERE task_id = $1 AND policy_snapshot->>'action' IS DISTINCT FROM 'human_unblock'
             ORDER BY created_at DESC, id DESC LIMIT 1
          ) d WHERE $2::uuid[] IS NULL OR EXISTS(
@@ -113,12 +137,19 @@ pub(crate) async fn load_scoped_feedback(
     .fetch_optional(pool)
     .await?;
     let mut previous_feedback = None;
+    let mut reviewer_rejected = false;
     let mut decision_signature = None;
     if let Some(row) = decision_row {
         let feedback: Option<String> = row.try_get("feedback")?;
         let signature: Option<String> = row.try_get("feedback_signature")?;
         let findings: Json<Value> = row.try_get("findings")?;
-        previous_feedback = format_previous_feedback(feedback.as_deref(), &findings.0);
+        reviewer_rejected = row.try_get("reviewer_rejected")?;
+        let advice: Option<String> = row.try_get("diagnosis")?;
+        previous_feedback = format_previous_feedback(
+            feedback.as_deref(),
+            &findings.0,
+            advice.as_deref().filter(|_| reviewer_rejected),
+        );
         decision_signature = signature.filter(|value| !value.trim().is_empty());
     }
     let feedback_signature =
@@ -141,6 +172,7 @@ pub(crate) async fn load_scoped_feedback(
         .and_then(parse_failure_reason);
     Ok(Some(TaskFeedbackContext {
         previous_feedback,
+        reviewer_rejected,
         feedback_signature,
         failure_reason,
         same_signature_streak,
