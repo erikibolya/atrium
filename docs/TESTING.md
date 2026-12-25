@@ -96,6 +96,9 @@ merge recovery and failure handling. `p8_01_http.rs` covers Brief classification
 3. **Repository/DB tests (`atrium-server`)** — real Postgres (test container/fixture) for queue
    claims/leases (concurrency, SKIP LOCKED, stale recovery), transactions, auth tokens/sessions,
    ACL isolation, audit, migrations and artifact metadata. Every migration has an upgrade test.
+   `p3_01_db::publish_vs_claim_race_keeps_plan_order_and_single_active_run` checks the
+   immutable two-task plan, the single remaining Ready task after claim and the exact
+   stored snapshot returned by a concurrent supervisor tick.
 4. **HTTP/API integration tests** — auth matrix (owner/manager/member/viewer/agent token/PAT,
    CSRF, scopes), upload limits, SSE reconnect/Last-Event-ID, error shapes.
 5. **Worker/sandbox integration tests** — real process runner, worktree create/reuse/merge/conflict

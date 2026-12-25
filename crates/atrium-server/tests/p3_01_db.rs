@@ -435,7 +435,7 @@ async fn publish_vs_claim_race_keeps_plan_order_and_single_active_run() {
         "worker claims the published plan's first command"
     );
     assert_eq!(claimed.command.task_id, Some(t1));
-    let _ = tick_result;
+    assert_eq!(tick_result.enqueued_command_ids, [] as [Uuid; 0]);
     let active_runtime_dup: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM ( \
             SELECT task_id FROM worker_commands WHERE kind = 'run_task' \
@@ -467,11 +467,50 @@ async fn publish_vs_claim_race_keeps_plan_order_and_single_active_run() {
         .await
         .expect("task2 status");
     assert_eq!(second_status, "ready");
-    // Plan remains valid JSON-like structure with ordered entries and serialized fields.
+    // Both tasks were Ready in the original plan. Its persisted order must be immutable.
+    let original = service
+        .plan_by_sequence(first_plan.sequence)
+        .await
+        .expect("read original")
+        .expect("original plan");
+    assert_eq!(original, first_plan);
+    let order: Vec<_> = original
+        .entries
+        .iter()
+        .map(|e| (e.position, e.task_id, e.decision, e.command_id))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (0, t1, PlanDecision::Scheduled, Some(first_command)),
+            (1, t2, PlanDecision::NoCapacity, None),
+        ]
+    );
     let latest = service.latest_plan().await.expect("latest").expect("plan");
-    assert!(latest.entries.iter().all(|entry| entry.position < 2));
-    let positions: Vec<u32> = latest.entries.iter().map(|entry| entry.position).collect();
-    assert_eq!(positions, vec![0, 1]);
+    assert_eq!(tick_result.plan.as_ref(), Some(&latest));
+
+    // Once the claim has committed, only T2 is Ready, and T1 occupies the sole slot.
+    let after_claim = service.tick(fixed(3)).await.expect("post-claim tick");
+    assert_eq!(after_claim.enqueued_command_ids, [] as [Uuid; 0]);
+    let settled = service.latest_plan().await.expect("latest").expect("plan");
+    assert_eq!(after_claim.plan.as_ref(), Some(&settled));
+    assert_eq!(settled.sequence, original.sequence + 1);
+    assert_eq!(settled.in_flight, 1);
+    let [waiting] = settled.entries.as_slice() else {
+        panic!("expected only the waiting task, got {:?}", settled.entries);
+    };
+    assert_eq!((waiting.position, waiting.task_id), (0, t2));
+    assert_eq!(waiting.decision, PlanDecision::NoCapacity);
+    assert_eq!(waiting.command_id, None);
+
+    // The racing tick must observe exactly one of the two serial orders.
+    assert_ne!(tick_result.published, after_claim.published);
+    let expected = if tick_result.published {
+        settled
+    } else {
+        original
+    };
+    assert_eq!(latest, expected);
 
     drop(service);
     drop(queue);
