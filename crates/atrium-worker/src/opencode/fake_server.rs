@@ -264,6 +264,9 @@ pub struct FakeServerConfig {
     pub primary_agents: Vec<String>,
     /// Simulate a cold location: only built-ins are visible on the first few reads.
     pub builtin_only_reads: usize,
+    /// Delay agent catalog responses after this many complete reads.
+    #[cfg(test)]
+    pub stall_agents_after: Option<usize>,
     /// Optional Go percentages before and after the current prompt, plus the next reset in ms.
     pub go_usage: Option<(f64, f64, i64)>,
     /// Version returned by `/api/info` and `/global/health`.
@@ -349,6 +352,8 @@ impl Default for FakeServerConfig {
         Self {
             primary_agents: vec!["build".into(), "plan".into()],
             builtin_only_reads: 0,
+            #[cfg(test)]
+            stall_agents_after: None,
             go_usage: None,
             version: "0.15.2".to_owned(),
             scenario: FakeServerScenario::Success,
@@ -609,14 +614,24 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) -> st
     };
     match (method, path.as_str()) {
         ("GET", "/api/agent") => {
-            let loading = state.config.builtin_only_reads > 0
-                && state.requests.lock().is_ok_and(|requests| {
+            let catalog_reads = || {
+                state.requests.lock().map_or(0, |requests| {
                     requests
                         .iter()
                         .filter(|r| r.path.starts_with("/api/agent?"))
                         .count()
-                        <= state.config.builtin_only_reads
-                });
+                })
+            };
+            #[cfg(test)]
+            if state
+                .config
+                .stall_agents_after
+                .is_some_and(|limit| catalog_reads() > limit)
+            {
+                tokio::time::sleep(state.config.slow_hold).await;
+            }
+            let loading = state.config.builtin_only_reads > 0
+                && catalog_reads() <= state.config.builtin_only_reads;
             let data: Vec<_> = state
                 .config
                 .primary_agents

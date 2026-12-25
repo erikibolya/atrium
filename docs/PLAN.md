@@ -515,8 +515,8 @@ Tasks:
   isolated replay, authenticated decisions and PostgreSQL event deduplication. See
   [the experiment](tasks/AT-S15.md). Guards are disabled by default.
 - [x] **OpenCode V2 roles**: test a clean installation, explicitly named profiles and
-  missing profiles. Exercise the implementation and the separate review session with
-  real OpenCode processes and an isolated scripted provider.
+  missing profiles, including a stalled final catalog read. Exercise the implementation
+  and the separate review session with real OpenCode processes and an isolated scripted provider.
 - [ ] Rebuild and verify the combined Linux worker image with its static renderer and
   plugin before operational rollout. Real-provider cost and quality remain unmeasured.
 

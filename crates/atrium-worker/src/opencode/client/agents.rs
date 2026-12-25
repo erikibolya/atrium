@@ -101,21 +101,24 @@ impl OpenCodeClient {
         // may resolve to a built-in. Give explicit names the full lookup
         // budget, stopping on the last read before the next poll is due.
         let mut registered_at = None;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(OpenCodeError::cancelled("agent preflight"));
-            }
-            let response = tokio::time::timeout_at(
+        let mut missing_custom = false;
+        while !cancel.is_cancelled() && TokioInstant::now() < deadline {
+            let Ok(response) = tokio::time::timeout_at(
                 deadline,
                 self.get_json_value("agent catalog", &path, timeout, cancel),
             )
             .await
-            .map_err(|_| OpenCodeError::timeout("agent preflight", timeout))??;
-            let AgentCatalog { data: agents } = serde_json::from_value(response)
+            else {
+                break;
+            };
+            let AgentCatalog { data: agents } = serde_json::from_value(response?)
                 .map_err(|_| OpenCodeError::protocol("agent catalog", "Malformed agent list"))?;
-            if agents.iter().any(Agent::selectable) {
+            let available = agents.iter().any(Agent::selectable);
+            let listed = agents.iter().any(|a| a.id == requested);
+            missing_custom = !canonical && available && !listed;
+            if available {
                 let ready = registered_at.get_or_insert_with(TokioInstant::now);
-                if agents.iter().any(|a| a.id == requested)
+                if listed
                     || (canonical && ready.elapsed() >= Duration::from_secs(2))
                     || deadline.saturating_duration_since(TokioInstant::now())
                         <= Duration::from_millis(100)
@@ -134,13 +137,19 @@ impl OpenCodeClient {
                     return Ok(selected.map(|agent| agent.id.clone()));
                 }
             }
-            if TokioInstant::now() >= deadline {
-                return Err(OpenCodeError::timeout("agent preflight", timeout));
-            }
             tokio::time::sleep_until(
                 deadline.min(TokioInstant::now() + Duration::from_millis(100)),
             )
             .await;
+        }
+        // A poll interrupted by the overall deadline cannot erase a completed
+        // negative lookup. Never select an agent or bind permissions from stale data.
+        if cancel.is_cancelled() {
+            Err(OpenCodeError::cancelled("agent preflight"))
+        } else if missing_custom {
+            Err(unavailable())
+        } else {
+            Err(OpenCodeError::timeout("agent preflight", timeout))
         }
     }
 }
@@ -148,6 +157,54 @@ impl OpenCodeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_last_read_cannot_turn_a_missing_custom_agent_into_an_outage() {
+        use crate::opencode::{
+            FakeOpenCodeServer, FakeServerConfig, OpenCodeConfig, OpenCodeRuntime,
+        };
+        for (complete, requested) in [
+            (0, "unknown-build"),
+            (1, "programmer"),
+            (1, "unknown-build"),
+        ] {
+            let server = FakeOpenCodeServer::start(FakeServerConfig {
+                version: "2.5.1".into(),
+                stall_agents_after: Some(complete),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let client = OpenCodeClient::new(
+                OpenCodeConfig::new(server.base_url()).with_request_timeout(Duration::from_secs(1)),
+            )
+            .unwrap();
+            let request = CreateSessionRequest {
+                working_directory: "/fixture".into(),
+                title: "build".into(),
+                agent: Some(requested.into()),
+                model: None,
+            };
+            let error = client
+                .resolve_role_agent(&request, "programmer", false, &CancelToken::new())
+                .await
+                .unwrap_err();
+            let requests = server.requests();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.path.starts_with("/api/agent?"))
+                    .count(),
+                complete + 1
+            );
+            assert!(requests.iter().all(|r| r.method == "GET"));
+            if complete == 0 || requested == "programmer" {
+                assert!(matches!(error, OpenCodeError::Timeout { .. }), "{error}");
+            } else {
+                assert!(matches!(error, OpenCodeError::Config { .. }), "{error}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn cold_location_can_register_a_custom_reviewer_after_the_builtins() {
