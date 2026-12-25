@@ -805,7 +805,7 @@ async fn stop_during_review_preserves_evidence_and_cancels_only_an_unclaimed_mer
             .await;
             assert_eq!(result.status, StatusCode::OK, "{}", result.text);
         }
-        let merge_expiry = if claim_merge {
+        let claimed_merge = if claim_merge {
             let merge = claim_task(
                 &QueueService::new(app.pool.clone()),
                 claimed.command.worker_id.unwrap(),
@@ -814,7 +814,7 @@ async fn stop_during_review_preserves_evidence_and_cancels_only_an_unclaimed_mer
             )
             .await;
             assert_eq!(merge.command.kind, CommandKind::MergeRun);
-            Some(merge.lease_expires_at)
+            Some((merge.command.id, merge.lease_expires_at))
         } else {
             None
         };
@@ -867,7 +867,7 @@ async fn stop_during_review_preserves_evidence_and_cancels_only_an_unclaimed_mer
         .fetch_one(&app.pool)
         .await
         .unwrap();
-        if let Some(expiry) = merge_expiry {
+        if let Some((merge_id, expiry)) = claimed_merge {
             assert_eq!(
                 row,
                 (
@@ -878,13 +878,34 @@ async fn stop_during_review_preserves_evidence_and_cancels_only_an_unclaimed_mer
                     Some("running".into())
                 )
             );
+            // The 409 can arrive while SQLx is still rolling back the cancellation.
+            // Synchronize on the same row and exercise SKIP LOCKED before releasing it.
+            let queue = QueueService::new(app.pool.clone());
+            let expired = expiry + Duration::seconds(1);
+            let mut lock = app.pool.begin().await.unwrap();
+            let locked: Uuid = sqlx::query_scalar(
+                "SELECT id FROM worker_commands WHERE id=$1 AND status='running' FOR UPDATE",
+            )
+            .bind(merge_id)
+            .fetch_one(lock.as_mut())
+            .await
+            .unwrap();
+            assert_eq!(locked, merge_id);
+            let skipped = queue.recover_expired(expired).await.unwrap();
+            assert_eq!(skipped.recovered_commands, []);
+            lock.rollback().await.unwrap();
+
             // After losing the lease the worktree may already contain the merge.
             // A queued retry must reconcile it before an operator can assume it stopped.
-            let report = QueueService::new(app.pool.clone())
-                .recover_expired(expiry + Duration::seconds(1))
-                .await
-                .unwrap();
-            let retry = report.recovered_commands[0].new_command_id.unwrap();
+            let report = queue.recover_expired(expired).await.unwrap();
+            let [recovered] = report.recovered_commands.as_slice() else {
+                panic!("expected exactly one recovered merge: {report:?}");
+            };
+            assert_eq!(recovered.command_id, merge_id);
+            assert_eq!(recovered.run_id, Some(run));
+            let retry = recovered
+                .new_command_id
+                .expect("lost merge needs reconciliation");
             let response = send_json(
                 &app,
                 Method::POST,
