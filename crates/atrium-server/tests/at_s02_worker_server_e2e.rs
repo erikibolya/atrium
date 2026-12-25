@@ -998,10 +998,10 @@ async fn exercise_self_repair(case: Repair) {
                     final_code
                 },
             ),
-        s02_reviewer_script(if case != Repair::Approved {
-            second.to_string()
-        } else {
+        s02_reviewer_script(if case == Repair::Approved {
             approve_json()
+        } else {
+            second.to_string()
         })
         .with_usage(10, 4, 17),
     ];
