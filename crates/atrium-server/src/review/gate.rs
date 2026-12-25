@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::feedback::{FeedbackGateEvaluationInput, evaluate_feedback_gate};
+use crate::feedback::{FeedbackGateEvaluationInput, gate::evaluate_with_extension};
 use atrium_core::{
     FailureReason, ReviewFeedbackHistory, ReviewFeedbackInput, ReviewFeedbackLimits,
     ReviewFeedbackPolicy, ReviewFeedbackSignature, ReviewFinding, ReviewFindingSeverity,
@@ -250,37 +250,58 @@ pub(crate) async fn apply_rejection_gate_in_tx(
     let independent_blockers = count_independent_blockers(&context.findings);
 
     let prior_recovery_unblocks = prior_recovery_unblocks(tx, task.id).await?;
+    let external = context.source == ReviewDecisionSource::ReviewerAgent
+        && context
+            .policy_snapshot
+            .pointer("/review_diagnosis/action")
+            .and_then(Value::as_str)
+            == Some("external_dependency");
     let requires_human_evidence = context.failure_reason == FailureReason::ReviewRejected
-        && (context.findings.iter().any(|finding| {
-            finding.severity.is_significant()
-                && ReviewFeedbackPolicy::requires_human_evidence(&finding.message)
-        }) || [
-            context.feedback.as_deref(),
-            context.signature.summary.as_deref(),
-            context.signature.feedback.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(ReviewFeedbackPolicy::requires_human_evidence));
-    let plan = evaluate_feedback_gate(&FeedbackGateEvaluationInput {
-        review: ReviewFeedbackInput {
-            signature: signature.clone(),
-            same_signature_repeat,
-            distinct_signatures,
-            independent_blockers,
-            requires_human_evidence,
-            prior_recovery_unblocks,
-            ..Default::default()
+        && (external
+            || context.findings.iter().any(|finding| {
+                finding.severity.is_significant()
+                    && ReviewFeedbackPolicy::requires_human_evidence(&finding.message)
+            })
+            || [
+                context.feedback.as_deref(),
+                context.signature.summary.as_deref(),
+                context.signature.feedback.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(ReviewFeedbackPolicy::requires_human_evidence));
+    // A selected single-task run has a hard attempt ceiling. Keep the existing
+    // progress extension policy for the ordinary project queue.
+    let scoped = task.attempts_used >= task.max_attempts
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM project_loops WHERE project_id=$1 AND only_task_id=$2)",
+        )
+        .bind(task.project_id)
+        .bind(task.id)
+        .fetch_one(tx.as_mut())
+        .await?;
+    let plan = evaluate_with_extension(
+        &FeedbackGateEvaluationInput {
+            review: ReviewFeedbackInput {
+                signature: signature.clone(),
+                same_signature_repeat,
+                distinct_signatures,
+                independent_blockers,
+                requires_human_evidence,
+                prior_recovery_unblocks,
+                ..Default::default()
+            },
+            limits: context.limits,
+            budget: task.attempt_budget(),
+            failure_reason: context.failure_reason,
+            feedback: context
+                .failure_feedback
+                .clone()
+                .or_else(|| context.feedback.clone()),
+            auto_split_reviewer_config_failure: false,
         },
-        limits: context.limits,
-        budget: task.attempt_budget(),
-        failure_reason: context.failure_reason,
-        feedback: context
-            .failure_feedback
-            .clone()
-            .or_else(|| context.feedback.clone()),
-        auto_split_reviewer_config_failure: false,
-    });
+        !scoped,
+    );
     let mut resolution = plan
         .review_resolution
         .ok_or(QueueError::Internal("unexpected rejection failure class"))?;

@@ -726,6 +726,50 @@ async fn build_run_task_payload(
     }
     let agent_model = implementation.config.model.clone();
     let reviewer_model = reviewer.config.model.clone();
+    // A second rejection can use a separate read-only session within the same
+    // reviewer phase. Never substitute a model or cross a team boundary to do so.
+    let review_diagnosis = if previous_failure == Some(WireFailureReason::ReviewRejected)
+        && feedback.as_ref().is_some_and(|f| f.reviewer_rejected)
+        && previous_feedback.is_some()
+        && task.kind == atrium_core::TaskKind::Implementation
+        && project.review_policy == WireMergePolicy::FullAutonomy
+        && task_role_key != ORCHESTRATOR_ROLE_KEY
+        && command.payload.get("verify_existing_sha").is_none()
+        && reviewer_model.is_some()
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM workers WHERE id=$1 AND 'review-diagnosis-v1'=ANY(capability_tags))
+             AND EXISTS(SELECT 1 FROM roles WHERE project_id=$2 AND key='orchestrator'
+               AND status='active' AND (team_id IS NULL OR team_id=$3))",
+        )
+        .bind(command.worker_id)
+        .bind(task.project_id)
+        .bind(run.reviewer_team_id.or(task.team_id))
+        .fetch_one(state.pool())
+        .await
+        .map_err(|e| crate::api::http::database_error(&e))?
+    {
+        let diagnostic = resolve_phase(
+            state.pool(), task.project_id, ORCHESTRATOR_ROLE_KEY,
+            run.reviewer_team_id.or(task.team_id), PhaseAgent::Reviewer { exclude: run.agent_id },
+            (None, None),
+        ).await?;
+        if diagnostic.config.model != reviewer_model {
+            None
+        } else if let Err(error) =
+            crate::runs::feedback::record_diagnosis_offer(state.pool(), run.id, command).await
+        {
+            tracing::warn!(
+                error = %crate::audit::redact_log_message(&error.to_string()),
+                run_id = %run.id,
+                "skipping optional diagnosis: dispatch could not be recorded"
+            );
+            None
+        } else {
+            Some(diagnostic.config)
+        }
+    } else {
+        None
+    };
     let mut caps = PromptCaps::default();
     // The usual task excerpt (4 KiB) would silently drop a reviewed draft at
     // the end of the evidence. Both agent and reviewer receive the full fields.
@@ -791,7 +835,8 @@ async fn build_run_task_payload(
         visual_context: visual_context.clone(),
         output_language: project.output_language,
     };
-    let rendered_agent = render_agent_prompt(&agent_input, &caps);
+    let agent_caps = crate::runs::feedback::retry_caps(caps.clone(), previous_feedback.as_deref());
+    let rendered_agent = render_agent_prompt(&agent_input, &agent_caps);
     if let Err(error) =
         persist_run_prompt_evidence(state, run.id, &rendered_agent, agent_model.as_deref()).await
     {
@@ -908,6 +953,7 @@ async fn build_run_task_payload(
         attachments,
         implementation: Some(implementation.config),
         reviewer: Some(reviewer.config),
+        review_diagnosis,
     };
     // Keep the timestamp parameter in the signature for future server-side timing fields.
     let _ = now;

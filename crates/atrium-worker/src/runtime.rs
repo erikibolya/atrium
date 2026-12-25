@@ -3146,7 +3146,11 @@ fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
         shell: Some(if cfg!(windows) { "cmd" } else { "sh" }.to_owned()),
         labels: {
             let mut labels = config.capability_tags().to_vec();
-            for label in ["verify-existing-v1", "design-model-v1"] {
+            for label in [
+                "verify-existing-v1",
+                "design-model-v1",
+                "review-diagnosis-v1",
+            ] {
                 if !labels.iter().any(|entry| entry == label) {
                     labels.push(label.to_owned());
                 }

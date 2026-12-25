@@ -5,6 +5,13 @@ read-only references until cutover. Repository: local `D:\dev\Atrium` (remote ad
 
 ## Working model
 
+- [x] Verify structured review retries and bounded diagnosis through worker HTTP,
+  Git and PostgreSQL with scripted model responses.
+- [ ] Confirm a consecutive rejection and read-only diagnosis on a live autonomous run.
+  The worker can request one diagnosis after a second rejection when reviewer and
+  orchestrator use the same configured model. The diagnosis shares the review
+  deadline, reservation and usage ledger. Only the builder edits files. Server
+  policy can stop a retry, and a single-task selection fixes the attempt ceiling.
 - [x] Verify project-specific, pre-dispatch task approval in production (held intake in Backlog with zero attempts).
 - [ ] Verify the compact roster, task author, and Approvals tab with the updated Windows client and server.
 

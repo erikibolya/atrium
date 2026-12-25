@@ -90,8 +90,15 @@ pub struct FeedbackGateDecision {
 
 /// Evaluates one run/review failure through the shared core rules.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn evaluate_feedback_gate(input: &FeedbackGateEvaluationInput) -> FeedbackGateDecision {
+    evaluate_with_extension(input, true)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn evaluate_with_extension(
+    input: &FeedbackGateEvaluationInput,
+    allow_extension: bool,
+) -> FeedbackGateDecision {
     let classifier_text = input.feedback.as_deref();
     let failure_class = RunFailureClassifier::classify(input.failure_reason, classifier_text);
 
@@ -157,7 +164,8 @@ pub fn evaluate_feedback_gate(input: &FeedbackGateEvaluationInput) -> FeedbackGa
             let requires_human_evidence = failure_class == FailureClass::ReviewRejection
                 && (input.review.requires_human_evidence
                     || classifier_text.is_some_and(ReviewFeedbackPolicy::requires_human_evidence));
-            if input.failure_reason == FailureReason::ReviewRejected
+            if allow_extension
+                && input.failure_reason == FailureReason::ReviewRejected
                 && !requires_human_evidence
                 && !input.review.configuration_failure
                 && !input.review.budget_exhausted

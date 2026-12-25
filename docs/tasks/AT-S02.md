@@ -14,6 +14,16 @@ wait reasons in the Hub.
 
 ## Implementation
 
+- On a full-autonomy implementation retry after independent rejection, a
+  `review-diagnosis-v1` worker can ask the orchestrator for one read-only diagnosis
+  if review rejects the new verified head again. Require the exact same configured
+  model and a fresh phase authorization. Bind the offer to its worker, command,
+  delivery and run in the server audit log. Ignore unsolicited diagnoses.
+  Share the review deadline (at most two
+  minutes for diagnosis), reservation, quota observations and final ledger row.
+  Keep the original verdict, session and signature. Advice may identify a missing
+  dependency or guide the next permitted repair. It cannot grant an attempt or
+  approve a change. Verify-only and human-approval runs skip the extra session.
 - Deterministic whole-run and per-phase estimates come from project AI settings; missing pricing
   stays `cost_known = false` while explicit zero pricing stays `cost_known = true`. Reviewers are
   included unless the task kind is `audit`.

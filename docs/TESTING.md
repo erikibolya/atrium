@@ -5,6 +5,20 @@ feature without an automated test; no bug fix without a regression test that fai
 
 ## Test layers
 
+- Review retries: `at_s02_worker_server_e2e.rs` (`self_repair_*`) drives the
+  selected loop through worker HTTP, PostgreSQL and Git. It checks structured
+  reviewer findings beyond 2 KiB in the next builder prompt, independent review
+  after repair, diagnosis usage, repeated and changed signatures, failed calls,
+  model mismatch, invalid advice, external evidence, the attempt ceiling and merge.
+  `unsolicited_diagnosis_cannot_stop_a_retry_and_pre_upgrade_findings_are_read_only`
+  checks the server dispatch guard and recovers redacted findings from a prior
+  release without changing the saved decision.
+  `failure_and_attempts.rs` and `p2_06_server_lifecycle.rs` distinguish PostgreSQL
+  shared memory exhaustion from ordinary failures and check the persisted refund.
+  `diagnosis_restricts_even_a_writable_profile_to_inspection` inspects the actual
+  session permissions sent to the OpenCode test server.
+  `at_s03_instructions.rs` checks that retry examples take priority over optional
+  context while acceptance criteria and verification survive a 5,000-byte cap.
 - `node --test scripts/legacy-import/tests/*.test.mjs` verifies deterministic planning,
   redaction, output and tamper detection from a clean checkout. The synthetic verification
   log and JSON artifacts must match the byte counts and hashes in the fixture exports.
@@ -82,6 +96,9 @@ merge recovery and failure handling. `p8_01_http.rs` covers Brief classification
 3. **Repository/DB tests (`atrium-server`)** — real Postgres (test container/fixture) for queue
    claims/leases (concurrency, SKIP LOCKED, stale recovery), transactions, auth tokens/sessions,
    ACL isolation, audit, migrations and artifact metadata. Every migration has an upgrade test.
+   `p3_01_db::publish_vs_claim_race_keeps_plan_order_and_single_active_run` checks the
+   immutable two-task plan, the single remaining Ready task after claim and the exact
+   stored snapshot returned by a concurrent supervisor tick.
 4. **HTTP/API integration tests** — auth matrix (owner/manager/member/viewer/agent token/PAT,
    CSRF, scopes), upload limits, SSE reconnect/Last-Event-ID, error shapes.
 5. **Worker/sandbox integration tests** — real process runner, worktree create/reuse/merge/conflict
@@ -352,7 +369,7 @@ registry downloads or PostgreSQL.
 | Single-task resume | `loop_safety_gates` covers a schedule opening after the operator deadline, a due autonomy session waiting for an uncommitted selection, and a claim racing a locked loop. Verify persisted scope, stopped reason, skipped session and untouched command before the next successful claim. |
 | Team access | `team_pat` exercises REST and MCP against PostgreSQL: mixed-team task links, moves during writes, hidden parents, historical runs and escalation triggers, grant changes on replay, pagination, board totals, metrics, roster and knowledge. `p9_05_teams_capabilities_http`, `p9_06_intake_orchestrator_http`, `p5_06_worker_proof`, `s13_quota` and `at_s12_model_availability_http` check claim, lease, results, evidence, prompts, quotas and model warnings. `p3_09_http` and `p9_08_permanent_delete` check project-wide worker grants and authenticated completion replay. |
 | Prepared implementation | `at_s02_worker_server_e2e::verify_existing`, `at_s05_escalation_db`, `loop_safety_gates`, `at_s15_modulator` and `p2_06_worker_merge` cover both entry points, authorization, contention, atomic rollback, missing reviewers, preservation of reservations and pins, real Git and verify, reviewer-only usage, human approval, stale settings, base/head substitution, merge recovery and automatic pause. See [operator procedure](tasks/verify-existing.md). |
-| Stop run | `p2_07_runs_artifacts_db` checks stale revision, Running → Blocked, a redacted audit, attempt refund, replay and reservations after a new claim. `p2_06_server_review_http` exercises human review, stored spend and decisions, queued merge, claimed merge and lease recovery. `team_pat` checks locked team scope. `p6_03_hub_task`, `p6_03_hub_api`, `p6_05_runtime_clients` and `api::tests::proxy_encodes_a_numeric_revision_as_a_weak_if_match` cover confirmation, native conditional headers, conflict messaging and explicit requeue. |
+| Stop run | `p2_07_runs_artifacts_db` checks stale revision, Running → Blocked, a redacted audit, attempt refund, replay and reservations after a new claim. `p2_06_server_review_http` exercises human review, stored spend and decisions, queued merge, claimed merge and lease recovery: a locked merge is skipped and recovered exactly once after rollback. `team_pat` checks locked team scope. `p6_03_hub_task`, `p6_03_hub_api`, `p6_05_runtime_clients` and `api::tests::proxy_encodes_a_numeric_revision_as_a_weak_if_match` cover confirmation, native conditional headers, conflict messaging and explicit requeue. |
 | Repair with feedback | `at_s02_worker_server_e2e::self_repair_*` use HTTP, PostgreSQL, a Git repository without a remote and local scripted model responses. One correction completes after a second verification and independent approval. A repeated rejection stores a streak of two, blocks without a third command or merge and leaves the other task untouched. |
 | PostgreSQL test cleanup | `p1_01_migrations::fixture_drop_finishes_cleanup_before_the_test_process_exits` checks via a separate database that dropping a fixture removes its database synchronously. Explicit cleanup and parallel fixture isolation remain covered. |
 | Project metrics and MCP roster | `p9_04_metrics_mcp_http` checks project membership, team credentials, role capacity, active runs, review and failure counts, and list/detail parity for bootstrap and user-created agents. Contracts `roster_ids` and `p3_07_mcp` check canonical UUIDv4/v7 roster ids and strict UUIDv7 project, run and task ids. `p5_07_intake`, `p9_09_design_generation` and `p9_10_design_metrics` check standalone work, usage with incomplete cost data, ledger totals and project isolation. |

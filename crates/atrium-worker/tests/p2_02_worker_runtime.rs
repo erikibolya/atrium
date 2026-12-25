@@ -140,6 +140,7 @@ fn sample_envelope(command_id: CommandId, lease_id: LeaseId, lease_ms: i64) -> C
             attachments: Vec::new(),
             implementation: None,
             reviewer: None,
+            review_diagnosis: None,
         }),
     }
 }

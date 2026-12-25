@@ -23,6 +23,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --shm-size=512m
           --health-cmd "pg_isready -U atrium -d atrium_test"
           --health-interval 3s
           --health-timeout 3s

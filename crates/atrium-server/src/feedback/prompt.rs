@@ -126,7 +126,11 @@ pub async fn load_next_prompt_context(
         visual_context: Vec::new(),
         output_language,
     };
-    let rendered_prompt = render_agent_prompt(&input, &PromptCaps::default());
+    let caps = crate::runs::feedback::retry_caps(
+        PromptCaps::default(),
+        feedback.previous_feedback.as_deref(),
+    );
+    let rendered_prompt = render_agent_prompt(&input, &caps);
     Ok(Some(NextPromptContext {
         task_id,
         retry_guidance,
