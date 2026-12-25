@@ -171,6 +171,43 @@ async function openEnvironments(
 }
 
 describe("AT-S16 Environment Management desktop UI", () => {
+  it("shows service permissions and refreshes the measured check after a verification request", async () => {
+    const api = createFakeHubApi({ state: {
+      session: sessionWithRole("manager"), preferences: makePreferences({ locale: "cs" }),
+    } });
+    const check = {
+      key: "import", expected: "Two matching accounts", test: "Read and compare",
+      service: { environment: "alpha", operation: "ledger.read", import: true },
+      environment_id: ALPHA_ID, outcome: "denied", reported_at: "2026-12-25T10:01:00Z",
+      last_success: "2026-12-24T10:00:00Z", data_at_ms: null, fresh: true,
+    };
+    const item = {
+      task_id: TASK_ID, title: "Ledger sync", status: "blocked", revision: 3, version: TASK_ID,
+      build_commit: COMMIT_A, requested_at: "2026-12-25T10:00:00Z", accepted_at: null,
+      reason: "goal_external_dependency", checks: [check],
+    };
+    api.listAcceptance = async () => [structuredClone(item)];
+    api.repeatAcceptance = async (id, revision) => {
+      expect([id, revision]).toEqual([TASK_ID, 3]);
+      item.revision++;
+      check.fresh = false;
+    };
+    const { user, panel } = await openEnvironments(api, "cs");
+    const services = within(await within(panel).findByRole("region", { name: "Napojené služby" }));
+    expect(await services.findByText("Ledger sync")).toBeVisible();
+    expect(services.getByText("alpha · ledger.read")).toBeVisible();
+    expect(services.getByText(/Chybí oprávnění k operaci/)).toBeVisible();
+    expect(services.getByText(/Poslední úspěch/)).toBeVisible();
+    await user.click(services.getByRole("button", { name: "Ověřit znovu" }));
+    expect(await services.findByText(/Neaktuální měření/)).toBeVisible();
+    expect(await services.findByText(/Ověření vyžádáno/)).toBeVisible();
+    cleanup();
+    const viewer = createFakeHubApi({ state: { session: sessionWithRole("viewer") } });
+    viewer.listAcceptance = api.listAcceptance;
+    await openEnvironments(viewer);
+    expect(await screen.findByText(/Operation not permitted/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  });
   it("shows empty state, creates an environment, lists statuses and deploys through confirmation", async () => {
     const api = createFakeHubApi({
       state: { session: sessionWithRole("manager") },

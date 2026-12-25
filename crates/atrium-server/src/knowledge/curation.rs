@@ -574,6 +574,17 @@ async fn edit_knowledge(
         .await
         .map_err(crate::knowledge::handlers::map_service_error)?;
     let record = lock_document_in_tx(&mut tx, project_id, document_id).await?;
+    actor.require_team(record.team_id)?;
+    if record
+        .stable_key
+        .as_deref()
+        .is_some_and(atrium_core::knowledge::is_goal_rule_key)
+    {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "The original rule and its citations are immutable. Propose a new version for approval.",
+        ));
+    }
     if record.status == DocumentStatus::Active && !can_approve {
         return Err(ApiError::new(
             ErrorCode::Forbidden,
@@ -754,6 +765,11 @@ async fn lifecycle_action_in_tx(
     };
     let updated =
         map_document_row(&updated_row).map_err(crate::knowledge::handlers::map_service_error)?;
+    if matches!(action, "enable" | "restore") {
+        super::provider::check_rule_capacity(tx, &updated)
+            .await
+            .map_err(crate::knowledge::handlers::map_service_error)?;
+    }
     if history_op {
         let status_after = match updated.status {
             DocumentStatus::Proposed => "proposed",
@@ -1083,6 +1099,22 @@ async fn supersede_knowledge(
         Some(value) => value.clone(),
         None => record.role_key.clone(),
     };
+    if record
+        .stable_key
+        .as_deref()
+        .is_some_and(atrium_core::knowledge::is_goal_rule_key)
+        && (scope != record.scope
+            || title != record.title
+            || role_key != record.role_key
+            || body.citations.is_some()
+            || body_text.len() > 1200
+            || summary.is_some())
+    {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "Keep the original rule's scope, citations and 1200-byte action limit.",
+        ));
+    }
     let stable_key = record.stable_key.clone().unwrap_or_else(|| {
         let short: String = record.id.simple().to_string().chars().take(12).collect();
         format!("doc-{short}")

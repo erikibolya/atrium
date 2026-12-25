@@ -266,6 +266,15 @@ export interface OpsWorkerDetailView extends WorkerHealthView {
       physical_cores?: number;
       total_ram_bytes?: number;
     };
+    disk?: {
+      pressure: "normal" | "clean" | "stop" | "unavailable";
+      local_free_bytes?: number;
+      host_free_bytes?: number;
+      host_required: boolean;
+      cleanup_enabled: boolean;
+      removed_bytes: number;
+      cache_gib: number;
+    };
     opencode_live?: {
       online: boolean;
       version?: string;

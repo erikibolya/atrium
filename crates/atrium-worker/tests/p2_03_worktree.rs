@@ -637,6 +637,45 @@ fn base_resolution_is_deterministic_and_handles_custom_branch_and_missing_refs()
 }
 
 #[test]
+fn empty_project_directory_cannot_inherit_another_projects_repository() {
+    let env = TestEnv::new("root");
+    let parent = env.init_repo("outer", "dev");
+    let empty = parent.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let service = env.service_with_config(
+        WorktreeConfig::new(&env.worktree_root, &env.repo_root).with_project_repo("other", &empty),
+    );
+    let head = env.head_of(&parent, "dev");
+    let result = service.resolve_base("other", None);
+    assert!(
+        matches!(result, Err(WorktreeError::NotGitRepository(_))),
+        "{result:?}"
+    );
+    assert_eq!(env.head_of(&parent, "dev"), head);
+    assert_eq!(service.resolve_base("outer", None).unwrap().commit, head);
+    let linked = env.repo_path("linked");
+    env.fixture_git_ok(
+        &parent,
+        &["worktree", "add", "--detach", &cli_path(&linked), "dev"],
+    );
+    assert_eq!(service.resolve_base("linked", None).unwrap().commit, head);
+    let bare = env.init_bare_repo_from_source("bare", "dev");
+    let nested = bare.join("empty");
+    fs::create_dir(&nested).unwrap();
+    let service = env.service_with_config(
+        WorktreeConfig::new(&env.worktree_root, &env.repo_root).with_project_repo("other", &nested),
+    );
+    assert!(matches!(
+        service.resolve_base("other", None),
+        Err(WorktreeError::NotGitRepository(_))
+    ));
+    assert_eq!(
+        service.resolve_base("bare", None).unwrap().commit,
+        env.head_of(&bare, "dev")
+    );
+}
+
+#[test]
 fn missing_repo_not_git_and_missing_git_program_are_typed_infrastructure_errors() {
     let env = TestEnv::new("missing");
     let service = env.service();

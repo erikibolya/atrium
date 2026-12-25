@@ -72,9 +72,13 @@ const RESERVED_KEYS: &[&str] = &[
     "NODE_OPTIONS",
     "PYTHONSTARTUP",
     "PYTHONPATH",
+    "CARGO_INCREMENTAL",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
 ];
 
 const RESERVED_PREFIXES: &[&str] = &[
+    "SCCACHE_",
     "GIT_CONFIG_KEY_",
     "GIT_CONFIG_VALUE_",
     "DYLD_",
@@ -542,6 +546,11 @@ mod tests {
             "ATRIUM_WORKER_TOKEN",
             "DATABASE_URL",
             "DATABASE_PASSWORD",
+            "CARGO_INCREMENTAL",
+            "RUSTC_WRAPPER",
+            "SCCACHE_DIR",
+            "SCCACHE_CACHE_SIZE",
+            "SCCACHE_SERVER_UDS",
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",
             "AWS_SECRET_ACCESS_KEY",
@@ -597,6 +606,8 @@ mod tests {
             "HOME",
             "GIT_CONFIG_NOSYSTEM",
             "GIT_CONFIG_COUNT",
+            "RUSTC_WRAPPER",
+            "SCCACHE_SERVER_PORT",
             "GIT_CONFIG_PARAMETERS",
         ] {
             assert!(

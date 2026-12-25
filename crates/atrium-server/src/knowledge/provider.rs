@@ -5,18 +5,76 @@
 //! the result to P2-05 prompt renderer entries. Proposed, rejected, superseded and other-project
 //! rows can never be returned.
 
-use atrium_contracts::ids::{KnowledgeDocumentId, ProjectId};
+use atrium_contracts::ids::{KnowledgeDocumentId, ProjectId, TeamId};
 use atrium_contracts::knowledge::{
     KnowledgeActiveDocumentView, KnowledgeActiveSliceView, KnowledgeScope as WireScope,
 };
-use atrium_core::knowledge::{ActiveKnowledgeSlice, KnowledgeCaps, build_active_slice};
+use atrium_core::knowledge::{
+    ActiveKnowledgeSlice, DocumentStatus, KnowledgeCaps, KnowledgeDocumentSnapshot,
+    build_active_slice, is_curator_stable_key, is_goal_rule_key,
+};
 use atrium_core::prompt::KnowledgeEntry;
 use atrium_core::redaction::RedactionConfig;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::knowledge::model::KnowledgeServiceError;
+use crate::knowledge::model::{KnowledgeDocumentRecord, KnowledgeServiceError};
 use crate::knowledge::service::load_active_snapshots;
+
+fn rule_slice(
+    rules: &[KnowledgeDocumentSnapshot],
+    project: &str,
+    role: Option<&str>,
+) -> Result<ActiveKnowledgeSlice, KnowledgeServiceError> {
+    let slice = build_active_slice(
+        rules,
+        project,
+        role,
+        &KnowledgeCaps::default().with_max_slice_total_bytes(16 * 1024),
+        &RedactionConfig::default(),
+    );
+    if slice.truncated {
+        return Err(KnowledgeServiceError::RuleCapacity);
+    }
+    Ok(slice)
+}
+
+/// Check the exact prompt selection while the project lock and activation transaction
+/// are still held. An overflowing approval rolls back, including any supersession.
+pub(super) async fn check_rule_capacity(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    document: &KnowledgeDocumentRecord,
+) -> Result<(), KnowledgeServiceError> {
+    if !document.stable_key.as_deref().is_some_and(is_goal_rule_key)
+        || document.status != DocumentStatus::Active
+        || document.disabled_at.is_some()
+        || document.archived_at.is_some()
+    {
+        return Ok(());
+    }
+    let mut teams = vec![document.team_id];
+    if document.team_id.is_none() {
+        let scoped: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT team_id FROM knowledge_documents WHERE project_id=$1
+             AND team_id IS NOT NULL AND status='active' AND stable_key LIKE 'goal-rule-%'",
+        )
+        .bind(document.project_id)
+        .fetch_all(tx.as_mut())
+        .await?;
+        teams.extend(scoped.into_iter().map(Some));
+    }
+    let project = document.project_id.to_string();
+    for team in teams {
+        let mut rules = load_active_snapshots(tx.as_mut(), document.project_id, team).await?;
+        rules.retain(|d| d.stable_key.as_deref().is_some_and(is_goal_rule_key));
+        for role in atrium_core::roles::CANONICAL_ROLE_KEYS {
+            if document.role_key.as_deref().is_none_or(|key| key == role) {
+                rule_slice(&rules, &project, Some(role))?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// PostgreSQL-backed active knowledge slice provider.
 #[derive(Debug, Clone)]
@@ -65,15 +123,42 @@ impl ActiveKnowledgeProvider {
         role_key: Option<&str>,
         team_id: Option<Uuid>,
     ) -> Result<ActiveKnowledgeSlice, KnowledgeServiceError> {
-        let snapshots = load_active_snapshots(&self.pool, project_id, team_id).await?;
+        // A busy project can exhaust the ordinary 8 KiB slice with run notes alone.
+        // Reserve an independent bounded slice for human-approved planning rules.
+        let (rules, snapshots): (Vec<_>, Vec<_>) =
+            load_active_snapshots(&mut *self.pool.acquire().await?, project_id, team_id)
+                .await?
+                .into_iter()
+                .partition(|d| d.stable_key.as_deref().is_some_and(is_goal_rule_key));
         let project_id_string = project_id.to_string();
-        Ok(build_active_slice(
+        let extra = rule_slice(&rules, &project_id_string, role_key)?;
+        let (guidelines, snapshots): (Vec<_>, Vec<_>) = snapshots.into_iter().partition(|d| {
+            !extra.documents.is_empty()
+                && d.stable_key.as_deref().is_some_and(is_curator_stable_key)
+        });
+        let mut slice = build_active_slice(
             &snapshots,
             &project_id_string,
             role_key,
             &KnowledgeCaps::default(),
             &RedactionConfig::default(),
-        ))
+        );
+        if !extra.documents.is_empty() {
+            let baseline = build_active_slice(
+                &guidelines,
+                &project_id_string,
+                role_key,
+                &KnowledgeCaps::default()
+                    .with_max_slice_entry_bytes(8192)
+                    .with_max_slice_total_bytes(40 * 1024),
+                &RedactionConfig::default(),
+            );
+            slice.truncated |= baseline.truncated;
+            slice.total_bytes += extra.total_bytes + baseline.total_bytes;
+            slice.documents.extend(baseline.documents);
+            slice.documents.extend(extra.documents);
+        }
+        Ok(slice)
     }
 
     /// Loads active knowledge converted to P2-05 prompt renderer entries.
@@ -158,7 +243,7 @@ pub fn active_slice_to_view(
             stable_key: document.stable_key.clone(),
             scope: WireScope::from(document.scope),
             role_key: document.role_key.clone(),
-            team_id: None,
+            team_id: document.team_id.map(TeamId::from_uuid),
             title: document.title.clone(),
             summary: document.summary.clone(),
             body: document.body.clone(),
@@ -170,7 +255,7 @@ pub fn active_slice_to_view(
     Ok(KnowledgeActiveSliceView {
         project_id: ProjectId::from_uuid(project_id),
         role_key: slice.role_key.clone(),
-        team_id: team_id.map(atrium_contracts::ids::TeamId::from_uuid),
+        team_id: team_id.map(TeamId::from_uuid),
         documents,
         total_bytes: slice.total_bytes,
         truncated: slice.truncated,

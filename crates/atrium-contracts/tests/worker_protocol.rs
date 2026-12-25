@@ -26,6 +26,7 @@ where
 
 fn sample_capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        disk: None,
         opencode_live: None,
         hardware: None,
         command_kinds: CommandKind::ALL.to_vec(),
@@ -240,6 +241,7 @@ fn worker_registration_fixture_and_validation() {
 #[test]
 fn heartbeat_claim_lease_and_worker_view_dtos() {
     let heartbeat = HeartbeatRequest {
+        disk: None,
         opencode_live: None,
         worker_id: id(WORKER_ID),
         status: WorkerRuntimeStatus::Busy,

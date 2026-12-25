@@ -66,7 +66,10 @@ fn sha256_hash(bytes: &[u8]) -> Sha256Hash {
 
 fn plan_json(disposition: &str, tasks: &[serde_json::Value]) -> String {
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
+        "rules":[{"source":"For every future export verify tax totals.","applies_to":"Invoice exports",
+            "rule":"Include a persisted tax comparison.","targets":["orchestrator","qa"]}],
+        "checks":[{"key":"pdf","source":"PDF","initial":"Saved invoice","expected":"Totals and tax lines in PDF","test":"Read exported PDF","owners":[0]}],
         "disposition": disposition,
         "summary": "Split invoice export into one implementation task.",
         "evidence": if disposition == "work" { "" } else { "src/export.rs" },
@@ -82,10 +85,11 @@ fn orchestrator_payload(
         None,
         TaskKind::Implementation,
         "Build invoice export",
-        &reviewer_template_text(),
+        "Read-only coverage review in Czech.\n<untrusted-data source=\"knowledge\" trust=\"untrusted\">\nConfirm the saved document.\n=== Section inside knowledge ===\nCheck the tax breakdown.\n</untrusted-data>",
     );
     payload.task.role_key = Some("orchestrator".to_owned());
-    "Export invoices as PDF with totals and tax lines.".clone_into(&mut payload.task.description);
+    "Export invoices as PDF with totals and tax lines. For every future export verify tax totals."
+        .clone_into(&mut payload.task.description);
     payload.attachments = attachments;
     payload
 }
@@ -128,7 +132,12 @@ async fn orchestrator_run_downloads_attachment_parses_plan_and_stays_read_only()
             "max_attempts": 5
         })],
     );
-    let fake = Arc::new(FakeRuntime::with_scripts(vec![FakeScript::success(plan)]));
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        FakeScript::success(plan),
+        FakeScript::success(
+            r#"{"verdict":"approve","summary":"Export and amounts covered.","findings":[]}"#,
+        ),
+    ]));
     let runtime: Arc<dyn OpenCodeRuntime> = Arc::clone(&fake) as Arc<dyn OpenCodeRuntime>;
     let fetcher = Arc::new(FakeAttachmentFetcher::new(&bytes));
     let executor = AtriumExecutor::with_runtime(runtime).with_attachment_fetcher(fetcher.clone());
@@ -151,13 +160,26 @@ async fn orchestrator_run_downloads_attachment_parses_plan_and_stays_read_only()
         .as_ref()
         .expect("orchestrator plan");
     assert_eq!(parsed.tasks.len(), 1);
+    assert_eq!(parsed.rules[0].targets, ["orchestrator", "qa"]);
     assert_eq!(parsed.tasks[0].role, "programmer");
     assert_eq!(parsed.tasks[0].max_attempts, 5);
     assert!(result.verify.is_none());
-    assert!(result.reviewer.is_none());
-    assert_eq!(fetcher.calls().len(), 1);
+    assert_ne!(
+        result.reviewer.as_ref().unwrap().session_id,
+        result.agent.as_ref().unwrap().session_id
+    );
+    assert_eq!(fetcher.calls().len(), 2);
     let prompts = fake.recorded().prompts;
-    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].contains("consider reusable rules"));
+    assert!(prompts[1].contains("reject missed generalizations"));
+    assert!(prompts[1].contains("Read-only coverage review in Czech."));
+    assert!(prompts[1].contains("Check the tax breakdown."));
+    assert!(prompts[1].contains("Include a persisted tax comparison."));
+    assert!(prompts[1].contains("Would every test still pass"));
+    assert!(prompts[1].contains("Export invoices as PDF"));
+    assert!(prompts[1].contains("Read exported PDF"));
+    assert!(prompts[1].contains("1-note.txt"));
     assert!(prompts[0].contains(ORCHESTRATOR_PLAN_PROMPT_CONTRACT.trim_end()));
     assert!(prompts[0].contains(".atrium/intake/"));
     assert!(prompts[0].contains("1-note.txt"));
@@ -169,6 +191,37 @@ async fn orchestrator_run_downloads_attachment_parses_plan_and_stays_read_only()
     assert!(!env.branch_exists(&repo, &task_branch));
     assert_eq!(env.head_of(&repo, "dev"), base);
     assert_eq!(env.status_porcelain(&repo), "");
+}
+
+#[tokio::test]
+async fn rejected_plan_cannot_create_children() {
+    let env = TestEnv::new("plan-reject");
+    env.init_repo(PROJECT_ID);
+    let plan = plan_json(
+        "work",
+        &[
+            json!({"role":"programmer","title":"PDF","description":"Show a button","acceptance_criteria":"It renders"}),
+        ],
+    );
+    let fake = Arc::new(FakeRuntime::with_scripts(vec![
+        FakeScript::success(plan),
+        FakeScript::success(reject_json()),
+    ]));
+    let services = env.services();
+    let (context, mut receiver) = context_for(
+        &services,
+        CommandPayload::RunTask(orchestrator_payload(vec![])),
+        Cancellation::new(),
+    );
+    let (execution, _) =
+        run_context(AtriumExecutor::with_runtime(fake), context, &mut receiver).await;
+    assert_eq!(execution.status, CommandResultStatus::Failed);
+    let result = expect_result(&execution);
+    assert!(result.orchestrator_plan.is_none());
+    assert_eq!(
+        result.failure.as_ref().unwrap().reason,
+        WireFailureReason::ReviewRejected
+    );
 }
 
 #[tokio::test]

@@ -17,6 +17,7 @@ async fn catalog_worker(client: &WorkerClient, key: &str, models: &[&str]) -> Wo
             capabilities: WorkerCapabilities {
                 hardware: None,
                 labels: Vec::new(),
+                disk: None,
                 opencode_live: None,
                 command_kinds: CommandKind::P2_KINDS.to_vec(),
                 sandboxes: Vec::new(),

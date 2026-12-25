@@ -300,6 +300,65 @@ async fn seed_project_task_for_worker(pool: &PgPool, slug: &str) -> (Uuid, Uuid,
     (owner, project, task)
 }
 
+/// The test checks the actual file on dev before a separate verifier can close the task.
+async fn accept_checked_merge(app: &TestApp, project: Uuid, task: Uuid, merge: &str, file: &str) {
+    use sha2::{Digest, Sha256};
+    let verifier = seed_account(&app.pool, "verifier@at-s02-e2e.test", "owner").await;
+    let token = p3_04_support::create_pat(
+        &app.pool,
+        verifier,
+        &[project],
+        &["acceptance:verify"],
+        false,
+        "Functional acceptance",
+    )
+    .await;
+    let pending = send_json(
+        app,
+        Method::GET,
+        &format!("/api/v1/projects/{project}/acceptance"),
+        p3_04_support::bearer_headers(&token),
+        None,
+    )
+    .await;
+    assert_eq!(pending.status, 200, "{}", pending.text);
+    let item = &pending.body["items"][0];
+    assert_eq!(item["task_id"], json!(task));
+    assert_eq!(item["status"], "blocked");
+    assert_eq!(item["reason"], "goal_evidence_missing");
+    assert_eq!(item["build_commit"], merge);
+    assert_eq!(item["checks"][0]["key"], "original");
+    let evidence = format!("sha256:{:x}", Sha256::digest(file.as_bytes()));
+    let observed = OffsetDateTime::now_utc();
+    let reported = send_json(
+        app,
+        Method::POST,
+        &format!("/api/v1/tasks/{task}/acceptance"),
+        p3_04_support::bearer_headers(&token),
+        Some(
+            &json!({"version":item["version"],"expected_revision":item["revision"],
+            "build_commit":merge,"check_key":"original","result":"passed","assertions":1,
+            "observed_at_ms":observed.unix_timestamp()*1000+i64::from(observed.millisecond()),
+            "evidence":evidence}),
+        ),
+    )
+    .await;
+    assert_eq!(reported.status, 200, "{}", reported.text);
+    assert_eq!(reported.body["status"], "done");
+    let stored: (String, String) = sqlx::query_as(
+        "SELECT t.status,r.observation->>'evidence' FROM tasks t
+         JOIN goal_acceptance_plans a ON a.task_id=t.id AND a.accepted_at IS NOT NULL
+         JOIN goal_acceptance_reports r ON r.version=a.version AND r.outcome='passed'
+         WHERE t.id=$1 AND a.build_commit=$2",
+    )
+    .bind(task)
+    .bind(merge)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, ("done".into(), evidence));
+}
+
 fn approve_json() -> String {
     r#"{"verdict":"approve","summary":"Approved after independent review.","findings":[],"feedback":"Looks good."}"#.to_owned()
 }
@@ -490,6 +549,7 @@ async fn run_agent_usage_http_scenario(
             capabilities: WorkerCapabilities {
                 hardware: None,
                 labels: Vec::new(),
+                disk: None,
                 opencode_live: None,
                 command_kinds: CommandKind::P2_KINDS.to_vec(),
                 sandboxes: Vec::new(),
@@ -1063,8 +1123,7 @@ async fn exercise_self_repair(case: Repair) {
     .fetch_all(pool)
     .await
     .unwrap();
-    let expected = if stalled { "blocked" } else { "done" };
-    assert_eq!(state.as_deref().ok(), Some(expected), "runs: {outcomes:?}");
+    assert_eq!(state.as_deref().ok(), Some("blocked"), "runs: {outcomes:?}");
     SupervisorService::new(pool.clone())
         .tick(OffsetDateTime::now_utc())
         .await
@@ -1258,7 +1317,9 @@ async fn exercise_self_repair(case: Repair) {
             .as_ref()
             .expect("persisted merge SHA");
         assert_eq!(git(&["rev-parse", "dev"]).trim(), merge);
-        assert_eq!(git(&["show", "dev:src/lib.rs"]), final_code);
+        let actual = git(&["show", "dev:src/lib.rs"]);
+        assert_eq!(actual, final_code);
+        accept_checked_merge(&app, project, task, merge, &actual).await;
     }
     assert_eq!(
         git(&["remote"]),
@@ -2112,6 +2173,7 @@ async fn distinct_billed_steps_with_repeated_events_missing_stats_and_replay_set
             capabilities: WorkerCapabilities {
                 hardware: None,
                 labels: Vec::new(),
+                disk: None,
                 opencode_live: None,
                 command_kinds: CommandKind::P2_KINDS.to_vec(),
                 sandboxes: Vec::new(),
@@ -2332,6 +2394,7 @@ async fn incomplete_step_snapshot_and_usage_after_max_events_settle_once_over_ht
             capabilities: WorkerCapabilities {
                 hardware: None,
                 labels: Vec::new(),
+                disk: None,
                 opencode_live: None,
                 command_kinds: CommandKind::P2_KINDS.to_vec(),
                 sandboxes: Vec::new(),
@@ -2542,6 +2605,7 @@ async fn prompt_acknowledgement_failure_preserves_usage_once_over_http() {
             capabilities: WorkerCapabilities {
                 hardware: None,
                 labels: Vec::new(),
+                disk: None,
                 opencode_live: None,
                 command_kinds: CommandKind::P2_KINDS.to_vec(),
                 sandboxes: Vec::new(),
@@ -2771,6 +2835,7 @@ async fn claim_and_execute_cancelled(
             capabilities: WorkerCapabilities {
                 hardware: None,
                 labels: Vec::new(),
+                disk: None,
                 opencode_live: None,
                 command_kinds: CommandKind::P2_KINDS.to_vec(),
                 sandboxes: Vec::new(),
@@ -4114,6 +4179,7 @@ async fn mixed_partial_step_usage_persists_exact_ledger_flags_across_replay_over
             capabilities: WorkerCapabilities {
                 hardware: None,
                 labels: Vec::new(),
+                disk: None,
                 opencode_live: None,
                 command_kinds: CommandKind::P2_KINDS.to_vec(),
                 sandboxes: Vec::new(),
@@ -4312,6 +4378,7 @@ async fn stale_snapshot_does_not_mark_partial_cost_complete_in_worker_report_or_
             capabilities: WorkerCapabilities {
                 hardware: None,
                 labels: Vec::new(),
+                disk: None,
                 opencode_live: None,
                 command_kinds: CommandKind::P2_KINDS.to_vec(),
                 sandboxes: Vec::new(),

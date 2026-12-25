@@ -12,6 +12,7 @@ atrium-contracts = { path = "../atrium-contracts" }
 atrium-core = { path = "../atrium-core" }
 atrium-renderer = { path = "../atrium-renderer" }
 base64 = "0.22"
+fs2 = "0.4.3"
 getrandom = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 serde = { version = "1", features = ["derive"] }
@@ -36,6 +37,9 @@ webpki-root-certs = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

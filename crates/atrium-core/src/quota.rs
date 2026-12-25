@@ -96,7 +96,7 @@ pub enum Role {
     Review,
 }
 
-/// Each run has at most one eligible phase: orchestrators skip review.
+/// One subscription measurement per run: the planner for goals, the reviewer for other work.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Phase {
     /// Run bounds constrain possible overlap for dropped boundary reports.

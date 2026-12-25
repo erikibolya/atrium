@@ -26,11 +26,17 @@ atrium-worker — Atrium headless worker (worker protocol v1)
 
 USAGE:
   atrium-worker [--check-config]
+  atrium-worker --disk-host DIRECTORY [--repo ROOT] [--publish-wsl DISTRO] [--trim-wsl DISTRO] [--once]
   atrium-worker --version
   atrium-worker --help
 
 OPTIONS:
   --check-config   Validate environment configuration and token file permissions, then exit
+  --disk-host      Publish free space on DIRECTORY's volume every 30 s; no worker token required
+  --repo           Clean old ignored Cargo caches in linked ROOT/.tools worktrees
+  --publish-wsl    Mirror the reading to ~/.atrium-disk in a running WSL distro
+  --trim-wsl       Opt into online TRIM after space is reclaimed in a running WSL distro
+  --once           Publish once, finish the optional local sweep and exit
   --version        Print worker version and build commit (never a fabricated commit)
   -h, --help       Show this help
 
@@ -42,6 +48,8 @@ ENVIRONMENT (see deploy/wsl/worker.env.example):
   ATRIUM_WORKER_OPENCODE_MODELS, ATRIUM_WORKER_OPENCODE_MODEL,
   ATRIUM_WORKER_OPENCODE_SECRET_ENV, ATRIUM_WORKER_OPENAI_OAUTH, ATRIUM_WORKER_RUNTIME,
   ATRIUM_WORKER_CAPACITY, ATRIUM_WORKER_BUILD_CAPACITY, ATRIUM_WORKER_BUILD_CLEANUP,
+  ATRIUM_WORKER_DISK_CLEAN_GIB, ATRIUM_WORKER_DISK_STOP_GIB, ATRIUM_WORKER_HOST_SPACE_FILE,
+  ATRIUM_WORKER_SCCACHE_GIB, ATRIUM_WORKER_SCCACHE_PORT,
   ATRIUM_WORKER_POLL_INTERVAL_MS, ATRIUM_WORKER_HEARTBEAT_INTERVAL_MS,
   ATRIUM_WORKER_LEASE_TTL_MS, ATRIUM_WORKER_UPDATE_*, RUST_LOG
 
@@ -53,6 +61,15 @@ never printed or logged.";
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--disk-host") => {
+            return match atrium_worker::disk::run_host(&args[1..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("atrium-worker: disk host: {e}");
+                    ExitCode::from(2)
+                }
+            };
+        }
         Some("-h" | "--help") => {
             println!("{HELP}");
             return ExitCode::SUCCESS;

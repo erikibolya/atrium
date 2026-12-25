@@ -45,7 +45,15 @@ pub(super) async fn capture(
     let CommandPayload::RunTask(payload) = &context.command.payload else {
         return;
     };
-    if request.source != "reviewer" && !super::orchestrator::is_orchestrator(payload) {
+    // The server binds a single pair to the dispatched planner on orchestration runs.
+    // A separate plan review may use another subscription. Both sessions still report
+    // token and cost usage through the regular phase ledger.
+    let measured = if super::orchestrator::is_orchestrator(payload) {
+        "agent"
+    } else {
+        "reviewer"
+    };
+    if request.source != measured {
         return;
     }
     if edge == Edge::Before

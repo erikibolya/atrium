@@ -150,6 +150,25 @@ fn assert_no_forbidden_loop_instructions(text: &str) {
 }
 
 #[test]
+fn original_multibyte_task_title_reaches_planner_and_reviewer_in_full() {
+    let title = format!("{} Příště vždy ověř zdroj.", "Účetní řádek. ".repeat(12));
+    assert!(title.chars().count() <= 200 && title.len() > 256);
+    let mut agent = agent_input();
+    agent.role_key = Some("orchestrator".into());
+    agent.task_title.clone_from(&title);
+    let mut reviewer = reviewer_input();
+    reviewer.task_title.clone_from(&title);
+    let caps = PromptCaps::default();
+    for prompt in [
+        render_agent_prompt(&agent, &caps),
+        atrium_core::prompt::render_plan_review_context(&reviewer, &caps),
+        render_reviewer_prompt(&reviewer, &caps),
+    ] {
+        assert!(prompt.text.contains(&title));
+    }
+}
+
+#[test]
 fn agent_prompt_is_deterministic_and_framed() {
     let caps = PromptCaps::default();
     let first = render_agent_prompt(&agent_input(), &caps);

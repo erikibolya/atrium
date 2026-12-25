@@ -760,7 +760,7 @@ async fn split_shaped_tree_projects_through_queue_service() {
     );
     assert_eq!(view.items[0].active_child_count, 1);
 
-    // Closing both children derives Done.
+    // Closing both children without an accepted parent cannot project Done.
     sqlx::query("UPDATE tasks SET status = 'done' WHERE id = ANY($1)")
         .bind(vec![first.id, second.id])
         .execute(&pool)
@@ -770,11 +770,11 @@ async fn split_shaped_tree_projects_through_queue_service() {
         .await
         .expect("board done");
     assert_eq!(view.total_count, 1);
-    assert_eq!(view.counts.done, 1);
-    assert_eq!(view.items[0].tab, atrium_contracts::board::BoardTab::Done);
+    assert_eq!(view.counts.done, 0);
+    assert_eq!(view.items[0].tab, atrium_contracts::board::BoardTab::Failed);
     assert_eq!(
         view.items[0].derived_status,
-        Some(atrium_contracts::domain::TaskStatus::Done)
+        Some(atrium_contracts::domain::TaskStatus::Blocked)
     );
     db.cleanup().await.expect("cleanup");
 }

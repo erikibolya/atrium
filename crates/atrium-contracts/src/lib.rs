@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod acceptance;
 pub mod artifacts;
 pub mod audit_tasks;
 pub mod auth;

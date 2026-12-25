@@ -446,7 +446,7 @@ pub fn agent_error_failure_reason(code: Option<&str>, message: &str) -> FailureR
 /// Classifies a failure reason together with optional feedback.
 ///
 /// A `VerifyFailed` reason with an `MSB3026`/`MSB3027` lock, a missing toolchain or
-/// PostgreSQL shared memory exhaustion is infrastructure. Every other reason keeps
+/// disk or PostgreSQL shared memory exhaustion is infrastructure. Every other reason keeps
 /// its base [`FailureReason::class`].
 #[must_use]
 pub fn classify_failure(reason: FailureReason, feedback: Option<&str>) -> FailureClass {
@@ -455,10 +455,18 @@ pub fn classify_failure(reason: FailureReason, feedback: Option<&str>) -> Failur
             contains_msb_lock_marker(text)
                 || contains_missing_toolchain_marker(text)
                 || text.lines().any(|line| {
-                    line.split_once("could not resize shared memory segment \"/PostgreSQL.")
-                        .is_some_and(|(_, detail)| {
-                            detail.contains("bytes: No space left on device")
-                        })
+                    line.contains("No space left on device (os error 28)")
+                        || line.contains("There is not enough space on the disk. (os error 112)")
+                        || line.contains("IO failure on output stream: No space left on device")
+                        || matches!(
+                            line.trim(),
+                            "npm ERR! code ENOSPC" | "npm error code ENOSPC"
+                        )
+                        || line
+                            .split_once("could not resize shared memory segment \"/PostgreSQL.")
+                            .is_some_and(|(_, detail)| {
+                                detail.contains("bytes: No space left on device")
+                            })
                 })
         })
     {

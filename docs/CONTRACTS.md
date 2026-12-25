@@ -223,6 +223,7 @@ deterministically by `(location, path, code)`:
 | Domain | Scopes |
 |---|---|
 | Projects/tasks | `project:read`, `project:write`, `task:read`, `task:write`, `task:queue`, `task:review` |
+| Goal verification | `acceptance:verify` only; no wildcard or additional scopes |
 | Runs/evidence | `run:read`, `run:write`, `run:cancel`, `artifact:read`, `artifact:write` |
 | Knowledge | `knowledge:read`, `knowledge:propose` |
 | Design | `design:read`, `design:write`, `design:decide` |
@@ -233,6 +234,9 @@ deterministically by `(location, path, code)`:
 - Roles (owner/admin/manager/member/viewer/tester) and token scopes are both enforced: a request
   must pass role permission **and** token scope/project allowlist **and** read-only check. Global
   admin endpoints require a session or a PAT with explicit `ops:admin` (never agent token).
+- An interactive owner can issue and rotate a dedicated writable verifier PAT for one project.
+  It reads the pending verification queue without task text and posts measured observations.
+  See [goal acceptance](runbooks/goal-acceptance.md) for the probe protocol and recheck policy.
 - Extension stores only an origin-scoped PAT without owner/admin scopes and requests host
   permission for the Atrium origin only. Desktop stores session/PAT in OS keyring/DPAPI, never
   `localStorage`. See `docs/SECURITY.md`.

@@ -20,6 +20,10 @@ test ! -w "$(command -v node)"
 rustc --version
 cargo --version
 test ! -w "$(rustc --print sysroot)/bin/cargo"
+test ! -w "$(command -v sccache)"
+sccache --version | grep 'sccache 0.23.0'
+export CARGO_INCREMENTAL=0 RUSTC_WRAPPER="$(command -v sccache)"
+export SCCACHE_DIR="$HOME/atrium-sccache" SCCACHE_CACHE_SIZE=20G SCCACHE_SERVER_UDS="$HOME/sccache.sock"
 mkdir src
 printf '[package]\nname="worker_probe"\nversion="0.1.0"\nedition="2024"\n' >Cargo.toml
 printf '[toolchain]\nchannel="stable"\n' >rust-toolchain.toml
@@ -28,6 +32,13 @@ cargo fmt --all
 cargo fmt --all -- --check
 cargo clippy --offline --workspace --all-targets -- -D warnings
 cargo test --offline --workspace --all-targets
+cargo build --offline --lib --target-dir first
+cargo build --offline --lib --target-dir second
+test -S "$SCCACHE_SERVER_UDS"
+test -d "$SCCACHE_DIR"
+sccache --show-stats | grep -E '^Cache hits +[1-9][0-9]* *$'
+sccache --show-stats | grep -E '^Max cache size +20 GiB'
+sccache --stop-server
 printf '{"name":"worker-probe","private":true,"scripts":{"test":"node --test"}}\n' >package.json
 printf 'require("node:test")("worker can run Node", () => {});\n' >worker.test.cjs
 npm test --offline

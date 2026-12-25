@@ -225,6 +225,11 @@ define_id!(
     "project id"
 );
 define_id!(
+    /// Immutable version of the original request and acceptance checks.
+    AcceptanceVersion,
+    "acceptance version"
+);
+define_id!(
     /// Stable identifier of a task or goal task.
     TaskId,
     "task id"

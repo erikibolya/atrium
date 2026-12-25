@@ -13,6 +13,12 @@
       }
     },
     "schemas": {
+      "AcceptanceVersion": {
+        "description": "UUIDv7 string identifier (acceptance version)",
+        "format": "uuid",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
       "AcceptedResponse": {
         "description": "Generic accepted response (HTTP 202) that never reveals account existence.",
         "properties": {
@@ -7597,6 +7603,31 @@
           }
         ]
       },
+      "DiskPressure": {
+        "description": "Most restrictive disk state across the worker filesystems and its optional host.",
+        "oneOf": [
+          {
+            "const": "normal",
+            "description": "Above all cleanup thresholds.",
+            "type": "string"
+          },
+          {
+            "const": "clean",
+            "description": "Run a sweep at the next idle opportunity.",
+            "type": "string"
+          },
+          {
+            "const": "stop",
+            "description": "Defer new builds until free space recovers.",
+            "type": "string"
+          },
+          {
+            "const": "unavailable",
+            "description": "A required disk reading is missing, invalid or stale.",
+            "type": "string"
+          }
+        ]
+      },
       "DismissFindingRequest": {
         "additionalProperties": false,
         "description": "`POST /api/v1/audit-reports/{report_id}/findings/{finding_key}/dismiss` request body.",
@@ -7610,6 +7641,11 @@
           }
         },
         "type": "object"
+      },
+      "EnvironmentDeploymentId": {
+        "description": "UUIDv7 identifier (environment deployment).",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
       },
       "ErrorCode": {
         "description": "Stable machine error code. New codes may be added additively in v1; clients must fall back to the HTTP status for unknown codes.",
@@ -8135,6 +8171,38 @@
         ],
         "type": "object"
       },
+      "FutureRule": {
+        "additionalProperties": false,
+        "description": "One candidate for future tasks. The server derives project and team from the goal.",
+        "properties": {
+          "applies_to": {
+            "description": "When the rule applies, used as the knowledge title.",
+            "type": "string"
+          },
+          "rule": {
+            "description": "Proposed action for a similar future task.",
+            "type": "string"
+          },
+          "source": {
+            "description": "Short exact quote from user-authored task text. Kept in the citation only.",
+            "type": "string"
+          },
+          "targets": {
+            "description": "Either `project` alone or one or more distinct canonical role keys.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "applies_to",
+          "rule",
+          "source",
+          "targets"
+        ],
+        "type": "object"
+      },
       "GitAction": {
         "description": "Git command action (facts only; server owns merge/review policy).",
         "oneOf": [
@@ -8323,6 +8391,61 @@
           }
         ]
       },
+      "GoalCheck": {
+        "additionalProperties": false,
+        "description": "One observable, mandatory outcome, anchored to the original request.",
+        "properties": {
+          "expected": {
+            "description": "User-visible effect.",
+            "type": "string"
+          },
+          "initial": {
+            "description": "Preconditions for the check.",
+            "type": "string"
+          },
+          "key": {
+            "description": "Stable check identifier within a plan version.",
+            "type": "string"
+          },
+          "owners": {
+            "description": "Indices of the responsible tasks.",
+            "items": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "service": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServiceRequirement"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Specific external dependency, when required."
+          },
+          "source": {
+            "description": "Literal excerpt from the request.",
+            "type": "string"
+          },
+          "test": {
+            "description": "How to check the effect on the combined build.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected",
+          "initial",
+          "key",
+          "owners",
+          "source",
+          "test"
+        ],
+        "type": "object"
+      },
       "HealthChecks": {
         "description": "Readiness check details (no credentials or internal paths).",
         "properties": {
@@ -8429,6 +8552,17 @@
           "capabilities_digest": {
             "description": "Digest of the advertised capabilities.",
             "type": "string"
+          },
+          "disk": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkerDisk"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Disk guard state and cumulative cleanup counters for this worker process."
           },
           "load": {
             "$ref": "#/components/schemas/WorkerLoad",
@@ -9684,6 +9818,170 @@
         ],
         "type": "object"
       },
+      "Observation": {
+        "description": "Observed result of an approved test, independent of the planner and reviewer.",
+        "oneOf": [
+          {
+            "const": "offline",
+            "description": "Connection failed.",
+            "type": "string"
+          },
+          {
+            "const": "denied",
+            "description": "Operation permission missing or revoked.",
+            "type": "string"
+          },
+          {
+            "const": "stale",
+            "description": "Source data too old.",
+            "type": "string"
+          },
+          {
+            "const": "connected",
+            "description": "Only connectivity was checked.",
+            "type": "string"
+          },
+          {
+            "const": "skipped",
+            "description": "Check did not run.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "Implementation or assertion failed with the service available.",
+            "type": "string"
+          },
+          {
+            "const": "passed",
+            "description": "Completed with measured assertions.",
+            "type": "string"
+          }
+        ]
+      },
+      "ObservationReport": {
+        "additionalProperties": false,
+        "description": "Positive evidence for a specific check. Counters and digests only.",
+        "properties": {
+          "assertions": {
+            "description": "Executed assertions.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "build_commit": {
+            "description": "Full commit of the tested integrated build.",
+            "type": "string"
+          },
+          "check_key": {
+            "description": "Exact key from the plan.",
+            "type": "string"
+          },
+          "data_at_ms": {
+            "description": "Time of the actual source read, Unix milliseconds.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "deployment_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentDeploymentId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Deployment observed by an external probe. Changes invalidate even a same-commit redeploy."
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sha256Hash"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Digest of the verifier's redacted test record."
+          },
+          "expected_revision": {
+            "description": "Compare-and-set protection, also invalidated by a new verification request.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "included_commits": {
+            "description": "Other required child merges confirmed in the tested build's ancestry.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "initial_count": {
+            "description": "Target count at test start.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "matched_count": {
+            "description": "Number of exact source identities matched after reload.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "observed_at_ms": {
+            "description": "Observation timestamp, Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "result": {
+            "$ref": "#/components/schemas/Observation",
+            "description": "Outcome of this check."
+          },
+          "service": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServiceRequirement"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact operation and environment, when needed."
+          },
+          "source_count": {
+            "description": "Source row count, when checking an import.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "version": {
+            "$ref": "#/components/schemas/AcceptanceVersion",
+            "description": "Plan identity (also versions the test definition)."
+          }
+        },
+        "required": [
+          "assertions",
+          "build_commit",
+          "check_key",
+          "expected_revision",
+          "observed_at_ms",
+          "result",
+          "version"
+        ],
+        "type": "object"
+      },
       "OpencodeCapability": {
         "additionalProperties": false,
         "description": "`OpenCode` runtime capability.",
@@ -9866,17 +10164,43 @@
         "additionalProperties": false,
         "description": "Strict structured plan returned by an orchestrator run.",
         "properties": {
+          "checks": {
+            "default": [],
+            "description": "Required outcomes, including joint checks spanning multiple children.",
+            "items": {
+              "$ref": "#/components/schemas/GoalCheck"
+            },
+            "type": "array"
+          },
           "disposition": {
             "$ref": "#/components/schemas/OrchestratorDisposition",
             "description": "Work split disposition."
+          },
+          "duplicate_of": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Same-project original for a duplicate."
           },
           "evidence": {
             "default": "",
             "description": "Evidence for non-work dispositions (optional for work).",
             "type": "string"
           },
+          "rules": {
+            "description": "Explicit assessment of reusable guidance, empty for one-off requests.",
+            "items": {
+              "$ref": "#/components/schemas/FutureRule"
+            },
+            "type": "array"
+          },
           "schema_version": {
-            "description": "Plan schema version (must be 1).",
+            "description": "Plan schema version (must be 2 for new proposals).",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -9896,6 +10220,7 @@
         },
         "required": [
           "disposition",
+          "rules",
           "schema_version",
           "summary"
         ],
@@ -12878,6 +13203,22 @@
         ],
         "type": "object"
       },
+      "RepeatAcceptance": {
+        "additionalProperties": false,
+        "description": "Ask the verifier for another check without a new coding attempt.",
+        "properties": {
+          "expected_revision": {
+            "description": "Current task revision.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "type": "object"
+      },
       "RequestDesignGenerationRequest": {
         "additionalProperties": false,
         "description": "Request body for explicit human-requested design generation (2-3 candidates).",
@@ -15138,6 +15479,30 @@
         "pattern": "^[a-z][a-z0-9_]*:(\\*|[a-z][a-z0-9_]*)$",
         "type": "string"
       },
+      "ServiceRequirement": {
+        "additionalProperties": false,
+        "description": "Project-local operation identifier. Never an executable command or address.",
+        "properties": {
+          "environment": {
+            "description": "Existing environment slug, or one awaiting configuration.",
+            "type": "string"
+          },
+          "import": {
+            "description": "Require a known, non-empty source and an initially empty target.",
+            "type": "boolean"
+          },
+          "operation": {
+            "description": "Specific operation required by this check.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "environment",
+          "import",
+          "operation"
+        ],
+        "type": "object"
+      },
       "SessionId": {
         "description": "UUIDv7 string identifier (session id)",
         "format": "uuid",
@@ -16461,6 +16826,17 @@
             },
             "type": "array"
           },
+          "disk": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkerDisk"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest disk guard snapshot, replaced on each heartbeat."
+          },
           "git": {
             "anyOf": [
               {
@@ -16609,6 +16985,62 @@
             "type": "string"
           }
         ]
+      },
+      "WorkerDisk": {
+        "additionalProperties": false,
+        "description": "Path-free disk telemetry for the current worker process.",
+        "properties": {
+          "cache_gib": {
+            "description": "Local compiler cache limit in GiB, zero if inactive.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cleanup_enabled": {
+            "description": "Automatic artifact cleanup is enabled.",
+            "type": "boolean"
+          },
+          "host_free_bytes": {
+            "description": "Fresh physical host reading, if available.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "host_required": {
+            "description": "A fresh physical host reading is mandatory.",
+            "type": "boolean"
+          },
+          "local_free_bytes": {
+            "description": "Least available bytes across worker filesystems, if measured.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pressure": {
+            "$ref": "#/components/schemas/DiskPressure",
+            "description": "Effective admission state."
+          },
+          "removed_bytes": {
+            "description": "Approximate logical file bytes removed since startup.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cache_gib",
+          "cleanup_enabled",
+          "host_required",
+          "pressure",
+          "removed_bytes"
+        ],
+        "type": "object"
       },
       "WorkerEventBatchRequest": {
         "additionalProperties": false,
@@ -18641,6 +19073,38 @@
         "summary": "Update project settings",
         "tags": [
           "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/acceptance": {
+      "get": {
+        "operationId": "acceptance_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": true
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "List original requests, versioned checks and measured service status",
+        "tags": [
+          "tasks"
         ]
       }
     },
@@ -22648,6 +23112,90 @@
           }
         },
         "summary": "Update a task",
+        "tags": [
+          "tasks"
+        ]
+      }
+    },
+    "/api/v1/tasks/{task_id}/acceptance": {
+      "post": {
+        "operationId": "acceptance_report",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ObservationReport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": true
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Submit a measured check with a dedicated single-project acceptance:verify PAT",
+        "tags": [
+          "tasks"
+        ]
+      }
+    },
+    "/api/v1/tasks/{task_id}/acceptance/recheck": {
+      "post": {
+        "operationId": "acceptance_recheck",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepeatAcceptance"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": true
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Request fresh checks without re-running implementation",
         "tags": [
           "tasks"
         ]

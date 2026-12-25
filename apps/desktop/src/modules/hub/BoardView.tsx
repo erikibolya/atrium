@@ -20,6 +20,7 @@ import {
 } from "@atrium/ui";
 import { queryKeys } from "../../lib/events/reconcile";
 import { useHubI18n } from "./i18n";
+import { acceptanceReason } from "./AcceptancePanel";
 import { localizedError, isNetworkError } from "./errors";
 import { TaskCreateDialog } from "./TaskCreateDialog";
 import { Submission } from "./Submission";
@@ -614,7 +615,7 @@ function attentionReasonText(
   if (!reasons || reasons.length === 0) return undefined;
   return reasons
     .map((reason) => {
-      const key = ATTENTION_REASON_KEYS[reason];
+      const key = acceptanceReason(reason) ?? ATTENTION_REASON_KEYS[reason];
       return key ? t(key) : reason.replace(/_/g, " ");
     })
     .join(", ");
@@ -646,7 +647,8 @@ function BoardCard({
   const showChildren = item.is_goal && item.expanded && visibleChildren.length > 0;
   const projectedAttention = attention;
   const needsAttention = item.needs_attention || Boolean(projectedAttention);
-  const attentionReason =
+  const goalReason = acceptanceReason(item.needs_attention_reason);
+  const attentionReason = goalReason ? t(goalReason) :
     item.needs_attention_reason ??
     projectedAttention?.detail ??
     attentionReasonText(t, projectedAttention?.reasons);
@@ -858,7 +860,8 @@ function BoardChild({
 }) {
   const { t } = useHubI18n();
   const needsAttention = child.needs_attention || Boolean(attention);
-  const attentionReason =
+  const goalReason = acceptanceReason(child.needs_attention_reason);
+  const attentionReason = goalReason ? t(goalReason) :
     child.needs_attention_reason ??
     attention?.detail ??
     attentionReasonText(t, attention?.reasons);

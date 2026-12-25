@@ -25,7 +25,7 @@ pub(super) fn is_orchestrator(payload: &RunTaskPayload) -> bool {
             .is_some_and(|role| role.eq_ignore_ascii_case(ORCHESTRATOR_ROLE_KEY))
 }
 
-/// Returns true for read-only task runs that skip verify/reviewer/commit.
+/// Read-only runs skip builds and commits. Actionable plans still receive independent review.
 pub(super) fn is_read_only(payload: &RunTaskPayload) -> bool {
     payload.task.kind == WireTaskKind::Audit || is_orchestrator(payload)
 }
@@ -263,6 +263,27 @@ pub(super) fn parse_plan(
     let redact = |text: &str| redactor.config().redact_text(text);
     plan.summary = redact(&plan.summary);
     plan.evidence = redact(&plan.evidence);
+    for (index, rule) in plan.rules.iter().enumerate() {
+        if [
+            rule.source.as_str(),
+            rule.applies_to.as_str(),
+            rule.rule.as_str(),
+        ]
+        .into_iter()
+        .any(|text| redact(text) != text)
+        {
+            return Err(PlanParseError::Invalid {
+                path: format!("/rules/{index}"),
+                code: "sensitive_value".to_owned(),
+            });
+        }
+    }
+    for check in &mut plan.checks {
+        check.source = redact(&check.source);
+        check.initial = redact(&check.initial);
+        check.expected = redact(&check.expected);
+        check.test = redact(&check.test);
+    }
     for draft in &mut plan.tasks {
         draft.title = redact(&draft.title);
         draft.description = redact(&draft.description);

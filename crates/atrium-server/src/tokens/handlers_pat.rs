@@ -77,6 +77,29 @@ async fn create_pat(
     let project_ids: Vec<Uuid> = body.project_ids.iter().map(|id| id.as_uuid()).collect();
     let team_ids: Vec<Uuid> = body.team_ids.iter().map(|id| id.as_uuid()).collect();
     let expires_at = body.expires_at.map(datetime_from_timestamp).transpose()?;
+    if body
+        .scopes
+        .iter()
+        .any(|scope| scope.as_str() == "acceptance:verify")
+        && (actor.global_role != atrium_contracts::auth::GlobalRole::Owner
+            || actor.principal.kind != PrincipalKind::Session
+            || body.scopes.len() != 1
+            || project_ids.len() != 1
+            || body.read_only == Some(true))
+    {
+        record_creation_denied(
+            &state,
+            &actor,
+            &context,
+            "pat",
+            "forbidden_scope",
+            &project_ids,
+        )
+        .await?;
+        return Err(forbidden(
+            "A verifier requires an interactive owner, one project and only acceptance:verify.",
+        ));
+    }
 
     if !actor.is_global_admin()
         && body
@@ -288,6 +311,17 @@ async fn rotate_pat(
     else {
         return Err(ApiError::not_found());
     };
+    if existing
+        .scopes
+        .iter()
+        .any(|scope| scope.as_str() == "acceptance:verify")
+        && (actor.principal.kind != PrincipalKind::Session
+            || actor.global_role != atrium_contracts::auth::GlobalRole::Owner)
+    {
+        return Err(forbidden(
+            "Only an interactive owner can rotate verifier credentials.",
+        ));
+    }
     if existing.revoked_at.is_some() {
         return Err(conflict("Token has been revoked."));
     }

@@ -1194,7 +1194,12 @@ impl RunsCompletionHook {
             .worker_id
             .map_or(QueueActor::System, QueueActor::Worker);
         let project = load_project_review_settings_in_tx(tx, task.project_id).await?;
-        if run.status == RunStatus::Succeeded && task.status == TaskStatus::Done {
+        if run.status == RunStatus::Succeeded
+            && (task.status == TaskStatus::Done
+                || (task.status == TaskStatus::Blocked
+                    && run.merge_commit.is_some()
+                    && crate::acceptance::has_plan(tx, task.id).await?))
+        {
             return Ok(());
         }
         if task.status != TaskStatus::Review {

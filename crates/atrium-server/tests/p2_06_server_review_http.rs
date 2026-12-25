@@ -1077,7 +1077,7 @@ async fn human_review_approve_enqueues_merge_and_conflict_rules() {
             .fetch_one(&app.pool)
             .await
             .unwrap(),
-        "done"
+        "blocked"
     );
     let final_run = sqlx::query("SELECT status, merge_commit FROM runs WHERE id = $1")
         .bind(run_id)

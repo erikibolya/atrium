@@ -790,6 +790,7 @@ async fn cli_prototype_seeds_and_drives_api_without_leaking_secrets() {
         .await
         .unwrap();
     assert_eq!(cancelled_status, "cancelled");
+    check_acceptance_verifier(&db.pool, &base_url, project_id).await;
 
     server.abort();
     remove_if_exists(&token_file);
@@ -797,4 +798,347 @@ async fn cli_prototype_seeds_and_drives_api_without_leaking_secrets() {
     remove_if_exists(&download_path);
     let _ = std::fs::remove_dir_all(&artifact_root);
     db.cleanup().await;
+}
+
+async fn check_acceptance_verifier(pool: &PgPool, base: &str, project: Uuid) {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        routing::{get, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let task = Uuid::now_v7();
+    let version = Uuid::now_v7();
+    let env = Uuid::now_v7();
+    let deploy = Uuid::now_v7();
+    let commit = "b".repeat(40);
+    let service = json!({"environment":"alpha","operation":"ledger.read","import":true});
+    let checks = json!([
+        {"key":"layout","source":"export","initial":"Saved","expected":"PDF","test":"Read it","owners":[]},
+        {"key":"import","source":"import","initial":"Empty","expected":"Two","test":"Import twice","owners":[],"service":service}]);
+    sqlx::query(
+        "INSERT INTO tasks(id,project_id,title,status,needs_attention_reason,attempts_used)
+        VALUES ($1,$2,'Test import and export','blocked','goal_external_dependency',1)",
+    )
+    .bind(task)
+    .bind(project)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO goal_acceptance_plans(version,task_id,project_id,original,checks,children,created_at,
+        build_commit,requested_at,requested_revision,required_commits)
+        VALUES ($1,$2,$3,'{}',$4,'{}',now(),$5,now(),1,$6)")
+        .bind(version).bind(task).bind(project).bind(checks).bind(&commit).bind(vec!["a".repeat(40)]).execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO environments(id,project_id,name,slug,kind,provider_config)
+         VALUES($1,$2,'Alpha','alpha','alpha','{\"provider\":\"fake\"}')",
+    )
+    .bind(env)
+    .bind(project)
+    .execute(pool)
+    .await
+    .unwrap();
+    let handle = json!({"provider":"fake", "deployment_id":deploy, "environment_id":env,
+                        "commit_sha":commit, "run_id":"cli-test-run", "dispatched":true});
+    sqlx::query(
+        "INSERT INTO environment_deployments
+            (id,project_id,environment_id,source_type,commit_sha,confirmed_commit_sha,status,
+             idempotency_key,provider_handle,provider_status)
+         VALUES($1,$2,$3,'commit',$4,$4,'succeeded','acceptance-test',$5,'confirmed_success')",
+    )
+    .bind(deploy)
+    .bind(project)
+    .bind(env)
+    .bind(&commit)
+    .bind(&handle)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO environment_deployment_events
+            (project_id,environment_id,deployment_id,event_type,actor_id,payload)
+         VALUES($1,$2,$3,'provider_dispatched','system',
+             jsonb_build_object('dispatch_identity', $4::jsonb || jsonb_build_object('version',1,'handle',$4)))",
+    )
+    .bind(project)
+    .bind(env)
+    .bind(deploy)
+    .bind(handle)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE environments SET current_deployment_id=$1 WHERE id=$2")
+        .bind(deploy)
+        .bind(env)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let file = write_temp("test-verifier", b"");
+    let file_name = file.to_str().unwrap();
+    let issued = run_cli(
+        &[
+            "--json",
+            "--server",
+            base,
+            "token",
+            "create",
+            "--name",
+            "test-verifier",
+            "--scopes",
+            "acceptance:verify",
+            "--projects",
+            &project.to_string(),
+            "--login-email",
+            "cli-owner@example.test",
+            "--password-env",
+            "CLI_LOGIN_PW",
+            "--output-token-file",
+            file_name,
+        ],
+        &[("CLI_LOGIN_PW", PASSWORD)],
+        None,
+    );
+    assert!(issued.success(), "{}", issued.stderr);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let imports = Arc::new(AtomicUsize::new(0));
+    let layout = reads.clone();
+    let target = imports.clone();
+    let writes = imports.clone();
+    let source = Arc::new(AtomicUsize::new(0));
+    let incorrect_imports = Arc::new(AtomicUsize::new(0));
+    let incorrect_target = incorrect_imports.clone();
+    let incorrect_sync = incorrect_imports.clone();
+    let services=Router::new()
+        .route("/layout",get(move |headers:HeaderMap| async move {
+            assert!(!headers.contains_key("authorization"));
+            layout.fetch_add(1,Ordering::SeqCst);
+            Json(json!({"result":"passed","build_commit":"b".repeat(40),"included_commits":["a".repeat(40)],"value":"PDF"}))
+        }))
+        .route("/source",get(move |headers:HeaderMap| {
+            let source=source.clone();
+            async move {
+                assert!(!headers.contains_key("authorization"));
+                if source.fetch_add(1,Ordering::SeqCst)==0 {
+                    return (StatusCode::SERVICE_UNAVAILABLE,Json(json!({"reason":"offline"})));
+                }
+                (StatusCode::OK, Json(json!({"result":"passed","data_at_ms":OffsetDateTime::now_utc().unix_timestamp_nanos()/1_000_000,
+                    "records":["private-id-one","private-id-two"]})))
+            }
+        }))
+        .route("/target",get(move || {
+            let target=target.clone();
+            async move {
+                let values=if target.load(Ordering::SeqCst)>0 {vec!["private-id-two","private-id-one"]} else {vec![]};
+                Json(json!({"result":"passed","deployment_id":deploy,"build_commit":"b".repeat(40),"included_commits":["a".repeat(40)],"records":values}))
+            }
+        }))
+        .route("/sync",post(move |headers:HeaderMap| {
+            let writes=writes.clone();
+            async move {
+                assert!(!headers.contains_key("authorization"));
+                assert!(headers.contains_key("idempotency-key"));
+                writes.fetch_add(1,Ordering::SeqCst);
+                StatusCode::NO_CONTENT
+            }
+        }))
+        .route("/seeded",get(move || async move {
+            Json(json!({"result":"passed","deployment_id":deploy,"build_commit":"b".repeat(40),
+                "records":["private-id-one","private-id-two"]}))
+        }))
+        .route("/changed",get(move || async move {
+            Json(json!({"result":"passed","deployment_id":Uuid::now_v7(),"build_commit":"b".repeat(40),
+                "records":[]}))
+        }))
+        .route("/skipped",get(move || async move {
+            Json(json!({"result":"skipped","value":"PDF","build_commit":"b".repeat(40)}))
+        }))
+        .route("/sql-error",get(move || async move {
+            (StatusCode::INTERNAL_SERVER_ERROR,"SQL syntax error: private-id")
+        }))
+        .route("/denied",get(|| async { StatusCode::FORBIDDEN }))
+        .route("/incorrect",get(move || {
+            let count=incorrect_target.clone();
+            async move {
+                let values=if count.load(Ordering::SeqCst)>0 {vec!["private-id-one","wrong-value"]} else {vec![]};
+                Json(json!({"result":"passed","deployment_id":deploy,"build_commit":"b".repeat(40),"records":values}))
+            }
+        }))
+        .route("/incorrect-sync",post(move || {
+            let count=incorrect_sync.clone();
+            async move {
+                count.fetch_add(1,Ordering::SeqCst);
+                StatusCode::NO_CONTENT
+            }
+        }))
+        .route("/old-source",get(move || async move {
+            Json(json!({"result":"passed","data_at_ms":1,"records":["private-id-one"]}))
+        }))
+        .route("/empty",get(move || async move {
+            Json(json!({"result":"passed","deployment_id":deploy,"build_commit":"b".repeat(40),"records":[]}))
+        }));
+    let probe = tokio::spawn(async move { axum::serve(listener, services).await.unwrap() });
+    let config=write_temp("test-acceptance",json!({"project":project,"checks":[
+        {"version":version,"key":"layout","target":format!("http://{addr}/layout"),"expected":"PDF"},
+        {"version":version,"key":"import","service":service,"target":format!("http://{addr}/target"),
+         "source":format!("http://{addr}/source"),"test_import":format!("http://{addr}/sync")}
+    ]}).to_string().as_bytes());
+    for (status, count) in [("blocked", 0), ("done", 2), ("done", 2)] {
+        let run = run_cli(
+            &[
+                "--json",
+                "--server",
+                base,
+                "--token-file",
+                file_name,
+                "acceptance",
+                "verify",
+                "--config",
+                config.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        );
+        assert!(run.success(), "{}", run.stderr);
+        assert!(!run.stdout.contains("private-id") && !run.stderr.contains("private-id"));
+        let actual: (String, i32, i32) =
+            sqlx::query_as("SELECT status,attempts_used,infra_attempts FROM tasks WHERE id=$1")
+                .bind(task)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(actual, (status.to_string(), 1, 0), "{}", run.stdout);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "preserve the successful local check"
+        );
+        assert_eq!(imports.load(Ordering::SeqCst), count);
+    }
+    let reports: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT outcome,observation FROM goal_acceptance_reports WHERE version=$1 ORDER BY id",
+    )
+    .bind(version)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        reports.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+        ["passed", "offline", "passed"]
+    );
+    assert_eq!(reports[2].1["matched_count"], 2);
+    assert!(!reports[2].1.to_string().contains("private-id"));
+    // Independent versions, each with a fresh allowance. Neither preloaded data,
+    // a skipped assertion nor a mismatched deployment may trigger a write.
+    let mut probes = Vec::new();
+    let mut cases = Vec::new();
+    for (endpoint, outcome, reason) in [
+        ("seeded", "failed", "goal_check_failed"),
+        ("sql-error", "failed", "goal_check_failed"),
+        ("changed", "stale", "goal_external_dependency"),
+        ("old-source", "stale", "goal_external_dependency"),
+        ("skipped", "skipped", "goal_evidence_missing"),
+        ("denied", "denied", "goal_external_dependency"),
+        ("incorrect", "failed", "goal_check_failed"),
+        ("unproven", "stale", "goal_external_dependency"),
+        ("unapproved", "", "goal_external_dependency"),
+    ] {
+        let task = Uuid::now_v7();
+        let version = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tasks(id,project_id,title,status,needs_attention_reason,attempts_used)
+                    VALUES ($1,$2,$3,'blocked','goal_external_dependency',1)",
+        )
+        .bind(task)
+        .bind(project)
+        .bind(endpoint)
+        .execute(pool)
+        .await
+        .unwrap();
+        let check = json!({"key":"verify","source":endpoint,"initial":"Empty","expected":"Two","test":"Reload","owners":[],"service":service});
+        sqlx::query("INSERT INTO goal_acceptance_plans(version,task_id,project_id,original,checks,children,created_at,
+            build_commit,requested_at,requested_revision,required_commits) VALUES ($1,$2,$3,'{}',$4,'{}',now(),$5,now(),1,$6)")
+            .bind(version).bind(task).bind(project).bind(json!([check])).bind(&commit)
+            .bind(if endpoint=="unproven" { vec!["a".repeat(40)] } else {vec![]})
+            .execute(pool).await.unwrap();
+        let (target, source, sync) = match endpoint {
+            "old-source" => ("empty", endpoint, "sync"),
+            "incorrect" => (endpoint, "source", "incorrect-sync"),
+            "unproven" | "unapproved" => ("empty", "source", "sync"),
+            _ => (endpoint, "source", "sync"),
+        };
+        let mut allowed = service.clone();
+        if endpoint == "unapproved" {
+            allowed["operation"] = json!("different.read");
+        }
+        probes.push(json!({"version":version,"key":"verify","service":allowed,"target":format!("http://{addr}/{target}"),
+            "source":format!("http://{addr}/{source}"),"test_import":format!("http://{addr}/{sync}")}));
+        cases.push((version, outcome, reason));
+    }
+    let negative = write_temp(
+        "test-negative",
+        json!({"project":project,"checks":probes})
+            .to_string()
+            .as_bytes(),
+    );
+    let verify = || {
+        run_cli(
+            &[
+                "--json",
+                "--server",
+                base,
+                "--token-file",
+                file_name,
+                "acceptance",
+                "verify",
+                "--config",
+                negative.to_str().unwrap(),
+            ],
+            &[],
+            None,
+        )
+    };
+    let result = verify();
+    assert!(result.success(), "{}", result.stderr);
+    assert_eq!(result.json(), json!({"reported":8,"accepted":0}));
+    assert!(!result.stdout.contains("private-id") && !result.stderr.contains("private-id"));
+    for (version, outcome, reason) in cases {
+        let saved: (String, String, i32, String, Value) = sqlx::query_as(
+            "SELECT t.status,t.needs_attention_reason,t.attempts_used,COALESCE(r.outcome,''),COALESCE(r.observation,'{}')
+             FROM tasks t JOIN goal_acceptance_plans a ON t.id=a.task_id
+             LEFT JOIN goal_acceptance_reports r ON r.version=a.version WHERE a.version=$1",
+        )
+        .bind(version)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                saved.0.as_str(),
+                saved.1.as_str(),
+                saved.2,
+                saved.3.as_str()
+            ),
+            ("blocked", reason, 1, outcome)
+        );
+        assert!(!saved.4.to_string().contains("private-id"));
+    }
+    assert_eq!(
+        verify().json(),
+        json!({"reported":4,"accepted":0}),
+        "retry only stale and denied probes"
+    );
+    sqlx::query("UPDATE personal_access_tokens SET revoked_at=now() WHERE name='test-verifier'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(!verify().success());
+    assert_eq!(imports.load(Ordering::SeqCst), 2);
+    assert_eq!(incorrect_imports.load(Ordering::SeqCst), 1);
+    remove_if_exists(&negative);
+    probe.abort();
+    remove_if_exists(&file);
+    remove_if_exists(&config);
 }

@@ -155,6 +155,65 @@ async fn prepared_review_includes_check_results_and_code_after_oversized_unchang
 }
 
 #[tokio::test]
+async fn disk_guard_controls_the_real_verify_environment_and_defers_when_full() {
+    for (limit, blocked) in [("20", false), ("0", false), ("20", true)] {
+        let env = TestEnv::new("disk");
+        let _repo = env.init_repo(PROJECT_ID);
+        let wrapper = env.toolchain_dir.join(if cfg!(windows) {
+            "sccache.exe"
+        } else {
+            "sccache"
+        });
+        fs::copy(&env.git_exe, &wrapper).unwrap();
+        let mut settings = vec![
+            ("ATRIUM_WORKER_SCCACHE_GIB", limit),
+            ("ATRIUM_WORKER_SCCACHE_PORT", "28917"),
+        ];
+        let missing = env.root.join("missing.json");
+        if blocked {
+            settings.push(("ATRIUM_WORKER_HOST_SPACE_FILE", missing.to_str().unwrap()));
+        }
+        let services = env.services_with_extra_env(&settings);
+        let command = if cfg!(windows) {
+            "echo cache=%SCCACHE_CACHE_SIZE%;incremental=%CARGO_INCREMENTAL%;wrapper=%RUSTC_WRAPPER%;dir=%SCCACHE_DIR%"
+        } else {
+            "echo \"cache=$SCCACHE_CACHE_SIZE;incremental=$CARGO_INCREMENTAL;wrapper=$RUSTC_WRAPPER;dir=$SCCACHE_DIR\""
+        };
+        let (context, mut receiver) = context_for(
+            &services,
+            CommandPayload::RunTask(run_task_payload(Some(command))),
+            Cancellation::new(),
+        );
+        let fake = Arc::new(FakeRuntime::with_scripts(vec![
+            FakeScript::success("Implemented")
+                .with_file_edit("src/lib.rs", "pub fn answer() -> u32 { 42 }\n"),
+            FakeScript::success(approve_json()),
+        ]));
+        let (execution, _) =
+            run_context(AtriumExecutor::with_runtime(fake), context, &mut receiver).await;
+        let result = expect_run_result(&execution);
+        if blocked {
+            let error = execution.error.as_ref().unwrap();
+            assert_eq!(error.code, "artifact_io_failed");
+            assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+            assert!(result.verify.is_none());
+            continue;
+        }
+        assert_eq!(execution.status, CommandResultStatus::Succeeded);
+        let output = &result.verify.as_ref().unwrap().output;
+        assert!(output.contains("incremental=0"), "{output}");
+        assert_eq!(output.contains("cache=20G"), limit == "20", "{output}");
+        assert_eq!(output.contains("atrium-sccache"), limit == "20", "{output}");
+        assert_eq!(
+            output.contains("sccache;") || output.contains("sccache.exe;"),
+            limit == "20",
+            "{output}"
+        );
+        assert_eq!(env.tmp_root.join("atrium-sccache").is_dir(), limit == "20");
+    }
+}
+
+#[tokio::test]
 async fn full_run_task_success_commits_verifies_reviews_and_cleans_worktree() {
     let env = TestEnv::new("success");
     let repo = env.init_repo(PROJECT_ID);
@@ -180,6 +239,14 @@ async fn full_run_task_success_commits_verifies_reviews_and_cleans_worktree() {
 
     let services = env.services();
     let mut payload = run_task_payload(Some(&verify_ok_command()));
+    // Joint checks and approved guidance can exceed the old 16 KiB prompt budget.
+    // Both the end of the guidance and the verdict contract must survive evidence insertion.
+    let guidance = format!(
+        "{}\n[K21] Verify the persisted ledger total on the combined build.",
+        "Original invoice and tax context. ".repeat(600)
+    );
+    payload.reviewer_template.prompt =
+        prompt_payload(&format!("{guidance}\n{}", reviewer_template_text()));
     payload.agent_model = Some("openai/gpt-6.3-astra#high".to_owned());
     payload.reviewer_model = Some("openai/gpt-6.3-astra#max".to_owned());
     let (context, mut receiver) = context_for(
@@ -277,6 +344,8 @@ async fn full_run_task_success_commits_verifies_reviews_and_cleans_worktree() {
     assert_eq!(recorded.prompts.len(), 2);
     assert_eq!(recorded.prompts[0], payload.agent_prompt.text);
     let reviewer_prompt = &recorded.prompts[1];
+    assert!(reviewer_prompt.contains(&guidance));
+    assert!(reviewer_prompt.contains("Return exactly one JSON object."));
     assert!(reviewer_prompt.contains("read-only reviewer"));
     assert!(reviewer_prompt.contains("=== EVIDENCE ==="));
     assert!(reviewer_prompt.contains("verify-ok"));

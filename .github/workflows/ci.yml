@@ -49,6 +49,13 @@ jobs:
         run: |
           node --test packages/atrium-modulator/tests/*.test.mjs scripts/legacy-import/tests/*.test.mjs crates/atrium-worker/tests/*.test.mjs
           npm run replay --prefix packages/atrium-modulator
+      - name: Worker disk protection from a Windows Git archive
+        run: |
+          snapshot="$(mktemp -d)"
+          git -c core.autocrlf=true archive HEAD deploy/worker crates/atrium-worker/src/disk/publish_wsl.py | tar -x -C "$snapshot"
+          bash -n "$snapshot/deploy/worker/deploy-local.sh"
+          python3 "$snapshot/deploy/worker/test-deploy-local.py"
+          python3 "$snapshot/deploy/worker/test-wsl-sample.py"
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy

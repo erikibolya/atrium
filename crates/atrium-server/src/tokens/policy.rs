@@ -169,6 +169,7 @@ fn supports_team_pat(method: &Method, path: &str) -> bool {
                         | "roles"
                         | "agents"
                         | "knowledge"
+                        | "acceptance"
                 ]
                 | ["projects", _, "teams" | "knowledge", _]
                 | ["projects", _, "knowledge", _, "history"]
@@ -179,7 +180,12 @@ fn supports_team_pat(method: &Method, path: &str) -> bool {
             parts.as_slice(),
             ["projects", _, "tasks" | "quota" | "knowledge"]
                 | ["projects", _, "knowledge", "proposals"]
-                | ["tasks", _, "verify-existing" | "queue" | "cancel"]
+                | [
+                    "tasks",
+                    _,
+                    "verify-existing" | "queue" | "cancel" | "acceptance"
+                ]
+                | ["tasks", _, "acceptance", "recheck"]
                 | ["runs", _, "cancel" | "review"]
         ),
         Method::PATCH | Method::DELETE => matches!(parts.as_slice(), ["tasks", _]),
@@ -206,6 +212,31 @@ async fn enforce_pat(
         )
         .await;
         return Err(insufficient_scope("Worker routes require an agent token."));
+    }
+    if principal
+        .scopes
+        .iter()
+        .any(|scope| scope.as_str() == "acceptance:verify")
+    {
+        let parts = path.split('/').collect::<Vec<_>>();
+        if !matches!(
+            (method, parts.as_slice()),
+            (&Method::GET, ["", "api", "v1", "projects", _, "acceptance"])
+                | (&Method::POST, ["", "api", "v1", "tasks", _, "acceptance"])
+        ) {
+            audit_authorization_denied(
+                state,
+                principal,
+                method,
+                path,
+                "insufficient_scope",
+                context,
+            )
+            .await;
+            return Err(insufficient_scope(
+                "Verifier credentials are restricted to acceptance checks.",
+            ));
+        }
     }
     if path == "/mcp" {
         // P3-07: the MCP endpoint is POST-only JSON-RPC, so HTTP-method-based read-only rejection
@@ -443,7 +474,11 @@ async fn enforce_pat_project_route(
     // `task:write`.
     let briefs_read = matches!(*method, Method::GET | Method::HEAD)
         && segments.first().copied() == Some("briefs");
-    let scope_ok = if board_read {
+    let acceptance_read =
+        matches!(*method, Method::GET | Method::HEAD) && segments.as_slice() == ["acceptance"];
+    let scope_ok = if acceptance_read {
+        principal_has_any_scope(principal, &["task:read", "acceptance:verify"])
+    } else if board_read {
         principal_has_any_scope(principal, &["project:read", "task:read"])
     } else if metrics_read || project_runs_read {
         principal_has_any_scope(principal, &["project:read", "run:read"])
@@ -527,6 +562,7 @@ fn project_route_requirement(method: &Method, segments: &[&str]) -> (Capability,
             }
         }
         "events" => (Capability::ProjectEventsRead, "events:read"),
+        "acceptance" if read => (Capability::TaskRead, "task:read"),
         "tasks" | "goals" => {
             if read {
                 (Capability::TaskRead, "task:read")

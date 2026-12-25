@@ -810,11 +810,13 @@ pub(crate) async fn heartbeat(
             sanitize_json_value(&value, MAX_PAYLOAD_BYTES).map(Json)
         })
         .transpose()?;
+    let disk = body.disk.map(Json);
     let update_sql = format!(
         "UPDATE workers SET status = $2, version = COALESCE(NULLIF($3, ''), version), \
          build_commit = COALESCE(NULLIF($4, ''), build_commit), \
-         capabilities = CASE WHEN $14::jsonb IS NULL THEN COALESCE($5, capabilities) - 'opencode_live' \
-           ELSE jsonb_set(COALESCE($5, capabilities), '{{opencode_live}}', $14, true) END, \
+         capabilities = (COALESCE($5, capabilities) - 'opencode_live' - 'disk') \
+           || CASE WHEN $14::jsonb IS NULL THEN '{{}}'::jsonb ELSE jsonb_build_object('opencode_live', $14::jsonb) END \
+           || CASE WHEN $15::jsonb IS NULL THEN '{{}}'::jsonb ELSE jsonb_build_object('disk', $15::jsonb) END, \
          toolchains = COALESCE($6, toolchains), \
          opencode_version = COALESCE($7, opencode_version), \
          capability_tags = COALESCE($13, capability_tags), \
@@ -852,6 +854,7 @@ pub(crate) async fn heartbeat(
         .bind(build_capacity_slots)
         .bind(capability_tags_arg)
         .bind(live)
+        .bind(disk)
         .fetch_optional(tx.as_mut())
         .await
         .map_err(|error| internal_error("worker heartbeat update failed", &error))?

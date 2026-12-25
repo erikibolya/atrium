@@ -34,6 +34,7 @@ import type { HubMessageKey, TranslateParams } from "./catalog";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
 import type { HubPermissions } from "./permissions";
+import { AcceptancePanel, acceptanceReason } from "./AcceptancePanel";
 import { Submission } from "./Submission";
 import { PermanentDeleteDialog } from "./PermanentDeleteDialog";
 import { RemediationChatPanel } from "./RemediationChatPanel";
@@ -103,6 +104,7 @@ function truncateText(value: string, max = 2000): string {
 }
 
 function attentionNextStepKey(reason: string): HubMessageKey {
+  if (acceptanceReason(reason)) return reason === "goal_external_dependency" ? "acceptance.restore" : "acceptance.next";
   switch (reason) {
     case "run_stopped":
       return "task.attentionNextStep.run_stopped";
@@ -343,7 +345,8 @@ export function TaskDetail({
     permissions.canWriteTask &&
     task.status !== "done" &&
     task.status !== "cancelled";
-  const canUnblock = !readOnlyNotice && permissions.canWriteTask && task.status === "blocked" && !stopped;
+  const goalReason = acceptanceReason(task.needs_attention_reason);
+  const canUnblock = !readOnlyNotice && permissions.canWriteTask && task.status === "blocked" && !stopped && !goalReason;
   const canSplit =
     !readOnlyNotice && permissions.canWriteTask && task.status !== "cancelled" && task.status !== "done";
   const canEdit = !readOnlyNotice && permissions.canWriteTask;
@@ -655,7 +658,7 @@ export function TaskDetail({
             {t("board.priorityValue", { priority: task.priority })}
           </Badge>
           {task.needs_attention_reason ? (
-            <Badge variant="warning" title={stopped ? t("task.runStopped") : task.needs_attention_reason}>
+            <Badge variant="warning" title={goalReason ? t(goalReason) : stopped ? t("task.runStopped") : task.needs_attention_reason}>
               {t("task.field.needsAttention")}
             </Badge>
           ) : null}
@@ -714,11 +717,14 @@ export function TaskDetail({
               />
               <MetaItem label={t("task.field.revision")} value={String(task.revision)} />
             </dl>
+            {(goalReason || task.role_key === "orchestrator" || task.status === "done") && (
+              <AcceptancePanel api={api} projectId={projectId} taskId={taskId} canReview={permissions.canReviewHuman} />
+            )}
             {task.needs_attention_reason ? (
               <div className="mt-2 rounded-sm border border-warning-border bg-warning-bg px-2 py-1 text-xs text-warning">
                 <p data-task-attention-reason="true">
                   <span className="font-semibold">{t("task.field.reason")}:</span>{" "}
-                  {stopped ? t("task.runStopped") : task.needs_attention_reason}
+                  {goalReason ? t(goalReason) : stopped ? t("task.runStopped") : task.needs_attention_reason}
                 </p>
                 <p data-task-attention-next-step="true">
                   <span className="font-semibold">{t("task.attentionNextStep")}:</span>{" "}

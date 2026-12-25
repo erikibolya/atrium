@@ -56,6 +56,7 @@ fn worker_headers(token: &str) -> HeaderMap {
 
 fn worker_capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        disk: None,
         opencode_live: None,
         hardware: None,
         command_kinds: vec![CommandKind::RunTask],

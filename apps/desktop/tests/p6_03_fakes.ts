@@ -2130,6 +2130,7 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       const created = makeKnowledgeDoc({
         id: `0193b7a2-5c1e-7f30-9a44-2b8f1c6d9ec${state.knowledge.length + 1}`,
         stable_key: source.stable_key ?? `doc-${source.id.slice(-6)}`,
+        team_id: source.team_id,
         scope: input.scope ?? source.scope,
         role_key: input.role_key === undefined ? source.role_key : input.role_key ?? undefined,
         status: "proposed",
@@ -3485,6 +3486,10 @@ export function createFakeHubApi(options: FakeOptions = {}): FakeHubApi {
       };
       state.preferences = next;
       return { preferences: clone(next), etag: `W/"${next.revision}"` };
+    },
+    async listAcceptance() { return []; },
+    async repeatAcceptance(taskId, revision) {
+      calls.push({ method: "repeatAcceptance", args: [taskId, revision] });
     },
     async listEnvironments(projectId) {
       calls.push({ method: "listEnvironments", args: [projectId] });

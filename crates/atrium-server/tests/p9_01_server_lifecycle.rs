@@ -898,7 +898,7 @@ async fn task_delete_soft_deletes_reconciles_goal_and_hides_from_reads() {
     assert!(artifact_deleted.0.is_some());
     assert_eq!(artifact_deleted.1, Some(creator));
 
-    // Parent goal status reconciled from children (only Done child remains -> Done).
+    // Deletion must never count as evidence for the original scope.
     let goal_read = send(
         &app,
         Method::GET,
@@ -908,16 +908,54 @@ async fn task_delete_soft_deletes_reconciles_goal_and_hides_from_reads() {
     )
     .await;
     assert_eq!(goal_read.status, StatusCode::OK, "{}", goal_read.text);
-    assert_eq!(goal_read.body["status"], "done");
+    assert_eq!(goal_read.body["status"], "blocked");
+    assert_eq!(
+        goal_read.body["needs_attention_reason"],
+        "goal_scope_incomplete"
+    );
     let reconcile_event: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM events WHERE type = 'task.status_changed' AND task_id = $1 \
-         AND payload->>'reason' = 'child_deleted' AND payload->>'to_status' = 'done'",
+         AND payload->>'reason' = 'child_deleted' AND payload->>'to_status' = 'blocked'",
     )
     .bind(goal)
     .fetch_one(&app.pool)
     .await
     .expect("reconcile event");
     assert_eq!(reconcile_event, 1);
+    let single = create_task(
+        &app,
+        &manager_session,
+        project,
+        json!({"title":"Required work"}),
+    )
+    .await;
+    let only = create_task(
+        &app,
+        &manager_session,
+        project,
+        json!({"title":"Only child","parent_id":single}),
+    )
+    .await;
+    let removed = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/tasks/{only}"),
+        manager_session.mutation_headers(),
+        None,
+    )
+    .await;
+    assert_eq!(removed.status, 200, "{}", removed.text);
+    let incomplete:(String,String,Vec<Uuid>)=sqlx::query_as(
+        "SELECT t.status,t.needs_attention_reason,a.children FROM tasks t JOIN goal_acceptance_plans a ON a.task_id=t.id WHERE t.id=$1")
+        .bind(single).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(
+        incomplete,
+        (
+            "blocked".to_string(),
+            "goal_scope_incomplete".to_string(),
+            vec![only]
+        )
+    );
 
     // Hidden from task get, list, board, children and run reads.
     let get_deleted = send(

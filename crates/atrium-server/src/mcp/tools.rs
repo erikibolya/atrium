@@ -370,6 +370,9 @@ fn map_knowledge_error(error: KnowledgeServiceError) -> McpError {
         KnowledgeServiceError::Conflict(message) => {
             McpError::tool(ContractErrorCode::Conflict, message)
         }
+        KnowledgeServiceError::RuleCapacity => {
+            McpError::Http(ApiError::new(ErrorCode::Conflict, error.to_string()))
+        }
         KnowledgeServiceError::Archived => McpError::Http(ApiError::new(
             ErrorCode::Conflict,
             "Project is archived and read-only.",
@@ -1183,7 +1186,7 @@ async fn task_get(
             .filter(|status| ParentGoalStatusRule::is_closed(**status))
             .count();
         let closed = u32::try_from(closed).unwrap_or(u32::MAX);
-        let derived = ParentGoalStatusRule::derive(&child_statuses).unwrap_or(task.status);
+        let derived = ParentGoalStatusRule::projection(task.status, &child_statuses);
         Some(GoalSummaryView {
             task_id: TaskId::from_uuid(task.id),
             project_id: ProjectId::from_uuid(task.project_id),

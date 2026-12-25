@@ -171,7 +171,7 @@ fn prepare(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn verify_existing_upgrades_a_queued_child_and_closes_its_goal_only_after_the_approved_merge()
+async fn verify_existing_upgrades_a_queued_child_and_requests_goal_acceptance_after_approved_merge()
 {
     Box::pin(check_released_merge(false)).await;
 }
@@ -354,7 +354,7 @@ async fn check_released_merge(expire_during_review: bool) {
          FROM project_loops l JOIN tasks p ON p.project_id=l.project_id AND p.id=$3
          WHERE l.project_id=$1 AND l.only_task_id=$2"
     ).bind(project).bind(task).bind(parent).fetch_one(pool).await.unwrap();
-    assert_eq!(result, ("paused".into(), "done".into(), 6, 23, 5, 0));
+    assert_eq!(result, ("paused".into(), "blocked".into(), 6, 23, 5, 0));
     assert_eq!(
         ledger_rows(pool, project).await,
         vec![("reviewer_usage".to_owned(), 17, 10, 4, true, true)]

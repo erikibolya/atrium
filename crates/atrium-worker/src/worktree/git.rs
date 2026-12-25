@@ -114,14 +114,32 @@ impl GitClient<'_> {
 
     /// Verifies the directory is a git repository (bare or with worktree).
     pub(crate) fn verify_repository(&self, repo: &Path) -> Result<(), WorktreeError> {
-        let result = self.run(repo, &["rev-parse", "--git-dir"], false)?;
-        if result.success() {
-            Ok(())
-        } else if result.timed_out || result.cancelled {
-            Err(self.failure("rev-parse --git-dir", &result))
-        } else {
-            Err(WorktreeError::NotGitRepository(repo.to_path_buf()))
+        // Git searches ancestors by default. Compare the actual worktree root (or bare
+        // Git directory) so an empty project cannot resolve another project's branch.
+        let invalid = || WorktreeError::NotGitRepository(repo.to_path_buf());
+        let query = |flag| {
+            let result = self.run(repo, &["rev-parse", flag], false)?;
+            if result.timed_out || result.cancelled {
+                return Err(self.failure("rev-parse repository root", &result));
+            }
+            if !result.success() {
+                return Err(invalid());
+            }
+            Ok(result.stdout.text.trim_end_matches(['\r', '\n']).to_owned())
+        };
+        let root = match query("--is-bare-repository")?.as_str() {
+            "true" => query("--absolute-git-dir")?,
+            "false" => query("--show-toplevel")?,
+            _ => return Err(invalid()),
+        };
+        let root = Path::new(&root);
+        if !root.is_absolute()
+            || root.canonicalize().map_err(|_| invalid())?
+                != repo.canonicalize().map_err(|_| invalid())?
+        {
+            return Err(invalid());
         }
+        Ok(())
     }
 
     /// Returns the commit id of a local branch, or `None` when the branch does not exist.

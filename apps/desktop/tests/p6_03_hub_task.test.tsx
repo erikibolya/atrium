@@ -46,6 +46,47 @@ async function openTask(
 }
 
 describe("Hub task detail, evidence and human review", () => {
+  it("explains the blocked service on the board and requests proof without unblocking implementation", async () => {
+    const user = userEvent.setup();
+    const task = makeTask({ status: "blocked", needs_attention_reason: "goal_external_dependency" });
+    const api = createFakeHubApi({ state: { task } });
+    const card = api.state.board.items.find((item) => item.tab === "queued")!;
+    api.state.board.items = [{ ...card, tab: "failed", status: "blocked", needs_attention: true,
+      needs_attention_reason: task.needs_attention_reason }];
+    const entry = {
+      task_id: task.id, title: task.title, revision: task.revision, version: TASK_ID,
+      status: "blocked", reason: "goal_external_dependency", build_commit: "a".repeat(40),
+      requested_at: "2026-12-25T10:00:00Z", accepted_at: null,
+      checks: [{
+        key: "load", expected: "Two accounts after reload", test: "Repeat import and compare IDs",
+        source: "Read real accounts", initial: "Empty test ledger",
+        service: { environment: "alpha", operation: "ledger.read", import: true },
+        environment_id: TASK_ID, deployment_id: null, outcome: "passed", fresh: false,
+        reported_at: "2026-12-25T10:01:00Z", last_success: "2026-12-25T10:01:00Z", data_at_ms: null,
+      }],
+    };
+    api.listAcceptance = async () => [structuredClone(entry)];
+    api.repeatAcceptance = async (id, revision) => {
+      expect([id, revision]).toEqual([task.id, task.revision]);
+      entry.revision++;
+      entry.checks[0]!.outcome = "offline";
+    };
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("tab", { name: "Blocked: 1" }));
+    expect(await screen.findByText(/Waiting for a service check/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
+    const panel = within(await screen.findByRole("region", { name: "Goal acceptance" }));
+    expect(panel.getByText("0/1 verified")).toBeVisible();
+    expect(panel.getByText("Read real accounts")).toBeVisible();
+    expect(panel.getByText("Empty test ledger")).toBeVisible();
+    expect(panel.getByText("Repeat import and compare IDs")).toBeVisible();
+    expect(panel.getByText(/Build not confirmed/)).toBeVisible();
+    expect(panel.queryByText(/· Verified/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Unblock task|Queue task/ })).toBeNull();
+    await user.click(panel.getByRole("button", { name: "Check again" }));
+    expect(await panel.findByText(/Service unavailable/)).toBeVisible();
+    expect(api.state.task.status).toBe("blocked");
+  });
   it("shows the author, filters submissions and lets only the approver dispatch", async () => {
     const user = userEvent.setup();
     const task = makeTask({ status: "backlog", created_by_name: "Alex Example",

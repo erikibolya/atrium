@@ -52,7 +52,7 @@ fn any_open_child_keeps_the_goal_open() {
 }
 
 #[test]
-fn all_closed_children_complete_the_goal() {
+fn all_closed_children_require_goal_evidence() {
     let closed_combinations = [
         vec![TaskStatus::Done],
         vec![TaskStatus::Done, TaskStatus::Done],
@@ -67,7 +67,15 @@ fn all_closed_children_complete_the_goal() {
     for children in closed_combinations {
         assert_eq!(
             ParentGoalStatusRule::derive(&children),
-            Some(TaskStatus::Done)
+            Some(TaskStatus::Blocked)
+        );
+        assert_eq!(
+            ParentGoalStatusRule::projection(TaskStatus::Done, &children),
+            TaskStatus::Done
+        );
+        assert_eq!(
+            ParentGoalStatusRule::next(TaskStatus::Blocked, &children),
+            None
         );
     }
 }
@@ -87,25 +95,24 @@ fn next_reopens_a_done_goal_while_any_child_is_open() {
 }
 
 #[test]
-fn next_completes_any_non_done_non_cancelled_goal_when_all_children_close() {
+fn next_requests_acceptance_when_all_children_close() {
     for current in [
         TaskStatus::Backlog,
         TaskStatus::Ready,
         TaskStatus::Running,
         TaskStatus::Review,
-        TaskStatus::Blocked,
     ] {
         assert_eq!(
             ParentGoalStatusRule::next(current, &[TaskStatus::Done]),
-            Some(TaskStatus::Done)
+            Some(TaskStatus::Blocked)
         );
         assert_eq!(
             ParentGoalStatusRule::next(current, &[TaskStatus::Cancelled]),
-            Some(TaskStatus::Done)
+            Some(TaskStatus::Blocked)
         );
         assert_eq!(
             ParentGoalStatusRule::next(current, &[TaskStatus::Done, TaskStatus::Cancelled]),
-            Some(TaskStatus::Done)
+            Some(TaskStatus::Blocked)
         );
     }
 }
@@ -161,7 +168,7 @@ fn exhaustive_child_status_combinations_preserve_goal_invariants() {
             .all(|status| ParentGoalStatusRule::is_closed(*status));
         let derived = ParentGoalStatusRule::derive(&children).expect("non-empty children");
         if all_closed {
-            assert_eq!(derived, TaskStatus::Done);
+            assert_eq!(derived, TaskStatus::Blocked);
         } else {
             assert_eq!(derived, TaskStatus::Backlog);
             assert_ne!(derived, TaskStatus::Done);
@@ -178,8 +185,11 @@ fn exhaustive_child_status_combinations_preserve_goal_invariants() {
                 None => {
                     if all_closed {
                         assert!(
-                            matches!(current, TaskStatus::Done | TaskStatus::Cancelled),
-                            "closed children keep only done/cancelled goals unchanged"
+                            matches!(
+                                current,
+                                TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Blocked
+                            ),
+                            "closed children preserve terminal goals and prior blocks"
                         );
                     } else {
                         assert_ne!(

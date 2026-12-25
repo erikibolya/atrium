@@ -876,6 +876,48 @@ async fn permanent_delete_refuses_active_runs_leases_and_pending_commands_for_ta
         "task_in_review"
     );
 
+    // The permanent-delete endpoint must leave a durable gap in the goal too.
+    let removed = post_json(
+        &app,
+        &format!("/api/v1/tasks/{child}/permanent-delete"),
+        session.mutation_headers(),
+        json!({ "confirmation": "Child task" }),
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.text);
+    let replay = post_json(
+        &app,
+        &format!("/api/v1/tasks/{child}/permanent-delete"),
+        session.mutation_headers(),
+        json!({ "confirmation": "Child task" }),
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::OK, "{}", replay.text);
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE task_id=$1 AND payload->>'reason'='child_deleted'",
+    )
+    .bind(goal)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1, "receipt replay must not restart goal acceptance");
+    let parent: (String, Option<String>, Option<Vec<Uuid>>) = sqlx::query_as(
+        "SELECT t.status,t.needs_attention_reason,a.children FROM tasks t
+         LEFT JOIN goal_acceptance_plans a ON a.task_id=t.id WHERE t.id=$1",
+    )
+    .bind(goal)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        parent,
+        (
+            "blocked".into(),
+            Some("goal_scope_incomplete".into()),
+            Some(vec![child])
+        )
+    );
+
     drop(app);
     db.cleanup().await.expect("cleanup");
 }

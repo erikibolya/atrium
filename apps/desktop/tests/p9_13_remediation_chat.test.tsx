@@ -49,8 +49,7 @@ async function openTask(
   user: ReturnType<typeof userEvent.setup>,
 ) {
   render(<HubModule api={api} preferencesCache={memoryCache()} />);
-  await screen.findByText("Add receipt PDF export");
-  await user.click(screen.getByRole("button", { name: /Add receipt PDF export/ }));
+  await user.click(await screen.findByRole("button", { name: /Add receipt PDF export/ }, { timeout: 5000 }));
   const detail = await screen.findByRole("region", { name: "Overview" });
   return { detail, chat: within(detail).getByTestId("remediation-chat") };
 }

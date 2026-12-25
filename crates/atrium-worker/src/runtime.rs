@@ -25,7 +25,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -37,11 +37,11 @@ use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::Validate;
 use atrium_contracts::worker::{
     ActiveLease, ClaimRequest, CommandEnvelope, CommandError, CommandKind, CommandResultPayload,
-    CommandResultRequest, CommandResultStatus, GitCapability, HeartbeatRequest, LeaseExtendRequest,
-    OpencodeCapability, RegisterRequest, RegisterResponse, RunTaskResult, SandboxMode,
-    ToolchainInfo, ToolchainPathClass, WORKER_PROTOCOL_VERSION, WorkerCapabilities,
-    WorkerDesiredState, WorkerEventBatchRequest, WorkerLoad, WorkerRunEvent, WorkerRunEventType,
-    WorkerRuntimeStatus,
+    CommandResultRequest, CommandResultStatus, DiskPressure, GitCapability, HeartbeatRequest,
+    LeaseExtendRequest, OpencodeCapability, RegisterRequest, RegisterResponse, RunTaskResult,
+    SandboxMode, ToolchainInfo, ToolchainPathClass, WORKER_PROTOCOL_VERSION, WorkerCapabilities,
+    WorkerDesiredState, WorkerDisk, WorkerEventBatchRequest, WorkerLoad, WorkerRunEvent,
+    WorkerRunEventType, WorkerRuntimeStatus,
 };
 use atrium_core::redaction::RedactionConfig;
 use serde_json::{Value, json};
@@ -181,6 +181,7 @@ pub struct WorkerServices {
     probes: Arc<live::Probes>,
     capacity: Arc<CapacityControl>,
     active_worktrees: Arc<ActiveWorktrees>,
+    removed_bytes: Arc<AtomicU64>,
     pin_locks: Arc<PinLocks>,
 }
 
@@ -240,7 +241,7 @@ impl WorkerServices {
             .map_err(|error| {
                 RuntimeError::Config(format!("invalid execution policy: {}", safe_error(&error)))
             })?;
-        let runner = CommandRunner::with_direct_sandbox(policy);
+        let runner = CommandRunner::with_direct_sandbox(policy).with_build_settings(&config);
         let worktree_config = WorktreeConfig::new(config.worktree_root(), config.repo_root());
         let worktree = WorktreeService::new(worktree_config, runner.clone()).map_err(|error| {
             RuntimeError::Config(format!(
@@ -281,6 +282,7 @@ impl WorkerServices {
             probes: Arc::default(),
             capacity,
             active_worktrees: ActiveWorktrees::new(),
+            removed_bytes: Arc::default(),
             pin_locks: Arc::default(),
         })
     }
@@ -355,38 +357,56 @@ impl WorkerServices {
     }
 
     fn cleanup_target_tracked(&self, path: &std::path::Path) -> Option<bool> {
-        self.worktree.target_has_tracked_files(path)
+        // A broken Git checkout is not proof of an empty index.
+        self.worktree
+            .target_has_tracked_files(path)
+            .or_else(|| (!matches!(path.join(".git").try_exists(), Ok(false))).then_some(true))
+    }
+
+    fn disk(&self) -> WorkerDisk {
+        let mut disk = self.config.disk.measure(&self.config);
+        disk.removed_bytes = self.removed_bytes.load(Ordering::Relaxed);
+        disk.cache_gib = self.runner.cache_gib();
+        disk
+    }
+
+    pub(crate) fn disk_allows_build(&self) -> bool {
+        self.disk().pressure < DiskPressure::Stop
     }
 
     /// Runs the startup sweep for stale run `target/` dirs and orphaned executor tmp dirs.
     #[must_use]
     pub fn cleanup_stale_artifacts_on_startup(&self) -> BuildCleanupReport {
-        if !self.config.build_cleanup_enabled() {
-            return BuildCleanupReport::default();
-        }
-        let config = self.config.build_cleanup_config();
-        let report = crate::cleanup::cleanup_stale_build_artifacts(
-            &config,
-            &self.active_worktrees,
-            &|path| self.cleanup_target_tracked(path),
-        );
-        log_build_cleanup_report("startup", &report);
-        report
+        self.sweep("startup")
     }
 
     /// Runs the startup/idle sweep when no commands are active (executor tmp dirs + target dirs).
     #[must_use]
     pub fn cleanup_idle_artifacts(&self) -> BuildCleanupReport {
+        self.sweep("idle")
+    }
+
+    fn sweep(&self, operation: &'static str) -> BuildCleanupReport {
         if !self.config.build_cleanup_enabled() {
             return BuildCleanupReport::default();
         }
         let config = self.config.build_cleanup_config();
-        let report = crate::cleanup::cleanup_stale_build_artifacts(
+        let mut report = crate::cleanup::cleanup_stale_build_artifacts(
             &config,
             &self.active_worktrees,
             &|path| self.cleanup_target_tracked(path),
         );
-        log_build_cleanup_report("idle", &report);
+        if self.active_worktrees.snapshot().is_empty() {
+            let pressure = self.disk().pressure;
+            crate::cleanup::cargo::cargo_scratch(
+                &config,
+                &mut report,
+                matches!(pressure, DiskPressure::Clean | DiskPressure::Stop),
+            );
+        }
+        self.removed_bytes
+            .fetch_add(report.bytes_freed, Ordering::Relaxed);
+        log_build_cleanup_report(operation, &report);
         report
     }
 
@@ -410,6 +430,8 @@ impl WorkerServices {
                     DEFAULT_CLEANUP_MAX_ENTRIES,
                 );
                 log_target_cleanup("post_command", &cleanup);
+                self.removed_bytes
+                    .fetch_add(cleanup.bytes_freed, Ordering::Relaxed);
                 cleanup
             })
             .collect()
@@ -420,10 +442,11 @@ fn log_build_cleanup_report(operation: &'static str, report: &BuildCleanupReport
     if report.is_empty() {
         return;
     }
-    if !report.removed_targets.is_empty() || !report.removed_executor_dirs.is_empty() {
+    if report.removed_entries > 0 {
         info!(
             operation,
             removed_targets = report.removed_targets.len(),
+            removed_cargo_dirs = report.removed_cargo_dirs.len(),
             removed_executor_dirs = report.removed_executor_dirs.len(),
             removed_entries = report.removed_entries,
             bytes_freed = report.bytes_freed,
@@ -1138,7 +1161,7 @@ impl WorkerRuntime {
                 "worker build is stale relative to the server expected commit"
             );
         }
-        state.set_claiming_allowed(claiming_allowed);
+        state.set_claiming_allowed(claiming_allowed && self.services.disk_allows_build());
 
         let checkout_sync_bridge = match &self.checkout_sync_policy {
             Some(policy) => match CheckoutSyncService::new(&self.services, policy.clone()) {
@@ -1229,13 +1252,48 @@ impl WorkerRuntime {
         let mut next_update_poll = tokio::time::Instant::now();
         let mut update_poll_enabled = self.updates.is_some();
         let mut restart_exit_code: Option<i32> = None;
+        let mut sweeps = JoinSet::new();
+        let mut last_sweep = tokio::time::Instant::now();
+        let mut previous = self.services.disk().pressure;
+        let mut pending_sweep = false;
 
         loop {
             if shutdown.is_cancelled() || state.fatal().is_some() {
                 break;
             }
             let active_count = state.active_count();
+            let pressure = self.services.disk().pressure;
+            if previous != pressure {
+                info!(?pressure, ?previous, "worker disk admission changed");
+            }
+            let low = matches!(pressure, DiskPressure::Clean | DiskPressure::Stop);
+            if sweeps.is_empty() {
+                pending_sweep |= (low
+                    && (pressure != previous || last_sweep.elapsed() >= Duration::from_secs(60)))
+                    || last_sweep.elapsed() >= Duration::from_secs(3600);
+            }
+            previous = pressure;
+            if pending_sweep
+                && self.config.build_cleanup_enabled()
+                && sweeps.is_empty()
+                && active_tasks.is_empty()
+                && active_count == 0
+            {
+                // No new work may race with an executor scratch sweep. Keep the
+                // heartbeat and control plane responsive during large deletions.
+                state.set_claiming_allowed(false);
+                let services = Arc::clone(&self.services);
+                sweeps.spawn_blocking(move || {
+                    let _ = services.cleanup_idle_artifacts();
+                });
+                pending_sweep = false;
+            }
+            let disk_ready = pressure < DiskPressure::Stop
+                && sweeps.is_empty()
+                && !(pending_sweep && low && self.config.build_cleanup_enabled());
+            state.set_claiming_allowed(claiming_allowed && disk_ready);
             if update_poll_enabled
+                && disk_ready
                 && active_count == 0
                 && tokio::time::Instant::now() >= next_update_poll
                 && let Some(updates) = &self.updates
@@ -1276,7 +1334,9 @@ impl WorkerRuntime {
             let claim_enabled = claiming_allowed
                 && shutdown.reason() != Some(CommandCancelReason::Shutdown)
                 && active_count < self.services.capacity_control().effective_capacity() as usize;
-            if claim_enabled && tokio::time::Instant::now() >= next_claim {
+            if claim_enabled && !disk_ready {
+                next_claim = tokio::time::Instant::now() + poll_interval;
+            } else if claim_enabled && tokio::time::Instant::now() >= next_claim {
                 match self
                     .claim_once(
                         worker_id,
@@ -1310,14 +1370,19 @@ impl WorkerRuntime {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
+                result = sweeps.join_next(), if !sweeps.is_empty() => {
+                    if let Some(Err(error)) = result {
+                        warn!(error = %safe_error(&error), "worker disk sweep did not complete");
+                    }
+                    last_sweep = tokio::time::Instant::now();
+                    next_claim = last_sweep;
+                }
                 joined = active_tasks.join_next(), if !active_tasks.is_empty() => {
                     if let Some(Err(error)) = joined {
                         warn!(error = %safe_error(&error), "worker command task joined with error");
                     }
                     next_claim = tokio::time::Instant::now();
-                    if state.active_count() == 0 {
-                        let _ = self.services.cleanup_idle_artifacts();
-                    }
+                    pending_sweep = true;
                 }
                 _ = capacity_receiver.changed() => {
                     next_claim = tokio::time::Instant::now();
@@ -1337,6 +1402,7 @@ impl WorkerRuntime {
 
         state.cancel_all(CommandCancelReason::Shutdown);
         shutdown.cancel(CommandCancelReason::Shutdown);
+        while sweeps.join_next().await.is_some() {}
         if let Some(mut handle) = login_task
             && tokio::time::timeout(Duration::from_secs(5), &mut handle)
                 .await
@@ -1659,6 +1725,7 @@ impl WorkerRuntime {
             build_commit: build_commit(),
             capabilities_digest: self.capabilities_digest.clone(),
             capabilities: None,
+            disk: Some(self.services.disk()),
             opencode_live: self.services.probes.snapshot(),
         };
         let _ = lease_ttl_ms;
@@ -1683,7 +1750,6 @@ impl WorkerRuntime {
                     );
                 }
                 *claiming_allowed = keep_claiming;
-                state.set_claiming_allowed(keep_claiming);
                 let change = self
                     .services
                     .capacity_control()
@@ -3122,6 +3188,7 @@ fn detect_capabilities(config: &WorkerConfig) -> WorkerCapabilities {
     }
     let hardware = config.hardware_profile();
     WorkerCapabilities {
+        disk: None,
         opencode_live: None,
         hardware: Some(atrium_contracts::worker::WorkerHardwareProfile {
             logical_cores: hardware.logical_cores,

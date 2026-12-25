@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Archive,
   BookOpen,
@@ -27,6 +28,7 @@ import {
   Select,
   Textarea,
 } from "@atrium/ui";
+import { queryKeys } from "../../lib/events/reconcile";
 import type { HubMessageKey, TranslateParams } from "./catalog";
 import { isNetworkError, isRevokedError, localizedError } from "./errors";
 import { useHubI18n } from "./i18n";
@@ -134,6 +136,19 @@ export function KnowledgePanel({
   const [active, setActive] = React.useState<KnowledgeDocumentView[]>([]);
   const [proposed, setProposed] = React.useState<KnowledgeDocumentView[]>([]);
   const [other, setOther] = React.useState<KnowledgeDocumentView[]>([]);
+  const teams = useQuery({
+    queryKey: [...queryKeys.knowledge(projectId), "teams", currentAccountId],
+    queryFn: () => api.listTeams(projectId),
+    enabled: [active, proposed, other].some((docs) => docs.some((doc) => doc.team_id)),
+    retry: false,
+  });
+  const teamNames = React.useMemo(
+    () => new Map(teams.data?.map((team) => [team.id, team.name])),
+    [teams.data],
+  );
+  const teamLabel = (doc: KnowledgeDocumentView) => doc.team_id
+    ? `${t("roles.team")}: ${teamNames.get(doc.team_id) ?? doc.team_id}`
+    : t("roles.filterAllTeams");
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<unknown>(null);
   const [reloadKey, setReloadKey] = React.useState(0);
@@ -162,6 +177,7 @@ export function KnowledgePanel({
   const [editError, setEditError] = React.useState<string | null>(null);
 
   const [superseding, setSuperseding] = React.useState<KnowledgeDocumentView | null>(null);
+  const revisingRule = superseding?.stable_key?.startsWith("goal-rule-") === true;
   const [supersedeTitle, setSupersedeTitle] = React.useState("");
   const [supersedeSummary, setSupersedeSummary] = React.useState("");
   const [supersedeBody, setSupersedeBody] = React.useState("");
@@ -218,7 +234,8 @@ export function KnowledgePanel({
 
   const upsertDoc = (updated: KnowledgeDocumentView) => {
     const keep = (items: KnowledgeDocumentView[]) =>
-      items.filter((item) => item.id !== updated.id);
+      items.filter((item) => item.id !== updated.id &&
+        !(updated.status === "active" && item.id === updated.supersedes_id));
     setActive((previous) =>
       updated.status === "active" ? [updated, ...keep(previous)] : keep(previous),
     );
@@ -377,14 +394,20 @@ export function KnowledgePanel({
       setSupersedeError(t("common.error.validation"));
       return;
     }
+    if (revisingRule && new TextEncoder().encode(supersedeBody.trim()).length > 1200) {
+      setSupersedeError(t("knowledge.ruleTooLong"));
+      return;
+    }
     setSupersedeError(null);
     setPending("supersede");
     setActionError(null);
     setNotice(null);
     api
       .supersedeKnowledge(projectId, superseding.id, {
-        title: supersedeTitle.trim(),
-        summary: supersedeSummary.trim() ? supersedeSummary.trim() : null,
+        ...(!revisingRule ? {
+          title: supersedeTitle.trim(),
+          summary: supersedeSummary.trim() || null,
+        } : {}),
         body: supersedeBody.trim(),
         ...(supersedeNote.trim() ? { note: supersedeNote.trim() } : {}),
       })
@@ -438,11 +461,11 @@ export function KnowledgePanel({
   const canCurate = permissions.canApproveKnowledge;
 
   const renderActions = (doc: KnowledgeDocumentView) => {
-    const canEdit =
+    const canEdit = !doc.stable_key?.startsWith("goal-rule-") && (
       doc.status === "proposed"
         ? canPropose &&
           (canApprove || (currentAccountId !== undefined && doc.created_by === currentAccountId))
-        : doc.status === "active" && canApprove;
+        : doc.status === "active" && canApprove);
     if (!canEdit && !canCurate) {
       return (
         <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -767,7 +790,7 @@ export function KnowledgePanel({
                   .filter((doc) => doc.status === "active")
                   .map((doc) => (
                     <li key={doc.id}>
-                      <KnowledgeDocumentCard doc={doc} />
+                      <KnowledgeDocumentCard doc={doc} team={teamLabel(doc)} />
                       {renderActions(doc)}
                     </li>
                   ))}
@@ -803,7 +826,7 @@ export function KnowledgePanel({
                   .filter((doc) => doc.status === "proposed")
                   .map((doc) => (
                     <li key={doc.id}>
-                      <KnowledgeDocumentCard doc={doc} />
+                      <KnowledgeDocumentCard doc={doc} team={teamLabel(doc)} />
                       {canApprove ? (
                         <div className="mt-1.5 flex flex-wrap gap-1.5">
                           <Button
@@ -863,7 +886,7 @@ export function KnowledgePanel({
             <ul className="grid gap-2" role="list">
               {other.map((doc) => (
                 <li key={doc.id}>
-                  <KnowledgeDocumentCard doc={doc} />
+                  <KnowledgeDocumentCard doc={doc} team={teamLabel(doc)} />
                   {renderActions(doc)}
                 </li>
               ))}
@@ -974,6 +997,9 @@ export function KnowledgePanel({
             </DialogTitle>
             <DialogDescription>{decision?.doc.title ?? ""}</DialogDescription>
           </DialogHeader>
+          {decision?.doc.stable_key?.startsWith("goal-rule-") ? (
+            <RuleSource doc={decision.doc} team={teamLabel(decision.doc)} />
+          ) : null}
           {decision?.kind === "approve" ? (
             <ul className="list-disc pl-4 text-xs text-secondary">
               <li>{t("knowledge.approveConsequence1")}</li>
@@ -1142,18 +1168,21 @@ export function KnowledgePanel({
               {t("knowledge.titleField")}
               <Input
                 id="hub-knowledge-supersede-title"
+                readOnly={revisingRule}
                 value={supersedeTitle}
                 onChange={(event) => setSupersedeTitle(event.target.value)}
               />
             </label>
-            <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-knowledge-supersede-summary">
-              {t("knowledge.summaryField")}
-              <Input
-                id="hub-knowledge-supersede-summary"
-                value={supersedeSummary}
-                onChange={(event) => setSupersedeSummary(event.target.value)}
-              />
-            </label>
+            {revisingRule && superseding ? <RuleSource doc={superseding} team={teamLabel(superseding)} /> : (
+              <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-knowledge-supersede-summary">
+                {t("knowledge.summaryField")}
+                <Input
+                  id="hub-knowledge-supersede-summary"
+                  value={supersedeSummary}
+                  onChange={(event) => setSupersedeSummary(event.target.value)}
+                />
+              </label>
+            )}
             <label className="grid gap-1 text-xs text-secondary" htmlFor="hub-knowledge-supersede-body">
               {t("knowledge.bodyField")}
               <Textarea
@@ -1360,7 +1389,28 @@ function buildSearchQuery(filters: KnowledgeFilters): KnowledgeSearchQuery {
   };
 }
 
-function KnowledgeDocumentCard({ doc }: { doc: KnowledgeDocumentView }) {
+interface KnowledgeDisplayProps {
+  doc: KnowledgeDocumentView;
+  team: string;
+}
+
+function RuleSource({ doc, team }: KnowledgeDisplayProps) {
+  const { t } = useHubI18n();
+  return (
+    <section className="grid max-h-60 gap-2 overflow-auto break-words rounded-md border border-subtle bg-panel p-3 text-sm">
+      <strong>{t("knowledge.futureRule")} · {doc.role_key ?? t("knowledge.scope.project")}</strong>
+      <span title={doc.team_id}>{team}</span>
+      <p className="whitespace-pre-wrap">{doc.body}</p>
+      {doc.citations.filter((c) => c.kind === "task" && c.label).map((c) => (
+        <blockquote className="border-l-2 border-default pl-2 text-secondary" key={c.reference}>
+          {t("knowledge.ruleSource")}: {c.label}
+        </blockquote>
+      ))}
+    </section>
+  );
+}
+
+function KnowledgeDocumentCard({ doc, team }: KnowledgeDisplayProps) {
   const i18n = useHubI18n();
   const { t } = i18n;
   return (
@@ -1376,6 +1426,7 @@ function KnowledgeDocumentCard({ doc }: { doc: KnowledgeDocumentView }) {
         <Badge variant={statusBadgeVariant[doc.status]} data-knowledge-status-badge={doc.status}>
           {t(`knowledge.${doc.status}`)}
         </Badge>
+        {doc.stable_key?.startsWith("goal-rule-") && <Badge variant="outline">{t("knowledge.futureRule")}</Badge>}
         <h4 className="min-w-0 flex-1 truncate text-sm font-medium text-primary">{doc.title}</h4>
         {doc.pinned ? (
           <Badge variant="brand" data-knowledge-pinned-badge="true">
@@ -1401,6 +1452,7 @@ function KnowledgeDocumentCard({ doc }: { doc: KnowledgeDocumentView }) {
           {t("knowledge.scope")}: {t(`knowledge.scope.${doc.scope}`)}
         </span>
         {doc.role_key ? <span>{doc.role_key}</span> : null}
+        <span className="break-all" title={doc.team_id}>{team}</span>
         {doc.stable_key ? <span className="font-mono">{doc.stable_key}</span> : null}
         <span>{t("knowledge.caps", { version: doc.version, bytes: doc.content_bytes })}</span>
         {doc.review_after ? <span>{t("knowledge.reviewAfter")}: {i18n.formatDate(doc.review_after)}</span> : null}

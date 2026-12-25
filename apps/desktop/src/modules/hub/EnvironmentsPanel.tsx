@@ -34,6 +34,7 @@ import {
   type ProductionTargetView,
 } from "./environments";
 import { useHubI18n } from "./i18n";
+import { AcceptancePanel } from "./AcceptancePanel";
 import type { HubPermissions } from "./permissions";
 import type { BoardCardView, HubApi } from "./types";
 
@@ -838,6 +839,7 @@ export function EnvironmentsPanel({ api, projectId, permissions }: EnvironmentsP
       ) : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
+        <AcceptancePanel api={api} projectId={projectId} canReview={permissions.canReviewHuman} />
         {environmentsQuery.isPending ? (
           <p role="status" className="text-xs text-secondary">
             {t("environments.loading")}
