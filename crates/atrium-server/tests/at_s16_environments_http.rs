@@ -2489,6 +2489,15 @@ async fn alpha_auto_deploy_is_bound_to_actual_synchronized_branch_over_http() {
 
 #[tokio::test]
 async fn checkout_sync_confirmation_auto_deploys_alpha_once_and_failure_is_visible() {
+    check_alpha_sync(false).await;
+}
+
+#[tokio::test]
+async fn checkout_sync_deploys_the_exact_reviewed_build_while_acceptance_remains_blocked() {
+    check_alpha_sync(true).await;
+}
+
+async fn check_alpha_sync(awaiting: bool) {
     let Some(db) = migrated_test_db_or_skip("at_s16_alpha_auto_and_sync_attention").await else {
         return;
     };
@@ -2536,10 +2545,54 @@ async fn checkout_sync_confirmation_auto_deploys_alpha_once_and_failure_is_visib
     assert_eq!(prod.status, StatusCode::OK, "{}", prod.text);
     let prod_id = env_id(&prod);
 
-    let task_id =
-        seed_done_task_with_merge(pool, project, "Merged change", "done", Some(MERGE_A)).await;
+    if awaiting {
+        let protected = create_env(
+            &app,
+            owner_session.mutation_headers(),
+            project,
+            json!({
+                "name":"Protected test", "slug":"protected-test", "kind":"alpha",
+                "protected":true, "deploy_policy":"auto", "target_branch":"dev",
+                "provider_config":{"provider":"fake","fake_outcome":"succeed"}
+            }),
+        )
+        .await;
+        assert_eq!(protected.status, StatusCode::OK, "{}", protected.text);
+    }
+    let task_id = seed_done_task_with_merge(
+        pool,
+        project,
+        "Merged change",
+        if awaiting { "review" } else { "done" },
+        Some(MERGE_A),
+    )
+    .await;
     // Record a durable sync job via the merge completion hook (same transaction path as merge).
     let mut tx = pool.begin().await.unwrap();
+    if awaiting {
+        use atrium_core::TaskStatus;
+        use atrium_server::queue::{QueueActor, TaskTransitionInput, transition_task_in_tx};
+        let task = transition_task_in_tx(
+            &mut tx,
+            &TaskTransitionInput {
+                task_id,
+                expected_status: Some(TaskStatus::Review),
+                expected_revision: None,
+                to: TaskStatus::Done,
+                reason: Some("merged".into()),
+                attempt_budget: None,
+                actor: QueueActor::System,
+                now: now(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(task.status, TaskStatus::Blocked);
+        assert_eq!(
+            task.needs_attention_reason.as_deref(),
+            Some("goal_evidence_missing")
+        );
+    }
     let context = CompletionContext {
         queue_config: atrium_server::queue::QueueConfig::default(),
         command_id: Uuid::now_v7(),
@@ -2621,6 +2674,20 @@ async fn checkout_sync_confirmation_auto_deploys_alpha_once_and_failure_is_visib
     .await
     .unwrap();
     assert_eq!(prod_deployments, 0);
+    if awaiting {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM environment_deployments d JOIN environments e ON e.id=d.environment_id
+             WHERE e.project_id=$1 AND e.protected",
+        )
+        .bind(project)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            count, 0,
+            "pending acceptance must never auto-deploy to a protected environment"
+        );
+    }
 
     // Idempotent completion replay does not duplicate the alpha deployment.
     let replay = service
@@ -2673,6 +2740,21 @@ async fn checkout_sync_confirmation_auto_deploys_alpha_once_and_failure_is_visib
     assert_eq!(summary.status, StatusCode::OK, "{}", summary.text);
     assert_eq!(summary.body["deployed"], true);
     assert_eq!(summary.body["checkout_sync_needs_attention"], false);
+    if awaiting {
+        let still_waiting: bool = sqlx::query_scalar(
+            "SELECT t.status='blocked' AND a.accepted_at IS NULL AND a.build_commit=$2
+             FROM tasks t JOIN goal_acceptance_plans a ON a.task_id=t.id WHERE t.id=$1",
+        )
+        .bind(task_id)
+        .bind(MERGE_A)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(
+            still_waiting,
+            "deployment confirmation alone cannot pass acceptance"
+        );
+    }
 
     // A needs-attention checkout sync failure for the same task is visible and forces
     // deployed=false so the task is never presented as deployed.
@@ -10914,6 +10996,16 @@ async fn pending_alpha_commits_drain_before_newer_sync_and_keep_fifo_order() {
     .unwrap();
     assert_eq!(pending_after_c, vec![MERGE_C.to_owned()]);
 
+    let env_url = format!("/api/v1/projects/{project}/environments/{alpha_id}");
+    let protected = send_json(
+        &app,
+        Method::PATCH,
+        &env_url,
+        owner_session.mutation_headers(),
+        Some(&json!({"protected":true})),
+    )
+    .await;
+    assert_eq!(protected.status, StatusCode::OK, "{}", protected.text);
     let confirmed_b = refresh(
         &app,
         owner_session.mutation_headers(),
@@ -10923,6 +11015,27 @@ async fn pending_alpha_commits_drain_before_newer_sync_and_keep_fifo_order() {
     )
     .await;
     assert_eq!(confirmed_b.body["status"], "succeeded");
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM environment_pending_alpha_deployments
+                       WHERE environment_id=$1 AND commit_sha=$2)
+            AND NOT EXISTS(SELECT FROM environment_deployments
+                           WHERE environment_id=$1 AND commit_sha=$2)",
+    )
+    .bind(alpha_uuid)
+    .bind(MERGE_C)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(pending, "protection must suspend the deferred dispatch");
+    let unprotected = send_json(
+        &app,
+        Method::PATCH,
+        &env_url,
+        owner_session.mutation_headers(),
+        Some(&json!({"protected":false})),
+    )
+    .await;
+    assert_eq!(unprotected.status, StatusCode::OK, "{}", unprotected.text);
     let next_active: (Uuid, String) = sqlx::query_as(
         "SELECT id, commit_sha FROM environment_deployments \
          WHERE environment_id = $1 AND status = 'building'",

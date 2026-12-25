@@ -244,6 +244,10 @@ struct WorkerFixture {
 
 impl WorkerFixture {
     fn new(label: &str) -> Self {
+        Self::with_host(label, false)
+    }
+
+    fn with_host(label: &str, required: bool) -> Self {
         let root = unique_temp(label);
         let data_dir = root.join("data");
         let repo_root = root.join("repos");
@@ -274,7 +278,7 @@ impl WorkerFixture {
             .unwrap()
             .into_string()
             .unwrap();
-        let env: HashMap<&str, String> = HashMap::from([
+        let mut env: HashMap<&str, String> = HashMap::from([
             (SERVER_URL_ENV, "http://127.0.0.1:9".to_owned()),
             (WORKER_NAME_ENV, "atrium-worker-test".to_owned()),
             (TOKEN_FILE_ENV, token_file.to_string_lossy().into_owned()),
@@ -289,6 +293,12 @@ impl WorkerFixture {
             (OPENCODE_BIN_ENV, "missing-opencode".to_owned()),
             (RUNTIME_ENV, "opencode".to_owned()),
         ]);
+        if required {
+            env.insert(
+                "ATRIUM_WORKER_HOST_SPACE_FILE",
+                root.join("host-space.json").to_string_lossy().into_owned(),
+            );
+        }
         let config = WorkerConfig::from_lookup(|name| env.get(name).cloned()).expect("config");
         let services = Arc::new(WorkerServices::build(Arc::new(config.clone())).expect("services"));
 
@@ -704,6 +714,27 @@ async fn worker_design_render_succeeds_uploads_and_returns_contract_result() {
             .map_or(0, |entries| entries.count()),
         0,
         "render workspaces must be cleaned after uploads"
+    );
+}
+
+#[tokio::test]
+async fn disk_guard_blocks_render_before_the_adapter_runs_or_uploads() {
+    let fixture = WorkerFixture::with_host("disk", true);
+    let uploader = TestUploader::new(UploaderMode::Success);
+    let handler = fixture.handler(uploader.clone(), Arc::new(AtomicUsize::new(0)));
+    let envelope = fixture.design_render_envelope("success", &[], RenderLimits::default());
+    let (context, mut rx) = context_for(&fixture, envelope, Cancellation::new());
+    let result = handler.handle(context).await;
+    assert_eq!(result.status, CommandResultStatus::Failed);
+    let error = result.error.unwrap();
+    assert_eq!(error.code, "artifact_io_failed");
+    assert_eq!(error.classification, ProtocolFailureClass::Infrastructure);
+    assert!(error.message.contains("disk space"));
+    assert_eq!(uploader.attempts.load(Ordering::SeqCst), 0);
+    assert!(
+        drain_events(&mut rx)
+            .iter()
+            .all(|e| !e.payload.to_string().contains("render started"))
     );
 }
 

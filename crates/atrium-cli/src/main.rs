@@ -26,6 +26,7 @@
 
 #![allow(clippy::too_many_lines, clippy::semicolon_if_nothing_returned)]
 
+mod acceptance;
 mod control;
 mod ops;
 
@@ -64,6 +65,7 @@ GLOBAL:
 
 COMMANDS:
   health [--live]                              GET /health/ready (or /health/live)
+  acceptance verify --config PATH [--watch]    Run owner-configured acceptance probes once or every minute
   bootstrap-owner --email E --name N
                   [--password-env VAR|--password-stdin]
                   [--database-url-env VAR]     Create the one-time owner via local library entry
@@ -1566,6 +1568,7 @@ fn run() -> Result<u8, CliError> {
     }
     let client = ApiClient::new(&options.server, token.clone())?;
     let (value, human_key): (Value, String) = match command {
+        "acceptance" => (acceptance::run(&client, args)?, command.to_owned()),
         "mcp" | "loop" | "budget" => (control::run(&client, command, args)?, command.to_owned()),
         "health" => (cmd_health(&client, args)?, "health".to_owned()),
         "token" => {

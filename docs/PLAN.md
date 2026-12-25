@@ -243,6 +243,10 @@ Full task specs and waves live in `docs/tasks/P9.md`. Wave 1 (safe parallel auto
 - [x] **P9-04 Output language directive**
 Wave 2 (teams/routing): [x] P9-05 teams as runtime scope + worker capability routing; [x] P9-05b
 worker capacity control plane (no-restart overrides + cleanup); [x] P9-06 autonomy safeguards.
+- [x] **P9-05b disk protection**: worker and host space checks, safe Cargo cleanup,
+  bounded compiler cache and Ops heartbeat telemetry. See [P9](tasks/P9.md).
+- [ ] Enable the physical host sampler and optional WSL TRIM on a live installation
+  after operator approval. Verify fresh telemetry, recovery and existing leases in Ops.
 Wave 3 (lifecycle/learning): [x] P9-07 audit controls (finding status/dismiss/restore,
 remediation linkage, audit request creation controls in REST/MCP/UI and threshold/mode/scope/
 max-auto/budget/focus auto-create hook); [x] P9-08 permanent delete cleanup; [x] P9-09 run
@@ -257,6 +261,18 @@ Deferred: P9-12 Pixel Office/live roster UI. P9-13 optional runtime/UX extras ar
 resources + single-agent get, per-worker hardware profile UI, deterministic hiring calculator,
 worker live OpenCode probe, task-scoped remediation chat and shared native provider adapter for
 role drafts/chat (provider disabled by default). See P9.md.
+
+### P9 — Original goals and reusable guidance
+
+- [x] **P9-14 Goal acceptance:** preserve the original request, review the plan separately
+  and require evidence for every check on the integrated build. Surface service failures and
+  repeat verification without spending an implementation attempt.
+- [x] **P9-15 Reusable rules:** assess future applicability during planning, preserve the
+  original quote, and propose guidance for independent human approval per audience. Include
+  approved rules in subsequent prompts alongside default guidelines.
+- [ ] **Operational rollout:** configure trusted probes and environments per project before
+  upgrading the live server and workers. Verify a real import, loss of access and recovery
+  against a dedicated test tenant. See [operator procedure](runbooks/goal-acceptance.md).
 
 ### P9 — Design Studio decoupling, AI generation and regression coverage (verified slices)
 

@@ -14,8 +14,7 @@
 //!
 //! Safety rules:
 //! - every path component traversed is checked with `symlink_metadata`; symlinked roots,
-//!   worktrees, targets or nested entries are never followed (symlinks inside `target/` are
-//!   removed as links, never traversed);
+//!   worktrees, targets or nested entries disqualify the candidate;
 //! - paths are canonicalized and must stay under the configured root;
 //! - paths registered as active run worktrees are skipped;
 //! - a `target/` directory containing git-tracked files is skipped when the git check is
@@ -31,6 +30,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+pub(crate) mod cargo;
 
 /// Default maximum filesystem entries removed per cleanup sweep.
 pub const DEFAULT_CLEANUP_MAX_ENTRIES: u64 = 200_000;
@@ -200,7 +201,7 @@ pub struct TargetCleanup {
     pub target: PathBuf,
     /// Outcome status.
     pub status: TargetCleanupStatus,
-    /// Removed filesystem entries (files/directories/symlinks) counted against the budget.
+    /// Removed filesystem entries counted against the budget.
     pub removed_entries: u64,
     /// Removed file bytes (approximate; excludes file-system metadata).
     pub bytes_freed: u64,
@@ -209,6 +210,8 @@ pub struct TargetCleanup {
 /// Aggregated best-effort cleanup report.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildCleanupReport {
+    /// Validated subdirectories of disposable Cargo caches removed.
+    pub removed_cargo_dirs: Vec<PathBuf>,
     /// Worktree targets fully removed.
     pub removed_targets: Vec<PathBuf>,
     /// Orphaned `tmp/executor/*` directories fully removed.
@@ -221,6 +224,8 @@ pub struct BuildCleanupReport {
     pub skipped_unsafe: Vec<PathBuf>,
     /// Best-effort failures `(path, error summary)`.
     pub failed: Vec<(PathBuf, String)>,
+    /// Entries inspected, including refused candidates.
+    pub inspected_entries: u64,
     /// Total filesystem entries removed.
     pub removed_entries: u64,
     /// Total file bytes freed.
@@ -252,6 +257,7 @@ impl BuildCleanupReport {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.removed_targets.is_empty()
+            && self.removed_cargo_dirs.is_empty()
             && self.removed_executor_dirs.is_empty()
             && self.skipped_active.is_empty()
             && self.skipped_tracked.is_empty()
@@ -261,7 +267,7 @@ impl BuildCleanupReport {
 }
 
 struct EntryBudget {
-    remaining: u64,
+    sweep: cargo::Sweep,
     removed_entries: u64,
     bytes_freed: u64,
     exhausted: bool,
@@ -270,20 +276,19 @@ struct EntryBudget {
 impl EntryBudget {
     fn new(max_entries: u64) -> Self {
         Self {
-            remaining: max_entries.max(1),
+            sweep: cargo::Sweep::orphaned(max_entries),
             removed_entries: 0,
             bytes_freed: 0,
             exhausted: false,
         }
     }
 
-    fn consume(&mut self) -> bool {
-        if self.remaining == 0 {
+    fn visit(&mut self) -> bool {
+        if self.sweep.remaining == 0 {
             self.exhausted = true;
             return false;
         }
-        self.remaining -= 1;
-        self.removed_entries = self.removed_entries.saturating_add(1);
+        self.sweep.remaining -= 1;
         true
     }
 }
@@ -291,107 +296,32 @@ impl EntryBudget {
 enum RemoveOutcome {
     Complete,
     Truncated,
+    Unsafe,
 }
 
-/// Recursively removes `path` without following symlinks, bounded by `budget`.
+/// Validate the entire candidate before deleting anything. Never charge for
+/// files that merely passed inspection or a directory we failed to remove.
 fn remove_tree_symlink_safe(
     path: &Path,
     budget: &mut EntryBudget,
 ) -> Result<RemoveOutcome, std::io::Error> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(RemoveOutcome::Complete),
+    let before = budget.sweep.remaining;
+    let bytes = match budget.sweep.scan(path, 0) {
+        Ok(bytes) => bytes,
+        Err(_) if budget.sweep.remaining == 0 => {
+            budget.exhausted = true;
+            return Ok(RemoveOutcome::Truncated);
+        }
+        Err(error) if error.kind() == ErrorKind::InvalidData => return Ok(RemoveOutcome::Unsafe),
         Err(error) => return Err(error),
     };
-    if metadata.file_type().is_symlink() {
-        if !budget.consume() {
-            return Ok(RemoveOutcome::Truncated);
-        }
-        remove_symlink(path)?;
-        return Ok(RemoveOutcome::Complete);
+    if !cargo::directory(path) || path.canonicalize()? != path {
+        return Ok(RemoveOutcome::Unsafe);
     }
-    if metadata.is_dir() {
-        let entries = match fs::read_dir(path) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Ok(RemoveOutcome::Complete);
-            }
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            if budget.exhausted {
-                return Ok(RemoveOutcome::Truncated);
-            }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let child = entry.path();
-            let metadata = match fs::symlink_metadata(&child) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if metadata.file_type().is_symlink() {
-                if !budget.consume() {
-                    return Ok(RemoveOutcome::Truncated);
-                }
-                remove_symlink(&child)?;
-            } else if metadata.is_dir() {
-                match remove_tree_symlink_safe(&child, budget)? {
-                    RemoveOutcome::Complete => {}
-                    RemoveOutcome::Truncated => return Ok(RemoveOutcome::Truncated),
-                }
-            } else {
-                if !budget.consume() {
-                    return Ok(RemoveOutcome::Truncated);
-                }
-                budget.bytes_freed = budget.bytes_freed.saturating_add(metadata.len());
-                match fs::remove_file(&child) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        if !budget.consume() {
-            return Ok(RemoveOutcome::Truncated);
-        }
-        match fs::remove_dir(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        return Ok(RemoveOutcome::Complete);
-    }
-    if !budget.consume() {
-        return Ok(RemoveOutcome::Truncated);
-    }
-    budget.bytes_freed = budget.bytes_freed.saturating_add(metadata.len());
-    match fs::remove_file(path) {
-        Ok(()) => Ok(RemoveOutcome::Complete),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(RemoveOutcome::Complete),
-        Err(error) => Err(error),
-    }
-}
-
-fn remove_symlink(path: &Path) -> Result<(), std::io::Error> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(file_error) => match fs::remove_dir(path) {
-            Ok(()) => Ok(()),
-            Err(dir_error) => {
-                if file_error.kind() == ErrorKind::NotFound
-                    && dir_error.kind() == ErrorKind::NotFound
-                {
-                    Ok(())
-                } else {
-                    Err(dir_error)
-                }
-            }
-        },
-    }
+    fs::remove_dir_all(path)?;
+    budget.removed_entries += before - budget.sweep.remaining;
+    budget.bytes_freed = budget.bytes_freed.saturating_add(bytes);
+    Ok(RemoveOutcome::Complete)
 }
 
 /// Removes only the direct `target/` directory of one run/preserved-run worktree.
@@ -424,7 +354,7 @@ fn cleanup_worktree_target(
             };
         }
     };
-    if worktree_meta.file_type().is_symlink() {
+    if cargo::is_link(&worktree_meta) {
         return TargetCleanup {
             status: TargetCleanupStatus::SkippedSymlink,
             ..base
@@ -461,7 +391,7 @@ fn cleanup_worktree_target(
             };
         }
     };
-    if target_meta.file_type().is_symlink() {
+    if cargo::is_link(&target_meta) {
         return TargetCleanup {
             status: TargetCleanupStatus::SkippedSymlink,
             ..base
@@ -497,9 +427,19 @@ fn cleanup_worktree_target(
             ..base
         };
     }
+    let Ok(_locks) = cargo::lock_profiles(&canonical_target) else {
+        return TargetCleanup {
+            status: TargetCleanupStatus::SkippedActive,
+            ..base
+        };
+    };
     let before_entries = budget.removed_entries;
     let before_bytes = budget.bytes_freed;
     match remove_tree_symlink_safe(&canonical_target, budget) {
+        Ok(RemoveOutcome::Unsafe) => TargetCleanup {
+            status: TargetCleanupStatus::SkippedUnsafe,
+            ..base
+        },
         Ok(RemoveOutcome::Complete) => TargetCleanup {
             status: TargetCleanupStatus::Removed,
             removed_entries: budget.removed_entries.saturating_sub(before_entries),
@@ -531,7 +471,7 @@ fn read_real_dir(path: &Path) -> Result<Option<fs::ReadDir>, std::io::Error> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if cargo::is_link(&metadata) || !metadata.is_dir() {
         return Ok(None);
     }
     fs::read_dir(path).map(Some)
@@ -561,7 +501,7 @@ pub fn cleanup_stale_worktree_targets(
     let Ok(root_meta) = fs::symlink_metadata(worktree_root) else {
         return report;
     };
-    if root_meta.file_type().is_symlink() {
+    if cargo::is_link(&root_meta) {
         report.skipped_unsafe.push(worktree_root.to_path_buf());
         return report;
     }
@@ -575,7 +515,7 @@ pub fn cleanup_stale_worktree_targets(
         }
     };
     for project_entry in projects {
-        if budget.exhausted {
+        if !budget.visit() {
             report.truncated = true;
             break;
         }
@@ -596,7 +536,7 @@ pub fn cleanup_stale_worktree_targets(
             continue;
         }
         for task_entry in task_dirs {
-            if budget.exhausted {
+            if !budget.visit() {
                 report.truncated = true;
                 break;
             }
@@ -623,7 +563,7 @@ pub fn cleanup_stale_worktree_targets(
                 continue;
             }
             for worktree_entry in worktrees {
-                if budget.exhausted {
+                if !budget.visit() {
                     report.truncated = true;
                     break;
                 }
@@ -640,7 +580,7 @@ pub fn cleanup_stale_worktree_targets(
                 let Ok(metadata) = fs::symlink_metadata(&worktree_path) else {
                     continue;
                 };
-                if metadata.file_type().is_symlink() {
+                if cargo::is_link(&metadata) {
                     report.skipped_unsafe.push(worktree_path);
                     continue;
                 }
@@ -656,6 +596,9 @@ pub fn cleanup_stale_worktree_targets(
                     report.skipped_unsafe.push(worktree_path);
                     continue;
                 }
+                if !canonical_worktree.join(TARGET_DIR_NAME).exists() {
+                    continue;
+                }
                 let tracked = target_tracked(&canonical_worktree);
                 let cleanup =
                     cleanup_worktree_target(&canonical_worktree, active, tracked, &mut budget);
@@ -666,6 +609,7 @@ pub fn cleanup_stale_worktree_targets(
             }
         }
     }
+    report.inspected_entries = max_entries - budget.sweep.remaining;
     report
 }
 
@@ -689,7 +633,7 @@ pub fn cleanup_orphaned_executor_dirs(
     let Ok(tmp_meta) = fs::symlink_metadata(tmp_root) else {
         return report;
     };
-    if tmp_meta.file_type().is_symlink() {
+    if cargo::is_link(&tmp_meta) {
         report.skipped_unsafe.push(tmp_root.to_path_buf());
         return report;
     }
@@ -704,7 +648,7 @@ pub fn cleanup_orphaned_executor_dirs(
             return report;
         }
     };
-    if executor_meta.file_type().is_symlink() {
+    if cargo::is_link(&executor_meta) {
         report.skipped_unsafe.push(executor_dir);
         return report;
     }
@@ -721,18 +665,31 @@ pub fn cleanup_orphaned_executor_dirs(
         }
     };
     for entry in entries {
-        if budget.exhausted {
+        if !budget.visit() {
             report.truncated = true;
             break;
         }
         let Ok(entry) = entry else {
             continue;
         };
+        if !entry.file_name().to_str().is_some_and(|name| {
+            ["agent-", "reviewer-", "review_diagnosis-"]
+                .iter()
+                .any(|prefix| {
+                    name.strip_prefix(prefix).is_some_and(|id| {
+                        id.starts_with("run-")
+                            || id == "unknown-run"
+                            || atrium_contracts::ids::RunId::parse(id).is_ok()
+                    })
+                })
+        }) {
+            continue;
+        }
         let path = entry.path();
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if metadata.file_type().is_symlink() {
+        if cargo::is_link(&metadata) {
             report.skipped_unsafe.push(path);
             continue;
         }
@@ -755,6 +712,7 @@ pub fn cleanup_orphaned_executor_dirs(
         let before_entries = budget.removed_entries;
         let before_bytes = budget.bytes_freed;
         match remove_tree_symlink_safe(&canonical, &mut budget) {
+            Ok(RemoveOutcome::Unsafe) => report.skipped_unsafe.push(path),
             Ok(RemoveOutcome::Complete) => {
                 report.removed_executor_dirs.push(path);
                 report.removed_entries = report
@@ -778,6 +736,7 @@ pub fn cleanup_orphaned_executor_dirs(
             }
         }
     }
+    report.inspected_entries = max_entries - budget.sweep.remaining;
     report
 }
 
@@ -798,11 +757,13 @@ pub fn cleanup_stale_build_artifacts(
         target_tracked,
         config.max_entries,
     );
-    let remaining = config
-        .max_entries
-        .saturating_sub(report.removed_entries)
-        .max(1);
+    let remaining = config.max_entries.saturating_sub(report.inspected_entries);
+    if remaining == 0 {
+        report.truncated = true;
+        return report;
+    }
     let tmp_report = cleanup_orphaned_executor_dirs(&config.tmp_root, active, remaining);
+    report.inspected_entries += tmp_report.inspected_entries;
     report.removed_executor_dirs = tmp_report.removed_executor_dirs;
     report.skipped_active.extend(tmp_report.skipped_active);
     report.skipped_tracked.extend(tmp_report.skipped_tracked);
@@ -845,7 +806,10 @@ pub fn cleanup_preserved_worktree_target(
             ..skipped
         };
     };
-    if !canonical_worktree.starts_with(&canonical_root) {
+    if !canonical_worktree.starts_with(&canonical_root)
+        || !cargo::directory(worktree_root)
+        || !worktree.ancestors().take(4).all(cargo::directory)
+    {
         return skipped;
     }
     let Ok(relative) = canonical_worktree.strip_prefix(&canonical_root) else {
@@ -1010,6 +974,70 @@ mod tests {
         let report = cleanup_orphaned_executor_dirs(&tmp, &active, 2);
         assert!(report.truncated, "budget must bound the sweep");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn refuses_sensitive_or_linked_content_before_removing_any_part_of_a_target() {
+        let root = temp_root("protected");
+        let worktrees = root.join("worktrees");
+        let tmp = root.join("tmp");
+        let outside = root.join("original");
+        fs::write(&outside, "keep").unwrap();
+        let mut files = vec![];
+        for name in [
+            "manual.rs",
+            ".env.local",
+            "auth.json",
+            "PG_VERSION",
+            "data.db",
+            "store.sqlite-wal",
+            "credentials.toml",
+            "user.pem",
+            "notes.ps1",
+            "hardlink",
+        ] {
+            let run = make_worktree(&worktrees, &format!("project/task-one/run-{name}"));
+            let path = run.join("target/debug/deps").join(name);
+            if name == "hardlink" {
+                fs::hard_link(&outside, &path).unwrap();
+            } else {
+                fs::write(&path, "keep").unwrap();
+            }
+            files.push(path);
+        }
+        let manual = tmp.join("executor/manual");
+        fs::create_dir_all(&manual).unwrap();
+        fs::write(manual.join("output.bin"), "keep").unwrap();
+        let report = cleanup_stale_build_artifacts(
+            &BuildCleanupConfig::new(&worktrees, &tmp),
+            &ActiveWorktrees::new(),
+            &|_| Some(false),
+        );
+        assert_eq!(report.removed_entries, 0, "{report:?}");
+        assert_eq!(report.bytes_freed, 0);
+        assert!(manual.join("output.bin").is_file());
+        for file in files {
+            assert_eq!(fs::read(&file).unwrap(), b"keep");
+            assert!(file.with_file_name("lib.rlib").is_file());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn small_budget_and_locked_profiles_leave_the_entire_target_intact() {
+        let root = temp_root("budget");
+        let run = make_worktree(&root, "project/task-one/run-first");
+        let active = ActiveWorktrees::new();
+        let cleanup =
+            |max| cleanup_preserved_worktree_target(&root, &run, &active, &|_| Some(false), max);
+        assert_eq!(cleanup(2).status, TargetCleanupStatus::Truncated);
+        assert!(run.join("target/debug/deps/lib.rlib").exists());
+        let lock = fs::File::create(run.join("target/debug/.cargo-build-lock")).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(cleanup(100).status, TargetCleanupStatus::SkippedActive);
+        drop(lock);
+        assert_eq!(cleanup(100).bytes_freed, 128);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

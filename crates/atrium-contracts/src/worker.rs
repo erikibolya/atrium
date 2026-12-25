@@ -346,6 +346,44 @@ fn validate_worker_opencode_live(
     }
 }
 
+/// Most restrictive disk state across the worker filesystems and its optional host.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskPressure {
+    /// Above all cleanup thresholds.
+    Normal,
+    /// Run a sweep at the next idle opportunity.
+    Clean,
+    /// Defer new builds until free space recovers.
+    Stop,
+    /// A required disk reading is missing, invalid or stale.
+    Unavailable,
+}
+
+/// Path-free disk telemetry for the current worker process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerDisk {
+    /// Effective admission state.
+    pub pressure: DiskPressure,
+    /// Least available bytes across worker filesystems, if measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_free_bytes: Option<u64>,
+    /// Fresh physical host reading, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_free_bytes: Option<u64>,
+    /// A fresh physical host reading is mandatory.
+    pub host_required: bool,
+    /// Automatic artifact cleanup is enabled.
+    pub cleanup_enabled: bool,
+    /// Approximate logical file bytes removed since startup.
+    pub removed_bytes: u64,
+    /// Local compiler cache limit in GiB, zero if inactive.
+    pub cache_gib: u64,
+}
+
 /// Worker capabilities block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -375,6 +413,9 @@ pub struct WorkerCapabilities {
     /// Hardware profile detected by the worker at startup (additive, optional for legacy workers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<WorkerHardwareProfile>,
+    /// Latest disk guard snapshot, replaced on each heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<WorkerDisk>,
     /// Latest worker-local `OpenCode` live probe snapshot (stored by the server on heartbeat).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_live: Option<WorkerOpenCodeLive>,
@@ -678,6 +719,9 @@ pub struct HeartbeatRequest {
     /// Optional capability refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<WorkerCapabilities>,
+    /// Disk guard state and cumulative cleanup counters for this worker process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<WorkerDisk>,
     /// Latest bounded worker-local `OpenCode` live probe snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_live: Option<WorkerOpenCodeLive>,

@@ -302,6 +302,7 @@ async fn seed_agent_token(
 
 fn capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        disk: None,
         opencode_live: None,
         hardware: None,
         labels: Vec::new(),
@@ -794,6 +795,7 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
     assert_eq!(stale_rows, 1);
 
     let heartbeat = HeartbeatRequest {
+        disk: None,
         opencode_live: Some(atrium_contracts::worker::WorkerOpenCodeLive {
             online: true,
             version: Some("v2.5.1".to_owned()),
@@ -862,6 +864,7 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
 
     // Transition to stale emits worker.stale_build once.
     let stale_heartbeat = HeartbeatRequest {
+        disk: None,
         opencode_live: None,
         worker_id,
         status: WorkerRuntimeStatus::Idle,
@@ -931,6 +934,7 @@ async fn heartbeat_updates_fields_stale_build_events_cancel_and_revocation_signa
         .await
         .expect("claimed command");
     let cancel_heartbeat = HeartbeatRequest {
+        disk: None,
         opencode_live: None,
         worker_id,
         status: WorkerRuntimeStatus::Busy,
@@ -2479,6 +2483,12 @@ async fn orchestrator_payload_keeps_available_roles_despite_long_existing_task_l
     let app = TestApp::new(&db, None);
     let account = seed_account(&app.pool, "roles-budget@example.test", "owner").await;
     let project = seed_project(&app.pool, "roles-budget", account).await;
+    // Even valid descriptions in a five-role roster can exceed the evidence budget.
+    sqlx::query("UPDATE roles SET description=repeat('ř',4000) WHERE project_id=$1")
+        .bind(project)
+        .execute(&app.pool)
+        .await
+        .unwrap();
     let token = seed_agent_token(&app.pool, account, &[project], ALL_WORKER_SCOPES, None).await;
     let (worker_id, _) = register_worker(
         &app,
@@ -2526,6 +2536,14 @@ async fn orchestrator_payload_keeps_available_roles_despite_long_existing_task_l
     assert!(payload.agent_prompt.text.contains("=== EVIDENCE ==="));
     assert!(payload.agent_prompt.text.contains("Available roles"));
     assert!(payload.agent_prompt.text.contains("programmer"));
+    for prompt in [&payload.agent_prompt, &payload.reviewer_template.prompt] {
+        assert!(prompt.text.contains(
+            "Knowledge audiences only: project or designer, orchestrator, programmer, qa, reviewer"
+        ));
+        for role in ["designer", "programmer", "qa"] {
+            assert!(prompt.text.contains(&format!("- {role} (")), "{role}");
+        }
+    }
     assert_eq!(
         usize::try_from(payload.agent_prompt.bytes).expect("bytes"),
         payload.agent_prompt.text.len()

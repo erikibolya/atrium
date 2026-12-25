@@ -671,7 +671,7 @@ fn placement(root: &BoardTask, children: &[&BoardTask]) -> (BoardTab, Option<Tas
         return (BoardTab::from_status(root.status), None);
     }
     let statuses: Vec<TaskStatus> = children.iter().map(|child| child.status).collect();
-    let derived = ParentGoalStatusRule::derive(&statuses).unwrap_or(TaskStatus::Backlog);
+    let derived = ParentGoalStatusRule::projection(root.status, &statuses);
     let tab = if statuses.iter().any(|status| is_active_status(*status)) {
         BoardTab::InProgress
     } else if statuses.contains(&TaskStatus::Ready) {

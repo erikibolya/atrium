@@ -411,6 +411,7 @@ function WorkerDetail({
   const [capacityError, setCapacityError] = React.useState<unknown>(undefined);
   const [capacityNotice, setCapacityNotice] = React.useState<string | undefined>(undefined);
   const detail = detailQuery.data;
+  const disk = detail?.capabilities?.disk;
   React.useEffect(() => {
     if (!detail) return;
     setCapacityInput(
@@ -684,6 +685,33 @@ function WorkerDetail({
           ) : null}
         </div>
       </section>
+
+      {disk && (
+        <section aria-label={t("workers.disk")} data-testid="worker-disk" className="rounded-sm border border-subtle p-2">
+          <h2 className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-secondary">
+            {t("workers.disk")}
+          </h2>
+          <dl className="m-0">
+            <KeyValue label={t("workers.status")}>
+              <StateBadge state={disk.pressure === "normal" ? "normal" : "warning"} label={t(`workers.disk.${disk.pressure}`)} />
+            </KeyValue>
+            <KeyValue label={t("workers.disk.local")}>
+              {disk.local_free_bytes === undefined ? t("common.unknown") : formatBytes(disk.local_free_bytes)}
+            </KeyValue>
+            {disk.host_required && (
+              <KeyValue label={t("workers.disk.host")}>
+                {disk.host_free_bytes === undefined ? t("common.unknown") : formatBytes(disk.host_free_bytes)}
+              </KeyValue>
+            )}
+            <KeyValue label={t("workers.disk.removed")}>
+              {disk.cleanup_enabled ? formatBytes(disk.removed_bytes) : t("workers.disk.cleanupOff")}
+            </KeyValue>
+            <KeyValue label={t("workers.disk.cache")}>
+              {disk.cache_gib ? `${formatNumber(disk.cache_gib)} GiB` : t("workers.disk.disabled")}
+            </KeyValue>
+          </dl>
+        </section>
+      )}
 
       <section
         aria-label={t("workers.opencodeLive")}

@@ -400,6 +400,7 @@ async fn claim_run_task_via_http(
         os: "linux".to_owned(),
         arch: "x86_64".to_owned(),
         capabilities: WorkerCapabilities {
+            disk: None,
             opencode_live: None,
             hardware: None,
             labels: Vec::new(),

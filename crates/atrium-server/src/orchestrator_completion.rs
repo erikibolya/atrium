@@ -2,8 +2,8 @@
 //!
 //! Wraps the shared audit/updates completion chain. When a `run_task` result belongs to an
 //! `implementation` task assigned to the canonical `orchestrator` role, the hook validates the
-//! strict [`OrchestratorPlanPayload`], persists run evidence and either creates/queues the planned
-//! specialist child tasks (goal split) or closes/blocks the goal for non-work dispositions.
+//! strict [`OrchestratorPlanPayload`], persists run evidence and reusable rule proposals, and
+//! queues specialists or blocks the goal pending acceptance or further input.
 //! Everything runs inside the queue completion transaction.
 
 use std::sync::Arc;
@@ -75,12 +75,15 @@ fn stored_envelope_has_error(context: &CompletionContext) -> bool {
 async fn resolve_role_key(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
+    team_id: Option<Uuid>,
     requested: &str,
 ) -> Result<Option<String>, QueueError> {
     let rows = sqlx::query(
-        "SELECT key, name FROM roles WHERE project_id = $1 AND status = 'active' ORDER BY key ASC",
+        "SELECT key, name FROM roles WHERE project_id = $1 AND status = 'active'
+            AND (team_id IS NULL OR team_id=$2) ORDER BY key ASC",
     )
     .bind(project_id)
+    .bind(team_id)
     .fetch_all(tx.as_mut())
     .await?;
     let needle = requested.trim().to_ascii_lowercase();
@@ -260,10 +263,60 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                 return Ok(());
             }
 
+            if plan.needs_review() {
+                let planner = result
+                    .agent
+                    .as_ref()
+                    .and_then(|a| a.session_id.as_deref())
+                    .filter(|s| !s.trim().is_empty());
+                let reviewed = result.reviewer.as_ref().is_some_and(|r| {
+                    r.verdict == Some(atrium_contracts::domain::ReviewVerdict::Approve)
+                        && r.failure.is_none()
+                        && r.findings.is_empty()
+                        && planner.is_some()
+                        && r.session_id
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty() && Some(id) != planner)
+                });
+                let grounded = plan.checks.iter().all(|c| {
+                    [
+                        task.title.as_str(),
+                        task.description.as_str(),
+                        task.acceptance_criteria.as_deref().unwrap_or(""),
+                    ]
+                    .iter()
+                    .any(|text| text.contains(c.source.trim()))
+                });
+                let duplicate_ok = if let Some(id) = plan.duplicate_of {
+                    // Serialize with the original's closure so a pending duplicate cannot miss
+                    // its wake-up. Never create an indirect duplicate cycle or wait on a parent.
+                    let original = sqlx::query_scalar::<_,Uuid>("SELECT id FROM tasks WHERE id=$1 AND id<>$2 AND project_id=$3
+                        AND team_id IS NOT DISTINCT FROM $4 AND deleted_at IS NULL AND status<>'cancelled' FOR UPDATE")
+                        .bind(id.as_uuid()).bind(task.id).bind(task.project_id).bind(task.team_id).fetch_optional(tx.as_mut()).await?;
+                    original.is_some() && sqlx::query_scalar::<_,bool>(
+                        "WITH RECURSIVE ancestors(id) AS (
+                           SELECT parent_id FROM tasks WHERE id=$1 UNION SELECT t.parent_id FROM tasks t JOIN ancestors a ON t.id=a.id)
+                         SELECT NOT EXISTS(SELECT FROM ancestors WHERE id=$2)
+                           AND NOT EXISTS(SELECT FROM goal_acceptance_plans WHERE task_id=$2 AND duplicate_of IS NOT NULL AND accepted_at IS NULL)")
+                        .bind(task.id).bind(id.as_uuid()).fetch_one(tx.as_mut()).await?
+                } else {
+                    true
+                };
+                if !reviewed
+                    || !grounded
+                    || !duplicate_ok
+                    || crate::acceptance::has_plan(tx, task.id).await?
+                {
+                    apply_configuration_block_in_tx(tx,run.id,task.id,FailureReason::ConfigurationFailed,
+                        Some("Plan requires independent approval, original sources, an unplanned task and valid project references."),actor,now).await?;
+                    return Ok(());
+                }
+            }
             let mut resolved_tasks = Vec::with_capacity(plan.tasks.len());
             if plan.disposition == OrchestratorDisposition::Work {
                 for draft in &plan.tasks {
-                    let Some(role_key) = resolve_role_key(tx, task.project_id, &draft.role).await?
+                    let Some(role_key) =
+                        resolve_role_key(tx, task.project_id, task.team_id, &draft.role).await?
                     else {
                         let message = format!(
                             "Orchestrator plan assigned unknown or ineligible role `{}`.",
@@ -285,6 +338,14 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                 }
             }
 
+            let Some(rules) =
+                crate::knowledge::learning::prepare_goal_rules(tx, &task, run.id, &plan.rules)
+                    .await?
+            else {
+                apply_configuration_block_in_tx(tx,run.id,task.id,FailureReason::ConfigurationFailed,
+                    Some("Future rules must quote the original request, exclude sensitive details and name active roles in this project."),actor,now).await?;
+                return Ok(());
+            };
             let parsed = parse_stored_result(context)?;
             let run =
                 persist_run_task_evidence_in_tx(tx, context, &run, &task, &parsed, actor, now)
@@ -305,6 +366,9 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
             )
             .await?;
 
+            let rule_ids =
+                crate::knowledge::learning::propose_goal_rules(tx, &task, run.id, &rules, now)
+                    .await?;
             let mut child_ids: Vec<Value> = Vec::new();
             let mut created_child_ids: Vec<Uuid> = Vec::new();
             let mut dependency_edge_count = 0_usize;
@@ -329,7 +393,7 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                             &CreateTaskInput {
                                 project_id: task.project_id,
                                 parent_id: Some(task.id),
-                                team_id: None,
+                                team_id: task.team_id,
                                 required_capabilities: Vec::new(),
                                 title: draft.title.trim().to_owned(),
                                 description: Some(draft.description.trim().to_owned()),
@@ -390,6 +454,14 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                         .await?;
                         child_ids.push(Value::String(child.id.to_string()));
                     }
+                    crate::acceptance::save_plan(
+                        tx,
+                        &task,
+                        Some((&plan, run.id)),
+                        &created_child_ids,
+                        now,
+                    )
+                    .await?;
                     parent_task = transition_task_in_tx(
                         tx,
                         &TaskTransitionInput {
@@ -429,6 +501,7 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                             "summary": redact_bounded(&plan.summary, 2_000),
                             "child_count": child_ids.len(),
                             "child_task_ids": &child_ids,
+                            "rule_document_ids": &rule_ids,
                             "dependency_edge_count": dependency_edge_count,
                         }),
                         now,
@@ -457,6 +530,8 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                     .await?;
                 }
                 OrchestratorDisposition::AlreadyDone | OrchestratorDisposition::Duplicate => {
+                    crate::acceptance::save_plan(tx, &task, Some((&plan, run.id)), &[], now)
+                        .await?;
                     let to_done_reason = if plan.disposition == OrchestratorDisposition::AlreadyDone
                     {
                         "orchestrator_already_done"
@@ -502,6 +577,7 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                             "summary": redact_bounded(&plan.summary, 2_000),
                             "evidence": redact_bounded(&plan.evidence, 2_000),
                             "child_count": 0,
+                            "rule_document_ids": &rule_ids,
                         }),
                         now,
                     )
@@ -556,6 +632,7 @@ impl CommandCompletionHook for OrchestratorCompletionHook {
                             "disposition": plan.disposition.as_str(),
                             "summary": redact_bounded(&plan.summary, 2_000),
                             "evidence": redact_bounded(&plan.evidence, 2_000),
+                            "rule_document_ids": &rule_ids,
                             "child_count": 0,
                         }),
                         now,

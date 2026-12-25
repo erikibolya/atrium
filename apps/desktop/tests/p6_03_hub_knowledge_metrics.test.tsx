@@ -14,6 +14,7 @@ import {
   makePreferences,
   makeSession,
   PROJECT_ID,
+  TEAM_ID,
 } from "./p6_03_fakes";
 
 function memoryCache(initial?: AccountPreferencesView): PreferencesCache {
@@ -37,12 +38,42 @@ const managerSession = () =>
   });
 
 describe("Hub knowledge curation panel", () => {
+  it("explains a full rule selection and keeps the proposed version out of Active", async () => {
+    const user = userEvent.setup();
+    const doc = makeKnowledgeDoc({
+      id: "doc-limited", status: "proposed", stable_key: "goal-rule-123", team_id: TEAM_ID,
+      title: "Future imports", body: "Check imported values.", summary: undefined,
+    });
+    const api = createFakeHubApi({ state: { session: managerSession(), knowledge: [doc] } });
+    vi.spyOn(api, "listTeams").mockRejectedValue(new Error("Team list unavailable"));
+    vi.spyOn(api, "approveKnowledge").mockRejectedValueOnce(new HubApiError(409, {
+      code: "conflict", details: { reason_code: "rule_capacity" },
+    }));
+    render(<HubModule api={api} preferencesCache={memoryCache()} />);
+    await user.click(await screen.findByRole("tab", { name: /Knowledge/ }, { timeout: 5000 }));
+    await screen.findByText("Future imports");
+    await user.click(document.querySelector('[data-knowledge-approve="doc-limited"]') as HTMLElement);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(`Team: ${TEAM_ID}`)).toBeVisible();
+    await user.click(dialog.querySelector('[data-knowledge-confirm="approve"]') as HTMLElement);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Shorten or disable a rule");
+    expect(api.state.knowledge[0]?.status).toBe("proposed");
+    expect(document.querySelector('[data-knowledge-section="active"]')).not.toHaveTextContent("Future imports");
+  });
+
   it("keeps Active and Proposed separate, proposes only Proposed rows, and approves/rejects as a human manager", async () => {
     const user = userEvent.setup();
     const activeDoc = makeKnowledgeDoc({ id: "doc-active", title: "Active guidance", status: "active" });
     const proposedDoc = makeKnowledgeDoc({
       id: "doc-proposed",
       title: "Proposed guidance",
+      stable_key: "goal-rule-11111111111111111111111111111111",
+      scope: "role",
+      role_key: "orchestrator",
+      team_id: TEAM_ID,
+      summary: undefined,
+      body: "Include data import in the test plan.",
+      citations: [{ kind: "task", reference: "goal-1", label: "Apply this to every future import." }],
       status: "proposed",
       revision: 3,
     });
@@ -64,6 +95,9 @@ describe("Hub knowledge curation panel", () => {
     expect(activeBadge).toHaveClass("bg-success-bg", "text-success");
     expect(within(activeSection).queryByText("Proposed guidance")).not.toBeInTheDocument();
     expect(within(proposedSection).getByText("Proposed guidance")).toBeInTheDocument();
+    expect(within(proposedSection).getByText("Rule for future tasks")).toBeVisible();
+    expect(await within(proposedSection).findByText("Team: Development")).toBeVisible();
+    expect(proposedSection.querySelector("[data-knowledge-edit]")).toBeNull();
     const proposedBadge = proposedSection.querySelector(
       '[data-knowledge-status-badge="proposed"]',
     ) as HTMLElement;
@@ -107,6 +141,10 @@ describe("Hub knowledge curation panel", () => {
     await user.click(approveButton);
     let dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Activate this knowledge?")).toBeInTheDocument();
+    expect(within(dialog).getByText(/Apply this to every future import/)).toBeVisible();
+    expect(within(dialog).getByText(/orchestrator/)).toBeVisible();
+    expect(within(dialog).getByText("Team: Development")).toBeVisible();
+    expect(within(dialog).getByText("Include data import in the test plan.")).toBeVisible();
     expect(within(dialog).getByText(/Activates the document for future agent prompts\./)).toBeInTheDocument();
     await user.click(dialog.querySelector('[data-knowledge-confirm="approve"]') as HTMLElement);
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -136,6 +174,29 @@ describe("Hub knowledge curation panel", () => {
     expect(within(activeSection).queryByText("Reject me guidance")).not.toBeInTheDocument();
     expect(api.state.knowledge.find((doc) => doc.id === newProposed.id)?.status).toBe("rejected");
     expect(api.calls.find((call) => call.method === "rejectKnowledge")?.args[2]).toBe("Not needed yet.");
+    await user.click(activeSection.querySelector('[data-knowledge-supersede="doc-proposed"]') as HTMLElement);
+    dialog = await screen.findByRole("dialog");
+    expect(within(dialog).queryByLabelText("Summary (optional)")).toBeNull();
+    expect(within(dialog).getByLabelText("Title")).toHaveAttribute("readonly");
+    expect(within(dialog).getByText("Team: Development")).toBeVisible();
+    expect(within(dialog).getByText(/Apply this to every future import/)).toBeVisible();
+    const body = within(dialog).getByLabelText("Body");
+    await user.clear(body);
+    await user.paste("ř".repeat(601));
+    await user.click(within(dialog).getByRole("button", { name: "Supersede" }));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("1,200 UTF-8 bytes");
+    expect(api.calls.some((c) => c.method === "supersedeKnowledge")).toBe(false);
+    await user.clear(body);
+    await user.type(body, "Verify both imported values.");
+    await user.click(within(dialog).getByRole("button", { name: "Supersede" }));
+    expect(await screen.findByText("Supersede draft created as Proposed.")).toBeVisible();
+    expect(api.state.knowledge.find((doc) => doc.supersedes_id === proposedDoc.id)).toMatchObject({
+      status: "proposed", body: "Verify both imported values.", role_key: "orchestrator",
+      citations: proposedDoc.citations, team_id: TEAM_ID,
+    });
+    expect(api.state.knowledge.find((doc) => doc.id === proposedDoc.id)).toMatchObject({
+      status: "active", body: proposedDoc.body,
+    });
   });
 
   it("hides propose and approval controls for viewers and human-only approval for PATs", async () => {

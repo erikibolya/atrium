@@ -56,6 +56,7 @@ fn worker_headers(token: &str) -> HeaderMap {
 
 fn worker_capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        disk: None,
         opencode_live: None,
         hardware: None,
         labels: Vec::new(),
@@ -1006,6 +1007,11 @@ async fn heartbeat_persists_bounded_opencode_live_probe_and_ops_detail_exposes_i
         }],
         "probed_at": NOW
     });
+    let disk = json!({
+        "pressure": "stop", "local_free_bytes": 100_000_000_000_u64,
+        "host_free_bytes": 31_000_000_000_u64, "host_required": true,
+        "cleanup_enabled": true, "removed_bytes": 1_048_576, "cache_gib": 20
+    });
     let mut heartbeat = json!({
         "worker_id": worker,
         "status": WorkerRuntimeStatus::Idle,
@@ -1014,7 +1020,7 @@ async fn heartbeat_persists_bounded_opencode_live_probe_and_ops_detail_exposes_i
         "version": "0.1.0",
         "build_commit": "abc1234",
         "capabilities_digest": "sha256:p905b-live",
-        "opencode_live": live
+        "opencode_live": live, "disk": disk
     });
     let response = send_json(
         &app,
@@ -1033,6 +1039,7 @@ async fn heartbeat_persists_bounded_opencode_live_probe_and_ops_detail_exposes_i
         .expect("worker row");
     let capabilities: Json<Value> = row.get("capabilities");
     assert_eq!(capabilities.0["opencode_live"]["online"], true);
+    assert_eq!(capabilities.0["disk"], disk);
     assert_eq!(capabilities.0["opencode_live"]["version"], "0.15.2");
     assert_eq!(
         capabilities.0["opencode_live"]["sessions"][0]["session_id"],
@@ -1049,6 +1056,7 @@ async fn heartbeat_persists_bounded_opencode_live_probe_and_ops_detail_exposes_i
     .await;
     assert_eq!(detail.status, StatusCode::OK, "{}", detail.text);
     assert_eq!(detail.body["capabilities"]["opencode_live"]["online"], true);
+    assert_eq!(detail.body["capabilities"]["disk"], disk);
     assert_eq!(
         detail.body["capabilities"]["opencode_live"]["message"],
         "OpenCode API reachable."
@@ -1058,6 +1066,10 @@ async fn heartbeat_persists_bounded_opencode_live_probe_and_ops_detail_exposes_i
         "Builder session"
     );
 
+    // A legacy heartbeat must clear stale disk and probe data together.
+    let mut legacy = heartbeat.clone();
+    legacy.as_object_mut().unwrap().remove("disk");
+    legacy.as_object_mut().unwrap().remove("opencode_live");
     // Too many sessions fail contract validation before persistence.
     let sessions: Vec<Value> = (0..17)
         .map(|index| json!({"session_id": format!("ses_{index}")}))
@@ -1089,4 +1101,23 @@ async fn heartbeat_persists_bounded_opencode_live_probe_and_ops_detail_exposes_i
             .map(Vec::len),
         Some(1)
     );
+    assert_eq!(capabilities.0["disk"], disk);
+    let cleared = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/worker/heartbeat",
+        worker_headers(&token),
+        Some(&legacy),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.text);
+    let (capabilities,): (Json<Value>,) =
+        sqlx::query_as("SELECT capabilities FROM workers WHERE id=$1")
+            .bind(worker)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(capabilities.get("disk").is_none());
+    assert!(capabilities.get("opencode_live").is_none());
+    assert!(capabilities.get("opencode").is_some());
 }

@@ -407,6 +407,12 @@ pub fn is_curator_stable_key(stable_key: &str) -> bool {
     curator_guideline(stable_key).is_some()
 }
 
+/// Keys generated from a planning rule, including human-reviewed revisions.
+#[must_use]
+pub fn is_goal_rule_key(stable_key: &str) -> bool {
+    stable_key.starts_with("goal-rule-")
+}
+
 /// Builds the default substantive draft for one allowlisted guideline key.
 #[must_use]
 pub fn default_guideline_draft(stable_key: &str) -> Option<KnowledgeDocumentDraft> {
@@ -745,7 +751,7 @@ pub enum KnowledgeError {
     UnknownRoleKey,
     /// Stable key does not match the stable-key grammar.
     InvalidStableKey,
-    /// General proposals cannot use one of the curator-reserved stable keys.
+    /// General proposals cannot use system-generated stable keys.
     ReservedCuratorKey,
     /// Curator writes require one of the allowlisted stable keys.
     CuratorKeyNotAllowed,
@@ -894,7 +900,7 @@ impl KnowledgeError {
                 "Stable key must be 1-64 lowercase letters, digits and single hyphens.".to_owned()
             }
             Self::ReservedCuratorKey => {
-                "This stable key is reserved for the trusted auto-curator.".to_owned()
+                "This stable key is reserved for system-generated guidance.".to_owned()
             }
             Self::CuratorKeyNotAllowed => {
                 "Curator may maintain only the allowlisted guideline keys.".to_owned()
@@ -1209,7 +1215,7 @@ pub fn validate_proposal_draft(
     let reserved = draft
         .stable_key
         .as_deref()
-        .is_some_and(is_curator_stable_key);
+        .is_some_and(|key| is_curator_stable_key(key) || is_goal_rule_key(key));
     match validate_document_fields(draft, caps) {
         Ok(_) if reserved => Err(vec![KnowledgeError::ReservedCuratorKey]),
         Ok(validated) => Ok(validated),
@@ -1409,6 +1415,8 @@ pub struct KnowledgeDocumentSnapshot {
     pub document_id: String,
     /// Owning project identifier string.
     pub project_id: String,
+    /// Original team restriction, after the caller has filtered for visible teams.
+    pub team_id: Option<uuid::Uuid>,
     /// Optional stable key.
     pub stable_key: Option<String>,
     /// Document scope.
@@ -1434,6 +1442,8 @@ pub struct KnowledgeDocumentSnapshot {
 pub struct ActiveKnowledgeDocument {
     /// Document id.
     pub document_id: String,
+    /// Team restriction of this document. Shared guidance has no team.
+    pub team_id: Option<uuid::Uuid>,
     /// Optional stable key.
     pub stable_key: Option<String>,
     /// Entry scope.
@@ -1638,6 +1648,7 @@ pub fn build_active_slice(
         truncated |= entry_truncated;
         selected.push(ActiveKnowledgeDocument {
             document_id: document.document_id.clone(),
+            team_id: document.team_id,
             stable_key: document.stable_key.clone(),
             scope: document.scope,
             role_key: document.role_key.clone(),

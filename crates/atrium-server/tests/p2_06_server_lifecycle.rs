@@ -1,7 +1,7 @@
 //! P2-06 server run lifecycle/evidence/merge/review-gate tests against real PostgreSQL.
 //!
 //! Covers the full-autonomy success slice (`run_task` evidence -> reviewer decision -> `merge_run`
-//! enqueue -> merge result -> task done/run succeeded + replay idempotency), human/design/visual
+//! enqueue -> merge result -> acceptance pending/run succeeded + replay idempotency), human/design/visual
 //! auto-merge restrictions, verify/reviewer feedback signatures and limits, attempt exhaustion,
 //! infrastructure-budget retries (including MSB3026 classification and worker reclassification
 //! rejection), configuration blocks without attempt consumption, malformed result rollback,
@@ -1066,7 +1066,25 @@ async fn full_autonomy_success_merge_evidence_and_replay_idempotency() {
     assert!(!merge_outcome.replayed);
     assert_eq!(
         column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task_id).await,
-        "done"
+        "blocked"
+    );
+    assert_eq!(
+        column_string(
+            &pool,
+            "SELECT needs_attention_reason FROM tasks WHERE id=$1",
+            task_id
+        )
+        .await,
+        "goal_evidence_missing"
+    );
+    assert_eq!(
+        column_string(
+            &pool,
+            "SELECT build_commit FROM goal_acceptance_plans WHERE task_id=$1",
+            task_id
+        )
+        .await,
+        "merge333"
     );
     let final_run = sqlx::query("SELECT status, merge_commit, finished_at FROM runs WHERE id = $1")
         .bind(run_id)
@@ -1180,7 +1198,7 @@ async fn full_autonomy_success_merge_evidence_and_replay_idempotency() {
     assert_eq!(merge_count, 1);
     assert_eq!(
         column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task_id).await,
-        "done"
+        "blocked"
     );
     assert_eq!(
         column_string(&pool, "SELECT status FROM runs WHERE id = $1", run_id).await,
@@ -2257,50 +2275,76 @@ async fn infrastructure_failures_use_infra_budget_and_respect_core_classificatio
             .await
             .unwrap();
     assert_eq!(reclass_decisions, 1);
-    // The failed worker command contains a generic error. Only its actual
-    // verify output identifies an exhausted PostgreSQL shared memory segment.
-    let retry = claim_next(&service, worker, project, at(11), &[CommandKind::RunTask]).await;
-    assert_eq!(retry.command.task_id, Some(reclass_task));
-    let mut result = verify_failure_result(
-        "verify.sh",
-        r#"could not resize shared memory segment "/PostgreSQL.123" to 33554432 bytes: No space left on device"#,
-    );
-    result.failure = Some(RunTaskFailure {
-        reason: atrium_contracts::domain::FailureReason::VerifyFailed,
-        classification: ProtocolFailureClass::Task,
-        message: "Verify exited with 101".into(),
-        diagnostics: serde_json::Map::new(),
-        retryable: false,
-    });
-    complete_run_task(
-        &service,
-        &hook,
-        &retry,
-        CommandCompletionStatus::Failed,
-        Some(result),
-        Some(CommandError {
-            code: "verify_failed".into(),
+    // The generic command error contains no infrastructure marker; use the actual verify output.
+    for (offset, output) in [
+        (
+            0,
+            r#"could not resize shared memory segment "/PostgreSQL.123" to 33554432 bytes: No space left on device"#,
+        ),
+        (
+            1,
+            "error: failed to write metadata: No space left on device (os error 28)",
+        ),
+    ] {
+        let retry = claim_next(
+            &service,
+            worker,
+            project,
+            at(11 + offset * 2),
+            &[CommandKind::RunTask],
+        )
+        .await;
+        assert_eq!(retry.command.task_id, Some(reclass_task));
+        let mut result = verify_failure_result("verify.sh", output);
+        result.failure = Some(RunTaskFailure {
+            reason: atrium_contracts::domain::FailureReason::VerifyFailed,
             classification: ProtocolFailureClass::Task,
             message: "Verify exited with 101".into(),
-            details: serde_json::Map::new(),
+            diagnostics: serde_json::Map::new(),
             retryable: false,
-        }),
-        None,
-        Vec::new(),
-        at(12),
-    )
-    .await
-    .unwrap();
-    let saved: (String, i32, i32, i64, String) = sqlx::query_as(
-        "SELECT t.status,t.attempts_used,t.infra_attempts,
+        });
+        complete_run_task(
+            &service,
+            &hook,
+            &retry,
+            CommandCompletionStatus::Failed,
+            Some(result),
+            Some(CommandError {
+                code: "verify_failed".into(),
+                classification: ProtocolFailureClass::Task,
+                message: "Verify exited with 101".into(),
+                details: serde_json::Map::new(),
+                retryable: false,
+            }),
+            None,
+            Vec::new(),
+            at(12 + offset * 2),
+        )
+        .await
+        .unwrap();
+        let saved: (String, i32, i32, i64, String) = sqlx::query_as(
+            "SELECT t.status,t.attempts_used,t.infra_attempts,
           (SELECT count(*) FROM review_decisions WHERE task_id=t.id),r.failure_class
          FROM tasks t JOIN runs r ON r.task_id=t.id WHERE r.id=$1",
-    )
-    .bind(retry.run.unwrap().id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(saved, ("ready".into(), 1, 1, 1, "infrastructure".into()));
+        )
+        .bind(retry.run.unwrap().id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // Two separate infrastructure incidents exhaust this fixture's infra
+        // allowance. Neither changes the one previous task-attributable failure.
+        let expected = if offset == 0 { "ready" } else { "blocked" };
+        assert_eq!(
+            saved,
+            (
+                expected.into(),
+                1,
+                i32::try_from(offset + 1).unwrap(),
+                1,
+                "infrastructure".into()
+            )
+        );
+    }
     db.cleanup().await.expect("cleanup");
 }
 
@@ -3131,7 +3175,7 @@ async fn merge_conflict_blocks_target_unchanged_and_merge_infra_retries() {
     .expect("merge retry success");
     assert_eq!(
         column_string(&pool, "SELECT status FROM tasks WHERE id = $1", retry_task).await,
-        "done"
+        "blocked"
     );
     let final_retry_run = sqlx::query("SELECT status, merge_commit FROM runs WHERE id = $1")
         .bind(retry_run_id)
@@ -3952,7 +3996,7 @@ async fn worker_outage_lease_expiry_late_results_and_takeover_never_duplicate_me
     .expect("retry merge completes once");
     assert_eq!(
         column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
-        "done"
+        "blocked"
     );
     let final_run = sqlx::query("SELECT status, merge_commit, finished_at FROM runs WHERE id = $1")
         .bind(takeover_run.id)
@@ -4021,7 +4065,7 @@ async fn worker_outage_lease_expiry_late_results_and_takeover_never_duplicate_me
     assert_eq!(audits_after_merge_conflict, audits_before_merge_replay);
     assert_eq!(
         column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
-        "done"
+        "blocked"
     );
     assert_eq!(
         column_string(
@@ -4436,7 +4480,7 @@ async fn merge_retry_after_completed_merge_deleted_branch_and_lost_result_never_
     .expect("retry merge completes once");
     assert_eq!(
         column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
-        "done"
+        "blocked"
     );
     let final_run = sqlx::query("SELECT status, merge_commit FROM runs WHERE id = $1")
         .bind(run_id)
@@ -4766,7 +4810,7 @@ async fn merge_retry_after_lease_expiry_with_advanced_target_persists_original_m
     .expect("retry merge completes once");
     assert_eq!(
         column_string(&pool, "SELECT status FROM tasks WHERE id = $1", task).await,
-        "done"
+        "blocked"
     );
     let final_run = sqlx::query("SELECT status, merge_commit FROM runs WHERE id = $1")
         .bind(run_id)
@@ -6416,7 +6460,7 @@ async fn successful_run_resets_global_configuration_failure_streak() {
     .expect("complete merge before reusing programmer");
     assert_eq!(
         column_string(&pool, "SELECT status FROM tasks WHERE id=$1", good_task).await,
-        "done"
+        "blocked"
     );
 
     let third_task = create_task(

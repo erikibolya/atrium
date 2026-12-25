@@ -568,6 +568,7 @@ impl KnowledgeService {
         };
         let updated = map_document_row(&row)?;
 
+        super::provider::check_rule_capacity(&mut tx, &updated).await?;
         insert_history(
             &mut tx,
             HistoryInsert {
@@ -1018,7 +1019,7 @@ pub fn can_view_document(
 ///
 /// Returns a database or corrupt-row error.
 pub(crate) async fn load_active_snapshots(
-    pool: &PgPool,
+    connection: &mut sqlx::PgConnection,
     project_id: Uuid,
     team_id: Option<Uuid>,
 ) -> Result<Vec<KnowledgeDocumentSnapshot>, KnowledgeServiceError> {
@@ -1031,7 +1032,7 @@ pub(crate) async fn load_active_snapshots(
     )))
     .bind(project_id)
     .bind(team_id)
-    .fetch_all(pool)
+    .fetch_all(connection)
     .await?;
     let mut snapshots = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -1039,6 +1040,7 @@ pub(crate) async fn load_active_snapshots(
         snapshots.push(KnowledgeDocumentSnapshot {
             document_id: record.id.to_string(),
             project_id: record.project_id.to_string(),
+            team_id: record.team_id,
             stable_key: record.stable_key,
             scope: record.scope,
             role_key: record.role_key,

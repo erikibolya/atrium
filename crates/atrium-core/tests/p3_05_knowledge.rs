@@ -55,6 +55,7 @@ fn snapshot(
     KnowledgeDocumentSnapshot {
         document_id: id.to_owned(),
         project_id: project_id.to_owned(),
+        team_id: None,
         stable_key: None,
         scope,
         role_key: role_key.map(str::to_owned),

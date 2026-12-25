@@ -186,6 +186,7 @@ pub struct WorkerConfig {
     capacity: u32,
     build_capacity: u32,
     build_cleanup_enabled: bool,
+    pub(crate) disk: crate::disk::Policy,
     capability_tags: Vec<String>,
     poll_interval: Duration,
     heartbeat_interval: Duration,
@@ -230,6 +231,7 @@ impl fmt::Debug for WorkerConfig {
             .field("capacity", &self.capacity)
             .field("build_capacity", &self.build_capacity)
             .field("build_cleanup_enabled", &self.build_cleanup_enabled)
+            .field("disk", &self.disk)
             .field("capability_tags", &self.capability_tags)
             .field("poll_interval", &self.poll_interval)
             .field("heartbeat_interval", &self.heartbeat_interval)
@@ -762,6 +764,7 @@ impl WorkerConfig {
             capacity,
             build_capacity,
             build_cleanup_enabled,
+            disk: crate::disk::Policy::parse(&lookup)?,
             capability_tags,
             poll_interval,
             heartbeat_interval,

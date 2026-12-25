@@ -345,7 +345,7 @@ async fn load_by_idempotency_key_in_tx(
 /// Records a durable checkout sync job after a successful reviewed `merge_run` completion.
 ///
 /// Returns `Ok(None)` for non-merge or non-successful completions; when the inner P2-06 hook
-/// committed a successful merge (run succeeded, task done, `merge_commit` present), records the
+/// committed a successful merge (done or awaiting acceptance of that build), records the
 /// idempotent sync job in the same transaction.
 ///
 /// # Errors
@@ -365,7 +365,8 @@ pub async fn record_checkout_sync_after_merge_completion(
     };
     let row = sqlx::query(
         "SELECT r.status AS run_status, r.merge_commit, r.task_id, t.status AS task_status, \
-                t.project_id \
+                t.project_id, EXISTS(SELECT FROM goal_acceptance_plans a WHERE a.task_id=t.id \
+                   AND a.accepted_at IS NULL AND a.build_commit=r.merge_commit AND a.requested_at IS NOT NULL) AS awaiting \
          FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1",
     )
     .bind(run_id)
@@ -379,7 +380,11 @@ pub async fn record_checkout_sync_after_merge_completion(
     let merge_commit: Option<String> = row.try_get("merge_commit")?;
     let task_id: Uuid = row.try_get("task_id")?;
     let project_id: Uuid = row.try_get("project_id")?;
-    if run_status != "succeeded" || task_status != "done" || project_id != context.project_id {
+    let awaiting = task_status == "blocked" && row.try_get::<bool, _>("awaiting")?;
+    if run_status != "succeeded"
+        || (task_status != "done" && !awaiting)
+        || project_id != context.project_id
+    {
         return Ok(None);
     }
     let Some(merge_commit) = merge_commit.filter(|value| !value.trim().is_empty()) else {

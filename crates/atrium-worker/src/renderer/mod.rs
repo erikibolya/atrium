@@ -390,6 +390,14 @@ impl RendererDispatchHandler {
             )
             .await;
         };
+        if !context.services.disk_allows_build() {
+            return CommandExecutionResult::failed(CommandError::new(
+                "artifact_io_failed",
+                ProtocolFailureClass::Infrastructure,
+                true,
+                "Render deferred: disk space is low or unavailable.",
+            ));
+        }
         context.events.emit_phase("render").await;
         context
             .events

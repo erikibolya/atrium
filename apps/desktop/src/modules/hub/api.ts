@@ -68,6 +68,7 @@ import {
   type PermanentDeleteProjectResponse,
   type PermanentDeleteTaskResponse,
   type HubApi,
+  type GoalAcceptance,
   type HubApiErrorShape,
   type HubTransport,
   type HubTransportRequest,
@@ -1410,6 +1411,18 @@ export function createHubApi(transport: HubTransport): HubApi {
       return data;
     },
 
+    async listAcceptance(projectId) {
+      const { data } = await send<{ items: GoalAcceptance[] }>(transport, {
+        method: "GET", path: `/api/v1/projects/${encodeURIComponent(projectId)}/acceptance`,
+      });
+      return data.items;
+    },
+    async repeatAcceptance(taskId, revision) {
+      await send(transport, {
+        method: "POST", path: `/api/v1/tasks/${encodeURIComponent(taskId)}/acceptance/recheck`,
+        body: { expected_revision: revision },
+      });
+    },
     async listEnvironments(projectId): Promise<EnvironmentView[]> {
       const { data } = await send<{ items?: EnvironmentView[] }>(transport, {
         method: "GET",

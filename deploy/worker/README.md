@@ -18,7 +18,8 @@ python3 deploy/worker/smoke-toolchain.py "atrium-tools:$rev"
 ```
 
 The development image adds the Rust compiler, Cargo, a linker, Node 24 and npm
-from digest-pinned Linux images. The image build downloads Clippy and rustfmt once
+from digest-pinned Linux images, plus checksum-pinned sccache 0.23.0 (amd64/arm64).
+The image build downloads Clippy and rustfmt once
 for that exact Rust toolchain. The worker starts each command with an isolated
 home. Rust executables are reachable without a per-run rustup configuration
 on the default PATH and when `/usr/local/cargo/bin` comes first. The offline
@@ -96,14 +97,100 @@ After a timeout or restart, request a new code. A disabled button means the serv
 no recent sign-in contact from that worker. Check its runtime version, persistent volume,
 registration and opt-in setting. A temporary provider outage can also interrupt contact.
 
-## Local build/deploy without a cleanup service
+## Disk space and compiler cache
+
+Upgrade the server before the worker. Older servers reject the new heartbeat field.
+In **Ops → Workers → worker detail**, check the latest state, minimum available space
+on the data, repository, worktree and temporary volumes, optional host reading, compiler
+cache limit and estimated bytes removed by this worker process. These are logical file
+sizes. Check host free space to confirm physical recovery. The host sampler separately
+logs its own cleanup totals.
+
+| State | Behavior |
+|---|---|
+| Normal | Claims enabled subject to server controls. Sweep at startup, after work drains and hourly when idle. |
+| Clean | Below 80 GiB, drain to idle for cleanup, then retry cleanup at most once per minute while idle. |
+| Stop | Below 40 GiB, suspend new claims and new verify/render stages. Existing work keeps its leases. |
+| Unavailable | A required reading is missing, invalid or stale. Claims stay suspended until readings recover. |
+
+Heartbeats continue while idle sweeps run. The guard checks again before a build;
+a deferred build is an infrastructure failure. Claims resume automatically on recovery
+if the server still permits them. Running processes can continue to allocate bytes:
+size the reserve for peak concurrent writes and set a lower build capacity if needed.
+
+- Set `ATRIUM_WORKER_DISK_CLEAN_GIB` and `ATRIUM_WORKER_DISK_STOP_GIB` to override
+  the limits (integer GiB, `clean > stop > 0`). With both unset the native defaults
+  are capped at 20% and 10% of each volume. Host samples always use fixed limits.
+- `ATRIUM_WORKER_BUILD_CLEANUP=0` disables worker sweeps independently of admission.
+  Use private, disjoint roots per worker. Only untracked run targets, orphaned
+  executor directories and validated scratch Cargo targets in
+  `<tmp_root>/tmp/opencode/*_target/debug` are eligible. The latter must be older
+  than 24 hours (one hour under pressure). Cleanup checks lock files, age, links,
+  source and database markers and limits the scan to 200,000 entries. Keep personal
+  files out of build directories. The worker does not need the Docker socket.
+- OpenCode and verify start with `CARGO_INCREMENTAL=0`. With a trusted `sccache`
+  on `ATRIUM_WORKER_TOOLCHAIN_PATH`, the cache lives in `<tmp_root>/atrium-sccache`
+  with a private Unix socket. `ATRIUM_WORKER_SCCACHE_GIB` defaults to 20; set it
+  to 0 to disable the wrapper. Native Windows requires a dedicated
+  `ATRIUM_WORKER_SCCACHE_PORT` (1024–65535, excluding 4226). Keep worker identities
+  and caches separate across trust boundaries. Restart the cache daemon with
+  the worker after changing its size.
+
+### Measuring the physical disk behind WSL
+
+Inside WSL, free space on the virtual disk can be much larger than the space
+remaining on its backing drive. Use a dedicated, operator-writable directory on
+the **volume containing the VHDX**, outside checkouts. Grant the guest read-only
+access. For example, with an existing `D:\AtriumSpace` directory on that volume:
+
+```powershell
+atrium-worker.exe --disk-host D:\AtriumSpace --once
+atrium-worker.exe --disk-host D:\AtriumSpace
+```
+
+The first invocation verifies publication. Keep the second running under the
+operator's account using an approved supervisor. No worker credential is used.
+The host locks the directory and atomically publishes `host-space.json` with
+`sampled_at` (Unix seconds) and `free_bytes` every 30 seconds. An invalid existing
+file is preserved and publication stops. Check the directory and restart the
+publisher if the worker reports a missing reading. A reading older than 120 s
+or more than 5 s in the future is rejected.
+
+- For Docker set `ATRIUM_WORKER_HOST_SPACE_DIR=/mnt/d/AtriumSpace` on the
+  **deployment script**. It mounts the entire directory read-only and sets
+  `ATRIUM_WORKER_HOST_SPACE_FILE=/run/atrium-disk/host-space.json`. A single-file
+  bind would retain the old inode. For native WSL use the worker variable with
+  the absolute JSON path on a read-only mount. Verify that Ops reports host free
+  space and that it updates. With the variable absent only guest space is measured.
+- When Windows automount is disabled, prepare a private `~/.atrium-disk`
+  directory (mode 0700) in the running distro as its ordinary default user.
+  Add `--publish-wsl Ubuntu-24.04` to both sampler invocations. The embedded
+  receiver needs `/usr/bin/python3`; it publishes a 0600 sample with that
+  user's UID. Set `ATRIUM_WORKER_HOST_SPACE_DIR` to the absolute Linux
+  directory for the read-only Docker mount, and use the same UID in the
+  container. Check publication with `--once` first. The continuous publisher
+  retries a failed mirror on the next sample. No TRIM permission is needed.
+- Optional `--repo D:\src\Atrium` checks registered, unlocked Git worktrees
+  immediately under the checkout's `.tools` directory at startup and hourly
+  (every five minutes below 80 GiB). It checks Git tracking and ignore rules,
+  Cargo markers, age and Cargo locks before removing `debug/build` and
+  `debug/incremental` caches under `target`, `target/repair`, `target/desktop`
+  and `apps/desktop/src-tauri/target`. Crates containing linked files are kept.
+  **`--once --repo` performs cleanup.** Omit `--repo` for measurement only.
+- Optional `--trim-wsl Ubuntu-24.04` observes the running distro once per
+  minute and invokes `/usr/sbin/fstrim /` as WSL root after at least 4 GiB
+  of guest free-space recovery, at most hourly per running sampler. This
+  requires operator approval, a compatible sparse VHDX and discard support.
+  It does not configure WSL, shut it down or compact the disk. Use only with
+  a trusted distro and a continuous publisher. The guest cannot supply commands.
+
+## Local build/deploy
 
 `deploy-local.sh` is the portable local rebuild/replace path for Linux/WSL2/macOS Docker hosts
 (Windows itself is not a worker host). It builds the image under one **stable local tag**
-(`atrium-worker-local:local` by default), replaces the worker container, then removes the
-previous image, older tags in the same local worker repository, dangling images and stale
-builder cache, and runs `fstrim` best-effort. No background cleanup service, timer or scheduled
-task is required.
+(`atrium-worker-local:local` by default), replaces the worker container, then attempts to
+remove the previous image if unused. Docker-wide pruning and host-wide TRIM are outside
+the worker deployment. Drain active work and obtain approval before replacing a live worker.
 
 ```bash
 ATRIUM_WORKER_ENV_FILE=/home/erik/atrium-worker/worker.env \
@@ -125,24 +212,6 @@ bash deploy/worker/deploy-local.sh
 
 Options are listed by `--help`. The script never prints env/token contents; it refuses missing
 env/token/OpenCode paths and does not remove containers before a successful build.
-
-### WSL2 one-time sparse VHDX (no ongoing service)
-
-On Windows/WSL2, make the distro disk sparse once so deleted Docker images and build caches free
-space on the host drive automatically (`ext4` is mounted with `discard` and `fstrim` is
-available):
-
-```powershell
-wsl --shutdown
-wsl --manage Ubuntu-24.04 --compact
-wsl --manage Ubuntu-24.04 --set-sparse true
-```
-
-Run `--compact` before `--set-sparse true` (a sparse VHDX cannot be compacted in place). If it
-is already sparse, run `--set-sparse false`, then `--compact`, then `--set-sparse true`. Verify
-with `Get-Item D:\wsl\Ubuntu-24.04\ext4.vhdx | Select-Object Length, Attributes` (`SparseFile`).
-After that, deleting files or running `fstrim -av` inside WSL shrinks the VHDX automatically
-without a scheduled task.
 
 ## Not included
 

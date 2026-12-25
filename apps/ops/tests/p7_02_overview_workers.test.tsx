@@ -131,6 +131,12 @@ describe("Ops overview and workers views", () => {
     const detail = fixtureWorkerDetail();
     detail.capacity_override = 2;
     detail.build_capacity_override = 3;
+    Object.assign(detail.capabilities!, {
+      disk: {
+        pressure: "stop", local_free_bytes: 850 * 2 ** 30, host_free_bytes: 33 * 2 ** 30,
+        host_required: true, cleanup_enabled: true, removed_bytes: 8 * 2 ** 30, cache_gib: 20,
+      },
+    });
     const updateWorkerCapacity = vi.fn(
       async (workerId: string, body: Parameters<ReturnType<typeof createFakeApi>["updateWorkerCapacity"]>[1]) => ({
         data: fixtureWorkerCapacityResponse(workerId, body),
@@ -170,6 +176,11 @@ describe("Ops overview and workers views", () => {
     expect(within(hardware).getByText("8")).toBeInTheDocument();
     expect(within(hardware).getByText("4")).toBeInTheDocument();
     expect(within(hardware).getByText("16 GiB")).toBeInTheDocument();
+    const disk = within(detailPanel).getByTestId("worker-disk");
+    expect(within(disk).getByText("Low disk space · new work paused")).toBeVisible();
+    for (const value of ["850 GiB", "33 GiB", "8 GiB", "20 GiB"]) {
+      expect(within(disk).getByText(value)).toBeVisible();
+    }
 
     // Set capacity override with a selected typed reason.
     await user.clear(capacityInput);

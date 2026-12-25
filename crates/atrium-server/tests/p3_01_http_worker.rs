@@ -523,6 +523,7 @@ async fn loop_endpoints_drive_supervisor_state_auth_csrf_archived_audit_and_sse(
 
 fn worker_capabilities() -> WorkerCapabilities {
     WorkerCapabilities {
+        disk: None,
         opencode_live: None,
         hardware: None,
         labels: Vec::new(),
@@ -597,6 +598,7 @@ async fn heartbeat_http(
     status: WorkerRuntimeStatus,
 ) -> HeartbeatResponse {
     let body = serde_json::to_value(HeartbeatRequest {
+        disk: None,
         opencode_live: None,
         worker_id: atrium_contracts::ids::WorkerId::from_uuid(worker_id),
         status,

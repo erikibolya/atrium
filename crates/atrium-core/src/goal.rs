@@ -2,11 +2,7 @@
 
 use crate::model::TaskStatus;
 
-/// The single rule that derives a goal's persisted status from its child tasks.
-///
-/// A child is closed when it is `Done` or `Cancelled`; every other status is open. A goal with at
-/// least one open child must never be `Done`, and a goal whose children are all closed becomes
-/// `Done`. A task with no children is not a goal and is never rewritten.
+/// Closing the last child requests acceptance. Only separately verified goals can be Done.
 #[derive(Debug, Clone, Copy)]
 pub struct ParentGoalStatusRule;
 
@@ -26,7 +22,7 @@ impl ParentGoalStatusRule {
     /// Derives the status a goal must have for the given child statuses.
     ///
     /// Returns `None` when there are no children because the task is not a goal. Otherwise returns
-    /// `Some(TaskStatus::Done)` when every child is closed (Done or Cancelled) and
+    /// `Some(TaskStatus::Blocked)` when every child is closed (Done or Cancelled) and
     /// `Some(TaskStatus::Backlog)` when any child is still open.
     #[must_use]
     pub fn derive(child_statuses: &[TaskStatus]) -> Option<TaskStatus> {
@@ -35,30 +31,32 @@ impl ParentGoalStatusRule {
         }
 
         if child_statuses.iter().all(|status| Self::is_closed(*status)) {
-            Some(TaskStatus::Done)
+            Some(TaskStatus::Blocked)
         } else {
             Some(TaskStatus::Backlog)
         }
     }
 
-    /// Returns the corrected persisted status for a goal, or `None` when it already agrees with
-    /// its children.
-    ///
-    /// Only two contradictions are corrected:
-    ///
-    /// - A `Done` goal with an open child is reopened to `Backlog`.
-    /// - A non-`Done`, non-`Cancelled` goal whose children are all closed is completed.
-    ///
-    /// A manually `Cancelled` goal is left alone, and a task without children is never changed.
+    /// Preserve accepted and cancelled history when displaying a closed set of children.
+    #[must_use]
+    pub fn projection(current: TaskStatus, children: &[TaskStatus]) -> TaskStatus {
+        match Self::derive(children) {
+            Some(TaskStatus::Blocked) if current.is_closed() => current,
+            Some(status) => status,
+            None => current,
+        }
+    }
+
+    /// Never finish a goal on child states alone, or overwrite an unrelated block.
     #[must_use]
     pub fn next(current_status: TaskStatus, child_statuses: &[TaskStatus]) -> Option<TaskStatus> {
         let derived = Self::derive(child_statuses)?;
         match derived {
-            TaskStatus::Done => {
-                if matches!(current_status, TaskStatus::Done | TaskStatus::Cancelled) {
+            TaskStatus::Blocked => {
+                if current_status.is_closed() || current_status == TaskStatus::Blocked {
                     None
                 } else {
-                    Some(TaskStatus::Done)
+                    Some(TaskStatus::Blocked)
                 }
             }
             TaskStatus::Backlog => {
@@ -68,7 +66,7 @@ impl ParentGoalStatusRule {
                     None
                 }
             }
-            // `derive` only ever returns Done or Backlog; keep the match total without a panic.
+            // `derive` only returns Blocked or Backlog.
             _ => None,
         }
     }

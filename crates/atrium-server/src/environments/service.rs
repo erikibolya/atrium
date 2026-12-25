@@ -713,17 +713,65 @@ async fn latest_deployment_for_environment(
 }
 
 fn deployment_matches_configured_destination(
-    environment: &EnvironmentRecord,
+    provider_config: &Value,
     deployment: &DeploymentRecord,
     recorded: Option<&RecordedDispatch>,
 ) -> bool {
     deployment.status == CoreDeploymentStatus::Succeeded
-        && dispatch_identity_error(&environment.provider_config, deployment, recorded).is_none()
+        && dispatch_identity_error(provider_config, deployment, recorded).is_none()
         && provider_handle_matches_configuration(
-            &environment.provider_config,
+            provider_config,
             deployment.source_ref.as_deref(),
             &deployment.provider_handle,
         )
+}
+
+/// Use the same immutable dispatch and destination checks as the environment view.
+/// For a report, hold the plan's deployments stable through the final acceptance decision.
+pub(crate) async fn acceptance_deployments(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Uuid,
+    version: Option<Uuid>,
+) -> Result<Vec<Uuid>, EnvironmentError> {
+    let lock = if version.is_some() {
+        "FOR SHARE OF e, d"
+    } else {
+        ""
+    };
+    let query = format!(
+        "SELECT d.*, e.provider_config, dispatch.payload AS dispatch_payload
+         FROM environments e
+         JOIN environment_deployments d ON d.id=e.current_deployment_id
+              AND d.environment_id=e.id AND d.project_id=e.project_id
+         JOIN LATERAL (
+             SELECT payload FROM environment_deployment_events
+             WHERE deployment_id=d.id AND event_type='provider_dispatched'
+             ORDER BY id DESC LIMIT 1
+         ) dispatch ON true
+         WHERE e.project_id=$1 AND e.status='active' AND NOT e.protected
+           AND e.kind IN ('alpha','custom') AND d.status='succeeded'
+           AND d.confirmed_commit_sha=d.commit_sha
+           AND ($2::uuid IS NULL OR EXISTS (
+               SELECT FROM goal_check_state s WHERE s.version=$2 AND s.deployment_id=d.id
+           ))
+         ORDER BY e.id {lock}"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(project)
+        .bind(version)
+        .fetch_all(tx.as_mut())
+        .await?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let deployment = DeploymentRecord::from_row(&row)?;
+        let config: Value = row.try_get("provider_config")?;
+        let event: Value = row.try_get("dispatch_payload")?;
+        let recorded = parse_recorded_dispatch(&event);
+        if deployment_matches_configured_destination(&config, &deployment, Some(&recorded)) {
+            ids.push(deployment.id);
+        }
+    }
+    Ok(ids)
 }
 
 async fn deployment_dispatch_bound_in_tx(
@@ -733,7 +781,7 @@ async fn deployment_dispatch_bound_in_tx(
 ) -> Result<bool, EnvironmentError> {
     let recorded = recorded_dispatch_in_tx(tx, deployment.id).await?;
     Ok(deployment_matches_configured_destination(
-        environment,
+        &environment.provider_config,
         deployment,
         recorded.as_ref(),
     ))
@@ -746,7 +794,7 @@ async fn deployment_dispatch_bound_in_pool(
 ) -> Result<bool, EnvironmentError> {
     let recorded = recorded_dispatch_in_pool(pool, deployment.id).await?;
     Ok(deployment_matches_configured_destination(
-        environment,
+        &environment.provider_config,
         deployment,
         recorded.as_ref(),
     ))
@@ -1492,7 +1540,9 @@ pub async fn update_environment(
     if record.kind == CoreKind::Alpha
         && record.deploy_policy == CorePolicy::Auto
         && record.status == CoreStatus::Active
+        && !record.protected
         && (current.kind != record.kind
+            || current.protected != record.protected
             || current.deploy_policy != record.deploy_policy
             || current.status != record.status
             || current.target_branch != record.target_branch
@@ -3310,7 +3360,7 @@ async fn persisted_task_merge_commit_in_tx(
     Ok(rules::is_full_commit_sha(&commit).then_some(commit))
 }
 
-/// True only when the exact checkout-sync task/run is a done task whose persisted merge run
+/// True for a done task or one awaiting acceptance on this exact build, whose persisted merge run
 /// succeeded with passing verification, whose latest review decision for that run is `approve`,
 /// and whose recorded merge commit equals `commit`.
 ///
@@ -3327,7 +3377,8 @@ async fn verified_reviewed_merge_in_tx(
     };
     let row = sqlx::query(
         "SELECT r.status AS run_status, r.merge_commit, r.verify_exit_code, \
-                t.status AS task_status \
+                t.status AS task_status, EXISTS(SELECT FROM goal_acceptance_plans a WHERE a.task_id=t.id \
+                    AND a.accepted_at IS NULL AND a.build_commit=r.merge_commit AND a.requested_at IS NOT NULL) AS awaiting \
          FROM runs r JOIN tasks t ON t.id = r.task_id \
          WHERE r.id = $1 AND r.task_id = $2 AND t.project_id = $3 AND t.deleted_at IS NULL",
     )
@@ -3344,7 +3395,8 @@ async fn verified_reviewed_merge_in_tx(
     let merge_commit: Option<String> = row.try_get("merge_commit")?;
     let verify_exit_code: Option<i32> = row.try_get("verify_exit_code")?;
     if run_status != "succeeded"
-        || task_status != "done"
+        || !(task_status == "done"
+            || (task_status == "blocked" && row.try_get::<bool, _>("awaiting")?))
         || verify_exit_code != Some(0)
         || !merge_commit
             .as_deref()
@@ -5014,7 +5066,7 @@ pub async fn reconcile_environment_deployments_once(
          FROM environments e \
          JOIN environment_pending_alpha_deployments p \
            ON p.project_id = e.project_id AND p.environment_id = e.id \
-         WHERE e.kind = 'alpha' AND e.deploy_policy = 'auto' AND e.status = 'active' \
+         WHERE e.kind = 'alpha' AND e.deploy_policy = 'auto' AND e.status = 'active' AND NOT e.protected \
          ORDER BY e.project_id, e.id",
     )
     .fetch_all(state.pool())
@@ -7343,6 +7395,25 @@ pub async fn task_deployment_summary(
             .map(|entry| entry.merge_commit.trim().to_ascii_lowercase())
             .filter(|value| rules::is_full_commit_sha(value))
             .collect()
+    } else if status_raw == "blocked" {
+        // A reviewed merge may be on alpha for testing before acceptance. Keep it
+        // out of the accepted merge history used for candidate composition.
+        sqlx::query_scalar::<_, String>(
+            "SELECT a.build_commit FROM goal_acceptance_plans a
+             JOIN runs r ON r.task_id=a.task_id AND r.merge_commit=a.build_commit
+             WHERE a.task_id=$1 AND a.project_id=$2 AND a.accepted_at IS NULL
+               AND a.requested_at IS NOT NULL AND r.status='succeeded' AND r.verify_exit_code=0
+               AND (SELECT verdict FROM review_decisions WHERE task_id=a.task_id AND run_id=r.id
+                    ORDER BY created_at DESC, id DESC LIMIT 1)='approve'",
+        )
+        .bind(task_id)
+        .bind(project_id)
+        .fetch_all(state.pool())
+        .await?
+        .into_iter()
+        .filter(|value| rules::is_full_commit_sha(value))
+        .map(|value| value.to_ascii_lowercase())
+        .collect()
     } else {
         BTreeSet::new()
     };
@@ -7466,10 +7537,21 @@ pub async fn task_deployment_summary(
     let mut deployments = Vec::with_capacity(env_rows.len());
     for row in env_rows {
         let environment = EnvironmentRecord::from_row(&row)?;
+        if status_raw == "blocked"
+            && (environment.protected
+                || !matches!(environment.kind, CoreKind::Alpha | CoreKind::Custom))
+        {
+            continue;
+        }
         let current_id = environment.current_deployment_id;
         if let Some(current_id) = current_id
             && let Some(current) = deployments_by_id.get(&current_id)
             && current.status == CoreDeploymentStatus::Succeeded
+            && (status_raw != "blocked"
+                || current
+                    .confirmed_commit_sha
+                    .as_deref()
+                    .is_some_and(|sha| task_merged_commits.contains(&sha.to_ascii_lowercase())))
             && (environment.kind != CoreKind::Production
                 || current
                     .snapshot
@@ -7652,6 +7734,7 @@ async fn drain_pending_alpha_deployments_in_tx(
     loop {
         let environment = load_environment_row_in_tx(tx, project_id, environment_id, true).await?;
         if environment.kind != CoreKind::Alpha
+            || environment.protected
             || environment.deploy_policy != CorePolicy::Auto
             || environment.status != CoreStatus::Active
         {
@@ -8001,7 +8084,7 @@ pub async fn auto_deploy_alpha_after_checkout_sync_in_tx(
     }
     let env_sql = format!(
         "SELECT {ENV_COLUMNS} FROM environments \
-         WHERE project_id = $1 AND kind = 'alpha' AND status = 'active' \
+         WHERE project_id = $1 AND kind = 'alpha' AND status = 'active' AND NOT protected \
          ORDER BY sort_order ASC, id ASC FOR UPDATE"
     );
     let env_rows = sqlx::query(sqlx::AssertSqlSafe(env_sql))

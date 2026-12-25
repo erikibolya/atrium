@@ -101,6 +101,10 @@ pub(crate) fn map_service_error(error: KnowledgeServiceError) -> ApiError {
         KnowledgeServiceError::Core(error) => validation_failed_error(vec![core_issue(&error)]),
         KnowledgeServiceError::NotFound => ApiError::not_found(),
         KnowledgeServiceError::Conflict(message) => ApiError::new(ErrorCode::Conflict, message),
+        KnowledgeServiceError::RuleCapacity => {
+            ApiError::new(ErrorCode::Conflict, error.to_string())
+                .with_details(serde_json::json!({"reason_code": "rule_capacity"}))
+        }
         KnowledgeServiceError::Archived => {
             ApiError::new(ErrorCode::Conflict, "Project is archived and read-only.")
         }

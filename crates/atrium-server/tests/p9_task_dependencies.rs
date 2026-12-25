@@ -3,15 +3,17 @@
 
 #![allow(clippy::too_many_lines)]
 
+#[path = "support/goal_merge.rs"]
+mod goal_merge;
 #[path = "p2_07_support/mod.rs"]
 mod p2_07_support;
 #[path = "support/mod.rs"]
 mod support;
 
-use atrium_core::{RunStatus, TaskKind, TaskStatus};
+use atrium_core::{TaskKind, TaskStatus};
 use atrium_server::queue::{
-    ClaimContext, ClaimedCommand, CommandCompletionStatus, CommandKind, CompleteCommandRequest,
-    CreateTaskInput, QueueActor, QueueService, QueueTaskRequest,
+    ClaimContext, ClaimedCommand, CommandKind, CreateTaskInput, QueueActor, QueueService,
+    QueueTaskRequest,
 };
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -506,77 +508,16 @@ async fn finish_and_merge(
     project: Uuid,
     now: OffsetDateTime,
 ) {
-    let task = claimed.command.task_id.unwrap();
-    let branch = format!("atrium/task-{task}");
-    let worker = claimed.command.worker_id.unwrap();
-    let finish = async |claim: &ClaimedCommand, result: Value| {
-        service
-            .complete_command(
-                &CompleteCommandRequest {
-                    command_id: claim.command.id,
-                    worker_id: worker,
-                    lease_id: claim.lease_id,
-                    lease_token: claim.lease_token.clone(),
-                    idempotency_key: Some(claim.command.idempotency_key.clone()),
-                    status: CommandCompletionStatus::Succeeded,
-                    result: Some(result),
-                    error: None,
-                    usage: None,
-                    artifacts: Vec::new(),
-                    started_at: Some(now),
-                    finished_at: Some(now),
-                    now,
-                },
-                &atrium_server::budgets::BudgetSpendCompletionHook::new(),
-            )
-            .await
-            .expect("complete claimed command");
-    };
-    finish(
+    goal_merge::finish_and_merge(
+        service,
         claimed,
-        json!({
-            "branch_name":branch,"base_branch":"dev","base_commit":"a".repeat(40),
-            "head_commit":"b".repeat(40),"changed_files":["src/lib.rs"],
-            "verify":{"command":"cargo test","exit_code":0,"timed_out":false,"duration_ms":1,
-                      "output":"passed","output_truncated":false},
-            "reviewer":{"verdict":"approve","session_id":"independent-review","summary":"Approved"}
-        }),
+        project,
+        now,
+        &"a".repeat(40),
+        &"c".repeat(40),
+        TaskStatus::Blocked,
     )
     .await;
-    assert_eq!(
-        service.get_task(task).await.unwrap().unwrap().status,
-        TaskStatus::Review
-    );
-    let merge = service
-        .claim_next(&ClaimContext {
-            supported_kinds: vec![CommandKind::MergeRun],
-            ..claim_context(worker, project, 1, now)
-        })
-        .await
-        .unwrap()
-        .expect("verified merge");
-    assert_eq!(merge.command.run_id, claimed.command.run_id);
-    finish(
-        &merge,
-        json!({
-            "target_branch":"dev","task_branch":branch,"merged":true,
-            "target_head":"c".repeat(40),"merge_commit":"c".repeat(40)
-        }),
-    )
-    .await;
-    assert_eq!(
-        service.get_task(task).await.unwrap().unwrap().status,
-        TaskStatus::Done
-    );
-    assert_eq!(
-        service
-            .get_run(claimed.command.run_id.unwrap())
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        RunStatus::Succeeded
-    );
 }
 
 #[tokio::test]
@@ -669,6 +610,43 @@ async fn dependent_task_is_not_claimable_until_dependency_is_done_and_cancelled_
 
     // Completing both commands releases the single programmer's desk.
     finish_and_merge(&service, &first_claim, project, now).await;
+    assert!(
+        service
+            .claim_next(&claim_context(worker_two, project, 1, now))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let app = TestApp::with_clock(
+        &db,
+        1_048_576,
+        std::sync::Arc::new(atrium_server::auth::ManualClock::new(now)),
+    );
+    let token = p2_07_support::create_pat(
+        &pool,
+        owner,
+        &[project],
+        &["acceptance:verify"],
+        false,
+        "verifier",
+    )
+    .await;
+    let (version,revision):(Uuid,i64)=sqlx::query_as("SELECT a.version,t.revision FROM goal_acceptance_plans a JOIN tasks t ON t.id=a.task_id WHERE task_id=$1")
+        .bind(dependency.id).fetch_one(&pool).await.unwrap();
+    let response=send_json(&app,Method::POST,&format!("/api/v1/tasks/{}/acceptance",dependency.id),p2_07_support::bearer_headers(&token),
+        Some(&json!({"version":version,"expected_revision":revision,"build_commit":"c".repeat(40),
+        "check_key":"original","observed_at_ms":now.unix_timestamp()*1000,"result":"passed","assertions":1,
+        "evidence":format!("sha256:{}","d".repeat(64))}))).await;
+    assert_eq!(response.status, 200, "{}", response.text);
+    assert_eq!(
+        service
+            .get_task(dependency.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Done
+    );
 
     let unblocked_claim = service
         .claim_next(&claim_context(worker_two, project, 1, now))

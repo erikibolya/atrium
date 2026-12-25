@@ -13,12 +13,21 @@ use support::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::oneshot,
 };
 
-async fn capture(listener: TcpListener, accept: bool) -> Vec<Value> {
+async fn capture(
+    listener: TcpListener,
+    accept: bool,
+    mut done: oneshot::Receiver<()>,
+) -> Vec<Value> {
     let mut reports = vec![];
-    for _ in 0..2 {
-        let (mut sock, _) = listener.accept().await.unwrap();
+    // Keep serving until the executor finishes, including any independent plan review.
+    loop {
+        let (mut sock, _) = tokio::select! {
+            conn = listener.accept() => conn.unwrap(),
+            _ = &mut done => break,
+        };
         let mut bytes = vec![];
         loop {
             let mut buf = [0; 4096];
@@ -45,6 +54,22 @@ async fn capture(listener: TcpListener, accept: bool) -> Vec<Value> {
     }
     reports
 }
+
+async fn single_pair(
+    done: oneshot::Sender<()>,
+    collector: tokio::task::JoinHandle<Vec<Value>>,
+) -> Vec<Value> {
+    done.send(()).unwrap();
+    let reports = tokio::time::timeout(Duration::from_secs(2), collector)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reports.len(), 2, "one immutable subscription pair per run");
+    assert_eq!(reports[0]["edge"], "before");
+    assert_eq!(reports[1]["edge"], "after");
+    reports
+}
+
 #[tokio::test]
 async fn planning_and_independent_review_ignore_telemetry_outage() {
     for mode in ["plan", "review", "failed"] {
@@ -52,7 +77,8 @@ async fn planning_and_independent_review_ignore_telemetry_outage() {
         env.init_repo(PROJECT_ID);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let collector = tokio::spawn(capture(listener, false));
+        let (done, finished) = oneshot::channel();
+        let collector = tokio::spawn(capture(listener, false, finished));
         let services = env.services_with_extra_env(&[("ATRIUM_SERVER_URL", &url)]);
         let mut payload = run_task_payload(Some(&verify_ok_command()));
         let mut scripts = if mode == "review" {
@@ -68,7 +94,15 @@ async fn planning_and_independent_review_ignore_telemetry_outage() {
             if mode == "failed" {
                 vec![FakeScript::failed("failure", "prompt failed")]
             } else {
-                vec![FakeScript::success(plan_json())]
+                payload.reviewer_model = payload.model.clone();
+                let mut planner = FakeScript::success(plan_json()).with_usage(100, 25, 30);
+                planner.model = payload.model.clone();
+                vec![
+                    planner,
+                    FakeScript::success(
+                        r#"{"verdict":"approve","summary":"All requested outcomes are covered.","findings":[]}"#,
+                    ).with_usage(50, 10, 15),
+                ]
             }
         };
         scripts.last_mut().unwrap().model = if mode == "review" {
@@ -94,12 +128,15 @@ async fn planning_and_independent_review_ignore_telemetry_outage() {
             "{:?}",
             result.error
         );
-        let reports = tokio::time::timeout(Duration::from_secs(2), collector)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(reports[0]["edge"], "before");
-        assert_eq!(reports[1]["edge"], "after");
+        let reports = single_pair(done, collector).await;
+        if mode == "plan" {
+            assert_eq!(fake.recorded().sessions.len(), 2);
+            let usage = result.usage.unwrap();
+            assert_eq!(
+                (usage.input_tokens, usage.output_tokens, usage.cost_micros),
+                (150, 35, 45)
+            );
+        }
         for r in &reports {
             assert_eq!(r["run_id"], RUN_ID);
             assert_eq!(r["boundary"]["readings"], json!([]));
@@ -127,7 +164,7 @@ async fn planning_and_independent_review_ignore_telemetry_outage() {
 }
 
 fn plan_json() -> String {
-    json!({"schema_version":1,"disposition":"work","summary":"Use tests","evidence":"","tasks":[{"role":"programmer","title":"Implement PDF invoice export","description":"Add PDF export with totals and tax lines.","acceptance_criteria":"Tests cover totals and tax lines.","priority":4,"max_attempts":5}]}).to_string()
+    json!({"schema_version":2,"rules":[],"checks":[{"key":"result","source":"task","initial":"Invoice","expected":"PDF file","test":"Read export","owners":[0]}],"disposition":"work","summary":"Use tests","evidence":"","tasks":[{"role":"programmer","title":"Implement PDF invoice export","description":"Add PDF export with totals and tax lines.","acceptance_criteria":"Tests cover totals and tax lines.","priority":4,"max_attempts":5}]}).to_string()
 }
 
 fn prompt_sequence(server: &atrium_worker::opencode::FakeOpenCodeServer) -> Vec<&'static str> {
@@ -158,14 +195,17 @@ async fn v2_go_observations_bracket_real_planning_and_review_prompts() {
         env.init_repo(PROJECT_ID);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let collector = tokio::spawn(capture(listener, true));
+        let (done, finished) = oneshot::channel();
+        let collector = tokio::spawn(capture(listener, true, finished));
         let services = env.services_with_extra_env(&[("ATRIUM_SERVER_URL", &url)]);
         let mut payload = run_task_payload(Some(&verify_ok_command()));
         let selector = Some("opencode-go/fixture".to_owned());
         let summary = if role == Role::Orchestration {
             payload.task.role_key = Some("orchestrator".into());
             payload.model = selector.clone();
-            plan_json()
+            // Keep this measurement to a single planning boundary. A blocked plan has no
+            // executable work and therefore cannot authorize a second paid session.
+            json!({"schema_version":2,"rules":[],"disposition":"blocked","summary":"Need an invoice fixture","evidence":"No invoice fixture available","tasks":[]}).to_string()
         } else {
             payload.reviewer_model = selector.clone();
             approve_json()
@@ -201,12 +241,7 @@ async fn v2_go_observations_bracket_real_planning_and_review_prompts() {
         } else {
             assert_eq!(sequence, ["usage", "prompt", "usage"]);
         }
-        let reports = tokio::time::timeout(Duration::from_secs(2), collector)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(reports[0]["edge"], "before");
-        assert_eq!(reports[1]["edge"], "after");
+        let reports = single_pair(done, collector).await;
         let read = |index: usize| serde_json::from_value::<Report>(reports[index].clone()).unwrap();
         let before = read(0);
         let after = read(1);

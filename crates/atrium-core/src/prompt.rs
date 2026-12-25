@@ -102,6 +102,8 @@ pub const DEFAULT_ROLE_INSTRUCTIONS_BYTES: usize = 4 * 1024;
 pub const DEFAULT_AGENT_INSTRUCTIONS_BYTES: usize = 4 * 1024;
 
 const TITLE_BYTES: usize = 256;
+// Task titles are limited to 200 Unicode characters, including multibyte user requests.
+const TASK_TITLE_BYTES: usize = 200 * 4;
 const SHORT_FIELD_BYTES: usize = 256;
 
 /// Strict per-section and total byte caps for prompt rendering.
@@ -600,7 +602,12 @@ pub fn render_agent_prompt_with_redaction(
         sections.push(PromptSection::preferred(section));
     }
 
-    let title = bounded_field(&input.task_title, TITLE_BYTES, redaction, "(untitled task)");
+    let title = bounded_field(
+        &input.task_title,
+        TASK_TITLE_BYTES,
+        redaction,
+        "(untitled task)",
+    );
     let mut task_lines = vec![
         SECTION_TASK.to_owned(),
         format!("title: {title}"),
@@ -739,12 +746,31 @@ pub fn render_reviewer_prompt(input: &ReviewerPromptInput, caps: &PromptCaps) ->
 /// with citations, visual/evidence sections (when supplied) and the strict JSON verdict contract.
 /// The worker may insert additional bounded diff/verify evidence before the verdict contract using
 /// [`insert_reviewer_evidence`].
-#[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn render_reviewer_prompt_with_redaction(
     input: &ReviewerPromptInput,
     caps: &PromptCaps,
     redaction: &RedactionConfig,
+) -> RenderedPrompt {
+    review_context(input, caps, redaction, true)
+}
+
+/// Render the same scoped guidance, language, original request, and visual references for
+/// independent plan review. The worker appends the proposed plan and its own verdict contract.
+#[must_use]
+pub fn render_plan_review_context(
+    input: &ReviewerPromptInput,
+    caps: &PromptCaps,
+) -> RenderedPrompt {
+    review_context(input, caps, &RedactionConfig::default(), false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn review_context(
+    input: &ReviewerPromptInput,
+    caps: &PromptCaps,
+    redaction: &RedactionConfig,
+    implementation: bool,
 ) -> RenderedPrompt {
     let mut sections: Vec<PromptSection> = Vec::new();
     let mut truncated = false;
@@ -792,7 +818,12 @@ pub fn render_reviewer_prompt_with_redaction(
         SECTION_TASK.to_owned(),
         format!(
             "title: {}",
-            bounded_field(&input.task_title, TITLE_BYTES, redaction, "(untitled task)")
+            bounded_field(
+                &input.task_title,
+                TASK_TITLE_BYTES,
+                redaction,
+                "(untitled task)"
+            )
         ),
         format!("kind: {}", input.task_kind.as_str()),
         format!("attempt: {}", input.attempt.max(1)),
@@ -885,7 +916,9 @@ pub fn render_reviewer_prompt_with_redaction(
         sections.push(PromptSection::optional(section));
     }
 
-    sections.push(PromptSection::mandatory(render_verdict_contract()));
+    if implementation {
+        sections.push(PromptSection::mandatory(render_verdict_contract()));
+    }
     finalize_prompt(&sections, citations, truncated, caps, redaction)
 }
 

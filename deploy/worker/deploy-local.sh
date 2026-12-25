@@ -2,10 +2,8 @@
 # Build and replace a local Atrium worker container with built-in, host-side Docker hygiene.
 #
 # Portable across Linux/WSL2/macOS Docker hosts. It uses a stable local image tag, replaces the
-# container only after the new image builds, then removes the previous image, older tags in the
-# same local repository, dangling images, stale builder cache and trims the filesystem (which
-# lets a sparse WSL2 VHDX shrink automatically). No background cleanup service or scheduled task
-# is required.
+# container only after the new image builds, then retires the previous image if unused.
+# Disk admission and cache cleanup are managed by the worker and optional host sampler.
 #
 # Secrets are never printed: worker.env and token files are only referenced by path and mounted
 # read-only/read via --env-file.
@@ -27,6 +25,7 @@ Environment (all optional unless marked required):
   ATRIUM_WORKER_CONTAINER           container name (default: atrium-worker-local)
   ATRIUM_WORKER_VOLUME              persistent named volume (default: atrium-worker-data)
   ATRIUM_WORKER_BIND_ROOT           optional host root with data/ repos/ worktrees/ tmp/ bind mounts
+  ATRIUM_WORKER_HOST_SPACE_DIR      optional absolute path to the dedicated disk sample directory
   ATRIUM_WORKER_USER                optional container --user (e.g. 1000:1000 for bind mounts)
   ATRIUM_WORKER_START_GRACE_SECONDS wait before checking container state (default: 2)
   ATRIUM_BUILD_COMMIT               worker build commit (default: git HEAD or unknown)
@@ -74,6 +73,7 @@ IMAGE="${IMAGE_REPO}:${IMAGE_TAG}"
 CONTAINER="${ATRIUM_WORKER_CONTAINER:-atrium-worker-local}"
 VOLUME="${ATRIUM_WORKER_VOLUME:-atrium-worker-data}"
 BIND_ROOT="${ATRIUM_WORKER_BIND_ROOT:-}"
+HOST_SPACE_DIR="${ATRIUM_WORKER_HOST_SPACE_DIR:-}"
 WORKER_USER="${ATRIUM_WORKER_USER:-}"
 START_GRACE="${ATRIUM_WORKER_START_GRACE_SECONDS:-2}"
 
@@ -94,6 +94,15 @@ fi
 if [[ ! -f "$OPENCODE_BIN" || ! -x "$OPENCODE_BIN" ]]; then
   echo "deploy-local.sh: OpenCode binary is not executable: $OPENCODE_BIN" >&2
   exit 1
+fi
+if [[ -n "$HOST_SPACE_DIR" ]]; then
+  if [[ "$HOST_SPACE_DIR" != /* || "$HOST_SPACE_DIR" == / || "$HOST_SPACE_DIR" == *,* ||
+        "$HOST_SPACE_DIR" == *\"* || "$HOST_SPACE_DIR" == *$'\n'* ||
+        ! -d "$HOST_SPACE_DIR" || -L "$HOST_SPACE_DIR" ||
+        "$(cd -P -- "$HOST_SPACE_DIR" && pwd)" != "$HOST_SPACE_DIR" ]]; then
+    echo "deploy-local.sh: invalid disk sample directory" >&2
+    exit 1
+  fi
 fi
 
 if [[ -z "${ATRIUM_BUILD_COMMIT:-}" ]]; then
@@ -128,6 +137,13 @@ if [[ -n "$WORKER_USER" ]]; then
   run_args+=(--user "$WORKER_USER")
 fi
 run_args+=(--env-file "$ENV_FILE" -v "${VOLUME}:/var/lib/atrium-worker")
+if [[ -n "$HOST_SPACE_DIR" ]]; then
+  # Bind the directory: the host publishes a new inode on every atomic rename.
+  run_args+=(
+    --mount "type=bind,src=$HOST_SPACE_DIR,dst=/run/atrium-disk,readonly"
+    -e "ATRIUM_WORKER_HOST_SPACE_FILE=/run/atrium-disk/host-space.json"
+  )
+fi
 
 if [[ -n "$BIND_ROOT" ]]; then
   BIND_ROOT="$(abs_path "$BIND_ROOT")"
@@ -161,17 +177,5 @@ new_image_id="$(docker image inspect -f '{{.Id}}' "$IMAGE")"
 if [[ -n "$old_image_id" && "$old_image_id" != "$new_image_id" ]]; then
   docker image rm "$old_image_id" >/dev/null 2>&1 || true
 fi
-# Remove older tags in this local worker image repository only; never other images.
-while IFS= read -r tag; do
-  [[ -z "$tag" ]] && continue
-  if [[ "$tag" != "$IMAGE" ]]; then
-    docker image rm "$tag" >/dev/null 2>&1 || true
-  fi
-done < <(docker images --format '{{.Repository}}:{{.Tag}}' "$IMAGE_REPO" 2>/dev/null || true)
-docker image prune -f >/dev/null 2>&1 || true
-docker builder prune -f --filter until=24h >/dev/null 2>&1 || true
-if command -v fstrim >/dev/null 2>&1; then
-  fstrim -av >/dev/null 2>&1 || true
-fi
 
-echo "deploy-local.sh: deployed $CONTAINER with $IMAGE ($new_image_id); previous/dangling images pruned"
+echo "deploy-local.sh: deployed $CONTAINER with $IMAGE ($new_image_id)"

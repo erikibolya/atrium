@@ -1470,6 +1470,31 @@
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
       "type": "string"
     },
+    "DiskPressure": {
+      "description": "Most restrictive disk state across the worker filesystems and its optional host.",
+      "oneOf": [
+        {
+          "const": "normal",
+          "description": "Above all cleanup thresholds.",
+          "type": "string"
+        },
+        {
+          "const": "clean",
+          "description": "Run a sweep at the next idle opportunity.",
+          "type": "string"
+        },
+        {
+          "const": "stop",
+          "description": "Defer new builds until free space recovers.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required disk reading is missing, invalid or stale.",
+          "type": "string"
+        }
+      ]
+    },
     "ErrorCode": {
       "description": "Stable machine error code. New codes may be added additively in v1; clients must fall back to the HTTP status for unknown codes.",
       "examples": [
@@ -1742,6 +1767,38 @@
         }
       ]
     },
+    "FutureRule": {
+      "additionalProperties": false,
+      "description": "One candidate for future tasks. The server derives project and team from the goal.",
+      "properties": {
+        "applies_to": {
+          "description": "When the rule applies, used as the knowledge title.",
+          "type": "string"
+        },
+        "rule": {
+          "description": "Proposed action for a similar future task.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Short exact quote from user-authored task text. Kept in the citation only.",
+          "type": "string"
+        },
+        "targets": {
+          "description": "Either `project` alone or one or more distinct canonical role keys.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "applies_to",
+        "rule",
+        "source",
+        "targets"
+      ],
+      "type": "object"
+    },
     "GitAction": {
       "description": "Git command action (facts only; server owns merge/review policy).",
       "oneOf": [
@@ -1910,6 +1967,61 @@
       ],
       "type": "object"
     },
+    "GoalCheck": {
+      "additionalProperties": false,
+      "description": "One observable, mandatory outcome, anchored to the original request.",
+      "properties": {
+        "expected": {
+          "description": "User-visible effect.",
+          "type": "string"
+        },
+        "initial": {
+          "description": "Preconditions for the check.",
+          "type": "string"
+        },
+        "key": {
+          "description": "Stable check identifier within a plan version.",
+          "type": "string"
+        },
+        "owners": {
+          "description": "Indices of the responsible tasks.",
+          "items": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "service": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceRequirement"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Specific external dependency, when required."
+        },
+        "source": {
+          "description": "Literal excerpt from the request.",
+          "type": "string"
+        },
+        "test": {
+          "description": "How to check the effect on the combined build.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "expected",
+        "initial",
+        "key",
+        "owners",
+        "source",
+        "test"
+      ],
+      "type": "object"
+    },
     "HeartbeatRequest": {
       "additionalProperties": false,
       "description": "`POST /api/v1/worker/heartbeat` request body.",
@@ -1940,6 +2052,17 @@
         "capabilities_digest": {
           "description": "Digest of the advertised capabilities.",
           "type": "string"
+        },
+        "disk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerDisk"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Disk guard state and cumulative cleanup counters for this worker process."
         },
         "load": {
           "$ref": "#/$defs/WorkerLoad",
@@ -2464,17 +2587,43 @@
       "additionalProperties": false,
       "description": "Strict structured plan returned by an orchestrator run.",
       "properties": {
+        "checks": {
+          "default": [],
+          "description": "Required outcomes, including joint checks spanning multiple children.",
+          "items": {
+            "$ref": "#/$defs/GoalCheck"
+          },
+          "type": "array"
+        },
         "disposition": {
           "$ref": "#/$defs/OrchestratorDisposition",
           "description": "Work split disposition."
+        },
+        "duplicate_of": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Same-project original for a duplicate."
         },
         "evidence": {
           "default": "",
           "description": "Evidence for non-work dispositions (optional for work).",
           "type": "string"
         },
+        "rules": {
+          "description": "Explicit assessment of reusable guidance, empty for one-off requests.",
+          "items": {
+            "$ref": "#/$defs/FutureRule"
+          },
+          "type": "array"
+        },
         "schema_version": {
-          "description": "Plan schema version (must be 1).",
+          "description": "Plan schema version (must be 2 for new proposals).",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -2494,6 +2643,7 @@
       },
       "required": [
         "disposition",
+        "rules",
         "schema_version",
         "summary"
       ],
@@ -3971,6 +4121,30 @@
         }
       ]
     },
+    "ServiceRequirement": {
+      "additionalProperties": false,
+      "description": "Project-local operation identifier. Never an executable command or address.",
+      "properties": {
+        "environment": {
+          "description": "Existing environment slug, or one awaiting configuration.",
+          "type": "string"
+        },
+        "import": {
+          "description": "Require a known, non-empty source and an initially empty target.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Specific operation required by this check.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "environment",
+        "import",
+        "operation"
+      ],
+      "type": "object"
+    },
     "Sha256Hash": {
       "description": "Content hash formatted as sha256:<64 lowercase hex>.",
       "pattern": "^sha256:[0-9a-f]{64}$",
@@ -4267,6 +4441,17 @@
           },
           "type": "array"
         },
+        "disk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerDisk"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Latest disk guard snapshot, replaced on each heartbeat."
+        },
         "git": {
           "anyOf": [
             {
@@ -4415,6 +4600,62 @@
           "type": "string"
         }
       ]
+    },
+    "WorkerDisk": {
+      "additionalProperties": false,
+      "description": "Path-free disk telemetry for the current worker process.",
+      "properties": {
+        "cache_gib": {
+          "description": "Local compiler cache limit in GiB, zero if inactive.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cleanup_enabled": {
+          "description": "Automatic artifact cleanup is enabled.",
+          "type": "boolean"
+        },
+        "host_free_bytes": {
+          "description": "Fresh physical host reading, if available.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "host_required": {
+          "description": "A fresh physical host reading is mandatory.",
+          "type": "boolean"
+        },
+        "local_free_bytes": {
+          "description": "Least available bytes across worker filesystems, if measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pressure": {
+          "$ref": "#/$defs/DiskPressure",
+          "description": "Effective admission state."
+        },
+        "removed_bytes": {
+          "description": "Approximate logical file bytes removed since startup.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cache_gib",
+        "cleanup_enabled",
+        "host_required",
+        "pressure",
+        "removed_bytes"
+      ],
+      "type": "object"
     },
     "WorkerEventBatchRequest": {
       "additionalProperties": false,

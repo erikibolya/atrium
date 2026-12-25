@@ -26,7 +26,6 @@ use atrium_contracts::tasks::{
 };
 use atrium_contracts::time::Timestamp;
 use atrium_contracts::validation::{Validate, ValidationIssue};
-use atrium_core::ParentGoalStatusRule;
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -870,98 +869,19 @@ async fn delete_task(
         }));
     record_audit_in_tx(&mut tx, &context, audit).await?;
 
-    reconcile_ancestor_goals_after_delete(&mut tx, task.parent_id, task.id, &actor, now, &context)
-        .await?;
+    crate::queue::tx::reconcile_parent_in_tx(
+        &mut tx,
+        task.parent_id,
+        task.id,
+        None,
+        actor.queue_actor(),
+        now,
+    )
+    .await
+    .map_err(map_queue_error)?;
 
     tx.commit().await.map_err(|error| database_error(&error))?;
     json_ok(&json!({ "deleted": true, "task_id": task.id }), None)
-}
-
-async fn reconcile_ancestor_goals_after_delete(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
-    mut parent_id: Option<Uuid>,
-    deleted_task_id: Uuid,
-    actor: &crate::api::access::Actor<'_>,
-    now: OffsetDateTime,
-    context: &RequestContext,
-) -> ApiResult<()> {
-    let mut depth = 0_u32;
-    while let Some(id) = parent_id {
-        depth += 1;
-        if depth > 128 {
-            return Err(ApiError::internal_error());
-        }
-        let Some(parent) = lock_task_in_tx(tx, id).await.map_err(map_queue_error)? else {
-            break;
-        };
-        if parent.status == atrium_core::TaskStatus::Blocked
-            && atrium_core::ReviewFeedbackPolicy::requires_guidance(
-                parent.needs_attention_reason.as_deref(),
-            )
-        {
-            break;
-        }
-        let status_rows: Vec<String> = sqlx::query_scalar(
-            "SELECT status FROM tasks WHERE parent_id = $1 AND deleted_at IS NULL \
-             ORDER BY created_at ASC, id ASC",
-        )
-        .bind(parent.id)
-        .fetch_all(tx.as_mut())
-        .await
-        .map_err(|error| database_error(&error))?;
-        let mut child_statuses = Vec::with_capacity(status_rows.len());
-        for raw in &status_rows {
-            let status =
-                crate::queue::parse_task_status(raw).ok_or_else(ApiError::internal_error)?;
-            child_statuses.push(status);
-        }
-        let Some(next) = ParentGoalStatusRule::next(parent.status, &child_statuses) else {
-            break;
-        };
-        let sql = format!(
-            "UPDATE tasks SET status = $2, revision = revision + 1, \
-             updated_by = COALESCE($3, updated_by), updated_at = $4 \
-             WHERE id = $1 AND deleted_at IS NULL RETURNING {TASK_COLUMNS}"
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(parent.id)
-            .bind(next.as_str())
-            .bind(actor.account_id)
-            .bind(now)
-            .fetch_optional(tx.as_mut())
-            .await
-            .map_err(|error| database_error(&error))?
-            .ok_or_else(ApiError::not_found)?;
-        let updated = map_task_row(&row).map_err(map_queue_error)?;
-        let event = NewEvent::new(
-            "task.status_changed",
-            Some(updated.project_id),
-            actor.queue_actor(),
-            json!({
-                "from_status": parent.status.as_str(),
-                "to_status": next.as_str(),
-                "reason": "child_deleted",
-            }),
-            now,
-        )
-        .with_links(Some(updated.id), None, None)
-        .with_resource("task", updated.id.to_string(), Some(updated.revision));
-        append_event_in_tx(tx, &event)
-            .await
-            .map_err(map_queue_error)?;
-        let audit = AuditRecord::custom(actor.audit_actor(), "task.status_changed")
-            .with_project_id(updated.project_id)
-            .with_target_ref("task", updated.id)
-            .with_metadata(json!({
-                "from_status": parent.status.as_str(),
-                "to_status": next.as_str(),
-                "reason": "child_deleted",
-                "trigger_task_id": deleted_task_id,
-            }));
-        record_audit_in_tx(tx, context, audit).await?;
-        parent_id = updated.parent_id;
-    }
-    Ok(())
 }
 
 async fn queue_task(

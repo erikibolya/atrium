@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod acceptance;
 pub mod accounts;
 pub mod ai;
 pub mod api;

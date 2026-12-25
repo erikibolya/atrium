@@ -472,6 +472,8 @@ fn membership_role_and_agent_dtos() {
 fn scope_catalog_and_token_dtos_show_secret_once() {
     assert!(is_known_scope_str("project:read"));
     assert!(is_known_scope_str("project:*"));
+    assert!(is_known_scope_str("acceptance:verify"));
+    assert!(!is_known_scope_str("acceptance:*"));
     assert!(is_known_scope_str("worker:result"));
     assert!(!is_known_scope_str("project:destroy"));
     assert!(!is_known_scope_str("nonsense"));

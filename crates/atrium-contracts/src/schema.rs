@@ -1387,6 +1387,27 @@ fn build_openapi_paths(doc: &mut OpenApiDoc) {
         "List direct child tasks",
         &pagination_params(),
     );
+    doc.add_get::<serde_json::Value>(
+        "/api/v1/projects/{project_id}/acceptance",
+        "acceptance_list",
+        "tasks",
+        "List original requests, versioned checks and measured service status",
+        &[],
+    );
+    doc.add_post::<crate::acceptance::ObservationReport, serde_json::Value>(
+        "/api/v1/tasks/{task_id}/acceptance",
+        "acceptance_report",
+        "tasks",
+        "Submit a measured check with a dedicated single-project acceptance:verify PAT",
+        "200",
+    );
+    doc.add_post::<crate::acceptance::RepeatAcceptance, serde_json::Value>(
+        "/api/v1/tasks/{task_id}/acceptance/recheck",
+        "acceptance_recheck",
+        "tasks",
+        "Request fresh checks without re-running implementation",
+        "200",
+    );
     doc.add_get::<TaskPage>(
         "/api/v1/projects/{project_id}/tasks",
         "tasks_list",

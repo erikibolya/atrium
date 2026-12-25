@@ -382,6 +382,124 @@ fn assert_audit_secret_absent(rows: &[AuditEventRow], secret: &str) {
 }
 
 #[tokio::test]
+async fn acceptance_verifier_requires_interactive_owner_and_one_project_for_issuance_and_rotation()
+{
+    let Some(db) = migrated_test_db_or_skip("acceptance_verifier_pat").await else {
+        return;
+    };
+    let app = TestApp::new(&db);
+    create_account(&app, "verifier@example.test", "owner").await;
+    let manager = create_account(&app, "manager@example.test", "member").await;
+    let session = login(&app, "verifier@example.test").await;
+    let other = login(&app, "manager@example.test").await;
+    let first = create_project(&app, &session, "Project A", "project-a").await;
+    let second = create_project(&app, &session, "Project B", "project-b").await;
+    add_membership(&app, &session, &first, manager, "manager").await;
+    let single = &[first.as_str()];
+    let verify = "acceptance:verify";
+    let wildcard = create_pat(
+        &app,
+        &session,
+        "Wildcard",
+        &["acceptance:*"],
+        single,
+        Some(false),
+        None,
+    )
+    .await;
+    assert!(wildcard.status.is_client_error());
+    for (actor, projects, scopes, read_only) in [
+        (&other, single.as_slice(), vec![verify], false),
+        (&session, single, vec![verify, "task:read"], false),
+        (
+            &session,
+            &[first.as_str(), second.as_str()],
+            vec![verify],
+            false,
+        ),
+        (&session, single, vec![verify], true),
+    ] {
+        let refused = create_pat(
+            &app,
+            actor,
+            "Invalid verifier",
+            &scopes,
+            projects,
+            Some(read_only),
+            None,
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    }
+    let valid = create_pat(
+        &app,
+        &session,
+        "Verifier",
+        &[verify],
+        single,
+        Some(false),
+        None,
+    )
+    .await;
+    assert_eq!(valid.status, StatusCode::OK);
+    let id = valid.body["pat"]["id"].as_str().unwrap();
+    let manage = create_pat(
+        &app,
+        &session,
+        "Manager",
+        &["token:manage"],
+        single,
+        Some(false),
+        None,
+    )
+    .await;
+    assert_eq!(manage.status, StatusCode::OK);
+    let path = format!("/api/v1/tokens/{id}/rotate");
+    let refused = send(
+        &app,
+        Method::POST,
+        &path,
+        bearer_headers(manage.body["token"].as_str().unwrap()),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let rotated = send(
+        &app,
+        Method::POST,
+        &path,
+        session.mutation_headers(),
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(rotated.status, StatusCode::OK);
+    assert_eq!(rotated.body["pat"]["scopes"], json!([verify]));
+    let queue = format!("/api/v1/projects/{first}/acceptance");
+    for (credential, status) in [
+        (&valid, StatusCode::UNAUTHORIZED),
+        (&rotated, StatusCode::OK),
+    ] {
+        let read = send(
+            &app,
+            Method::GET,
+            &queue,
+            bearer_headers(credential.body["token"].as_str().unwrap()),
+            None,
+        )
+        .await;
+        assert_eq!(read.status, status);
+    }
+    let persisted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_access_tokens WHERE scopes @> ARRAY['acceptance:verify']",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(persisted, 1);
+    db.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn pat_create_returns_plaintext_once_and_stores_only_hash_prefix() {
     let Some(db) =
         migrated_test_db_or_skip("pat_create_returns_plaintext_once_and_stores_only_hash_prefix")

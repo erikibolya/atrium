@@ -163,6 +163,7 @@ pub(crate) fn spawn_managed_process(
     let cache_dir = path_to_utf8(&directories.cache)?;
     let database_path = path_to_utf8(&directories.data.join("opencode.db"))?;
     let mut spec = CommandSpec::direct(process.program.clone(), args)
+        .build_environment()
         .cwd(working_directory)
         .env("OPENCODE_CONFIG_DIR", config_dir)
         .env("OPENCODE_DATA_DIR", data_dir)

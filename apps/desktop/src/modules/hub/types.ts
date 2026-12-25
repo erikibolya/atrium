@@ -703,6 +703,7 @@ export interface KnowledgeDocumentView {
   stable_key?: string;
   scope: KnowledgeScope;
   role_key?: string;
+  team_id?: string;
   source_run_id?: string;
   source_design_decision_id?: string;
   status: KnowledgeStatus;
@@ -2041,7 +2042,36 @@ export class HubApiError extends Error {
   }
 }
 
+export interface GoalAcceptance {
+  task_id: string;
+  title: string;
+  status: string;
+  revision: number;
+  version: string;
+  build_commit: string | null;
+  requested_at: string | null;
+  accepted_at: string | null;
+  reason: string | null;
+  checks: {
+    key: string;
+    source?: string;
+    initial?: string;
+    expected: string;
+    test: string;
+    service?: { environment: string; operation: string; import: boolean };
+    environment_id: string | null;
+    deployment_id?: string | null;
+    outcome: string | null;
+    reported_at: string | null;
+    last_success: string | null;
+    data_at_ms: number | null;
+    fresh: boolean | null;
+  }[];
+}
+
 export interface HubApi {
+  listAcceptance(projectId: string): Promise<GoalAcceptance[]>;
+  repeatAcceptance(taskId: string, revision: number): Promise<void>;
   getSession(): Promise<SessionView>;
   listProjects(scope?: "active"): Promise<ProjectView[]>;
   /** Adapters without a separate archive endpoint return both lists from listProjects. */

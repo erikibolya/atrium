@@ -5,13 +5,15 @@
 //! the shared core knowledge validator; invalid/empty extracts are skipped rather than failing
 //! the source run or decision transaction.
 
+use atrium_contracts::orchestrator::FutureRule;
 use atrium_contracts::worker::RunTaskResult;
 use atrium_core::knowledge::{
     CitationKind, KnowledgeCaps, KnowledgeCitation, KnowledgeDocumentDraft, KnowledgeScope,
-    validate_proposal_draft,
+    ValidatedKnowledgeDocument, validate_proposal_draft,
 };
 use atrium_core::redaction::RedactionConfig;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -190,6 +192,173 @@ async fn insert_proposal_in_tx(
     )
     .await?;
     Ok(Some(document_id))
+}
+
+/// Validate the entire set before allowing a single proposal or child to be written.
+/// Only the citation contains the literal source; approved prompts use the condition and rule.
+pub(crate) async fn prepare_goal_rules(
+    tx: &mut Transaction<'_, Postgres>,
+    task: &TaskRecord,
+    run_id: Uuid,
+    rules: &[FutureRule],
+) -> Result<Option<Vec<ValidatedKnowledgeDocument>>, QueueError> {
+    if rules.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let active: Vec<String> = sqlx::query_scalar(
+        "SELECT key FROM roles WHERE project_id=$1 AND status='active'
+         AND (team_id IS NULL OR team_id=$2)",
+    )
+    .bind(task.project_id)
+    .bind(task.team_id)
+    .fetch_all(tx.as_mut())
+    .await?;
+    let mut documents = Vec::new();
+    for rule in rules {
+        let quote = rule.source.trim();
+        if ![
+            task.title.as_str(),
+            task.description.as_str(),
+            task.acceptance_criteria.as_deref().unwrap_or_default(),
+        ]
+        .iter()
+        .any(|text| text.contains(quote))
+            || [quote, rule.applies_to.as_str(), rule.rule.as_str()]
+                .into_iter()
+                .any(|text| redact_text(text) != text)
+        {
+            return Ok(None);
+        }
+        for target in &rule.targets {
+            let (scope, role_key) = if target == "project" {
+                (KnowledgeScope::Project, None)
+            } else if active.contains(target) {
+                (KnowledgeScope::Role, Some(target.clone()))
+            } else {
+                return Ok(None);
+            };
+            let identity = json!([target, rule.applies_to.trim(), rule.rule.trim()]).to_string();
+            let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
+            let draft = KnowledgeDocumentDraft {
+                stable_key: Some(format!("goal-rule-{}", &digest[..40])),
+                scope,
+                role_key,
+                title: rule.applies_to.trim().to_owned(),
+                summary: None,
+                body: rule.rule.trim().to_owned(),
+                citations: vec![
+                    KnowledgeCitation {
+                        kind: CitationKind::Task,
+                        reference: task.id.to_string(),
+                        label: Some(quote.to_owned()),
+                    },
+                    KnowledgeCitation {
+                        kind: CitationKind::Run,
+                        reference: run_id.to_string(),
+                        label: None,
+                    },
+                ],
+            };
+            let Ok(validated) =
+                atrium_core::knowledge::validate_document_fields(&draft, &KnowledgeCaps::default())
+            else {
+                return Ok(None);
+            };
+            documents.push(validated);
+        }
+    }
+    Ok(Some(documents))
+}
+
+/// Reuse equivalent proposals within the same team, including earlier human decisions.
+/// No generated guidance can change the trusted guidelines or activate itself.
+pub(crate) async fn propose_goal_rules(
+    tx: &mut Transaction<'_, Postgres>,
+    task: &TaskRecord,
+    run_id: Uuid,
+    documents: &[ValidatedKnowledgeDocument],
+    now: OffsetDateTime,
+) -> Result<Vec<Uuid>, QueueError> {
+    if documents.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Two independent plans can finish concurrently. Serialize only proposal deduplication
+    // within this project; do not rely on the unique index for already-active documents.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("goal-rules:{}", task.project_id))
+        .execute(tx.as_mut())
+        .await?;
+    let mut ids = Vec::new();
+    for doc in documents {
+        let key = doc
+            .stable_key
+            .as_deref()
+            .ok_or(QueueError::Internal("missing rule key"))?;
+        // A human revision retains its predecessor's stable key. Match the actual
+        // condition and action, then verify the family came from a planning run.
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "SELECT d.id FROM knowledge_documents d
+             WHERE d.project_id=$1 AND d.team_id IS NOT DISTINCT FROM $2
+               AND d.scope=$3 AND d.role_key IS NOT DISTINCT FROM $4
+               AND d.stable_key LIKE 'goal-rule-%' AND d.title=$5 AND d.body=$6
+               AND EXISTS (SELECT FROM knowledge_documents root
+                   JOIN goal_rule_sources s ON s.document_id=root.id
+                   WHERE root.project_id=d.project_id AND root.team_id IS NOT DISTINCT FROM d.team_id
+                     AND root.stable_key=d.stable_key AND root.scope=d.scope
+                     AND root.role_key IS NOT DISTINCT FROM d.role_key)
+             ORDER BY (d.status='active') DESC, d.created_at DESC, d.id DESC LIMIT 1",
+        )
+        .bind(task.project_id)
+        .bind(task.team_id)
+        .bind(doc.scope.as_str())
+        .bind(&doc.role_key)
+        .bind(&doc.title)
+        .bind(&doc.body)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        let id = if let Some(id) = existing {
+            id
+        } else {
+            let metadata = json!({"source":"goal_rule","path":"goal_rule","task_id":task.id,"source_run_id":run_id});
+            insert_proposal_in_tx(
+                tx,
+                ProposalInsert {
+                    project_id: task.project_id,
+                    team_id: task.team_id,
+                    stable_key: key,
+                    scope: doc.scope,
+                    role_key: doc.role_key.as_deref(),
+                    title: &doc.title,
+                    summary: None,
+                    body: &doc.body,
+                    citations: json!(doc.citations),
+                    content_bytes: i64::try_from(doc.content_bytes)
+                        .map_err(|_| QueueError::Internal("goal rule size"))?,
+                    content_hash: &doc.content_hash,
+                    source_run_id: None,
+                    source_design_decision_id: None,
+                    created_by: None,
+                    actor_label: "orchestrator_planning",
+                    actor_account_id: None,
+                    provenance: metadata.clone(),
+                    event_payload: metadata,
+                    now,
+                },
+            )
+            .await?
+            .ok_or(QueueError::Internal("goal rule insert"))?
+        };
+        let quote = doc
+            .citations
+            .iter()
+            .find(|c| c.kind == CitationKind::Task)
+            .and_then(|c| c.label.as_deref())
+            .ok_or(QueueError::Internal("missing rule citation"))?;
+        sqlx::query("INSERT INTO goal_rule_sources(run_id,document_id,source_quote) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
+            .bind(run_id).bind(id).bind(quote).execute(tx.as_mut()).await?;
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 /// Proposes a human-reviewable learning document from a successful run summary and reviewer

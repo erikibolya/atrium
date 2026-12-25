@@ -201,6 +201,7 @@ async fn register_worker(app: &TestApp, token: &str, key: &str) -> Uuid {
         capabilities: WorkerCapabilities {
             hardware: None,
             labels: Vec::new(),
+            disk: None,
             opencode_live: None,
             command_kinds: CommandKind::P2_KINDS.to_vec(),
             sandboxes: vec![atrium_contracts::worker::SandboxMode::Process],

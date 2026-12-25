@@ -159,6 +159,31 @@ fn lock_marker_detection_is_case_insensitive_and_marker_specific() {
 }
 
 #[test]
+fn disk_full_diagnostics_refund_verification_without_masking_review_or_assertions() {
+    for diagnostic in [
+        "error: failed to write metadata: No space left on device (os error 28)",
+        "error: failed to build archive: There is not enough space on the disk. (os error 112)",
+        "npm ERR! code ENOSPC",
+        "rustc-LLVM ERROR: IO failure on output stream: No space left on device",
+    ] {
+        assert!(
+            is_infrastructure(FailureReason::VerifyFailed, Some(diagnostic)),
+            "{diagnostic}"
+        );
+        assert!(!is_infrastructure(
+            FailureReason::ReviewRejected,
+            Some(diagnostic)
+        ));
+    }
+    for ordinary in ["expected ENOSPC", "No space left on device", "os error 112"] {
+        assert!(is_task_attributable_failure(
+            FailureReason::VerifyFailed,
+            Some(ordinary)
+        ));
+    }
+}
+
+#[test]
 fn postgres_shared_memory_exhaustion_refunds_only_failed_verification() {
     let message = r#"database migration failed: could not resize shared memory segment "/PostgreSQL.123" to 33554432 bytes: No space left on device"#;
     assert!(is_infrastructure(

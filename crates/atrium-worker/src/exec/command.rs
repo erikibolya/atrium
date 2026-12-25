@@ -90,6 +90,7 @@ impl fmt::Debug for SecretEnvVar {
 #[derive(Clone)]
 pub struct CommandSpec {
     program: CommandProgram,
+    build_environment: bool,
     cwd: Option<PathBuf>,
     env: Vec<(String, String)>,
     secret_env: Vec<SecretEnvVar>,
@@ -112,6 +113,7 @@ impl CommandSpec {
                 program: program.into(),
                 args: args.into_iter().map(Into::into).collect(),
             },
+            build_environment: false,
             cwd: None,
             env: Vec::new(),
             secret_env: Vec::new(),
@@ -128,6 +130,7 @@ impl CommandSpec {
             program: CommandProgram::Shell {
                 script: script.into(),
             },
+            build_environment: false,
             cwd: None,
             env: Vec::new(),
             secret_env: Vec::new(),
@@ -141,6 +144,11 @@ impl CommandSpec {
     #[must_use]
     pub fn cwd(mut self, path: impl Into<PathBuf>) -> Self {
         self.cwd = Some(path.into());
+        self
+    }
+
+    pub(crate) fn build_environment(mut self) -> Self {
+        self.build_environment = true;
         self
     }
 
@@ -197,6 +205,7 @@ impl fmt::Debug for CommandSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CommandSpec")
+            .field("build_environment", &self.build_environment)
             .field("program", &self.program)
             .field("cwd", &self.cwd)
             .field(
@@ -324,16 +333,99 @@ impl CommandResult {
 #[derive(Clone)]
 pub struct CommandRunner {
     policy: Arc<ExecPolicy>,
+    cache: Option<Arc<CompilerCache>>,
     sandbox: Arc<dyn SandboxLauncher>,
     redactor: Option<Arc<dyn OutputRedactor>>,
 }
 
+struct CompilerCache {
+    wrapper: String,
+    directory: PathBuf,
+    gib: u64,
+    endpoint: (&'static str, String),
+}
+
+impl CompilerCache {
+    fn detect(config: &crate::config::WorkerConfig, policy: &ExecPolicy) -> Option<Self> {
+        let gib = config.disk.cache_gib;
+        if gib == 0 {
+            return None;
+        }
+        // Only use a trusted toolchain executable. Do not look in a checkout, the
+        // job's PATH additions, or beside an owner-supplied OpenCode binary.
+        let dirs: Vec<_> = config
+            .toolchain_path()
+            .iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .collect();
+        let root = policy.environment.run_root();
+        let wrapper = resolve_executable("sccache", root, &dirs, &[]).ok()?;
+        if policy
+            .allowed_roots
+            .iter()
+            .any(|dir| std::path::Path::new(&wrapper).starts_with(dir))
+        {
+            return None;
+        }
+        let directory = root.join("atrium-sccache");
+        let endpoint = if cfg!(unix) {
+            let socket = root.join("sccache.sock");
+            let socket = socket.to_str()?;
+            if socket.len() >= 104 {
+                return None;
+            }
+            ("SCCACHE_SERVER_UDS", socket.to_owned())
+        } else {
+            // Windows sccache ignores UDS; never reuse the user's default daemon.
+            ("SCCACHE_SERVER_PORT", config.disk.cache_port?.to_string())
+        };
+        if let Err(err) = std::fs::create_dir(&directory)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return None;
+        }
+        if !directory.is_dir() || directory.canonicalize().ok()? != directory {
+            return None;
+        }
+        Some(Self {
+            wrapper,
+            directory,
+            gib,
+            endpoint,
+        })
+    }
+
+    fn apply(&self, env: &mut std::collections::BTreeMap<String, String>) {
+        if self.directory.canonicalize().as_ref().ok() != Some(&self.directory) {
+            return;
+        }
+        env.insert("RUSTC_WRAPPER".into(), self.wrapper.clone());
+        env.insert(
+            "SCCACHE_DIR".into(),
+            self.directory.to_string_lossy().into_owned(),
+        );
+        env.insert("SCCACHE_CACHE_SIZE".into(), format!("{}G", self.gib));
+        env.insert(self.endpoint.0.into(), self.endpoint.1.clone());
+        env.insert("SCCACHE_IGNORE_SERVER_IO_ERROR".into(), "1".into());
+    }
+}
+
 impl CommandRunner {
+    pub(crate) fn with_build_settings(mut self, config: &crate::config::WorkerConfig) -> Self {
+        self.cache = CompilerCache::detect(config, &self.policy).map(Arc::new);
+        self
+    }
+
+    pub(crate) fn cache_gib(&self) -> u64 {
+        self.cache.as_ref().map_or(0, |cache| cache.gib)
+    }
+
     /// Creates a runner with an explicit policy and sandbox launcher.
     #[must_use]
     pub fn new(policy: ExecPolicy, sandbox: Arc<dyn SandboxLauncher>) -> Self {
         Self {
             policy: Arc::new(policy),
+            cache: None,
             sandbox,
             redactor: None,
         }
@@ -445,10 +537,16 @@ impl CommandRunner {
             .iter()
             .map(|entry| (entry.key.clone(), entry.value.clone()))
             .collect();
-        let env = self
+        let mut env = self
             .policy
             .environment
             .build_env(&spec.env, &secret_pairs)?;
+        if spec.build_environment {
+            env.insert("CARGO_INCREMENTAL".into(), "0".into());
+            if let Some(cache) = &self.cache {
+                cache.apply(&mut env);
+            }
+        }
         let resolved_program = resolve_executable(
             &program,
             &cwd,

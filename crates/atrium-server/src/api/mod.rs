@@ -7,6 +7,7 @@
 //! project allowlist enforcement and the P1-05 agent-token route restriction. Project/task
 //! mutations and enqueue actions emit append-only events/audit through the P2-01 helpers.
 
+mod acceptance;
 pub(crate) mod access;
 pub(crate) mod http;
 mod loops;
@@ -25,6 +26,7 @@ pub use tasks::enqueue_ready_task_trigger;
 /// Returns the P2-07 JSON API router merged by [`crate::build_router`].
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
+        .merge(acceptance::router())
         .merge(tasks::router())
         .merge(runs::router())
         .merge(loops::router())

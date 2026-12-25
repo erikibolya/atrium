@@ -23,6 +23,7 @@ pub const SCOPE_PATTERN: &str = r"^[a-z][a-z0-9_]*:(\*|[a-z][a-z0-9_]*)$";
 /// granular worker scopes (`worker:heartbeat`, `worker:lease`, `worker:events`, `worker:result`,
 /// `worker:event`, `worker:execute`) are additive v1 scopes needed by the P1/P2 routes.
 pub const SCOPE_CATALOG: &[&str] = &[
+    "acceptance:verify",
     "artifact:read",
     "artifact:write",
     "audit:read",
@@ -161,14 +162,16 @@ impl Scope {
     }
 }
 
-/// Returns true when `scope` string is present in the baseline catalog (or is a `<known>:*`
-/// wildcard for a resource that has cataloged scopes).
+/// Accept catalog entries and wildcards except for the dedicated verifier credential.
 #[must_use]
 pub fn is_known_scope_str(scope: &str) -> bool {
     if SCOPE_CATALOG.contains(&scope) {
         return true;
     }
     if let Some(resource) = scope.strip_suffix(":*") {
+        if resource == "acceptance" {
+            return false;
+        }
         let prefix = format!("{resource}:");
         return SCOPE_CATALOG
             .iter()

@@ -50,6 +50,9 @@ pub enum KnowledgeServiceError {
     /// Domain state conflict (for example approving a non-proposed document).
     #[error("{0}")]
     Conflict(&'static str),
+    /// Activation would drop or truncate guidance for an affected role.
+    #[error("The active rules for this audience no longer fit. Shorten or disable a rule first.")]
+    RuleCapacity,
     /// The project is archived and read-only.
     #[error("project is archived and read-only")]
     Archived,

@@ -199,8 +199,8 @@ fn goal_truth_table_matches_core_rule_and_active_child_override() {
                 || matches!(second, TaskStatus::Running | TaskStatus::Review);
             let expected_tab = if active {
                 BoardTab::InProgress
-            } else if derived == TaskStatus::Done {
-                BoardTab::Done
+            } else if derived == TaskStatus::Blocked {
+                BoardTab::Failed
             } else if [first, second].contains(&TaskStatus::Ready) {
                 BoardTab::Queued
             } else if [first, second].contains(&TaskStatus::Blocked) {
@@ -235,7 +235,7 @@ fn goal_truth_table_matches_core_rule_and_active_child_override() {
 }
 
 #[test]
-fn goal_all_cancelled_children_is_done_and_goal_root_status_is_preserved() {
+fn cancelled_goal_is_never_projected_as_accepted() {
     let mut goal = task(200, TaskStatus::Cancelled);
     goal.created_at_ms = 99_000;
     let tasks = [
@@ -244,12 +244,13 @@ fn goal_all_cancelled_children_is_done_and_goal_root_status_is_preserved() {
         child(202, 200, TaskStatus::Done),
     ];
     let mut query = BoardQuery::default();
+    query.include_cancelled = true;
     query.expanded.insert(tid(200));
     let projection = render(&tasks, &query);
     let card = &projection.cards[0];
     assert_eq!(card.status, TaskStatus::Cancelled);
-    assert_eq!(card.derived_status, Some(TaskStatus::Done));
-    assert_eq!(card.tab, BoardTab::Done);
+    assert_eq!(card.derived_status, Some(TaskStatus::Cancelled));
+    assert_eq!(card.tab, BoardTab::Cancelled);
     assert_eq!(card.child_count, 2);
     assert_eq!(card.closed_child_count, 2);
     assert_eq!(card.open_child_count, 0);

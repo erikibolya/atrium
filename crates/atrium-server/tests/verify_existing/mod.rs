@@ -1415,7 +1415,7 @@ async fn exercise(slug: &str) {
         worker.await.unwrap().unwrap();
         return;
     }
-    wait_status(pool, task, "done").await;
+    wait_status(pool, task, "blocked").await;
     let merged: (String,String,String) = sqlx::query_as(
         "SELECT r.status,r.merge_commit,d.policy_snapshot->>'approved_head' FROM runs r JOIN review_decisions d ON d.run_id=r.id AND d.source='human' WHERE r.id=$1"
     ).bind(run).fetch_one(pool).await.unwrap();
@@ -1427,10 +1427,9 @@ async fn exercise(slug: &str) {
         vec![("reviewer_usage".to_owned(), 17, 10, 4, true, true)]
     );
     git(&["merge-base", "--is-ancestor", &sha, "dev"]);
-    assert_eq!(
-        fs::read_to_string(repo.join("implementation.txt")).unwrap(),
-        "existing\n"
-    );
+    let actual = fs::read_to_string(repo.join("implementation.txt")).unwrap();
+    assert_eq!(actual, "existing\n");
+    accept_checked_merge(&app, project, task, &merged.1, &actual).await;
     if slug == "adopt-resume" {
         SupervisorService::new(pool.clone())
             .tick(OffsetDateTime::now_utc())

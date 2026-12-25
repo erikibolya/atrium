@@ -386,7 +386,8 @@ loader (keep `worker.env.example`, `smoke.sh`, and this runbook synchronized):
   OpenCode versions (`ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS`, default `2,0.15`), optional
   allowlisted secret env names (`ATRIUM_WORKER_OPENCODE_SECRET_ENV`), hardware-derived capacity
   (optional `ATRIUM_WORKER_CAPACITY` override may only lower the `1..=12` recommendation) and a
-  separate heavy build/verify cap (`ATRIUM_WORKER_BUILD_CAPACITY`, default 2, `1..=12`), poll/
+  separate heavy build/verify cap (`ATRIUM_WORKER_BUILD_CAPACITY`, default 2, `1..=12`),
+  [disk thresholds, physical host sampler and compiler cache](../worker/README.md#disk-space-and-compiler-cache), poll/
   heartbeat/lease hints, update env keys (`ATRIUM_WORKER_UPDATE_*`), `RUST_LOG`.
 
   OpenCode versions (`ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS`, default `2,0.15`), optional worker

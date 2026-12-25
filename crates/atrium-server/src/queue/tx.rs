@@ -503,7 +503,35 @@ async fn transition_checked_in_tx(
     if next != input.to {
         return Err(QueueError::Conflict("Task transition is not allowed."));
     }
-    let reason = normalize_reason(input.reason.as_deref());
+    let mut reason = normalize_reason(input.reason.as_deref());
+    let mut next = next;
+    if task.kind == atrium_core::TaskKind::Implementation {
+        if next == TaskStatus::Ready
+            && matches!(task.status, TaskStatus::Blocked | TaskStatus::Backlog)
+            && crate::acceptance::has_plan(tx, task.id).await?
+        {
+            return Err(QueueError::Conflict(
+                "Repeat acceptance checks without re-running implementation.",
+            ));
+        }
+        if next == TaskStatus::Done
+            && (task.parent_id.is_none()
+                || crate::acceptance::has_plan(tx, task.id).await?
+                || sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM tasks WHERE parent_id=$1)",
+                )
+                .bind(task.id)
+                .fetch_one(tx.as_mut())
+                .await?)
+        {
+            reason = Some(
+                crate::acceptance::request(tx, &task, input.now)
+                    .await?
+                    .into(),
+            );
+            next = TaskStatus::Blocked;
+        }
+    }
     let updated_by = input.actor.account_id();
     let budget_attempts = input.attempt_budget.map(|budget| {
         i32::try_from(budget.agent_attempts).map_err(|_| QueueError::Internal("attempts"))
@@ -581,14 +609,17 @@ async fn transition_checked_in_tx(
         }),
     )
     .await?;
+    if next == TaskStatus::Done {
+        crate::acceptance::wake_duplicates(tx, task.id, input.now).await?;
+    }
     if next.is_closed()
         && let Some(parent_id) = task.parent_id
     {
-        reconcile_ancestor_goals_after_child_closed_in_tx(
+        reconcile_parent_in_tx(
             tx,
             Some(parent_id),
             task.id,
-            next,
+            Some(next),
             input.actor,
             input.now,
         )
@@ -597,31 +628,22 @@ async fn transition_checked_in_tx(
     Ok(updated)
 }
 
-/// Completes ancestor goals whose children are all closed after a task reaches a terminal state.
-async fn reconcile_ancestor_goals_after_child_closed_in_tx(
+/// A sibling closure (or deletion, `None`) can request joint acceptance, never
+/// close an ancestor. The next level runs only after its child actually passes.
+pub(crate) async fn reconcile_parent_in_tx(
     tx: &mut Transaction<'_, Postgres>,
-    mut parent_id: Option<Uuid>,
+    parent_id: Option<Uuid>,
     trigger_task_id: Uuid,
-    trigger_status: TaskStatus,
+    trigger_status: Option<TaskStatus>,
     actor: QueueActor,
     now: OffsetDateTime,
 ) -> Result<(), QueueError> {
-    let mut depth = 0_u32;
-    let mut child_status = trigger_status;
-    while let Some(id) = parent_id {
-        depth += 1;
-        if depth > 128 {
-            return Err(QueueError::Internal("goal ancestor depth"));
-        }
+    if let Some(id) = parent_id {
         let Some(parent) = lock_task_in_tx(tx, id).await? else {
-            break;
+            return Ok(());
         };
-        if parent.status == TaskStatus::Blocked
-            && atrium_core::ReviewFeedbackPolicy::requires_guidance(
-                parent.needs_attention_reason.as_deref(),
-            )
-        {
-            break;
+        if parent.status.is_closed() {
+            return Ok(());
         }
         let status_rows: Vec<String> = sqlx::query_scalar(
             "SELECT status FROM tasks WHERE parent_id = $1 AND deleted_at IS NULL \
@@ -635,11 +657,30 @@ async fn reconcile_ancestor_goals_after_child_closed_in_tx(
             let parsed = parse_task_status(raw).ok_or(QueueError::CorruptRow("task.status"))?;
             child_statuses.push(parsed);
         }
-        let Some(next) = ParentGoalStatusRule::next(parent.status, &child_statuses) else {
-            break;
+        let next = if trigger_status.is_none()
+            && (child_statuses.is_empty() || parent.status == TaskStatus::Blocked)
+            && (parent.status != TaskStatus::Blocked
+                || matches!(
+                    parent.needs_attention_reason.as_deref(),
+                    Some(
+                        crate::acceptance::MISSING
+                            | crate::acceptance::EXTERNAL
+                            | crate::acceptance::FAILED
+                    )
+                )) {
+            TaskStatus::Blocked
+        } else if let Some(next) = ParentGoalStatusRule::next(parent.status, &child_statuses) {
+            next
+        } else {
+            return Ok(());
+        };
+        let attention = if next == TaskStatus::Blocked {
+            Some(crate::acceptance::request(tx, &parent, now).await?)
+        } else {
+            None
         };
         let sql = format!(
-            "UPDATE tasks SET status = $2, revision = revision + 1, \
+            "UPDATE tasks SET status = $2, needs_attention_reason=$5, revision = revision + 1, \
              updated_by = COALESCE($3, updated_by), updated_at = $4 \
              WHERE id = $1 AND deleted_at IS NULL RETURNING {TASK_COLUMNS}"
         );
@@ -648,6 +689,7 @@ async fn reconcile_ancestor_goals_after_child_closed_in_tx(
             .bind(next.as_str())
             .bind(actor.account_id())
             .bind(now)
+            .bind(attention)
             .fetch_optional(tx.as_mut())
             .await?
             .ok_or(QueueError::NotFound("task"))?;
@@ -655,9 +697,10 @@ async fn reconcile_ancestor_goals_after_child_closed_in_tx(
         let payload = json!({
             "from_status": parent.status.as_str(),
             "to_status": next.as_str(),
-            "reason": "child_closed",
+            "reason": if trigger_status.is_none() {"child_deleted"} else {"child_closed"},
+            "needs_attention_reason":attention,
             "trigger_task_id": trigger_task_id,
-            "trigger_status": child_status.as_str(),
+            "trigger_status": trigger_status.map_or("deleted", TaskStatus::as_str),
         });
         let event = NewEvent::new(
             "task.status_changed",
@@ -679,8 +722,6 @@ async fn reconcile_ancestor_goals_after_child_closed_in_tx(
             payload,
         )
         .await?;
-        parent_id = updated.parent_id;
-        child_status = next;
     }
     Ok(())
 }
@@ -1051,12 +1092,18 @@ pub async fn create_task_with_dependencies_in_tx(
         return Err(QueueError::Conflict("Project is archived and read-only."));
     }
     if let Some(parent_id) = input.parent_id {
-        let parent_project: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
-                .bind(parent_id)
-                .fetch_optional(tx.as_mut())
-                .await?;
-        if parent_project != Some(input.project_id) {
+        let parent_project: Option<Uuid> = sqlx::query_scalar(
+            "SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL
+                AND pending_approver_id IS NULL AND status NOT IN ('done','cancelled')
+                AND ($2 OR status NOT IN ('running','review')) FOR UPDATE",
+        )
+        .bind(parent_id)
+        .bind(input.actor.account_id().is_none())
+        .fetch_optional(tx.as_mut())
+        .await?;
+        if parent_project != Some(input.project_id)
+            || crate::acceptance::has_plan(tx, parent_id).await?
+        {
             return Err(QueueError::Validation(
                 "Parent task must exist in the same project.",
             ));
@@ -1227,13 +1274,62 @@ pub async fn update_task_with_dependencies_in_tx(
             "At least one mutable field must be provided.",
         ));
     }
+    if let Some(team_id) = input.team_id {
+        validate_task_team_scope_in_tx(tx, task.project_id, team_id).await?;
+    }
+    let changes_scope = input.parent_id.is_some_and(|p| p != task.parent_id)
+        || input
+            .description
+            .as_ref()
+            .is_some_and(|s| s.as_deref().unwrap_or_default() != task.description)
+        || input.title.as_deref().is_some_and(|s| s != task.title)
+        || input
+            .acceptance_criteria
+            .as_ref()
+            .is_some_and(|s| s != &task.acceptance_criteria)
+        || input.role_key.as_ref().is_some_and(|s| s != &task.role_key)
+        || input.team_id.is_some_and(|t| Some(t) != task.team_id)
+        || depends_on_task_ids
+            .as_ref()
+            .is_some_and(|deps| deps != &task.depends_on_task_ids);
+    if changes_scope {
+        if matches!(task.status, TaskStatus::Running | TaskStatus::Review)
+            && task.kind == atrium_core::TaskKind::Implementation
+        {
+            return Err(QueueError::Conflict(
+                "The request cannot change during implementation or review.",
+            ));
+        }
+        let parents = [task.parent_id, input.parent_id.flatten()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        // A concurrent plan can commit while this edit waits for the parent.
+        // Re-read the plan in a fresh statement after taking the same row lock.
+        sqlx::query(
+            "SELECT id FROM tasks WHERE id=ANY($1) AND project_id=$2 ORDER BY id FOR UPDATE",
+        )
+        .bind(&parents)
+        .bind(task.project_id)
+        .execute(tx.as_mut())
+        .await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM goal_acceptance_plans WHERE task_id=ANY($1) OR task_id=$2)",
+        )
+        .bind(&parents)
+        .bind(task.id)
+        .fetch_one(tx.as_mut())
+        .await?
+        {
+            return Err(QueueError::Conflict(
+                "An approved acceptance plan fixes the original request and child scope.",
+            ));
+        }
+    }
     let normalized_capabilities = match &input.required_capabilities {
         Some(tags) => Some(validate_capability_requirements(tags)?),
         None => None,
     };
-    if let Some(team_id) = input.team_id {
-        validate_task_team_scope_in_tx(tx, task.project_id, team_id).await?;
-    }
     // Claim holds this same task lock until the run and its assignment are durable.
     // The worker builds its envelope afterwards, using these routing fields again.
     let routing_changed = input
@@ -1299,7 +1395,8 @@ pub async fn update_task_with_dependencies_in_tx(
             return Err(QueueError::Validation("A task cannot be its own parent."));
         }
         let parent_project: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL")
+            sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = $1 AND deleted_at IS NULL
+                AND pending_approver_id IS NULL AND status NOT IN ('done','cancelled','running','review')")
                 .bind(parent_id)
                 .fetch_optional(tx.as_mut())
                 .await?;
@@ -1906,11 +2003,11 @@ pub(crate) async fn cancel_locked_task_in_tx(
     )
     .await?;
     if let Some(parent_id) = task.parent_id {
-        reconcile_ancestor_goals_after_child_closed_in_tx(
+        reconcile_parent_in_tx(
             tx,
             Some(parent_id),
             task.id,
-            TaskStatus::Cancelled,
+            Some(TaskStatus::Cancelled),
             request.actor,
             request.now,
         )

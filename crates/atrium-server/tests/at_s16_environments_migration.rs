@@ -10,7 +10,7 @@ use support::db::{empty_test_db_or_skip, migrated_test_db_or_skip};
 
 const DEV_MIGRATION_COUNT: usize = 55;
 const ENVIRONMENT_MIGRATION_VERSIONS: std::ops::RangeInclusive<i64> = 57..=66;
-const TOTAL_MIGRATION_COUNT: usize = 85;
+const TOTAL_MIGRATION_COUNT: usize = 87;
 
 async fn applied_migrations(pool: &PgPool) -> Vec<(i64, Vec<u8>, bool)> {
     sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version ASC")
@@ -29,6 +29,16 @@ async fn applied_migrations(pool: &PgPool) -> Vec<(i64, Vec<u8>, bool)> {
 }
 
 async fn assert_environment_schema(pool: &PgPool) {
+    let acceptance: bool = sqlx::query_scalar(
+        "SELECT to_regclass('goal_acceptance_plans') IS NOT NULL
+            AND to_regclass('goal_acceptance_reports') IS NOT NULL
+            AND to_regclass('goal_check_state') IS NOT NULL
+            AND to_regclass('goal_rule_sources') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(acceptance);
     for table in [
         "environments",
         "environment_candidates",

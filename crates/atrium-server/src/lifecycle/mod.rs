@@ -102,6 +102,7 @@ struct LockedProject {
 struct LockedTask {
     id: Uuid,
     project_id: Uuid,
+    parent_id: Option<Uuid>,
     title: String,
     status: String,
     branch_name: Option<String>,
@@ -158,7 +159,7 @@ async fn lock_task_row(
     task_id: Uuid,
 ) -> ApiResult<Option<LockedTask>> {
     let row = sqlx::query(
-        "SELECT id, project_id, title, status, branch_name, revision, permanently_deleted_at \
+        "SELECT id, project_id, parent_id, title, status, branch_name, revision, permanently_deleted_at \
          FROM tasks WHERE id = $1 FOR UPDATE",
     )
     .bind(task_id)
@@ -173,6 +174,9 @@ async fn lock_task_row(
         .map_err(|_| ApiError::internal_error())?;
     Ok(Some(LockedTask {
         id: row.try_get("id").map_err(|_| ApiError::internal_error())?,
+        parent_id: row
+            .try_get("parent_id")
+            .map_err(|_| ApiError::internal_error())?,
         project_id: row
             .try_get("project_id")
             .map_err(|_| ApiError::internal_error())?,
@@ -1416,6 +1420,18 @@ async fn permanently_delete_task(
         &mut summary,
     )
     .await?;
+    // Keep the original child in the obligation set, including when it was the last child.
+    // Receipt replays and whole-project deletion do not request new checks.
+    crate::queue::tx::reconcile_parent_in_tx(
+        &mut tx,
+        task.parent_id,
+        task_id,
+        None,
+        actor.queue_actor(),
+        now,
+    )
+    .await
+    .map_err(crate::api::access::map_queue_error)?;
 
     let (receipt_id, cleanup_job) = insert_receipt_and_cleanup_job(
         &mut tx,

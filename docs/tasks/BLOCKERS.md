@@ -63,6 +63,13 @@ what remains open.
     ring (`observability/logging.rs`, lost on restart) and in-memory alert transition state
     remain by the P7-01 spec decision; optional persisted alert state and external log sink are
     not implemented (no unbounded DB logging).
+13. **P9-14/P9-15 coordinated rollout** — prepare the owner-operated verifier, approved probes
+    and an isolated test tenant before draining older workers and upgrading to plan schema 2.
+    New goals with no matching probe stay blocked after merge. Verify live import, loss of
+    access and recovery using the [acceptance runbook](../runbooks/goal-acceptance.md).
+14. **P9-05b physical disk monitoring** — the host sampler, optional WSL mirror and TRIM need
+    operator approval. Check fresh host readings and recovery in Ops after enabling them.
+    See [worker deployment](../../deploy/worker/README.md#disk-space-and-compiler-cache).
 
 ## Resolved since the 2026-12-16 snapshot
 
@@ -73,10 +80,10 @@ what remains open.
   (the previous rebuild manifest-id alignment workaround was removed). Covered by contracts
   `worker_protocol`/`schema_export`, worker `p4_02_worker_render`, and server
   `p4_06_http`/`p4_07_rebuild_http` tests.
-- **Goal completion reconciliation** — `transition_task_in_tx` and `cancel_task_in_tx` now
-  reconcile ancestor goals whenever a child reaches a closed status, persisting `done` (and
-  events/audit with `reason=child_closed`) when the last open child closes; this fixes stale
-  `backlog` parent cards (regression `p9_14_goal_reconcile_db`).
+- **Goal completion reconciliation** — P9-14 updates the original `child_closed` handling.
+  The last closed child triggers acceptance of the original request. A cancelled or deleted
+  child leaves the parent blocked. Only a complete set of independent checks can close it
+  (`p9_14_goal_reconcile_db`, `p9_06_intake_orchestrator_http`).
 - **P8-01/P8-02 dependency edges and editors** — Brief conversion creates structured
   `task_dependencies` edges for selected draft dependencies (plus the readable dependency
   summary); sketch shape geometry editing and a structured dependency add/remove editor are in
