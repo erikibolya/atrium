@@ -17,6 +17,8 @@ feature without an automated test; no bug fix without a regression test that fai
   shared memory exhaustion from ordinary failures and check the persisted refund.
   `diagnosis_restricts_even_a_writable_profile_to_inspection` inspects the actual
   session permissions sent to the OpenCode test server.
+  `at_s03_instructions.rs` checks that retry examples take priority over optional
+  context while acceptance criteria and verification survive a 5,000-byte cap.
 - `node --test scripts/legacy-import/tests/*.test.mjs` verifies deterministic planning,
   redaction, output and tamper detection from a clean checkout. The synthetic verification
   log and JSON artifacts must match the byte counts and hashes in the fixture exports.

@@ -147,6 +147,28 @@ fn absent_configured_instructions_keep_canonical_role_templates() {
 }
 
 #[test]
+fn rejected_review_precedes_optional_context_but_never_displaces_the_gate() {
+    let mut agent = agent_input();
+    agent.role_instructions = Some(format!("PROGRAMMER {}", "r".repeat(8_000)));
+    agent.agent_instructions = Some(format!("BUILDER {}", "a".repeat(8_000)));
+    agent.task_description = "ě".repeat(8_000);
+    agent.acceptance_criteria = format!("REQUIRED {}", "c".repeat(4_000));
+    agent.verify_command = Some("cargo test".to_owned());
+    agent.failure_reason = Some(FailureReason::ReviewRejected);
+    let case = "[major] src/lib.rs:3: Check empty input.";
+    agent.previous_feedback = Some(format!("{} {case}", "f".repeat(1_900)));
+    let normal = render_agent_prompt(&agent, &PromptCaps::default());
+    assert!(normal.truncated && normal.text.contains(case));
+    assert!(normal.text.contains("Check each reported case"));
+
+    let tight = render_agent_prompt(&agent, &PromptCaps::default().with_total_bytes(5_000));
+    assert!(tight.truncated && tight.text.len() <= 5_000);
+    for required in ["PROGRAMMER", "REQUIRED", "verify: cargo test", PROMPT_END] {
+        assert!(tight.text.contains(required), "missing {required}");
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn mandatory_sections_survive_combined_input_and_total_limits() {
     let caps = PromptCaps::default();
