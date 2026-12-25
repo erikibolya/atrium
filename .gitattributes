@@ -6,3 +6,5 @@ scripts/desktop-release/tests/fixtures/**/*.json -text
 # Legacy import manifests pin hashes and sizes of the exact source bytes.
 scripts/legacy-import/fixtures/artifacts/**/*.json text eol=lf
 scripts/legacy-import/fixtures/artifacts/agentatrium/verify.log text eol=lf
+# Linux integration tests execute the embedded Python fixture via its shebang.
+crates/atrium-worker/tests/openai/serve.py text eol=lf

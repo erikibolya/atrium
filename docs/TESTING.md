@@ -214,6 +214,33 @@ run in Linux CI.
 | Brief conversion dependency edges | server `tests/p8_01_http.rs` conversion commit asserts a persisted `task_dependencies` row from the converted child task to its selected draft dependency goal, in addition to the human-readable dependency section; conversion resolves parent and dependency drafts topologically before creating tasks. |
 | Brief sketch geometry and dependency editor | desktop `tests/p8_01_brief.test.tsx` (sketch shape normalized coordinate edits update the rendered SVG and saved payload; structured dependency list adds/removes graph node dependencies with EN/CS labels). |
 
+## AT-S14 — worker ChatGPT sign-in
+
+| User path | Automated checks |
+|---|---|
+| An owner opens the notification bell, reconnects the named worker and confirms the device code. | Desktop `tests/notifications-ui.test.tsx`: rendered badge and tray count, fixed OpenAI URL, browser launch failure and retry, offline button, late response after closing the center, confirmation when the list refreshes first, removal of the code and no resume request. |
+| `GET /api/v1/me/worker-sign-ins`, `GET` and `POST /api/v1/me/worker-sign-ins/{worker}/openai`, `POST /api/v1/worker/openai` | Server `tests/worker_openai_signin.rs` on PostgreSQL 17: owner session, CSRF, PAT/admin rejection, bound agent, first login, existing reviewer block, unrelated and deleted work, stale and interrupted attempts, retry, expiry, no-store, audit after restart, unchanged task, budget, paused scope and queue. |
+| Start the opted-in worker, authorize, restart, open DeepSeek and concurrent OpenAI sessions. | Worker `tests/p2_02_config.rs`, `tests/p2_02_worker_runtime.rs`, `src/opencode/process.rs` and `src/opencode/client/openai/{tests,owner}.rs`: no API key fallback, real managed processes on Linux, continued heartbeats, private profile, SQLite WAL, symlinks, missing store, explicit key precedence, delayed catalog and interrupted last read, exact model and subscription endpoint, short-lived access, rotation, connection binding, redaction and shutdown. |
+| Resolve and refresh the ChatGPT connection. | `node --test crates/atrium-worker/tests/openai_signin.test.mjs`: missing, wrong, valid, rotated, revoked and temporarily offline credentials. |
+
+For the additional offline check, use a disposable Linux container with **network disabled**,
+Node 24, Python 3, OpenCode 2.5.1 at `/opt/atrium/bin/opencode`, a writable temporary
+directory, cached Rust dependencies and no personal profile or secrets. From the repository
+root, run:
+
+```sh
+node crates/atrium-worker/tests/openai_device_smoke.mjs
+ATRIUM_TEST_OFFLINE_DEVICE=1 cargo test --offline --locked -p atrium-worker --lib openai
+ATRIUM_TEST_OFFLINE_DEVICE=1 cargo test --offline --locked -p atrium-worker --test p2_02_worker_runtime worker_openai
+```
+
+The fixture substitutes the OAuth issuer. OpenCode performs the device callback, registration,
+SQLite persistence and refresh, including six concurrent readers and a restart. A loopback
+HTTP fixture checks which access credential is sent on two turns of the same session and
+ends each request before generation. The test selects a model from the bundled catalog.
+Live account permissions and a successful review require separate verification.
+See [worker setup](../deploy/worker/README.md#persistent-chatgpt-sign-in-optional).
+
 ## AT-S15 — isolated programmer guards
 
 Run from the repository root with Node 24.24 and Rust stable. The real probe uses a

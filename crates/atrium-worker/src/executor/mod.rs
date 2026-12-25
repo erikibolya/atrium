@@ -699,12 +699,12 @@ pub(crate) fn isolated_config(
     config
 }
 
-fn allocate_loopback_port() -> Option<u16> {
+pub(crate) fn allocate_loopback_port() -> Option<u16> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     listener.local_addr().ok().map(|address| address.port())
 }
 
-fn generate_process_password() -> Result<String, ()> {
+pub(crate) fn generate_process_password() -> Result<String, ()> {
     use std::fmt::Write as _;
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| ())?;

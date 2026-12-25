@@ -41,7 +41,7 @@ provide a worker with the control-plane database URL.
 - `/etc/atrium-worker/worker.token`: mode `0600` agent token file (`atr_agt_...`).
 - `/etc/atrium-worker/opencode`: owner-managed OpenCode config/auth directory. It can be a flat
   directory (config files plus `auth.json`/`opencode.db*`) or an XDG-layout root with
-  `config/opencode` and `data/opencode`. Regular files are copied privately (0600) into each
+  `config/opencode` and `data/opencode`. By default regular files are copied privately (0600) into each
   run's isolated XDG directories; `service.json`, logs, repos and symlinks are skipped.
 - `/opt/atrium/bin/opencode`: owner-provided OpenCode binary (v2.x supported; accepted versions
   configured by `ATRIUM_WORKER_OPENCODE_ACCEPTED_VERSIONS`, default `2,0.15`).
@@ -49,6 +49,52 @@ provide a worker with the control-plane database URL.
 - Provider keys: pass variable **names** in `ATRIUM_WORKER_OPENCODE_SECRET_ENV` (for example
   `OPENAI_API_KEY,ANTHROPIC_API_KEY`) and provide the values through the container secret/env
   mechanism; they are passed only via the redacted secret-env channel.
+
+## Persistent ChatGPT sign-in (optional)
+
+Use this mode on a trusted worker running **OpenCode 2.5.1** with explicit `provider/model`
+selections. Upgrade the Atrium server and desktop first. Use HTTPS between the worker,
+server and desktop. The worker's registration needs `worker:heartbeat`.
+
+1. Keep `ATRIUM_WORKER_DATA_DIR` on a writable, persistent volume private to this worker.
+   The worker creates `openai-login/` there with mode `0700`. Preserve it on upgrades.
+   Keep the existing owner configuration mount read-only. Exclude credentials from source,
+   artifacts, diagnostics and shared backups.
+2. Set `ATRIUM_WORKER_RUNTIME=opencode` and `ATRIUM_WORKER_OPENAI_OAUTH=1` in the worker
+   service environment. Leave the switch off for other OpenCode versions. While the switch
+   is on, the worker requires ChatGPT OAuth for `openai/` models. Remove OpenAI API keys
+   and inline credentials from configuration. On a cold start, allow OpenCode to reach
+   `https://models.opencode.ai` for models added after the bundled catalog. The worker waits
+   up to 12 seconds for the selected model and checks the effective Codex endpoint before
+   opening an OpenAI session. A missing model stops the job without a substitute.
+3. Keep the DeepSeek key in the mounted OpenCode 2.5.1 `opencode.db` (including its WAL
+   and SHM files when present), or allowlist `DEEPSEEK_API_KEY` in
+   `ATRIUM_WORKER_OPENCODE_SECRET_ENV` and supply the value through your secret store.
+   Only `<PROVIDER>_API_KEY` entries for other providers are supported in this mode.
+   A matching explicit key takes precedence. Jobs receive the selected provider key only.
+   Legacy JSON auth files, other providers' OAuth connections and the owner database are
+   excluded from the copy. Keep the configuration and plugins free of embedded secrets.
+4. After the worker starts, sign in to Atrium Desktop with the **owner password**.
+   Open the notification bell, check the worker name and choose **Reconnect OpenAI**.
+   Enter the one-time code only at `https://auth.openai.com/codex/device` and confirm
+   the intended ChatGPT account. Device-code sign-in must be allowed on that account.
+   The first login is required even if a different OpenCode profile is already connected.
+5. Wait for confirmation in the notification center. Reconnecting leaves the task,
+   attempts, loop scope and pause state unchanged. Review those separately before resuming.
+
+The worker checks the connection every 30 seconds. OpenCode handles refresh and rotation.
+The login process has its own profile, no project or prompt, and authenticated loopback
+access. It supplies short-lived access to isolated jobs. A new login never switches a
+running job to a different connection. Workloads running under the same OS identity can
+still access that identity's files. Isolate workers by trust boundary; do not enable this
+mode for untrusted projects or plugins.
+
+The server holds each pending code in memory for up to ten minutes, bound to one worker
+and the initiating owner session. Use one server process for this flow. Closing the panel
+hides the code; reopen it in the same session and choose **Reconnect OpenAI** to continue.
+After a timeout or restart, request a new code. A disabled button means the server has
+no recent sign-in contact from that worker. Check its runtime version, persistent volume,
+registration and opt-in setting. A temporary provider outage can also interrupt contact.
 
 ## Local build/deploy without a cleanup service
 

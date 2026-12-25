@@ -46,6 +46,7 @@ pub mod lifecycle;
 pub mod mcp;
 pub mod metrics;
 pub mod model_defaults;
+pub mod openai_signin;
 pub mod ops;
 pub mod ops_actions;
 pub mod ops_admin;

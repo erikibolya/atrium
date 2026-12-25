@@ -37,6 +37,7 @@ use super::sse::{SseItem, SseParser};
 mod agents;
 #[path = "capture.rs"]
 mod capture;
+pub(crate) mod openai;
 mod reviewer;
 
 const JSON_ACCEPT: &str = "application/json";
@@ -403,6 +404,14 @@ impl OpenCodeClient {
                 return Err(reviewer::unavailable());
             }
             payload["permissions"] = review.rules.clone();
+        }
+        if let Some(selected) = &model_ref {
+            self.attach_provider(selected, &request.working_directory, cancel)
+                .await?;
+        } else if self.resolved.config.openai_login.is_some() {
+            return Err(OpenCodeError::config(
+                "Managed sign-in requires an explicit provider/model.",
+            ));
         }
         let response = self
             .post_json("create session", "/api/session", &payload, timeout, cancel)

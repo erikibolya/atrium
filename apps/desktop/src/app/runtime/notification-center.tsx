@@ -46,6 +46,8 @@ export function NotificationBell({ unreadCount, open, onToggle }: NotificationBe
 }
 
 export interface NotificationCenterProps {
+  unreadCount?: number;
+  signIns?: React.ReactNode;
   state: NotificationsState;
   onMarkRead: (notificationId: string) => void;
   onMarkAllRead: () => void;
@@ -55,7 +57,9 @@ export interface NotificationCenterProps {
 }
 
 export function NotificationCenter({
+  signIns,
   state,
+  unreadCount = state.unreadCount,
   onMarkRead,
   onMarkAllRead,
   onOpen,
@@ -98,9 +102,9 @@ export function NotificationCenter({
           <h2 id={titleId} className="text-xs font-semibold text-primary">
             {t("shell.notifications.none")}
           </h2>
-          {state.unreadCount > 0 ? (
+          {unreadCount > 0 ? (
             <span className="rounded-full border border-brand bg-selected px-1.5 py-0.5 text-[10px] font-medium text-primary">
-              {state.unreadCount}
+              {unreadCount}
             </span>
           ) : null}
           <div className="ml-auto flex items-center gap-1">
@@ -135,6 +139,7 @@ export function NotificationCenter({
         ) : null}
 
         <div className="max-h-80 overflow-y-auto">
+          {signIns}
           {state.status === "loading" && state.items.length === 0 ? (
             <p
               role="status"
@@ -151,7 +156,7 @@ export function NotificationCenter({
                 {t("shell.notifications.retry")}
               </Button>
             </div>
-          ) : state.items.length === 0 ? (
+          ) : state.items.length === 0 ? !signIns && (
             <div className="flex flex-col items-center gap-1.5 px-3 py-8 text-xs text-muted">
               <Inbox className="size-4" aria-hidden="true" />
               <p>{t("shell.notifications.empty")}</p>

@@ -670,7 +670,7 @@ fn worker_required_scopes(method: &Method, path: &str) -> Option<&'static [&'sta
     if path == "/api/v1/worker/register" {
         return Some(&["worker:register"]);
     }
-    if path == "/api/v1/worker/heartbeat" {
+    if matches!(path, "/api/v1/worker/heartbeat" | "/api/v1/worker/openai") {
         return Some(&["worker:heartbeat"]);
     }
     if path == "/api/v1/worker/capture-chat/result" {

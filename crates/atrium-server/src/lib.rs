@@ -36,6 +36,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod model_defaults;
 pub mod observability;
+mod openai_signin;
 pub mod ops_actions;
 pub mod ops_admin;
 pub mod ops_api;
@@ -78,6 +79,7 @@ pub struct AppState {
     auth: Arc<auth::AuthState>,
     artifacts: Arc<artifacts::ArtifactStore>,
     sse_config: events_api::SseConfig,
+    openai_signins: Arc<openai_signin::SignIns>,
     worker_completion_hook: Arc<dyn queue::CommandCompletionHook>,
     environment_providers: Arc<environments::EnvironmentProviderRegistry>,
 }
@@ -116,6 +118,7 @@ impl AppState {
             auth,
             artifacts: Arc::new(artifacts::ArtifactStore::from_env()),
             sse_config: events_api::SseConfig::from_env(),
+            openai_signins: Arc::default(),
             worker_completion_hook: Arc::new(
                 orchestrator_completion::OrchestratorCompletionHook::new(),
             ),

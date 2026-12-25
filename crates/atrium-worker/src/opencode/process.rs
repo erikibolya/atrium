@@ -31,6 +31,7 @@ const MAX_OWNER_DEPTH: usize = 8;
 
 /// Running managed `OpenCode` process tracked by a client.
 pub(crate) struct ManagedProcess {
+    pub(crate) access_updates: Option<JoinHandle<()>>,
     cancel: CancelToken,
     task: JoinHandle<bool>,
     reaped: Option<bool>,
@@ -81,6 +82,10 @@ impl ManagedProcess {
 
     /// Cancels the process group and waits briefly for the runner task to reap it.
     pub(crate) async fn stop(&mut self) -> bool {
+        if let Some(task) = self.access_updates.take() {
+            task.abort();
+            let _ = task.await;
+        }
         if let Some(reaped) = self.reaped {
             return reaped;
         }
@@ -99,6 +104,9 @@ impl ManagedProcess {
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
+        if let Some(task) = self.access_updates.take() {
+            task.abort();
+        }
         self.cancel.cancel();
     }
 }
@@ -135,7 +143,11 @@ pub(crate) fn spawn_managed_process(
     let run_root = scope.run_root.as_ref().ok_or_else(|| {
         OpenCodeError::config("process launch requires a run-scoped root directory")
     })?;
-    let directories = prepare_isolated_directories(run_root, config.owner_config_dir.as_deref())?;
+    let directories = prepare_isolated_directories(
+        run_root,
+        config.owner_config_dir.as_deref(),
+        config.openai_login.is_some(),
+    )?;
 
     let args: Vec<String> = process
         .args
@@ -212,6 +224,7 @@ pub(crate) fn spawn_managed_process(
         reaped
     });
     Ok(ManagedProcess {
+        access_updates: None,
         cancel,
         task,
         reaped: None,
@@ -234,6 +247,7 @@ struct IsolatedDirectories {
 fn prepare_isolated_directories(
     run_root: &Path,
     owner_config_dir: Option<&Path>,
+    managed_login: bool,
 ) -> OpenCodeResult<IsolatedDirectories> {
     if !run_root.is_absolute() || !run_root.is_dir() {
         return Err(OpenCodeError::config(
@@ -242,7 +256,18 @@ fn prepare_isolated_directories(
     }
     let root = fs::canonicalize(run_root)
         .map_err(|_| OpenCodeError::config("run root could not be canonicalized"))?;
-    let base = root.join("opencode");
+    // A prior crash (or a new launch after a failed preflight) may have left an old
+    // store in this run directory. Managed jobs always start with an empty store.
+    let base = if managed_login {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|_| OpenCodeError::config("Cannot allocate job profile"))?;
+        let path = root.join(format!("opencode-{:032x}", u128::from_le_bytes(nonce)));
+        fs::create_dir(&path).map_err(|_| OpenCodeError::config("Cannot create job profile"))?;
+        path
+    } else {
+        root.join("opencode")
+    };
     let xdg_config_home = ensure_contained_dir(&root, &base.join("config"))?;
     let xdg_data_home = ensure_contained_dir(&root, &base.join("data"))?;
     let xdg_cache_home = ensure_contained_dir(&root, &base.join("cache"))?;
@@ -261,7 +286,7 @@ fn prepare_isolated_directories(
         cache,
     };
     if let Some(owner) = owner_config_dir {
-        copy_owner_config(owner, &directories)?;
+        copy_owner_config(owner, &directories, managed_login)?;
     }
     Ok(directories)
 }
@@ -293,7 +318,11 @@ struct CopyBudget {
     total_bytes: u64,
 }
 
-fn copy_owner_config(owner: &Path, directories: &IsolatedDirectories) -> OpenCodeResult<()> {
+fn copy_owner_config(
+    owner: &Path,
+    directories: &IsolatedDirectories,
+    managed_login: bool,
+) -> OpenCodeResult<()> {
     let metadata = fs::symlink_metadata(owner)
         .map_err(|_| OpenCodeError::config("OpenCode owner config directory is unavailable"))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -307,6 +336,26 @@ fn copy_owner_config(owner: &Path, directories: &IsolatedDirectories) -> OpenCod
     };
     let xdg_layout_config = owner.join("config").join("opencode");
     let xdg_layout_data = owner.join("data").join("opencode");
+    if managed_login {
+        let root = owner
+            .canonicalize()
+            .map_err(|_| OpenCodeError::config("Invalid owner configuration path"))?;
+        let source = if xdg_layout_config.is_dir() {
+            root.join("config/opencode")
+        } else {
+            root
+        };
+        if !source.canonicalize().is_ok_and(|path| path == source) {
+            return Err(OpenCodeError::config("Invalid owner configuration path"));
+        }
+        return copy_tree(
+            &source,
+            &directories.config,
+            OwnerTreeKind::Settings,
+            0,
+            &mut budget,
+        );
+    }
     if xdg_layout_config.is_dir() {
         copy_tree(
             &xdg_layout_config,
@@ -361,12 +410,20 @@ fn is_regular_file(path: &Path) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OwnerTreeKind {
+    Settings,
     Config,
     Data,
 }
 
 fn should_skip_owner_entry(name: &str, kind: OwnerTreeKind) -> bool {
     if name == "service.json" {
+        return true;
+    }
+    if kind == OwnerTreeKind::Settings
+        && (name.eq_ignore_ascii_case("auth.json")
+            || name.eq_ignore_ascii_case("credentials.json")
+            || name.to_ascii_lowercase().starts_with("opencode.db"))
+    {
         return true;
     }
     if kind == OwnerTreeKind::Config && name.starts_with("opencode.db") {
@@ -536,6 +593,43 @@ mod tests {
     }
 
     #[test]
+    fn managed_login_does_not_copy_the_mixed_owner_store_to_jobs() {
+        let root = temp_root("login-legacy");
+        for layout in ["flat", "xdg"] {
+            let owner = root.join(layout);
+            let run = root.join(format!("run-{layout}"));
+            let (cfg, data) = if layout == "flat" {
+                (owner.clone(), owner.clone())
+            } else {
+                (owner.join("config/opencode"), owner.join("data/opencode"))
+            };
+            fs::create_dir_all(&run).unwrap();
+            fs::create_dir_all(&cfg).unwrap();
+            fs::create_dir_all(&data).unwrap();
+            fs::write(cfg.join("opencode.json"), b"{}").unwrap();
+            fs::write(cfg.join("auth.json"), b"fixture").unwrap();
+            for name in [
+                "opencode.db",
+                "opencode.db-wal",
+                "opencode.db-shm",
+                "auth.json",
+                "credentials.json",
+            ] {
+                fs::write(data.join(name), b"fixture").unwrap();
+            }
+            let dirs = prepare_isolated_directories(&run, Some(&owner), true).unwrap();
+            assert!(dirs.config.join("opencode.json").is_file());
+            assert_eq!(fs::read_dir(dirs.config).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(&dirs.data).unwrap().count(), 0);
+            fs::write(dirs.data.join("opencode.db"), b"stale").unwrap();
+            let again = prepare_isolated_directories(&run, Some(&owner), true).unwrap();
+            assert_ne!(again.data, dirs.data);
+            assert_eq!(fs::read_dir(again.data).unwrap().count(), 0);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn owner_config_auth_and_database_are_copied_privately_into_isolated_layout() {
         let root = temp_root("owner-flat");
         let run_root = root.join("run");
@@ -554,8 +648,8 @@ mod tests {
             use std::os::unix::fs::symlink;
             let _ = symlink(owner.join("auth.json"), owner.join("linked-auth.json"));
         }
-        let directories =
-            prepare_isolated_directories(&run_root, Some(&owner)).expect("isolated directories");
+        let directories = prepare_isolated_directories(&run_root, Some(&owner), false)
+            .expect("isolated directories");
         assert!(directories.xdg_config_home.join("opencode").is_dir());
         assert!(directories.config.join("opencode.json").is_file());
         assert!(directories.config.join("agents").join("build.md").is_file());
@@ -611,8 +705,8 @@ mod tests {
             b"db",
         )
         .expect("db");
-        let directories =
-            prepare_isolated_directories(&run_root, Some(&owner)).expect("xdg layout directories");
+        let directories = prepare_isolated_directories(&run_root, Some(&owner), false)
+            .expect("xdg layout directories");
         assert!(directories.config.join("opencode.json").is_file());
         assert!(directories.data.join("opencode.db").is_file());
         #[cfg(unix)]
@@ -620,7 +714,7 @@ mod tests {
             use std::os::unix::fs::symlink;
             let link_owner = root.join("owner-link");
             symlink(&owner, &link_owner).expect("symlink");
-            let error = prepare_isolated_directories(&run_root, Some(&link_owner))
+            let error = prepare_isolated_directories(&run_root, Some(&link_owner), false)
                 .expect_err("symlink owner rejected");
             assert!(matches!(error, OpenCodeError::Config { .. }));
         }
@@ -633,13 +727,13 @@ mod tests {
         let run_root = root.join("run");
         fs::create_dir_all(&run_root).expect("run root");
         let missing = root.join("missing");
-        let error = prepare_isolated_directories(&run_root, Some(&missing))
+        let error = prepare_isolated_directories(&run_root, Some(&missing), false)
             .expect_err("missing owner fails");
         assert!(matches!(error, OpenCodeError::Config { .. }));
         let file = root.join("file");
         fs::write(&file, b"x").expect("file");
-        let error =
-            prepare_isolated_directories(&run_root, Some(&file)).expect_err("file owner fails");
+        let error = prepare_isolated_directories(&run_root, Some(&file), false)
+            .expect_err("file owner fails");
         assert!(matches!(error, OpenCodeError::Config { .. }));
         let _ = fs::remove_dir_all(&root);
     }

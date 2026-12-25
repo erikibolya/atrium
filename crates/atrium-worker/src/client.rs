@@ -397,6 +397,13 @@ impl WorkerClient {
         post_json(self, "heartbeat", PATH_HEARTBEAT, request).await
     }
 
+    pub(crate) async fn openai_sign_in(
+        &self,
+        report: &atrium_contracts::openai_signin::Report,
+    ) -> Result<atrium_contracts::openai_signin::Directive, ClientError> {
+        post_json(self, "worker sign-in", "/api/v1/worker/openai", report).await
+    }
+
     /// Claims one command or returns `None` on `204 No Content`.
     ///
     /// # Errors

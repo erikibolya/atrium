@@ -135,6 +135,7 @@ import {
 import { CreateProjectDialog } from "./create-project-dialog";
 import { ModuleErrorBoundary } from "./module-error-boundary";
 import { NotificationBell, NotificationCenter } from "./notification-center";
+import { useWorkerSignIns, WorkerSignIn } from "./worker-sign-in";
 import { ProjectSwitcher } from "./project-switcher";
 import { RuntimeHub } from "./runtime-hub";
 import { SettingsDialog } from "./settings-dialog";
@@ -479,13 +480,6 @@ export function RuntimeShell({
     () => notificationsStore.subscribe(setNotificationsState),
     [notificationsStore],
   );
-  React.useLayoutEffect(() => {
-    void traySyncer.sync(
-      notificationsState.unreadCount,
-      notificationsState.needsAttentionCount,
-    );
-  }, [traySyncer, notificationsState.unreadCount, notificationsState.needsAttentionCount]);
-
   const [accountConnection, setAccountConnection] = React.useState<ConnectionState>("idle");
   const [projectConnection, setProjectConnection] = React.useState<ConnectionState>("idle");
   const accountClientRef = React.useRef<RealtimeStreamClient<NotificationsSnapshot> | null>(null);
@@ -515,6 +509,16 @@ export function RuntimeShell({
   );
   const accountId = auth.session?.account.id;
   const recoveryOwner = profileId && accountId ? JSON.stringify([profileId, profile?.server_url, accountId]) : undefined;
+  const signInOwner = recoveryOwner && auth.session?.account.global_role === "owner" &&
+    auth.session.principal.kind === "session"
+    ? JSON.stringify([recoveryOwner, auth.session.session_id])
+    : undefined;
+  const signIns = useWorkerSignIns(apiClient, signInOwner);
+  const [connectedWorker, setConnectedWorker] = React.useState<string>();
+  const unreadCount = notificationsState.unreadCount + signIns.count;
+  React.useLayoutEffect(() => {
+    void traySyncer.sync(unreadCount, notificationsState.needsAttentionCount);
+  }, [traySyncer, unreadCount, notificationsState.needsAttentionCount]);
   const densityKey = ["desktop-density", profileId, accountId] as const;
   const density = useQuery({
     queryKey: densityKey,
@@ -647,6 +651,7 @@ export function RuntimeShell({
   const [projectSettingsOpen, setProjectSettingsOpen] = React.useState(false);
   const [createProjectOpen, setCreateProjectOpen] = React.useState(false);
   const [notificationsOpen, setNotificationsOpen] = React.useState(false);
+  React.useEffect(() => setConnectedWorker(undefined), [notificationsOpen, signInOwner]);
   const [permissionState, setPermissionState] = React.useState("unavailable");
 
   // Shared project list (active + archived) with HubModule/RuntimeHub.
@@ -1356,7 +1361,7 @@ export function RuntimeShell({
             }
             right={
               <NotificationBell
-                unreadCount={notificationsState.unreadCount}
+                unreadCount={unreadCount}
                 open={notificationsOpen}
                 onToggle={() => setNotificationsOpen((open) => !open)}
               />
@@ -1496,11 +1501,11 @@ export function RuntimeShell({
             right={
               <>
                 <StatusBarItem
-                  tone={notificationsState.unreadCount > 0 ? "brand" : "neutral"}
+                  tone={unreadCount > 0 ? "brand" : "neutral"}
                   data-slot="status-unread"
                 >
                   {t("shell.status.unread", {
-                    count: formatNumber(notificationsState.unreadCount),
+                    count: formatNumber(unreadCount),
                   })}
                 </StatusBarItem>
                 <StatusBarItem
@@ -1667,6 +1672,29 @@ export function RuntimeShell({
 
       {notificationsOpen ? (
         <NotificationCenter
+          unreadCount={unreadCount}
+          signIns={signIns.notices.length || connectedWorker ? (
+            <>
+              {connectedWorker && (
+                <p role="status" className="px-3 py-2 text-xs text-primary">
+                  {t("shell.signIn.connected", { worker: connectedWorker })}
+                </p>
+              )}
+              {signIns.notices.map(notice => (
+                <WorkerSignIn
+                  key={`${signInOwner}:${notice.worker_id}:${notice.online}`}
+                  api={apiClient}
+                  notice={notice}
+                  hold={signIns.hold}
+                  open={url => runtime.native.externalOpen(url)}
+                  onConnected={worker => {
+                    setConnectedWorker(worker);
+                    void signIns.refresh();
+                  }}
+                />
+              ))}
+            </>
+          ) : null}
           state={notificationsState}
           onMarkRead={(id) => void notificationsStore.markRead(id)}
           onMarkAllRead={() => void notificationsStore.markAllRead()}

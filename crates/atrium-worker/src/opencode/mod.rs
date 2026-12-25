@@ -41,6 +41,7 @@ mod runtime;
 mod sse;
 
 pub use client::OpenCodeClient;
+pub use client::openai::OpenAiLogin;
 pub(crate) use config::model_identity_mismatch;
 pub(crate) use config::normalize_model_ref;
 pub use config::{
