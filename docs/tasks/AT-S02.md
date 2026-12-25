@@ -17,7 +17,9 @@ wait reasons in the Hub.
 - On a full-autonomy implementation retry after independent rejection, a
   `review-diagnosis-v1` worker can ask the orchestrator for one read-only diagnosis
   if review rejects the new verified head again. Require the exact same configured
-  model and a fresh phase authorization. Share the review deadline (at most two
+  model and a fresh phase authorization. Bind the offer to its worker, command,
+  delivery and run in the server audit log. Ignore unsolicited diagnoses.
+  Share the review deadline (at most two
   minutes for diagnosis), reservation, quota observations and final ledger row.
   Keep the original verdict, session and signature. Advice may identify a missing
   dependency or guide the next permitted repair. It cannot grant an attempt or

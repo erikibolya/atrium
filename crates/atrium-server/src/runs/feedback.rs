@@ -6,15 +6,98 @@
 //! function gives P2-07/CLI/tests a stable seam and ensures completed review feedback is carried
 //! into the next attempt's prompt and `RunTaskFeedback`.
 
+use atrium_contracts::worker::{ReviewDiagnosis, RunTaskResult};
 use atrium_core::FailureReason;
 use atrium_core::prompt::PromptCaps;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::types::Json;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-use crate::queue::{QueueError, parse_failure_reason};
+use crate::audit::{AuditActor, AuditError, AuditRecord, AuditRepository};
+use crate::queue::{CompletionContext, QueueError, WorkerCommandRecord, parse_failure_reason};
 use crate::runs::evidence::redact_bounded;
+
+const DIAGNOSIS_OFFER: &str = "run.review_diagnosis_offered";
+
+/// Bind the optional session to this delivery, before returning its configuration.
+/// The worker must still renew its live reviewer reservation immediately before use.
+pub(crate) async fn record_diagnosis_offer(
+    pool: &PgPool,
+    run_id: Uuid,
+    command: &WorkerCommandRecord,
+) -> Result<(), AuditError> {
+    let offer = AuditRecord::custom(AuditActor::system(), DIAGNOSIS_OFFER)
+        .with_project_id(command.project_id)
+        .with_target_ref("run", run_id)
+        .with_metadata(json!({
+            "command_id": command.id, "worker_id": command.worker_id, "attempt": command.attempt
+        }));
+    AuditRepository::new(pool.clone()).record(&offer).await?;
+    Ok(())
+}
+
+/// Unsolicited diagnostics cannot stop a retry, even under full autonomy.
+pub(super) async fn authorized_diagnosis(
+    tx: &mut Transaction<'_, Postgres>,
+    context: &CompletionContext,
+    result: &RunTaskResult,
+) -> Result<Option<ReviewDiagnosis>, QueueError> {
+    let Some(advice) = result
+        .failure
+        .as_ref()
+        .and_then(|f| f.diagnostics.get("review_diagnosis"))
+        .and_then(|v| ReviewDiagnosis::parse(&v.to_string()))
+    else {
+        return Ok(None);
+    };
+    let offered: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_events WHERE target_type='run' AND target_id=$1
+         AND project_id=$2 AND actor_type='system' AND action=$3 AND outcome='success'
+         AND metadata @> $4)",
+    )
+    .bind(context.run_id)
+    .bind(context.project_id)
+    .bind(DIAGNOSIS_OFFER)
+    .bind(Json(json!({
+        "command_id":context.command_id, "worker_id":context.worker_id, "attempt":context.attempt
+    })))
+    .fetch_one(tx.as_mut())
+    .await?;
+    Ok(offered.then_some(advice))
+}
+
+/// Before 0.1.5 a genuine rejection could be stored as an empty system
+/// decision. Recover just its findings after the decision passed team scoping.
+/// Never replay diagnostic advice or rewrite the historical signature.
+async fn legacy_findings(
+    pool: &PgPool,
+    task: Uuid,
+    run: Uuid,
+) -> Result<Option<Value>, QueueError> {
+    let row: Option<(Json<Value>, String)> = sqlx::query_as(
+        "SELECT c.result->'result', p.verify_command FROM worker_commands c
+         JOIN runs r ON r.id=c.run_id AND r.task_id=c.task_id
+         JOIN tasks t ON t.id=r.task_id AND t.project_id=c.project_id
+         JOIN projects p ON p.id=t.project_id
+         WHERE r.task_id=$1 AND r.id=$2 AND t.kind='implementation' AND c.kind='run_task'
+           AND c.status='failed' AND r.failure_reason='review_rejected' AND r.verify_exit_code=0
+           AND r.head_commit=c.result#>>'{result,head_commit}' AND r.verify_command=p.verify_command
+           AND c.result#>>'{error,code}'='review_rejected'",
+    )
+    .bind(task)
+    .bind(run)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((Json(value), command)) = row
+        && let Ok(result) = serde_json::from_value::<RunTaskResult>(value)
+        && let Some(review) = super::completion::verified_rejection(&result, Some(&command))
+        && !review.findings.is_empty()
+    {
+        return Ok(Some(json!(review.findings)));
+    }
+    Ok(None)
+}
 
 /// Persisted feedback/failure context for a task's next worker attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,10 +204,12 @@ pub(crate) async fn load_scoped_feedback(
     let needs_attention_reason: Option<String> = task_row.try_get("needs_attention_reason")?;
 
     let decision_row = sqlx::query(
-        "SELECT feedback, feedback_signature, findings, diagnosis, reviewer_rejected FROM (
+        "SELECT run_id,feedback,feedback_signature,findings,diagnosis,reviewer_rejected,legacy FROM (
             SELECT run_id,feedback,feedback_signature,findings,
                    policy_snapshot #>> '{review_diagnosis,guidance}' AS diagnosis,
-                   (source='reviewer_agent' AND verdict='reject') AS reviewer_rejected
+                   (source='reviewer_agent' AND verdict='reject') AS reviewer_rejected,
+                   (source='system' AND verdict='reject' AND findings='[]'
+                    AND policy_snapshot @> '{\"decision\":\"system_failure\",\"failure_reason\":\"review_rejected\"}') AS legacy
             FROM review_decisions
             WHERE task_id = $1 AND policy_snapshot->>'action' IS DISTINCT FROM 'human_unblock'
             ORDER BY created_at DESC, id DESC LIMIT 1
@@ -142,14 +227,18 @@ pub(crate) async fn load_scoped_feedback(
     if let Some(row) = decision_row {
         let feedback: Option<String> = row.try_get("feedback")?;
         let signature: Option<String> = row.try_get("feedback_signature")?;
-        let findings: Json<Value> = row.try_get("findings")?;
+        let Json(mut findings): Json<Value> = row.try_get("findings")?;
         reviewer_rejected = row.try_get("reviewer_rejected")?;
         let advice: Option<String> = row.try_get("diagnosis")?;
-        previous_feedback = format_previous_feedback(
-            feedback.as_deref(),
-            &findings.0,
-            advice.as_deref().filter(|_| reviewer_rejected),
-        );
+        let trusted_advice = advice.as_deref().filter(|_| reviewer_rejected);
+        if row.try_get::<bool, _>("legacy")?
+            && let Some(recovered) = legacy_findings(pool, task_id, row.try_get("run_id")?).await?
+        {
+            findings = recovered;
+            reviewer_rejected = true;
+        }
+        previous_feedback =
+            format_previous_feedback(feedback.as_deref(), &findings, trusted_advice);
         decision_signature = signature.filter(|value| !value.trim().is_empty());
     }
     let feedback_signature =

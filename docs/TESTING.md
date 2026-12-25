@@ -8,8 +8,11 @@ feature without an automated test; no bug fix without a regression test that fai
 - Review retries: `at_s02_worker_server_e2e.rs` (`self_repair_*`) drives the
   selected loop through worker HTTP, PostgreSQL and Git. It checks structured
   reviewer findings beyond 2 KiB in the next builder prompt, independent review
-  after repair, diagnosis usage, repeated and changed signatures, invalid
-  advice, external evidence, a hard attempt ceiling and the actual merge.
+  after repair, diagnosis usage, repeated and changed signatures, failed calls,
+  model mismatch, invalid advice, external evidence, the attempt ceiling and merge.
+  `unsolicited_diagnosis_cannot_stop_a_retry_and_pre_upgrade_findings_are_read_only`
+  checks the server dispatch guard and recovers redacted findings from a prior
+  release without changing the saved decision.
   `failure_and_attempts.rs` and `p2_06_server_lifecycle.rs` distinguish PostgreSQL
   shared memory exhaustion from ordinary failures and check the persisted refund.
   `diagnosis_restricts_even_a_writable_profile_to_inspection` inspects the actual

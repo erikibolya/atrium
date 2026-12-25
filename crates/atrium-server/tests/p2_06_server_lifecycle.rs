@@ -1869,6 +1869,112 @@ async fn reviewer_rejection_new_signature_retries_then_same_signature_blocks() {
 }
 
 #[tokio::test]
+async fn unsolicited_diagnosis_cannot_stop_a_retry_and_pre_upgrade_findings_are_read_only() {
+    let Some(db) = migrated_test_db_or_skip("p206_diagnosis_scope").await else {
+        return;
+    };
+    let pool = db.pool().clone();
+    let service = QueueService::new(pool.clone());
+    let account = seed_account(&pool, "p206-advice@example.test").await;
+    let project = seed_project(
+        &pool,
+        "p206-advice",
+        account,
+        "full_autonomy",
+        Some("verify.sh"),
+        "dev",
+    )
+    .await;
+    let worker = seed_worker(&pool, "p206-advice-worker").await;
+    let task = create_task(
+        &service,
+        project,
+        account,
+        TaskKind::Implementation,
+        "Retry",
+        at(0),
+    )
+    .await;
+    let first = claim_next(&service, worker, project, at(1), &[CommandKind::RunTask]).await;
+    let mut result = reviewer_reject_result(
+        &format!("atrium/task-{task}"),
+        "verify.sh",
+        vec![WireFinding {
+            file: "src/lib.rs".into(),
+            line: Some(11),
+            severity: WireSeverity::Major,
+            message: "Add a boundary test. password=TEST_p06_handoff_secret".into(),
+        }],
+        "Fix the boundary.",
+    );
+    result.failure = Some(RunTaskFailure {
+        reason: atrium_contracts::domain::FailureReason::ReviewRejected,
+        classification: ProtocolFailureClass::Task,
+        message: "Review rejected.".into(),
+        diagnostics: serde_json::Map::from_iter([(
+            "review_diagnosis".into(),
+            json!({"action":"external_dependency", "guidance":"Unsolicited advice."}),
+        )]),
+        retryable: false,
+    });
+    complete_run_task(
+        &service,
+        &RunsCompletionHook::new(),
+        &first,
+        CommandCompletionStatus::Failed,
+        Some(result),
+        Some(CommandError {
+            code: "review_rejected".into(),
+            classification: ProtocolFailureClass::Task,
+            message: "Review rejected.".into(),
+            details: serde_json::Map::new(),
+            retryable: false,
+        }),
+        Some(sample_usage()),
+        Vec::new(),
+        at(2),
+    )
+    .await
+    .unwrap();
+    let saved: (String, String, bool) = sqlx::query_as(
+        "SELECT t.status,d.source,d.policy_snapshot ? 'review_diagnosis'
+         FROM tasks t JOIN review_decisions d ON d.task_id=t.id WHERE t.id=$1",
+    )
+    .bind(task)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, ("ready".into(), "reviewer_agent".into(), false));
+
+    // Reproduce the 0.1.4 storage shape in this isolated DB. Keep the actual
+    // delivered result, run, task and queue from the completion above.
+    sqlx::query(
+        "UPDATE review_decisions SET source='system', findings='[]',
+        policy_snapshot='{\"decision\":\"system_failure\",\"failure_reason\":\"review_rejected\"}'
+        WHERE task_id=$1",
+    )
+    .bind(task)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let context = atrium_server::runs::load_task_feedback_for_run(&pool, task, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let text = context.previous_feedback.unwrap();
+    assert!(text.contains("[major] src/lib.rs:11: Add a boundary test."));
+    assert!(!text.contains("TEST_p06_handoff_secret") && !text.contains("Unsolicited"));
+    let stored: (String, Value) =
+        sqlx::query_as("SELECT source,findings FROM review_decisions WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, ("system".into(), json!([])));
+    db.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn infrastructure_failures_use_infra_budget_and_respect_core_classification() {
     let Some(db) = migrated_test_db_or_skip("p206_infrastructure_budget_and_classification").await
     else {

@@ -753,7 +753,20 @@ async fn build_run_task_payload(
             run.reviewer_team_id.or(task.team_id), PhaseAgent::Reviewer { exclude: run.agent_id },
             (None, None),
         ).await?;
-        (diagnostic.config.model == reviewer_model).then_some(diagnostic.config)
+        if diagnostic.config.model != reviewer_model {
+            None
+        } else if let Err(error) =
+            crate::runs::feedback::record_diagnosis_offer(state.pool(), run.id, command).await
+        {
+            tracing::warn!(
+                error = %crate::audit::redact_log_message(&error.to_string()),
+                run_id = %run.id,
+                "skipping optional diagnosis: dispatch could not be recorded"
+            );
+            None
+        } else {
+            Some(diagnostic.config)
+        }
     } else {
         None
     };

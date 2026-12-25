@@ -102,19 +102,23 @@ fn wire_findings_to_core(
 
 // Workers return a typed *failed* command for a genuine rejection. Accept only the
 // negative verdict here; a failed command can never reach the approval path.
-fn verified_rejection<'a>(
-    parsed: &'a ParsedStoredResult,
-    task: &TaskRecord,
-    project: &ProjectReviewSettings,
+pub(super) fn verified_rejection<'a>(
+    result: &'a RunTaskResult,
+    configured_verify: Option<&str>,
 ) -> Option<&'a ReviewerOutcome> {
-    let result = parsed.run_task.as_ref()?;
     let reviewer = result.reviewer.as_ref()?;
     let verify = result.verify.as_ref()?;
-    (parsed.status == CommandCompletionStatus::Failed
-        && task.kind == TaskKind::Implementation
-        && FailureReason::from(result.failure.as_ref()?.reason) == FailureReason::ReviewRejected
+    let session = reviewer.session_id.as_deref()?.trim();
+    (FailureReason::from(result.failure.as_ref()?.reason) == FailureReason::ReviewRejected
+        && !session.is_empty()
+        && result
+            .agent
+            .as_ref()
+            .and_then(|a| a.session_id.as_deref())
+            .map(str::trim)
+            != Some(session)
         && !result.dirty_tree
-        && verification_command_matches(Some(result), project.verify_command.as_deref())
+        && verification_command_matches(Some(result), configured_verify)
         && !verify.timed_out
         && verify.exit_code == Some(0)
         && reviewer.verdict == Some(WireReviewVerdict::Reject)
@@ -366,12 +370,17 @@ impl RunsCompletionHook {
         let result = parsed.run_task.as_ref();
 
         if parsed.status != CommandCompletionStatus::Succeeded {
-            if let Some(reviewer) = verified_rejection(parsed, &task, &project) {
-                let diagnosis = result
-                    .and_then(|r| r.failure.as_ref())
-                    .and_then(|f| f.diagnostics.get("review_diagnosis"))
-                    .and_then(|v| ReviewDiagnosis::parse(&v.to_string()))
-                    .filter(|_| project.review_policy == atrium_core::MergePolicy::FullAutonomy);
+            if parsed.status == CommandCompletionStatus::Failed
+                && task.kind == TaskKind::Implementation
+                && let Some(result) = result
+                && let Some(reviewer) =
+                    verified_rejection(result, project.verify_command.as_deref())
+            {
+                let diagnosis = if project.review_policy == atrium_core::MergePolicy::FullAutonomy {
+                    super::feedback::authorized_diagnosis(tx, context, result).await?
+                } else {
+                    None
+                };
                 return self
                     .handle_reviewer_rejection(
                         tx, &run, &task, &project, reviewer, diagnosis, actor, now,

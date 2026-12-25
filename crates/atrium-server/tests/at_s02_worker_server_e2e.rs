@@ -841,6 +841,8 @@ enum Repair {
     Repeated,
     NewFinding,
     InvalidDiagnosis,
+    FailedDiagnosis,
+    OtherModel,
     External,
     Limit,
 }
@@ -863,6 +865,16 @@ async fn self_repair_orchestrator_routes_a_new_case_to_the_builder_and_review_st
 #[tokio::test]
 async fn self_repair_invalid_diagnosis_cannot_approve_or_erase_a_rejection() {
     Box::pin(exercise_self_repair(Repair::InvalidDiagnosis)).await;
+}
+
+#[tokio::test]
+async fn self_repair_failed_diagnosis_keeps_the_review_and_usage() {
+    Box::pin(exercise_self_repair(Repair::FailedDiagnosis)).await;
+}
+
+#[tokio::test]
+async fn self_repair_never_substitutes_a_different_orchestrator_model() {
+    Box::pin(exercise_self_repair(Repair::OtherModel)).await;
 }
 
 #[tokio::test]
@@ -917,14 +929,24 @@ async fn scoped_repair(app: &TestApp, slug: &str) -> (Uuid, Uuid, Uuid, Uuid) {
 async fn exercise_self_repair(case: Repair) {
     type RunOutcome = (String, Option<String>, Option<i32>, Option<String>);
     let third = case == Repair::NewFinding;
-    let diagnosed = case != Repair::Approved;
-    let stalled = diagnosed && !third;
+    let diagnosed = !matches!(case, Repair::Approved | Repair::OtherModel);
+    let stalled = case != Repair::Approved && !third;
     let Some(db) = migrated_test_db_or_skip("self_repair_loop").await else {
         return;
     };
     let app = TestApp::new(&db);
     let pool = db.pool();
     let (owner, project, task, other) = scoped_repair(&app, "self-repair").await;
+    if case == Repair::OtherModel {
+        let changed =
+            sqlx::query("UPDATE roles SET model=$2 WHERE project_id=$1 AND key='orchestrator'")
+                .bind(project)
+                .bind(S02_AGENT_MODEL)
+                .execute(pool)
+                .await
+                .unwrap();
+        assert!(changed.rows_affected() > 0);
+    }
     if case == Repair::Limit {
         sqlx::query("UPDATE tasks SET max_attempts=2 WHERE id=$1")
             .bind(task)
@@ -976,14 +998,18 @@ async fn exercise_self_repair(case: Repair) {
                     final_code
                 },
             ),
-        s02_reviewer_script(if diagnosed {
+        s02_reviewer_script(if case != Repair::Approved {
             second.to_string()
         } else {
             approve_json()
         })
         .with_usage(10, 4, 17),
     ];
-    if diagnosed {
+    if case == Repair::FailedDiagnosis {
+        let mut failed = FakeScript::failed("provider_failed", "Unavailable after partial output.");
+        failed.model = Some(S02_REVIEWER_MODEL.to_owned());
+        scripts.push(failed.with_usage(7, 3, 11));
+    } else if diagnosed {
         scripts.push(s02_reviewer_script(diagnosis).with_usage(7, 3, 11));
     }
     if third {
@@ -1109,6 +1135,24 @@ async fn exercise_self_repair(case: Repair) {
     }
     let recorded = fake.recorded();
     let mut expected_models = [Some(S02_AGENT_MODEL), Some(S02_REVIEWER_MODEL)].repeat(2);
+    let offers: Vec<i32> = sqlx::query_scalar(
+        "SELECT r.attempt_number FROM audit_events a JOIN runs r ON r.id=a.target_id
+         WHERE a.action='run.review_diagnosis_offered' AND a.project_id=$1 AND r.task_id=$2
+         ORDER BY r.attempt_number",
+    )
+    .bind(project)
+    .bind(task)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        offers,
+        match case {
+            Repair::OtherModel => vec![],
+            Repair::NewFinding => vec![2, 3],
+            _ => vec![2],
+        }
+    );
     if diagnosed {
         expected_models.push(Some(S02_REVIEWER_MODEL));
         let saved: (String, serde_json::Value, Option<String>, String) = sqlx::query_as(
@@ -1121,7 +1165,7 @@ async fn exercise_self_repair(case: Repair) {
         assert_eq!(
             saved.2.as_deref(),
             match case {
-                Repair::InvalidDiagnosis => None,
+                Repair::InvalidDiagnosis | Repair::FailedDiagnosis => None,
                 Repair::External => Some("external_dependency"),
                 _ => Some("repair"),
             }
