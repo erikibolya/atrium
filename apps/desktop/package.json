@@ -1,6 +1,6 @@
 {
   "name": "@atrium/desktop",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Atrium Desktop — Tauri v2 + React + TypeScript + Tailwind CSS 4 desktop shell.",
   "private": true,
   "license": "MIT",

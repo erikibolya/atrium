@@ -3,7 +3,7 @@ resolver = "2"
 
 [package]
 name = "atrium-desktop"
-version = "0.1.5"
+version = "0.1.6"
 description = "Atrium Desktop — native Tauri v2 shell for the Atrium operations floor"
 authors = ["Erik Ibolya"]
 license = "MIT"
