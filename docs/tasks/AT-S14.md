@@ -64,6 +64,19 @@ with a repeated signature and eventually stopping the project loop via the task 
   evidence or `run.configuration_blocked` events; freeform expired-sign-in text in a failure message
   is ignored and falls back to generic configuration guidance.
 
+## Owner recovery on a worker
+
+An opted-in worker maintains a dedicated OpenCode 2.5.1 ChatGPT login. It reports a
+missing or rejected credential even when the queue is paused. The desktop also finds
+existing `provider_auth_required` blocks by the failed role's dispatched model and worker.
+The owner starts device authorization from the notification bell. Only that session can
+read the short-lived code. A successful worker report clears the sign-in notice and
+records a code-free audit event. Task and loop recovery remain explicit.
+
+The [test inventory](../TESTING.md#at-s14--worker-chatgpt-sign-in) covers the local
+flow with a simulated issuer. Live acceptance requires the owner to authorize the
+intended worker and check an independent review with the selected model.
+
 ## Tests
 
 - Core: `tests/failure_and_attempts.rs` provider auth/config classification with code-only

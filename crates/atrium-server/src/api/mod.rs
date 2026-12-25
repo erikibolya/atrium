@@ -28,6 +28,7 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(tasks::router())
         .merge(runs::router())
         .merge(loops::router())
+        .merge(crate::openai_signin::router())
         .merge(crate::artifacts::router())
         .layer(axum::middleware::from_fn(
             crate::auth::request_context_middleware,

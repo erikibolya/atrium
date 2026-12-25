@@ -387,6 +387,32 @@ fn config_parses_build_cleanup_toggle_with_safe_default_and_rejects_invalid_valu
 }
 
 #[test]
+fn worker_openai_oauth_excludes_api_keys_and_profile_overrides() {
+    let fixture = TempFixture::new("oauth-config");
+    let mut env = fixture.base_env("https://atrium.example.test");
+    env.insert("ATRIUM_WORKER_OPENAI_OAUTH".to_owned(), "1".into());
+    assert!(load(&env).is_err());
+    env.insert(RUNTIME_ENV.into(), "opencode".into());
+    for key in [
+        "OPENAI_API_KEY",
+        "OPENCODE_DB",
+        "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_AUTH_CONTENT",
+        "OPENCODE_SERVER_PASSWORD",
+    ] {
+        let mut bad = env.clone();
+        bad.insert(OPENCODE_SECRET_ENV_ENV.into(), key.into());
+        bad.insert(key.into(), "TEST_secret".into());
+        assert_eq!(load_err(&bad), ConfigError::InvalidOpencodeSecretEnv);
+    }
+    env.insert(OPENCODE_SECRET_ENV_ENV.into(), "DEEPSEEK_API_KEY".into());
+    env.insert("DEEPSEEK_API_KEY".into(), "TEST_secret".into());
+    let config = load(&env).unwrap();
+    assert_eq!(config.opencode_secret_env()[0].0, "DEEPSEEK_API_KEY");
+    assert!(!format!("{config:?}").contains("TEST_secret"));
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn config_validation_rejects_missing_and_invalid_values_without_echoing_inputs() {
     let fixture = TempFixture::new("invalid");

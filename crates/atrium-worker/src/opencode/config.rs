@@ -187,6 +187,8 @@ pub struct OpenCodeConfig {
     /// Optional owner-managed config/auth directory copied into the isolated per-run config/data
     /// directories before launching a managed process.
     pub owner_config_dir: Option<PathBuf>,
+    /// Optional worker-local `ChatGPT` access for authenticated managed processes.
+    pub openai_login: Option<super::OpenAiLogin>,
     /// Event delivery mode.
     pub event_mode: EventMode,
     /// Per-request timeout for JSON control calls.
@@ -244,6 +246,7 @@ impl Default for OpenCodeConfig {
             legacy_event_path: LEGACY_EVENT_PATH.to_owned(),
             modulator: None,
             owner_config_dir: None,
+            openai_login: None,
             event_mode: EventMode::Sse,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             health_timeout: DEFAULT_HEALTH_TIMEOUT,

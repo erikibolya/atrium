@@ -62,6 +62,7 @@ impl OpenCodeClient {
         let timeout = self.resolved.config.request_timeout;
         let denied = json!([{"action":"*","resource":"*","effect":"deny"}]);
         let selected = parse_model_ref(model)?;
+        self.attach_provider(&selected, directory, &cancel).await?;
         let identity = selected.canonical();
         // OpenCode 2.5.1 materializes an omitted variant as "default".
         // Do not accept a replacement variant when the operator pinned one.
@@ -90,14 +91,7 @@ impl OpenCodeClient {
             return Err(fail());
         }
         let id = validate_session_id(data.get("id").and_then(Value::as_str).ok_or_else(fail)?)?;
-        if ![
-            "data:image/png;base64,",
-            "data:image/jpeg;base64,",
-            "data:image/webp;base64,",
-        ]
-        .iter()
-        .any(|prefix| job.image.starts_with(prefix))
-        {
+        if !supported_image(&job.image) {
             return Ok((None, None, true));
         }
         // A successful POST may have no body. Read the effective session back
@@ -161,6 +155,16 @@ impl OpenCodeClient {
         };
         Ok((reply, usage, unsupported))
     }
+}
+
+fn supported_image(image: &str) -> bool {
+    [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/webp;base64,",
+    ]
+    .iter()
+    .any(|prefix| image.starts_with(prefix))
 }
 
 #[cfg(test)]

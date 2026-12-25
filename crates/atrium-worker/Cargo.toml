@@ -17,6 +17,8 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Read-only import of a selected non-OpenAI key from the mounted OpenCode profile.
+sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio"] }
 thiserror = "2"
 tokio = { version = "1", features = [
     "fs",

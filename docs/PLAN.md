@@ -444,6 +444,11 @@ Tasks:
 
 ## Local worker integration
 
+- [x] **AT-S14 worker sign-in (local)**: renew a persistent ChatGPT connection, show
+  owner-only worker alerts, and exercise device verification, restart and retry with
+  a simulated issuer. Preserve the paused queue and blocked task. See [AT-S14](tasks/AT-S14.md).
+- [ ] **AT-S14 live check**: after an approved rollout, have the owner verify the worker
+  from the desktop and confirm an independent review on the selected model.
 - [x] **Desktop updates (local)**: check from Settings or the tray in Czech and English.
   Exercise signed discovery and cancellation through native IPC, protect hidden windows,
   drafts and active transfers. Build a test-signed Windows x64 NSIS package and verify its

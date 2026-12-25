@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { App } from "../src/app/App";
@@ -202,6 +202,141 @@ async function waitForShell() {
 }
 
 describe("Notifications center, badge and tray state", () => {
+  it("reconnects only the affected worker through the fixed OpenAI device page", async () => {
+    const user = userEvent.setup();
+    const server = notificationsHandler({});
+    const base = "/api/v1/me/worker-sign-ins";
+    const path = `${base}/${TASK_ID}/openai`;
+    let connected = false;
+    let starts = 0;
+    const fake = createFakeRuntime({
+      initialAuth: "authenticated",
+      credentialKind: "session",
+      apiHandler(request) {
+        if (request.path === base) {
+          const items = connected ? [] : [{ worker_id: TASK_ID, name: "Review worker", online: true }];
+          return { status: 200, body: JSON.stringify({ items }) };
+        }
+        if (request.path === path) {
+          if (request.method === "POST") {
+            starts++;
+            return { status: 200, body: JSON.stringify({ state: "starting" }) };
+          }
+          return { status: 200, body: JSON.stringify(connected ? { state: "connected" } :
+            { state: "verifying", code: "ABCD-1234", url: "https://example.test/" }) };
+        }
+        return server.handler(request);
+      },
+    });
+    render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+    await waitForShell();
+    await user.click(await screen.findByRole("button", { name: "Notifications, 1 unread" }));
+    const center = await screen.findByRole("dialog", { name: "Notifications" });
+    expect(await within(center).findByText("Review worker")).toBeVisible();
+    expect(fake.calls.tray).toContainEqual({ unread: 1, needsAttention: 0 });
+    expect(within(center).getByRole("button", { name: "Mark all read" })).toBeDisabled();
+    expect(fake.calls.externalOpen).toEqual([]);
+    await user.click(within(center).getByRole("button", { name: "Reconnect OpenAI" }));
+    expect(await within(center).findByText("ABCD-1234", {}, { timeout: 3500 })).toBeVisible();
+    expect(fake.calls.externalOpen).toEqual(["https://auth.openai.com/codex/device"]);
+    const retry = within(center).getByRole("button", { name: "Open OpenAI again" });
+    vi.spyOn(fake.runtime.native, "externalOpen").mockRejectedValueOnce(new Error("not for display"));
+    await user.click(retry);
+    expect(await within(center).findByText("https://auth.openai.com/codex/device")).toBeVisible();
+    expect(within(center).queryByText("not for display")).toBeNull();
+    await user.click(retry);
+    expect(within(center).queryByText("https://auth.openai.com/codex/device")).toBeNull();
+    expect(fake.calls.externalOpen).toEqual(Array(2).fill("https://auth.openai.com/codex/device"));
+    connected = true;
+    expect(await within(center).findByText(/OpenAI connected/, {}, { timeout: 3500 })).toBeVisible();
+    expect(within(center).queryByText("ABCD-1234")).toBeNull();
+    expect(starts).toBe(1);
+    expect(fake.calls.api.filter(r => r.method === "POST" && r.path.includes("resume"))).toEqual([]);
+    expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
+    await waitFor(() => expect(fake.calls.tray.at(-1)).toEqual({ unread: 0, needsAttention: 0 }));
+  });
+
+  it("disables offline sign-in and discards a late device code after closing the center", async () => {
+    const user = userEvent.setup();
+    const server = notificationsHandler({});
+    const base = "/api/v1/me/worker-sign-ins";
+    let reply!: (result: ApiResponse) => void;
+    const pending = new Promise<ApiResponse>(resolve => { reply = resolve; });
+    const fake = createFakeRuntime({
+      initialAuth: "authenticated", credentialKind: "session",
+      apiHandler(request) {
+        if (request.path === base) {
+          return { status: 200, body: JSON.stringify({ items: [
+            { worker_id: PROJECT_ID, name: "Offline worker", online: false },
+            { worker_id: TASK_ID, name: "Online worker", online: true },
+          ] }) };
+        }
+        if (request.path === `${base}/${TASK_ID}/openai`) return pending;
+        return server.handler(request);
+      },
+    });
+    render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+    await waitForShell();
+    const bell = await screen.findByRole("button", { name: "Notifications, 2 unread" });
+    await user.click(bell);
+    const center = await screen.findByRole("dialog", { name: "Notifications" });
+    const buttons = within(center).getAllByRole("button", { name: "Reconnect OpenAI" });
+    expect(within(center).getByText(/sign-in is unavailable/)).toBeVisible();
+    expect(buttons[0]).toBeDisabled();
+    await user.click(buttons[1]!);
+    expect(within(center).getByText(/Requesting a device code/)).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(center).not.toBeInTheDocument();
+    await act(async () => {
+      reply({ status: 200, body: JSON.stringify({ state: "verifying", code: "ABCD-1234" }) });
+      await pending;
+    });
+    await user.click(bell);
+    expect(screen.queryByText("ABCD-1234")).toBeNull();
+    expect(fake.calls.externalOpen).toEqual([]);
+    expect(fake.calls.api.filter(r => r.method === "POST" && r.path.startsWith(base))).toHaveLength(1);
+  });
+
+  it("keeps the confirmation when the bell refreshes before the final device reply", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const server = notificationsHandler({});
+      const base = "/api/v1/me/worker-sign-ins";
+      const path = `${base}/${TASK_ID}/openai`;
+      let completed = false;
+      const fake = createFakeRuntime({
+        initialAuth: "authenticated",
+        credentialKind: "session",
+        apiHandler(request) {
+          if (request.path === base) {
+            const items = completed ? [] : [{ worker_id: TASK_ID, name: "Review worker", online: true }];
+            return { status: 200, body: JSON.stringify({ items }) };
+          }
+          if (request.path === path) {
+            return { status: 200, body: JSON.stringify(completed ? { state: "connected" } :
+              { state: "verifying", code: "ABCD-1234" }) };
+          }
+          return server.handler(request);
+        },
+      });
+      const user = userEvent.setup();
+      const view = render(<App runtime={fake.runtime} initialSettings={fake.state.settings} />);
+      await waitForShell();
+      await user.click(await screen.findByRole("button", { name: "Notifications, 1 unread" }));
+      const center = await screen.findByRole("dialog", { name: "Notifications" });
+      await user.click(within(center).getByRole("button", { name: "Reconnect OpenAI" }));
+      expect(await within(center).findByText("ABCD-1234")).toBeVisible();
+      completed = true;
+      await act(async () => vi.advanceTimersByTimeAsync(30_010));
+      expect(await within(center).findByText(/OpenAI connected: Review worker/, {}, { timeout: 3500 })).toBeVisible();
+      expect(within(center).queryByText("ABCD-1234")).toBeNull();
+      expect(fake.calls.externalOpen).toEqual(["https://auth.openai.com/codex/device"]);
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("renders the notification center, escapes server text, marks read and syncs tray counts", async () => {
     const user = userEvent.setup();
     const server = notificationsHandler({

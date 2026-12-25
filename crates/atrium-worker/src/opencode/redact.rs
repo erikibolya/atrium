@@ -1,11 +1,12 @@
 //! Redaction and bounded text helpers for the `OpenCode` adapter.
 
 use atrium_core::redaction::{RedactionConfig, TRUNCATION_SUFFIX};
+use std::sync::{Arc, RwLock};
 
 /// Deterministic redaction plus UTF-8-safe byte caps for adapter diagnostics and events.
 #[derive(Clone)]
 pub(crate) struct Redactor {
-    config: RedactionConfig,
+    config: Arc<RwLock<RedactionConfig>>,
 }
 
 impl Redactor {
@@ -17,12 +18,27 @@ impl Redactor {
                 config = config.with_known_secret(secret.clone());
             }
         }
-        Self { config }
+        Self {
+            config: Arc::new(RwLock::new(config)),
+        }
+    }
+
+    pub(crate) fn protect(&self, value: &super::SecretValue) {
+        let mut config = self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *config = config
+            .clone()
+            .with_known_secret(value.expose_secret().to_owned());
     }
 
     /// Redacts free-form text using core patterns and known secrets.
     pub(crate) fn text(&self, input: &str) -> String {
-        self.config.redact_text(input)
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .redact_text(input)
     }
 
     /// Redacts `input` and caps it to at most `max_bytes` UTF-8 bytes with a truncation marker.

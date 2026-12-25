@@ -250,6 +250,15 @@ impl WorkerServices {
         })?;
         let mut opencode_config = OpenCodeConfig::new(crate::opencode::DEFAULT_BASE_URL)
             .with_accepted_versions(config.opencode_accepted_versions().iter().cloned());
+        if config.openai_oauth {
+            opencode_config.openai_login = Some(crate::opencode::OpenAiLogin::new(
+                config.opencode_secret_env(),
+            ));
+        } else {
+            opencode_config
+                .process_secret_env
+                .extend_from_slice(config.opencode_secret_env());
+        }
         if let Some(model) = config.opencode_default_model() {
             opencode_config = opencode_config.with_model(model.to_owned());
         }
@@ -258,11 +267,6 @@ impl WorkerServices {
         }
         if let Some(owner_config_dir) = config.opencode_config_dir() {
             opencode_config = opencode_config.with_owner_config_dir(owner_config_dir);
-        }
-        for (key, value) in config.opencode_secret_env() {
-            opencode_config
-                .process_secret_env
-                .push((key.clone(), value.clone()));
         }
         let capacity = CapacityControl::new(
             config.recommended_capacity(),
@@ -1159,6 +1163,19 @@ impl WorkerRuntime {
                     .await;
             })
         });
+        let login_task = self
+            .services
+            .opencode_config()
+            .openai_login
+            .clone()
+            .map(|login| {
+                let client = self.client.clone();
+                let services = self.services.clone();
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    login.run(&services, &client, worker_id, &shutdown).await;
+                })
+            });
         let chat_model = std::env::var("ATRIUM_CAPTURE_CHAT_MODEL")
             .ok()
             .filter(|model| {
@@ -1320,6 +1337,14 @@ impl WorkerRuntime {
 
         state.cancel_all(CommandCancelReason::Shutdown);
         shutdown.cancel(CommandCancelReason::Shutdown);
+        if let Some(mut handle) = login_task
+            && tokio::time::timeout(Duration::from_secs(5), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
         if let Some(mut handle) = chat_task
             && tokio::time::timeout(Duration::from_secs(20), &mut handle)
                 .await

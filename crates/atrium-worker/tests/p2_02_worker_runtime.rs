@@ -414,6 +414,11 @@ impl FakeState {
                 },
             );
         }
+        if path == "/api/v1/worker/openai" {
+            let report: Value = serde_json::from_str(body).unwrap();
+            let pending = matches!(report["state"].as_str(), Some("required" | "verifying"));
+            return FakeReply::json(200, &json!({"request_id":pending.then_some(REQUEST_ID)}));
+        }
         if path == "/api/v1/worker/heartbeat" {
             if let Some(reply) = self
                 .heartbeat_override
@@ -1136,6 +1141,80 @@ impl RuntimeFixture {
 impl Drop for RuntimeFixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn worker_openai_device_flow_survives_restart_without_a_command_or_lost_heartbeats() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = RuntimeFixture::new("oauth");
+    let binary = fixture.toolchain_dir.join("opencode");
+    fs::write(&binary, include_str!("openai/serve.py")).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    if std::env::var("ATRIUM_TEST_OFFLINE_DEVICE").as_deref() == Ok("1") {
+        let issuer = fixture.toolchain_dir.join("issuer");
+        fs::create_dir(&issuer).unwrap();
+        fs::write(issuer.join("index.ts"), include_str!("openai/issuer.mjs")).unwrap();
+    }
+    for expected in ["connected", "idle"] {
+        let server = FakeWorkerServer::start().await;
+        let mut env = fixture.env(server.base_url());
+        env.insert(RUNTIME_ENV.into(), "opencode".into());
+        env.insert(
+            OPENCODE_BIN_ENV.into(),
+            binary.to_string_lossy().to_string(),
+        );
+        env.insert("ATRIUM_WORKER_OPENAI_OAUTH".into(), "1".into());
+        let config = WorkerConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+        let runtime =
+            WorkerRuntime::new(config, Arc::new(ScriptedHandler::new(success_result()))).unwrap();
+        let shutdown = Cancellation::new();
+        let signal = shutdown.clone();
+        let task = tokio::spawn(async move { runtime.run_with_shutdown(signal).await });
+        let seen = server
+            .wait_for(Duration::from_secs(22), |s| {
+                s.requests.lock().unwrap().iter().any(|r| {
+                    r.path.ends_with("/openai")
+                        && serde_json::from_str::<Value>(&r.body).unwrap()["state"] == expected
+                })
+            })
+            .await;
+        shutdown.cancel(CommandCancelReason::Shutdown);
+        task.await.unwrap().unwrap();
+        let requests = server.requests();
+        let reports: Vec<Value> = requests
+            .iter()
+            .filter(|r| r.path.ends_with("/openai"))
+            .map(|r| serde_json::from_str(&r.body).unwrap())
+            .collect();
+        assert!(seen);
+        assert!(reports.iter().all(|r| r["worker_id"] == WORKER_ID));
+        assert!(requests.iter().all(|r| !r.body.contains("renewed")
+            && !r.body.contains("\"refresh\"")
+            && (r.path.ends_with("/openai") || !r.body.contains("ABCD-1234"))));
+        if expected == "connected" {
+            assert_eq!(reports[0]["state"], "required");
+            assert_eq!(reports[1]["code"], "ABCD-1234");
+            assert_eq!(reports[1]["request_id"], REQUEST_ID);
+            assert!(reports.last().unwrap()["code"].is_null());
+            assert!(
+                requests
+                    .iter()
+                    .filter(|r| r.path.ends_with("/heartbeat"))
+                    .count()
+                    > 5
+            );
+        } else {
+            assert_eq!(reports[0]["state"], "idle");
+        }
+        assert!(server.results().is_empty());
+        let root = fixture.data_dir.join("openai-login");
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(root.join("opencode/data/opencode/opencode.db").is_file());
     }
 }
 

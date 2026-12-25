@@ -62,6 +62,8 @@ pub const WORKER_MODEL_ENV: &str = "ATRIUM_WORKER_MODEL";
 pub const OPENCODE_MODELS_ENV: &str = "ATRIUM_WORKER_OPENCODE_MODELS";
 /// Environment variable naming worker env variables passed as `OpenCode` process secrets.
 pub const OPENCODE_SECRET_ENV_ENV: &str = "ATRIUM_WORKER_OPENCODE_SECRET_ENV";
+/// Enable a persistent, worker-local `ChatGPT` subscription login.
+pub const OPENAI_OAUTH_ENV: &str = "ATRIUM_WORKER_OPENAI_OAUTH";
 /// Environment variable selecting the runtime (`opencode` or CI-only `fake`).
 pub const RUNTIME_ENV: &str = "ATRIUM_WORKER_RUNTIME";
 /// Environment variable optionally lowering the hardware-derived worker capacity.
@@ -171,6 +173,7 @@ pub struct WorkerConfig {
     tmp_root: PathBuf,
     toolchain_path: Vec<PathBuf>,
     pub(crate) modulator: Option<&'static str>,
+    pub(crate) openai_oauth: bool,
     opencode_bin: PathBuf,
     opencode_config_dir: Option<PathBuf>,
     opencode_accepted_versions: Vec<String>,
@@ -204,6 +207,7 @@ impl fmt::Debug for WorkerConfig {
             .field("tmp_root", &self.tmp_root)
             .field("toolchain_path", &self.toolchain_path)
             .field("modulator", &self.modulator)
+            .field("openai_oauth", &self.openai_oauth)
             .field("opencode_bin", &self.opencode_bin)
             .field("opencode_config_dir", &self.opencode_config_dir)
             .field(
@@ -649,6 +653,20 @@ impl WorkerConfig {
             Some("fake") => WorkerRuntimeKind::Fake,
             Some(_) => return Err(ConfigError::InvalidRuntime),
         };
+        let openai_oauth = match lookup_trimmed(&lookup, OPENAI_OAUTH_ENV).as_deref() {
+            None | Some("0" | "false") => false,
+            Some("1" | "true") if runtime == WorkerRuntimeKind::Opencode => true,
+            _ => return Err(ConfigError::InvalidBoolean(OPENAI_OAUTH_ENV)),
+        };
+        // Managed profiles import one provider key at a time. Never allow a second
+        // OpenAI billing source or let a forwarded variable override profile isolation.
+        if openai_oauth
+            && opencode_secret_env.iter().any(|(name, _)| {
+                !name.ends_with("_API_KEY") || name.to_ascii_uppercase().starts_with("OPENAI_")
+            })
+        {
+            return Err(ConfigError::InvalidOpencodeSecretEnv);
+        }
         let capacity_override = match lookup_trimmed(&lookup, CAPACITY_ENV) {
             None => None,
             Some(value) => {
@@ -727,6 +745,7 @@ impl WorkerConfig {
             worktree_root,
             tmp_root,
             toolchain_path,
+            openai_oauth,
             modulator: crate::opencode::modulator::parse(
                 lookup("ATRIUM_WORKER_MODULATOR").as_deref(),
                 lookup("ATRIUM_WORKER_MODULATOR_KILL").as_deref(),
